@@ -1740,6 +1740,129 @@ func TestFingerprintIgnoresAUnitStamp(t *testing.T) {
 	}
 }
 
+// The other half of TestFingerprintIgnoresAGrant and
+// TestFingerprintIgnoresAUnitStamp: what the edge is right to ignore, the
+// cold-standby snapshot must NOT ignore. caps and unit are box-scoped rows
+// nothing else in the bucket can rebuild, so if SnapshotFingerprint sat
+// still for them the snapshot pass would never fire and a restore would come
+// back without them. These two tests pin the divergence in both directions
+// at once — Fingerprint still still, SnapshotFingerprint moved.
+func TestSnapshotFingerprintSeesACapsGrant(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "mail.example.com", Kind: "instance", App: "mail",
+		Addr: "127.0.0.1:8091", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCaps("mail.example.com", "", "net_bind_service"); err != nil {
+		t.Fatal(err)
+	}
+	afterSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSnap == beforeSnap {
+		t.Fatalf("SnapshotFingerprint unchanged across a caps grant (%s) — the snapshot pass would never fire, and a cold-standby restore would silently drop the grant", beforeSnap)
+	}
+	if afterEdge != beforeEdge {
+		t.Fatalf("Fingerprint moved on a caps grant (%s -> %s) — the edge-reload digest must stay indifferent to it", beforeEdge, afterEdge)
+	}
+}
+
+func TestSnapshotFingerprintSeesAUnitStamp(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "console.example.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUnit("console.example.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	afterSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSnap == beforeSnap {
+		t.Fatalf("SnapshotFingerprint unchanged across a unit stamp (%s) — a restored console route would come back unstamped and stop auto-cycling", beforeSnap)
+	}
+	if afterEdge != beforeEdge {
+		t.Fatalf("Fingerprint moved on a unit stamp (%s -> %s)", beforeEdge, afterEdge)
+	}
+}
+
+// Determinism: repeated calls over an unchanged registry must agree, or the
+// snapshot pass writes a generation every 5 minutes forever. (This is the
+// property that ruled out hashing the VACUUM INTO page image.)
+func TestSnapshotFingerprintStableAcrossCalls(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "a.example.com", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		again, err := reg.SnapshotFingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again != first {
+			t.Fatalf("SnapshotFingerprint call %d = %s, want %s — an unstable digest snapshots on every pass", i+2, again, first)
+		}
+	}
+}
+
+// An account rename has no route column behind it, and only the snapshot can
+// restore the accounts table — so it has to move the snapshot digest even
+// though no route changed at all.
+func TestSnapshotFingerprintSeesAnAccountWrite(t *testing.T) {
+	reg := openTestRegistry(t)
+	before, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.sql.Exec(`INSERT INTO accounts (id, sqid, name) VALUES (?, ?, ?)`, 4242, "zzz", "later"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatalf("SnapshotFingerprint unchanged across an accounts write (%s)", before)
+	}
+}
+
 func TestValidTunnelNameLengthBoundary(t *testing.T) {
 	ok32 := "01234567890123456789012345678901" // 32 chars
 	if len(ok32) != 32 {

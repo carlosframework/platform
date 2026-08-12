@@ -77,6 +77,12 @@ variable "route53_zone_ids" {
   }
 }
 
+variable "enable_auto_recovery" {
+  description = "Arm an EC2 auto-recovery alarm on the host (HA ladder rung 0)."
+  type        = bool
+  default     = true
+}
+
 variable "enable_cost_explorer" {
   description = "Grant ce:GetCostAndUsage so a console on this box can pull the monthly bill for the economics dashboard"
   type        = bool
