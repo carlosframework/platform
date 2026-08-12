@@ -53,6 +53,8 @@ func main() {
 		runRoute(args)
 	case "instances":
 		runInstances(args)
+	case "domains":
+		runDomains(args)
 	case "ship":
 		runShip(args)
 	case "promote":
@@ -108,12 +110,18 @@ func main() {
 		host.RunAdopt(args)
 	case "vet":
 		vet.Run(args)
+	case "update":
+		runUpdate(args)
 	case "canary":
 		log.Fatalf("not implemented: %s", cmd)
 	default:
 		usage(os.Stderr)
 		os.Exit(2)
 	}
+	// After a verb that ran to success: the once-a-day newer-release hint
+	// (#161). Verbs that fail never reach here — log.Fatal exits — so a
+	// broken command is never followed by an upsell.
+	maybeUpdateHint(cmd)
 }
 
 // usage prints the top-level command list, grouped by the role you are in
@@ -149,10 +157,15 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete
+  domains         a customer's own hostname attached to an app's route:
+                   attach | detach | list
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
+  update          update this carlos binary to the latest release (or name
+                   the brew/apt command when a package manager owns it);
+                   -y skips the prompt, terminal still required
 
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user

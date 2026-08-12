@@ -156,6 +156,12 @@ type upstream struct {
 	// whether its process is live (it's the edge's child), so "dead backend"
 	// detection is the activator's state table, not a failed dial.
 	hibernating bool
+	// alias marks an entry mapped in from route_aliases: it shares the
+	// primary's proxy/route/hibernating verbatim (so hibernation wakes the
+	// primary's actEntry and #152's per-primary prober state applies), and
+	// the flag exists so wildcard parent derivation (currentHosts) never
+	// treats a customer hostname as a platform host.
+	alias bool
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -430,6 +436,29 @@ func (e *Edge) Reload() error {
 		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
 	}
+	// Attached hostnames (#151): each alias resolves to the primary's OWN
+	// entry — same proxy value, same route (so activator keying, version
+	// header, and purge tenancy are all the primary's). Routes always win
+	// a collision; an alias whose primary isn't in m (not ready, not
+	// local) is skipped — never a 502 route to nowhere. Errors abort the
+	// reload like every other registry read here: a transient failure must
+	// leave the old table serving.
+	aliases, err := e.reg.ListAliases()
+	if err != nil {
+		return err
+	}
+	for _, a := range aliases {
+		if _, taken := m[a.Alias]; taken {
+			log.Printf("edge: alias %s shadowed by a real route — skipped", a.Alias)
+			continue
+		}
+		up, ok := m[a.Host]
+		if !ok {
+			continue
+		}
+		up.alias = true
+		m[a.Alias] = up
+	}
 	// Fleet channel auth: registry-backed, so this refreshes on the SAME poll
 	// that rebuilds routes — Task 1's Fingerprint moves on every fleet
 	// mutation (including token rotation), and the edge's existing 2s
@@ -500,11 +529,16 @@ func (e *Edge) current() map[string]upstream {
 // never meant to cover. Platform-minted app routes set Platform:true; static
 // parents (e.g. tito's go.tito.io) come from CARLOS_WILDCARD_DOMAINS via env,
 // so they are unaffected by this filter.
+//
+// Attached hostnames (#151) are excluded by the !up.alias half: an alias
+// entry carries the PRIMARY's route row verbatim, Platform flag included, so
+// without the flag a customer domain would inherit its platform primary's
+// trust and mint a parent for a zone the platform doesn't own.
 func (e *Edge) currentHosts() []string {
 	m := e.current()
 	out := make([]string, 0, len(m))
 	for h, up := range m {
-		if up.route.Platform {
+		if up.route.Platform && !up.alias {
 			out = append(out, h)
 		}
 	}
@@ -1360,8 +1394,8 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		e.OnReload(w.refresh)
 		w.refresh()
 		go w.run()
-		log.Printf("edge: wildcard certs on (static %v, apps domain %q)",
-			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"))
+		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
+			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
 	}
 
 	// The non-ACME :80 handler. Known hosts get the classic redirect to https

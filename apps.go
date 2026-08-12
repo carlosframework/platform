@@ -75,7 +75,8 @@ const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app
                   — but NO routes come back, not even the platform apex:
                   run "carlos add <host>" afterwards to serve it again.
 
-  -account <sqid|name>  account the app belongs to (default: ops) — resolved
+  -account <sqid|name>  account the app belongs to (default: your only
+                        account, or the configured/chosen one) — resolved
                         by the console against your own memberships; signed-in
                         mode only.
   -account-id <sqid>    account sqid, matched as a sqid ONLY — the only
@@ -199,8 +200,8 @@ func runAppsDelete(args []string) {
 	}
 
 	if mode == "signed-in" {
-		acct := apiAccount(acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		res, err := sess.trashApp(context.Background(), acct, app)
 		if err != nil {
 			log.Fatal(err)
@@ -319,8 +320,8 @@ func runAppsRestore(args []string) {
 	}
 
 	if mode == "signed-in" {
-		acct := apiAccount(acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		res, err := sess.restoreApp(context.Background(), acct, app)
 		if err != nil {
 			log.Fatal(err)
@@ -382,7 +383,7 @@ func runAppsCreate(args []string) {
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
-	acctRaw := fs.String("account", "ops", "account (sqid or name) to claim the app in")
+	acctRaw := fs.String("account", "", "account (sqid or name) to claim the app in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -415,8 +416,8 @@ func runAppsCreate(args []string) {
 			"box-side way to hand a name to an address. To claim through a console instead,\n" +
 			"unset the store env and run: carlos auth login -console <url>")
 	}
-	acct := apiAccount(acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2)
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
@@ -475,7 +476,7 @@ func runAppsPlace(args []string) {
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — placement is
 	// console-tracked state, API mode only, same as apps create above.
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to place through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -519,7 +520,7 @@ func runAppsPlace(args []string) {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Placement is console-tracked\n" +
 			"state: log in instead — carlos auth login -console <url>")
 	}
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	if err := sess.place(context.Background(), acct, strings.TrimSpace(*app), target2); err != nil {
 		log.Fatalf("apps place: %v", err)

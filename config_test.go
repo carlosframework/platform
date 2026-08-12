@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -323,5 +324,100 @@ func TestAuthDefaultVerb(t *testing.T) {
 	}
 	if err := authDefault(&out, []string{"a", "b"}); err == nil {
 		t.Fatal("two positional args must be a usage error")
+	}
+}
+
+func TestConfigAccountWalk(t *testing.T) {
+	useTempCredentials(t)
+	home := os.Getenv("HOME")
+
+	// Nothing anywhere: no account default, no error.
+	if a, src, cons, err := configAccount(); err != nil || a != "" || src != "" || cons != "" {
+		t.Fatalf("bare configAccount = %q %q %q %v, want empty", a, src, cons, err)
+	}
+
+	// Only the global, and the file names no console: a pure account
+	// default, fileConsole empty.
+	globalPath := writeConfig(t, home, `{"account": "acme"}`)
+	a, src, cons, err := configAccount()
+	if err != nil || a != "acme" || src != globalPath || cons != "" {
+		t.Fatalf("global-only = %q %q %q %v", a, src, cons, err)
+	}
+
+	// A nearer file with only a console does not stop the ACCOUNT walk.
+	root := t.TempDir()
+	writeConfig(t, root, `{"console": "https://outer.example"}`)
+	nested := filepath.Join(root, "cmd", "deep")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(nested)
+	if a, _, _, err = configAccount(); err != nil || a != "acme" {
+		t.Fatalf("console-only level = %q %v, want the walk to continue to acme", a, err)
+	}
+
+	// The nearest account-bearing file wins and reports ITS console —
+	// normalized, because the pairing rule compares it to a session console.
+	nearest := writeConfig(t, nested, `{"console": "https://inner.example/", "account": "tools"}`)
+	a, src, cons, err = configAccount()
+	if err != nil || a != "tools" || src != nearest || cons != "https://inner.example" {
+		t.Fatalf("nearest = %q %q %q %v", a, src, cons, err)
+	}
+
+	// Malformed config mid-walk is an error, not a skip.
+	os.WriteFile(nearest, []byte(`not json`), 0o644)
+	if _, _, _, err = configAccount(); err == nil {
+		t.Fatal("malformed project config must be an error, not a skip")
+	}
+}
+
+func TestConfigRewritesPreserveUnknownFields(t *testing.T) {
+	useTempCredentials(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".carlos", "config")
+
+	// A fresh saveConfigAccount writes both keys.
+	if err := saveConfigAccount(path, "https://tito.example/", "acme", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil || cfg.Console != "https://tito.example" || cfg.Account != "acme" {
+		t.Fatalf("fresh save = %+v, %v", cfg, err)
+	}
+
+	// A file holding a key from the future keeps it across BOTH rewrites —
+	// the old drop-on-rewrite behavior made every new key lossy.
+	if err := os.WriteFile(path, []byte(`{"console":"https://tito.example","future_key":42}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveConfigAccount(path, "https://tito.example", "tools", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all map[string]any
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatal(err)
+	}
+	if all["future_key"] != float64(42) || all["account"] != "tools" {
+		t.Fatalf("saveConfigAccount dropped fields: %v", all)
+	}
+	if err := saveConfigFile(path, "https://other.example/", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(path)
+	all = map[string]any{}
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatal(err)
+	}
+	if all["future_key"] != float64(42) || all["account"] != "tools" || all["console"] != "https://other.example" {
+		t.Fatalf("saveConfigFile dropped fields: %v", all)
+	}
+
+	// The console is still validated on write, account or not.
+	if err := saveConfigAccount(path, "ftp://nope", "x", 0o755); err == nil {
+		t.Fatal("saving an invalid console must fail")
 	}
 }

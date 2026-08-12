@@ -247,6 +247,7 @@ func serve() {
 		SecretsPub:       secretsPub(),
 		AppsDomain:       appsDomain(),
 		RedirectHosts:    redirectHosts(),
+		DenyDomains:      denyDomains(),
 		StoreProvisioner: storeProvisioner,
 		StoreDeployment:  storeDeployment,
 		StoreOperators:   storeOperators(),
@@ -449,6 +450,25 @@ func redirectHosts() []string {
 	for _, h := range strings.Split(os.Getenv("CONSOLE_REDIRECT_HOSTS"), ",") {
 		if h = strings.TrimSpace(h); h != "" {
 			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and
+// everything under them, that `carlos domains attach` refuses (issue #151).
+// This is the operator's list of names the console cannot derive on its own:
+// the edge's reserved tunnel hostname, retired console origins, any other
+// platform-managed domain. The console's own origin host and
+// PLATFORM_APPS_DOMAIN are added by the door itself (deniedDomains,
+// internal/console/apidomains.go), so an unset variable is a legal — and
+// still safe — deployment. Blank entries are dropped: an empty string in the
+// list would be a deny entry no hostname could avoid matching.
+func denyDomains() []string {
+	var out []string
+	for _, d := range strings.Split(os.Getenv("CONSOLE_DENY_DOMAINS"), ",") {
+		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
+			out = append(out, d)
 		}
 	}
 	return out
