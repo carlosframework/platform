@@ -4,15 +4,33 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
 )
+
+// putStoreJSON marshals v and writes it straight to the fixture bucket at
+// key, create-only. Named distinctly from apiconfig_test.go's putJSON (an
+// HTTP PUT helper against the running server) — same package, so a same-
+// named bucket-level helper would collide with it.
+func putStoreJSON(t *testing.T, s release.Store, key string, v any) {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(context.Background(), key, raw, ""); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // fixtureAcct/fixtureApp are the account and app buildFixtures (view_test.go)
 // actually ships releases under: release.OpsAccount ("bab") owns both "kass"
@@ -254,5 +272,135 @@ func TestStoragePassDegradesOnStoreRecordReadError(t *testing.T) {
 	}
 	if app.StoreBytes != 0 {
 		t.Fatalf("app.StoreBytes = %d, want 0 when unswept", app.StoreBytes)
+	}
+}
+
+// TestStatementsPassGolden pins the canonical meter derivations end to end
+// off bucket objects alone — no live boxes needed. cpu avg 0.5 for 60
+// samples (60s apart) in one hour is 0.5 core-hours; mem avg 1e9 bytes over
+// the same 60 samples is 1 GB-hour and, from the same sample count,
+// 1 instance-hour. The route is unit-backed (Host=a.example.com, no
+// Route.Unit), so unitOwner must match it via activator.UnitName, exactly
+// the forward-construction OwnerAppMetrics uses.
+func TestStatementsPassGolden(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 6, 0, 0, 0, time.UTC)
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// One box, one day of metrics: unit carlos-app@a.example.com with
+	// cpu avg 0.5 for 60 samples in hour 09 (= 0.5 core-hours), mem avg
+	// 1e9 bytes (= 1 GB-hour, 1 instance-hour).
+	cpu, mem := 0.5, 1e9
+	roll := metrics.DayRollup{V: 1, Box: "box1", Date: "2026-08-10", Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {
+				"cpu":       {Avg: cpu, N: 60},
+				"mem_bytes": {Avg: mem, N: 60},
+			},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("box1", "2026-08-10"), roll)
+
+	// Edge day: 2 GB out, 4000 requests for the same route's account.
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", "2026-08-10"), usage.EdgeDay{
+		V: 1, Box: "box1", Date: "2026-08-10",
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+		}},
+	})
+
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _, err := fx.rel.Get(ctx, usage.StatementKey(fixtureAcct, "2026-08"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st usage.Statement
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	approxF := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 1e-9 {
+			t.Fatalf("%s = %v, want %v", name, got, want)
+		}
+	}
+	approxF("cpu", st.Meters[usage.MeterCPUCoreHours], 0.5)
+	approxF("mem", st.Meters[usage.MeterMemGBHours], 1.0)
+	approxF("instance_hours", st.Meters[usage.MeterInstanceHours], 1.0)
+	approxF("egress", st.Meters[usage.MeterEgressGB], 2.0)
+	approxF("requests", st.Meters[usage.MeterRequests1k], 4.0)
+	if st.DaysInMonth != 31 || st.CoveredDays < 1 {
+		t.Fatalf("coverage = %d/%d", st.CoveredDays, st.DaysInMonth)
+	}
+}
+
+// TestStatementsPassZeroUsageAccountListed: an account with a live route but
+// no metrics/edge/storage data this month still gets a statement — the
+// accounts page must be able to list every account, not just ones with
+// usage — and unitOwner falls a completely unmatched unit through to
+// release.OpsAccount rather than a bare "ops" literal.
+func TestStatementsPassZeroUsageAccountListed(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 6, 0, 0, 0, time.UTC)
+
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := fx.rel.Get(ctx, usage.StatementKey(release.OpsAccount, "2026-08"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st usage.Statement
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Account != release.OpsAccount {
+		t.Fatalf("st.Account = %q, want %q", st.Account, release.OpsAccount)
+	}
+	for meter, v := range st.Meters {
+		if v != 0 {
+			t.Fatalf("zero-usage statement has non-zero %s = %v", meter, v)
+		}
+	}
+}
+
+// TestUnitOwnerUnmatchedFallsToOpsAccount pins the correction over the
+// brief's literal text: the fallback is release.OpsAccount ("bab"), never
+// the bare string "ops".
+func TestUnitOwnerUnmatchedFallsToOpsAccount(t *testing.T) {
+	acct, app, ok := unitOwner(nil, "console.service")
+	if ok {
+		t.Fatalf("unitOwner matched an empty route list: acct=%q app=%q", acct, app)
+	}
+	if acct != release.OpsAccount {
+		t.Fatalf("unmatched unit acct = %q, want release.OpsAccount (%q)", acct, release.OpsAccount)
+	}
+	if app != "" {
+		t.Fatalf("unmatched unit app = %q, want empty", app)
+	}
+}
+
+// TestUnitOwnerMatchesStampedUnitColumn: a route with a non-empty Unit
+// column matches that exact unit name, independent of Host.
+func TestUnitOwnerMatchesStampedUnitColumn(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "bespoke.example.com", App: "bespoke", Unit: "carlos-bespoke.service"},
+	}
+	acct, app, ok := unitOwner(routes, "carlos-bespoke.service")
+	if !ok || app != "bespoke" || acct != release.OpsAccount {
+		t.Fatalf("unitOwner(stamped unit) = %q %q %v", acct, app, ok)
 	}
 }
