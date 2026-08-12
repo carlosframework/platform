@@ -76,3 +76,9 @@ variable "route53_zone_ids" {
     error_message = "route53_zone_ids entries must be bare hosted-zone ids (Z...), not /hostedzone/-prefixed paths or wildcards."
   }
 }
+
+variable "enable_auto_recovery" {
+  description = "Arm an EC2 auto-recovery alarm on the host (HA ladder rung 0)."
+  type        = bool
+  default     = true
+}
