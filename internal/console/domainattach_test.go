@@ -155,6 +155,8 @@ func TestAttachAliasWhenAppHasReadyRoute(t *testing.T) {
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
 	)
 	const host = "story.carlosframework.com"
+	ops := &opStore{Store: fx.rel}
+	fx.srv.cfg.Releases = ops
 	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
@@ -182,6 +184,14 @@ func TestAttachAliasWhenAppHasReadyRoute(t *testing.T) {
 	}
 	if len(keys) != 0 {
 		t.Errorf("records after an alias attach = %v, want none (the alias is derived box-side)", keys)
+	}
+	// The alias branch owes the same two side effects the first-route
+	// branch does: both doors get them from here, or neither does.
+	auditedOnce(t, fx, acct, "story", "domain-attach", host)
+	claimPut := ops.opIndex("put " + domainclaim.Key(host))
+	serial := ops.opIndex("put " + release.SerialKey)
+	if claimPut < 0 || serial < claimPut {
+		t.Errorf("ops %v: want the serial bumped after the claim it announces (claim=%d serial=%d)", ops.ops, claimPut, serial)
 	}
 }
 
@@ -362,6 +372,39 @@ func TestAttachUnreadableExistingRecordRefuses422(t *testing.T) {
 		t.Errorf("msg %q leaks identity — the member learns a record exists, nothing more", ref.Msg)
 	}
 	claimAbsent(t, fx, host)
+}
+
+// TestAttachInstanceRecordAtTheKeyIsNotAdopted is the narrow half of the
+// idempotent branch: an app with a custom manifest Domain can have `carlos
+// instances create` write an INSTANCE record at this very key. Treating one
+// of those as "an attach that already happened" would hand detach the
+// authority to retire a tenant instance this door never created.
+func TestAttachInstanceRecordAtTheKeyIsNotAdopted(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	// Kind "" is an instance record — what reconcile minted before Kind
+	// existed, and what the instance door writes today.
+	instance := provision.Record{
+		Schema: 1, Host: host, App: "story", Account: fx.sqid,
+		Slug: "story", Channel: "stable",
+	}
+	if err := provision.CreateRecord(context.Background(), fx.rel, instance); err != nil {
+		t.Fatal(err)
+	}
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 422 {
+		t.Fatalf("refusal = %+v, want 422 — an instance record is not an attach to adopt", ref)
+	}
+	claimAbsent(t, fx, host)
+	got, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "story", host)
+	if err != nil {
+		t.Fatalf("record: %v, want the instance record untouched", err)
+	}
+	if got.Kind != "" || got.Slug != "story" || got.Channel != "stable" {
+		t.Errorf("record = %+v, want the instance record exactly as it was", *got)
+	}
 }
 
 // TestAttachAmbiguousRecordFailureUnwindsBoth: a write that LANDS and then

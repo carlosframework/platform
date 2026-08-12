@@ -127,16 +127,17 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		// not the one this call would have written.
 		if errors.Is(err, release.ErrCASConflict) {
 			existing, gerr := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
-			if gerr == nil {
+			if gerr == nil && attachWrote(*existing) {
 				s.audit(acct, app, principal, "domain-attach", host+" (first route, "+existing.Channel+", record already present)")
 				s.bumpSerial(ctx)
 				return attachResult{Claim: claim, FirstRoute: true, Channel: existing.Channel}, nil
 			}
-			// Unreadable: malformed, or a body that lies about its identity.
-			// Not ours to delete and not safe to write over, so the claim
-			// goes back and the member is told what stands in the way — the
-			// fact of a record, and nothing about who wrote it.
-			log.Printf("console: attach %s: existing record unreadable: %v", host, gerr)
+			// Unreadable (malformed, or a body that lies about its
+			// identity) or written by a door other than this one. Not ours
+			// to delete and not safe to write over, so the claim goes back
+			// and the member is told what stands in the way — the fact of a
+			// record, and nothing about who wrote it.
+			log.Printf("console: attach %s: existing record is not this door's to adopt (read: %v)", host, gerr)
 			s.rollbackAttach(ctx, acct.Sqid, app, host, false)
 			return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 				"a route record already exists for this host — detach it or pick another hostname"}
@@ -313,6 +314,19 @@ func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, self
 	return "", &doorRefusal{http.StatusUnprocessableEntity,
 		"this app follows several channels (" + strings.Join(names, ", ") +
 			") — say which one this domain serves"}
+}
+
+// attachWrote reports whether rec is a record THIS door could have written:
+// the fixed shape of a first-route attach — kind static, no slug, and the
+// shared pool and unconstrained region (§3). It is the guard on the
+// idempotent conflict branch, and it is narrow on purpose. The record key
+// is host-scoped within an app, and an app with a custom manifest Domain
+// can have `carlos instances create` write an INSTANCE record at the very
+// same key; adopting one of those as "an attach that already happened"
+// would hand detach the authority to retire a tenant instance this door
+// never created. Anything that fails this test is left alone and refused.
+func attachWrote(rec provision.Record) bool {
+	return rec.Kind == "static" && rec.Slug == "" && rec.Region == "" && rec.Pool == ""
 }
 
 // bucketRefusal is the "this console cannot answer at all" check both verbs
