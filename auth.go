@@ -393,7 +393,15 @@ type consoleClient struct {
 }
 
 func newConsoleClient(base, token string) *consoleClient {
-	return &consoleClient{base: base, token: token, httpc: &http.Client{Timeout: 30 * time.Second}}
+	// Redirects are NEVER followed (#160): Go's default policy follows a
+	// cross-host GET with Authorization stripped (a mystery 401 from the
+	// new host) and surfaces unreplayable POSTs as raw 3xx — both wrong.
+	// Refusing uniformly lets every method see the 3xx + Location, which
+	// consoleMoved (apimode.go) turns into an explanation and an offer.
+	return &consoleClient{base: base, token: token, httpc: &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: neverFollow,
+	}}
 }
 
 // do runs one JSON round-trip. A non-200 comes back carrying the console's
@@ -423,6 +431,9 @@ func (c *consoleClient) do(ctx context.Context, method, path string, in, out any
 		return 0, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, offerConsoleMoved(merr)
+	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, err
@@ -496,18 +507,26 @@ func (c *consoleClient) doMultipart(ctx context.Context, path string, write func
 	}
 	// A client of its own — see shipHTTPClientTimeout above — never c.httpc,
 	// whose 30s absolute Timeout is sized for the JSON verbs, not a large
-	// upload.
-	client := &http.Client{Timeout: shipHTTPClientTimeout}
+	// upload. Same no-redirect rule as c.httpc, same reason.
+	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow}
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
 	}
 	return res.StatusCode, body, nil
+}
+
+// neverFollow is the one redirect policy every console client uses.
+func neverFollow(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 type startResponse struct {

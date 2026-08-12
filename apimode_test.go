@@ -3008,6 +3008,106 @@ func TestDefaultAccountConfigDefault(t *testing.T) {
 	}
 }
 
+func TestConsoleMovedDetection(t *testing.T) {
+	from := "https://dashboard.example"
+	// The real case: a permanent redirect to a new https origin.
+	if e := consoleMoved(from, 308, "https://console.example/api/cli/apps"); e == nil ||
+		e.To != "https://console.example" {
+		t.Fatalf("308 = %+v, want console.example", e)
+	}
+	want := "this console has moved: https://dashboard.example -> https://console.example — run: carlos auth login -console https://console.example"
+	if e := consoleMoved(from, 301, "https://console.example/"); e == nil || e.Error() != want {
+		t.Fatalf("moved error = %v\nwant %q", e, want)
+	}
+	// Everything that must NOT read as "moved".
+	for name, tc := range map[string]struct {
+		status   int
+		location string
+	}{
+		"non-redirect status":  {404, "https://console.example"},
+		"no location":          {308, ""},
+		"relative location":    {308, "/somewhere"},
+		"same origin":          {308, from + "/new-path"},
+		"http off-box target":  {308, "http://console.example"},
+		"garbage location":     {308, "::not a url::"},
+		"schemeless authority": {308, "console.example/x"},
+	} {
+		if e := consoleMoved(from, tc.status, tc.location); e != nil {
+			t.Errorf("%s = %+v, want nil", name, e)
+		}
+	}
+}
+
+func TestRedirectsAreNeverFollowed(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	// A "new" console that would answer if the client followed — its
+	// handler must never run.
+	followed := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed = true
+		w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(target.Close)
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target.URL+r.URL.Path)
+		w.WriteHeader(http.StatusPermanentRedirect)
+	}))
+	t.Cleanup(old.Close)
+
+	s := newTestSession(old.URL)
+	// GET (the case Go's default policy would have silently followed with
+	// Authorization stripped) and POST both surface the typed error.
+	_, _, err := s.getJSON(context.Background(), "/api/cli/apps")
+	if err == nil || !strings.Contains(err.Error(), "this console has moved: "+old.URL+" -> "+target.URL) {
+		t.Fatalf("GET through a redirect = %v", err)
+	}
+	_, _, err = s.postJSON(context.Background(), "/api/cli/apps/a/b/promote", map[string]string{})
+	if err == nil || !strings.Contains(err.Error(), "this console has moved") {
+		t.Fatalf("POST through a redirect = %v", err)
+	}
+	if followed {
+		t.Fatal("the client followed a redirect — Authorization would have crossed hosts")
+	}
+}
+
+func TestConsoleMovedOfferLogsInAndRepointsConfig(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t) // the console's NEW home — real device flow
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", fc.ts.URL+r.URL.Path)
+		w.WriteHeader(http.StatusPermanentRedirect)
+	}))
+	t.Cleanup(old.Close)
+	cfgPath := writeConfig(t, ".", `{"console": "`+old.URL+`", "account": "acme"}`)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("y\ny\n") // log in? yes. repoint config? yes.
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	s := newTestSession(old.URL)
+	_, _, err := s.getJSON(context.Background(), "/api/cli/apps")
+	if err == nil || !strings.Contains(err.Error(), "re-run your command") {
+		t.Fatalf("offer accepted = %v, want the re-run message", err)
+	}
+	// The device flow really ran against the new host…
+	f, ferr := loadCredentials()
+	if ferr != nil || f.find(fc.ts.URL) == nil {
+		t.Fatalf("no credential for the new console after the offer: %v", ferr)
+	}
+	// …and the config was repointed, keeping the account key.
+	cfg, cerr := loadConfig(cfgPath)
+	if cerr != nil || cfg.Console != fc.ts.URL || cfg.Account != "acme" {
+		t.Fatalf("config after repoint = %+v, %v; want new console + acme kept", cfg, cerr)
+	}
+	if !strings.Contains(out.String(), "this console has moved") {
+		t.Fatalf("the move must be explained:\n%s", out.String())
+	}
+}
+
 // resolveMode on a terminal offers to run the login it would otherwise
 // only name — and then the ORIGINAL command continues (#162).
 func TestResolveModeOffersLoginAndContinues(t *testing.T) {

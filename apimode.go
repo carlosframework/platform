@@ -119,6 +119,71 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 	}, nil
 }
 
+// consoleMovedError is a permanent-redirect answer from a console (#160):
+// the host this CLI was pointed at now lives somewhere else, and the
+// message carries the whole story — a script that hits it needs no oracle.
+type consoleMovedError struct{ From, To string }
+
+func (e *consoleMovedError) Error() string {
+	return fmt.Sprintf("this console has moved: %s -> %s — run: carlos auth login -console %s",
+		e.From, e.To, e.To)
+}
+
+// consoleMoved inspects one response for a console-shaped redirect. Only a
+// 3xx whose Location names an ABSOLUTE origin normalizeConsole would accept
+// (https, or http strictly on-box) and that differs from the one dialed
+// counts — a same-origin or path-level redirect stays a plain unexpected
+// status, and a Location the CLI would refuse to log in to is never
+// surfaced as a destination. The Location is trusted for DISPLAY AND
+// PROMPTING only: nothing follows it, and no credential exists until the
+// human confirms the device flow against it.
+func consoleMoved(from string, status int, location string) *consoleMovedError {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		return nil
+	}
+	u, err := url.Parse(location)
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return nil
+	}
+	origin, err := normalizeConsole(u.Scheme + "://" + u.Host)
+	if err != nil || origin == from {
+		return nil
+	}
+	return &consoleMovedError{From: from, To: origin}
+}
+
+// offerConsoleMoved is the terminal's version of consoleMovedError: explain
+// the move, offer the standard device flow against the new host, and — when
+// a .carlos/config names the old console — offer to repoint it (keeping
+// every other key, account included: the pair moves together). The verb
+// still ends nonzero: its request died against the old host mid-flight, and
+// "logged in — re-run your command" is the honest state.
+func offerConsoleMoved(e *consoleMovedError) error {
+	if !interactiveTerminal() {
+		return e
+	}
+	fmt.Fprintf(stdout, "this console has moved: %s -> %s\n", e.From, e.To)
+	if !promptYes(stdout, fmt.Sprintf("log in to %s now? [y/N] ", e.To)) {
+		return e
+	}
+	if err := authLogin(stdout, []string{"-console", e.To}); err != nil {
+		return err
+	}
+	if cfgConsole, src, err := configDefault(); err == nil && cfgConsole == e.From && src != "" {
+		if promptYes(stdout, fmt.Sprintf("update %s to point there too? [y/N] ", src)) {
+			if err := saveConfigFile(src, e.To, 0o755); err != nil {
+				warnf(stdout, "not updated (%s): %v", src, err)
+			} else {
+				mutedf(stdout, "updated: %s now names %s", src, e.To)
+			}
+		}
+	}
+	return fmt.Errorf("logged in to %s — re-run your command against it", e.To)
+}
+
 // errNoDeploymentTarget is resolveMode's "nothing configured at all"
 // refusal — a var so offerLogin can recognize it by identity rather than
 // by matching its wording.
@@ -482,6 +547,9 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
@@ -512,6 +580,9 @@ func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
@@ -1240,6 +1311,9 @@ func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []b
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
@@ -1401,6 +1475,9 @@ func (s *apiSession) deleteJSON(ctx context.Context, path string) (int, []byte, 
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
