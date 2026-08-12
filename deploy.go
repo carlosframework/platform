@@ -74,6 +74,9 @@ func runDeploy(args []string) {
 	if line := deployingLine(hosts, channel); line != "" {
 		fmt.Fprintln(stdout, line)
 	}
+	if staticDeploy && *hostFlag != "" {
+		attachUnclaimedHost(ctx, sess, acct, *app, *hostFlag, *kind, channel, recs)
+	}
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
@@ -126,6 +129,9 @@ func runDeploy(args []string) {
 		logsHint: fmt.Sprintf("carlos logs -app %s -account %s -stream platform", *app, acct.Seg),
 	}
 	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, diag); err != nil {
+		if staticDeploy && *hostFlag != "" && isConnectionClassFailure(err) {
+			failDeployDNSGuidance(ctx, sess, acct, *app, *hostFlag)
+		}
 		log.Fatalf("deploy: %v", err)
 	}
 }
@@ -260,6 +266,122 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 	sort.Strings(names)
 	return "", fmt.Errorf("this app has several channels and no instances to resolve one from — "+
 		"pass -channel to pick one: %s", strings.Join(names, ", "))
+}
+
+// attachUnclaimedHost auto-attaches -host before shipping, when this deploy
+// is targeting a fresh static host with no route of its own yet (self-serve
+// custom domains, #82/#151): the app's first deploy to a brand-new hostname
+// should not need a separate `carlos domains attach` first. recs is the
+// SAME instance list runDeploy already fetched for deployTargets — checked
+// again here rather than assumed empty, so this stays correct even if a
+// future caller ever reaches it with records present.
+//
+// domainList is read BEFORE any attach POST, and its answer is decisive: a
+// host this account already holds is refused with 409 "host unavailable"
+// (review binding note), so attaching a host domainList already names would
+// turn a repeated `carlos deploy` into a hard failure instead of the
+// idempotent no-op it has to be.
+func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord) {
+	domains, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		if domainsDoorMissing(err) {
+			// A console that predates the /domains door (Task 8 wires the
+			// real one; not every box has adopted it yet) — nothing to
+			// auto-attach through, so deploy proceeds exactly as it did
+			// before this feature existed rather than refusing outright.
+			return
+		}
+		log.Fatalf("deploy: list domains: %v", err)
+	}
+	if !domainNeedsAttach(host, recs, domains) {
+		return
+	}
+	// kind travels only when it is "static" — the one shape a first-route
+	// attach accepts (attachDomain, internal/console/domainattach.go); empty
+	// leaves the field out of the wire body entirely rather than sending a
+	// value the server would refuse.
+	attachKind := ""
+	if kind == "static" {
+		attachKind = kind
+	}
+	if _, err := sess.domainAttach(ctx, acct, app, host, attachKind, channel); err != nil {
+		log.Fatalf("deploy: attach %s: %v", host, err)
+	}
+	fmt.Fprintf(stdout, "%s %s (first route: static, channel %s)\n", colorFor(stdout).ok("attached"), host, channel)
+}
+
+// domainNeedsAttach reports whether host is a fresh target this deploy must
+// attach before shipping: present in NEITHER the app's instance records (an
+// existing instance already answers it) NOR its already-claimed domains (an
+// earlier deploy's attach, or a manual `carlos domains attach`). Either
+// match means false — a host this account already holds must never be
+// re-posted to attach (it is refused 409 "host unavailable"), which is what
+// keeps a repeated `carlos deploy` idempotent rather than erroring on its
+// own prior success.
+func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomain) bool {
+	for _, r := range recs {
+		if r.Host == host {
+			return false
+		}
+	}
+	for _, d := range domains {
+		if d.Host == host {
+			return false
+		}
+	}
+	return true
+}
+
+// domainsDoorMissing reports whether err is exactly the generic "not found"
+// notFoundErr() (apimode.go) constructs — the shape apiErrorFromBody gives
+// ANY 404 whose body carries no JSON "error" field, which is exactly what
+// an unregistered route (a console that predates the /domains door, Task 8)
+// answers. By the time attachUnclaimedHost calls domainList, runDeploy has
+// already listed this exact account+app's instances successfully — so
+// "unknown account/app" is already ruled out, and a domainList 404 here can
+// only mean the door itself does not exist yet. Exact string match, not a
+// sentinel error, for the same reason noCredentialsMsg (apimode.go) is:
+// notFoundErr's text carries no interpolated value, so every instance of it
+// is byte-identical.
+func domainsDoorMissing(err error) bool {
+	return err != nil && err.Error() == notFoundErr().Error()
+}
+
+// isConnectionClassFailure reports whether a watchVersion timeout's error
+// text names a target that never even answered — the "unreachable: ..."
+// diag watchVersion emits when http.Client.Get itself failed (DNS
+// resolution, connection refused, TLS handshake: every shape a domain whose
+// DNS is not yet pointing here produces), as opposed to a reachable origin
+// that simply isn't serving the right version yet. watchVersion reports one
+// combined string, not a structured per-host reason, so a substring check is
+// what there is to go on here — precise enough because deploy only ever
+// reaches this with -host naming the single target that timed out.
+func isConnectionClassFailure(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unreachable:")
+}
+
+// failDeployDNSGuidance turns a connection-class watch timeout into the
+// honest report the spec asks for: the deploy itself already succeeded
+// (shipped and promoted), so the exit text says what's still missing — DNS
+// — and how to fix it, never "deploy failed". It still exits nonzero
+// (log.Fatalf, same as every other refusal in this file): the URL does not
+// yet serve the release, and this must never read as success. Falls through
+// silently (letting the caller's own generic watch-error message stand) when
+// domainList itself cannot be read, or names no entry for this host — a
+// guessed-at guidance line this call cannot confirm would be worse than the
+// plain timeout report already in hand.
+func failDeployDNSGuidance(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
+	domains, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		return
+	}
+	for _, d := range domains {
+		if d.Host == host {
+			log.Fatalf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
+				"Watch with 'carlos domains -app %s'; re-run this deploy any time — the shipped release is already promoted.",
+				host, d.Guidance, app)
+		}
+	}
 }
 
 // requireDeployAPISession resolves signed-in mode for deploy, refusing

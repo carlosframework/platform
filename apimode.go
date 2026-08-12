@@ -1381,6 +1381,72 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 	return nil
 }
 
+// apiDomain is one custom domain attached to an app, as the console's
+// domains door answers it (Task 8; wire contract agreed with #151). Route
+// names what the domain currently serves ("" for a fresh first-route
+// attach whose record has not yet materialized); DNS is the console's last
+// checked pointing verdict — "pointing" | "elsewhere" | "" (not yet
+// checked), the same vocabulary registry.Route.DNSStatus already carries
+// (internal/registry/registry.go). Guidance is the point-your-DNS-here
+// text (internal/console/overview.go's own field), present only while DNS
+// is not "pointing".
+type apiDomain struct {
+	Host     string `json:"host"`
+	Route    string `json:"route,omitempty"`
+	DNS      string `json:"dns,omitempty"`
+	Guidance string `json:"guidance,omitempty"`
+}
+
+// domainList reads every custom domain attached to app — GET .../domains.
+// Wrapped in a "domains" envelope (matching instanceList's own wrapped
+// shape) rather than a bare array, so a later additive field can join it
+// the same way instanceList's total/truncated did.
+func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]apiDomain, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Domains []apiDomain `json:"domains"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("domains list: unreadable response: %w", err)
+	}
+	return res.Domains, nil
+}
+
+// domainAttach asks the console to attach host to app — POST
+// .../domains/{host} with {"kind","channel"} (both optional; empty strings
+// are omitted, leaving inference to the server exactly as an operator's own
+// `carlos domains attach` with no flags would). 201 is the only success
+// status. A host this caller (or another account) already holds answers
+// 409 with a body containing "host unavailable" — deploy's own caller MUST
+// consult domainList first and only reach this call for a host absent from
+// it, since a re-attach of an already-held host is refused, not a no-op.
+// Both that 409 and a 422 shape refusal decode through apiErrorFromBody and
+// surface verbatim — the console's own diagnosis, never a CLI rewrite.
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, kind, channel string) (apiDomain, error) {
+	in := struct {
+		Kind    string `json:"kind,omitempty"`
+		Channel string `json:"channel,omitempty"`
+	}{kind, channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiDomain{}, err
+	}
+	if status != http.StatusCreated {
+		return apiDomain{}, apiErrorFromBody(status, body)
+	}
+	var out apiDomain
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiDomain{}, fmt.Errorf("domain attach: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout
