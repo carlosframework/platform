@@ -642,7 +642,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		wds, err := e.reg.ListWildcardDomains()
 		if err != nil {
 			mu.Lock()
-			out := lastGood
+			out := append([]string(nil), lastGood...)
 			mu.Unlock()
 			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
 			return out

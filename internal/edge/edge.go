@@ -1035,6 +1035,44 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "unknown host", http.StatusNotFound)
 }
 
+// httpFallbackHandler is the non-ACME :80 handler passed to
+// autocert.Manager.HTTPHandler (RunWithActivatorReady): known hosts get the
+// classic redirect to https (GET/HEAD only, 302); unknown hosts go to the
+// fallback URL instead of a redirect into a doomed TLS handshake (no cert
+// will ever exist for them).
+//
+// This gate uses lookupUpstream, NOT Allowed: "does something answer this
+// host on 443?" is a ROUTING question (lookupUpstream's job, including its
+// one-label wildcard-alias fallback), not an issuance question (Allowed's
+// job, deliberately exact-only — see its own doc comment). A wildcard-alias
+// host like paul.woodstar.app resolves fine on 443 via the wildcard cert, so
+// plain http:// must redirect it rather than 404. This is safe to widen past
+// Allowed's exact match because a redirect grants nothing: it's a 302 to the
+// SAME host on 443, never a new ACME order — the attacker-supplied-label
+// hazard that keeps Allowed narrow does not apply here.
+//
+// The ACME HTTP-01 challenge path is untouched by this: m.HTTPHandler (the
+// caller) checks the /.well-known/acme-challenge/ prefix — and runs its OWN
+// hostPolicy, which IS Allowed — before ever falling through to this
+// handler, so a challenge request never reaches lookupUpstream at all.
+func (e *Edge) httpFallbackHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if _, ok := e.lookupUpstream(host); !ok {
+			e.unknownHost(w, r)
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			http.Error(w, "Use HTTPS", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
+	})
+}
+
 // Watch polls the registry for writes from other processes (`carlos add`
 // etc., without needing rights to signal us) every 2s and reloads on change.
 // It polls a cheap fingerprint of the routes table rather than PRAGMA
@@ -1409,24 +1447,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
 	}
 
-	// The non-ACME :80 handler. Known hosts get the classic redirect to https
-	// (GET/HEAD only, 302); unknown hosts go to the fallback URL instead of a
-	// redirect into a doomed TLS handshake (no cert will ever exist for them).
-	httpFallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if !e.Allowed(host) {
-			e.unknownHost(w, r)
-			return
-		}
-		if r.Method != "GET" && r.Method != "HEAD" {
-			http.Error(w, "Use HTTPS", http.StatusBadRequest)
-			return
-		}
-		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
-	})
+	// The non-ACME :80 handler. See httpFallbackHandler's doc comment for the
+	// Allowed-vs-lookupUpstream split.
+	httpFallback := e.httpFallbackHandler()
 
 	// ReadHeaderTimeout guards the public front door against Slowloris-style
 	// slow-header connection exhaustion. No ReadTimeout/WriteTimeout — those

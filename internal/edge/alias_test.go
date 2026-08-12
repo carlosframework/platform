@@ -432,3 +432,54 @@ func TestHostPolicyExcludesWildcardFallback(t *testing.T) {
 		t.Fatalf("Allowed(random.woodstar.app) = true, want false — still no exact row for it")
 	}
 }
+
+// TestHTTPFallbackRedirectsWildcardAlias is the round-2 review fix: the :80
+// handler (httpFallbackHandler) is a THIRD Allowed() consumer the first fix
+// pass missed. It answers a routing question ("does something serve this
+// host on 443?"), not an issuance question, so it must use lookupUpstream —
+// any host that routes via the *.woodstar.app catch-all (paul.woodstar.app,
+// random.woodstar.app, any label) gets the classic 302 to https, even though
+// none of them has its own exact row and Allowed() (HostPolicy) refuses all
+// of them. A host that doesn't route at all still gets unknownHost (404 with
+// no fallback URL configured).
+func TestHTTPFallbackRedirectsWildcardAlias(t *testing.T) {
+	backend, _ := hostEchoBackend(t, "primary")
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "woodstar-relay.bab.oncarlos.com", Kind: "service",
+		Addr: backend.Listener.Addr().String(), Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	upsertAlias(t, reg, "*.woodstar.app", "woodstar-relay.bab.oncarlos.com")
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := e.httpFallbackHandler()
+
+	for _, host := range []string{"paul.woodstar.app", "random.woodstar.app"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s: status = %d, want 302 — it routes via the *.woodstar.app catch-all even with no exact row", host, rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "https://"+host+"/" {
+			t.Fatalf("%s: Location = %q, want https://%s/", host, loc, host)
+		}
+	}
+
+	// A host that doesn't route at all (no exact route, no matching
+	// wildcard alias) still hits unknownHost — no fallback URL configured
+	// here, so a plain 404.
+	req := httptest.NewRequest(http.MethodGet, "http://nowhere.example.com/", nil)
+	req.Host = "nowhere.example.com"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("nowhere.example.com: status = %d, want 404 (unknownHost, no fallback URL)", rec.Code)
+	}
+}
