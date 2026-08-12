@@ -67,7 +67,7 @@ func runLogs(args []string) {
 	n := fs.Int("n", 0, "at most this many lines (default 1000, max 5000)")
 	follow := fs.Bool("f", false, "follow: poll for new lines until interrupted")
 	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, logsUsage) }
 	fs.Parse(args)
@@ -92,7 +92,7 @@ func runLogs(args []string) {
 	}
 
 	sess := requireAPISession("logs", *consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	ctx := context.Background()
 	res, err := sess.logsGet(ctx, acct, *app, q)
 	if err != nil {

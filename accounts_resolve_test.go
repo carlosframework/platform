@@ -9,6 +9,18 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// The load-bearing invariant behind the account-default branch (#157): the
+// flag default flipped from "ops" to "" for every dual-mode verb, and
+// direct mode survives ONLY because resolveAccount reads "" as ops — with
+// no registry involved, since CI and fresh boxes have none.
+func TestResolveAccountEmptyMeansOps(t *testing.T) {
+	for _, want := range []string{"", "ops", "  ops  ", "  "} {
+		if got := resolveAccount("/nonexistent/registry.db", want, ""); got != release.OpsAccount {
+			t.Errorf("resolveAccount(%q) = %q, want %q", want, got, release.OpsAccount)
+		}
+	}
+}
+
 func TestPickAccount(t *testing.T) {
 	accts := []registry.Account{
 		{ID: 1, Sqid: "bab", Name: "ops"},

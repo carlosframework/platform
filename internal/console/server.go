@@ -10,25 +10,32 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/usage"
 )
 
 //go:embed templates/*.html
@@ -152,6 +159,217 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// parse yields "", which the template's own {{if}} already handles as
 	// "not placed" — the same reading appPlacement itself takes.
 	"fleetName": func(target string) string { f, _ := registry.FleetPlacement(target); return f },
+
+	// ---- /fleet/economics (Task 13): server-side arithmetic mirroring
+	// internal/economics/compute.go, so the page's initial render needs no
+	// JS to show real numbers — see economics.html's inline script for the
+	// live-recompute twin of every function below (same names, JS-cased).
+
+	// usd renders a signed dollar figure — negative (a box or account
+	// running at a loss under the active scenario) as "-$N.NN", never a
+	// bare minus glued to the sign the reader expects at the front.
+	"usd": func(v float64) string {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "—"
+		}
+		if v < 0 {
+			return fmt.Sprintf("-$%.2f", -v)
+		}
+		return fmt.Sprintf("$%.2f", v)
+	},
+	// pctf is pct (above) for a plain, never-nil float64 — margin and
+	// utilization fractions (economics.AccountEconomics.MarginFrac,
+	// BoxEconomics.Utilization) are always populated, never a *float64
+	// "no reading yet" case pct exists to dash out.
+	"pctf": func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) },
+	// marginMultiple renders cost-plus's margin knob the way an operator
+	// thinks about markup, not the accounting fraction it's stored as:
+	// multiple = 1/(1-margin), so the default 0.8 reads "5.0× cost" per the
+	// brief. Out of Validate's legal [0,1) range is "—", never a divide by
+	// zero or a negative multiple.
+	"marginMultiple": func(margin float64) string {
+		if margin < 0 || margin >= 1 {
+			return "—"
+		}
+		return fmt.Sprintf("%.1f×", 1/(1-margin))
+	},
+	"add": func(vs ...float64) float64 {
+		var sum float64
+		for _, v := range vs {
+			sum += v
+		}
+		return sum
+	},
+	"sub": func(a, b float64) float64 { return a - b },
+	"mul": func(a, b float64) float64 { return a * b },
+	// project is economics.Project (compute.go), exposed so the headline
+	// tiles' month-to-date figures can carry a "projected for the month"
+	// second line — the spec's "month-to-date with projection" promise. Only
+	// ever called from economics.html's tiles when Period=="mtd" and
+	// CoveredDays>0; the JS twin (economics.html's econ_maths_js define) is
+	// the exact transliteration a knob change re-runs.
+	"project": func(mtd float64, coveredDays, periodDays int) float64 {
+		return economics.Project(mtd, coveredDays, periodDays)
+	},
+	// marginOf is economics.PriceAccount's margin formula
+	// ((revenue-cost)/revenue, 0 when revenue is 0), applied to the
+	// dashboard's period TOTALS rather than one account — the "achieved
+	// margin" headline tile.
+	"marginOf": func(revenue, cost float64) float64 {
+		if revenue <= 0 {
+			return 0
+		}
+		return (revenue - cost) / revenue
+	},
+	// sumAcctCost/sumAcctRevenue/sumBoxIdle fold EconomicsView.Accounts /
+	// .Boxes into the headline tiles' period totals: total cost is every
+	// account's allocated+metered cost, PLUS every box's unallocated idle
+	// headroom (never smeared across tenants — economics.AllocateBox's own
+	// doc comment), PLUS fixed overheads (overheadUSD below); total revenue
+	// is simply the sum of what every account would owe.
+	"sumAcctCost": func(accts []economics.AccountEconomics) float64 {
+		var sum float64
+		for _, a := range accts {
+			sum += a.CostUSD
+		}
+		return sum
+	},
+	"sumAcctRevenue": func(accts []economics.AccountEconomics) float64 {
+		var sum float64
+		for _, a := range accts {
+			sum += a.RevenueUSD
+		}
+		return sum
+	},
+	"sumBoxIdle": func(boxes []BoxEconomics) float64 {
+		var sum float64
+		for _, b := range boxes {
+			sum += b.IdleUSD
+		}
+		return sum
+	},
+	// overheadUSD prorates the rate card's fixed monthly LineItems
+	// (domains, DNS, ...) over the period being viewed, by the same
+	// hours-over-HoursPerMonth proration economics.AllocateBox uses for a
+	// box's EBS line — periodDays rather than CoveredDays, deliberately:
+	// overhead is a standing monthly bill that runs whether or not usage
+	// was fully sampled, so it prorates by calendar days in the period, not
+	// by how much of it the sweep actually covered.
+	"overheadUSD": func(sc economics.Scenario, periodDays int) float64 {
+		var monthly float64
+		for _, li := range sc.RateCard.Overheads {
+			monthly += li.USDMonth
+		}
+		return monthly * float64(periodDays) * 24 / economics.HoursPerMonth
+	},
+	// sumMeter totals one named meter (usage.Meter* — "egress_gb",
+	// "requests_1k", "storage_gb_month", ...) across every account in
+	// EconomicsView.Meters, for the model-side breakdown's S3/egress lines.
+	"sumMeter": func(meters map[string]map[string]float64, meter string) float64 {
+		var sum float64
+		for _, mm := range meters {
+			sum += mm[meter]
+		}
+		return sum
+	},
+	// sumBoxesEC2/sumBoxesEBS split each box's total cost (BoxEconomics
+	// carries the sum, not the two components) back into the rate card's
+	// two box-cost lines for the model-side breakdown, using the same
+	// box-then-default spec lookup economics.AllocateBox performs.
+	"sumBoxesEC2": func(boxes []BoxEconomics, rc economics.RateCard) float64 {
+		var sum float64
+		for _, b := range boxes {
+			spec, ok := rc.Boxes[b.Box]
+			if !ok {
+				spec = rc.Boxes[""]
+			}
+			sum += spec.HourUSD * b.Hours
+		}
+		return sum
+	},
+	"sumBoxesEBS": func(boxes []BoxEconomics, rc economics.RateCard) float64 {
+		var sum float64
+		for _, b := range boxes {
+			spec, ok := rc.Boxes[b.Box]
+			if !ok {
+				spec = rc.Boxes[""]
+			}
+			sum += spec.EBSGB * rc.EBSGBMonthUSD * (b.Hours / economics.HoursPerMonth)
+		}
+		return sum
+	},
+	// periodMonth/billForMonth resolve which of EconomicsView.Bills (this
+	// month + last, always both if present regardless of period —
+	// loadRecentBills's doc comment) corresponds to the period on screen,
+	// so the breakdown reconciles against the RIGHT bill: "last" looks at
+	// last calendar month's, "mtd"/"7d" both look at this one.
+	"periodMonth": func(period string) string {
+		now := time.Now().UTC()
+		if period == "last" {
+			firstOfThisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			return usage.MonthOf(firstOfThisMonth.AddDate(0, -1, 0))
+		}
+		return usage.MonthOf(now)
+	},
+	"billForMonth": func(bills []economics.Bill, month string) *economics.Bill {
+		for i := range bills {
+			if bills[i].Month == month {
+				return &bills[i]
+			}
+		}
+		return nil
+	},
+	// billServiceChecked is the "counts as CARLOS" default rule, ONE place
+	// for both the checkbox render and the delta sum below: an EMPTY
+	// Scenario.BillServices counts every service (an old scenario, or one
+	// nobody has ever unchecked anything on), a NON-empty one counts only
+	// what's named. The inline JS mirrors this exact rule (billServiceChecked)
+	// when a knob or checkbox changes.
+	"billServiceChecked": func(billServices []string, service string) bool {
+		if len(billServices) == 0 {
+			return true
+		}
+		for _, s := range billServices {
+			if s == service {
+				return true
+			}
+		}
+		return false
+	},
+	// sumBillServicesChecked totals a bill's Services map, restricted to the
+	// ones billServiceChecked keeps — the breakdown's bill-side total.
+	"sumBillServicesChecked": func(services map[string]float64, billServices []string) float64 {
+		var sum float64
+		for name, v := range services {
+			if len(billServices) == 0 {
+				sum += v
+				continue
+			}
+			for _, s := range billServices {
+				if s == name {
+					sum += v
+					break
+				}
+			}
+		}
+		return sum
+	},
+	// scenarioJSON marshals one economics.Scenario for the save-scenario
+	// form's hidden field — the value the door at /fleet/economics/scenarios
+	// parses back (handleEconomicsScenarioSave). html/template still
+	// attribute-escapes this like any other string substitution; that's
+	// correct and wanted here (a form value), unlike DataJSON's <script>
+	// embed which needs the OPPOSITE (unescaped) treatment — see
+	// economicsPayload's doc comment for why that one stays a raw
+	// template.JS.
+	"scenarioJSON": func(sc economics.Scenario) (string, error) {
+		raw, err := json.Marshal(sc)
+		return string(raw), err
+	},
+	// econPeriodURL: /fleet/economics/accounts's period-switch nav
+	// (economics_accounts.html) — see econlistquery.go's doc comment on the
+	// func itself for why it preserves Q/Pos but drops Cursor.
+	"econPeriodURL": econPeriodURL,
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -210,6 +428,15 @@ type Config struct {
 	// host-agnostic, and POSTs through an unexpected redirect are how
 	// clients break) simply aren't listed.
 	RedirectHosts []string
+	// DenyDomains are hostnames (and every host under them) the /domains
+	// door refuses to attach — CONSOLE_DENY_DOMAINS, comma-separated. The
+	// deployment's own names, in other words: the edge's reserved tunnel
+	// hostname, retired console origins, anything platform-managed that is
+	// not already derivable from this config. The two the console DOES
+	// derive itself — Origin's hostname and AppsDomain — are added by
+	// deniedDomains() (apidomains.go), so a deployment cannot forget them.
+	// Empty is legal and means "only the derived two".
+	DenyDomains []string
 	// StoreProvisioner is the backend the object-storage doors provision
 	// through (issue #55), built at boot from CARLOS_STORE_BACKEND. nil is an
 	// ordinary deployment shape, not a broken one: members may still DECLARE
@@ -239,6 +466,16 @@ type Config struct {
 	// behind the typed bucket name and a passkey — it spends no money and
 	// destroys only that account's own data.
 	StoreOperators []string
+	// DelegationZone is CARLOS_ACME_DELEGATION_ZONE — this deployment's own
+	// zone that a wildcard-enabled claim's _acme-challenge CNAME must
+	// delegate to (the edge's newWildcardFromEnv reads the same variable for
+	// the same reason: claim-derived-wildcards spec §4). Deliberately
+	// independent of AppsDomain — #167's blind spot was conflating the two.
+	// "" is a legal deployment: wildcard enable then refuses every request
+	// with "deployment has no delegation zone configured" rather than
+	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
+	// construction, same as RedirectHosts is normalized into `redirects`.
+	DelegationZone string
 }
 
 // Server is the console's http.Handler.
@@ -268,6 +505,28 @@ type Server struct {
 	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
 	// chunks per request.
 	metricsCache metricsCache
+	// economicsCache holds LoadEconomics's last successful sweep per period
+	// ("mtd", "last", "7d" — economicsview.go). Same shape as metricsCache,
+	// keyed by period so a cold sweep for one period never blocks a caller
+	// asking for another.
+	economicsCache economicsCache
+	// storeSizer is the storage pass's test seam for sizing a provisioned
+	// tenant object store: nil means "use the real S3 sizer"
+	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
+	// sweep can be proven to degrade ("unswept") without live AWS.
+	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
+	// ceCosts is billPass's test/fake seam for Cost Explorer (cepull.go,
+	// economicspass.go): nil means "use the real, lazily-built CE client"
+	// (s.realCECosts); tests inject a fake so a pull can be proven to
+	// succeed, or to degrade quietly, without live AWS billing IAM.
+	ceCosts func(ctx context.Context, start, end time.Time) (map[string]float64, error)
+	// ceClientOnce/ceClient/ceWarnOnce/ceDisabled cache s.realCECosts'
+	// Cost Explorer client and its process-lifetime disabled state — see
+	// cepull.go's doc comment for why a mutex isn't needed here.
+	ceClientOnce sync.Once
+	ceClient     *costexplorer.Client
+	ceWarnOnce   sync.Once
+	ceDisabled   bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing
@@ -284,6 +543,35 @@ type Server struct {
 	// cliNotified: without this a test racing to fill shipSem would have no
 	// way to know the earlier requests actually hold it yet.
 	shipStarted chan struct{}
+	// delegationZone and lookupCNAME are the wildcard-capability door's two
+	// seams (apidomains.go). delegationZone is cfg.DelegationZone, shape-
+	// validated and normalized once here (normalizeDelegationZone);
+	// lookupCNAME takes the request's own ctx — the same ctx-first idiom
+	// internal/edge/wildcard.go already uses for its DNS lookups — and
+	// defaults to net.DefaultResolver.LookupCNAME. Tests stub it directly on
+	// a constructed Server, the same way they override fx.srv.cfg.DenyDomains
+	// post-construction.
+	delegationZone string
+	lookupCNAME    func(ctx context.Context, host string) (string, error)
+}
+
+// normalizeDelegationZone lowercases, trims, and shape-validates raw (from
+// CARLOS_ACME_DELEGATION_ZONE): a value that isn't a legal hostname degrades
+// to "" — delegation off — rather than being handed to lookupCNAME verbatim
+// or failing boot. Mirrors the edge's own validation of the same variable
+// (internal/edge/wildcard.go's newWildcardFromEnv), so a zone the edge would
+// refuse never gets ACCEPTED here only to make every wildcard-enable request
+// dial a garbage DNS query. "" already has a well-defined, honest answer —
+// every enable request refuses with "deployment has no delegation zone
+// configured" — so a badly-typed zone gets exactly that, not a crash or a
+// distinguishable error.
+func normalizeDelegationZone(raw string) string {
+	zone := strings.ToLower(strings.TrimSpace(raw))
+	if zone != "" && !provision.ValidHostShape(zone) {
+		log.Printf("console: CARLOS_ACME_DELEGATION_ZONE %q is not a valid domain — delegation off, wildcard-enable requests refuse with \"no delegation zone configured\" until it's fixed", raw)
+		return ""
+	}
+	return zone
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -336,7 +624,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
 		// goroutines and buffers without bound.
-		shipSem: make(chan struct{}, 2),
+		shipSem:        make(chan struct{}, 2),
+		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
+		lookupCNAME:    net.DefaultResolver.LookupCNAME,
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
@@ -354,6 +644,22 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
+	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
+	// Per-account table (Task 14): same gate, its own search/filter/cursor
+	// controls (econlistquery.go) over the same LoadEconomics rows.
+	s.mux.HandleFunc("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
+	// Unit economics (Task 12): scenario/bill writes, operator-only, same
+	// gate shape as handleFleet above. GET /fleet/economics is handled
+	// above by handleEconomics (Task 13). Registered WITHOUT a method
+	// prefix, deliberately: a
+	// "POST /path" pattern answers a GET with 405 + Allow, which leaks that
+	// the route exists to someone who merely guessed the URL — the exact
+	// probe handleFleet's 404-to-everyone gate exists to prevent. Each
+	// handler below checks r.Method itself, before anything else, so a
+	// wrong-method request is byte-identical to an unknown route.
+	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
+	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
+	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
@@ -575,6 +881,22 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// /fleet/economics: the operator unit-economics dashboard (Task 13),
+	// from LoadEconomics (economicsview.go). nil only on a rendering path
+	// this handler never takes (handleEconomics always loads one before
+	// rendering) — every field on it is itself nil-safe, matching Metrics
+	// above.
+	Economics *EconomicsView
+
+	// /fleet/economics/accounts: the per-account table (Task 14) —
+	// EconAccounts is the computed page (rows, counts, links, pager),
+	// EconQuery is the parsed request so the search box and filter links
+	// re-render what the viewer asked for. Economics (above) is ALSO set on
+	// this page: the template embeds the same econ-data payload so the
+	// shared knob drawer recomputes this page's rows too.
+	EconAccounts econAccountsPage
+	EconQuery    econAccountQuery
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
@@ -1406,6 +1728,88 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, http.StatusOK, "metrics", page{Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts})
+}
+
+// handleEconomics serves the operator unit-economics dashboard (Task 13) —
+// handleFleetMetrics's shape verbatim: same gate (session -> IsOperator ->
+// bare http.NotFound, so a non-operator's probe is byte-identical to a
+// missing route), same read-only LoadEconomics call keyed off the period
+// query param, same render-and-done body. Flash is threaded through because
+// this page is also where the scenario-save and bill-save POST doors
+// (economicspass.go's handleEconomicsScenarioSave/handleEconomicsBillSave)
+// redirect back to.
+func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
+	if err != nil {
+		log.Printf("console: economics: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
+		return
+	}
+	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	s.render(w, http.StatusOK, "economics", p)
+}
+
+// handleEconomicsAccounts serves the per-account economics table (Task 14)
+// — handleEconomics's gate and LoadEconomics call verbatim, joined with
+// econlistquery.go's search/free-tier-position/cursor controls. view.Accounts
+// (priced, CostUSD-desc from buildEconomicsView) and view.Meters (raw
+// per-account readings, same account keys) are joined into econAccountRow
+// here; pageEconAccounts re-sorts by account name for a stable cursor order,
+// per its own doc comment.
+func (s *Server) handleEconomicsAccounts(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics accounts: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
+	if err != nil {
+		log.Printf("console: economics accounts: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
+		return
+	}
+	rows := make([]econAccountRow, 0, len(view.Accounts))
+	for _, ae := range view.Accounts {
+		rows = append(rows, econAccountRow{Account: ae.Account, Meters: view.Meters[ae.Account], Econ: ae})
+	}
+	q := parseEconAccountQuery(r.URL.Query())
+	// Period is the NORMALIZED value LoadEconomics actually priced rows
+	// under (view.Period), not the raw query param — every link this page
+	// builds (search form, pos chips, cursor pager, period nav) must carry
+	// the period that produced what's on screen, or "Next 50" on a non-mtd
+	// period would resume a cursor computed against a different period's
+	// row order. See econAccountQuery.Period's doc comment.
+	q.Period = view.Period
+	pg := pageEconAccounts(rows, q, econAccountPageSize)
+	p := page{Title: "Fleet economics: accounts", Address: addr, CSRF: raw, Economics: view, EconAccounts: pg, EconQuery: q}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	s.render(w, http.StatusOK, "economics_accounts", p)
 }
 
 // ---- app pages --------------------------------------------------------------

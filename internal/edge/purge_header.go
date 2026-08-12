@@ -2,7 +2,6 @@ package edge
 
 import (
 	"fmt"
-	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -525,17 +524,7 @@ func (e *Edge) applyPurgeTargets(host, joined string) {
 // table, never from the header, so the map is bounded by the number of routes
 // on the box and cannot be grown by a remote party.
 func (e *Edge) logPurgeIssue(kind, host, msg string) {
-	e.purgeLogMu.Lock()
-	if e.purgeLogN == nil {
-		e.purgeLogN = make(map[string]int)
-	}
-	key := kind + " " + host
-	e.purgeLogN[key]++
-	n := e.purgeLogN[key]
-	e.purgeLogMu.Unlock()
-	if n == 1 || n%300 == 0 {
-		log.Printf("edge: %s (occurrence #%d)", msg, n)
-	}
+	e.logThrottled("purge "+kind+" "+host, msg)
 }
 
 // purgeTargetKey turns one declared target into the cache-key components it

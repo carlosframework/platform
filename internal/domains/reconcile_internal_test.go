@@ -1,6 +1,6 @@
 package domains
 
-// Internal-package tests for wildcardParent/hostCertExpiry: reconcile_test.go
+// Internal-package tests for hostCertExpiry: reconcile_test.go
 // is package domains_test and cannot reach these unexported helpers, so this
 // file follows slugname_test.go's existing convention of a same-package test
 // file living alongside it.
@@ -58,24 +58,6 @@ func writeWildcardPEM(t *testing.T, path, name string, notAfter time.Time) {
 	}
 }
 
-func TestWildcardParent(t *testing.T) {
-	cases := []struct {
-		host, appsDomain, want string
-	}{
-		{"kass.abs.oncarlos.com", "oncarlos.com", "abs.oncarlos.com"},
-		{"canary.kass.abs.oncarlos.com", "oncarlos.com", ""}, // canary depth: not covered
-		{"abs.oncarlos.com", "oncarlos.com", ""},             // apex of a parent
-		{"custom.example.com", "oncarlos.com", ""},           // foreign domain
-		{"kass.abs.oncarlos.com", "", ""},                    // no apps domain configured
-		{"Kass.ABS.oncarlos.com", "oncarlos.com", "abs.oncarlos.com"},
-	}
-	for _, c := range cases {
-		if got := wildcardParent(c.host, c.appsDomain); got != c.want {
-			t.Errorf("wildcardParent(%q, %q) = %q, want %q", c.host, c.appsDomain, got, c.want)
-		}
-	}
-}
-
 // A wildcard-covered host has no per-host acme cache entry — its expiry must
 // come from the covering wildcard-<parent>.pem instead of reporting 0
 // (certless) forever.
@@ -112,6 +94,19 @@ func TestCertExpiryWildcardFallback(t *testing.T) {
 	// Nothing at all → 0, unknown, never a guess.
 	if got := hostCertExpiry(dir, "kass.zzz.oncarlos.com", "oncarlos.com"); got != 0 {
 		t.Fatalf("hostCertExpiry with no files = %d, want 0", got)
+	}
+
+	// A host under a NON-apps-domain wildcard parent (static go.tito.io /
+	// delegated woodstar.app): the fallback must strip one label and try
+	// the parent's wildcard PEM, not require the apps-domain shape.
+	delegatedNotAfter := time.Now().Add(60 * 24 * time.Hour).Truncate(time.Second)
+	writeWildcardPEM(t, filepath.Join(dir, "wildcard-woodstar.app.pem"), "*.woodstar.app", delegatedNotAfter)
+	if got := hostCertExpiry(dir, "paul.woodstar.app", "oncarlos.com"); got != delegatedNotAfter.Unix() {
+		t.Fatalf("delegated-parent fallback = %d, want %d", got, delegatedNotAfter.Unix())
+	}
+	// The apex itself must NOT match its own wildcard.
+	if got := hostCertExpiry(dir, "woodstar.app", "oncarlos.com"); got != 0 {
+		t.Fatalf("apex must not claim the wildcard: got %d, want 0", got)
 	}
 }
 

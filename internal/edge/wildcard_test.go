@@ -11,6 +11,8 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,7 +75,7 @@ func TestParentsFor(t *testing.T) {
 func TestCertForMatchesExactlyOneLabel(t *testing.T) {
 	w := newWildcardManager([]string{"go.tito.io"}, "oncarlos.com",
 		func() []string { return []string{"kass.abs.oncarlos.com"} },
-		autocert.DirCache(t.TempDir()), nil)
+		nil, "", autocert.DirCache(t.TempDir()), nil)
 	w.refresh()
 	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
 	w.mu.Lock()
@@ -124,7 +126,7 @@ func TestWildcardPEMRoundTripAndRenewDecision(t *testing.T) {
 		t.Fatal("parseWildcardPEM(junk): want error")
 	}
 
-	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, autocert.DirCache(t.TempDir()), nil)
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, nil, "", autocert.DirCache(t.TempDir()), nil)
 	if !w.needsObtain("abs.oncarlos.com", time.Now()) {
 		t.Fatal("no cert loaded: needsObtain should be true")
 	}
@@ -152,7 +154,7 @@ func TestLoadCachedAndRefreshWake(t *testing.T) {
 	}
 
 	w := newWildcardManager(nil, "oncarlos.com",
-		func() []string { return []string{"kass.abs.oncarlos.com"} }, cache, nil)
+		func() []string { return []string{"kass.abs.oncarlos.com"} }, nil, "", cache, nil)
 	if !w.loadCached(context.Background(), "abs.oncarlos.com") {
 		t.Fatal("loadCached: want true for cached parent")
 	}
@@ -169,7 +171,7 @@ func TestLoadCachedAndRefreshWake(t *testing.T) {
 	default:
 	}
 	w2 := newWildcardManager(nil, "oncarlos.com",
-		func() []string { return []string{"kass.abs.oncarlos.com"} }, autocert.DirCache(t.TempDir()), nil)
+		func() []string { return []string{"kass.abs.oncarlos.com"} }, nil, "", autocert.DirCache(t.TempDir()), nil)
 	w2.refresh()
 	select {
 	case <-w2.wake:
@@ -190,7 +192,7 @@ func TestLoadCachedRejectsWrongCoverage(t *testing.T) {
 	if err := cache.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), rawWrongParent); err != nil {
 		t.Fatal(err)
 	}
-	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, nil)
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, nil, "", cache, nil)
 	if w.loadCached(context.Background(), "abs.oncarlos.com") {
 		t.Fatal("loadCached: want false for cert covering the wrong parent")
 	}
@@ -215,7 +217,7 @@ func TestLoadCachedRejectsWrongCoverage(t *testing.T) {
 	if err := cache2.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), rawMismatch); err != nil {
 		t.Fatal(err)
 	}
-	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache2, nil)
+	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, nil, "", cache2, nil)
 	if w2.loadCached(context.Background(), "abs.oncarlos.com") {
 		t.Fatal("loadCached: want false for key/leaf mismatch")
 	}
@@ -248,12 +250,12 @@ func (f *fakeDNS) present(_ context.Context, fqdn, value string) (func(context.C
 func TestWildcardAccountKeyStableAcrossManagers(t *testing.T) {
 	dir := t.TempDir()
 	cache := autocert.DirCache(dir)
-	w1 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, &fakeDNS{})
+	w1 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, nil, "", cache, &fakeDNS{})
 	k1, err := w1.accountKey(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, &fakeDNS{})
+	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, nil, "", cache, &fakeDNS{})
 	k2, err := w2.accountKey(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +276,7 @@ func (f faultyCache) Get(context.Context, string) ([]byte, error) {
 
 func TestAccountKeyBackendFaultDoesNotMint(t *testing.T) {
 	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
-		faultyCache{autocert.DirCache(t.TempDir())}, &fakeDNS{})
+		nil, "", faultyCache{autocert.DirCache(t.TempDir())}, &fakeDNS{})
 	if _, err := w.accountKey(context.Background()); err == nil {
 		t.Fatal("backend fault: want error, got a (freshly minted) key")
 	}
@@ -286,7 +288,7 @@ func TestAccountKeyBackendFaultDoesNotMint(t *testing.T) {
 // (delete) clears the entry entirely.
 func TestPerParentBackoff(t *testing.T) {
 	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
-		autocert.DirCache(t.TempDir()), &fakeDNS{})
+		nil, "", autocert.DirCache(t.TempDir()), &fakeDNS{})
 
 	if w.backingOff("abs.oncarlos.com", time.Now()) {
 		t.Fatal("no nextAttempt recorded yet: backingOff should be false")
@@ -321,7 +323,7 @@ func TestPerParentBackoff(t *testing.T) {
 func TestWrappedGetCertificateFallsThrough(t *testing.T) {
 	w := newWildcardManager(nil, "oncarlos.com",
 		func() []string { return []string{"kass.abs.oncarlos.com"} },
-		autocert.DirCache(t.TempDir()), &fakeDNS{})
+		nil, "", autocert.DirCache(t.TempDir()), &fakeDNS{})
 	w.refresh()
 	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
 	w.mu.Lock()
@@ -416,5 +418,212 @@ func TestCurrentHostsPlatformOnly(t *testing.T) {
 	want := []string{"app.acct.oncarlos.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("currentHosts = %v, want %v", got, want)
+	}
+}
+
+func TestDelegatedParentsJoinTheSet(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com", func() []string {
+		return []string{"app.bab.oncarlos.com"}
+	}, func() []string {
+		return []string{"woodstar.app"}
+	}, "acme.oncarlos.com", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	want := []string{"bab.oncarlos.com", "woodstar.app"}
+	if !reflect.DeepEqual(parents, want) {
+		t.Fatalf("parents = %v, want %v", parents, want)
+	}
+}
+
+func TestChallengeFQDNDelegation(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
+		func() []string { return []string{"woodstar.app"} },
+		"acme.oncarlos.com", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+	// A delegated parent's TXT publishes into OUR zone, at the target
+	// the customer's CNAME points to.
+	if got, want := w.challengeFQDN("woodstar.app"), "_acme-challenge.woodstar.app.acme.oncarlos.com"; got != want {
+		t.Errorf("delegated: %q, want %q", got, want)
+	}
+	// A platform-zone parent publishes directly, exactly as before.
+	if got, want := w.challengeFQDN("bab.oncarlos.com"), "_acme-challenge.bab.oncarlos.com"; got != want {
+		t.Errorf("own-zone: %q, want %q", got, want)
+	}
+}
+
+func TestChallengeFQDNWithoutZoneNeverDelegates(t *testing.T) {
+	// No delegation zone configured: even a listed delegated parent
+	// publishes directly (misconfiguration degrades to the historical
+	// behavior, which per-host issuance then covers — never a dead edge).
+	w := newWildcardManager(nil, "", func() []string { return nil },
+		func() []string { return []string{"woodstar.app"} },
+		"", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+	if got, want := w.challengeFQDN("woodstar.app"), "_acme-challenge.woodstar.app"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+func TestNilDelegatedSourceIsFine(t *testing.T) {
+	// Every existing construction site passes nil — the zero-source
+	// manager must behave exactly as before this feature existed.
+	w := newWildcardManager([]string{"go.tito.io"}, "", func() []string { return nil },
+		nil, "acme.oncarlos.com", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	if !reflect.DeepEqual(parents, []string{"go.tito.io"}) {
+		t.Fatalf("parents = %v, want [go.tito.io]", parents)
+	}
+	if got, want := w.challengeFQDN("go.tito.io"), "_acme-challenge.go.tito.io"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// TestPlatformParentsWinOverDelegated exercises the precedence rule refresh()
+// enforces: a delegated entry that collides with a static domain or falls
+// under the apps domain is dropped before it can hijack a PLATFORM parent's
+// challenge — that parent's TXT must still publish directly, never into the
+// delegation zone where no customer CNAME exists.
+func TestPlatformParentsWinOverDelegated(t *testing.T) {
+	w := newWildcardManager([]string{"go.tito.io"}, "oncarlos.com",
+		func() []string { return []string{"app.bab.oncarlos.com"} },
+		func() []string { return []string{"go.tito.io", "bab.oncarlos.com", "woodstar.app"} },
+		"acme.oncarlos.com", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+
+	// Colliding entries lose: both the static domain and the dynamic
+	// per-account parent publish their challenge directly, exactly as if
+	// they had never appeared in the delegated source.
+	if got, want := w.challengeFQDN("go.tito.io"), "_acme-challenge.go.tito.io"; got != want {
+		t.Errorf("static collision: challengeFQDN = %q, want %q", got, want)
+	}
+	if got, want := w.challengeFQDN("bab.oncarlos.com"), "_acme-challenge.bab.oncarlos.com"; got != want {
+		t.Errorf("apps-domain collision: challengeFQDN = %q, want %q", got, want)
+	}
+	// A genuinely foreign delegated parent still gets the delegated form.
+	if got, want := w.challengeFQDN("woodstar.app"), "_acme-challenge.woodstar.app.acme.oncarlos.com"; got != want {
+		t.Errorf("non-colliding delegated: challengeFQDN = %q, want %q", got, want)
+	}
+}
+
+func TestNewWildcardFromEnvDelegationZone(t *testing.T) {
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "test-token")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", " Acme.OnCarlos.Com ")
+	e := &Edge{}
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("manager should be on")
+	}
+	if w.delegationZone != "acme.oncarlos.com" {
+		t.Errorf("delegationZone = %q, want lowercased+trimmed acme.oncarlos.com", w.delegationZone)
+	}
+}
+
+// TestNewWildcardFromEnvInvalidDelegationZoneDegrades covers "validate at
+// boot, degrade don't die": a malshaped CARLOS_ACME_DELEGATION_ZONE must
+// never stop the edge from booting wildcards — it just turns delegation off
+// while per-host and direct (own-zone) DNS-01 keep covering everyone else.
+func TestNewWildcardFromEnvInvalidDelegationZoneDegrades(t *testing.T) {
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "test-token")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "*.bad zone")
+	e := &Edge{}
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("invalid delegation zone must not stop the edge from booting")
+	}
+	if w.delegationZone != "" {
+		t.Errorf("delegationZone = %q, want empty (delegation off)", w.delegationZone)
+	}
+}
+
+// TestDelegatedSourceReadsRegistry pins Task 4's sub-change 1: newWildcardFromEnv
+// must wire its delegated source to a LIVE registry read (Task 2's
+// ListWildcardDomains), not the nil #168 left as a placeholder. Two
+// wildcard_domains rows, written the way the reconcile pass (Task 3) writes
+// them, must both surface as delegated parents after refresh().
+func TestDelegatedSourceReadsRegistry(t *testing.T) {
+	reg := openReg(t) // edge_test.go's registry fixture
+	for _, wd := range []registry.WildcardDomain{
+		{Host: "woodstar.app", Account: "acct", App: "app", CreatedAt: 1},
+		{Host: "example.net", Account: "acct2", App: "app2", CreatedAt: 2},
+	} {
+		if err := reg.UpsertWildcardDomain(wd); err != nil {
+			t.Fatalf("UpsertWildcardDomain(%s): %v", wd.Host, err)
+		}
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "test-token")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "acme.oncarlos.com")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("manager should be on")
+	}
+	w.refresh()
+
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	for _, host := range []string{"woodstar.app", "example.net"} {
+		if !slices.Contains(parents, host) {
+			t.Errorf("parents = %v, want %s (from a wildcard_domains registry row)", parents, host)
+		}
+		if !w.isDelegated(host) {
+			t.Errorf("isDelegated(%s) = false, want true", host)
+		}
+	}
+
+	// IMPORTANT-1 (review fix): a read error after a successful read must
+	// return the LAST-GOOD list, not empty it out — refresh() only runs at
+	// startup and on OnReload (run()'s 12h ticker never re-invokes the
+	// delegated source), so on a quiet box an emptied set would stay empty
+	// until some unrelated write next moved the registry fingerprint, and
+	// certFor would stop serving an already-cached, still-valid wildcard for
+	// every delegated parent in the meantime.
+	if err := reg.Close(); err != nil {
+		t.Fatalf("close registry: %v", err)
+	}
+	got := w.delegated()
+	want := []string{"example.net", "woodstar.app"}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("delegated() after a read error = %v, want the last-good list %v", got, want)
+	}
+}
+
+// TestRefreshDropsOverlongChallengeNames pins sub-change 2: a delegated host
+// whose composed DNS-01 challenge name ("_acme-challenge."+host+"."+zone)
+// would exceed the DNS 253-byte FQDN limit must never reach parents — an
+// AuthorizeOrder for it would fail at the CA anyway, and dropping it here
+// (rather than surfacing that failure through obtain()'s hourly retry loop)
+// keeps a single pathological claim from producing an endless retry log line
+// for a name that can never succeed.
+func TestRefreshDropsOverlongChallengeNames(t *testing.T) {
+	zone := "acme.oncarlos.com"
+	// "_acme-challenge." (16) + longHost (262) + "." + zone (17) > 253.
+	longHost := strings.Repeat("a", 250) + ".example.com"
+	w := newWildcardManager(nil, "", func() []string { return nil },
+		func() []string { return []string{longHost} },
+		zone, autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	if slices.Contains(parents, longHost) {
+		t.Fatalf("parents = %v, want %s dropped (composed challenge name exceeds 253 bytes)", parents, longHost)
 	}
 }

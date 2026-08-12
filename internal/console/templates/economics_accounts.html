@@ -1,0 +1,172 @@
+{{/* /fleet/economics/accounts (Task 14): every account, one row each,
+     searchable and cursor-paginated (econlistquery.go: econAccountQuery/
+     pageEconAccounts — instanceQuery/pageInstanceRows's shape, applied to
+     economics.AccountEconomics instead of an InstanceRow). Columns are
+     honest about what the census meters actually hold: app_months and
+     instance_hours are month-fraction and hour-sum accumulators (see
+     internal/usage.Meter*), never a literal "how many apps/instances right
+     now" count, so the headers below say "app-months"/"instance-hours"
+     rather than the design brief's shorthand "apps"/"instances" — the
+     dashboard-truth rule (CLAUDE.md) that a total must never claim a
+     precision the underlying meter doesn't have.
+
+     Recompute: this page shares Task 13's knob drawer (define
+     "econ_knob_drawer", economics.html) and its pure maths functions
+     (define "econ_maths_js", same file) rather than re-deriving either —
+     see economics.html's header comment for why splicing econ_maths_js
+     into THIS page's own <script> IIFE keeps one scope. This page's own
+     recompute() (below) is deliberately smaller than economics.html's: no
+     tiles, no box table, no model-vs-bill — it only re-prices the account
+     rows currently in the DOM (this page's one table, one page of up to
+     50 accounts), via the same allocateBox/priceAccount over the FULL
+     payload.boxLoads (a row's allocated cost depends on every box it
+     touched, not just the rows on screen). The meter columns (CPU-h, GB-h,
+     egress, storage) are raw readings, not knob-derived, so they never
+     change under recompute. */}}
+{{define "economics_accounts"}}{{template "top" .}}
+<h1>Fleet economics: accounts</h1>
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{if .Economics.Warning}}<p class="banner error">{{icon "triangle-alert"}} {{.Economics.Warning}}</p>{{end}}
+{{if .Economics.ScenarioWarning}}<p class="banner error">{{icon "triangle-alert"}} {{.Economics.ScenarioWarning}}</p>{{end}}
+
+<p class="small">Generated {{fmtTime .Economics.GeneratedAt}} &middot; scenario <strong>{{.Economics.Scenario.Name}}</strong> ({{.Economics.Scenario.Mode}}) &middot; {{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+
+{{/* Period nav: switching period keeps the operator's search/filter
+     (Q/Pos) — econPeriodURL — but drops any cursor, since a cursor resumes
+     an account-name position computed against ONE period's row order and
+     means nothing against another period's. */}}
+<nav class="small" aria-label="Period">
+  Period:
+  <a href="{{econPeriodURL .EconQuery "mtd"}}"{{if eq .Economics.Period "mtd"}} aria-current="page"{{end}}>Month to date</a> &middot;
+  <a href="{{econPeriodURL .EconQuery "last"}}"{{if eq .Economics.Period "last"}} aria-current="page"{{end}}>Last month</a> &middot;
+  <a href="{{econPeriodURL .EconQuery "7d"}}"{{if eq .Economics.Period "7d"}} aria-current="page"{{end}}>Last 7 days</a>
+</nav>
+<p class="small"><a href="/fleet/economics">&larr; Back to the dashboard</a></p>
+
+{{if or .EconAccounts.Rows .EconQuery.Q .EconQuery.Pos}}
+{{/* The hidden period field only needs to exist for a non-default period:
+     "mtd" is what an absent "period" param already means, matching
+     econLinkURL/econPeriodURL's own "omit when mtd" rule — so a search
+     submitted on the default period doesn't grow a redundant ?period=mtd
+     into every subsequent link. */}}
+<form method="get" class="listctl">
+  <input type="search" name="q" value="{{.EconQuery.Q}}" placeholder="Filter accounts" aria-label="Filter accounts">
+  {{if .EconQuery.Pos}}<input type="hidden" name="pos" value="{{.EconQuery.Pos}}">{{end}}
+  {{if ne .EconQuery.Period "mtd"}}<input type="hidden" name="period" value="{{.EconQuery.Period}}">{{end}}
+  <button>Filter</button>
+</form>
+<p class="small">
+  <a href="{{.EconAccounts.AllURL}}"{{if not .EconQuery.Pos}} aria-current="true"{{end}}>All</a>
+  {{range .EconAccounts.Links}}
+  &middot; <a href="{{.Href}}"{{if .Active}} aria-current="true"{{end}}>{{.Word}} {{.Count}}</a>
+  {{end}}
+</p>
+{{end}}
+
+{{if .EconAccounts.Rows}}
+<div class="tablewrap">
+<table>
+  <tr>
+    <th scope="col">Account</th>
+    <th scope="col">App-months</th>
+    <th scope="col">Instance-hours</th>
+    <th scope="col">CPU-h</th>
+    <th scope="col">GB-h</th>
+    <th scope="col">Egress GB</th>
+    <th scope="col">Storage GB-month</th>
+    <th scope="col">Cost</th>
+    <th scope="col">Would-be revenue</th>
+    <th scope="col">Margin</th>
+    <th scope="col">Free tier</th>
+  </tr>
+  {{range .EconAccounts.Rows}}
+  <tr data-account="{{.Account}}">
+    <td>{{.Account}}</td>
+    <td>{{printf "%.2f" (index .Meters "app_months")}}</td>
+    <td>{{printf "%.2f" (index .Meters "instance_hours")}}</td>
+    <td>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>
+    <td>{{printf "%.2f" (index .Meters "mem_gb_hours")}}</td>
+    <td>{{printf "%.2f" (index .Meters "egress_gb")}}</td>
+    <td>{{printf "%.2f" (index .Meters "storage_gb_month")}}</td>
+    <td class="js-acct-cost">{{usd .Econ.CostUSD}}</td>
+    <td class="js-acct-revenue">{{usd .Econ.RevenueUSD}}</td>
+    <td class="js-acct-margin">{{pctf .Econ.MarginFrac}}</td>
+    <td class="js-acct-freetier"><span class="chip chip-freetier-{{.Econ.FreeTierPos}}">{{.Econ.FreeTierPos}}</span></td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">App-months and instance-hours are accumulators, not live counts —
+a fraction of a calendar month and a sum of hours run, the meters this platform
+actually keeps. CPU-h/GB-h are box-side compute meters; egress and storage are
+edge/S3 meters. Cost and would-be revenue are this account's own share plus its
+allocated box cost, under the active scenario.</p>
+{{if .EconAccounts.NextURL}}<p class="small"><a href="{{.EconAccounts.NextURL}}">Next {{len .EconAccounts.Rows}} shown of {{.EconAccounts.Total}} &rarr;</a></p>{{end}}
+{{else if or .EconQuery.Q .EconQuery.Pos}}
+<p>No accounts match.</p>
+{{else}}
+<p class="small">No accounts to price this period.</p>
+{{end}}
+
+<div id="econ-live">
+{{template "econ_knob_drawer" .}}
+</div>
+
+<script type="application/json" id="econ-data">{{.Economics.DataJSON}}</script>
+<script>
+(function () {
+  "use strict";
+  // Same source-order contract as economics.html's script: the payload
+  // <script> tag above is parsed and in the DOM before this one runs.
+  var dataEl = document.getElementById("econ-data");
+  if (!dataEl) { return; }
+  var payload;
+  try { payload = JSON.parse(dataEl.textContent); } catch (e) { return; }
+
+  {{template "econ_maths_js" .}}
+
+  // recompute re-prices only the account rows THIS page rendered (its one
+  // page of up to econAccountPageSize accounts) — allocateBox still runs
+  // over the FULL payload.boxLoads/totalAllocated (a row's allocated cost
+  // depends on every box it touched, not just the rows on screen), but the
+  // DOM write-back is scoped to "[data-account]" rows actually present,
+  // exactly like economics.html's account-row loop, minus the tiles/box
+  // table/model-vs-bill sections this page doesn't render.
+  function recompute() {
+    var sc = readScenarioFromDOM(payload.scenario);
+    setText("margin-multiple", marginMultiple(sc.margin));
+
+    var totalAllocated = {};
+    Object.keys(payload.boxLoads).forEach(function (box) {
+      var alloc = allocateBox(sc.rate_card, sc.allocation, payload.boxLoads[box]);
+      Object.keys(alloc.perAccount).forEach(function (acct) {
+        totalAllocated[acct] = (totalAllocated[acct] || 0) + alloc.perAccount[acct];
+      });
+    });
+
+    document.querySelectorAll("[data-account]").forEach(function (row) {
+      var acct = row.getAttribute("data-account");
+      var a = priceAccount(sc, acct, payload.meters[acct] || {}, totalAllocated[acct] || 0);
+      setCellText(row, ".js-acct-cost", usd(a.costUSD));
+      setCellText(row, ".js-acct-revenue", usd(a.revenueUSD));
+      setCellText(row, ".js-acct-margin", pctf(a.marginFrac));
+      var chip = row.querySelector(".js-acct-freetier .chip");
+      if (chip) {
+        chip.textContent = a.freeTierPos;
+        chip.className = "chip chip-freetier-" + a.freeTierPos;
+      }
+    });
+
+    var field = document.getElementById("scenario-json-field");
+    if (field) { field.value = JSON.stringify(sc); }
+  }
+
+  var live = document.getElementById("econ-live");
+  if (live) {
+    live.addEventListener("input", recompute);
+    live.addEventListener("change", recompute);
+  }
+})();
+</script>
+{{template "bottom" .}}{{end}}

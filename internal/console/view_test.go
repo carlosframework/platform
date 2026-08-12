@@ -60,6 +60,18 @@ func (d *deletableStore) ListMod(ctx context.Context, prefix string) ([]release.
 	return ml.ListMod(ctx, prefix)
 }
 
+// ListSizes forwards to the wrapped store's SizeLister for the same reason
+// ListMod does above: the economics storage sweep (console.storagePass) is
+// a real consumer, and a double that silently drops what the concrete store
+// underneath can answer makes the sweep look unable to size a real bucket.
+func (d *deletableStore) ListSizes(ctx context.Context, prefix string) ([]release.KeySize, error) {
+	sl, ok := d.Store.(release.SizeLister)
+	if !ok {
+		return nil, fmt.Errorf("deletablestore: wrapped store has no ListSizes")
+	}
+	return sl.ListSizes(ctx, prefix)
+}
+
 // buildFixtures makes a little platform: a registry with routes for apps
 // kass (ready instance on stable) and otherapp, and a deployment bucket with
 // kass v1 promoted to stable and v2 to canary/x. Shared with server_test.go.

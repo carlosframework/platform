@@ -143,6 +143,26 @@ resource "aws_iam_role_policy" "host_route53" {
   })
 }
 
+# Cost Explorer read for the economics dashboard's daily bill pull
+# (internal/console/cepull.go). Off by default: only the box that runs the
+# console needs it, and ce:GetCostAndUsage has no resource-level scoping —
+# it reads the whole account's cost lines, so the grant is deliberate.
+resource "aws_iam_role_policy" "host_costexplorer" {
+  count = var.enable_cost_explorer ? 1 : 0
+  name  = "${var.iam_name}-costexplorer"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["ce:GetCostAndUsage"]
+        Resource = "*"
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role_policy_attachment" "host_ssm" {
   role       = aws_iam_role.host.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"

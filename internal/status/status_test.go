@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -337,6 +338,122 @@ func TestCollectBoxRouteVersionsEmptyOmitsField(t *testing.T) {
 	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
 	if b.Metrics != nil {
 		t.Fatalf("metrics block should stay nil with nothing else known, got %+v", b.Metrics)
+	}
+}
+
+// ---- Task 6 (multi-upstream plan): per-upstream probe state ----------------
+
+// TestCollectBoxCarriesUpstreams is route_versions' sibling for the probe
+// table: CollectBox carries Probes.Upstreams onto the private Metrics block
+// verbatim, WriteBox lands it in status/boxes/<label>.json, and BuildFleet's
+// public fleet.json shows no trace of either the route host or the upstream
+// ADDRESS — the most identifying pair this block has ever carried, and safe
+// for exactly the same structural reason (BuildFleet never names Metrics).
+func TestCollectBoxCarriesUpstreams(t *testing.T) {
+	routes := []registry.Route{{Host: "ha.test", Kind: "service", Status: "ready"}}
+	since := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	p := status.Probes{MachineID: "m", Upstreams: map[string][]status.UpstreamState{
+		"ha.test": {
+			{Addr: "10.9.9.11:8080", Up: true, Since: since},
+			{Addr: "10.9.9.12:8080", Up: false, Since: since, Fails: 4, LastError: "dial: connection refused"},
+		},
+	}}
+
+	b := status.CollectBox(routes, p, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing — Upstreams should have attached it")
+	}
+	if len(b.Metrics.Upstreams) != 1 || len(b.Metrics.Upstreams["ha.test"]) != 2 {
+		t.Fatalf("upstreams = %+v, want one host with two upstreams", b.Metrics.Upstreams)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, "status/boxes/"+b.Label+".json")
+	if err != nil {
+		t.Fatalf("Get written box: %v", err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(raw, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	got := round.Metrics.Upstreams["ha.test"]
+	if !reflect.DeepEqual(got, p.Upstreams["ha.test"]) {
+		t.Errorf("written upstreams = %+v, want %+v: %s", got, p.Upstreams["ha.test"], raw)
+	}
+
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"ha.test", "10.9.9.11:8080", "connection refused"} {
+		if strings.Contains(string(fj), needle) {
+			t.Errorf("fleet.json leaked %q from the private upstream table: %s", needle, fj)
+		}
+	}
+}
+
+// TestCollectBoxUpstreamsEmptyOmitsField proves a box that probes nothing
+// contributes no upstreams key at all — the same "absent, not empty" rule
+// route_versions follows, which is what keeps every pre-existing snapshot
+// consumer parsing a box written by this build unchanged.
+func TestCollectBoxUpstreamsEmptyOmitsField(t *testing.T) {
+	routes := []registry.Route{{Host: "h.test", Kind: "instance", Status: "ready"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Upstreams: map[string][]status.UpstreamState{}}, time.Now())
+	if b.Metrics != nil {
+		t.Fatalf("an empty probe table must not attach a metrics block, got %+v", b.Metrics)
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "upstreams") {
+		t.Errorf("box JSON carries an upstreams key with nothing probed: %s", raw)
+	}
+}
+
+// ---- Task 6: alias readings (route_aliases DNS/cert stamps, private) -----
+
+// TestCollectBoxAliases proves CollectBox maps Probes.Aliases (registry rows
+// carried in by the agent's own reg.ListAliases() call, see agent.go's
+// statusTick) onto Box.Metrics.Aliases, keyed by the alias hostname — the
+// same private home as RouteVersions (status/boxes/<label>.json only, never
+// BuildFleet's public fleet.json) — and that an empty Probes.Aliases omits
+// the "aliases" key entirely rather than publishing a present-but-empty map.
+func TestCollectBoxAliases(t *testing.T) {
+	p := status.Probes{
+		MachineID: "m",
+		Aliases: []registry.RouteAlias{
+			{Alias: "extra.test", Host: "h.test", DNSStatus: "ok", CertExpiresAt: 1234567890},
+		},
+	}
+	b := status.CollectBox(nil, p, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing — Aliases should have attached it")
+	}
+	got, ok := b.Metrics.Aliases["extra.test"]
+	if !ok || got.Route != "h.test" || got.DNSStatus != "ok" || got.CertExpiresAt != 1234567890 {
+		t.Fatalf("aliases[extra.test] = %+v (ok=%v), want {Route:h.test DNSStatus:ok CertExpiresAt:1234567890}", got, ok)
+	}
+
+	// Empty Probes.Aliases, but something else known so Metrics still
+	// attaches — the omission must be specific to the aliases key, not a
+	// side effect of the whole Metrics block being absent.
+	mt := int64(1)
+	b2 := status.CollectBox(nil, status.Probes{MachineID: "m", MemTotalBytes: &mt}, time.Now())
+	j, err := json.Marshal(b2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(j), "aliases") {
+		t.Fatalf("empty Probes.Aliases must omit the aliases key entirely, got: %s", j)
 	}
 }
 

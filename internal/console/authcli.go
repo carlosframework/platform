@@ -261,8 +261,8 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", s.handleAPILedgerAppend)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", s.handleAPILedgerBlob)
 	// The instance provisioning API (apiinstances.go) — the only door onto
-	// instances/ from outside a box, and the only one an APP's own token
-	// may speak to. `instance-token` is a literal segment beside the
+	// instances/ and domains/ from outside a box, and the only family an
+	// APP's own token may speak to. `instance-token` is a literal segment beside the
 	// {host} wildcards; the mux prefers a literal regardless of
 	// registration order, and it deliberately sits under a DIFFERENT
 	// prefix from instances/{host} so a host can never be mistaken for the
@@ -277,8 +277,20 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/logs", s.handleAPILogs)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
+	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
+	// record — its addr set and its probe — that change while the instance
+	// keeps serving. Same {host} wildcard, same gate, same byte-identical
+	// 404 as its GET and DELETE siblings.
+	s.mux.HandleFunc("PATCH /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceUpdate)
 	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instance-token", s.handleAPIInstanceToken)
+	// The extra-hostname API (apidomains.go, issue #151) — the only door onto
+	// domains/ from outside a box, sharing the instance family's gate exactly
+	// (instanceGate), so titogo's router attaches its customers' hostnames
+	// with the CARLOS_INSTANCE_TOKEN it already holds.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/domains", s.handleAPIDomainList)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/domains", s.handleAPIDomainAttach)
+	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/domains/{host}", s.handleAPIDomainDetach)
 	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
 	// through the same gate as ship/promote, so deploy access no longer
 	// means bucket credentials (issue #43). Secrets arrive already sealed;

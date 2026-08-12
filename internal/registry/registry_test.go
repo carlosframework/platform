@@ -68,6 +68,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	want := Route{
 		Host: "b.example.com", Slug: "b", Kind: "instance",
 		Socket: "", Addr: "127.0.0.1:8080",
+		Addrs:  "10.0.0.1:3000,10.0.0.2:3000",
+		Health: `{"path":"/up","status":200}`,
 		Status: "ready", LastError: "prior fail",
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
@@ -88,6 +90,118 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	}
 	if *got != want {
 		t.Fatalf("round trip mismatch:\n got  %+v\n want %+v", *got, want)
+	}
+}
+
+// An addrs or health change must move the edge's Fingerprint — the edge only
+// reloads on a fingerprint move, so a column it can't see means serving a
+// stale upstream set (or a stale/absent probe) forever.
+func TestFingerprintSeesAddrsAndHealthChanges(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "service", Addrs: "10.0.0.1:3000,10.0.0.2:3000", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.3:3000", ""); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("addrs change invisible to Fingerprint — edge would serve a stale upstream set forever")
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.3:3000", `{"path":"/up","status":200}`); err != nil {
+		t.Fatal(err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp3 {
+		t.Fatal("health change invisible to Fingerprint")
+	}
+	// The fingerprint moves on ANY column change, so the two moves above don't
+	// prove SetUpstreams wrote the right value into the right column — an
+	// addrs<->health argument swap inside SetUpstreams would move the
+	// fingerprint too. Check the values landed where asked.
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addrs != "10.0.0.1:3000,10.0.0.3:3000" {
+		t.Fatalf("Addrs = %q, want the second SetUpstreams' addrs arg", got.Addrs)
+	}
+	if got.Health != `{"path":"/up","status":200}` {
+		t.Fatalf("Health = %q, want the second SetUpstreams' health arg", got.Health)
+	}
+}
+
+// AddrList must fold the legacy single Addr into a one-element list when
+// Addrs is empty, split Addrs on the comma when it isn't, and return nil
+// (not an empty slice) when the route carries no upstream at all.
+func TestAddrListFoldsLegacyAddr(t *testing.T) {
+	if got := (Route{Addr: "a:1"}).AddrList(); len(got) != 1 || got[0] != "a:1" {
+		t.Fatalf("fold = %v", got)
+	}
+	if got := (Route{Addrs: "a:1,b:2"}).AddrList(); len(got) != 2 || got[1] != "b:2" {
+		t.Fatalf("split = %v", got)
+	}
+	if got := (Route{}).AddrList(); got != nil {
+		t.Fatalf("empty = %v", got)
+	}
+}
+
+// TestSetUpstreamsRetiresLegacyAddr: the setter owns ALL THREE upstream
+// columns, in both directions. A route migrating from the legacy single addr
+// to a set must come out of the write with addr EMPTY — AddrList folds addr
+// in whenever addrs is empty, so an addr left standing is a decommissioned
+// upstream lying in wait for the next time the set is cleared, and the
+// provision pass's shape comparison would call the row permanently divergent
+// in the meantime.
+func TestSetUpstreamsRetiresLegacyAddr(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "service", Addr: "10.0.0.9:9443", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.2:3000", `{"path":"/up"}`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "" {
+		t.Errorf("Addr = %q after migrating to an addrs set, want it retired", got.Addr)
+	}
+	if list := got.AddrList(); len(list) != 2 || list[0] != "10.0.0.1:3000" {
+		t.Errorf("AddrList = %v, want exactly the new set", list)
+	}
+
+	// And back the other way: a route returning to a single upstream must not
+	// keep the set beside it.
+	if err := reg.SetUpstreams("m.example.com", "10.0.0.9:9443", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("m.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Addrs != "" || got.Health != "" {
+		t.Errorf("Addrs/Health = %q/%q, want both retired", got.Addrs, got.Health)
+	}
+	if list := got.AddrList(); len(list) != 1 || list[0] != "10.0.0.9:9443" {
+		t.Errorf("AddrList = %v, want the single upstream", list)
+	}
+}
+
+func TestSetUpstreamsErrorsOnUnmatchedHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetUpstreams("nope.example.com", "", "a:1", ""); err == nil {
+		t.Fatal("SetUpstreams on an unmatched host: want error, got nil")
 	}
 }
 
@@ -1763,6 +1877,56 @@ func TestValidTunnelNameLengthBoundary(t *testing.T) {
 	}
 }
 
+func TestSetProvisioned(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "a.example.com", Kind: "instance", App: "x", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetProvisioned("a.example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := r.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rt.Provisioned {
+		t.Error("SetProvisioned(true) did not stamp the column")
+	}
+	if err := r.SetProvisioned("missing.example.com", true); err == nil {
+		t.Error("SetProvisioned on an unknown host returned nil; want an error (the SetChannel contract)")
+	}
+}
+
+func TestSetStatusNamed(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "a.example.com", Kind: "instance", App: "x", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetStatusNamed("a.example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := r.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rt.StatusNamed {
+		t.Error("SetStatusNamed(true) did not stamp the column")
+	}
+	if err := r.SetStatusNamed("a.example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	rt, err = r.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.StatusNamed {
+		t.Error("SetStatusNamed(false) did not clear the column")
+	}
+	if err := r.SetStatusNamed("missing.example.com", true); err == nil {
+		t.Error("SetStatusNamed on an unknown host returned nil; want an error (the SetChannel contract)")
+	}
+}
+
 // TestSetFleetBoxRoundTrips mirrors TestSetTunnel's shape: SetFleetBox is a
 // narrow UPDATE on the new fleet_box column, which records which fleet box
 // is CURRENTLY serving a placed route (distinct from Region/placement
@@ -1955,5 +2119,262 @@ func TestSetPlacementUnknownHostErrors(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.SetPlacement("nope.example.com", "fleet/pi"); err == nil {
 		t.Fatal("SetPlacement on an unknown host: got nil error, want one")
+	}
+}
+
+// TestRouteAliasCRUD pins UpsertAlias/ListAliases/DeleteAlias's contract: a
+// re-upsert repoints host/account/app but must NOT reset the DNS/cert stamps
+// or created_at — those are reconcile-pass-owned and box-stamped state, the
+// same shape as Upsert's preserved columns on routes.
+func TestRouteAliasCRUD(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertAlias(RouteAlias{
+		Alias: "extra.example.com", Host: "app.example.com",
+		Account: "bab", App: "myapp", CreatedAt: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	got, err := reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("ListAliases = %+v, want exactly one row", got)
+	}
+	if got[0].Alias != "extra.example.com" || got[0].Host != "app.example.com" ||
+		got[0].Account != "bab" || got[0].App != "myapp" || got[0].CreatedAt != 1000 {
+		t.Fatalf("round-tripped alias = %+v, want the upserted values", got[0])
+	}
+
+	// Stamp the row the way a box-side pass would, THEN re-upsert a repoint —
+	// the stamps and created_at must survive.
+	if err := reg.SetAliasDNSStatus("extra.example.com", "pointing", 2000); err != nil {
+		t.Fatalf("SetAliasDNSStatus: %v", err)
+	}
+	if err := reg.SetAliasCertExpiresAt("extra.example.com", 3000); err != nil {
+		t.Fatalf("SetAliasCertExpiresAt: %v", err)
+	}
+	if err := reg.UpsertAlias(RouteAlias{
+		Alias: "extra.example.com", Host: "other.example.com",
+		Account: "bad", App: "otherapp", CreatedAt: 9999,
+	}); err != nil {
+		t.Fatalf("re-UpsertAlias: %v", err)
+	}
+	got, err = reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("ListAliases after re-upsert = %+v, want exactly one row", got)
+	}
+	a := got[0]
+	if a.Host != "other.example.com" || a.Account != "bad" || a.App != "otherapp" {
+		t.Fatalf("re-upsert did not repoint host/account/app: %+v", a)
+	}
+	if a.DNSStatus != "pointing" || a.DNSCheckedAt != 2000 || a.CertExpiresAt != 3000 {
+		t.Fatalf("re-upsert clobbered stamps: %+v", a)
+	}
+	if a.CreatedAt != 1000 {
+		t.Fatalf("re-upsert clobbered created_at: got %d, want the FIRST insert's 1000", a.CreatedAt)
+	}
+
+	// Delete is idempotent: gone is success, called twice is still success.
+	if err := reg.DeleteAlias("extra.example.com"); err != nil {
+		t.Fatalf("DeleteAlias: %v", err)
+	}
+	if err := reg.DeleteAlias("extra.example.com"); err != nil {
+		t.Fatalf("DeleteAlias (already gone): %v", err)
+	}
+	got, err = reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("ListAliases after delete = %+v, want none", got)
+	}
+}
+
+// TestRouteAliasStamps pins SetAliasDNSStatus/SetAliasCertExpiresAt as narrow
+// UPDATEs that persist independently of UpsertAlias — same rationale as
+// SetDNSStatus/SetCertExpiresAt on routes.
+func TestRouteAliasStamps(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	if err := reg.SetAliasDNSStatus("extra.example.com", "elsewhere", 111); err != nil {
+		t.Fatalf("SetAliasDNSStatus: %v", err)
+	}
+	if err := reg.SetAliasCertExpiresAt("extra.example.com", 222); err != nil {
+		t.Fatalf("SetAliasCertExpiresAt: %v", err)
+	}
+	got, err := reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("ListAliases = %+v, want exactly one row", got)
+	}
+	if got[0].DNSStatus != "elsewhere" || got[0].DNSCheckedAt != 111 || got[0].CertExpiresAt != 222 {
+		t.Fatalf("stamps did not persist: %+v", got[0])
+	}
+
+	// A same-host UpsertAlias (no repoint) must not disturb the stamps either.
+	if err := reg.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	got, err = reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if got[0].DNSStatus != "elsewhere" || got[0].DNSCheckedAt != 111 || got[0].CertExpiresAt != 222 {
+		t.Fatalf("UpsertAlias disturbed stamps that survived a plain re-upsert: %+v", got[0])
+	}
+}
+
+// TestFingerprintCoversAliases pins the fingerprint contract from the task
+// brief: an alias write moves the fingerprint (so the edge reloads and
+// starts routing it), but a STAMP write never does — stamping runs on a
+// 5-minute cadence and hashing it would force a pointless fleet-wide edge
+// reload every pass (same reasoning as the routes section's own omission of
+// dns_status/cert_expires_at).
+func TestFingerprintCoversAliases(t *testing.T) {
+	reg := openTestRegistry(t)
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com", Account: "bab", App: "myapp"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp1 {
+		t.Fatal("Fingerprint blind to an alias UpsertAlias")
+	}
+
+	if err := reg.SetAliasDNSStatus("extra.example.com", "pointing", 12345); err != nil {
+		t.Fatalf("SetAliasDNSStatus: %v", err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp3 != fp2 {
+		t.Fatalf("Fingerprint moved on an alias stamp (%s -> %s) — the edge would reload for a change that does not touch routing", fp2, fp3)
+	}
+
+	if err := reg.DeleteAlias("extra.example.com"); err != nil {
+		t.Fatalf("DeleteAlias: %v", err)
+	}
+	fp4, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp4 == fp2 {
+		t.Fatal("Fingerprint blind to a DeleteAlias")
+	}
+}
+
+// TestFingerprintCoversWildcardDomains is Task 4's carry-over from Task 2's
+// review: wildcard_domains rows (Task 3's reconcile-derived delegated
+// wildcard parents) were entirely absent from Fingerprint, so a new
+// delegated parent landing (or leaving) the registry would not move the
+// digest the edge's 2s Watch poll keys off — it would sit unrouted until the
+// wildcard manager's own 12h tick, rather than reaching wildcard.go's
+// refresh() (registered via Edge.OnReload) within the usual 2s bound. This
+// pins the fix the same way TestFingerprintCoversAliases pins route_aliases:
+// an Upsert and a Delete of a wildcard_domains row must both move the
+// fingerprint.
+func TestFingerprintCoversWildcardDomains(t *testing.T) {
+	reg := openTestRegistry(t)
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "myapp", CreatedAt: 1}); err != nil {
+		t.Fatalf("UpsertWildcardDomain: %v", err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp1 {
+		t.Fatal("Fingerprint blind to a wildcard_domains UpsertWildcardDomain")
+	}
+
+	if err := reg.DeleteWildcardDomain("woodstar.app"); err != nil {
+		t.Fatalf("DeleteWildcardDomain: %v", err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp3 == fp2 {
+		t.Fatal("Fingerprint blind to a DeleteWildcardDomain")
+	}
+	if fp3 != fp1 {
+		t.Fatalf("Fingerprint after add+remove = %s, want back to the original %s", fp3, fp1)
+	}
+}
+
+// TestMigrateIdempotentWithAliases pins migrate()'s additive contract for the
+// new table: opening an already-migrated registry a second time (CREATE
+// TABLE IF NOT EXISTS route_aliases) must not error.
+func TestMigrateIdempotentWithAliases(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	r1, err := Open(path)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if err := r1.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	if err := r1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r2, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open over the same path: %v", err)
+	}
+	defer r2.Close()
+	got, err := r2.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 || got[0].Alias != "extra.example.com" {
+		t.Fatalf("route_aliases row lost across a second Open: %+v", got)
+	}
+}
+
+func TestWildcardDomains(t *testing.T) {
+	r := openTestRegistry(t)
+
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay", CreatedAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "example.org", Account: "bad", App: "other", CreatedAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	// Upsert by host: same host, new owner fields win.
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay2", CreatedAt: 300}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Host != "example.org" || got[1].Host != "woodstar.app" || got[1].App != "woodstar-relay2" {
+		t.Fatalf("list = %+v", got)
+	}
+	if err := r.DeleteWildcardDomain("example.org"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r.ListWildcardDomains()
+	if len(got) != 1 || got[0].Host != "woodstar.app" {
+		t.Fatalf("after delete: %+v", got)
 	}
 }

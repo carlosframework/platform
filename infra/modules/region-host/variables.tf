@@ -82,3 +82,9 @@ variable "enable_auto_recovery" {
   type        = bool
   default     = true
 }
+
+variable "enable_cost_explorer" {
+  description = "Grant ce:GetCostAndUsage so a console on this box can pull the monthly bill for the economics dashboard"
+  type        = bool
+  default     = false
+}

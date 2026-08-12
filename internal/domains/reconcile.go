@@ -406,6 +406,19 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 	routes = kept
 
+	// aliases are the extra hostnames route_aliases holds (Task 2/#151),
+	// health-stamped by sections 4 and 5 below exactly like the routes they
+	// point at. Listed ONCE, above both sections, and guarded the same way
+	// each section already guards itself — a box with neither Resolve nor
+	// AcmeDir configured pays no aliases query at all.
+	var aliases []registry.RouteAlias
+	if cfg.Resolve != nil || cfg.AcmeDir != "" {
+		aliases, err = reg.ListAliases()
+		if err != nil {
+			return fmt.Errorf("domains: list aliases: %w", err)
+		}
+	}
+
 	// --- 4. DNS health --------------------------------------------------------
 	if cfg.Resolve != nil {
 		edge := map[string]bool{}
@@ -414,18 +427,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		now := cfg.Now().Unix()
 		for _, rt := range routes {
-			status := "" // resolver failure is UNKNOWN, never a guess
-			if ips, err := cfg.Resolve(rt.Host); err == nil {
-				status = "elsewhere"
-				for _, ip := range ips {
-					if edge[ip] {
-						status = "pointing"
-						break
-					}
-				}
-			}
+			status := dnsStatus(cfg.Resolve, rt.Host, edge)
 			if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
 				log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
+			}
+		}
+		for _, a := range aliases {
+			status := dnsStatus(cfg.Resolve, a.Alias, edge)
+			if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
+				log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
 			}
 		}
 	}
@@ -438,8 +448,31 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("domains: stamp cert expiry on %s: %v", rt.Host, err)
 			}
 		}
+		for _, a := range aliases {
+			at := hostCertExpiry(cfg.AcmeDir, a.Alias, cfg.AppsDomain)
+			if err := reg.SetAliasCertExpiresAt(a.Alias, at); err != nil {
+				log.Printf("domains: stamp cert expiry on alias %s: %v", a.Alias, err)
+			}
+		}
 	}
 	return nil
+}
+
+// dnsStatus resolves host through resolve and classifies the answer against
+// edge: a resolver failure is UNKNOWN ("") — never a guess — an edge-IP match
+// is "pointing", anything else is "elsewhere". Shared by the route and alias
+// loops in section 4 so the two verdicts can never drift apart.
+func dnsStatus(resolve func(host string) ([]string, error), host string, edge map[string]bool) string {
+	ips, err := resolve(host)
+	if err != nil {
+		return ""
+	}
+	for _, ip := range ips {
+		if edge[ip] {
+			return "pointing"
+		}
+	}
+	return "elsewhere"
 }
 
 // OpsSqid is the built-in ops account's frozen sqid (registry id 1). Every
@@ -688,42 +721,31 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 	return rt
 }
 
-// wildcardParent returns the parent domain whose per-account wildcard cert
-// would cover host — host exactly two labels under appsDomain
-// (<app>.<acct>.<appsDomain>) → <acct>.<appsDomain> — or "" when no wildcard
-// could cover it (canary depth, a parent apex, a foreign domain, no apps
-// domain configured).
-func wildcardParent(host, appsDomain string) string {
-	if appsDomain == "" {
-		return ""
-	}
-	suffix := "." + strings.ToLower(appsDomain)
-	rest, ok := strings.CutSuffix(strings.ToLower(host), suffix)
-	if !ok {
-		return ""
-	}
-	if labels := strings.Split(rest, "."); len(labels) == 2 {
-		return labels[1] + suffix
-	}
-	return ""
-}
-
 // hostCertExpiry resolves host's cert expiry from the acme cache dir as the
-// LATER of the per-host autocert entry and the covering per-account
-// wildcard's PEM (wildcard-<parent>.pem). Two reasons a bare per-host lookup
-// isn't enough: a wildcard-covered host never gets a per-host entry at all
-// (without the wildcard fallback status would call it certless forever), and
-// a host GRANDFATHERED onto a per-host cert from before its wildcard existed
-// keeps that file on disk forever — autocert stops renewing it once the
-// wildcard starts serving the host, so the stale file's expiry would
-// shadow the wildcard's and status would cry "expiring" over a cert the edge
-// no longer serves. The edge always serves whichever cert is actually valid,
-// so the max of the two is the only truthful answer. 0 = unknown, never a
-// guess.
+// LATER of the per-host autocert entry and the covering wildcard's PEM
+// (wildcard-<parent>.pem). Two reasons a bare per-host lookup isn't enough: a
+// wildcard-covered host never gets a per-host entry at all (without the
+// wildcard fallback status would call it certless forever), and a host
+// GRANDFATHERED onto a per-host cert from before its wildcard existed keeps
+// that file on disk forever — autocert stops renewing it once the wildcard
+// starts serving the host, so the stale file's expiry would shadow the
+// wildcard's and status would cry "expiring" over a cert the edge no longer
+// serves. The edge always serves whichever cert is actually valid, so the max
+// of the two is the only truthful answer. 0 = unknown, never a guess.
+//
+// The wildcard parent is host's generic one-label strip, not an
+// appsDomain-shaped derivation (appsDomain is otherwise unused here): one
+// label folds into "*.", so any host's covering wildcard is its one-label
+// parent's, whether that parent is an <acct>.<apps-domain> derivation, a
+// static domain (go.tito.io), or a delegated customer domain (woodstar.app).
+// Trying the read is cheaper than knowing which — a miss is a miss. An apex
+// host's own strip lands one label short of the parent that names ITS
+// covering wildcard file, so the apex never matches its own wildcard.
 func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
 	perHost := certExpiry(filepath.Join(acmeDir, host))
 	wildcard := int64(0)
-	if parent := wildcardParent(host, appsDomain); parent != "" {
+	if i := strings.IndexByte(host, '.'); i > 0 {
+		parent := strings.ToLower(host[i+1:])
 		wildcard = certExpiry(filepath.Join(acmeDir, "wildcard-"+parent+".pem"))
 	}
 	if wildcard > perHost {

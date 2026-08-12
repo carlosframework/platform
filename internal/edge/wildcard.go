@@ -16,8 +16,11 @@ package edge
 //     instance hosts are one label deep).
 //
 // Canary hosts (<name>.<app>.<acct>.…, one label too deep) and custom
-// domains stay per-host HTTP-01. The wildcard only changes how a handshake
-// GETS a certificate: routing, HostPolicy and the :80 handler are
+// domains stay per-host HTTP-01 — except a custom domain approved as a
+// delegated wildcard parent (spec §4), which gets its own *.<parent>
+// wildcard via a challenge TXT published in our own zone. The wildcard
+// only changes how a handshake GETS a certificate: routing, HostPolicy and
+// the :80 handler are
 // untouched, and every failure (DNS provider outage, ACME outage,
 // unreadable cache) degrades to exactly the per-host behaviour — never a
 // dead edge.
@@ -45,6 +48,8 @@ import (
 
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 const letsEncryptDirectory = "https://acme-v02.api.letsencrypt.org/directory"
@@ -65,6 +70,19 @@ type wildcardManager struct {
 	appsDomain    string
 	hosts         func() []string // live route hosts (Edge.currentHosts)
 
+	// delegated lists customer domains approved for delegated-challenge
+	// wildcard issuance (spec §4: claim-derived; nil = none). Their
+	// challenge TXTs publish into delegationZone — our own zone — at
+	// _acme-challenge.<parent>.<delegationZone>, which the customer has
+	// CNAMEd _acme-challenge.<parent> to. The platform never touches,
+	// or knows, the customer's DNS provider.
+	delegated      func() []string
+	delegationZone string
+
+	// delegatedSet is refresh()'s snapshot of delegated(), read by
+	// challengeFQDN under mu (issuance runs on run()'s goroutine).
+	delegatedSet map[string]bool
+
 	mu      sync.Mutex
 	parents []string // last computed parent set (sorted)
 	certs   map[string]*tls.Certificate
@@ -81,26 +99,31 @@ type wildcardManager struct {
 	wake chan struct{}
 }
 
-func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
+func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, delegated func() []string, delegationZone string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
 	return &wildcardManager{
-		cache:         cache,
-		dns:           dns,
-		directory:     envOr("CARLOS_ACME_DIRECTORY", letsEncryptDirectory),
-		staticDomains: staticDomains,
-		appsDomain:    strings.ToLower(strings.TrimSpace(appsDomain)),
-		hosts:         hosts,
-		certs:         map[string]*tls.Certificate{},
-		nextAttempt:   map[string]time.Time{},
-		wake:          make(chan struct{}, 1),
+		cache:          cache,
+		dns:            dns,
+		directory:      envOr("CARLOS_ACME_DIRECTORY", letsEncryptDirectory),
+		staticDomains:  staticDomains,
+		appsDomain:     strings.ToLower(strings.TrimSpace(appsDomain)),
+		hosts:          hosts,
+		delegated:      delegated,
+		delegationZone: strings.ToLower(strings.TrimSpace(delegationZone)),
+		certs:          map[string]*tls.Certificate{},
+		nextAttempt:    map[string]time.Time{},
+		delegatedSet:   map[string]bool{},
+		wake:           make(chan struct{}, 1),
 	}
 }
 
-// parentsFor computes the wildcard parent set: the static domains plus
+// parentsFor computes the wildcard parent set: staticAndDelegated (the
+// static CARLOS_WILDCARD_DOMAINS plus any delegated parents refresh() has
+// already vetted — both arrive pre-merged through this one parameter) union
 // <acct>.<appsDomain> for every route host exactly two labels under
 // appsDomain (<app>.<acct>.<appsDomain>). Canary hosts (three labels), the
 // apex, and foreign domains contribute nothing. Sorted and deduped so the
 // set is deterministic for logs and tests.
-func parentsFor(static []string, appsDomain string, hosts []string) []string {
+func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(p string) {
@@ -109,7 +132,7 @@ func parentsFor(static []string, appsDomain string, hosts []string) []string {
 			out = append(out, p)
 		}
 	}
-	for _, d := range static {
+	for _, d := range staticAndDelegated {
 		add(strings.ToLower(d))
 	}
 	if appsDomain != "" {
@@ -129,17 +152,52 @@ func parentsFor(static []string, appsDomain string, hosts []string) []string {
 }
 
 // refresh recomputes the parent set from the live route table (called from
-// the reload hook on every route swap, and once at startup). If any parent
-// lacks a usable cert it wakes run() — that is what makes a NEW account's
-// wildcard start issuing the moment its first route lands, instead of on
-// the next 12h tick. A wake cannot bypass a failing parent's backoff: run()
-// still skips any parent whose nextAttempt hasn't passed, so a wake only
-// advances parents that aren't already backing off.
+// the reload hook on every route swap, and once at startup), folding in
+// delegated parents (spec §4) alongside the static and per-account ones.
+// Platform parents always win: a delegated entry that collides with a
+// static domain, or falls under the apps domain, is dropped here — before
+// it reaches parentsFor's union or delegatedSet — because letting it
+// through would redirect a PLATFORM parent's challenge to a delegation
+// target where no CNAME exists, silently degrading its wildcard renewal to
+// per-host. If any parent lacks a usable cert it wakes run() — that is what
+// makes a NEW account's wildcard start issuing the moment its first route
+// lands, instead of on the next 12h tick. A wake cannot bypass a failing
+// parent's backoff: run() still skips any parent whose nextAttempt hasn't
+// passed, so a wake only advances parents that aren't already backing off.
 func (w *wildcardManager) refresh() {
-	parents := parentsFor(w.staticDomains, w.appsDomain, w.hosts())
+	var delegated []string
+	if w.delegated != nil {
+		static := make(map[string]bool, len(w.staticDomains))
+		for _, d := range w.staticDomains {
+			static[strings.ToLower(strings.TrimSpace(d))] = true
+		}
+		appsSuffix := ""
+		if w.appsDomain != "" {
+			appsSuffix = "." + w.appsDomain
+		}
+		for _, d := range w.delegated() {
+			if d = strings.ToLower(strings.TrimSpace(d)); d == "" {
+				continue
+			}
+			if static[d] || (appsSuffix != "" && strings.HasSuffix(d, appsSuffix)) {
+				continue
+			}
+			if w.delegationZone != "" && len("_acme-challenge."+d+"."+w.delegationZone) > 253 {
+				log.Printf("edge: delegated wildcard %s dropped: composed challenge name exceeds 253 bytes", d)
+				continue
+			}
+			delegated = append(delegated, d)
+		}
+	}
+	parents := parentsFor(append(append([]string(nil), w.staticDomains...), delegated...), w.appsDomain, w.hosts())
 	now := time.Now()
 	w.mu.Lock()
 	w.parents = parents
+	set := make(map[string]bool, len(delegated))
+	for _, d := range delegated {
+		set[d] = true
+	}
+	w.delegatedSet = set
 	need := false
 	for _, p := range parents {
 		c := w.certs[p]
@@ -242,6 +300,27 @@ func coversParent(cert *tls.Certificate, parent string) bool {
 	}
 	pub, ok := priv.Public().(interface{ Equal(crypto.PublicKey) bool })
 	return ok && pub.Equal(cert.Leaf.PublicKey)
+}
+
+// challengeFQDN returns where parent's DNS-01 TXT is published: the
+// delegation target inside our own zone for delegated parents, or
+// directly at _acme-challenge.<parent> otherwise. With no delegation
+// zone configured the direct form is used for everyone — the
+// misconfigured state degrades to the historical behavior and per-host
+// issuance keeps covering (obtain will fail on the CA's lookup, log,
+// and back off — never a dead edge).
+func (w *wildcardManager) challengeFQDN(parent string) string {
+	if w.delegationZone != "" && w.isDelegated(parent) {
+		return "_acme-challenge." + parent + "." + w.delegationZone
+	}
+	return "_acme-challenge." + parent
+}
+
+// isDelegated reports whether parent is in the delegated set.
+func (w *wildcardManager) isDelegated(parent string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.delegatedSet[parent]
 }
 
 // wildcardPEMKey is the cache key for a parent's wildcard cert+key PEM —
@@ -448,7 +527,7 @@ func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, p
 		return err
 	}
 
-	challengeFQDN := "_acme-challenge." + parent
+	challengeFQDN := w.challengeFQDN(parent)
 	cleanup, err := w.dns.present(ctx, challengeFQDN, txt)
 	if err != nil {
 		return fmt.Errorf("publish challenge TXT: %v", err)
@@ -532,7 +611,52 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
 		return nil
 	}
-	return newWildcardManager(static, appsDomain, e.currentHosts, cache, dns)
+	// Delegated parents (spec §4): the SOURCE is claim-derived and lands
+	// with the claim-derivation pass (Plan C); until then the zone is
+	// configured but the set is empty — inert by construction.
+	rawZone := os.Getenv("CARLOS_ACME_DELEGATION_ZONE")
+	zone := strings.ToLower(strings.TrimSpace(rawZone))
+	if zone != "" && !provision.ValidHostShape(zone) {
+		// Degrade, don't die: the edge must still boot on a bad zone value.
+		// Delegation goes off; per-host and direct (own-zone) DNS-01 keep
+		// covering everyone else.
+		log.Printf("edge: CARLOS_ACME_DELEGATION_ZONE %q invalid — delegation off, per-host and direct DNS-01 continue", rawZone)
+		zone = ""
+	}
+	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
+	// writes wildcard_domains; refresh() reads it fresh on every call, same
+	// as e.currentHosts above. A read error returns the LAST successful
+	// list, not nil/empty: refresh() only runs on startup and on OnReload
+	// (run()'s 12h ticker never re-invokes the delegated source itself), so
+	// on a quiet box a transient error would otherwise empty the delegated
+	// set until some unrelated registry write next moves the fingerprint —
+	// unbounded, and it would also stop parentsFor from including a parent
+	// whose cert is already cached and valid (certFor iterates w.parents).
+	// Caching here is what makes the log line's "unchanged this pass"
+	// literally true.
+	var (
+		mu       sync.Mutex
+		lastGood []string
+	)
+	delegated := func() []string {
+		wds, err := e.reg.ListWildcardDomains()
+		if err != nil {
+			mu.Lock()
+			out := append([]string(nil), lastGood...)
+			mu.Unlock()
+			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
+			return out
+		}
+		out := make([]string, 0, len(wds))
+		for _, w := range wds {
+			out = append(out, w.Host)
+		}
+		mu.Lock()
+		lastGood = out
+		mu.Unlock()
+		return out
+	}
+	return newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)
 }
 
 // wrapGetCertificate serves the wildcard for covered names and hands

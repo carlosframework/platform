@@ -754,6 +754,30 @@ WHERE m.address = ? AND a.deleted_at = 0 ORDER BY a.created_at, a.id`, address)
 	return out, rows.Err()
 }
 
+// Accounts lists every live account — the economics pass's iteration set (an
+// account with no statements yet must still appear in the census). Filtered
+// by deleted_at like every other account reader (AccountBySqid, AccountsFor):
+// a retired account stops accruing usage the same tick it stops billing.
+func (s *Store) Accounts() ([]Account, error) {
+	rows, err := s.db.Query(`SELECT id, sqid, name, created_at FROM accounts
+WHERE deleted_at = 0 ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		var a Account
+		var created int64
+		if err := rows.Scan(&a.ID, &a.Sqid, &a.Name, &created); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = time.Unix(created, 0).UTC()
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // Role is address's role in the account, "" when they are not a member. It is
 // the one permission check every account-scoped route makes.
 func (s *Store) Role(accountID int64, address string) (string, error) {
