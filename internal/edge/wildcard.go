@@ -287,6 +287,9 @@ func (w *wildcardManager) challengeFQDN(parent string) string {
 	return "_acme-challenge." + parent
 }
 
+// isDelegated checks delegatedSet membership only — if a parent is ever
+// both platform-derived and claim-derived, delegated status wins and its
+// challenge publishes to the delegation zone.
 func (w *wildcardManager) isDelegated(parent string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -581,6 +584,9 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
 		return nil
 	}
+	// Delegated parents (spec §4): the SOURCE is claim-derived and lands
+	// with the claim-derivation pass (Plan C); until then the zone is
+	// configured but the set is empty — inert by construction.
 	return newWildcardManager(static, appsDomain, e.currentHosts, nil, os.Getenv("CARLOS_ACME_DELEGATION_ZONE"), cache, dns)
 }
 

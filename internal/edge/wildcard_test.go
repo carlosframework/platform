@@ -480,3 +480,18 @@ func TestNilDelegatedSourceIsFine(t *testing.T) {
 		t.Errorf("%q, want %q", got, want)
 	}
 }
+
+func TestNewWildcardFromEnvDelegationZone(t *testing.T) {
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "test-token")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", " Acme.OnCarlos.Com ")
+	e := &Edge{}
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("manager should be on")
+	}
+	if w.delegationZone != "acme.oncarlos.com" {
+		t.Errorf("delegationZone = %q, want lowercased+trimmed acme.oncarlos.com", w.delegationZone)
+	}
+}
