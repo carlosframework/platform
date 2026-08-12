@@ -37,18 +37,28 @@ func severalAccountsErr(accts []apiAccountEntry) error {
 
 // interactiveTerminal reports whether a prompt has a human on both ends.
 // Stdin AND stdout must be terminals: a redirected stdout means the output
-// is for a parser, and a redirected stdin has no one to answer.
-func interactiveTerminal() bool {
+// is for a parser, and a redirected stdin has no one to answer. A var, not
+// a func: a global that reads real file descriptors is untestable in both
+// directions (under `go test` stdin is /dev/null — a char device — and only
+// the piped stdout saves the check), so tests set it explicitly.
+var interactiveTerminal = func() bool {
 	return charDevice(os.Stdin) && charDevice(os.Stdout)
 }
 
-// chooseAccount asks which account an omitted -account means, then whether
-// to remember the answer as the project's default (the caller writes the
-// config; this function only asks). A junk answer re-prompts once; two
-// misses, or EOF at the pick, fall back to the non-interactive refusal so
-// the caller's error path is identical either way. EOF or anything but
-// y/Y at the save prompt means no — the pick itself stands.
-func chooseAccount(in io.Reader, out io.Writer, console string, accts []apiAccountEntry) (apiAccountEntry, bool, error) {
+// chooserIn is where chooseAccount reads its answers — os.Stdin, swapped by
+// tests for the same reason interactiveTerminal is a var.
+var chooserIn io.Reader = os.Stdin
+
+// chooseAccount asks which account an omitted -account means, then — when
+// saveDest names a file — whether to remember the answer there (the caller
+// writes the config; this function only asks). An empty saveDest skips the
+// save prompt entirely: from $HOME the "project" file would be the global
+// config, and a y/N inside a ship must not carry that weight. A junk answer
+// re-prompts once; two misses, or EOF at the pick, fall back to the
+// non-interactive refusal so the caller's error path is identical either
+// way. EOF or anything but y/Y at the save prompt means no — the pick
+// itself stands.
+func chooseAccount(in io.Reader, out io.Writer, console string, accts []apiAccountEntry, saveDest string) (apiAccountEntry, bool, error) {
 	fmt.Fprintf(out, "you belong to several accounts on %s:\n", console)
 	for i, a := range accts {
 		fmt.Fprintf(out, "  %d. %s (%s)\n", i+1, a.Name, a.Sqid)
@@ -67,7 +77,10 @@ func chooseAccount(in io.Reader, out io.Writer, console string, accts []apiAccou
 	if picked == nil {
 		return apiAccountEntry{}, false, severalAccountsErr(accts)
 	}
-	fmt.Fprintf(out, "save %s as this project's default account? [y/N] ", picked.Name)
+	if saveDest == "" {
+		return *picked, false, nil
+	}
+	fmt.Fprintf(out, "save %s as this directory's default account (%s)? [y/N] ", picked.Name, saveDest)
 	save := sc.Scan() && strings.EqualFold(strings.TrimSpace(sc.Text()), "y")
 	return *picked, save, nil
 }

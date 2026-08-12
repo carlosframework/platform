@@ -608,7 +608,13 @@ func runSecretsSet(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		pub := secretsPubKeyAPI(sess, resolvedAccount(sess, acctRaw, acctIDRaw), *app)
+		// Resolved ONCE, used for both the seal key and the write: two
+		// resolutions here could answer differently (the chooser asked
+		// twice), sealing the value with one account's public key and
+		// writing it into another's config — an undecryptable secret whose
+		// only symptom is a render failure in the hourly adopt log.
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		pub := secretsPubKeyAPI(sess, acct, *app)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			env, err := appconfig.Seal(pub, []byte(v))
@@ -617,7 +623,7 @@ func runSecretsSet(args []string) {
 			}
 			set[k] = appconfig.Var{Kind: "secret", Envelope: env}
 		}
-		if _, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+		if _, err := sess.configApply(context.Background(), acct, *app,
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}

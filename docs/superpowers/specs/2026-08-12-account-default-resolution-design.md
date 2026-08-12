@@ -62,9 +62,15 @@ session, in order:
    exactly as today.
 2. **Config default:** the `account` key of the nearest `.carlos/config`
    (same upward walk as the console default, then global). Honored **only
-   when that file's `console` matches the session's console, or the file
-   names no console** — a config pair points at one stack; `-console` to a
-   different stack must not drag the other stack's account along.
+   when that same file's `console` matches the session's console** — the
+   pair is one fact; `-console` to a different stack must not drag the
+   other stack's account along. A consoleless `{"account": …}` is
+   deliberately NOT a wildcard (tightened in review, 2026-08-12): the
+   committed `console` key is nearly inert as repo input — no credential,
+   no request — but an account applying to every console would let a
+   checked-in file silently redirect ships between stacks the caller
+   really is a member of. The chooser always writes the pair, so only a
+   hand-written file can even be consoleless.
 3. **Memberships** via `GET /api/cli/apps`:
    - exactly one → use its **sqid, exact-matched** (`?exact=sqid`), and
      print a muted `account: <name> (<sqid>)` line under the "using …"
@@ -76,7 +82,11 @@ session, in order:
    - zero (unreachable in practice — sign-in mints a personal account) →
      error naming the console.
 4. **Old console** (endpoint 404s) → send `ops`, byte-for-byte today's
-   behavior. No regression against un-upgraded consoles.
+   behavior — but SAID: a muted
+   `account: ops (<console> did not answer with your memberships)` line
+   prints (review, 2026-08-12: a silent ops followed by the membership 404
+   is the exact riddle #157 was filed about, and any 404-shaped thing in
+   front of a console — proxy, mis-stamped route — lands here too).
 
 The resolution happens once per invocation, before the first request that
 needs an account path; verbs that never touch an account path never call it.
@@ -88,7 +98,7 @@ needs an account path; verbs that never touch an account path never call it.
       2. acme (bce)
     account [1-2]:
 
-    save acme as this project's default account? [y/N]
+    save acme as this directory's default account (.carlos/config)? [y/N]
 
 - Pick by number; anything else (including empty) re-prompts once, then
   errors with the non-TTY message. EOF (^D) errors the same way.
@@ -96,6 +106,15 @@ needs an account path; verbs that never touch an account path never call it.
   `./.carlos/config` **in the working directory** — same placement rule as
   `auth default -project` ("run it where you want the file"). Any other
   answer saves nothing.
+- **From `$HOME` the save is not offered at all** (review, 2026-08-12):
+  there `./.carlos/config` IS `~/.carlos/config`, and a y/N buried inside
+  a ship must not silently repoint the machine-wide default console.
+- **A failed save warns and continues** (review, 2026-08-12): the human
+  already answered and the account is known — a read-only checkout must
+  not turn bookkeeping into a dead ship.
+- Resolution is memoized on the session: however many times a verb asks
+  (`secrets set` asks for the seal key and again for the write), the
+  chooser runs at most once and both answers are the same account.
 - The saved value is the account **name** (readable in a committed file);
   it resolves server-side against memberships like any `-account` value.
 - Single-account users never see either prompt.

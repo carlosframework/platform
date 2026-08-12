@@ -217,8 +217,21 @@ func runAccountsList(args []string) {
 	// console API and must keep working on a box that has a registry and no
 	// bucket env, no credentials — while a laptop with neither registry nor
 	// box access (the #157 case) asks its console. An explicit -console
-	// skips the registry even where one exists.
+	// skips the registry even where one exists; an explicit -registry is a
+	// commitment, not a hint — a typo'd path or an EACCES must surface as
+	// registry.Open's own error, never as a silent hop to console mode
+	// answering "not logged in" to someone who asked about a database.
+	explicitRegistry := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "registry" {
+			explicitRegistry = true
+		}
+	})
 	if *consoleFlag == "" {
+		if explicitRegistry {
+			runAccountsListRegistry(*regPath)
+			return
+		}
 		if _, err := os.Stat(*regPath); err == nil {
 			runAccountsListRegistry(*regPath)
 			return

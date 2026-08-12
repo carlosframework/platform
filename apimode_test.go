@@ -2817,18 +2817,95 @@ func TestDefaultAccountSingleMembership(t *testing.T) {
 	}
 }
 
+// forceTerminal pins interactiveTerminal for one test — the real check
+// reads process file descriptors, which a test controls in neither
+// direction (under `go test` stdin is /dev/null, a char device).
+func forceTerminal(t *testing.T, tty bool) {
+	t.Helper()
+	old := interactiveTerminal
+	interactiveTerminal = func() bool { return tty }
+	t.Cleanup(func() { interactiveTerminal = old })
+}
+
 func TestDefaultAccountSeveralNonTTY(t *testing.T) {
 	useTempCredentials(t)
 	captureStdout(t)
+	forceTerminal(t, false)
 	s, _ := accountsConsole(t, http.StatusOK,
 		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
 
-	// Under go test stdin is not a terminal, so several memberships take
-	// the non-interactive refusal — which names every account.
+	// No terminal: several memberships take the non-interactive refusal —
+	// which names every account.
 	_, err := s.defaultAccount(context.Background())
 	want := "you belong to several accounts — say which with -account: tom@keymail.dev (bdk), acme (bce)"
 	if err == nil || err.Error() != want {
 		t.Fatalf("several = %v\nwant %q", err, want)
+	}
+}
+
+func TestDefaultAccountChooserPicksSavesAndMemoizes(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("2\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bce" || !a.Exact {
+		t.Fatalf("chooser pick = %+v, %v; want acme's sqid, exact", a, err)
+	}
+	// y saved the pair to ./.carlos/config (cwd is a temp dir here).
+	cfg, err := loadConfig(filepath.Join(".carlos", "config"))
+	if err != nil || cfg.Account != "acme" || cfg.Console != s.console {
+		t.Fatalf("saved config = %+v, %v; want the acme/%s pair", cfg, err, s.console)
+	}
+	if !strings.Contains(out.String(), "saved: acme") {
+		t.Fatalf("the save must be confirmed:\n%s", out.String())
+	}
+
+	// Asking again is memoized: same answer, no second fetch, no second
+	// chooser (the input reader is already drained — a re-prompt would
+	// EOF into the refusal).
+	a2, err := s.defaultAccount(context.Background())
+	if err != nil || a2 != a {
+		t.Fatalf("second resolution = %+v, %v; want the memoized first", a2, err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want 1 — resolution happens once per invocation", *hits)
+	}
+}
+
+func TestDefaultAccountChooserSaveFailureIsNotFatal(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("1\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	// A read-only working directory: the config walk still reads fine
+	// (nothing exists to read), but MkdirAll(".carlos") cannot create.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cwd, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(cwd, 0o755) })
+	// The human answered; the account is known; the save is bookkeeping.
+	// A read-only checkout must not turn the answer into a dead ship.
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bdk" {
+		t.Fatalf("pick with failing save = %+v, %v; want the pick to stand", a, err)
+	}
+	if !strings.Contains(out.String(), "not saved") {
+		t.Fatalf("a failed save must be said out loud:\n%s", out.String())
 	}
 }
 
@@ -2840,6 +2917,21 @@ func TestDefaultAccountOldConsoleFallsBackToOps(t *testing.T) {
 	a, err := s.defaultAccount(context.Background())
 	if err != nil || a.Seg != "ops" || a.Exact {
 		t.Fatalf("old console = %+v, %v; want the pre-discovery ops default", a, err)
+	}
+}
+
+func TestDefaultAccountOpsFallbackIsSaidOutLoud(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusNotFound, "404 page not found\n")
+
+	// The fallback must not be silent: an invisible ops followed by the
+	// membership 404 is the three-failures-deep riddle #157 is about.
+	if _, err := s.defaultAccount(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "account: ops") || !strings.Contains(out.String(), s.console) {
+		t.Fatalf("the ops fallback must name itself and the console:\n%s", out.String())
 	}
 }
 
@@ -2886,22 +2978,31 @@ func TestDefaultAccountConfigDefault(t *testing.T) {
 		t.Fatalf("the config-sourced account and its file must be printed; got:\n%s", out.String())
 	}
 
-	// A config account with NO console is a pure default: honored too.
+	// A config account with NO console is ignored: the pair is one fact,
+	// and an account key that applied to every console would let a
+	// checked-in file redirect ships across stacks. With zero memberships
+	// behind it, resolution reports those — proving the fall-through.
+	// (Each check below uses a fresh session: resolution memoizes per
+	// invocation, and these are separate invocations.)
 	writeConfig(t, ".", `{"account": "acme"}`)
-	if a, err = s.defaultAccount(context.Background()); err != nil || a.Seg != "acme" {
-		t.Fatalf("consoleless config account = %+v, %v", a, err)
-	}
-
-	// Paired with a DIFFERENT console it is ignored — and with zero
-	// memberships behind it, resolution reports those, proving the walk
-	// fell through to the endpoint.
-	writeConfig(t, ".", `{"console": "https://other.example", "account": "acme"}`)
-	if _, err = s.defaultAccount(context.Background()); err == nil ||
+	s2 := newTestSession(s.console)
+	if _, err = s2.defaultAccount(context.Background()); err == nil ||
 		!strings.Contains(err.Error(), "no account") {
-		t.Fatalf("mismatched config console = %v, want fall-through to memberships", err)
+		t.Fatalf("consoleless config account = %v, want fall-through to memberships", err)
 	}
 	if *hits != 1 {
 		t.Fatalf("endpoint hits = %d, want exactly the fall-through call", *hits)
+	}
+
+	// Paired with a DIFFERENT console it is ignored the same way.
+	writeConfig(t, ".", `{"console": "https://other.example", "account": "acme"}`)
+	s3 := newTestSession(s.console)
+	if _, err = s3.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "no account") {
+		t.Fatalf("mismatched config console = %v, want fall-through to memberships", err)
+	}
+	if *hits != 2 {
+		t.Fatalf("endpoint hits = %d, want one per fall-through", *hits)
 	}
 }
 

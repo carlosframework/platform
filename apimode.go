@@ -45,6 +45,11 @@ type apiSession struct {
 	c       *consoleClient
 	console string // origin, for messages
 	address string
+	// defAcct memoizes defaultAccount's answer: resolution happens once per
+	// invocation however many times a verb asks (runSecretsSet asks twice —
+	// once for the seal key, once for the write; two chooser prompts there
+	// once sealed a value with one account's key and wrote it to another).
+	defAcct *apiAcct
 }
 
 // resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
@@ -262,11 +267,29 @@ func (s *apiSession) listAccounts(ctx context.Context) (accts []apiAccountEntry,
 // guessed account that stayed invisible would be the wrong-deployment
 // mistake this file already refuses everywhere else.
 func (s *apiSession) defaultAccount(ctx context.Context) (apiAcct, error) {
+	if s.defAcct != nil {
+		return *s.defAcct, nil
+	}
+	a, err := s.defaultAccountOnce(ctx)
+	if err == nil {
+		s.defAcct = &a
+	}
+	return a, err
+}
+
+func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 	name, src, fileConsole, err := configAccount()
 	if err != nil {
 		return apiAcct{}, err
 	}
-	if name != "" && (fileConsole == "" || fileConsole == s.console) {
+	// Honored ONLY when the file names THIS console: the pair is one fact.
+	// A consoleless {"account": …} is deliberately not a wildcard — the
+	// console key is nearly inert as committed input (no credential, no
+	// request), but an account that applied to every console would let a
+	// checked-in file silently redirect a ship between stacks the caller
+	// really is a member of. saveConfigAccount always writes the pair, so
+	// only a hand-written file can even be consoleless.
+	if name != "" && fileConsole == s.console {
 		// The name travels verbatim, like a typed -account: the console
 		// resolves it against the caller's memberships, so a stale config
 		// value fails with the same membership 404 a typo would.
@@ -278,9 +301,12 @@ func (s *apiSession) defaultAccount(ctx context.Context) (apiAcct, error) {
 		return apiAcct{}, err
 	}
 	if !supported {
-		// A console from before the listing endpoint cannot say whose
-		// token this is — keep the pre-discovery default so nothing
-		// regresses against an un-upgraded console.
+		// No memberships answer — a console from before the listing
+		// endpoint, or any 404-shaped thing in front of one. Keep the
+		// pre-discovery default so old consoles regress nothing, but SAY
+		// so: a silent ops here followed by the membership 404 is exactly
+		// the three-failures-deep riddle #157 was filed about.
+		mutedf(stdout, "account: ops (%s did not answer with your memberships)", s.console)
 		return apiAcct{Seg: "ops"}, nil
 	}
 	switch len(accts) {
@@ -293,21 +319,30 @@ func (s *apiSession) defaultAccount(ctx context.Context) (apiAcct, error) {
 	if !interactiveTerminal() {
 		return apiAcct{}, severalAccountsErr(accts)
 	}
-	picked, save, err := chooseAccount(os.Stdin, stdout, s.console, accts)
+	// ./.carlos/config in the working directory — the same "run it where
+	// you want the file" rule as `auth default -project`. Except from
+	// $HOME, where that path IS ~/.carlos/config: a y there would silently
+	// repoint the machine-wide default console from inside a ship, so the
+	// save is not offered at all.
+	dest := filepath.Join(".carlos", "config")
+	if abs, err := filepath.Abs(dest); err == nil {
+		if gp, gerr := globalConfigPath(); gerr == nil && abs == gp {
+			dest = ""
+		}
+	}
+	picked, save, err := chooseAccount(chooserIn, stdout, s.console, accts, dest)
 	if err != nil {
 		return apiAcct{}, err
 	}
-	if save {
-		// ./.carlos/config in the working directory — the same "run it
-		// where you want the file" rule as `auth default -project`. The
-		// console is pinned alongside: configAccount reads the pair as one
-		// fact, and an account without its console would silently stop
-		// applying the day the directory's console default changed.
-		path := filepath.Join(".carlos", "config")
-		if err := saveConfigAccount(path, s.console, picked.Name, 0o755); err != nil {
-			return apiAcct{}, err
+	if save && dest != "" {
+		// The save is bookkeeping, never a precondition: the human already
+		// answered, the account is known, and a read-only checkout must
+		// not turn that answer into a dead ship.
+		if err := saveConfigAccount(dest, s.console, picked.Name, 0o755); err != nil {
+			warnf(stdout, "not saved (%s): %v", dest, err)
+		} else {
+			mutedf(stdout, "saved: %s is now this directory's default account (%s)", picked.Name, dest)
 		}
-		mutedf(stdout, "saved: %s is now this directory's default account (%s)", picked.Name, path)
 	}
 	return apiAcct{Seg: picked.Sqid, Exact: true}, nil
 }
@@ -320,8 +355,15 @@ func (s *apiSession) defaultAccount(ctx context.Context) (apiAcct, error) {
 // print it and stop.
 func resolvedAccount(sess *apiSession, raw, rawID *string) apiAcct {
 	a := apiAccount(raw, rawID)
-	if a.Seg != "" || sess == nil {
+	if a.Seg != "" {
 		return a
+	}
+	if sess == nil {
+		// Unreachable from any current verb (each guards its mode before
+		// resolving), and kept LOUD: returning the empty segment would
+		// build /api/cli/apps//<app> and answer a client-side bug with the
+		// membership-404 riddle.
+		log.Fatal("resolvedAccount: no session — a direct-mode path reached API account resolution (a bug in this binary)")
 	}
 	r, err := sess.defaultAccount(context.Background())
 	if err != nil {
