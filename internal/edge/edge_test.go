@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1525,5 +1526,396 @@ func TestNoVersionHeaderOnUnversionedRoute(t *testing.T) {
 	resp := getHostHeader(t, srv.URL, "app.example.com")
 	if got, ok := resp.Header["X-Carlos-Version"]; ok {
 		t.Fatalf("X-Carlos-Version present (%v), want absent for an unversioned route", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Multi-upstream addr routes (HA design Part II, issue #152)
+// ---------------------------------------------------------------------------
+
+// testProbePath is the health path every multi-upstream test configures. It is
+// deliberately NOT "/": countingBackend ignores it, so a counter can never
+// confuse the prober's own traffic for proxied requests — a test that counted
+// probes would report "both upstreams were used" on a proxy that balanced
+// nothing at all.
+const testProbePath = "/healthz"
+
+// countingBackend is an upstream that counts the PROXIED requests it served
+// and answers a fixed body. Probe requests (testProbePath) are answered 200
+// but never counted.
+func countingBackend(t *testing.T, body string) (string, *atomic.Int64) {
+	t.Helper()
+	hits := new(atomic.Int64)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == testProbePath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		hits.Add(1)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String(), hits
+}
+
+// deadAddr reserves a real loopback port and closes the listener immediately,
+// yielding an address that is well-formed and guaranteed to REFUSE
+// connections. That refusal is instant, so a test asserting the dial-failure
+// path never waits out a timeout — and, unlike a made-up port, it cannot
+// collide with something else the machine is running.
+func deadAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close reserved listener: %v", err)
+	}
+	return addr
+}
+
+// healthJSON marshals a probe config the way provision does when it mints a
+// route, so the tests exercise the same column bytes Reload parses in
+// production.
+func healthJSON(t *testing.T, h provision.Health) string {
+	t.Helper()
+	b, err := json.Marshal(h)
+	if err != nil {
+		t.Fatalf("marshal health: %v", err)
+	}
+	return string(b)
+}
+
+// frozenHealth is a probe config whose cadence cannot fire within a test: one
+// tick runs immediately on Sync (hostProber.run), then nothing for a minute,
+// and fail_after is far beyond what a single tick could reach. Any live-set
+// change a test observes under it therefore came from the REQUEST path's
+// dial-failure fast path (proberSet.Eject), never from a probe.
+func frozenHealth() provision.Health {
+	return provision.Health{Path: testProbePath, Status: 200, IntervalMS: 60000, FailAfter: 1000, RiseAfter: 1000}
+}
+
+func TestMultiUpstreamBalancesAcrossLiveBackends(t *testing.T) {
+	addrA, hitsA := countingBackend(t, "A")
+	addrB, hitsB := countingBackend(t, "B")
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "ha.example.com", Kind: "service", Status: "ready",
+		Addrs:  addrA + "," + addrB,
+		Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for i := 0; i < 20; i++ {
+		code, body := getHost(t, srv.URL, "ha.example.com")
+		if code != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200", i, code)
+		}
+		if body != "A" && body != "B" {
+			t.Fatalf("request %d: body = %q, want one of the two upstreams", i, body)
+		}
+	}
+	if hitsA.Load() == 0 || hitsB.Load() == 0 {
+		t.Fatalf("upstream hits = A:%d B:%d, want BOTH non-zero (round-robin over the live set)",
+			hitsA.Load(), hitsB.Load())
+	}
+	if total := hitsA.Load() + hitsB.Load(); total != 20 {
+		t.Fatalf("upstreams served %d requests, want exactly 20 (no request served twice or dropped)", total)
+	}
+}
+
+func TestDialFailureRetriesOtherUpstreamNoUserError(t *testing.T) {
+	dead := deadAddr(t)
+	addrA, hitsA := countingBackend(t, "A")
+
+	reg := openReg(t)
+	// Dead upstream FIRST in the list, so the very first request must retry
+	// past it inside the same request rather than answering an error.
+	if err := reg.Upsert(registry.Route{
+		Host: "ha.example.com", Kind: "service", Status: "ready",
+		Addrs:  dead + "," + addrA,
+		Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for i := 0; i < 10; i++ {
+		code, body := getHost(t, srv.URL, "ha.example.com")
+		if code != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200 — a dead upstream must cost a retry, not a user-visible error", i, code)
+		}
+		if body != "A" {
+			t.Fatalf("request %d: body = %q, want %q (the live upstream)", i, body, "A")
+		}
+	}
+	if got := hitsA.Load(); got != 10 {
+		t.Fatalf("live upstream served %d requests, want 10", got)
+	}
+	// The fast path: frozenHealth's cadence cannot have ejected anything, so
+	// this can only be the in-request dial failure.
+	if live := e.probers.Live("ha.example.com"); !slices.Equal(live, []string{addrA}) {
+		t.Fatalf("live set = %v, want [%s] — a failed dial must eject %s immediately", live, addrA, dead)
+	}
+}
+
+func TestAllUpstreamsDownAnswers503WithRetryAfter(t *testing.T) {
+	dead1, dead2 := deadAddr(t), deadAddr(t)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "ha.example.com", Kind: "service", Status: "ready",
+		Addrs:  dead1 + "," + dead2,
+		Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	resp := getHostHeader(t, srv.URL, "ha.example.com")
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (a dark upstream set is 'come back shortly', not the stdlib's bare 502)", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("Retry-After = %q, want %q", got, "2")
+	}
+	// A second request must answer the same way rather than hanging or
+	// escalating: every upstream is ejected by now, so the live set is empty
+	// and the transport never dials at all.
+	resp2 := getHostHeader(t, srv.URL, "ha.example.com")
+	if resp2.StatusCode != http.StatusServiceUnavailable || resp2.Header.Get("Retry-After") != "2" {
+		t.Fatalf("second request = %d Retry-After %q, want 503/2 with an empty live set",
+			resp2.StatusCode, resp2.Header.Get("Retry-After"))
+	}
+	if live := e.probers.Live("ha.example.com"); len(live) != 0 {
+		t.Fatalf("live set = %v, want empty after both upstreams refused", live)
+	}
+}
+
+func TestSingleAddrWithHealthGets503Semantics(t *testing.T) {
+	dead := deadAddr(t)
+
+	reg := openReg(t)
+	// One upstream, carried in the LEGACY Addr column, but with health
+	// configured: probing is what buys the 503 semantics, not the count.
+	if err := reg.Upsert(registry.Route{
+		Host: "solo.example.com", Kind: "service", Status: "ready",
+		Addr:   dead,
+		Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	resp := getHostHeader(t, srv.URL, "solo.example.com")
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 for a probed single upstream", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("Retry-After = %q, want %q", got, "2")
+	}
+	// A probed single-addr route is on the dashboard like any other.
+	if st, ok := e.probers.State()["solo.example.com"]; !ok || len(st) != 1 || st[0].Addr != dead {
+		t.Fatalf("prober state = %v, want one entry for %s", st, dead)
+	}
+}
+
+func TestLegacySingleAddrRouteUnchanged(t *testing.T) {
+	dead := deadAddr(t)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "legacy.example.com", Kind: "service", Status: "ready", Addr: dead,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	resp := getHostHeader(t, srv.URL, "legacy.example.com")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 — an UNPROBED route must keep its pre-multi-upstream behavior byte for byte", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want absent on the legacy path", got)
+	}
+	if st := e.probers.State(); len(st) != 0 {
+		t.Fatalf("prober state = %v, want empty — a route with no health config is not probed", st)
+	}
+}
+
+func TestReloadSwapsUpstreamSet(t *testing.T) {
+	addrA, _ := countingBackend(t, "A")
+	addrB, _ := countingBackend(t, "B")
+	health := healthJSON(t, frozenHealth())
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "ha.example.com", Kind: "service", Status: "ready",
+		Addrs: addrA, Health: health,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	if code, body := getHost(t, srv.URL, "ha.example.com"); code != http.StatusOK || body != "A" {
+		t.Fatalf("pre-reload = %d %q, want 200 %q", code, body, "A")
+	}
+
+	// Write via a SECOND handle, the cross-process shape a reconcile pass has.
+	reg2, err := registry.Open(reg.Path())
+	if err != nil {
+		t.Fatalf("open second handle: %v", err)
+	}
+	if err := reg2.SetUpstreams("ha.example.com", addrB, health); err != nil {
+		t.Fatalf("SetUpstreams: %v", err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	if code, body := getHost(t, srv.URL, "ha.example.com"); code != http.StatusOK || body != "B" {
+		t.Fatalf("post-reload = %d %q, want 200 %q (the new upstream set must be served)", code, body, "B")
+	}
+	st := e.probers.State()["ha.example.com"]
+	if len(st) != 1 || st[0].Addr != addrB {
+		t.Fatalf("prober state = %v, want exactly one entry for %s — the probe specs must follow the route", st, addrB)
+	}
+}
+
+// upgradeEchoBackend answers a protocol-switch handshake the way a WebSocket
+// server does — 101, then raw bytes on the hijacked connection — prefixing
+// whatever it reads with tag so a test can tell WHICH upstream served it.
+func upgradeEchoBackend(t *testing.T, tag string) string {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == testProbePath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "not hijackable", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		if err := buf.Flush(); err != nil {
+			return
+		}
+		line, err := buf.ReadString('\n')
+		if err != nil {
+			return
+		}
+		buf.WriteString(tag + ":" + line)
+		buf.Flush()
+	}))
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String()
+}
+
+// TestMultiUpstreamServesWebSocketUpgrade guards the one thing multiProxy's
+// upstream keep-alive suppression could plausibly have broken. A transport
+// with DisableKeepAlives normally adds `Connection: close` to its outbound
+// request, which would poison a protocol-switch handshake — the stdlib
+// exempts upgrade requests from that (transport.go's isProtocolSwitchHeader
+// check), and this test is what keeps that exemption load-bearing rather than
+// assumed.
+func TestMultiUpstreamServesWebSocketUpgrade(t *testing.T) {
+	addr := upgradeEchoBackend(t, "ws")
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "ws.example.com", Kind: "service", Status: "ready",
+		Addrs: addr, Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	c, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial edge: %v", err)
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if _, err := fmt.Fprint(c, "GET /socket HTTP/1.1\r\nHost: ws.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read handshake response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("handshake status = %d, want 101 — an upgrade over a multi-upstream route must switch protocols", resp.StatusCode)
+	}
+	if _, err := fmt.Fprint(c, "ping\n"); err != nil {
+		t.Fatalf("write post-upgrade frame: %v", err)
+	}
+	line, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read post-upgrade frame: %v", err)
+	}
+	if line != "ws:ping\n" {
+		t.Fatalf("post-upgrade echo = %q, want %q — bytes must flow both ways after the switch", line, "ws:ping\n")
 	}
 }
