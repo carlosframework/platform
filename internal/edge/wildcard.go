@@ -65,6 +65,19 @@ type wildcardManager struct {
 	appsDomain    string
 	hosts         func() []string // live route hosts (Edge.currentHosts)
 
+	// delegated lists customer domains approved for delegated-challenge
+	// wildcard issuance (spec §4: claim-derived; nil = none). Their
+	// challenge TXTs publish into delegationZone — our own zone — at
+	// _acme-challenge.<parent>.<delegationZone>, which the customer has
+	// CNAMEd _acme-challenge.<parent> to. The platform never touches,
+	// or knows, the customer's DNS provider.
+	delegated      func() []string
+	delegationZone string
+
+	// delegatedSet is refresh()'s snapshot of delegated(), read by
+	// challengeFQDN under mu (issuance runs on run()'s goroutine).
+	delegatedSet map[string]bool
+
 	mu      sync.Mutex
 	parents []string // last computed parent set (sorted)
 	certs   map[string]*tls.Certificate
@@ -81,17 +94,20 @@ type wildcardManager struct {
 	wake chan struct{}
 }
 
-func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
+func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, delegated func() []string, delegationZone string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
 	return &wildcardManager{
-		cache:         cache,
-		dns:           dns,
-		directory:     envOr("CARLOS_ACME_DIRECTORY", letsEncryptDirectory),
-		staticDomains: staticDomains,
-		appsDomain:    strings.ToLower(strings.TrimSpace(appsDomain)),
-		hosts:         hosts,
-		certs:         map[string]*tls.Certificate{},
-		nextAttempt:   map[string]time.Time{},
-		wake:          make(chan struct{}, 1),
+		cache:          cache,
+		dns:            dns,
+		directory:      envOr("CARLOS_ACME_DIRECTORY", letsEncryptDirectory),
+		staticDomains:  staticDomains,
+		appsDomain:     strings.ToLower(strings.TrimSpace(appsDomain)),
+		hosts:          hosts,
+		delegated:      delegated,
+		delegationZone: strings.ToLower(strings.TrimSpace(delegationZone)),
+		certs:          map[string]*tls.Certificate{},
+		nextAttempt:    map[string]time.Time{},
+		delegatedSet:   map[string]bool{},
+		wake:           make(chan struct{}, 1),
 	}
 }
 
@@ -136,10 +152,23 @@ func parentsFor(static []string, appsDomain string, hosts []string) []string {
 // still skips any parent whose nextAttempt hasn't passed, so a wake only
 // advances parents that aren't already backing off.
 func (w *wildcardManager) refresh() {
-	parents := parentsFor(w.staticDomains, w.appsDomain, w.hosts())
+	var delegated []string
+	if w.delegated != nil {
+		for _, d := range w.delegated() {
+			if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
+				delegated = append(delegated, d)
+			}
+		}
+	}
+	parents := parentsFor(append(append([]string(nil), w.staticDomains...), delegated...), w.appsDomain, w.hosts())
 	now := time.Now()
 	w.mu.Lock()
 	w.parents = parents
+	set := make(map[string]bool, len(delegated))
+	for _, d := range delegated {
+		set[d] = true
+	}
+	w.delegatedSet = set
 	need := false
 	for _, p := range parents {
 		c := w.certs[p]
@@ -242,6 +271,26 @@ func coversParent(cert *tls.Certificate, parent string) bool {
 	}
 	pub, ok := priv.Public().(interface{ Equal(crypto.PublicKey) bool })
 	return ok && pub.Equal(cert.Leaf.PublicKey)
+}
+
+// challengeFQDN returns where parent's DNS-01 TXT is published: the
+// delegation target inside our own zone for delegated parents, or
+// directly at _acme-challenge.<parent> otherwise. With no delegation
+// zone configured the direct form is used for everyone — the
+// misconfigured state degrades to the historical behavior and per-host
+// issuance keeps covering (obtain will fail on the CA's lookup, log,
+// and back off — never a dead edge).
+func (w *wildcardManager) challengeFQDN(parent string) string {
+	if w.delegationZone != "" && w.isDelegated(parent) {
+		return "_acme-challenge." + parent + "." + w.delegationZone
+	}
+	return "_acme-challenge." + parent
+}
+
+func (w *wildcardManager) isDelegated(parent string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.delegatedSet[parent]
 }
 
 // wildcardPEMKey is the cache key for a parent's wildcard cert+key PEM —
@@ -448,7 +497,7 @@ func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, p
 		return err
 	}
 
-	challengeFQDN := "_acme-challenge." + parent
+	challengeFQDN := w.challengeFQDN(parent)
 	cleanup, err := w.dns.present(ctx, challengeFQDN, txt)
 	if err != nil {
 		return fmt.Errorf("publish challenge TXT: %v", err)
@@ -532,7 +581,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
 		return nil
 	}
-	return newWildcardManager(static, appsDomain, e.currentHosts, cache, dns)
+	return newWildcardManager(static, appsDomain, e.currentHosts, nil, os.Getenv("CARLOS_ACME_DELEGATION_ZONE"), cache, dns)
 }
 
 // wrapGetCertificate serves the wildcard for covered names and hands
