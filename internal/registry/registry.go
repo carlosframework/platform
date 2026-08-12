@@ -1176,6 +1176,61 @@ func (r *Registry) SetSeed(host, seed string) error {
 	return nil
 }
 
+// SetProvisioned stamps (or clears) the flag that marks a route as the
+// instance-provisioning reconcile pass's own — a narrow UPDATE, same
+// rationale as SetSeed. It errors when no row matched, the SetChannel
+// contract: the pass must notice a row that vanished under it rather than
+// silently doing nothing.
+//
+// This flag is an authority transfer, not a label: it is the condition that
+// GRANTS the reconcile pass's removal phase authority over a row (that loop
+// also gates on region/pool scope and on the record being gone). Only that pass's
+// adoption step (provision.Reconcile, design §4.2) should ever set it, and
+// it does so only after matching the row's shape against the record.
+func (r *Registry) SetProvisioned(host string, on bool) error {
+	v := 0
+	if on {
+		v = 1
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET provisioned = ? WHERE host = ?`, v, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetStatusNamed flips a route's public-status-page naming opt-in as a narrow
+// UPDATE, same rationale as SetSeed (a read-modify-write Upsert racing a
+// deploy's SetVersions or the activator's SetNextDue would clobber those). It
+// errors when no row matched, the SetChannel contract: the provisioning
+// reconcile pass converges this column from the instance record and must
+// notice a row that vanished under it rather than silently doing nothing.
+func (r *Registry) SetStatusNamed(host string, on bool) error {
+	v := 0
+	if on {
+		v = 1
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status_named = ? WHERE host = ?`, v, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
 // DueInstances returns hibernatable instance routes whose next_due has
 // arrived (0 means no schedule and never matches).
 func (r *Registry) DueInstances(now int64) ([]Route, error) {

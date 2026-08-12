@@ -12,6 +12,71 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// A schema-1 record exactly as the flagship and tito buckets hold it today:
+// none of the shape fields exist. Every one must default to what reconcile
+// hardcoded before they were introduced — a non-nil Hibernate here, or a
+// Kind that does not fall back to "instance", rewrites the fleet on the
+// first pass after deploy. This is the additive wire-shape rule stated as a
+// test; do not relax it.
+func TestRecordWireShapeIsAdditive(t *testing.T) {
+	const legacy = `{"schema":1,"host":"acme.go.tito.io","slug":"acme","app":"tito",` +
+		`"account":"bab","pool":"tito","region":"ie","channel":"stable",` +
+		`"created_at":"2026-08-04T09:00:00Z"}`
+	var rec Record
+	if err := json.Unmarshal([]byte(legacy), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Kind != "" {
+		t.Errorf("Kind = %q, want empty", rec.Kind)
+	}
+	if rec.Addr != "" {
+		t.Errorf("Addr = %q, want empty", rec.Addr)
+	}
+	if rec.Unit != "" {
+		t.Errorf("Unit = %q, want empty", rec.Unit)
+	}
+	if rec.Environment != "" {
+		t.Errorf("Environment = %q, want empty", rec.Environment)
+	}
+	if rec.StatusNamed != nil {
+		t.Errorf("StatusNamed = %v, want nil — absent and false are different facts here too", rec.StatusNamed)
+	}
+	if rec.StatusNamedOrDefault() {
+		t.Error("StatusNamedOrDefault() = true, want false — reconcile minted StatusNamed:false for these")
+	}
+	if rec.Hibernate != nil {
+		t.Errorf("Hibernate = %v, want nil — absent and false are different facts here", rec.Hibernate)
+	}
+	if got := rec.KindOrDefault(); got != "instance" {
+		t.Errorf("KindOrDefault() = %q, want instance", got)
+	}
+	if !rec.DerivesPaths() {
+		t.Error("DerivesPaths() = false, want true — a legacy record is a socket-backed instance")
+	}
+	if !rec.HibernateOrDefault() {
+		t.Error("HibernateOrDefault() = false, want true — reconcile mints Hibernate:true for these today")
+	}
+}
+
+// The console rewrites records (plan 2's PUT). A rewrite must not sprout
+// keys the reader before it did not know, so every added field is
+// omitempty and a record carrying none of them marshals to exactly what it
+// marshalled to before.
+func TestRecordMarshalOmitsAbsentShapeFields(t *testing.T) {
+	body, err := json.Marshal(Record{
+		Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
+		Account: "bab", Pool: "tito", Region: "ie", Channel: "stable",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"kind", "addr", "unit", "hibernate", "environment", "status_named"} {
+		if strings.Contains(string(body), `"`+key+`"`) {
+			t.Errorf("marshalled record carries %q when it was never set: %s", key, body)
+		}
+	}
+}
+
 func TestValidHost(t *testing.T) {
 	cases := []struct {
 		host, domain string
@@ -421,5 +486,100 @@ func TestPutManifestIfMatch(t *testing.T) {
 	final, err := GetManifest(ctx, s, "bad", "tito")
 	if err != nil || final.Channel != "beta" {
 		t.Fatalf("manifest after stale write = %+v %v, want the guarded update's beta", final, err)
+	}
+}
+
+func TestValidKind(t *testing.T) {
+	for _, k := range []string{"", "instance", "service", "static"} {
+		if !ValidKind(k) {
+			t.Errorf("ValidKind(%q) = false, want true", k)
+		}
+	}
+	// "status" is the platform's own status-page class, not an app's.
+	for _, k := range []string{"status", "Instance", "unti", "instance "} {
+		if ValidKind(k) {
+			t.Errorf("ValidKind(%q) = true, want false", k)
+		}
+	}
+}
+
+func TestValidateShape(t *testing.T) {
+	yes := true
+	base := Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
+		Account: "bab", Channel: "stable"}
+	with := func(f func(*Record)) Record {
+		r := base
+		f(&r)
+		return r
+	}
+	ok := []struct {
+		name string
+		rec  Record
+	}{
+		{"legacy instance", base},
+		{"addr tenant", with(func(r *Record) { r.Addr = "127.0.0.1:8090" })},
+		{"unit-owned tenant", with(func(r *Record) { r.Addr = "127.0.0.1:8090"; r.Unit = "console.service" })},
+		{"service with addr", with(func(r *Record) { r.Kind = "service"; r.Addr = "127.0.0.1:8090" })},
+		{"static", with(func(r *Record) { r.Kind = "static" })},
+		{"explicitly non-hibernating instance", with(func(r *Record) { r.Hibernate = new(bool) })},
+	}
+	for _, c := range ok {
+		if err := ValidateShape(c.rec); err != nil {
+			t.Errorf("%s: ValidateShape = %v, want nil", c.name, err)
+		}
+	}
+	bad := []struct {
+		name string
+		rec  Record
+	}{
+		{"bogus kind", with(func(r *Record) { r.Kind = "unti" })},
+		{"status kind", with(func(r *Record) { r.Kind = "status" })},
+		{"addr without port", with(func(r *Record) { r.Addr = "127.0.0.1" })},
+		{"addr with garbage port", with(func(r *Record) { r.Addr = "127.0.0.1:abc" })},
+		{"unit typo", with(func(r *Record) { r.Unit = "console" })},
+		{"bad environment name", with(func(r *Record) { r.Environment = "Demo" })},
+		{"service with no addr", with(func(r *Record) { r.Kind = "service" })},
+		{"static with addr", with(func(r *Record) { r.Kind = "static"; r.Addr = "127.0.0.1:8090" })},
+		{"static with unit", with(func(r *Record) { r.Kind = "static"; r.Unit = "console.service" })},
+		{"static hibernating", with(func(r *Record) { r.Kind = "static"; r.Hibernate = &yes })},
+		// The same wedge from the other side: edge's activator gate is
+		// `Kind == "instance" && Hibernate`, which Addr does not exclude, so
+		// this route would be armed for a wake it has no socket for.
+		{"addr hibernating", with(func(r *Record) { r.Addr = "127.0.0.1:8090"; r.Hibernate = &yes })},
+		{"addr service hibernating", with(func(r *Record) {
+			r.Kind = "service"
+			r.Addr = "127.0.0.1:8090"
+			r.Hibernate = &yes
+		})},
+	}
+	for _, c := range bad {
+		if err := ValidateShape(c.rec); err == nil {
+			t.Errorf("%s: ValidateShape = nil, want a refusal", c.name)
+		}
+	}
+}
+
+// Design §3.2: the suffix pin stays exactly where the traversal danger is,
+// and nowhere else.
+func TestValidRecordHostFollowsPathDerivation(t *testing.T) {
+	socketBacked := Record{Host: "acme.go.tito.io"}
+	if !ValidRecordHost(socketBacked, "go.tito.io") {
+		t.Error("a socket-backed instance under its own domain was refused")
+	}
+	offDomain := Record{Host: "carloku.com"}
+	if ValidRecordHost(offDomain, "go.tito.io") {
+		t.Error("a socket-backed instance escaped its domain suffix — that is the traversal rail")
+	}
+	static := Record{Host: "carloku.com", Kind: "static"}
+	if !ValidRecordHost(static, "go.tito.io") {
+		t.Error("a static apex was refused; it derives no path and needs shape validation only")
+	}
+	addrBacked := Record{Host: "console.platform.tito.io", Addr: "127.0.0.1:8090"}
+	if !ValidRecordHost(addrBacked, "go.tito.io") {
+		t.Error("an addr-backed tenant off-domain was refused; it derives no path")
+	}
+	hostile := Record{Host: "../../etc/passwd", Kind: "static"}
+	if ValidRecordHost(hostile, "go.tito.io") {
+		t.Error("a hostile host passed the shape check")
 	}
 }

@@ -1640,6 +1640,56 @@ func TestValidTunnelNameLengthBoundary(t *testing.T) {
 	}
 }
 
+func TestSetProvisioned(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "a.example.com", Kind: "instance", App: "x", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetProvisioned("a.example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := r.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rt.Provisioned {
+		t.Error("SetProvisioned(true) did not stamp the column")
+	}
+	if err := r.SetProvisioned("missing.example.com", true); err == nil {
+		t.Error("SetProvisioned on an unknown host returned nil; want an error (the SetChannel contract)")
+	}
+}
+
+func TestSetStatusNamed(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "a.example.com", Kind: "instance", App: "x", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetStatusNamed("a.example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := r.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rt.StatusNamed {
+		t.Error("SetStatusNamed(true) did not stamp the column")
+	}
+	if err := r.SetStatusNamed("a.example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	rt, err = r.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.StatusNamed {
+		t.Error("SetStatusNamed(false) did not clear the column")
+	}
+	if err := r.SetStatusNamed("missing.example.com", true); err == nil {
+		t.Error("SetStatusNamed on an unknown host returned nil; want an error (the SetChannel contract)")
+	}
+}
+
 // TestSetFleetBoxRoundTrips mirrors TestSetTunnel's shape: SetFleetBox is a
 // narrow UPDATE on the new fleet_box column, which records which fleet box
 // is CURRENTLY serving a placed route (distinct from Region/placement

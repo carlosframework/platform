@@ -340,6 +340,10 @@ never silently dropped. App names are opt-in only, via `carlos add
 -status-named`, and everything else folds into one honest `apps_unlisted`
 count, so the aggregate never lies by omission.
 
+A route added this way is described by no bucket record, so nothing converges
+it: its channel and environment are box-local until an instance record adopts
+it. A provisioned route's channel is repointed through the record, not here.
+
 **Config surface** — every env var this feature reads, gathered here since
 no single reader owns the whole contract:
 
