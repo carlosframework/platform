@@ -252,21 +252,38 @@ func staticOnlyRecords(recs []apiInstanceRecord) bool {
 	return true
 }
 
-// staticRecordChannel is the channel of the static record naming host, or ""
-// — the record a first-route attach wrote already knows what its domain
-// follows, so a redeploy needs no -channel and no channels-listing round
-// trip. "" (host absent, or no -host at all) sends the caller to the
-// channels listing instead.
+// staticRecordChannel resolves a static-path deploy's channel from the
+// records themselves — the record a first-route attach wrote already knows
+// what its domain follows, so a redeploy needs no -channel and no
+// channels-listing round trip. With -host, it is that host's record's
+// channel; without, it is the single distinct non-empty channel the records
+// agree on — the no-host redeploy is watching THOSE hosts, so their own
+// channel is the only one that keeps the promote and the watch pointed at
+// the same thing (a channels listing that happened to hold one OTHER
+// channel would promote onto it while watching hosts following another).
+// "" — host unrecorded, records disagreeing, or nothing recorded — sends
+// the caller to the channels listing (and its refusal names -channel).
 func staticRecordChannel(recs []apiInstanceRecord, host string) string {
-	if host == "" {
+	if host != "" {
+		for _, r := range recs {
+			if r.Host == host {
+				return r.Channel
+			}
+		}
 		return ""
 	}
+	channel := ""
 	for _, r := range recs {
-		if r.Host == host {
-			return r.Channel
+		if r.Channel == "" {
+			continue
+		}
+		if channel == "" {
+			channel = r.Channel
+		} else if r.Channel != channel {
+			return "" // disagreeing records: a human picks, via -channel
 		}
 	}
-	return ""
+	return channel
 }
 
 // staticDeployHosts resolves the hosts a static-path deploy watches. -host
@@ -284,6 +301,12 @@ func staticDeployHosts(hostFlag string, recs []apiInstanceRecord) ([]string, err
 	}
 	var hosts []string
 	for _, r := range recs {
+		// Static records only, so the helper holds its own invariant
+		// rather than trusting the caller's gate: an instance record's
+		// host is adopted and watched via the instance path, never here.
+		if r.Kind != "static" {
+			continue
+		}
 		hosts = append(hosts, r.Host)
 	}
 	if len(hosts) > 0 {
@@ -341,6 +364,14 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 // but it is still a write request this deploy has no business sending: the
 // list already proves there is nothing to do, and only a host held by a
 // DIFFERENT owner answers 409 "hostname unavailable".
+//
+// Since the kind-aware static gate, this runs on REDEPLOYS too (records
+// present), not just the first deploy — so a 401/403 on the GET aborting
+// the whole deploy is a question worth answering: the domains door sits
+// behind the SAME instanceGate as the instanceList runDeploy has already
+// passed, so a token that got this far can list domains too, and a 401/403
+// here means the credential genuinely lost authority mid-deploy — worth
+// stopping for, not degrading past.
 func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord) {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {

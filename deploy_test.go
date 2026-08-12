@@ -1168,10 +1168,34 @@ func TestDeployTargetsStaticKindAware(t *testing.T) {
 		t.Fatal("second host never consulted the channels listing")
 	}
 
-	// No -host at all: the static records themselves are the watch targets.
-	_, hosts, static, err = deployTargets([]apiInstanceRecord{staticRec}, "static", "canary/site", "", channels)
-	if err != nil || !static || len(hosts) != 1 || hosts[0] != "site.example.test" {
-		t.Fatalf("no -host = hosts %v static %v err %v, want the record's host watched", hosts, static, err)
+	// No -host at all — the obvious redeploy invocation once a domain is
+	// attached: the records are the watch targets AND their agreed channel
+	// is the promote target, with no -channel and NO channels round trip. A
+	// listing that happened to hold one other channel must not win here —
+	// promoting onto it while watching hosts that follow the record's
+	// channel would verify the wrong thing (re-review, important #1).
+	channelsCalled = false
+	ch, hosts, static, err = deployTargets([]apiInstanceRecord{staticRec}, "static", "", "", channels)
+	if err != nil || !static || len(hosts) != 1 || hosts[0] != "site.example.test" || ch != "canary/site" {
+		t.Fatalf("no -host = ch %q hosts %v static %v err %v, want the record's host watched on the record's channel", ch, hosts, static, err)
+	}
+	if channelsCalled {
+		t.Fatal("no -host redeploy consulted the channels listing — the records already agree on a channel")
+	}
+
+	// Records DISAGREEING on a channel resolve nothing: fall through to the
+	// channels listing (whose single entry answers, and whose plural case
+	// refuses naming -channel) rather than guessing between the records.
+	twoChannels := []apiInstanceRecord{
+		{Host: "site.example.test", Channel: "canary/site", Kind: "static"},
+		{Host: "blog.example.test", Channel: "canary/blog", Kind: "static"},
+	}
+	ch, hosts, static, err = deployTargets(twoChannels, "static", "", "", channels)
+	if err != nil || !static || len(hosts) != 2 || ch != "canary/other" {
+		t.Fatalf("disagreeing records = ch %q hosts %v static %v err %v, want the listing's channel via fallthrough", ch, hosts, static, err)
+	}
+	if !channelsCalled {
+		t.Fatal("disagreeing records never fell through to the channels listing")
 	}
 
 	// A real instance record still pulls a -kind static deploy onto the
