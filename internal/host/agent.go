@@ -318,6 +318,9 @@ func RunAgent(args []string) {
 	// calling it directly would block the front door forever.
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
 		go tunnelLoop(e)
+		m := edge.NewUsageMeter()
+		e.EnableUsage(m)
+		go usageLoop(m.Drain)
 	})
 
 	// The edge has drained; take the children down too (they're this process's

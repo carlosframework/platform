@@ -76,3 +76,9 @@ variable "route53_zone_ids" {
     error_message = "route53_zone_ids entries must be bare hosted-zone ids (Z...), not /hostedzone/-prefixed paths or wildcards."
   }
 }
+
+variable "enable_cost_explorer" {
+  description = "Grant ce:GetCostAndUsage so a console on this box can pull the monthly bill for the economics dashboard"
+  type        = bool
+  default     = false
+}

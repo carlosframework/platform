@@ -63,6 +63,8 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "economics":
+		runEconomics(args)
 	case "store":
 		runStore(args)
 	case "logs":
@@ -179,6 +181,7 @@ Your deployment — stand up and administer boxes, routes and accounts
                    revoke a capability, hibernate it, change its backing
   instances       with no sub-verb: list THIS box's registry routes
   release-keygen  mint the root signing key, or a scoped signing key
+  economics       record the month's AWS bill for the economics dashboard
   status          -live: what every box last reported; -dry-run: leak check
 
 On the host — what systemd runs; rarely typed by hand

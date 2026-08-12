@@ -74,20 +74,37 @@ var _ Provisioner = (*awsProvisioner)(nil)
 // twin, so a non-AWS backend (endpoint set, "aws" backend) still means
 // IAM-against-real-AWS in v1 — there is nothing else for it to point at.
 func NewAWSProvisioner(ctx context.Context, region, endpoint string) (Provisioner, error) {
+	s3Client, err := S3ClientFor(ctx, region, endpoint)
+	if err != nil {
+		return nil, err
+	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("objstore: load aws config: %w", err)
 	}
-	s3Client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+	iamClient := iam.NewFromConfig(cfg)
+	return &awsProvisioner{s3: s3Client, iam: iamClient, region: region}, nil
+}
+
+// S3ClientFor builds a bare *s3.Client the same way NewAWSProvisioner builds
+// its own — region + the s3compat-style option layering (BaseEndpoint,
+// UsePathStyle, the checksum pair) applied only when endpoint is non-empty —
+// for callers that need the raw client rather than the Provisioner seam.
+// The economics storage sweep (console.sizeProvisionedStore) is the first:
+// it sizes a tenant's provisioned bucket directly, with no IAM involved.
+func S3ClientFor(ctx context.Context, region, endpoint string) (*awss3.Client, error) {
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+	if err != nil {
+		return nil, fmt.Errorf("objstore: load aws config: %w", err)
+	}
+	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		}
-	})
-	iamClient := iam.NewFromConfig(cfg)
-	return &awsProvisioner{s3: s3Client, iam: iamClient, region: region}, nil
+	}), nil
 }
 
 // ---- policy document --------------------------------------------------

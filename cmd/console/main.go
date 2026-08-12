@@ -260,6 +260,11 @@ func serve() {
 	// here rather than in NewServer so constructing a Server — which every
 	// console test does — never starts a goroutine or sends mail.
 	go srv.StartAlertWatcher(context.Background())
+	// The economics pass writes the daily usage/census/storage/statement
+	// objects and pulls the AWS bill (internal/console/economicspass.go).
+	// Same placement rule as the alert watcher: started here, never in
+	// NewServer, so constructing a Server stays goroutine-free.
+	go srv.StartEconomicsPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	log.Printf("console: %s listening on %s", origin, addr)
 	log.Fatal(http.ListenAndServe(addr, srv))
