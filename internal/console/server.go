@@ -10,10 +10,12 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,11 +29,13 @@ import (
 
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/usage"
 )
 
 //go:embed templates/*.html
@@ -155,6 +159,204 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// parse yields "", which the template's own {{if}} already handles as
 	// "not placed" — the same reading appPlacement itself takes.
 	"fleetName": func(target string) string { f, _ := registry.FleetPlacement(target); return f },
+
+	// ---- /fleet/economics (Task 13): server-side arithmetic mirroring
+	// internal/economics/compute.go, so the page's initial render needs no
+	// JS to show real numbers — see economics.html's inline script for the
+	// live-recompute twin of every function below (same names, JS-cased).
+
+	// usd renders a signed dollar figure — negative (a box or account
+	// running at a loss under the active scenario) as "-$N.NN", never a
+	// bare minus glued to the sign the reader expects at the front.
+	"usd": func(v float64) string {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "—"
+		}
+		if v < 0 {
+			return fmt.Sprintf("-$%.2f", -v)
+		}
+		return fmt.Sprintf("$%.2f", v)
+	},
+	// pctf is pct (above) for a plain, never-nil float64 — margin and
+	// utilization fractions (economics.AccountEconomics.MarginFrac,
+	// BoxEconomics.Utilization) are always populated, never a *float64
+	// "no reading yet" case pct exists to dash out.
+	"pctf": func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) },
+	// marginMultiple renders cost-plus's margin knob the way an operator
+	// thinks about markup, not the accounting fraction it's stored as:
+	// multiple = 1/(1-margin), so the default 0.8 reads "5.0× cost" per the
+	// brief. Out of Validate's legal [0,1) range is "—", never a divide by
+	// zero or a negative multiple.
+	"marginMultiple": func(margin float64) string {
+		if margin < 0 || margin >= 1 {
+			return "—"
+		}
+		return fmt.Sprintf("%.1f×", 1/(1-margin))
+	},
+	"add": func(vs ...float64) float64 {
+		var sum float64
+		for _, v := range vs {
+			sum += v
+		}
+		return sum
+	},
+	"sub": func(a, b float64) float64 { return a - b },
+	"mul": func(a, b float64) float64 { return a * b },
+	// marginOf is economics.PriceAccount's margin formula
+	// ((revenue-cost)/revenue, 0 when revenue is 0), applied to the
+	// dashboard's period TOTALS rather than one account — the "achieved
+	// margin" headline tile.
+	"marginOf": func(revenue, cost float64) float64 {
+		if revenue <= 0 {
+			return 0
+		}
+		return (revenue - cost) / revenue
+	},
+	// sumAcctCost/sumAcctRevenue/sumBoxIdle fold EconomicsView.Accounts /
+	// .Boxes into the headline tiles' period totals: total cost is every
+	// account's allocated+metered cost, PLUS every box's unallocated idle
+	// headroom (never smeared across tenants — economics.AllocateBox's own
+	// doc comment), PLUS fixed overheads (overheadUSD below); total revenue
+	// is simply the sum of what every account would owe.
+	"sumAcctCost": func(accts []economics.AccountEconomics) float64 {
+		var sum float64
+		for _, a := range accts {
+			sum += a.CostUSD
+		}
+		return sum
+	},
+	"sumAcctRevenue": func(accts []economics.AccountEconomics) float64 {
+		var sum float64
+		for _, a := range accts {
+			sum += a.RevenueUSD
+		}
+		return sum
+	},
+	"sumBoxIdle": func(boxes []BoxEconomics) float64 {
+		var sum float64
+		for _, b := range boxes {
+			sum += b.IdleUSD
+		}
+		return sum
+	},
+	// overheadUSD prorates the rate card's fixed monthly LineItems
+	// (domains, DNS, ...) over the period being viewed, by the same
+	// hours-over-HoursPerMonth proration economics.AllocateBox uses for a
+	// box's EBS line — periodDays rather than CoveredDays, deliberately:
+	// overhead is a standing monthly bill that runs whether or not usage
+	// was fully sampled, so it prorates by calendar days in the period, not
+	// by how much of it the sweep actually covered.
+	"overheadUSD": func(sc economics.Scenario, periodDays int) float64 {
+		var monthly float64
+		for _, li := range sc.RateCard.Overheads {
+			monthly += li.USDMonth
+		}
+		return monthly * float64(periodDays) * 24 / economics.HoursPerMonth
+	},
+	// sumMeter totals one named meter (usage.Meter* — "egress_gb",
+	// "requests_1k", "storage_gb_month", ...) across every account in
+	// EconomicsView.Meters, for the model-side breakdown's S3/egress lines.
+	"sumMeter": func(meters map[string]map[string]float64, meter string) float64 {
+		var sum float64
+		for _, mm := range meters {
+			sum += mm[meter]
+		}
+		return sum
+	},
+	// sumBoxesEC2/sumBoxesEBS split each box's total cost (BoxEconomics
+	// carries the sum, not the two components) back into the rate card's
+	// two box-cost lines for the model-side breakdown, using the same
+	// box-then-default spec lookup economics.AllocateBox performs.
+	"sumBoxesEC2": func(boxes []BoxEconomics, rc economics.RateCard) float64 {
+		var sum float64
+		for _, b := range boxes {
+			spec, ok := rc.Boxes[b.Box]
+			if !ok {
+				spec = rc.Boxes[""]
+			}
+			sum += spec.HourUSD * b.Hours
+		}
+		return sum
+	},
+	"sumBoxesEBS": func(boxes []BoxEconomics, rc economics.RateCard) float64 {
+		var sum float64
+		for _, b := range boxes {
+			spec, ok := rc.Boxes[b.Box]
+			if !ok {
+				spec = rc.Boxes[""]
+			}
+			sum += spec.EBSGB * rc.EBSGBMonthUSD * (b.Hours / economics.HoursPerMonth)
+		}
+		return sum
+	},
+	// periodMonth/billForMonth resolve which of EconomicsView.Bills (this
+	// month + last, always both if present regardless of period —
+	// loadRecentBills's doc comment) corresponds to the period on screen,
+	// so the breakdown reconciles against the RIGHT bill: "last" looks at
+	// last calendar month's, "mtd"/"7d" both look at this one.
+	"periodMonth": func(period string) string {
+		now := time.Now().UTC()
+		if period == "last" {
+			firstOfThisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			return usage.MonthOf(firstOfThisMonth.AddDate(0, -1, 0))
+		}
+		return usage.MonthOf(now)
+	},
+	"billForMonth": func(bills []economics.Bill, month string) *economics.Bill {
+		for i := range bills {
+			if bills[i].Month == month {
+				return &bills[i]
+			}
+		}
+		return nil
+	},
+	// billServiceChecked is the "counts as CARLOS" default rule, ONE place
+	// for both the checkbox render and the delta sum below: an EMPTY
+	// Scenario.BillServices counts every service (an old scenario, or one
+	// nobody has ever unchecked anything on), a NON-empty one counts only
+	// what's named. The inline JS mirrors this exact rule (billServiceChecked)
+	// when a knob or checkbox changes.
+	"billServiceChecked": func(billServices []string, service string) bool {
+		if len(billServices) == 0 {
+			return true
+		}
+		for _, s := range billServices {
+			if s == service {
+				return true
+			}
+		}
+		return false
+	},
+	// sumBillServicesChecked totals a bill's Services map, restricted to the
+	// ones billServiceChecked keeps — the breakdown's bill-side total.
+	"sumBillServicesChecked": func(services map[string]float64, billServices []string) float64 {
+		var sum float64
+		for name, v := range services {
+			if len(billServices) == 0 {
+				sum += v
+				continue
+			}
+			for _, s := range billServices {
+				if s == name {
+					sum += v
+					break
+				}
+			}
+		}
+		return sum
+	},
+	// scenarioJSON marshals one economics.Scenario for the save-scenario
+	// form's hidden field — the value the door at /fleet/economics/scenarios
+	// parses back (handleEconomicsScenarioSave). html/template still
+	// attribute-escapes this like any other string substitution; that's
+	// correct and wanted here (a form value), unlike DataJSON's <script>
+	// embed which needs the OPPOSITE (unescaped) treatment — see
+	// economicsPayload's doc comment for why that one stays a raw
+	// template.JS.
+	"scenarioJSON": func(sc economics.Scenario) (string, error) {
+		raw, err := json.Marshal(sc)
+		return string(raw), err
+	},
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -379,9 +581,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
+	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
 	// Unit economics (Task 12): scenario/bill writes, operator-only, same
-	// gate shape as handleFleet above. GET /fleet/economics itself is
-	// Task 13. Registered WITHOUT a method prefix, deliberately: a
+	// gate shape as handleFleet above. GET /fleet/economics is handled
+	// above by handleEconomics (Task 13). Registered WITHOUT a method
+	// prefix, deliberately: a
 	// "POST /path" pattern answers a GET with 405 + Allow, which leaks that
 	// the route exists to someone who merely guessed the URL — the exact
 	// probe handleFleet's 404-to-everyone gate exists to prevent. Each
@@ -611,6 +815,13 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// /fleet/economics: the operator unit-economics dashboard (Task 13),
+	// from LoadEconomics (economicsview.go). nil only on a rendering path
+	// this handler never takes (handleEconomics always loads one before
+	// rendering) — every field on it is itself nil-safe, matching Metrics
+	// above.
+	Economics *EconomicsView
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
@@ -1442,6 +1653,41 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, http.StatusOK, "metrics", page{Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts})
+}
+
+// handleEconomics serves the operator unit-economics dashboard (Task 13) —
+// handleFleetMetrics's shape verbatim: same gate (session -> IsOperator ->
+// bare http.NotFound, so a non-operator's probe is byte-identical to a
+// missing route), same read-only LoadEconomics call keyed off the period
+// query param, same render-and-done body. Flash is threaded through because
+// this page is also where the scenario-save and bill-save POST doors
+// (economicspass.go's handleEconomicsScenarioSave/handleEconomicsBillSave)
+// redirect back to.
+func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
+	if err != nil {
+		log.Printf("console: economics: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
+		return
+	}
+	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	s.render(w, http.StatusOK, "economics", p)
 }
 
 // ---- app pages --------------------------------------------------------------

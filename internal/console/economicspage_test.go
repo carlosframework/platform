@@ -1,0 +1,172 @@
+package console
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/usage"
+)
+
+// TestEconomicsOperatorOnly is TestFleetOperatorOnly's shape (server_test.go)
+// against /fleet/economics: signed-out and non-operator both get the exact
+// 404 an unrouted path gets, an operator gets 200 with the page's content,
+// and revoking sends it straight back to that same 404 — the gate this page
+// promises is byte-identical to every other operator-only route, never a
+// separate "you can't see this" page that would itself confirm the route
+// exists.
+func TestEconomicsOperatorOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	out := newBrowser(t)
+	statusGhost, _, bodyGhost := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+	if statusGhost != http.StatusNotFound {
+		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
+	}
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet/economics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet/economics = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	}
+
+	// Signed in and owns kass, but is not an operator: still the same 404.
+	owner := signInPaul(t, fx)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/economics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet/economics = %d %q, want the same 404 as a missing route", status, body)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet/economics")
+	if status != 200 || !strings.Contains(body, "id=\"econ-data\"") {
+		t.Errorf("operator economics view: %d %s", status, body)
+	}
+
+	// Revoked: back to the exact same 404.
+	if err := fx.st.SetOperator("paul@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/economics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("revoked operator /fleet/economics = %d %q, want the same 404", status, body)
+	}
+}
+
+// seedEconomicsGolden reuses TestLoadEconomicsGolden's seeding
+// (economicsview_test.go): one box ("box1"), one route, an hour of cpu/mem
+// samples, and matching edge-traffic for the same route's account — enough
+// for LoadEconomics to price a real account and a real box under the
+// default scenario.
+func seedEconomicsGolden(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	date := usage.DayOf(time.Now())
+	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {
+				"cpu":       {Avg: 0.5, N: 60},
+				"mem_bytes": {Avg: 1e9, N: 60},
+			},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("box1", date), roll)
+
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
+		V: 1, Box: "box1", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+		}},
+	})
+}
+
+// TestEconomicsPageContent proves the page renders real numbers from
+// LoadEconomics — not just chrome: the coverage label, the box's own label,
+// an account name, and the embedded payload every id="econ-data" the
+// content test above already looked for by string is the SAME script tag
+// this test confirms carries actual JSON.
+func TestEconomicsPageContent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics")
+	if status != 200 {
+		t.Fatalf("/fleet/economics = %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{"days metered", "box1", fixtureAcct, `id="econ-data"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+// TestEconomicsPageHonestUnmetered: a box with a metrics day rollup but no
+// usage/edge day ever written must render "unmetered" for that box's egress
+// — never a blank or a fabricated zero. See BoxEconomics.EgressMetered and
+// usageSweep.EgressMetered's doc comments (economicspass.go): a box simply
+// absent from the edge-boxes listing is unmetered, not "confirmed no
+// egress".
+func TestEconomicsPageHonestUnmetered(t *testing.T) {
+	fx := newConsoleFixture(t)
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	date := usage.DayOf(time.Now())
+	roll := metrics.DayRollup{V: 1, Box: "darkbox", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {
+				"cpu":       {Avg: 0.5, N: 60},
+				"mem_bytes": {Avg: 1e9, N: 60},
+			},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("darkbox", date), roll)
+	// Deliberately no usage.EdgeDayKey("darkbox", date) object: darkbox has
+	// metrics but has never written an edge day.
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics")
+	if status != 200 {
+		t.Fatalf("/fleet/economics = %d, want 200:\n%s", status, body)
+	}
+	if !strings.Contains(body, "darkbox") {
+		t.Fatalf("/fleet/economics missing box label %q in:\n%s", "darkbox", body)
+	}
+	if !strings.Contains(body, "unmetered") {
+		t.Fatalf("/fleet/economics missing %q for a box with no usage/edge day:\n%s", "unmetered", body)
+	}
+}
+
+// economics.DefaultScenario is used implicitly by every test above (no
+// active.json seeded) — sanity-checked once here so a future change to it
+// that breaks Validate fails loudly at the source, not as a mystery 500 on
+// this page.
+func TestEconomicsDefaultScenarioValid(t *testing.T) {
+	sc := economics.DefaultScenario()
+	if err := sc.Validate(); err != nil {
+		t.Fatalf("DefaultScenario: %v", err)
+	}
+}

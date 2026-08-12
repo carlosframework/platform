@@ -68,6 +68,17 @@ type Scenario struct {
 	Margin     float64    `json:"margin"` // cost-plus: (price-cost)/price, so 0.8 = 5x cost
 	Sheet      RateSheet  `json:"sheet"`
 	FreeTier   FreeTier   `json:"free_tier"`
+	// BillServices names which of a bill's Services lines the dashboard's
+	// model-vs-bill reconciliation (Task 13) counts as CARLOS spend — the
+	// "counts as CARLOS" checkbox state, round-tripped through the saved
+	// scenario so a knob change survives a reload. Additive (omitempty):
+	// every scenario stored before this field existed simply has none, and
+	// per the dashboard's own default rule (documented where it reads this
+	// field) an empty list means "count every service", not "count none" —
+	// so an old scenario's reconciliation is unchanged by this field's
+	// absence. Schema stays 1: this is a new optional key, not a shape
+	// change existing readers must refuse.
+	BillServices []string `json:"bill_services,omitempty"`
 }
 
 // Active is economics/active.json: which scenario the dashboards load.
