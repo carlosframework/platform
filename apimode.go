@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -224,6 +225,109 @@ func apiPath(a apiAcct, app, tail string) string {
 		p += sep + "exact=sqid"
 	}
 	return p
+}
+
+// listAccounts fetches the caller's own memberships: GET /api/cli/apps'
+// "accounts" array (handleAPIApps — live since main 5856dc5, 2026-08-03).
+// supported=false means the console predates the endpoint: the bare mux
+// 404, which cannot be the membership gate's 404 because this path carries
+// no account or app segment for a gate to refuse. Every other non-200 is
+// a real answer (401 expired token, 500) and surfaces via apiErrorFromBody
+// — never swallowed into a fallback.
+func (s *apiSession) listAccounts(ctx context.Context) (accts []apiAccountEntry, supported bool, err error) {
+	status, body, err := s.getJSON(ctx, "/api/cli/apps")
+	if err != nil {
+		return nil, false, err
+	}
+	if status == http.StatusNotFound {
+		return nil, false, nil
+	}
+	if status != http.StatusOK {
+		return nil, false, apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Accounts []apiAccountEntry `json:"accounts"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, false, fmt.Errorf("unreadable accounts response from %s: %w", s.console, err)
+	}
+	return out.Accounts, true, nil
+}
+
+// defaultAccount answers an omitted -account in API mode (spec:
+// docs/superpowers/specs/2026-08-12-account-default-resolution-design.md):
+// the config default when its file's console pairs with this session, else
+// the caller's one membership, else the chooser (terminal) or the naming
+// refusal (script). Whatever is decided for the caller is printed — a
+// guessed account that stayed invisible would be the wrong-deployment
+// mistake this file already refuses everywhere else.
+func (s *apiSession) defaultAccount(ctx context.Context) (apiAcct, error) {
+	name, src, fileConsole, err := configAccount()
+	if err != nil {
+		return apiAcct{}, err
+	}
+	if name != "" && (fileConsole == "" || fileConsole == s.console) {
+		// The name travels verbatim, like a typed -account: the console
+		// resolves it against the caller's memberships, so a stale config
+		// value fails with the same membership 404 a typo would.
+		mutedf(stdout, "account: %s (the default from %s)", name, src)
+		return apiAcct{Seg: name}, nil
+	}
+	accts, supported, err := s.listAccounts(ctx)
+	if err != nil {
+		return apiAcct{}, err
+	}
+	if !supported {
+		// A console from before the listing endpoint cannot say whose
+		// token this is — keep the pre-discovery default so nothing
+		// regresses against an un-upgraded console.
+		return apiAcct{Seg: "ops"}, nil
+	}
+	switch len(accts) {
+	case 0:
+		return apiAcct{}, fmt.Errorf("your address belongs to no account on %s — create one with: carlos accounts create -name <name>", s.console)
+	case 1:
+		mutedf(stdout, "account: %s (%s)", accts[0].Name, accts[0].Sqid)
+		return apiAcct{Seg: accts[0].Sqid, Exact: true}, nil
+	}
+	if !interactiveTerminal() {
+		return apiAcct{}, severalAccountsErr(accts)
+	}
+	picked, save, err := chooseAccount(os.Stdin, stdout, s.console, accts)
+	if err != nil {
+		return apiAcct{}, err
+	}
+	if save {
+		// ./.carlos/config in the working directory — the same "run it
+		// where you want the file" rule as `auth default -project`. The
+		// console is pinned alongside: configAccount reads the pair as one
+		// fact, and an account without its console would silently stop
+		// applying the day the directory's console default changed.
+		path := filepath.Join(".carlos", "config")
+		if err := saveConfigAccount(path, s.console, picked.Name, 0o755); err != nil {
+			return apiAcct{}, err
+		}
+		mutedf(stdout, "saved: %s is now this directory's default account (%s)", picked.Name, path)
+	}
+	return apiAcct{Seg: picked.Sqid, Exact: true}, nil
+}
+
+// resolvedAccount is apiAccount plus the omitted-flag default: the seam
+// every API-mode verb reaches through. Explicit flags travel verbatim and
+// never touch the network; only an empty pair asks defaultAccount. Fatal
+// on refusal because every caller is a verb body whose next line would be
+// the request itself — there is nothing for it to do with the error but
+// print it and stop.
+func resolvedAccount(sess *apiSession, raw, rawID *string) apiAcct {
+	a := apiAccount(raw, rawID)
+	if a.Seg != "" || sess == nil {
+		return a
+	}
+	r, err := sess.defaultAccount(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	return r
 }
 
 // notFoundErr is what every call here returns for a 404 whose body carries
