@@ -283,17 +283,21 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 	return res.StatusCode, body, nil
 }
 
-// postJSON runs one JSON POST and hands back the status and raw body
-// without interpreting a non-200 as an error itself. Unlike
-// (*consoleClient).do, which keeps only a bare "error" string, promote and
-// rollback need the FULL body on a stable refusal — its console_url would
-// otherwise be discarded before the caller ever sees it.
-func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+// sendJSON runs one JSON request over the given method and hands back the
+// status and raw body without interpreting a non-200 as an error itself —
+// the one request-building body postJSON/putJSON/patchJSON share (Task 8
+// review: three byte-identical copies, method aside, was past the line).
+// Unlike (*consoleClient).do, which keeps only a bare "error" string, some
+// callers (promote, rollback) need the FULL body on a stable refusal — its
+// console_url would otherwise be discarded before the caller ever sees it —
+// which is why this returns the raw body rather than pre-deciding what
+// counts as an error.
+func (s *apiSession) sendJSON(ctx context.Context, method, path string, in any) (int, []byte, error) {
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.base+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, method, s.c.base+path, bytes.NewReader(raw))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -311,6 +315,12 @@ func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []
 		return res.StatusCode, nil, err
 	}
 	return res.StatusCode, body, nil
+}
+
+// postJSON is sendJSON pinned to POST — the console door shape a create or
+// an action verb (promote, restart, ...) always speaks.
+func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	return s.sendJSON(ctx, http.MethodPost, path, in)
 }
 
 // stableRefusal decodes handleAPIPromote/handleAPIRollback's 403 shape
@@ -1011,66 +1021,19 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 	return out.SHA256, nil
 }
 
-// putJSON runs one JSON PUT and hands back the status and raw body without
-// interpreting a non-200 as an error itself — mirrors postJSON exactly
-// (apimode.go), only the HTTP method differs: the config door's write route
-// is PUT (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) —
-// "here is the state this bundle should carry", not an append.
+// putJSON is sendJSON pinned to PUT: the config door's write route is PUT
+// (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) — "here is
+// the state this bundle should carry", not an append.
 func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []byte, error) {
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return 0, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.c.base+path, bytes.NewReader(raw))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	res, err := s.c.httpc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return res.StatusCode, nil, err
-	}
-	return res.StatusCode, body, nil
+	return s.sendJSON(ctx, http.MethodPut, path, in)
 }
 
-// patchJSON runs one JSON PATCH and hands back the status and raw body
-// without interpreting a non-200 as an error itself — mirrors postJSON and
-// putJSON exactly (apimode.go), only the HTTP method differs: the instance
-// upstream-repoint door is PATCH (`PATCH
-// /api/cli/apps/{account}/{app}/instances/{host}`, handleAPIInstanceUpdate)
-// — "here is what changed about this record", not the whole state (PUT) or a
-// new one (POST).
+// patchJSON is sendJSON pinned to PATCH: the instance upstream-repoint door
+// is PATCH (`PATCH /api/cli/apps/{account}/{app}/instances/{host}`,
+// handleAPIInstanceUpdate) — "here is what changed about this record", not
+// the whole state (PUT) or a new one (POST).
 func (s *apiSession) patchJSON(ctx context.Context, path string, in any) (int, []byte, error) {
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return 0, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, s.c.base+path, bytes.NewReader(raw))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	res, err := s.c.httpc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return res.StatusCode, nil, err
-	}
-	return res.StatusCode, body, nil
+	return s.sendJSON(ctx, http.MethodPatch, path, in)
 }
 
 // apiConfigVar is one row of a config bundle read back through the console —

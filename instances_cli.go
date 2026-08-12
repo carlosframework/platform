@@ -221,9 +221,12 @@ create-only flags:
   -addr          <a:p,...>  comma-separated TCP upstream set, host:port each
                              (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means
                              the platform's own default upstream
-  -health-path   <p>        probe request path (default "/"); only meaningful
-                             alongside more than one -addr
-  -health-status <n>        probe's expected response status (default 200)
+  -health-path   <p>        states the WHOLE probe alongside -health-status
+                             (default "/"); honoured for a single -addr too
+                             — that is exactly how you probe one
+  -health-status <n>        probe's expected response status (default 200);
+                             fields neither flag names take the platform's
+                             own defaults, not "unset"
 
 list-only flags:
 
@@ -235,13 +238,22 @@ set-upstreams-only flags:
 
   -addrs         <a:p,...>  comma-separated TCP upstream set, host:port each,
                              replacing the record's whole upstream set;
-                             omitted leaves the existing set alone
-  -health-path   <p>        replaces the probe's request path
-  -health-status <n>        replaces the probe's expected response status
-                             (-health-path and -health-status may be given
-                             together or alone; either one, given at all,
-                             writes a probe block — omitting both leaves the
-                             existing probe alone)
+                             omitted leaves the existing set alone, an
+                             explicit -addrs "" clears it to empty (refused
+                             with a 400 for a kind:instance record — emptying
+                             an addr-backed instance route reverts it to a
+                             socket-backed shape, and the DerivesPaths rail
+                             refuses that transition in place; delete and
+                             re-create instead)
+  -health-path   <p>        states the WHOLE probe block, replacing whatever
+                             was there — NOT a per-field update: a field
+                             neither flag names reverts to the platform's own
+                             default, even if a prior probe had set it
+  -health-status <n>        probe's expected response status; -health-path
+                             and -health-status may be given together or
+                             alone — either one, given at all, replaces the
+                             whole probe (omitting both leaves the existing
+                             probe untouched)
 
 Operators placing routes by hand on a box use carlos add, not this.
 `
@@ -270,8 +282,8 @@ func runInstancesCreate(args []string) {
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
 	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
-	healthPath := fs.String("health-path", "", "probe request path (default \"/\"); only meaningful alongside more than one -addr")
-	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200)")
+	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
+	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
 	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
@@ -423,9 +435,9 @@ func runInstancesSetUpstreams(args []string) {
 	fs := flag.NewFlagSet("instances set-upstreams", flag.ExitOnError)
 	app := fs.String("app", "", "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose upstream set to repoint")
-	addrsFlag := fs.String("addrs", "", "comma-separated TCP upstream set, host:port each, replacing the record's whole upstream set; omitted leaves the existing set alone")
-	healthPath := fs.String("health-path", "", "replaces the probe's request path")
-	healthStatus := fs.Int("health-status", 0, "replaces the probe's expected response status")
+	addrsFlag := fs.String("addrs", "", "comma-separated TCP upstream set, host:port each, replacing the record's whole upstream set; omitted leaves the existing set alone; an explicit -addrs \"\" clears it (400 for a kind:instance record — the DerivesPaths rail refuses that shape transition in place)")
+	healthPath := fs.String("health-path", "", "states the WHOLE probe block, replacing whatever was there — not a per-field update; a field neither flag names reverts to the platform's own default")
+	healthStatus := fs.Int("health-status", 0, "probe's expected response status; either -health-path or -health-status, given at all, replaces the whole probe")
 	consoleFlag := fs.String("console", "", "console to update through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
