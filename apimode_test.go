@@ -3019,12 +3019,16 @@ func TestConsoleMovedDetection(t *testing.T) {
 	if e := consoleMoved(from, 301, "https://console.example/"); e == nil || e.Error() != want {
 		t.Fatalf("moved error = %v\nwant %q", e, want)
 	}
-	// Everything that must NOT read as "moved".
+	// Everything that must NOT read as "moved" — including TEMPORARY
+	// redirects: 302/307 are what SSO walls answer with, and "log in to
+	// accounts.google.com" is not a remedy.
 	for name, tc := range map[string]struct {
 		status   int
 		location string
 	}{
 		"non-redirect status":  {404, "https://console.example"},
+		"302 sso wall":         {302, "https://accounts.google.example"},
+		"307 temporary":        {307, "https://console.example"},
 		"no location":          {308, ""},
 		"relative location":    {308, "/somewhere"},
 		"same origin":          {308, from + "/new-path"},
@@ -3072,11 +3076,19 @@ func TestRedirectsAreNeverFollowed(t *testing.T) {
 	}
 }
 
+// resetMovedOffer clears the once-per-process offer guard for one test.
+func resetMovedOffer(t *testing.T) {
+	t.Helper()
+	consoleMovedOffered = false
+	t.Cleanup(func() { consoleMovedOffered = false })
+}
+
 func TestConsoleMovedOfferLogsInAndRepointsConfig(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	out := captureStdout(t)
 	forceTerminal(t, true)
+	resetMovedOffer(t)
 	fc := newFakeConsole(t) // the console's NEW home — real device flow
 	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", fc.ts.URL+r.URL.Path)
@@ -3105,6 +3117,61 @@ func TestConsoleMovedOfferLogsInAndRepointsConfig(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "this console has moved") {
 		t.Fatalf("the move must be explained:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "to point at "+fc.ts.URL) {
+		t.Fatalf("the repoint prompt must name the destination:\n%s", out.String())
+	}
+
+	// The offer already ran once this process: a second hit — a polling
+	// verb's next tick — gets the typed error and NO prompt, even with
+	// answers queued up.
+	out.Reset()
+	chooserIn = strings.NewReader("y\ny\n")
+	_, _, err = s.getJSON(context.Background(), "/api/cli/apps")
+	if err == nil || !strings.Contains(err.Error(), "this console has moved") {
+		t.Fatalf("second hit = %v, want the plain typed error", err)
+	}
+	if strings.Contains(out.String(), "[y/N]") {
+		t.Fatalf("a second prompt fired:\n%s", out.String())
+	}
+}
+
+// whoami's memberships line degrades silently even through a MOVED console
+// — a bonus line must never turn into a prompt (the quietConsoleOffers
+// suppression).
+func TestWhoamiStaysSilentThroughAMovedConsole(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	resetMovedOffer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /auth/cli/whoami", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"address": "tom@keymail.dev"})
+	})
+	mux.HandleFunc("GET /api/cli/apps", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://console.elsewhere.example/api/cli/apps")
+		w.WriteHeader(http.StatusPermanentRedirect)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	f, _ := loadCredentials()
+	f.put(credential{Console: ts.URL, Address: "tom@keymail.dev", Token: "tok",
+		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := authWhoami(&out, []string{"-console", ts.URL}); err != nil {
+		t.Fatalf("whoami through a moved memberships endpoint: %v", err)
+	}
+	if strings.Contains(out.String(), "moved") || strings.Contains(out.String(), "[y/N]") ||
+		strings.Contains(out.String(), "accounts:") {
+		t.Fatalf("whoami must degrade to identity-only silence:\n%s", out.String())
+	}
+	if consoleMovedOffered {
+		t.Fatal("whoami consumed the once-per-process offer")
 	}
 }
 

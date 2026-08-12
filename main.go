@@ -158,7 +158,8 @@ Your apps — ship and run software on a CARLOS deployment
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
   update          update this carlos binary to the latest release (or name
-                   the brew/apt command when a package manager owns it)
+                   the brew/apt command when a package manager owns it);
+                   -y skips the prompt, terminal still required
 
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user

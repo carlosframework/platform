@@ -768,7 +768,10 @@ func authWhoami(out io.Writer, args []string) error {
 	// Memberships are a bonus line, not part of whoami's contract: identity
 	// already printed, and a console from before GET /api/cli/apps (or a
 	// blip fetching it) must not make whoami look broken — so ANY error
-	// here degrades to silence rather than a message.
+	// here degrades to silence rather than a message, and the moved-console
+	// OFFER is suppressed too: a bonus line must never turn into a prompt.
+	quietConsoleOffers = true
+	defer func() { quietConsoleOffers = false }()
 	var acc struct {
 		Accounts []apiAccountEntry `json:"accounts"`
 	}

@@ -130,17 +130,18 @@ func (e *consoleMovedError) Error() string {
 }
 
 // consoleMoved inspects one response for a console-shaped redirect. Only a
-// 3xx whose Location names an ABSOLUTE origin normalizeConsole would accept
-// (https, or http strictly on-box) and that differs from the one dialed
-// counts — a same-origin or path-level redirect stays a plain unexpected
-// status, and a Location the CLI would refuse to log in to is never
-// surfaced as a destination. The Location is trusted for DISPLAY AND
-// PROMPTING only: nothing follows it, and no credential exists until the
-// human confirms the device flow against it.
+// PERMANENT redirect (301/308) whose Location names an ABSOLUTE origin
+// normalizeConsole would accept (https, or http strictly on-box) and that
+// differs from the one dialed counts — 302/307 are what SSO walls and
+// identity proxies answer with, and reading those as "the console moved"
+// would offer a login to accounts.google.com; a same-origin or path-level
+// redirect stays a plain unexpected status; and a Location the CLI would
+// refuse to log in to is never surfaced as a destination. The Location is
+// trusted for DISPLAY AND PROMPTING only: nothing follows it, and no
+// credential exists until the human confirms the device flow against it.
 func consoleMoved(from string, status int, location string) *consoleMovedError {
 	switch status {
-	case http.StatusMovedPermanently, http.StatusFound,
-		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	case http.StatusMovedPermanently, http.StatusPermanentRedirect:
 	default:
 		return nil
 	}
@@ -155,6 +156,19 @@ func consoleMoved(from string, status int, location string) *consoleMovedError {
 	return &consoleMovedError{From: from, To: origin}
 }
 
+// consoleMovedOffered makes the offer once-per-process: polling verbs
+// (`logs -f`, authLogin's approval loop) hit the same 3xx every interval,
+// and prompting on each would eat the terminal's stdin; and the offer
+// itself runs authLogin, whose polls reach these same response sites — the
+// guard is also the re-entrancy stop for a redirect chain. After the one
+// offer (taken or declined), every further hit is the typed error.
+var consoleMovedOffered bool
+
+// quietConsoleOffers suppresses the offer entirely — set around calls
+// whose contract is to degrade silently (whoami's memberships bonus line),
+// where even one prompt would make a working command look broken.
+var quietConsoleOffers bool
+
 // offerConsoleMoved is the terminal's version of consoleMovedError: explain
 // the move, offer the standard device flow against the new host, and — when
 // a .carlos/config names the old console — offer to repoint it (keeping
@@ -162,9 +176,10 @@ func consoleMoved(from string, status int, location string) *consoleMovedError {
 // still ends nonzero: its request died against the old host mid-flight, and
 // "logged in — re-run your command" is the honest state.
 func offerConsoleMoved(e *consoleMovedError) error {
-	if !interactiveTerminal() {
+	if !interactiveTerminal() || quietConsoleOffers || consoleMovedOffered {
 		return e
 	}
+	consoleMovedOffered = true
 	fmt.Fprintf(stdout, "this console has moved: %s -> %s\n", e.From, e.To)
 	if !promptYes(stdout, fmt.Sprintf("log in to %s now? [y/N] ", e.To)) {
 		return e
@@ -173,7 +188,10 @@ func offerConsoleMoved(e *consoleMovedError) error {
 		return err
 	}
 	if cfgConsole, src, err := configDefault(); err == nil && cfgConsole == e.From && src != "" {
-		if promptYes(stdout, fmt.Sprintf("update %s to point there too? [y/N] ", src)) {
+		// The destination is named in the prompt, not only the file: a y
+		// here changes where future ships go, and that must never rest on
+		// remembering what the previous prompt said.
+		if promptYes(stdout, fmt.Sprintf("update %s to point at %s too? [y/N] ", src, e.To)) {
 			if err := saveConfigFile(src, e.To, 0o755); err != nil {
 				warnf(stdout, "not updated (%s): %v", src, err)
 			} else {
@@ -1272,6 +1290,9 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 		return "", err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return "", offerConsoleMoved(merr)
+	}
 	respBody, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return "", err

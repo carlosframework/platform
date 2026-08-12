@@ -33,8 +33,14 @@ import (
 // Vars, not consts: the tests point them at httptest servers and a test
 // keypair. Production never changes them.
 var (
-	updateLatestURL    = "https://apt.carlosframework.com/latest.txt"
-	updateDownloadBase = "https://github.com/carlosframework/releases/releases/latest/download"
+	updateLatestURL = "https://apt.carlosframework.com/latest.txt"
+	// Tag-pinned, never "latest/download": the floating alias can serve an
+	// older authentic release than the one latest.txt promised, and every
+	// artifact of a self-replace must come from the ONE tag being claimed
+	// (review 2026-08-12: an authentic-but-old sums+binary pair must not
+	// be acceptable, or a caching layer can pin workstations to a
+	// known-vulnerable release without a signature error).
+	updateDownloadBase = "https://github.com/carlosframework/releases/releases/download"
 
 	// cliUpdatePubKey verifies SHA256SUMS.txt.sig on self-replace: the
 	// public half of the dedicated CLI-update keypair (private half at SSM
@@ -132,21 +138,31 @@ func maybeUpdateHint(cmd string) {
 	}
 	var cache updateCache
 	if raw, err := os.ReadFile(path); err == nil {
-		if json.Unmarshal(raw, &cache) == nil && time.Since(cache.CheckedAt) < 24*time.Hour {
-			return
+		// A future checked_at (clock skew, corrupt write) must re-check,
+		// not silence the hint until the clock catches up.
+		if json.Unmarshal(raw, &cache) == nil {
+			if since := time.Since(cache.CheckedAt); since >= 0 && since < 24*time.Hour {
+				return
+			}
 		}
 	}
+	// The attempt is stamped BEFORE the fetch: a blackholed egress must
+	// cost one command its 1.5s, not every command forever. Latest is
+	// informational (for a human reading the file) — the hint only ever
+	// speaks at check time, so a stale value never re-nags.
+	writeCache := func(latest string) {
+		if raw, err := json.Marshal(updateCache{CheckedAt: time.Now().UTC(), Latest: latest}); err == nil {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
+				os.WriteFile(path, raw, 0o600)
+			}
+		}
+	}
+	writeCache("")
 	latest, err := fetchLatest(1500 * time.Millisecond)
 	if err != nil {
 		return
 	}
-	// The cache is written even when up to date — "checked, nothing new"
-	// is exactly what should suppress tomorrow's re-check until due.
-	if raw, err := json.Marshal(updateCache{CheckedAt: time.Now().UTC(), Latest: latest}); err == nil {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
-			os.WriteFile(path, raw, 0o600)
-		}
-	}
+	writeCache(latest)
 	if newerVersion(latest, version.Build) {
 		mutedf(stdout, "carlos %s is available (you have %s) — run: carlos update", latest, version.Build)
 	}
@@ -187,7 +203,10 @@ func configUpdateCheckOff() (bool, error) {
 // `carlos update` hands package-managed installs to their manager instead
 // of fighting it.
 func installMethod(exe string) string {
-	if strings.Contains(exe, "/Cellar/") || strings.Contains(exe, "/homebrew/") || strings.Contains(exe, "/linuxbrew/") {
+	// Both brews keep formula binaries under a Cellar (/opt/homebrew/Cellar,
+	// ~/.linuxbrew/Cellar) — matching looser substrings ("/homebrew/") would
+	// also match unrelated paths that merely contain the word.
+	if strings.Contains(exe, "/Cellar/") {
 		return "brew"
 	}
 	if dpkg, err := exec.LookPath("dpkg"); err == nil {
@@ -238,13 +257,14 @@ func runUpdate(args []string) {
 		return
 	}
 	fmt.Fprintf(stdout, "carlos %s is available (you have %s); this binary: %s\n", latest, version.Build, exe)
-	if !*yes {
-		if !interactiveTerminal() {
-			log.Fatal("not a terminal — pass -y to replace without asking")
-		}
-		if !promptYes(stdout, fmt.Sprintf("download %s and replace it? [y/N] ", latest)) {
-			return
-		}
+	// Non-TTY never self-replaces, -y or not (spec): provisioning belongs
+	// to package managers and image builds, not to a CLI quietly swapping
+	// itself in a pipeline. -y only skips the question for a human.
+	if !interactiveTerminal() {
+		log.Fatal("carlos update replaces a binary only at a terminal — scripts should install the release directly")
+	}
+	if !*yes && !promptYes(stdout, fmt.Sprintf("download %s and replace it? [y/N] ", latest)) {
+		return
 	}
 	if err := selfReplace(exe, latest); err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -255,17 +275,19 @@ func runUpdate(args []string) {
 	fmt.Fprintf(stdout, "%s carlos %s -> %s (%s)\n", colorFor(stdout).ok("updated:"), version.Build, latest, exe)
 }
 
-// selfReplace downloads the matching artifact for this OS/arch, proves it
-// against the SIGNED checksum list, and renames it over exe — temp file
+// selfReplace downloads the matching artifact for this OS/arch — from the
+// TAG-pINNED release path, so the bytes installed are the version claimed —
+// proves it against the SIGNED checksum list, runs the replacement's own
+// `version` as a final lie detector, and renames it over exe: temp file
 // beside the target then rename, the same crash-safety rule as the config
 // writes, so no failure can leave half a binary answering `carlos`.
 func selfReplace(exe, latest string) error {
 	asset := fmt.Sprintf("carlos-%s-%s", runtime.GOOS, runtime.GOARCH)
-	sums, err := fetchUpdateFile("SHA256SUMS.txt", 1<<20)
+	sums, err := fetchUpdateFile(latest, "SHA256SUMS.txt", 1<<20)
 	if err != nil {
 		return err
 	}
-	sig, err := fetchUpdateFile("SHA256SUMS.txt.sig", 4096)
+	sig, err := fetchUpdateFile(latest, "SHA256SUMS.txt.sig", 4096)
 	if err != nil {
 		return fmt.Errorf("%v (a release without a signed checksum list predates carlos update)", err)
 	}
@@ -287,7 +309,7 @@ func selfReplace(exe, latest string) error {
 	if wantSum == "" {
 		return fmt.Errorf("no %s in the release's checksum list", asset)
 	}
-	binData, err := fetchUpdateFile(asset, 256<<20)
+	binData, err := fetchUpdateFile(latest, asset, 256<<20)
 	if err != nil {
 		return err
 	}
@@ -310,12 +332,21 @@ func selfReplace(exe, latest string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	// The lie detector: before anything is replaced, the candidate itself
+	// must report the version this whole exchange promised. Catches a
+	// re-pointed tag, a mislabeled artifact, and "updated!" prints that
+	// would otherwise claim a version that never arrived.
+	if out, err := exec.Command(tmp.Name(), "version").Output(); err != nil ||
+		!strings.Contains(string(out), "carlos "+latest) {
+		return fmt.Errorf("the downloaded binary reports %q, not %s — refusing to install it",
+			strings.TrimSpace(string(out)), latest)
+	}
 	return os.Rename(tmp.Name(), exe)
 }
 
-func fetchUpdateFile(name string, limit int64) ([]byte, error) {
+func fetchUpdateFile(tag, name string, limit int64) ([]byte, error) {
 	client := &http.Client{Timeout: 5 * time.Minute}
-	res, err := client.Get(updateDownloadBase + "/" + name)
+	res, err := client.Get(updateDownloadBase + "/" + tag + "/" + name)
 	if err != nil {
 		return nil, err
 	}

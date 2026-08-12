@@ -100,8 +100,9 @@ ed25519 CLI-update keypair (NOT the release key: different blast radius,
 different rotation story): private half at SSM `/carlos/cli-update-key`,
 public half a constant in the binary. `SHA256SUMS.txt.sig` =
 base64(ed25519.Sign(priv, file bytes)) — stdlib verify, no OpenPGP. The
-release recipe gains the signing step; v0.7.0's sums are signed
-retroactively so the first self-update has something to verify.
+release recipe gains the signing step from v0.8.0 onward — the first
+binary that verifies is v0.8.0, and it downloads the LATEST release's
+sums, so retro-signing v0.7.0's would protect nothing.
 
 ## Testing
 

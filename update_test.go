@@ -182,7 +182,14 @@ func releaseServer(t *testing.T, binary []byte, sums string, priv ed25519.Privat
 	}
 	asset := "carlos-" + goosArch()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch strings.TrimPrefix(r.URL.Path, "/") {
+		// Downloads are tag-pinned: /vX.Y.Z/<asset>, never a floating
+		// "latest" alias — anything else here is a client bug.
+		if !strings.HasPrefix(r.URL.Path, "/v0.8.0/") {
+			t.Errorf("un-pinned download path %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		switch strings.TrimPrefix(r.URL.Path, "/v0.8.0/") {
 		case "SHA256SUMS.txt":
 			w.Write([]byte(sums))
 		case "SHA256SUMS.txt.sig":
