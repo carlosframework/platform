@@ -231,3 +231,77 @@ func TestEconomicsPageBillServicesGuardShape(t *testing.T) {
 		t.Fatalf("/fleet/economics still claims a Project transliteration in its header comment")
 	}
 }
+
+// TestEconomicsAccountsOperatorOnly is TestEconomicsOperatorOnly's shape,
+// cloned against /fleet/economics/accounts (Task 14): signed-out and
+// non-operator both get the exact 404 an unrouted path gets, an operator
+// gets 200 with the page's content, and revoking sends it straight back to
+// that same 404.
+func TestEconomicsAccountsOperatorOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	out := newBrowser(t)
+	statusGhost, _, bodyGhost := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+	if statusGhost != http.StatusNotFound {
+		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
+	}
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet/economics/accounts"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet/economics/accounts = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	}
+
+	// Signed in and owns kass, but is not an operator: still the same 404.
+	owner := signInPaul(t, fx)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/economics/accounts"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet/economics/accounts = %d %q, want the same 404 as a missing route", status, body)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 || !strings.Contains(body, "id=\"econ-data\"") {
+		t.Errorf("operator economics accounts view: %d %s", status, body)
+	}
+
+	// Revoked: back to the exact same 404.
+	if err := fx.st.SetOperator("paul@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/economics/accounts"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("revoked operator /fleet/economics/accounts = %d %q, want the same 404", status, body)
+	}
+}
+
+// TestEconomicsAccountsPageContent proves the page renders one real
+// account row from LoadEconomics, joined with its own meters: seeds the
+// same golden fixture as TestEconomicsPageContent (one box, one route, 2GB
+// egress over 4000 requests for fixtureAcct — DefaultScenario's free tier
+// fully covers that egress, so PriceAccount marks the row "partial", per
+// PriceAccount's own clipped rule: any one meter benefiting from the free
+// tier is enough, independent of the others). Asserts the account name, its
+// egress-GB meter cell (2.00, exactly the seeded 2e9 bytes), and the
+// free-tier chip all render.
+func TestEconomicsAccountsPageContent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{
+		fixtureAcct,
+		">2.00<",                             // the egress-GB meter cell (2e9 bytes seeded)
+		`class="chip chip-freetier-partial"`, // the free-tier chip, this fixture's position
+		`id="econ-data"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
+		}
+	}
+}

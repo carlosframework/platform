@@ -582,6 +582,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
+	// Per-account table (Task 14): same gate, its own search/filter/cursor
+	// controls (econlistquery.go) over the same LoadEconomics rows.
+	s.mux.HandleFunc("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
 	// Unit economics (Task 12): scenario/bill writes, operator-only, same
 	// gate shape as handleFleet above. GET /fleet/economics is handled
 	// above by handleEconomics (Task 13). Registered WITHOUT a method
@@ -822,6 +825,15 @@ type page struct {
 	// rendering) — every field on it is itself nil-safe, matching Metrics
 	// above.
 	Economics *EconomicsView
+
+	// /fleet/economics/accounts: the per-account table (Task 14) —
+	// EconAccounts is the computed page (rows, counts, links, pager),
+	// EconQuery is the parsed request so the search box and filter links
+	// re-render what the viewer asked for. Economics (above) is ALSO set on
+	// this page: the template embeds the same econ-data payload so the
+	// shared knob drawer recomputes this page's rows too.
+	EconAccounts econAccountsPage
+	EconQuery    econAccountQuery
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
@@ -1688,6 +1700,46 @@ func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
 	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "economics", p)
+}
+
+// handleEconomicsAccounts serves the per-account economics table (Task 14)
+// — handleEconomics's gate and LoadEconomics call verbatim, joined with
+// econlistquery.go's search/free-tier-position/cursor controls. view.Accounts
+// (priced, CostUSD-desc from buildEconomicsView) and view.Meters (raw
+// per-account readings, same account keys) are joined into econAccountRow
+// here; pageEconAccounts re-sorts by account name for a stable cursor order,
+// per its own doc comment.
+func (s *Server) handleEconomicsAccounts(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics accounts: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
+	if err != nil {
+		log.Printf("console: economics accounts: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
+		return
+	}
+	rows := make([]econAccountRow, 0, len(view.Accounts))
+	for _, ae := range view.Accounts {
+		rows = append(rows, econAccountRow{Account: ae.Account, Meters: view.Meters[ae.Account], Econ: ae})
+	}
+	q := parseEconAccountQuery(r.URL.Query())
+	pg := pageEconAccounts(rows, q, econAccountPageSize)
+	p := page{Title: "Fleet economics: accounts", Address: addr, CSRF: raw, Economics: view, EconAccounts: pg, EconQuery: q}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	s.render(w, http.StatusOK, "economics_accounts", p)
 }
 
 // ---- app pages --------------------------------------------------------------

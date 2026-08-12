@@ -13,7 +13,17 @@
      activated — the knobs above it don't feed the save without JS,
      because there is no field-by-field parsing on the server side for
      them, only whole-JSON parsing (server.go's handleEconomicsScenarioSave
-     comment). */}}
+     comment).
+
+     The knob drawer markup (define "econ_knob_drawer") and the pure
+     calculation functions the inline script needs (define "econ_maths_js")
+     both live at the bottom of this file and are INCLUDED here rather than
+     only defined here — Task 14's /fleet/economics/accounts page templates
+     the same two blocks (economics_accounts.html) so its own knob drawer
+     and its own recompute() share one source for both the editable knobs
+     and the maths, instead of a second ~300-line copy. See
+     economics_accounts.html's header comment for that page's (smaller)
+     recompute(). */}}
 {{define "economics"}}{{template "top" .}}
 <h1>Fleet economics</h1>
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
@@ -29,6 +39,7 @@
   <a href="?period=last"{{if eq .Economics.Period "last"}} aria-current="page"{{end}}>Last month</a> &middot;
   <a href="?period=7d"{{if eq .Economics.Period "7d"}} aria-current="page"{{end}}>Last 7 days</a>
 </nav>
+<p class="small"><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
 
 {{/* Headline tiles: EconomicsView.Accounts (allocated+metered cost and
      revenue per tenant) plus every box's unallocated idle headroom plus
@@ -79,6 +90,7 @@
 </table>
 </div>
 {{else}}<p class="small">No accounts to price this period.</p>{{end}}
+<p class="small"><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
 
 <h2>Boxes</h2>
 {{if .Economics.Boxes}}
@@ -186,6 +198,147 @@
 </form>
 {{end}}
 
+{{template "econ_knob_drawer" .}}
+</div>
+
+<script type="application/json" id="econ-data">{{.Economics.DataJSON}}</script>
+<script>
+(function () {
+  "use strict";
+  // The JSON payload script tag is written just above, IN SOURCE ORDER,
+  // deliberately before this script: a browser parses and inserts each
+  // <script> as it's encountered, so by the time this one executes,
+  // #econ-data is already in the DOM for getElementById to find.
+  var dataEl = document.getElementById("econ-data");
+  if (!dataEl) { return; }
+  var payload;
+  try { payload = JSON.parse(dataEl.textContent); } catch (e) { return; }
+
+  {{template "econ_maths_js" .}}
+
+  function recompute() {
+    var sc = readScenarioFromDOM(payload.scenario);
+    setText("margin-multiple", marginMultiple(sc.margin));
+
+    var boxResults = {};
+    var totalAllocated = {};
+    Object.keys(payload.boxLoads).forEach(function (box) {
+      var alloc = allocateBox(sc.rate_card, sc.allocation, payload.boxLoads[box]);
+      boxResults[box] = alloc;
+      Object.keys(alloc.perAccount).forEach(function (acct) {
+        totalAllocated[acct] = (totalAllocated[acct] || 0) + alloc.perAccount[acct];
+      });
+    });
+
+    var acctSet = {};
+    Object.keys(payload.meters).forEach(function (a) { acctSet[a] = true; });
+    Object.keys(totalAllocated).forEach(function (a) { acctSet[a] = true; });
+    var accounts = {};
+    Object.keys(acctSet).forEach(function (acct) {
+      accounts[acct] = priceAccount(sc, acct, payload.meters[acct] || {}, totalAllocated[acct] || 0);
+    });
+
+    var revenueTotal = 0, acctCostTotal = 0, idleTotal = 0;
+    Object.keys(accounts).forEach(function (a) {
+      revenueTotal += accounts[a].revenueUSD;
+      acctCostTotal += accounts[a].costUSD;
+    });
+    Object.keys(boxResults).forEach(function (b) { idleTotal += boxResults[b].idleUSD; });
+    var overheadTotal = overheadUSD(sc, payload.periodDays);
+    var costTotal = acctCostTotal + idleTotal + overheadTotal;
+    var profitTotal = revenueTotal - costTotal;
+    var marginTotal = revenueTotal > 0 ? profitTotal / revenueTotal : 0;
+
+    setText("tile-revenue", usd(revenueTotal));
+    setText("tile-cost", usd(costTotal));
+    setText("tile-profit", usd(profitTotal));
+    setText("tile-margin", pctf(marginTotal));
+
+    document.querySelectorAll("[data-account]").forEach(function (row) {
+      var a = accounts[row.getAttribute("data-account")];
+      if (!a) { return; }
+      setCellText(row, ".js-acct-cost", usd(a.costUSD));
+      setCellText(row, ".js-acct-revenue", usd(a.revenueUSD));
+      setCellText(row, ".js-acct-margin", pctf(a.marginFrac));
+      setCellText(row, ".js-acct-freetier", a.freeTierPos);
+    });
+
+    document.querySelectorAll("[data-box]").forEach(function (row) {
+      var box = row.getAttribute("data-box");
+      var load = payload.boxLoads[box];
+      var alloc = boxResults[box];
+      if (!load || !alloc) { return; }
+      var revenue = 0;
+      Object.keys(alloc.perAccount).forEach(function (acct) {
+        var total = totalAllocated[acct];
+        if (!total) { return; }
+        var share = alloc.perAccount[acct] / total;
+        revenue += (accounts[acct] ? accounts[acct].revenueUSD : 0) * share;
+      });
+      var util = alloc.totalUSD > 0 ? 1 - alloc.idleUSD / alloc.totalUSD : 0;
+      setCellText(row, ".js-hours", load.hours.toFixed(2));
+      setCellText(row, ".js-cost", usd(alloc.totalUSD));
+      setCellText(row, ".js-idle", usd(alloc.idleUSD));
+      setCellText(row, ".js-util-pct", pctf(util));
+      var fill = row.querySelector(".bar-fill");
+      if (fill) { fill.style.width = Math.round(util * 100) + "%"; }
+      setCellText(row, ".js-revenue", usd(revenue));
+      setCellText(row, ".js-profit", usd(revenue - alloc.totalUSD));
+    });
+
+    var ec2 = 0, ebs = 0;
+    Object.keys(payload.boxLoads).forEach(function (box) {
+      var load = payload.boxLoads[box];
+      var spec = getBoxSpec(sc.rate_card, box);
+      ec2 += spec.hour_usd * load.hours;
+      ebs += spec.ebs_gb * sc.rate_card.ebs_gb_month_usd * (load.hours / HOURS_PER_MONTH);
+    });
+    var s3storage = sumMeter(payload.meters, "storage_gb_month") * sc.rate_card.storage_gb_month_usd;
+    var s3requests = sumMeter(payload.meters, "requests_1k") * sc.rate_card.requests_per_1k_usd;
+    var egress = sumMeter(payload.meters, "egress_gb") * sc.rate_card.egress_gb_usd;
+    var modelTotal = ec2 + ebs + s3storage + s3requests + egress + overheadTotal;
+    setText("model-ec2", usd(ec2));
+    setText("model-ebs", usd(ebs));
+    setText("model-s3-storage", usd(s3storage));
+    setText("model-s3-requests", usd(s3requests));
+    setText("model-egress", usd(egress));
+    setText("model-overheads", usd(overheadTotal));
+    setText("model-total", usd(modelTotal));
+
+    var billTotalEl = document.getElementById("bill-total-checked");
+    if (billTotalEl) {
+      var billTotal = 0;
+      document.querySelectorAll(".bill-service-checkbox").forEach(function (el) {
+        if (el.checked) { billTotal += parseFloat(el.getAttribute("data-amount")) || 0; }
+      });
+      billTotalEl.textContent = usd(billTotal);
+      setText("breakdown-delta", usd(billTotal - modelTotal));
+    }
+
+    var field = document.getElementById("scenario-json-field");
+    if (field) { field.value = JSON.stringify(sc); }
+  }
+
+  var live = document.getElementById("econ-live");
+  if (live) {
+    live.addEventListener("input", recompute);
+    live.addEventListener("change", recompute);
+  }
+})();
+</script>
+{{template "bottom" .}}{{end}}
+
+{{/* econ_knob_drawer: the "Pricing knobs" <details> — every rate-card,
+     allocation, mode/margin, rate-sheet and free-tier input, plus the
+     save-as-scenario form. Shared verbatim between /fleet/economics (Task
+     13) and /fleet/economics/accounts (Task 14): both pages price the
+     SAME EconomicsView.Scenario, so one set of knob markup and one
+     save-scenario door (POST /fleet/economics/scenarios, which always
+     redirects to /fleet/economics regardless of which page submitted it —
+     see handleEconomicsScenarioSave) serves both. Takes the whole page `.`
+     — reads .Economics.Scenario and .CSRF, exactly as when this was inline
+     in "economics". */}}
+{{define "econ_knob_drawer"}}
 <details class="reveal" id="knob-drawer">
 <summary>Pricing knobs</summary>
 
@@ -255,7 +408,7 @@
 <div class="knob-row"><label for="knob-ft-storage-gb">Storage GB</label><input type="number" step="1" min="0" id="knob-ft-storage-gb" value="{{.Economics.Scenario.FreeTier.StorageGB}}"></div>
 
 <h3>Save as scenario</h3>
-<p class="small">With JavaScript on, this saves the knobs above exactly as tweaked. With it off, this round-trips the currently active scenario unchanged, under a new name and/or activated.</p>
+<p class="small">With JavaScript on, this saves the knobs above exactly as tweaked. With it off, this round-trips the currently active scenario unchanged, under a new name and/or activated. Saving from either page lands back on the dashboard (/fleet/economics) — the one save door both pages share.</p>
 <form method="post" action="/fleet/economics/scenarios">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="scenario" id="scenario-json-field" value="{{scenarioJSON .Economics.Scenario}}">
@@ -268,31 +421,37 @@
   {{/* Hidden by default; the inline script shows it (display:"") exactly
        when every "counts as CARLOS" checkbox is unchecked — the state the
        save field refuses to persist (see the template comment by the bill
-       table). */}}
+       table). Only /fleet/economics ever has bill checkboxes on screen, so
+       this note only ever becomes visible there — but the element must
+       exist on both pages: setBillServicesZeroNote (econ_maths_js) looks
+       it up by id and simply no-ops via its `if (el)` guard when absent. */}}
   <p class="small error" id="bill-services-zero-note" style="display:none">At least one service must count — unchecking all shows a zero model line but is not saveable as a selection.</p>
 </form>
 </details>
-</div>
+{{end}}
 
-<script type="application/json" id="econ-data">{{.Economics.DataJSON}}</script>
-<script>
-(function () {
-  "use strict";
-  // The JSON payload script tag is written just above, IN SOURCE ORDER,
-  // deliberately before this script: a browser parses and inserts each
-  // <script> as it's encountered, so by the time this one executes,
-  // #econ-data is already in the DOM for getElementById to find.
-  var dataEl = document.getElementById("econ-data");
-  if (!dataEl) { return; }
-  var payload;
-  try { payload = JSON.parse(dataEl.textContent); } catch (e) { return; }
-
+{{/* econ_maths_js: every pure (no page-specific DOM target) function the
+     knob-recompute scripts need — economics.AllocateBox/PriceAccount
+     transliterated, plus the small DOM/formatting helpers and
+     readScenarioFromDOM, which reads the econ_knob_drawer inputs back into
+     a live-edited Scenario. Emits BARE JavaScript, no <script> tags and no
+     wrapping IIFE of its own: each including page's own <script> already
+     opens one (see "economics" above and economics_accounts.html), and a
+     template action splices this in as plain text at that point — so every
+     function/var here shares that ONE enclosing scope with the
+     including page's own dataEl/payload preamble and its own recompute().
+     Takes `.` for template-call symmetry with econ_knob_drawer; nothing
+     inside reads it (this block is pure JS, no Go value substitution). */}}
+{{define "econ_maths_js"}}
   // lastNonEmptyBillServices remembers the most recent "counts as CARLOS"
   // selection that had at least one box checked, seeded from the scenario
   // the page loaded with — readScenarioFromDOM's zero-checked branch reads
   // this instead of ever serializing an empty (== "count everything",
   // the opposite meaning) selection. null until either the loaded scenario
-  // or this session has seen a non-empty selection.
+  // or this session has seen a non-empty selection. Only /fleet/economics
+  // ever has bill checkboxes to derive this from; on a page with none, the
+  // branch that would update it never runs, and this stays whatever the
+  // loaded scenario seeded it to.
   var lastNonEmptyBillServices = (payload.scenario.bill_services && payload.scenario.bill_services.length > 0)
     ? payload.scenario.bill_services
     : null;
@@ -539,118 +698,8 @@
     // (inside the same #econ-live listener scope) would fire recompute()
     // and clobber a reconciliation selection made against a DIFFERENT
     // period's bill into [] — the fix-round finding this whole branch
-    // exists for.
+    // exists for. On /fleet/economics/accounts, which has no bill-entry
+    // form at all, boxes.length is always 0, so this branch never runs.
     return sc;
   }
-
-  function recompute() {
-    var sc = readScenarioFromDOM(payload.scenario);
-    setText("margin-multiple", marginMultiple(sc.margin));
-
-    var boxResults = {};
-    var totalAllocated = {};
-    Object.keys(payload.boxLoads).forEach(function (box) {
-      var alloc = allocateBox(sc.rate_card, sc.allocation, payload.boxLoads[box]);
-      boxResults[box] = alloc;
-      Object.keys(alloc.perAccount).forEach(function (acct) {
-        totalAllocated[acct] = (totalAllocated[acct] || 0) + alloc.perAccount[acct];
-      });
-    });
-
-    var acctSet = {};
-    Object.keys(payload.meters).forEach(function (a) { acctSet[a] = true; });
-    Object.keys(totalAllocated).forEach(function (a) { acctSet[a] = true; });
-    var accounts = {};
-    Object.keys(acctSet).forEach(function (acct) {
-      accounts[acct] = priceAccount(sc, acct, payload.meters[acct] || {}, totalAllocated[acct] || 0);
-    });
-
-    var revenueTotal = 0, acctCostTotal = 0, idleTotal = 0;
-    Object.keys(accounts).forEach(function (a) {
-      revenueTotal += accounts[a].revenueUSD;
-      acctCostTotal += accounts[a].costUSD;
-    });
-    Object.keys(boxResults).forEach(function (b) { idleTotal += boxResults[b].idleUSD; });
-    var overheadTotal = overheadUSD(sc, payload.periodDays);
-    var costTotal = acctCostTotal + idleTotal + overheadTotal;
-    var profitTotal = revenueTotal - costTotal;
-    var marginTotal = revenueTotal > 0 ? profitTotal / revenueTotal : 0;
-
-    setText("tile-revenue", usd(revenueTotal));
-    setText("tile-cost", usd(costTotal));
-    setText("tile-profit", usd(profitTotal));
-    setText("tile-margin", pctf(marginTotal));
-
-    document.querySelectorAll("[data-account]").forEach(function (row) {
-      var a = accounts[row.getAttribute("data-account")];
-      if (!a) { return; }
-      setCellText(row, ".js-acct-cost", usd(a.costUSD));
-      setCellText(row, ".js-acct-revenue", usd(a.revenueUSD));
-      setCellText(row, ".js-acct-margin", pctf(a.marginFrac));
-      setCellText(row, ".js-acct-freetier", a.freeTierPos);
-    });
-
-    document.querySelectorAll("[data-box]").forEach(function (row) {
-      var box = row.getAttribute("data-box");
-      var load = payload.boxLoads[box];
-      var alloc = boxResults[box];
-      if (!load || !alloc) { return; }
-      var revenue = 0;
-      Object.keys(alloc.perAccount).forEach(function (acct) {
-        var total = totalAllocated[acct];
-        if (!total) { return; }
-        var share = alloc.perAccount[acct] / total;
-        revenue += (accounts[acct] ? accounts[acct].revenueUSD : 0) * share;
-      });
-      var util = alloc.totalUSD > 0 ? 1 - alloc.idleUSD / alloc.totalUSD : 0;
-      setCellText(row, ".js-hours", load.hours.toFixed(2));
-      setCellText(row, ".js-cost", usd(alloc.totalUSD));
-      setCellText(row, ".js-idle", usd(alloc.idleUSD));
-      setCellText(row, ".js-util-pct", pctf(util));
-      var fill = row.querySelector(".bar-fill");
-      if (fill) { fill.style.width = Math.round(util * 100) + "%"; }
-      setCellText(row, ".js-revenue", usd(revenue));
-      setCellText(row, ".js-profit", usd(revenue - alloc.totalUSD));
-    });
-
-    var ec2 = 0, ebs = 0;
-    Object.keys(payload.boxLoads).forEach(function (box) {
-      var load = payload.boxLoads[box];
-      var spec = getBoxSpec(sc.rate_card, box);
-      ec2 += spec.hour_usd * load.hours;
-      ebs += spec.ebs_gb * sc.rate_card.ebs_gb_month_usd * (load.hours / HOURS_PER_MONTH);
-    });
-    var s3storage = sumMeter(payload.meters, "storage_gb_month") * sc.rate_card.storage_gb_month_usd;
-    var s3requests = sumMeter(payload.meters, "requests_1k") * sc.rate_card.requests_per_1k_usd;
-    var egress = sumMeter(payload.meters, "egress_gb") * sc.rate_card.egress_gb_usd;
-    var modelTotal = ec2 + ebs + s3storage + s3requests + egress + overheadTotal;
-    setText("model-ec2", usd(ec2));
-    setText("model-ebs", usd(ebs));
-    setText("model-s3-storage", usd(s3storage));
-    setText("model-s3-requests", usd(s3requests));
-    setText("model-egress", usd(egress));
-    setText("model-overheads", usd(overheadTotal));
-    setText("model-total", usd(modelTotal));
-
-    var billTotalEl = document.getElementById("bill-total-checked");
-    if (billTotalEl) {
-      var billTotal = 0;
-      document.querySelectorAll(".bill-service-checkbox").forEach(function (el) {
-        if (el.checked) { billTotal += parseFloat(el.getAttribute("data-amount")) || 0; }
-      });
-      billTotalEl.textContent = usd(billTotal);
-      setText("breakdown-delta", usd(billTotal - modelTotal));
-    }
-
-    var field = document.getElementById("scenario-json-field");
-    if (field) { field.value = JSON.stringify(sc); }
-  }
-
-  var live = document.getElementById("econ-live");
-  if (live) {
-    live.addEventListener("input", recompute);
-    live.addEventListener("change", recompute);
-  }
-})();
-</script>
-{{template "bottom" .}}{{end}}
+{{end}}
