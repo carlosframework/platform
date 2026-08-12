@@ -686,12 +686,17 @@ func shouldSkipCEPull(existing *economics.Bill, closedMonth bool, now time.Time)
 	if existing == nil || existing.Source != economics.SourceCostExplorer {
 		return false
 	}
-	if closedMonth && existing.PulledAt.Day() >= billCEDayGrace {
-		// Settled: a closed month pulled on or after day 3 of the
-		// following month has already seen CE's late-arriving line items
-		// land. Its numbers don't move again — re-pulling it forever
-		// would be pure waste, unlike the open month, which keeps
-		// changing all month.
+	if closedMonth && usage.MonthOf(existing.PulledAt) > existing.Month && existing.PulledAt.Day() >= billCEDayGrace {
+		// Settled: a closed month pulled on or after day 3 of a LATER
+		// month has already seen CE's late-arriving line items land. Its
+		// numbers don't move again — re-pulling it forever would be pure
+		// waste, unlike the open month, which keeps changing all month.
+		//
+		// The month check matters on its own: a pull made from WITHIN the
+		// closing month (e.g. the month's own last daily pull, July 31)
+		// can land on day >= billCEDayGrace purely by calendar coincidence
+		// (Day()==31) without the month having closed at all yet — that
+		// is not settlement, and must not be treated as such.
 		return true
 	}
 	return usage.DayOf(existing.PulledAt) == usage.DayOf(now)

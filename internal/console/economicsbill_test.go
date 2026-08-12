@@ -209,6 +209,52 @@ func TestBillPassStopsPullingSettledClosedMonth(t *testing.T) {
 	}
 }
 
+// TestBillPassRepullsJustClosedMonth is the regression for the "own last
+// daily pull looks settled" bug: a month's last pull WHILE STILL OPEN (e.g.
+// July 31, Day()==31) must not be mistaken for the day-3-of-the-FOLLOWING-
+// month settle-and-stop rule just because Day() happens to be >=
+// billCEDayGrace. The moment the month closes (billPass ticks on Aug 1) it
+// must still be re-pulled — CE's ~24h-lagged final line items for July
+// haven't landed yet at the instant July turns into August.
+func TestBillPassRepullsJustClosedMonth(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	notYetSettled := economics.Bill{
+		Schema: 1, Month: "2026-07", TotalUSD: 10,
+		Services: map[string]float64{"AmazonEC2": 10}, Source: economics.SourceCostExplorer,
+		PulledAt: time.Date(2026, 7, 31, 3, 0, 0, 0, time.UTC), // the month's own last daily pull
+	}
+	putStoreJSON(t, fx.rel, economics.BillKey("2026-07"), notYetSettled)
+
+	var julyPulled bool
+	fx.srv.ceCosts = func(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+		if start.Format("2006-01") == "2026-07" {
+			julyPulled = true
+		}
+		return map[string]float64{"AmazonEC2": 99}, nil
+	}
+
+	if err := fx.srv.billPass(ctx, time.Date(2026, 8, 1, 3, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if !julyPulled {
+		t.Fatal("billPass did not re-pull July on Aug 1, though July's own PulledAt.Day()==31 satisfies the day-3 grace by coincidence — the just-closed month must still be re-pulled")
+	}
+
+	raw, _, err := fx.rel.Get(ctx, economics.BillKey("2026-07"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got economics.Bill
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalUSD != 99 {
+		t.Fatalf("July bill total = %v, want 99 (re-pulled with the fresh ceCosts value)", got.TotalUSD)
+	}
+}
+
 // TestBillPassRetriesAfterTransientCEFailure: a non-auth-shaped ceCosts
 // failure (a throttle, a network blip) must not disable further attempts —
 // realCECosts' auth-shaped latch (cepull.go, isAuthShapedError) is the only
