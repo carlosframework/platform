@@ -12,10 +12,15 @@
 //     rename is a coordinated migration, not a settings write. The form
 //     refuses with that reason once anything outside this database knows the
 //     name.
-//   - Creating routes (custom domains). The console reads the registry and
-//     writes it nothing; domains attach on the box today, and the console-
-//     driven path wants the bucket-record + reconciler design instance
-//     provisioning proved out — a platform feature, not a handler here.
+//   - Attach/detach ITSELF. Domains attach and detach through their own door
+//     now (appdomains.go, #82 Task 4) — the claim/record writes, their gate
+//     order and the audit trail all live there. What's here is read-only:
+//     settingsDomains below folds an app's still-routeless claims (every
+//     alias claim, and a first-route claim before the reconciler has
+//     materialized its route — neither ever gets a registry row of its
+//     own) into the Domains & TLS table this page already draws, so an
+//     attach shows up the moment it lands, not only once a route exists to
+//     join it to.
 //   - The full account move. `carlos accounts migrate` moves bucket objects
 //     and re-stamps routes on the box; what the console owns is its own
 //     record, so what Settings offers is the repair half — making this
@@ -32,6 +37,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domainclaim"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -58,6 +64,18 @@ type SettingsView struct {
 	// and a zero card when there is genuinely no store, which is what the
 	// "ask for one" line renders from.
 	Store *StoreCard
+
+	// Domains is this page's OWN Domains & TLS rows (settingsDomains): a
+	// copy of AppView.Domains with a placeholder row appended for any of
+	// this app's claims that have no registry row yet. Deliberately not
+	// written back onto AppView.Domains itself — that slice stays
+	// index-parallel with AppView.Routes for assembleOverview's account
+	// filter (view.go), and a claim-only row has no route to pair with.
+	Domains []DomainView
+	// OnlyPlatformDomain is true when Domains holds rows but none of them
+	// is a custom one — the state the attach form's empty-state line
+	// ("this app already answers at its platform domain…") is written for.
+	OnlyPlatformDomain bool
 }
 
 // StoreCard is the Settings tab's view of apps/<acct>/<app>/store.json (issue
@@ -108,6 +126,14 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
+	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
+	sv.OnlyPlatformDomain = len(sv.Domains) > 0
+	for _, d := range sv.Domains {
+		if !strings.HasPrefix(d.Type, "platform") {
+			sv.OnlyPlatformDomain = false
+			break
+		}
+	}
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -165,6 +191,35 @@ func (s *Server) storeCard(ctx context.Context, acct *Account, app string) *Stor
 		card.CanDestroy = true // a declaration: nothing outside the bucket to tear down
 	}
 	return card
+}
+
+// settingsDomains is the Settings page's own Domains & TLS rows: routed
+// (the AppView's own DomainView slice, untouched) plus a placeholder row
+// for any of this app's domain claims that routed has no entry for yet.
+// Best-effort like the rest of this file — a claim-list read failure is
+// logged and the page falls back to routed alone, never a hard error.
+func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string, routed []DomainView) []DomainView {
+	out := append([]DomainView(nil), routed...)
+	if s.cfg.Releases == nil {
+		return out
+	}
+	have := make(map[string]int, len(out))
+	for i, d := range out {
+		have[strings.ToLower(d.Domain)] = i
+	}
+	claims, err := domainclaim.ListForApp(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings claims %s/%s: %v", acct.Sqid, app, err)
+		return out
+	}
+	for _, c := range claims {
+		if i, ok := have[strings.ToLower(c.Host)]; ok {
+			out[i].Claimed = true
+			continue
+		}
+		out = append(out, claimDomainView(c.Host, s.cfg.EdgeIPs))
+	}
+	return out
 }
 
 // appDeployEmpty reports whether the bucket holds ANYTHING under the app's

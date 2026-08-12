@@ -969,3 +969,54 @@ func TestSettingsPageShowsTheStoreCard(t *testing.T) {
 		t.Fatalf("an app with no store is offered a destroy form:\n%s", body)
 	}
 }
+
+// ---- the domain attach/detach section of Settings (#82 Task 5) -------------
+//
+// The honesty text ("attached where the app runs — on its box, by an
+// operator") is retired now that this account's own door does the attaching
+// (appdomains.go, Task 4): the page must offer that door's form instead of a
+// box command. And a claim this app holds must show up here the moment it
+// exists, not only once a registry route has caught up with it — which,
+// for an ALIAS claim, is never: domainattach.go's own comment is that
+// minting a route row for an alias is exactly the #129/#148 bare-alias
+// class this design avoids.
+
+// TestSettingsPageOffersAttachFormNotBoxInstructions is the honesty-text
+// retirement itself.
+func TestSettingsPageOffersAttachFormNotBoxInstructions(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/sprout/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings page = %d:\n%s", status, body)
+	}
+	if strings.Contains(body, "carlos add -host") {
+		t.Fatalf("the settings page still tells the owner to attach on the box:\n%s", body)
+	}
+	if !strings.Contains(body, `action="/a/bab/apps/sprout/domains/attach"`) {
+		t.Fatalf("the settings page does not post to its own attach door:\n%s", body)
+	}
+}
+
+// TestSettingsPageShowsAnUnroutedClaimAsAttaching exercises the gap the
+// honesty text used to paper over: kass already has a ready route, so
+// attaching docs.example.com to it takes the ALIAS branch, which never gets
+// a registry row — the claim must still render, as its own placeholder row,
+// not vanish until a route exists to join it to.
+func TestSettingsPageShowsAnUnroutedClaimAsAttaching(t *testing.T) {
+	const host = "docs.example.com"
+	fx, c, _ := domainAttachedFixture(t, "kass", host)
+
+	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings page = %d:\n%s", status, body)
+	}
+	if !strings.Contains(body, host) {
+		t.Fatalf("an attached claim with no route yet does not appear on its own Settings page:\n%s", body)
+	}
+	if !strings.Contains(body, "custom · attaching") {
+		t.Fatalf("the claim-only row does not say it's still attaching:\n%s", body)
+	}
+}
