@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -1294,4 +1295,28 @@ FROM fleet_boxes ORDER BY fleet, label`)
 	}
 
 	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
+}
+
+// SnapshotTo writes a consistent single-file copy of the registry to path
+// via VACUUM INTO on a fresh connection — same fresh-connection recipe as
+// Fingerprint (modernc WAL visibility). path must not already exist:
+// modernc's VACUUM INTO silently overwrites an existing file rather than
+// refusing it (unlike upstream SQLite's CLI), so we check first — callers
+// stage into a temp dir. The bound-parameter form (not fmt.Sprintf/%q) is
+// required: %q is Go string escaping, not SQL escaping, so a path
+// containing a backslash gets VACUUM INTO writing to a different on-disk
+// path than the one os.Stat just checked, silently defeating the guard.
+func (r *Registry) SnapshotTo(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("registry: snapshot target already exists: %s", path)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec("VACUUM INTO ?", path)
+	return err
 }
