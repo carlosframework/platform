@@ -39,6 +39,14 @@ type Claim struct {
 	Route     string `json:"route,omitempty"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by,omitempty"`
+	// Wildcard marks a claim whose *.<host> labels also resolve to the
+	// primary route, with delegated DNS-01 issuance for the wildcard cert
+	// (woodstar-carloku migration spec §4-5 — that branch gives it meaning;
+	// nothing in this package acts on it). Declared here so a converge
+	// rewrite by this binary round-trips the value instead of stripping a
+	// field it doesn't know — the additive-wire rule applied to writers,
+	// not just readers.
+	Wildcard bool `json:"wildcard,omitempty"`
 }
 
 // ErrHostUnavailable is returned by AttachClaim when host is already claimed
@@ -101,7 +109,17 @@ func AttachClaim(ctx context.Context, s release.Store, c Claim) (bool, error) {
 		if cur.Route == c.Route {
 			return false, nil
 		}
-		if _, err := s.Put(ctx, ClaimKey(c.Host), body, etag); err == nil {
+		// Converge repoints Route and nothing else: the stored claim keeps
+		// its CreatedAt (the claim's age) and Wildcard (TLS opt-in state a
+		// route repoint has no business clearing). Writing the caller's
+		// whole claim here would strip both.
+		next := *cur
+		next.Route = c.Route
+		nbody, err := json.Marshal(next)
+		if err != nil {
+			return false, err
+		}
+		if _, err := s.Put(ctx, ClaimKey(c.Host), nbody, etag); err == nil {
 			return false, nil
 		} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
 			continue // converge race — one retry, then surface

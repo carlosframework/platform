@@ -58,12 +58,16 @@ func TestAttachClaimIdempotent(t *testing.T) {
 func TestAttachClaimConvergesRoute(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live"}
+	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
+		CreatedAt: "2026-08-12T00:00:00Z", Wildcard: true}
 	if _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
-	claim.Route = "canary/next"
-	created, err := AttachClaim(ctx, s, claim)
+	// A converge repoints Route and nothing else: the caller's claim here
+	// deliberately carries no CreatedAt and no Wildcard, and both stored
+	// values must survive — a route repoint must never strip another
+	// branch's TLS opt-in or restamp the claim's age.
+	created, err := AttachClaim(ctx, s, Claim{Host: claim.Host, Account: "bab", App: "kass", Route: "canary/next"})
 	if err != nil || created {
 		t.Fatalf("AttachClaim route change: created=%v err=%v, want false nil", created, err)
 	}
@@ -73,6 +77,9 @@ func TestAttachClaimConvergesRoute(t *testing.T) {
 	}
 	if got.Route != "canary/next" {
 		t.Fatalf("Route = %q, want canary/next", got.Route)
+	}
+	if !got.Wildcard || got.CreatedAt != "2026-08-12T00:00:00Z" {
+		t.Fatalf("converge must preserve Wildcard+CreatedAt, got wildcard=%v created_at=%q", got.Wildcard, got.CreatedAt)
 	}
 }
 
