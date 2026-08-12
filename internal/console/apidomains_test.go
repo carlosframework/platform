@@ -54,11 +54,14 @@ type domainDetachResp struct {
 
 type domainListResp struct {
 	Domains []struct {
-		Host          string `json:"host"`
-		Route         string `json:"route"`
-		Status        string `json:"status"`
-		DNSStatus     string `json:"dns_status"`
-		CertExpiresAt int64  `json:"cert_expires_at"`
+		Host             string `json:"host"`
+		Route            string `json:"route"`
+		Status           string `json:"status"`
+		DNSStatus        string `json:"dns_status"`
+		CertExpiresAt    int64  `json:"cert_expires_at"`
+		Wildcard         bool   `json:"wildcard"`
+		Catchall         bool   `json:"catchall"`
+		DelegationStatus string `json:"delegation_status"`
 	} `json:"domains"`
 }
 
@@ -378,11 +381,14 @@ func TestAPIDomainList(t *testing.T) {
 		t.Fatalf("list = %+v, want exactly this app's three claims", got.Domains)
 	}
 	byHost := map[string]struct {
-		Host          string `json:"host"`
-		Route         string `json:"route"`
-		Status        string `json:"status"`
-		DNSStatus     string `json:"dns_status"`
-		CertExpiresAt int64  `json:"cert_expires_at"`
+		Host             string `json:"host"`
+		Route            string `json:"route"`
+		Status           string `json:"status"`
+		DNSStatus        string `json:"dns_status"`
+		CertExpiresAt    int64  `json:"cert_expires_at"`
+		Wildcard         bool   `json:"wildcard"`
+		Catchall         bool   `json:"catchall"`
+		DelegationStatus string `json:"delegation_status"`
 	}{}
 	for _, d := range got.Domains {
 		byHost[d.Host] = d
@@ -476,5 +482,258 @@ func TestAPIDomainSerialBump(t *testing.T) {
 	}
 	if got := domainEvents(t, fx); got != 3 {
 		t.Fatalf("audit rows after a no-op detach = %d, want it unmoved at 3", got)
+	}
+}
+
+// ---- wildcard/catchall capability door (Task 5) ----------------------------
+
+// TestAttachWildcardCNAMEGate: the attach body's optional wildcard/catchall
+// pointers (Task 5). Enabling wildcard is gated on two things — a configured
+// delegation zone, and a live _acme-challenge CNAME delegating to it — and
+// catchall is refused without wildcard, the same ErrCatchallNeedsWildcard
+// domains.SetClaimCapabilities itself enforces. Every refusal here leaves the
+// stored claim exactly as it was.
+func TestAttachWildcardCNAMEGate(t *testing.T) {
+	const zone = "acme.oncarlos.com"
+	const host = "woodstar.app"
+	wantCNAME := "_acme-challenge." + host + "." + zone + "."
+
+	t.Run("missing CNAME refuses with the record to create", func(t *testing.T) {
+		fx, member := instanceFixture(t, "code-dom-wc-missing")
+		fx.srv.delegationZone = zone
+		fx.srv.lookupCNAME = func(string) (string, error) { return "", errors.New("not found") }
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			`{"host":"`+host+`","route":"go.tito.io","wildcard":true}`)
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("attach with a missing CNAME = %d %s, want 422", code, out)
+		}
+		// Decoded, not a raw substring match: json.Encoder HTML-escapes ">"
+		// to > by default, which json.Unmarshal undoes transparently
+		// but a literal strings.Contains against the raw wire bytes would not.
+		var got struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("422 body %s: %v", out, err)
+		}
+		want := "create CNAME _acme-challenge." + host + " -> _acme-challenge." + host + "." + zone + ", then retry"
+		if got.Error != want {
+			t.Fatalf("422 error = %q, want %q", got.Error, want)
+		}
+		if c := claimOf(t, fx, host); c.Wildcard {
+			t.Fatalf("claim after a refused wildcard enable = %+v, want Wildcard still false", *c)
+		}
+	})
+
+	t.Run("correct CNAME enables wildcard and bumps the serial", func(t *testing.T) {
+		fx, member := instanceFixture(t, "code-dom-wc-ok")
+		fx.srv.delegationZone = zone
+		fx.srv.lookupCNAME = func(name string) (string, error) {
+			if name == "_acme-challenge."+host {
+				return wantCNAME, nil
+			}
+			return "", errors.New("not found")
+		}
+		before := serial(t, fx)
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			`{"host":"`+host+`","route":"go.tito.io","wildcard":true}`)
+		if code != http.StatusOK {
+			t.Fatalf("attach with a correct CNAME = %d %s, want 200", code, out)
+		}
+		if c := claimOf(t, fx, host); !c.Wildcard {
+			t.Fatalf("claim after an accepted wildcard enable = %+v, want Wildcard true", *c)
+		}
+		if got := serial(t, fx); got <= before {
+			t.Fatalf("serial after a wildcard enable = %d, want it to have moved past %d", got, before)
+		}
+	})
+
+	t.Run("catchall without wildcard refuses and stores nothing", func(t *testing.T) {
+		fx, member := instanceFixture(t, "code-dom-wc-catchall")
+		fx.srv.delegationZone = zone
+		fx.srv.lookupCNAME = func(string) (string, error) { return "", errors.New("not found") }
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			`{"host":"`+host+`","route":"go.tito.io","catchall":true}`)
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("attach with catchall and no wildcard = %d %s, want 422", code, out)
+		}
+		if !strings.Contains(out, "catchall requires wildcard") {
+			t.Fatalf("422 body = %s, want it to mention catchall requires wildcard", out)
+		}
+		if c := claimOf(t, fx, host); c.Wildcard || c.Catchall {
+			t.Fatalf("claim after a refused catchall = %+v, want both false", *c)
+		}
+	})
+
+	t.Run("wildcard and catchall together with a correct CNAME store both", func(t *testing.T) {
+		fx, member := instanceFixture(t, "code-dom-wc-both")
+		fx.srv.delegationZone = zone
+		fx.srv.lookupCNAME = func(name string) (string, error) {
+			if name == "_acme-challenge."+host {
+				return wantCNAME, nil
+			}
+			return "", errors.New("not found")
+		}
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			`{"host":"`+host+`","route":"go.tito.io","wildcard":true,"catchall":true}`)
+		if code != http.StatusOK {
+			t.Fatalf("attach with wildcard+catchall and a correct CNAME = %d %s, want 200", code, out)
+		}
+		c := claimOf(t, fx, host)
+		if !c.Wildcard || !c.Catchall {
+			t.Fatalf("claim = %+v, want both wildcard and catchall true", *c)
+		}
+	})
+
+	t.Run("non-owner token gets the byte-identical 404", func(t *testing.T) {
+		fx, _ := instanceFixture(t, "code-dom-wc-nonowner")
+		fx.srv.delegationZone = zone
+		now := time.Now()
+		if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
+			t.Fatal(err)
+		}
+		foreign, err := fx.st.NewAppToken(OpsAccountID, "other", "alice@keymail.dev", "signup", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := canonicalNotFound(t)
+		code, h, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), foreign,
+			`{"host":"`+host+`","route":"go.tito.io","wildcard":true}`)
+		assertNotFound(t, "foreign token attach with wildcard", want, code, h, out)
+		claimAbsent(t, fx, host)
+	})
+
+	// The zone-unset case doubles as the Task 1 review's authority-hole
+	// regression: the body smuggles BOTH wildcard and catchall alongside
+	// host/route, in the very attach call that creates the claim. If the
+	// handler ever passed those fields straight into AttachClaim's create
+	// path (which marshals its Claim argument verbatim), they would land
+	// even though the capability step below refuses. They must not: the
+	// only writer of Wildcard/Catchall is SetClaimCapabilities, called AFTER
+	// the create, and gated on the zone.
+	t.Run("zone unset refuses, and smuggled capability fields never reach the claim", func(t *testing.T) {
+		fx, member := instanceFixture(t, "code-dom-wc-nozone")
+		// fx.srv.delegationZone is left at its zero value "" — no
+		// CARLOS_ACME_DELEGATION_ZONE configured for this fixture.
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			`{"host":"`+host+`","route":"go.tito.io","wildcard":true,"catchall":true}`)
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("attach with wildcard and no zone = %d %s, want 422", code, out)
+		}
+		if !strings.Contains(out, "no delegation zone") {
+			t.Fatalf("422 body = %s, want it to mention no delegation zone", out)
+		}
+		if c := claimOf(t, fx, host); c.Wildcard || c.Catchall {
+			t.Fatalf("claim after a refused capability request = %+v, want both false — the smuggled fields must not reach AttachClaim's create path", *c)
+		}
+	})
+}
+
+// TestAttachWildcardDisableCascadesCatchallOff: turning wildcard off never
+// requires DNS (the CNAME gate is skipped entirely — proven here by breaking
+// the stub before the disable call), and catchall — which cannot legally
+// outlive wildcard — cascades off in the SAME call rather than making the
+// caller send catchall=false too, or the door routing itself into
+// ErrCatchallNeedsWildcard on its own converge.
+func TestAttachWildcardDisableCascadesCatchallOff(t *testing.T) {
+	const zone = "acme.oncarlos.com"
+	const host = "wild.example.com"
+	fx, member := instanceFixture(t, "code-dom-wc-disable")
+	fx.srv.delegationZone = zone
+	wantCNAME := "_acme-challenge." + host + "." + zone + "."
+	fx.srv.lookupCNAME = func(name string) (string, error) {
+		if name == "_acme-challenge."+host {
+			return wantCNAME, nil
+		}
+		return "", errors.New("not found")
+	}
+	attachDomain(t, fx, member, host, "go.tito.io")
+	if changed, err := domains.SetClaimCapabilities(context.Background(), fx.rel, host, "bab", "titogo", true, true); err != nil || !changed {
+		t.Fatalf("seed SetClaimCapabilities(wildcard,catchall) = changed=%v err=%v", changed, err)
+	}
+	// Break the stub: a disable call that still consulted it would now fail
+	// the CNAME check and 422 — proving the disable path skips it entirely.
+	fx.srv.lookupCNAME = func(string) (string, error) { return "", errors.New("not found") }
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","route":"go.tito.io","wildcard":false}`)
+	if code != http.StatusOK {
+		t.Fatalf("disabling wildcard = %d %s, want 200 (no CNAME check on the way off)", code, out)
+	}
+	c := claimOf(t, fx, host)
+	if c.Wildcard || c.Catchall {
+		t.Fatalf("claim after disabling wildcard = %+v, want both false (catchall cascades off)", *c)
+	}
+}
+
+// TestDomainsListDelegationStamp: a claim with Wildcard stamps
+// delegation_status from the same CNAME check the attach gate uses —
+// "delegated" or "missing", live-read on every list call (not cached from
+// whenever wildcard was enabled). A claim without Wildcard never carries the
+// field at all.
+func TestDomainsListDelegationStamp(t *testing.T) {
+	const zone = "acme.oncarlos.com"
+	fx, member := instanceFixture(t, "code-dom-list-deleg")
+	fx.srv.delegationZone = zone
+	const wildHost = "wild.example.com"
+	const plainHost = "plain.example.com"
+	wantCNAME := "_acme-challenge." + wildHost + "." + zone + "."
+	fx.srv.lookupCNAME = func(name string) (string, error) {
+		if name == "_acme-challenge."+wildHost {
+			return wantCNAME, nil
+		}
+		return "", errors.New("not found")
+	}
+	attachDomain(t, fx, member, wildHost, "go.tito.io")
+	if changed, err := domains.SetClaimCapabilities(context.Background(), fx.rel, wildHost, "bab", "titogo", true, false); err != nil || !changed {
+		t.Fatalf("seed SetClaimCapabilities(%s, wildcard) = changed=%v err=%v", wildHost, changed, err)
+	}
+	attachDomain(t, fx, member, plainHost, "go.tito.io")
+
+	list := func(t *testing.T) domainListResp {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+		if code != http.StatusOK {
+			t.Fatalf("list = %d %s, want 200", code, out)
+		}
+		var got domainListResp
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("list body %s: %v", out, err)
+		}
+		return got
+	}
+	byHost := func(got domainListResp) map[string]struct {
+		Wildcard         bool
+		Catchall         bool
+		DelegationStatus string
+	} {
+		m := map[string]struct {
+			Wildcard         bool
+			Catchall         bool
+			DelegationStatus string
+		}{}
+		for _, d := range got.Domains {
+			m[d.Host] = struct {
+				Wildcard         bool
+				Catchall         bool
+				DelegationStatus string
+			}{d.Wildcard, d.Catchall, d.DelegationStatus}
+		}
+		return m
+	}
+
+	m := byHost(list(t))
+	if row := m[wildHost]; !row.Wildcard || row.DelegationStatus != "delegated" {
+		t.Fatalf("%s row = %+v, want wildcard true and delegated", wildHost, row)
+	}
+	if row := m[plainHost]; row.Wildcard || row.DelegationStatus != "" {
+		t.Fatalf("%s row = %+v, want wildcard false and delegation_status absent", plainHost, row)
+	}
+
+	// Break the CNAME stub: the same claim now reads "missing" — the stamp is
+	// a live read, not something cached from when wildcard was enabled.
+	fx.srv.lookupCNAME = func(string) (string, error) { return "", errors.New("not found") }
+	m = byHost(list(t))
+	if row := m[wildHost]; !row.Wildcard || row.DelegationStatus != "missing" {
+		t.Fatalf("%s row after breaking the CNAME = %+v, want wildcard true and missing", wildHost, row)
 	}
 }

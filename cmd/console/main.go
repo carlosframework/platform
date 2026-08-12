@@ -251,6 +251,12 @@ func serve() {
 		StoreProvisioner: storeProvisioner,
 		StoreDeployment:  storeDeployment,
 		StoreOperators:   storeOperators(),
+		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
+		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
+		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
+		// Deliberately independent of PLATFORM_APPS_DOMAIN (#167's blind
+		// spot), so it is read raw here rather than folded into appsDomain().
+		DelegationZone: os.Getenv("CARLOS_ACME_DELEGATION_ZONE"),
 	}, st)
 	if err != nil {
 		log.Fatal(err)

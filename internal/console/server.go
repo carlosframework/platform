@@ -248,6 +248,16 @@ type Config struct {
 	// behind the typed bucket name and a passkey — it spends no money and
 	// destroys only that account's own data.
 	StoreOperators []string
+	// DelegationZone is CARLOS_ACME_DELEGATION_ZONE — this deployment's own
+	// zone that a wildcard-enabled claim's _acme-challenge CNAME must
+	// delegate to (the edge's newWildcardFromEnv reads the same variable for
+	// the same reason: claim-derived-wildcards spec §4). Deliberately
+	// independent of AppsDomain — #167's blind spot was conflating the two.
+	// "" is a legal deployment: wildcard enable then refuses every request
+	// with "deployment has no delegation zone configured" rather than
+	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
+	// construction, same as RedirectHosts is normalized into `redirects`.
+	DelegationZone string
 }
 
 // Server is the console's http.Handler.
@@ -293,6 +303,13 @@ type Server struct {
 	// cliNotified: without this a test racing to fill shipSem would have no
 	// way to know the earlier requests actually hold it yet.
 	shipStarted chan struct{}
+	// delegationZone and lookupCNAME are the wildcard-capability door's two
+	// seams (apidomains.go). delegationZone is cfg.DelegationZone,
+	// normalized once here; lookupCNAME defaults to net.LookupCNAME and
+	// tests stub it directly on a constructed Server, the same way they
+	// override fx.srv.cfg.DenyDomains post-construction.
+	delegationZone string
+	lookupCNAME    func(host string) (string, error)
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -345,7 +362,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
 		// goroutines and buffers without bound.
-		shipSem: make(chan struct{}, 2),
+		shipSem:        make(chan struct{}, 2),
+		delegationZone: strings.ToLower(strings.TrimSpace(cfg.DelegationZone)),
+		lookupCNAME:    net.LookupCNAME,
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp

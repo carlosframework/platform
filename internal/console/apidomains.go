@@ -28,6 +28,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -147,6 +148,15 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Host  string `json:"host"`
 		Route string `json:"route"`
+		// Wildcard and Catchall are the woodstar-carloku capability flips
+		// (Task 5), decoded as pointers so an ABSENT field means "leave
+		// unchanged" — the same tri-state rule apps place's -target and
+		// instances' converge flags already live by. nil never reaches
+		// SetClaimCapabilities: setDomainCapabilities below reads the
+		// claim's current values first and only overrides the one(s) the
+		// caller actually named.
+		Wildcard *bool `json:"wildcard,omitempty"`
+		Catchall *bool `json:"catchall,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -176,6 +186,14 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// UTC, like every other timestamp written to the bucket: these claims
 		// are read on boxes in other regions.
 		CreatedAt: time.Now().UTC().Format(time.RFC3339), CreatedBy: principal,
+		// Wildcard and Catchall are deliberately NOT populated from `in`
+		// here, even though the request body may carry them: AttachClaim's
+		// create path marshals this literal verbatim, so any value placed on
+		// it lands with no CNAME gate and no delegation-zone check. The only
+		// legal writer of these two fields is SetClaimCapabilities, called
+		// below, AFTER this write has already established ownership (a
+		// review finding on Task 1 — an attach body smuggling
+		// "wildcard":true alongside host/route must not reach this literal).
 	})
 	if errors.Is(err, domains.ErrHostUnavailable) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
@@ -204,7 +222,108 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// for a write that failed would send every box looking for nothing.
 		s.bumpSerial(ctx)
 	}
+	// Capability flip: only when the caller actually named one of the two
+	// fields — a bare attach (both nil) must never touch Wildcard/Catchall,
+	// the same "absent means unchanged" contract the CLI's fs.Visit-gated
+	// flags rely on.
+	if in.Wildcard != nil || in.Catchall != nil {
+		if !s.setDomainCapabilities(w, r, ctx, acct, app, principal, host, in.Wildcard, in.Catchall) {
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
+}
+
+// setDomainCapabilities applies an attach body's optional wildcard/catchall
+// flip AFTER the underlying claim attach above has already succeeded and
+// established ownership. ok=false means a response has already been
+// written — the same resolveAliasRoute convention this file already uses.
+//
+// Absent fields mean "leave unchanged": the door reads the claim's CURRENT
+// capabilities as the baseline and overrides only the field(s) the caller
+// actually named, so a caller flipping catchall alone cannot accidentally
+// clear an already-enabled wildcard, and vice versa.
+func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app, principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
+	cur, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	if err != nil {
+		log.Printf("console: api domains capabilities %s/%s %s: read after attach: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not update the hostname's capabilities — try again")
+		return false
+	}
+	wildcard, catchall := cur.Wildcard, cur.Catchall
+	if wantWildcard != nil {
+		wildcard = *wantWildcard
+	}
+	if wantCatchall != nil {
+		catchall = *wantCatchall
+	}
+	switch {
+	case wantWildcard != nil && !*wantWildcard:
+		// Disabling wildcard cascades catchall off in the SAME call —
+		// turning off never requires DNS, and a caller disabling wildcard is
+		// not asking for a 422. The door normalizes here rather than calling
+		// SetClaimCapabilities with catchall still true and letting its own
+		// ErrCatchallNeedsWildcard refuse a request that was never asking to
+		// enable anything.
+		catchall = false
+	case wantWildcard != nil && *wantWildcard:
+		// Enabling wildcard requires a configured delegation zone and a live
+		// _acme-challenge CNAME delegating to it — the claim-derived-
+		// wildcards spec's ACME story (§4): this deployment's own zone
+		// issues the wildcard cert, so it must control the challenge record.
+		if s.delegationZone == "" {
+			jsonError(w, http.StatusUnprocessableEntity, "deployment has no delegation zone configured")
+			return false
+		}
+		if !s.delegationCNAMEDelegated(host) {
+			jsonError(w, http.StatusUnprocessableEntity,
+				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
+			return false
+		}
+	}
+	capChanged, err := domains.SetClaimCapabilities(ctx, s.cfg.Releases, host, acct.Sqid, app, wildcard, catchall)
+	if errors.Is(err, domains.ErrCatchallNeedsWildcard) {
+		jsonError(w, http.StatusUnprocessableEntity, err.Error())
+		return false
+	} else if errors.Is(err, domains.ErrHostUnavailable) {
+		// The family's byte-identical 404 discipline, copied verbatim (not
+		// jsonError — a distinct shape here would itself be a tell). This
+		// fires only after the attach above already proved ownership, so in
+		// practice it means the claim changed hands between that write and
+		// this one — vanishingly rare, but the response must still leak
+		// nothing to whoever is now asking.
+		http.NotFound(w, r)
+		return false
+	} else if err != nil {
+		log.Printf("console: api domains capabilities %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not update the hostname's capabilities — try again")
+		return false
+	}
+	if capChanged {
+		s.audit(acct, app, principal, "domain-capabilities",
+			fmt.Sprintf("set %s wildcard=%v catchall=%v (cli)", host, wildcard, catchall))
+		s.bumpSerial(ctx)
+		// #165's exported index-writer is called here once it lands — a
+		// capability flip must reach the fast-path claims index (see plan:
+		// claim-derived-wildcards, Task 5 addendum).
+	}
+	return true
+}
+
+// delegationCNAMEDelegated reports whether host's _acme-challenge CNAME
+// already points at this deployment's delegation zone — the same check the
+// attach gate and the list stamp both use, so a claim's delegation_status
+// can never disagree with what an attach would decide right now. Both sides
+// are trailing-dot-normalized before comparing: net.LookupCNAME answers with
+// a fully-qualified name (trailing dot), a hand-typed zone rarely carries
+// one, and the comparison must not care which.
+func (s *Server) delegationCNAMEDelegated(host string) bool {
+	got, err := s.lookupCNAME("_acme-challenge." + host)
+	if err != nil {
+		return false
+	}
+	want := "_acme-challenge." + host + "." + s.delegationZone
+	return strings.TrimSuffix(got, ".") == strings.TrimSuffix(want, ".")
 }
 
 // handleAPIDomainDetach releases a hostname. Always 200, whatever was there:
@@ -256,6 +375,18 @@ type domainListItem struct {
 	Status        string `json:"status"`
 	DNSStatus     string `json:"dns_status,omitempty"`
 	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	// Wildcard and Catchall (Task 5) copy the claim's own capability bits
+	// verbatim — always present, true or false, the same "known state"
+	// convention Created/Removed use on the attach/detach answers (never
+	// omitted the way an unstamped reading is).
+	Wildcard bool `json:"wildcard"`
+	Catchall bool `json:"catchall"`
+	// DelegationStatus stamps "delegated"/"missing" from the SAME CNAME
+	// check the attach gate uses, live on every list call — never cached
+	// from whenever wildcard was enabled. Omitted (not "unknown") when the
+	// deployment has no delegation zone configured, or the claim doesn't
+	// have Wildcard: there is nothing to report in either case.
+	DelegationStatus string `json:"delegation_status,omitempty"`
 }
 
 // handleAPIDomainList answers `carlos domains list`: this app's claims, each
@@ -285,11 +416,19 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		if c.Account != acct.Sqid || c.App != app {
 			continue
 		}
-		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending"}
+		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
+			Wildcard: c.Wildcard, Catchall: c.Catchall}
 		if reading, ok := readings[c.Host]; ok {
 			item.Status = "live"
 			item.DNSStatus = reading.DNSStatus
 			item.CertExpiresAt = reading.CertExpiresAt
+		}
+		if c.Wildcard && s.delegationZone != "" {
+			if s.delegationCNAMEDelegated(c.Host) {
+				item.DelegationStatus = "delegated"
+			} else {
+				item.DelegationStatus = "missing"
+			}
 		}
 		out = append(out, item)
 	}
