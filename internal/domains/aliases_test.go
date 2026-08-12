@@ -93,6 +93,32 @@ func TestReconcileAliasesOwnershipGate(t *testing.T) {
 	}
 }
 
+func TestReconcileAliasesOwnershipGateAccountMismatch(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	// Route's account is a VALID sqid ("bad") so release.RouteAccount
+	// returns it verbatim rather than falling back to OpsAccount — the
+	// mismatch must come from the comparison itself, not an invalid-account
+	// fallback masking it.
+	reg := aliasRegWith(t, registry.Route{
+		Host: "canary/live", App: "kass", Account: "bad", Kind: "instance", Status: "ready",
+	})
+	// Claim names the right route and the right app, but a different
+	// (also valid) account.
+	putClaim(t, s, Claim{
+		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
+	})
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliases) != 0 {
+		t.Fatalf("got %d aliases, want 0 (account mismatch must refuse): %+v", len(aliases), aliases)
+	}
+}
+
 func TestReconcileAliasesRoutesWin(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	reg := aliasRegWith(t,
