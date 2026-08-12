@@ -76,6 +76,18 @@ type SettingsView struct {
 	// is a custom one — the state the attach form's empty-state line
 	// ("this app already answers at its platform domain…") is written for.
 	OnlyPlatformDomain bool
+
+	// NeedsChannel is whether the attach form must show its channel field:
+	// true exactly when readyRouteHost (domainattach.go) would find no
+	// ready, non-Platform route to alias, which is the SAME condition the
+	// core uses to pick the first-route branch — attachChannel then only
+	// has a self channel or the app's sole shipped channel to fall back on,
+	// and refuses with "say which one" the moment there is more than one.
+	// This is deliberately NOT len(Detail.Routes) == 0: an app whose only
+	// route is its own platform mint has a non-empty Routes slice, but
+	// readyRouteHost skips Platform rows, so it still takes the
+	// first-route branch and still needs somewhere to type a channel.
+	NeedsChannel bool
 }
 
 // StoreCard is the Settings tab's view of apps/<acct>/<app>/store.json (issue
@@ -111,6 +123,38 @@ type StoreCard struct {
 // emptiness claim must not enable an identity change) and never the page.
 func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *SettingsView {
 	sv := &SettingsView{}
+	// Domains, its derived OnlyPlatformDomain, and NeedsChannel are all
+	// read-only against the registry/claims and owe nothing to the
+	// deployment-bucket check below — they must be set even on a console
+	// with no bucket configured (s.cfg.Releases == nil), which used to
+	// return before reaching them and show "No domains yet" under a live
+	// route.
+	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
+	sv.OnlyPlatformDomain = len(sv.Domains) > 0
+	for _, d := range sv.Domains {
+		// Prefix, not equality: domainView appends " · canary/<name>" AFTER
+		// the "platform"/"custom" word (view.go), so a platform canary
+		// follower's Type is "platform · canary/rc" — equality against the
+		// bare word would wrongly count it as a custom domain here.
+		if !strings.HasPrefix(d.Type, "platform") {
+			sv.OnlyPlatformDomain = false
+			break
+		}
+	}
+	// The same question attachDomain's first line of policy answers
+	// (domainattach.go's readyRouteHost): is there a ready, non-Platform
+	// route this app could alias? "" means no — the attach form's channel
+	// field must show, because the core is about to take the first-route
+	// branch and attachChannel only has a self channel or the app's sole
+	// shipped channel to infer from. The attaching host is unknown here
+	// (nothing has been typed yet), so "" is passed — it can never equal a
+	// real route host, so every ready non-Platform route is a candidate.
+	if route, _, err := s.readyRouteHost(acct.Sqid, p.AppName, ""); err != nil {
+		log.Printf("console: settings needs-channel %s/%s: %v", acct.Sqid, p.AppName, err)
+		sv.NeedsChannel = true // fail toward showing the field the core might need
+	} else {
+		sv.NeedsChannel = route == ""
+	}
 	if s.cfg.Releases == nil {
 		sv.RenameBlocked = "No deployment bucket on this host, so the never-shipped check cannot run."
 		return sv
@@ -126,14 +170,6 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
-	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
-	sv.OnlyPlatformDomain = len(sv.Domains) > 0
-	for _, d := range sv.Domains {
-		if !strings.HasPrefix(d.Type, "platform") {
-			sv.OnlyPlatformDomain = false
-			break
-		}
-	}
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {

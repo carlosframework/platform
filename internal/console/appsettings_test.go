@@ -1020,3 +1020,58 @@ func TestSettingsPageShowsAnUnroutedClaimAsAttaching(t *testing.T) {
 		t.Fatalf("the claim-only row does not say it's still attaching:\n%s", body)
 	}
 }
+
+// TestSettingsPageShowsChannelFieldWhenOnlyRouteIsPlatform is the review
+// fix: readyRouteHost (domainattach.go) skips Platform rows when deciding
+// whether an attach can alias, so an app whose only route is its own
+// platform mint takes the first-route branch server-side and needs the
+// channel field exactly as a never-shipped app does — `len(Detail.Routes)
+// == 0` would wrongly hide it, because the platform route makes that slice
+// non-empty.
+func TestSettingsPageShowsChannelFieldWhenOnlyRouteIsPlatform(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	fx.addRoute(t, registry.Route{Host: "sprout.bab.oncarlos.com", Kind: "static", Status: "ready",
+		App: "sprout", Channel: "stable", Platform: true})
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/sprout/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings page = %d:\n%s", status, body)
+	}
+	if !strings.Contains(body, `id="attach-channel"`) {
+		t.Fatalf("an app whose only route is its platform mint is not offered the channel field:\n%s", body)
+	}
+}
+
+// TestAssembleSettingsListsRoutedDomainsWithoutABucket is the other review
+// fix: assembleSettings used to return before sv.Domains was ever set on a
+// bucketless console (s.cfg.Releases == nil), so a routed app's own domain
+// would vanish from Settings.Domains the moment there was no bucket to
+// check the never-shipped rename gate against.
+//
+// This calls assembleSettings directly rather than through the HTTP page:
+// a bucketless console panics inside Assemble itself (assembleChannels,
+// view.go, calls release.Store.List on every app-page tab, Settings
+// included, with no nil guard) — a real, pre-existing gap, but one that
+// reaches every app page and is not Task 5's Settings-only bug. Fixing
+// assembleSettings's own early return is; isolating it here proves that fix
+// without the unit test tripping over the wider, separate one.
+func TestAssembleSettingsListsRoutedDomainsWithoutABucket(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.Releases = nil
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("fixture account %s: %v", fx.sqid, err)
+	}
+	detail := &AppView{
+		App:     "kass",
+		Domains: []DomainView{{Domain: "kass.carlosapp.dev", Type: "custom"}},
+	}
+	p := &page{AppName: "kass", Detail: detail}
+
+	sv := fx.srv.assembleSettings(context.Background(), p, acct)
+	if len(sv.Domains) != 1 || sv.Domains[0].Domain != "kass.carlosapp.dev" {
+		t.Fatalf("Settings.Domains on a bucketless console = %+v, want kass's routed domain still listed", sv.Domains)
+	}
+}

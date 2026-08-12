@@ -66,7 +66,7 @@ at its platform domain; attaching adds addresses, it never removes one.</p>{{end
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label class="visually-hidden" for="attach-host">Domain</label>
   <input type="text" id="attach-host" name="host" placeholder="www.example.com" required>
-  {{if not .Detail.Routes}}
+  {{if .Settings.NeedsChannel}}
   <label class="visually-hidden" for="attach-channel">Channel</label>
   <input type="text" id="attach-channel" name="channel" placeholder="channel (e.g. stable)">
   {{end}}

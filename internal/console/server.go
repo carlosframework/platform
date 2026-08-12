@@ -1851,8 +1851,15 @@ func (s *Server) audit(acct *Account, app, addr, action, detail string) {
 // it, because rewriting a different id there would re-home every platform
 // domain the account owns. It also covers the accounts that predate this
 // feature (the built-in ops account, and any minted while the bucket was
-// unreachable). Best-effort: failures are logged, never fail the page.
+// unreachable). Best-effort: failures are logged, never fail the page — which
+// a bucketless console (s.cfg.Releases == nil) is the extreme case of: there
+// is nothing to read OR backfill, so every appPage view on such a console
+// panicked here until #82 Task 5's Settings-without-a-bucket coverage caught
+// it; nil is now just another "nothing to do" the caller never sees.
 func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
+	if s.cfg.Releases == nil {
+		return
+	}
 	key := AccountManifestKey(acct.Sqid)
 	_, _, err := s.cfg.Releases.Get(ctx, key)
 	if err == nil {
