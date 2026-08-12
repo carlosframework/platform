@@ -1496,3 +1496,76 @@ func TestReconcileNeverRemovesUnadoptedRoute(t *testing.T) {
 		t.Errorf("a hand-added route with no record was modified: %+v", got)
 	}
 }
+
+// TestRouteForCarriesAddrsAndHealth is Task 3's mint-side proof: a record
+// with an explicit multi-upstream Addrs set mints a route whose Addrs is the
+// comma-joined string and whose Health carries a fully-materialized default
+// probe (design §Part II). A legacy single-Addr record mints a
+// byte-identical route to before this field existed — routeFor only ever
+// reads the record's EXPLICIT Addrs, never AddrsOrDefault's Addr-folding.
+func TestRouteForCarriesAddrsAndHealth(t *testing.T) {
+	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
+		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
+	rt := routeFor(rec, "/data", "seed")
+	if rt.Addrs != "10.0.0.1:3000,10.0.0.2:3000" {
+		t.Fatalf("Addrs = %q", rt.Addrs)
+	}
+	if rt.Health == "" {
+		t.Fatal("multi-addr record must mint default health JSON")
+	}
+	var h Health
+	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil || h.Path != "/" || h.FailAfter != 3 {
+		t.Fatalf("health JSON = %q (%v)", rt.Health, err)
+	}
+	// Legacy single-addr record: byte-identical route to before this change.
+	old := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable", Kind: "service", Addr: "10.0.0.9:3000"}
+	ort := routeFor(old, "/data", "seed")
+	if ort.Addrs != "" || ort.Health != "" || ort.Addr != "10.0.0.9:3000" {
+		t.Fatalf("legacy record's route changed shape: %+v", ort)
+	}
+}
+
+// TestRouteForMaterializesPartialHealthDefaults is the controller amendment
+// from Task 1's review: a record with EXPLICIT-but-partial probe config
+// (only Path set here) must still mint a route whose Health JSON carries the
+// platform's fully-materialized defaults for every field the record left at
+// zero. An un-defaulted interval_ms of 0 reaching the edge would mean a
+// tight-loop probe against a customer upstream.
+func TestRouteForMaterializesPartialHealthDefaults(t *testing.T) {
+	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
+		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"},
+		Health: &Health{Path: "/healthz"}}
+	rt := routeFor(rec, "/data", "seed")
+	var h Health
+	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil {
+		t.Fatalf("health JSON = %q (%v)", rt.Health, err)
+	}
+	if h.Path != "/healthz" {
+		t.Fatalf("explicit Path lost: %+v", h)
+	}
+	if h.IntervalMS != 2000 {
+		t.Fatalf("partial probe config minted an un-defaulted interval: %+v", h)
+	}
+	if h.FailAfter != 3 {
+		t.Fatalf("partial probe config minted an un-defaulted fail_after: %+v", h)
+	}
+}
+
+// TestShapeMismatchComparesAddrsAndHealth is Task 3's adopt-side proof:
+// shapeMismatch must refuse to adopt a hand-added route whose Addrs or
+// Health disagree with what the record describes, the same guard it already
+// applies to the legacy Addr column.
+func TestShapeMismatchComparesAddrsAndHealth(t *testing.T) {
+	a := registry.Route{Kind: "service", Addrs: "x:1,y:2"}
+	b := registry.Route{Kind: "service", Addrs: "x:1,z:3"}
+	if shapeMismatch(a, b) == "" {
+		t.Fatal("differing addrs adopted silently")
+	}
+	c := registry.Route{Kind: "service", Addrs: "x:1,y:2", Health: `{"path":"/up"}`}
+	if shapeMismatch(a, c) == "" {
+		t.Fatal("differing health adopted silently")
+	}
+	if shapeMismatch(a, registry.Route{Kind: "service", Addrs: "x:1,y:2"}) != "" {
+		t.Fatal("equal shapes must match")
+	}
+}

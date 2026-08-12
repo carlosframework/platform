@@ -657,3 +657,22 @@ func TestLegacyRecordStillParses(t *testing.T) {
 		t.Fatalf("legacy fold = %v", got)
 	}
 }
+
+// TestHealthWireTagIsProbeNotHealth pins Record.Health's wire key to
+// "probe": the console's instance-list API already ships "health" for a
+// computed one-word status string (instanceListRecord.Health, parsed by a
+// deployed CLI), so this field must never collide with it. A well-meaning
+// rename back to "health" would silently break that shipped surface.
+func TestHealthWireTagIsProbeNotHealth(t *testing.T) {
+	rec := Record{Host: "x", App: "web", Account: "bab", Channel: "stable", Health: &Health{Path: "/up"}}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"probe":`) {
+		t.Fatalf("marshal dropped the probe key: %s", b)
+	}
+	if strings.Contains(string(b), `"health":`) {
+		t.Fatalf("marshal used the collided health key: %s", b)
+	}
+}

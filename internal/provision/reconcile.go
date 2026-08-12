@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -77,6 +78,26 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
+	}
+	// Addrs/Health are read from the record's EXPLICIT fields only, never
+	// AddrsOrDefault/HealthOrDefault's Addr-folding — a legacy Addr-only
+	// record must mint a byte-identical route to before these fields
+	// existed (registry.Route.Addrs docs the AddrsOrDefault fold-back that
+	// keeps single-upstream callers working off Addr alone).
+	if len(rec.Addrs) > 0 {
+		rt.Addrs = strings.Join(rec.Addrs, ",")
+	}
+	// WithDefaults, not the raw pointer: a record with explicit-but-partial
+	// probe config (e.g. only Path set) must still mint a route whose
+	// Health JSON carries the platform's fully-materialized defaults for
+	// every field it left at zero. An un-defaulted interval_ms of 0
+	// reaching the edge would mean a tight-loop probe against a customer
+	// upstream.
+	if h := rec.HealthOrDefault(); h != nil {
+		withDefaults := h.WithDefaults()
+		if b, err := json.Marshal(withDefaults); err == nil {
+			rt.Health = string(b)
+		}
 	}
 	return rt
 }
@@ -160,6 +181,10 @@ func shapeMismatch(existing, want registry.Route) string {
 		return fmt.Sprintf("kind %q/%q", existing.Kind, want.Kind)
 	case existing.Addr != want.Addr:
 		return fmt.Sprintf("addr %q/%q", existing.Addr, want.Addr)
+	case existing.Addrs != want.Addrs:
+		return fmt.Sprintf("addrs %q/%q", existing.Addrs, want.Addrs)
+	case existing.Health != want.Health:
+		return fmt.Sprintf("health %q/%q", existing.Health, want.Health)
 	case existing.Unit != want.Unit:
 		return fmt.Sprintf("unit %q/%q", existing.Unit, want.Unit)
 	case existing.Slug != want.Slug:
