@@ -32,24 +32,34 @@
 
 <p class="small">Generated {{fmtTime .Economics.GeneratedAt}} &middot; scenario <strong>{{.Economics.Scenario.Name}}</strong> ({{.Economics.Scenario.Mode}}) &middot; {{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
 
+{{/* Period nav: switching period keeps the operator's search/filter
+     (Q/Pos) — econPeriodURL — but drops any cursor, since a cursor resumes
+     an account-name position computed against ONE period's row order and
+     means nothing against another period's. */}}
 <nav class="small" aria-label="Period">
   Period:
-  <a href="?period=mtd"{{if eq .Economics.Period "mtd"}} aria-current="page"{{end}}>Month to date</a> &middot;
-  <a href="?period=last"{{if eq .Economics.Period "last"}} aria-current="page"{{end}}>Last month</a> &middot;
-  <a href="?period=7d"{{if eq .Economics.Period "7d"}} aria-current="page"{{end}}>Last 7 days</a>
+  <a href="{{econPeriodURL .EconQuery "mtd"}}"{{if eq .Economics.Period "mtd"}} aria-current="page"{{end}}>Month to date</a> &middot;
+  <a href="{{econPeriodURL .EconQuery "last"}}"{{if eq .Economics.Period "last"}} aria-current="page"{{end}}>Last month</a> &middot;
+  <a href="{{econPeriodURL .EconQuery "7d"}}"{{if eq .Economics.Period "7d"}} aria-current="page"{{end}}>Last 7 days</a>
 </nav>
 <p class="small"><a href="/fleet/economics">&larr; Back to the dashboard</a></p>
 
 {{if or .EconAccounts.Rows .EconQuery.Q .EconQuery.Pos}}
+{{/* The hidden period field only needs to exist for a non-default period:
+     "mtd" is what an absent "period" param already means, matching
+     econLinkURL/econPeriodURL's own "omit when mtd" rule — so a search
+     submitted on the default period doesn't grow a redundant ?period=mtd
+     into every subsequent link. */}}
 <form method="get" class="listctl">
   <input type="search" name="q" value="{{.EconQuery.Q}}" placeholder="Filter accounts" aria-label="Filter accounts">
   {{if .EconQuery.Pos}}<input type="hidden" name="pos" value="{{.EconQuery.Pos}}">{{end}}
+  {{if ne .EconQuery.Period "mtd"}}<input type="hidden" name="period" value="{{.EconQuery.Period}}">{{end}}
   <button>Filter</button>
 </form>
 <p class="small">
-  <a href="?{{if .EconQuery.Q}}q={{.EconQuery.Q}}{{end}}"{{if not .EconQuery.Pos}} aria-current="true"{{end}}>All</a>
+  <a href="{{.EconAccounts.AllURL}}"{{if not .EconQuery.Pos}} aria-current="true"{{end}}>All</a>
   {{range .EconAccounts.Links}}
-  &middot; <a href="?pos={{.Word}}{{if $.EconQuery.Q}}&amp;q={{$.EconQuery.Q}}{{end}}"{{if .Active}} aria-current="true"{{end}}>{{.Word}} {{.Count}}</a>
+  &middot; <a href="{{.Href}}"{{if .Active}} aria-current="true"{{end}}>{{.Word}} {{.Count}}</a>
   {{end}}
 </p>
 {{end}}

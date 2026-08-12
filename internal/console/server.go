@@ -357,6 +357,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		raw, err := json.Marshal(sc)
 		return string(raw), err
 	},
+	// econPeriodURL: /fleet/economics/accounts's period-switch nav
+	// (economics_accounts.html) — see econlistquery.go's doc comment on the
+	// func itself for why it preserves Q/Pos but drops Cursor.
+	"econPeriodURL": econPeriodURL,
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -1736,6 +1740,13 @@ func (s *Server) handleEconomicsAccounts(w http.ResponseWriter, r *http.Request)
 		rows = append(rows, econAccountRow{Account: ae.Account, Meters: view.Meters[ae.Account], Econ: ae})
 	}
 	q := parseEconAccountQuery(r.URL.Query())
+	// Period is the NORMALIZED value LoadEconomics actually priced rows
+	// under (view.Period), not the raw query param — every link this page
+	// builds (search form, pos chips, cursor pager, period nav) must carry
+	// the period that produced what's on screen, or "Next 50" on a non-mtd
+	// period would resume a cursor computed against a different period's
+	// row order. See econAccountQuery.Period's doc comment.
+	q.Period = view.Period
 	pg := pageEconAccounts(rows, q, econAccountPageSize)
 	p := page{Title: "Fleet economics: accounts", Address: addr, CSRF: raw, Economics: view, EconAccounts: pg, EconQuery: q}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)

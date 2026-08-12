@@ -305,3 +305,77 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 		}
 	}
 }
+
+// TestEconomicsAccountsPageThreadsPeriod is the fix-round regression for
+// the silent-wrong-data bug: every list control on this page (search form,
+// pos-filter chips, period nav) must carry the SAME period the rows on
+// screen were priced under. Seeds the golden fixture inside LAST calendar
+// month's window specifically (economicsPeriodBounds("last", now)) —
+// same shape as seedEconomicsGolden, just dated a month back — so
+// ?period=last&pos=partial has a genuine matching row (this fixture's
+// egress is fully free-tier-covered under DefaultScenario, same reasoning
+// as TestEconomicsAccountsPageContent) and renders a real "partial" chip,
+// rather than asserting only on chrome that happens to render with zero
+// matches.
+func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A date safely inside last calendar month by the wall clock — the same
+	// "relative to real time" rule TestLoadEconomicsGolden documents.
+	lastMonth := time.Now().UTC().AddDate(0, -1, 0)
+	date := usage.DayOf(lastMonth)
+	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {
+				"cpu":       {Avg: 0.5, N: 60},
+				"mem_bytes": {Avg: 1e9, N: 60},
+			},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("box1", date), roll)
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
+		V: 1, Box: "box1", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+		}},
+	})
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts?period=last&pos=partial&cursor=abc123")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts?period=last = %d, want 200:\n%s", status, body)
+	}
+
+	// 1. The search form carries period forward as a hidden field.
+	if !strings.Contains(body, `<input type="hidden" name="period" value="last">`) {
+		t.Fatalf("missing hidden period field in the search form:\n%s", body)
+	}
+	// 2. A pos-filter chip's href carries period=last — this fixture's
+	//    "partial" row makes that chip's presence deterministic rather than
+	//    incidental. html/template escapes "&" to "&amp;" inside an href
+	//    attribute value.
+	if !strings.Contains(body, `href="?period=last&amp;pos=partial"`) {
+		t.Fatalf("missing the partial-position chip href carrying period=last:\n%s", body)
+	}
+	// 3. The period nav preserves pos= (the operator's filter survives a
+	//    period switch) but never a cursor. The "Month to date" link
+	//    switches TO the default period, so period= itself is omitted (the
+	//    same "omit when mtd" rule as everywhere else on this page),
+	//    leaving exactly "?pos=partial" — no period=, no cursor=.
+	if !strings.Contains(body, `href="?pos=partial"`) {
+		t.Fatalf("missing the Month-to-date period link preserving pos=partial with no period/cursor:\n%s", body)
+	}
+}

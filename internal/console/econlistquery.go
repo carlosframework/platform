@@ -40,6 +40,18 @@ type econAccountQuery struct {
 	Q      string // substring match on account, trimmed
 	Pos    string // FreeTierPos filter ("" = all)
 	Cursor string // opaque; list resumes after the account inside it
+	// Period is the normalized period this page's rows were priced under
+	// ("mtd"/"last"/"7d" — EconomicsView.Period, NOT the raw "period" query
+	// param, which LoadEconomics's normalizeEconomicsPeriod may have
+	// silently rewritten). Set by the handler AFTER LoadEconomics, never by
+	// parseEconAccountQuery: every link this page emits (search form,
+	// pos-filter chips, cursor pager, period nav) must carry the SAME
+	// period that produced the rows on screen, or "Next 50" on a non-mtd
+	// period silently resumes a cursor computed against a different
+	// period's row order under mtd's numbers — the bug this field exists
+	// to close. "" behaves identically to "mtd" everywhere below (both are
+	// the default, so both are omitted from a built URL).
+	Period string
 }
 
 func parseEconAccountQuery(v url.Values) econAccountQuery {
@@ -86,11 +98,15 @@ func decodeEconAccountCursor(s string) (string, bool) {
 }
 
 // econPosLink is one header chip: a free-tier position, its count over ALL
-// the page's rows, and the link that filters to it — healthLink's shape.
+// the page's rows, and the link that filters to it — healthLink's shape,
+// plus a precomputed Href (unlike healthLink, whose template builds hrefs
+// inline) so period-carrying is done once, correctly, in Go rather than
+// re-derived at every call site in the template.
 type econPosLink struct {
 	Word   string
 	Count  int
 	Active bool
+	Href   string
 }
 
 // econAccountsPage is one screen of the accounts list: the rows to render
@@ -100,8 +116,52 @@ type econAccountsPage struct {
 	Counts     map[string]int // free-tier position -> count over ALL rows
 	Total      int            // rows matching Q+Pos, across all pages
 	Links      []econPosLink  // non-zero positions, econPosWords order
+	AllURL     string         // clears Pos, keeps Q+Period — the "All" link
 	NextCursor string         // "" on the last page
 	NextURL    string         // the whole next-page href; "" on the last page
+}
+
+// econLinkURL builds one of this page's own-filter links (AllURL, a
+// econPosLink.Href, or NextURL before the cursor is appended): Q and
+// Period (when set and non-default) always carry forward; pos is whatever
+// the caller wants that ONE link to filter to ("" clears the filter).
+// Never carries Cursor — every caller of this helper is building a link to
+// page ONE of a (possibly still-filtered) view, not a cursor resume.
+func econLinkURL(q econAccountQuery, pos string) url.Values {
+	v := url.Values{}
+	if q.Q != "" {
+		v.Set("q", q.Q)
+	}
+	if pos != "" {
+		v.Set("pos", pos)
+	}
+	if q.Period != "" && q.Period != "mtd" {
+		v.Set("period", q.Period)
+	}
+	return v
+}
+
+// econPeriodURL builds the href for the period-switch nav
+// (economics_accounts.html): switches to period, preserves Q and Pos (an
+// operator's search/filter survives a period switch), but drops Cursor —
+// a cursor decodes to an account-name resume point computed against ONE
+// period's row order; carrying it into a different period's differently
+// filtered/ordered set is meaningless, so a period switch always lands on
+// page one of the (still-filtered) view. Registered as a template func
+// (server.go) since it takes two arguments, unlike the single-struct
+// econAccountsPage fields above.
+func econPeriodURL(q econAccountQuery, period string) string {
+	v := url.Values{}
+	if q.Q != "" {
+		v.Set("q", q.Q)
+	}
+	if q.Pos != "" {
+		v.Set("pos", q.Pos)
+	}
+	if period != "" && period != "mtd" {
+		v.Set("period", period)
+	}
+	return "?" + v.Encode()
 }
 
 // pageEconAccounts sorts rows by account name ASC (a stable cursor order
@@ -143,20 +203,15 @@ func pageEconAccounts(rows []econAccountRow, q econAccountQuery, limit int) econ
 		end = len(matched)
 	}
 	p.Rows = matched[start:end]
+	p.AllURL = "?" + econLinkURL(q, "").Encode()
 	for _, w := range econPosWords {
 		if p.Counts[w] == 0 {
 			continue
 		}
-		p.Links = append(p.Links, econPosLink{Word: w, Count: p.Counts[w], Active: q.Pos == w})
+		p.Links = append(p.Links, econPosLink{Word: w, Count: p.Counts[w], Active: q.Pos == w, Href: "?" + econLinkURL(q, w).Encode()})
 	}
 	if p.NextCursor != "" {
-		v := url.Values{}
-		if q.Q != "" {
-			v.Set("q", q.Q)
-		}
-		if q.Pos != "" {
-			v.Set("pos", q.Pos)
-		}
+		v := econLinkURL(q, q.Pos)
 		v.Set("cursor", p.NextCursor)
 		p.NextURL = "?" + v.Encode()
 	}

@@ -3,6 +3,7 @@ package console
 import (
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/economics"
@@ -108,6 +109,83 @@ func TestPageEconAccountsGarbageCursorStartsOver(t *testing.T) {
 	p := pageEconAccounts(rows, econAccountQuery{Cursor: "!!not-base64!!"}, econAccountPageSize)
 	if len(p.Rows) != 5 {
 		t.Fatalf("bad cursor must degrade to page one: got %d rows", len(p.Rows))
+	}
+}
+
+// TestPageEconAccountsNextURLCarriesPeriod is the fix-round regression for
+// the silent-wrong-data bug: NextURL (and, by the same econLinkURL builder,
+// AllURL/Links[].Href) must carry period="last"/"7d" so a "Next 50" click
+// doesn't resume a cursor computed against one period's row order under
+// another period's numbers — but must OMIT period=mtd, mtd being the
+// implicit default every other link on this page already omits it for.
+func TestPageEconAccountsNextURLCarriesPeriod(t *testing.T) {
+	rows := econRowsFor(120)
+
+	pLast := pageEconAccounts(rows, econAccountQuery{Period: "last"}, econAccountPageSize)
+	if pLast.NextCursor == "" {
+		t.Fatalf("expected a NextCursor over 120 rows at page size %d", econAccountPageSize)
+	}
+	if !strings.Contains(pLast.NextURL, "period=last") {
+		t.Fatalf("NextURL = %q, want it to carry period=last", pLast.NextURL)
+	}
+	if !strings.Contains(pLast.AllURL, "period=last") {
+		t.Fatalf("AllURL = %q, want it to carry period=last", pLast.AllURL)
+	}
+
+	pMTD := pageEconAccounts(rows, econAccountQuery{Period: "mtd"}, econAccountPageSize)
+	if strings.Contains(pMTD.NextURL, "period=") {
+		t.Fatalf("NextURL = %q, want no period param for the default mtd", pMTD.NextURL)
+	}
+	if strings.Contains(pMTD.AllURL, "period=") {
+		t.Fatalf("AllURL = %q, want no period param for the default mtd", pMTD.AllURL)
+	}
+
+	// The zero value (Period: "") behaves identically to "mtd" — omitted.
+	pZero := pageEconAccounts(rows, econAccountQuery{}, econAccountPageSize)
+	if strings.Contains(pZero.NextURL, "period=") {
+		t.Fatalf("NextURL = %q, want no period param when Period is unset", pZero.NextURL)
+	}
+
+	// A pos-filter link (Links[].Href) carries period too — resuming the
+	// SAME bug from a different link on the page would be an incomplete fix.
+	rows[0].Econ.FreeTierPos = "inside"
+	pLastFiltered := pageEconAccounts(rows, econAccountQuery{Period: "last"}, econAccountPageSize)
+	var insideHref string
+	for _, l := range pLastFiltered.Links {
+		if l.Word == "inside" {
+			insideHref = l.Href
+		}
+	}
+	if !strings.Contains(insideHref, "period=last") {
+		t.Fatalf("inside link Href = %q, want it to carry period=last", insideHref)
+	}
+}
+
+// TestEconPeriodURLPreservesQAndPosDropsCursor is the mirror fix: the
+// period-switch nav preserves Q and Pos (an operator's search survives a
+// period switch) but never carries a cursor — econAccountQuery has no
+// Cursor parameter for econPeriodURL to accidentally thread through in the
+// first place, so this pins that shape at the signature level too.
+func TestEconPeriodURLPreservesQAndPosDropsCursor(t *testing.T) {
+	q := econAccountQuery{Q: "acct-01", Pos: "partial", Cursor: "some-cursor-that-must-never-appear"}
+	href := econPeriodURL(q, "last")
+	if !strings.Contains(href, "q=acct-01") {
+		t.Fatalf("href = %q, want it to preserve q=acct-01", href)
+	}
+	if !strings.Contains(href, "pos=partial") {
+		t.Fatalf("href = %q, want it to preserve pos=partial", href)
+	}
+	if !strings.Contains(href, "period=last") {
+		t.Fatalf("href = %q, want it to carry period=last", href)
+	}
+	if strings.Contains(href, "cursor") {
+		t.Fatalf("href = %q, must never carry a cursor across a period switch", href)
+	}
+
+	// Switching TO mtd omits period= (the default), same "omit when mtd" rule.
+	hrefMTD := econPeriodURL(q, "mtd")
+	if strings.Contains(hrefMTD, "period=") {
+		t.Fatalf("href = %q, want no period param when switching to the default mtd", hrefMTD)
 	}
 }
 
