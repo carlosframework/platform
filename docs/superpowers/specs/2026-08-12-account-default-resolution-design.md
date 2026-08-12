@@ -28,17 +28,23 @@ caller's accounts, and when the answer is unambiguous, just use it.
   signed-in mode.
 - Direct/bucket mode is untouched: `ops` remains its genuine default.
 
-## Wire (additive)
+## Wire (no change needed)
 
-New endpoint, same token gate as whoami (`cliUser`):
+The endpoint already exists — discovered during implementation
+(2026-08-12): `GET /api/cli/apps` (handleAPIApps, live since main 5856dc5,
+2026-08-03, deployed on both production consoles) answers with the
+caller's own live memberships:
 
-    GET /api/cli/accounts
-    → 200 {"accounts": [{"name": "tom@keymail.dev", "sqid": "bdk"}, …]}
+    → 200 {"accounts": [{"sqid": "bdk", "name": "tom@keymail.dev",
+                          "role": "owner", "apps": […]}, …]}
 
-- Only the **caller's own live memberships** (deleted accounts excluded),
-  sorted by name for deterministic output.
-- Nothing else modelled. Old CLIs never call it; a new CLI against an old
-  console gets the mux's 404 and falls back (below).
+- `Store.AccountsFor`-backed: deleted accounts excluded, creation order
+  (the console switcher's order) — the chooser's first entry is the
+  personal account minted at sign-up. Leak-tested
+  (TestAPIAppsListsMemberships).
+- The CLI decodes only `name`/`sqid` (plus `role` for `accounts list`).
+  **No new endpoint and no console deploy required**; the 404 fallback
+  below covers only consoles older than 2026-08-03.
 
 ## CLI resolution (API mode)
 
@@ -59,7 +65,7 @@ session, in order:
    when that file's `console` matches the session's console, or the file
    names no console** — a config pair points at one stack; `-console` to a
    different stack must not drag the other stack's account along.
-3. **Memberships** via `GET /api/cli/accounts`:
+3. **Memberships** via `GET /api/cli/apps`:
    - exactly one → use its **sqid, exact-matched** (`?exact=sqid`), and
      print a muted `account: <name> (<sqid>)` line under the "using …"
      banner so what was guessed is always visible;
