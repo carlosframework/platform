@@ -102,6 +102,107 @@ func TestSnapshotPassSkipsWhenFingerprintUnchanged(t *testing.T) {
 	if len(gens) != 2 {
 		t.Fatalf("changed registry did not write a new generation: %v", gens)
 	}
+
+	// A caps grant touches no edge-reload column, so registry.Fingerprint
+	// sits still for it — which is why this pass gates on
+	// SnapshotFingerprint instead. Caps and unit stamps are exactly the
+	// box-scoped rows only the snapshot can rebuild; if they did not trigger
+	// a pass, the standby would restore a registry missing them.
+	if err := reg.SetCaps("a.example.com", "", "net_bind_service"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registrySnapshotPass(ctx, s, reg, "box1", at.Add(15*time.Minute), &lastFP); err != nil {
+		t.Fatal(err)
+	}
+	gens, err = s.List(ctx, snapshotGenPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gens) != 3 {
+		t.Fatalf("caps-only change did not snapshot: generations = %v (want 3) — a caps grant would never reach the bucket", gens)
+	}
+
+	// Same for a console unit stamp.
+	if err := reg.SetUnit("a.example.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registrySnapshotPass(ctx, s, reg, "box1", at.Add(20*time.Minute), &lastFP); err != nil {
+		t.Fatal(err)
+	}
+	gens, err = s.List(ctx, snapshotGenPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gens) != 4 {
+		t.Fatalf("unit-only change did not snapshot: generations = %v (want 4)", gens)
+	}
+}
+
+// The sidecar's fingerprint field must be the digest the pass actually gates
+// on, or seedSnapshotFingerprint would seed lastFP with a value the next
+// pass can never match and every restart would re-snapshot.
+func TestSnapshotSidecarCarriesSnapshotFingerprint(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := snapTestRegistry(t)
+
+	var lastFP string
+	if err := registrySnapshotPass(ctx, s, reg, "box1", time.Date(2026, 8, 12, 3, 0, 0, 0, time.UTC), &lastFP); err != nil {
+		t.Fatal(err)
+	}
+	want, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaRaw, _, err := s.Get(ctx, snapshotMetaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta snapshotMeta
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Fingerprint != want {
+		t.Fatalf("sidecar fingerprint = %q, want SnapshotFingerprint %q", meta.Fingerprint, want)
+	}
+}
+
+// readSnapshotMeta is what makes the foreign-box overwrite loud (the
+// cold-standby clobber the runbook's step 0 exists to prevent). It must
+// report the prior writer's box, and must degrade to nil rather than
+// erroring when there is no sidecar at all.
+func TestReadSnapshotMetaReportsPriorWriter(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := snapTestRegistry(t)
+	at := time.Date(2026, 8, 12, 3, 0, 0, 0, time.UTC)
+
+	if got := readSnapshotMeta(ctx, s); got != nil {
+		t.Fatalf("readSnapshotMeta with no sidecar = %+v, want nil", got)
+	}
+
+	var lastFP string
+	if err := registrySnapshotPass(ctx, s, reg, "dead-box", at, &lastFP); err != nil {
+		t.Fatal(err)
+	}
+	got := readSnapshotMeta(ctx, s)
+	if got == nil || got.Box != "dead-box" {
+		t.Fatalf("readSnapshotMeta = %+v, want Box \"dead-box\"", got)
+	}
+
+	// The standby case: a different box overwrites. The pass does NOT refuse
+	// it (a legitimate promotion is indistinguishable) — it logs — so the
+	// write must still land, now naming the standby.
+	if err := reg.Upsert(registry.Route{Host: "c.example.com", Kind: "service", Addr: "10.0.0.3:3000", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registrySnapshotPass(ctx, s, reg, "standby-box", at.Add(5*time.Minute), &lastFP); err != nil {
+		t.Fatal(err)
+	}
+	got = readSnapshotMeta(ctx, s)
+	if got == nil || got.Box != "standby-box" {
+		t.Fatalf("after a standby write readSnapshotMeta = %+v, want Box \"standby-box\"", got)
+	}
 }
 
 func TestSnapshotPassPrunesGenerationsBeyondKeep(t *testing.T) {

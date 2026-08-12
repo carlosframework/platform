@@ -67,6 +67,7 @@ bucket, so a wrong-region wake fails loudly at the IAM layer.
 | `ssm_parameter_arn` | SSM parameter ARN pattern the host may read, e.g. `arn:aws:ssm:<region>:<account>:parameter/carlos/*`. |
 | `ami_name_pattern` | AMI name filter (default `debian-13-arm64-*`). |
 | `ami_owner` | AMI owner account (default `136693071363`, Debian). |
+| `enable_auto_recovery` | Arm the EC2 auto-recovery alarm (HA ladder rung 0) — a system-status-check failure recovers the instance onto healthy hardware, same instance id, EIP and volumes. Default `true`; set `false` only where an external supervisor owns recovery. |
 
 Outputs: `eip_public_ip` (point your DNS here), `instance_id`,
 `security_group_id` (for sibling services that admit fleet traffic

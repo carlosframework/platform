@@ -28,6 +28,14 @@ const (
 	snapshotStamp     = "20060102T150405Z"
 )
 
+// snapshotMeta describes the object at snapshotKey. `Box` is the writing
+// box's label (per-instance hashed machine id) — a restore must check it
+// names the DEAD box, not the standby, or it is restoring the standby's own
+// empty registry. `Fingerprint` carries registry.SnapshotFingerprint (ALL
+// columns), not registry.Fingerprint (edge-reload columns only): it is only
+// ever compared against itself — the loop seeds lastFP from it and skips an
+// unchanged registry — so no reader outside this file depends on which
+// digest it is.
 type snapshotMeta struct {
 	V           int       `json:"v"`
 	Box         string    `json:"box"`
@@ -37,11 +45,17 @@ type snapshotMeta struct {
 }
 
 // registrySnapshotPass snapshots the registry into the bucket when its
-// fingerprint moved since *lastFP. One pass; the loop owns cadence. *lastFP
-// is updated only after every write (including pruning) succeeded, so a
-// partial failure is retried whole next tick.
+// snapshot fingerprint moved since *lastFP. One pass; the loop owns cadence.
+// *lastFP is updated only after every write (including pruning) succeeded, so
+// a partial failure is retried whole next tick.
+//
+// The gate is SnapshotFingerprint, NOT Fingerprint: Fingerprint deliberately
+// omits caps, unit, replication, environment, account, canary and
+// provisioned, which are precisely the box-scoped columns only this snapshot
+// can rebuild — gating on it meant a caps grant or a console unit stamp never
+// produced a snapshot at all.
 func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Registry, box string, now time.Time, lastFP *string) error {
-	fp, err := reg.Fingerprint()
+	fp, err := reg.SnapshotFingerprint()
 	if err != nil {
 		return fmt.Errorf("snapshot: fingerprint: %w", err)
 	}
@@ -65,13 +79,34 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 
 	// Generation first (create-only — a same-second re-run or a clock
 	// step-back can collide on the stamp, in which case Put's ErrCASConflict
-	// is deliberately swallowed: the existing generation for that second is
-	// as good as the one we'd have written, so there is nothing to retry),
-	// then current + sidecar (replace with the CAS-retry recipe
+	// is deliberately swallowed and the retained generation is KEPT rather
+	// than replaced). Be precise about what that costs: after a clock
+	// step-back WITH a registry change in between, the retained generation
+	// holds OLDER content while the current key and its sidecar hold the
+	// newer — the two are not equivalent, and we are choosing to keep the
+	// older one under that stamp. What is lost is one intermediate rung of
+	// the generation tail, never the restore target itself: current + sidecar
+	// are written unconditionally below, so a restore still gets the newest
+	// registry. Retrying under a bumped stamp would buy a slightly denser
+	// tail at the cost of a write loop against a lying clock.
+	//
+	// Then current + sidecar (replace with the CAS-retry recipe
 	// usage.UpsertEdgeDay uses), then prune.
 	genKey := snapshotGenPrefix + now.UTC().Format(snapshotStamp) + ".db"
 	if _, err := s.Put(ctx, genKey, body, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
 		return fmt.Errorf("snapshot: put %s: %w", genKey, err)
+	}
+	// Overwriting a sidecar another box wrote is the cold-standby clobber
+	// (runbook step 0): a freshly bootstrapped standby whose agent starts
+	// before the operator restores will replace the dead box's snapshot with
+	// its own empty registry, and every self-consistency check downstream
+	// (bytes, created_at) still passes. Nothing here can safely decide whose
+	// registry is authoritative — a legitimate promotion looks identical —
+	// so this does not refuse the write; it makes the moment loud, in the
+	// agent log, where a rehearsal will see it.
+	if prior := readSnapshotMeta(ctx, s); prior != nil && prior.Box != "" && prior.Box != box {
+		log.Printf("agent: registry snapshot: OVERWRITING a snapshot written by box %q (this box is %q, prior created_at %s) — if this box is a standby that has not been restored yet, STOP and preserve the prior snapshot",
+			prior.Box, box, prior.CreatedAt.Format(time.RFC3339))
 	}
 	if err := putReplacing(ctx, s, snapshotKey, body); err != nil {
 		return err
@@ -111,15 +146,27 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 // "": the loop then snapshots on its first tick, the same behavior a box
 // that has never snapshotted before gets. This must never fail the loop.
 func seedSnapshotFingerprint(ctx context.Context, s release.Store) string {
-	raw, _, err := s.Get(ctx, snapshotMetaKey)
-	if err != nil {
-		return ""
-	}
-	var meta snapshotMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
+	meta := readSnapshotMeta(ctx, s)
+	if meta == nil {
 		return ""
 	}
 	return meta.Fingerprint
+}
+
+// readSnapshotMeta returns the sidecar currently in the bucket, or nil when
+// there is none, it cannot be read, or it does not parse. Advisory only: both
+// callers treat nil as "no prior snapshot" and carry on, so a store outage
+// must never fail a pass.
+func readSnapshotMeta(ctx context.Context, s release.Store) *snapshotMeta {
+	raw, _, err := s.Get(ctx, snapshotMetaKey)
+	if err != nil {
+		return nil
+	}
+	var meta snapshotMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil
+	}
+	return &meta
 }
 
 // registrySnapshotLoop snapshots the registry to the deployment bucket every

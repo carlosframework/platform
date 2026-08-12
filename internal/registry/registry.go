@@ -1297,6 +1297,140 @@ FROM fleet_boxes ORDER BY fleet, label`)
 	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
 }
 
+// SnapshotFingerprint summarizes the registry for the SNAPSHOT pass, where
+// Fingerprint summarizes it for the edge's reload poll. The two answer
+// different questions and must not be conflated:
+//
+// Fingerprint hashes only the columns a reload cares about, and deliberately
+// EXCLUDES caps, unit, replication, environment, account, canary and
+// provisioned — they change who restarts a process or what a tenant may do,
+// not what the edge serves. That exclusion is correct for reloads and wrong
+// for snapshots: those box-scoped columns are exactly the rows nothing else
+// in the bucket can rebuild, so a cold-standby restore that misses them
+// silently drops caps grants and console unit stamps. Gating the snapshot on
+// Fingerprint meant a caps grant or a unit stamp never triggered a write at
+// all. So SnapshotFingerprint hashes EVERY column of routes, plus accounts,
+// fleets and fleet_boxes — anything the restore has to reproduce.
+//
+// The routes query is `SELECT rowid, ` + routeCols, so a column added to
+// routeCols is covered here automatically (no fourth place to update); the
+// values are scanned generically and written in column order, which is why
+// this needs no per-column typing the way Fingerprint does.
+//
+// Hashing the VACUUM INTO output instead was rejected: SQLite's page image
+// is not byte-deterministic across runs of identical content (freelist and
+// page-ordering effects), so it would report a change on every pass and
+// snapshot forever.
+//
+// Fresh connection, same reason as Fingerprint and List: a long-lived
+// modernc connection can serve a stale WAL snapshot of another process's
+// commits.
+func (r *Registry) SnapshotFingerprint() (string, error) {
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		return "", err
+	}
+
+	rows, err := db.Query(`SELECT rowid, ` + routeCols + ` FROM routes ORDER BY rowid`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	n := 0
+	vals := make([]sql.NullString, len(cols))
+	dest := make([]any, len(cols))
+	for i := range vals {
+		dest[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return "", err
+		}
+		for _, v := range vals {
+			// NULL and "" must not hash alike: a column that has never been
+			// written is a different restore than one explicitly cleared.
+			if v.Valid {
+				fmt.Fprintf(h, "%s\x1f", v.String)
+			} else {
+				fmt.Fprint(h, "\x00\x1f")
+			}
+		}
+		fmt.Fprint(h, "\x1e")
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	// Section markers, same discipline as Fingerprint: a value can never
+	// migrate across sections and cancel another change out.
+	fmt.Fprint(h, "\x1daccounts\x1e")
+	arows, err := db.Query(`SELECT id, sqid, name FROM accounts ORDER BY id`)
+	if err != nil {
+		return "", err
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var id int64
+		var sqid, name string
+		if err := arows.Scan(&id, &sqid, &name); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1e", id, sqid, name)
+	}
+	if err := arows.Err(); err != nil {
+		return "", err
+	}
+
+	fmt.Fprint(h, "\x1dfleets\x1e")
+	frows, err := db.Query(`SELECT name, account, bucket, rev FROM fleets ORDER BY name`)
+	if err != nil {
+		return "", err
+	}
+	defer frows.Close()
+	for frows.Next() {
+		var name, account, bucket string
+		var rev int64
+		if err := frows.Scan(&name, &account, &bucket, &rev); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1e", name, account, bucket, rev)
+	}
+	if err := frows.Err(); err != nil {
+		return "", err
+	}
+
+	fmt.Fprint(h, "\x1dfleet_boxes\x1e")
+	brows, err := db.Query(`SELECT fleet, label, token_hash, status, rev
+FROM fleet_boxes ORDER BY fleet, label`)
+	if err != nil {
+		return "", err
+	}
+	defer brows.Close()
+	for brows.Next() {
+		var fleet, label, tokenHash, status string
+		var rev int64
+		if err := brows.Scan(&fleet, &label, &tokenHash, &status, &rev); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%d\x1e", fleet, label, tokenHash, status, rev)
+	}
+	if err := brows.Err(); err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
+}
+
 // SnapshotTo writes a consistent single-file copy of the registry to path
 // via VACUUM INTO on a fresh connection — same fresh-connection recipe as
 // Fingerprint (modernc WAL visibility). path must not already exist:
