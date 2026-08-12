@@ -583,3 +583,77 @@ func TestValidRecordHostFollowsPathDerivation(t *testing.T) {
 		t.Error("a hostile host passed the shape check")
 	}
 }
+
+func TestAddrsOrDefaultFoldsLegacyAddr(t *testing.T) {
+	one := Record{Addr: "10.0.0.1:3000"}
+	if got := one.AddrsOrDefault(); len(got) != 1 || got[0] != "10.0.0.1:3000" {
+		t.Fatalf("legacy fold = %v", got)
+	}
+	many := Record{Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
+	if got := many.AddrsOrDefault(); len(got) != 2 {
+		t.Fatalf("addrs = %v", got)
+	}
+	if got := (Record{}).AddrsOrDefault(); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+}
+
+func TestHealthDefaults(t *testing.T) {
+	h := Health{}.WithDefaults()
+	if h.Path != "/" || h.Status != 200 || h.IntervalMS != 2000 || h.FailAfter != 3 || h.RiseAfter != 2 {
+		t.Fatalf("defaults = %+v", h)
+	}
+	// Multi-addr with no explicit health implies default probing.
+	if (Record{Addrs: []string{"a:1", "b:1"}}).HealthOrDefault() == nil {
+		t.Fatal("multi-addr record must default to probed")
+	}
+	// Single legacy addr with no health stays unprobed (today's behavior).
+	if (Record{Addr: "a:1"}).HealthOrDefault() != nil {
+		t.Fatal("legacy single-addr record must stay unprobed")
+	}
+}
+
+func TestValidateShapeMultiAddr(t *testing.T) {
+	base := Record{Host: "x", Kind: "service"}
+	ok := base
+	ok.Addrs = []string{"10.0.0.1:3000", "10.0.0.2:3000"}
+	if err := ValidateShape(ok); err != nil {
+		t.Fatalf("valid multi-addr rejected: %v", err)
+	}
+	bad := base
+	bad.Addrs = []string{"10.0.0.1:3000", "not-an-addr"}
+	if err := ValidateShape(bad); err == nil {
+		t.Fatal("bad element accepted")
+	}
+	both := base
+	both.Addr, both.Addrs = "10.0.0.1:3000", []string{"10.0.0.2:3000"}
+	if err := ValidateShape(both); err == nil {
+		t.Fatal("addr AND addrs together must be rejected — one shape per record")
+	}
+	hib := true
+	sleepy := base
+	sleepy.Addrs, sleepy.Hibernate = []string{"10.0.0.1:3000"}, &hib
+	if err := ValidateShape(sleepy); err == nil {
+		t.Fatal("addrs with hibernate must be rejected (wake-safety invariant)")
+	}
+	dup := base
+	dup.Addrs = []string{"10.0.0.1:3000", "10.0.0.1:3000"}
+	if err := ValidateShape(dup); err == nil {
+		t.Fatal("duplicate upstream must be rejected")
+	}
+}
+
+func TestLegacyRecordStillParses(t *testing.T) {
+	// A record written before addrs/health existed — byte-for-byte old wire shape.
+	raw := []byte(`{"schema":1,"host":"a.example.com","slug":"a","app":"web","account":"bab","channel":"stable","created_at":"2026-08-01T00:00:00Z","kind":"service","addr":"10.0.0.1:3000"}`)
+	var rec Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Addrs != nil || rec.Health != nil {
+		t.Fatalf("legacy record grew fields: %+v", rec)
+	}
+	if got := rec.AddrsOrDefault(); len(got) != 1 || got[0] != "10.0.0.1:3000" {
+		t.Fatalf("legacy fold = %v", got)
+	}
+}
