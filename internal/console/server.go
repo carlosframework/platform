@@ -387,6 +387,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
+	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/detach", s.handleAppDomainDetach)
 
 	// Customer fleets (Task 9): the owner's own remote boxes and what's
 	// placed on them — member-readable, owner-gated for rotate/detach
