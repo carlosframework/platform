@@ -105,7 +105,7 @@ func TestFingerprintSeesAddrsAndHealthChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetUpstreams("m.example.com", "10.0.0.1:3000,10.0.0.3:3000", ""); err != nil {
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.3:3000", ""); err != nil {
 		t.Fatal(err)
 	}
 	fp2, err := reg.Fingerprint()
@@ -115,7 +115,7 @@ func TestFingerprintSeesAddrsAndHealthChanges(t *testing.T) {
 	if fp1 == fp2 {
 		t.Fatal("addrs change invisible to Fingerprint — edge would serve a stale upstream set forever")
 	}
-	if err := reg.SetUpstreams("m.example.com", "10.0.0.1:3000,10.0.0.3:3000", `{"path":"/up","status":200}`); err != nil {
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.3:3000", `{"path":"/up","status":200}`); err != nil {
 		t.Fatal(err)
 	}
 	fp3, err := reg.Fingerprint()
@@ -156,9 +156,51 @@ func TestAddrListFoldsLegacyAddr(t *testing.T) {
 	}
 }
 
+// TestSetUpstreamsRetiresLegacyAddr: the setter owns ALL THREE upstream
+// columns, in both directions. A route migrating from the legacy single addr
+// to a set must come out of the write with addr EMPTY — AddrList folds addr
+// in whenever addrs is empty, so an addr left standing is a decommissioned
+// upstream lying in wait for the next time the set is cleared, and the
+// provision pass's shape comparison would call the row permanently divergent
+// in the meantime.
+func TestSetUpstreamsRetiresLegacyAddr(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "service", Addr: "10.0.0.9:9443", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.2:3000", `{"path":"/up"}`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "" {
+		t.Errorf("Addr = %q after migrating to an addrs set, want it retired", got.Addr)
+	}
+	if list := got.AddrList(); len(list) != 2 || list[0] != "10.0.0.1:3000" {
+		t.Errorf("AddrList = %v, want exactly the new set", list)
+	}
+
+	// And back the other way: a route returning to a single upstream must not
+	// keep the set beside it.
+	if err := reg.SetUpstreams("m.example.com", "10.0.0.9:9443", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("m.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Addrs != "" || got.Health != "" {
+		t.Errorf("Addrs/Health = %q/%q, want both retired", got.Addrs, got.Health)
+	}
+	if list := got.AddrList(); len(list) != 1 || list[0] != "10.0.0.9:9443" {
+		t.Errorf("AddrList = %v, want the single upstream", list)
+	}
+}
+
 func TestSetUpstreamsErrorsOnUnmatchedHost(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.SetUpstreams("nope.example.com", "a:1", ""); err == nil {
+	if err := reg.SetUpstreams("nope.example.com", "", "a:1", ""); err == nil {
 		t.Fatal("SetUpstreams on an unmatched host: want error, got nil")
 	}
 }

@@ -457,7 +457,17 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch stri
 	}
 	out, err := s.Client.PutObject(ctx, in)
 	if err != nil {
-		if s3CASConflict(err) {
+		// A replace-only write whose object has been DELETED under it comes
+		// back 404/NoSuchKey, not 412: there is no etag left to fail the
+		// precondition against. That is still a lost conditional write — the
+		// caller decided this body from bytes that no longer exist — so it
+		// classifies as a CAS conflict rather than escaping as an opaque
+		// transport error, which is what made a concurrently-deleted instance
+		// record answer 502 ("could not update — try again", forever) instead
+		// of the 409 the door already handles. Scoped to the ifMatch branch on
+		// purpose: on a create-only write (IfNoneMatch:*) a 404 is not an
+		// expected answer at all and must not be masked into a conflict.
+		if s3CASConflict(err) || (ifMatch != "" && s3NotFound(err)) {
 			return "", fmt.Errorf("s3store: %s: %w", key, ErrCASConflict)
 		}
 		return "", err

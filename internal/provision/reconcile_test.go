@@ -678,6 +678,82 @@ func TestReconcileConvergesUpstreams(t *testing.T) {
 	}
 }
 
+// TestReconcileConvergesLegacyAddrToAddrs is the migration this whole feature
+// exists to make possible: a tenant that has been serving on ONE addr since
+// before Addrs existed (kass, keymail, the consoles) gains a second upstream
+// through the console's PATCH door, which rewrites the record from Addr to
+// Addrs. The row must end up agreeing with the record on ALL THREE upstream
+// columns.
+//
+// Found in review, 2026-08-12: converging addrs while leaving the row's addr
+// standing cost three separate things — the pass logged "record describes a
+// different route SHAPE ... carlos remove" every tick forever, the row could
+// never be re-adopted (shapeMismatch compares addr), and clearing the set
+// later would resurrect the decommissioned upstream through AddrList's fold.
+func TestReconcileConvergesLegacyAddrToAddrs(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "whole.go.tito.io", Slug: "whole", App: "tito", Account: sqid,
+		Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+		Addr: "127.0.0.1:9443", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "whole.go.tito.io"); got.Addr != "127.0.0.1:9443" || got.Addrs != "" {
+		t.Fatalf("legacy mint = addr %q addrs %q, want the single addr alone", got.Addr, got.Addrs)
+	}
+
+	// What the PATCH door writes: the set stated whole, the legacy spelling
+	// retired.
+	rec.Addr = ""
+	rec.Addrs = []string{"127.0.0.1:9443", "127.0.0.1:9444"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "whole.go.tito.io")
+	if after.Addr != "" {
+		t.Errorf("row Addr = %q after the migration, want it retired — AddrList would fold it back in", after.Addr)
+	}
+	if after.Addrs != "127.0.0.1:9443,127.0.0.1:9444" {
+		t.Errorf("row Addrs = %q, want the record's set", after.Addrs)
+	}
+	if after.Health == "" {
+		t.Error("a multi-upstream row converged without a probe — the edge cannot tell which upstream is dark")
+	}
+	if list := after.AddrList(); len(list) != 2 {
+		t.Errorf("AddrList = %v, want exactly the two upstreams (a stale addr folded back in is live traffic to a dead backend)", list)
+	}
+
+	// The row now IS the route the record describes: no drift, and adoptable
+	// (shapeMismatch is the adoption gate AND the drift test — the two failures
+	// the un-cleared addr caused, asserted at their source).
+	seed := seedJSON(&Manifest{Seed: []string{"seed"}}) // setup()'s manifest
+	if reason := shapeMismatch(after, routeFor(rec, cfg.DataDir, seed)); reason != "" {
+		t.Errorf("converged row still diverges from its record (%s) — the pass would log this every tick and refuse re-adoption", reason)
+	}
+
+	// Clearing the set on a route that no longer has a legacy addr to fall
+	// back on: the columns empty out together, and nothing resurrects.
+	rec.Addrs = nil
+	rec.Kind = "instance" // a service with no upstream is refused by ValidateShape
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cleared := *mustGet(t, reg, "whole.go.tito.io")
+	if cleared.Addr != "" || cleared.Addrs != "" || cleared.Health != "" {
+		t.Errorf("cleared row = addr %q addrs %q health %q, want all three empty", cleared.Addr, cleared.Addrs, cleared.Health)
+	}
+	if cleared.AddrList() != nil {
+		t.Errorf("AddrList = %v after clearing, want nil — a resurrected upstream is traffic to a decommissioned backend", cleared.AddrList())
+	}
+}
+
 // TestReconcileLeavesLegacySingleAddrUpstreamsAlone is the additivity guard
 // on the converge above: every record in a production bucket today is
 // single-Addr or socket-backed, carries no addrs and no probe, and must

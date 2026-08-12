@@ -68,8 +68,7 @@ type acctApp struct{ acct, app string }
 // replicated box-wide as if it never slept.
 func routeFor(rec Record, dataDir, seed string) registry.Route {
 	rt := registry.Route{
-		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(),
-		Addr: rec.Addr, Unit: rec.Unit,
+		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(), Unit: rec.Unit,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
@@ -79,18 +78,28 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
 	}
-	rt.Addrs, rt.Health = upstreamCols(rec)
+	rt.Addr, rt.Addrs, rt.Health = upstreamCols(rec)
 	return rt
 }
 
-// upstreamCols renders a record's two upstream columns exactly as a minted
-// route carries them: the comma-joined addr set and the probe-config JSON.
+// upstreamCols renders a record's THREE upstream columns exactly as a minted
+// route carries them: the legacy single addr, the comma-joined addr set, and
+// the probe-config JSON.
 //
 // It exists as its own function because TWO paths now write these columns —
 // the mint (routeFor, above) and the owned-row converge (convergeOwned, which
 // calls registry.SetUpstreams) — and a second, independent derivation is how
 // a route that was minted correctly comes to be "converged" onto a different
 // value every pass, forever. One derivation, two callers.
+//
+// All three move together because they are one fact seen three ways: addr and
+// addrs are two spellings of "where this route proxies" (registry's AddrList
+// folds addr in whenever addrs is empty), and health decides which of those
+// upstreams the edge will use. A record that migrates from the legacy addr to
+// an addrs set — which is exactly what the console's PATCH door does to a
+// pre-existing single-upstream tenant — must clear the row's addr in the same
+// write, or the row keeps a decommissioned upstream that resurfaces through
+// the fold the moment the set is cleared again.
 //
 // Addrs is read from the record's EXPLICIT field only, never
 // AddrsOrDefault's Addr-folding — a legacy Addr-only record must mint (and
@@ -99,7 +108,8 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 // callers working off Addr alone). Health, by contrast, goes through
 // HealthOrDefault: a multi-upstream route with no stated probe MUST be
 // probed, or the edge has no way to tell which of its upstreams is dark.
-func upstreamCols(rec Record) (addrs, health string) {
+func upstreamCols(rec Record) (addr, addrs, health string) {
+	addr = rec.Addr
 	if len(rec.Addrs) > 0 {
 		addrs = strings.Join(rec.Addrs, ",")
 	}
@@ -120,7 +130,7 @@ func upstreamCols(rec Record) (addrs, health string) {
 			health = string(b)
 		}
 	}
-	return addrs, health
+	return addr, addrs, health
 }
 
 // shapeMatches reports whether an existing route is the same ROUTE the
@@ -286,20 +296,24 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: converged %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
 		}
 	}
-	// One UPDATE for both columns, because they are one fact: an addr set and
-	// the probe that decides which of those addrs the edge will send traffic
-	// to. Writing them separately would leave a window in which a route's new
-	// upstreams are live under the OLD probe's path/expected-status — a probe
-	// that can mark every new upstream dark.
-	if addrs, health := upstreamCols(rec); existing.Addrs != addrs || existing.Health != health {
+	// One UPDATE for all three columns, because they are one fact: where the
+	// route proxies (addr, addrs — two spellings of the same thing, which
+	// registry.AddrList folds together) and the probe that decides which of
+	// those upstreams the edge will send traffic to. Writing them separately
+	// would leave a window in which a route's new upstreams are live under the
+	// OLD probe's path/expected-status — a probe that can mark every new
+	// upstream dark — and leaving addr out entirely would leave the row saying
+	// two contradictory things forever (see upstreamCols).
+	if addr, addrs, health := upstreamCols(rec); existing.Addr != addr ||
+		existing.Addrs != addrs || existing.Health != health {
 		if dryRun {
-			log.Printf("provision: dry-run: would converge %s upstreams %q -> %q (probe %q -> %q)",
-				rec.Host, existing.Addrs, addrs, existing.Health, health)
-		} else if err := reg.SetUpstreams(rec.Host, addrs, health); err != nil {
+			log.Printf("provision: dry-run: would converge %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
+				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
+		} else if err := reg.SetUpstreams(rec.Host, addr, addrs, health); err != nil {
 			log.Printf("provision: converge upstreams on %s: %v", rec.Host, err)
 		} else {
-			log.Printf("provision: converged %s upstreams %q -> %q (probe %q -> %q)",
-				rec.Host, existing.Addrs, addrs, existing.Health, health)
+			log.Printf("provision: converged %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
+				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
 		}
 	}
 }
@@ -556,14 +570,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// never spoke to Unit must not treat that stamp as drift — or
 			// this would fire on a healthy, correctly-stamped route every
 			// pass, forever.
+			// Addr is deliberately NOT compared here any more: it is a
+			// CONVERGED column now (convergeOwned writes it beside Addrs and
+			// Health through SetUpstreams), and a drift log that kept naming a
+			// column the same pass had just fixed would fire forever on a
+			// healthy row — the exact "undiagnosable refusal" this message was
+			// widened to prevent. What remains are the columns nothing
+			// converges in place: the route CLASS and the two filesystem paths
+			// derived from it.
 			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
-				want.Addr != existing.Addr || (rec.Unit != "" && want.Unit != existing.Unit) ||
+				(rec.Unit != "" && want.Unit != existing.Unit) ||
 				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-					"(kind %q/%q addr %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+					"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
 					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
 					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
-					rec.Host, want.Kind, existing.Kind, want.Addr, existing.Addr, want.Unit, existing.Unit,
+					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
 					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 			}
 		default:

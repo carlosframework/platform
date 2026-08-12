@@ -686,6 +686,14 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// omitted field leaves what the record carries, `"addrs":[]` clears the
 	// upstream set, and `"probe":null` clears the probe while `"probe":{}`
 	// asks for the platform defaults.
+	//
+	// The two are deliberately NOT symmetric about null, and the asymmetry is
+	// worth stating because it is invisible from the types: `"probe":null`
+	// CLEARS the probe (a RawMessage records that the key was present), while
+	// `"addrs":null` is indistinguishable from an absent key to a *[]string
+	// and therefore means "leave the upstream set alone". Clearing the set is
+	// spelled `"addrs":[]`, which is also the only spelling that says what it
+	// means.
 	var req struct {
 		Addrs *[]string       `json:"addrs"`
 		Probe json.RawMessage `json:"probe"`
@@ -718,6 +726,10 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return
 	}
+	// The record as it stands, kept whole before anything below mutates it:
+	// the shape rail past ValidateShape is a comparison BETWEEN the stored
+	// route and the patched one, not a property of either alone.
+	stored := *rec
 	if req.Addrs != nil {
 		// This door states the upstream set WHOLE, so it also retires the
 		// legacy single-addr spelling of the same fact. Leaving Addr standing
@@ -738,6 +750,25 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// sentence, which names the offending upstream.
 	if err := provision.ValidateShape(*rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// The rail this door needs beyond ValidateShape: a patch may repoint a
+	// route's upstreams, never change what KIND of thing the route is.
+	// DerivesPaths is that line exactly — it decides whether the route owns a
+	// <host>.sock and a <host>.db — and the reconcile pass refuses to converge
+	// a row across it in place (the "record describes a different route SHAPE"
+	// log). Allowing the patch anyway would answer 200 for a change that can
+	// never take effect: a socket-backed instance handed addrs would keep
+	// serving its socket while the box logged the same complaint every pass,
+	// and an addrs-backed route emptied to nothing would become a route that
+	// serves nothing at all. Transitions go through delete + create, which
+	// this API already supports, and which lets the box retire the old route's
+	// derived paths honestly.
+	if stored.DerivesPaths() != rec.DerivesPaths() {
+		jsonError(w, http.StatusBadRequest,
+			"that changes the instance's route SHAPE, not just its upstreams — a socket-backed instance "+
+				"and an upstream-backed one are different routes, and a box cannot convert one into the other "+
+				"in place; delete "+host+" and create it again with the shape you want")
 		return
 	}
 	// provision.UpdateRecord marshals the whole record through the canonical

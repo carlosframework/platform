@@ -923,18 +923,28 @@ func (r *Registry) SetUnit(host, unit string) error {
 // plain-overwrite hazard is `carlos add` re-run over an existing host
 // (cli.go:194-198): its Upsert carries no Addrs/Health, so re-adding a host
 // still blanks an established multi-upstream set — a CLI-side gap, not a
-// SetUpstreams or reconcile one, and the next task's job to close. addrs is
-// the caller's already comma-joined list ("" = none); health is the
-// probe-config JSON verbatim ("" = unprobed). Neither argument is validated
-// here — the rails live at the provision pass's own door (ValidateShape),
-// which runs before a record ever reaches this column, exactly as SetCaps's
-// callers validate before calling it.
+// SetUpstreams or reconcile one, and the next task's job to close.
+//
+// All THREE upstream columns move together, and that is the point: addr is
+// the legacy single-upstream spelling of the same fact addrs carries, and
+// AddrList folds addr in whenever addrs is empty. A setter that wrote addrs
+// and left addr standing would leave the row saying two different things —
+// the drift log firing every pass forever on a row nothing can converge, and,
+// the moment the addrs set is cleared again, AddrList quietly folding the
+// STALE addr back in and sending live traffic to a decommissioned upstream
+// (found in review, 2026-08-12). Callers hand over the whole upstream shape:
+// addr is the single legacy upstream ("" = none), addrs the already
+// comma-joined set ("" = none), health the probe-config JSON verbatim ("" =
+// unprobed). None is validated here — the rails live at the provision pass's
+// own door (ValidateShape), which runs before a record ever reaches these
+// columns, exactly as SetCaps's callers validate before calling it.
 //
 // Errors on an unmatched host, the SetChannel/SetUnit contract: a silent
 // no-op on a host that does not exist would hide a reconcile pass writing to
 // the wrong row.
-func (r *Registry) SetUpstreams(host, addrs, health string) error {
-	res, err := r.sql.Exec(`UPDATE routes SET addrs = ?, health = ? WHERE host = ?`, addrs, health, host)
+func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET addr = ?, addrs = ?, health = ? WHERE host = ?`,
+		addr, addrs, health, host)
 	if err != nil {
 		return err
 	}

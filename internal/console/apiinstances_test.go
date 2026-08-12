@@ -1129,6 +1129,80 @@ func TestAPIInstanceUpdateUpstreams(t *testing.T) {
 	assertNotFound(t, "patch of a traversal host", want, status, h, out)
 }
 
+// TestAPIInstanceUpdateRefusesShapeTransitions: the patch door repoints
+// upstreams; it does not convert one KIND of route into another. Both
+// directions across provision.Record.DerivesPaths are refused with a 400 that
+// names the way through (delete + create), because a box cannot make either
+// change in place: the socket-backed route would go on serving its socket
+// while the reconcile pass logged the same shape complaint every tick, and the
+// upstream-backed one emptied to nothing would become a route that serves
+// nothing at all. A 200 for a change that can never take effect is the worst
+// of the three answers.
+func TestAPIInstanceUpdateRefusesShapeTransitions(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-patch-shape")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	// A socket-backed instance (the ordinary provisioned tenant) and an
+	// upstream-backed service, side by side.
+	if code, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"sock.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create socket-backed = %d %s", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"svc.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`); code != http.StatusCreated {
+		t.Fatalf("create upstream-backed = %d %s", code, out)
+	}
+	before := serial(t, fx)
+
+	// Socket-backed -> upstream-backed.
+	code, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "sock.go.tito.io"),
+		token, `{"addrs":["127.0.0.1:7001"]}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("giving a socket-backed instance upstreams = %d %s, want 400", code, out)
+	}
+	if !strings.Contains(out, "delete") {
+		t.Errorf("refusal = %s, want it to name the way through (delete and create)", out)
+	}
+	// Upstream-backed -> socket-backed (an emptied set on an instance-kind
+	// record; kind "" derives paths again the moment it has no upstream).
+	if code, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"back.go.tito.io","region":"ie","addrs":["127.0.0.1:7002"]}`); code != http.StatusCreated {
+		t.Fatalf("create instance-kind upstream-backed = %d %s", code, out)
+	}
+	code, _, out = rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "back.go.tito.io"),
+		token, `{"addrs":[]}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("emptying an upstream-backed instance's set = %d %s, want 400", code, out)
+	}
+
+	// Neither refusal wrote or announced anything.
+	sock, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "sock.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sock.Addrs) != 0 {
+		t.Errorf("a refused shape transition reached the record: %+v", sock)
+	}
+	back, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "back.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(back.Addrs, []string{"127.0.0.1:7002"}) {
+		t.Errorf("a refused clear reached the record: %+v", back)
+	}
+	// One create happened in between, so the serial moved exactly once.
+	if got := serial(t, fx); got != before+1 {
+		t.Errorf("serial = %d, want %d — a refused patch must not announce", got, before+1)
+	}
+
+	// The same-shape patch these guards must NOT catch: an upstream-backed
+	// route swapping its upstreams stays upstream-backed and still works.
+	if code, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "svc.go.tito.io"),
+		token, `{"addrs":["127.0.0.1:7003","127.0.0.1:7004"]}`); code != http.StatusOK {
+		t.Fatalf("same-shape repoint = %d %s, want 200", code, out)
+	}
+}
+
 // TestAPIInstanceUpdateRefusalMatrix: the NEW verb joins the family's refusal
 // discipline — every way of not being allowed to touch this record answers
 // with the bytes http.NotFound writes, so a probe cannot learn that an

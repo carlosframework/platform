@@ -696,6 +696,38 @@ func TestValidateShapeMultiAddr(t *testing.T) {
 	}
 }
 
+// TestValidateShapeRefusesLinkLocalUpstream (ruling 2026-08-12): an upstream
+// is an address the EDGE connects to on a caller's behalf, so 169.254.0.0/16
+// — the cloud instance metadata service and its neighbours — is refused at
+// the same door the port range is, in both the legacy Addr and the Addrs
+// spelling.
+//
+// The rail is deliberately MINIMAL: loopback and RFC1918 stay allowed,
+// because that is where every legitimate addr-backed route on the fleet
+// points today (127.0.0.1:8090 consoles, private-subnet tenants). Widening it
+// is a separate ruling, not a tidy-up.
+func TestValidateShapeRefusesLinkLocalUpstream(t *testing.T) {
+	for _, addr := range []string{"169.254.169.254:80", "169.254.0.1:8080"} {
+		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err == nil {
+			t.Errorf("legacy addr %s accepted, want it refused as link-local", addr)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("refusal for %s = %v, want it to say link-local", addr, err)
+		}
+		if err := ValidateShape(Record{Host: "x", Kind: "service",
+			Addrs: []string{"10.0.0.1:3000", addr}}); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as link-local", addr)
+		}
+	}
+	// The allowed neighbours, stated so a later widening has to break a test
+	// rather than slip through: these are live production shapes.
+	for _, addr := range []string{"127.0.0.1:8090", "10.0.0.1:3000", "192.168.1.5:8080", "172.16.0.9:443",
+		"169.254.169.254.example.com:80", "backend.internal:8080"} {
+		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err != nil {
+			t.Errorf("addr %s refused (%v), want it allowed — this rail is metadata-service only", addr, err)
+		}
+	}
+}
+
 func TestLegacyRecordStillParses(t *testing.T) {
 	// A record written before addrs/health existed — byte-for-byte old wire shape.
 	raw := []byte(`{"schema":1,"host":"a.example.com","slug":"a","app":"web","account":"bab","channel":"stable","created_at":"2026-08-01T00:00:00Z","kind":"service","addr":"10.0.0.1:3000"}`)

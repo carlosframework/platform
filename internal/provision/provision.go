@@ -402,6 +402,23 @@ func validAddr(a string) error {
 	if err != nil || portNum == 0 {
 		return fmt.Errorf("addr %q: port must be an integer in the range 1..65535", a)
 	}
+	// 169.254.0.0/16 — IPv4 link-local, which on every cloud box the platform
+	// runs on is the instance metadata service (169.254.169.254) and its
+	// neighbours. An upstream is a URL the edge fetches on the caller's
+	// behalf, so a route pointed there is an SSRF into the box's own
+	// credential endpoint, dressed as an ordinary proxy. Refused at the same
+	// door the port range is, so the record can never reach a box.
+	//
+	// This rail is DELIBERATELY minimal (ruling 2026-08-12): loopback and
+	// RFC1918 stay allowed, because that is where every legitimate addr-backed
+	// route on the fleet points today (127.0.0.1:8090 consoles, private-subnet
+	// tenants). The wider question — whether a MEMBER should be able to state
+	// an upstream at all without a manifest opt-in, and what tenant isolation
+	// means for one — is escalated separately; do not widen this check into an
+	// answer for it.
+	if ip := net.ParseIP(h); ip != nil && ip.To4() != nil && ip.IsLinkLocalUnicast() {
+		return fmt.Errorf("addr %q: 169.254.0.0/16 is link-local (the cloud metadata service lives there) — an upstream must be a real backend address", a)
+	}
 	return nil
 }
 

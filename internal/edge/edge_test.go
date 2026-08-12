@@ -1885,7 +1885,7 @@ func TestReloadSwapsUpstreamSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open second handle: %v", err)
 	}
-	if err := reg2.SetUpstreams("ha.example.com", addrB, health); err != nil {
+	if err := reg2.SetUpstreams("ha.example.com", "", addrB, health); err != nil {
 		t.Fatalf("SetUpstreams: %v", err)
 	}
 	if err := e.Reload(); err != nil {
