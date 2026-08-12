@@ -257,6 +257,14 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 	if wantCatchall != nil {
 		catchall = *wantCatchall
 	}
+	// enabling is the false->true TRANSITION only — re-sending wildcard:true
+	// for a claim that already has it must not re-run the gate. Two reasons:
+	// the CNAME lookup is a live, sequential, request-path DNS round trip
+	// (IMPORTANT-2, Task 5 review), and titogo's router re-attaches every
+	// hostname (with whatever capability flags it was minted with) on every
+	// reload pass — gating on the transition is what keeps a resolver blip
+	// from 422ing an otherwise idempotent, already-successful re-attach.
+	enabling := wantWildcard != nil && *wantWildcard && !cur.Wildcard
 	switch {
 	case wantWildcard != nil && !*wantWildcard:
 		// Disabling wildcard cascades catchall off in the SAME call —
@@ -266,7 +274,7 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 		// ErrCatchallNeedsWildcard refuse a request that was never asking to
 		// enable anything.
 		catchall = false
-	case wantWildcard != nil && *wantWildcard:
+	case enabling:
 		// Enabling wildcard requires a configured delegation zone and a live
 		// _acme-challenge CNAME delegating to it — the claim-derived-
 		// wildcards spec's ACME story (§4): this deployment's own zone
@@ -275,7 +283,7 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 			jsonError(w, http.StatusUnprocessableEntity, "deployment has no delegation zone configured")
 			return false
 		}
-		if !s.delegationCNAMEDelegated(host) {
+		if !s.delegationCNAMEDelegated(ctx, host) {
 			jsonError(w, http.StatusUnprocessableEntity,
 				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
 			return false
@@ -314,16 +322,21 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 // already points at this deployment's delegation zone — the same check the
 // attach gate and the list stamp both use, so a claim's delegation_status
 // can never disagree with what an attach would decide right now. Both sides
-// are trailing-dot-normalized before comparing: net.LookupCNAME answers with
-// a fully-qualified name (trailing dot), a hand-typed zone rarely carries
-// one, and the comparison must not care which.
-func (s *Server) delegationCNAMEDelegated(host string) bool {
-	got, err := s.lookupCNAME("_acme-challenge." + host)
+// are trailing-dot-normalized before comparing: net.DefaultResolver's
+// LookupCNAME answers with a fully-qualified name (trailing dot), a hand-
+// typed zone rarely carries one, and the comparison must not care which.
+// The comparison is also case-INsensitive (strings.EqualFold): DNS names
+// compare case-insensitively by definition (RFC 4343), and a resolver
+// answers in the record's own authored case — a customer who typed their
+// CNAME target in mixed case must not read as a permanently broken
+// delegation.
+func (s *Server) delegationCNAMEDelegated(ctx context.Context, host string) bool {
+	got, err := s.lookupCNAME(ctx, "_acme-challenge."+host)
 	if err != nil {
 		return false
 	}
 	want := "_acme-challenge." + host + "." + s.delegationZone
-	return strings.TrimSuffix(got, ".") == strings.TrimSuffix(want, ".")
+	return strings.EqualFold(strings.TrimSuffix(got, "."), strings.TrimSuffix(want, "."))
 }
 
 // handleAPIDomainDetach releases a hostname. Always 200, whatever was there:
@@ -411,11 +424,22 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	readings := aliasReadings(ctx, s.cfg.Releases, time.Now())
-	out := make([]domainListItem, 0, len(claims))
+	// This app's claims, host-sorted BEFORE the loop below — not just for
+	// the answer's own stable order (the Store.List contract makes no
+	// promise, and a terminal listing that shuffles between calls reads as
+	// churn), but because the sort order also decides which claims fall
+	// inside domainListCNAMELookupCap: sorting after the loop would let the
+	// store's arbitrary iteration order pick a different 8 hosts every call.
+	var mine []domains.Claim
 	for _, c := range claims {
-		if c.Account != acct.Sqid || c.App != app {
-			continue
+		if c.Account == acct.Sqid && c.App == app {
+			mine = append(mine, c)
 		}
+	}
+	sort.Slice(mine, func(i, j int) bool { return mine[i].Host < mine[j].Host })
+	out := make([]domainListItem, 0, len(mine))
+	lookups := 0
+	for _, c := range mine {
 		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
 			Wildcard: c.Wildcard, Catchall: c.Catchall}
 		if reading, ok := readings[c.Host]; ok {
@@ -423,8 +447,17 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 			item.DNSStatus = reading.DNSStatus
 			item.CertExpiresAt = reading.CertExpiresAt
 		}
-		if c.Wildcard && s.delegationZone != "" {
-			if s.delegationCNAMEDelegated(c.Host) {
+		// Each stamp is a live, sequential, uncancellable-per-call DNS round
+		// trip on the request path (lookupCNAME) — capped at
+		// domainListCNAMELookupCap per list call so an app with dozens of
+		// wildcard-enabled hostnames cannot turn one `carlos domains list`
+		// into dozens of resolver round trips. Hosts beyond the cap (in the
+		// same host-sorted order the answer itself uses) simply omit
+		// delegation_status — the same "nothing to report yet" reading a
+		// disabled wildcard or an unset zone already gets, never an error.
+		if c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap {
+			lookups++
+			if s.delegationCNAMEDelegated(ctx, c.Host) {
 				item.DelegationStatus = "delegated"
 			} else {
 				item.DelegationStatus = "missing"
@@ -432,11 +465,17 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, item)
 	}
-	// Host-sorted, because the Store.List contract does not promise an order
-	// and a terminal listing that shuffles between calls reads as churn.
-	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	writeJSON(w, http.StatusOK, map[string]any{"domains": out})
 }
+
+// domainListCNAMELookupCap bounds how many live CNAME lookups one
+// `carlos domains list` call may perform (IMPORTANT-2, Task 5 review): the
+// stamp is a real DNS round trip per wildcard-enabled hostname, sequential
+// and on the request path, so an unbounded loop turns a listing into a
+// resolver-latency multiplier. Claims beyond the cap (in host-sorted order)
+// list with delegation_status simply omitted, exactly like an unset zone —
+// never an error, never a partial/misleading stamp.
+const domainListCNAMELookupCap = 8
 
 // aliasReadings builds a hostname -> reading map from every NON-STALE box's
 // own private Metrics.Aliases (status/boxes/*.json), through status.LoadBoxes

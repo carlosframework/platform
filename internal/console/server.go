@@ -304,12 +304,34 @@ type Server struct {
 	// way to know the earlier requests actually hold it yet.
 	shipStarted chan struct{}
 	// delegationZone and lookupCNAME are the wildcard-capability door's two
-	// seams (apidomains.go). delegationZone is cfg.DelegationZone,
-	// normalized once here; lookupCNAME defaults to net.LookupCNAME and
-	// tests stub it directly on a constructed Server, the same way they
-	// override fx.srv.cfg.DenyDomains post-construction.
+	// seams (apidomains.go). delegationZone is cfg.DelegationZone, shape-
+	// validated and normalized once here (normalizeDelegationZone);
+	// lookupCNAME takes the request's own ctx — the same ctx-first idiom
+	// internal/edge/wildcard.go already uses for its DNS lookups — and
+	// defaults to net.DefaultResolver.LookupCNAME. Tests stub it directly on
+	// a constructed Server, the same way they override fx.srv.cfg.DenyDomains
+	// post-construction.
 	delegationZone string
-	lookupCNAME    func(host string) (string, error)
+	lookupCNAME    func(ctx context.Context, host string) (string, error)
+}
+
+// normalizeDelegationZone lowercases, trims, and shape-validates raw (from
+// CARLOS_ACME_DELEGATION_ZONE): a value that isn't a legal hostname degrades
+// to "" — delegation off — rather than being handed to lookupCNAME verbatim
+// or failing boot. Mirrors the edge's own validation of the same variable
+// (internal/edge/wildcard.go's newWildcardFromEnv), so a zone the edge would
+// refuse never gets ACCEPTED here only to make every wildcard-enable request
+// dial a garbage DNS query. "" already has a well-defined, honest answer —
+// every enable request refuses with "deployment has no delegation zone
+// configured" — so a badly-typed zone gets exactly that, not a crash or a
+// distinguishable error.
+func normalizeDelegationZone(raw string) string {
+	zone := strings.ToLower(strings.TrimSpace(raw))
+	if zone != "" && !provision.ValidHostShape(zone) {
+		log.Printf("console: CARLOS_ACME_DELEGATION_ZONE %q is not a valid domain — delegation off, wildcard-enable requests refuse with \"no delegation zone configured\" until it's fixed", raw)
+		return ""
+	}
+	return zone
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -363,8 +385,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// slow-loris uploads against a stolen or shared token can't pile up
 		// goroutines and buffers without bound.
 		shipSem:        make(chan struct{}, 2),
-		delegationZone: strings.ToLower(strings.TrimSpace(cfg.DelegationZone)),
-		lookupCNAME:    net.LookupCNAME,
+		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
+		lookupCNAME:    net.DefaultResolver.LookupCNAME,
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
