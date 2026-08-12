@@ -191,12 +191,31 @@ func runAdd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := r.Upsert(registry.Route{
+	route := registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
 		App: *app, Account: account,
 		Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
 		Unit: *unit, DBPath: *dbPath, Status: "ready",
-	}); err != nil {
+	}
+	if existing != nil {
+		// Carried forward from Task 3's review (registry.go's Upsert doc names
+		// this exact gap at cli.go:194-198): this verb has no flags for a
+		// multi-upstream set or its probe, so it must not be the thing that
+		// blanks one — Upsert's addrs/health columns are plain overwrites, and
+		// a Route literal built above with no Addrs/Health always overwrites
+		// with "". Preserving what this box-local verb doesn't manage mirrors
+		// Upsert's own CASE-preserved columns (environment, caps, tunnel, ...):
+		// an explicit value from a flag still wins, an absent one keeps what
+		// was already there. Addr is the one exception among the three upstream
+		// columns that IS a flag here, so it only carries forward when this
+		// invocation named none of its own — an explicit -addr still replaces
+		// the legacy single-upstream field exactly as it always has.
+		route.Addrs, route.Health = existing.Addrs, existing.Health
+		if *addr == "" {
+			route.Addr = existing.Addr
+		}
+	}
+	if err := r.Upsert(route); err != nil {
 		log.Fatal(err)
 	}
 	if existing != nil {
@@ -243,6 +262,9 @@ func runInstances(args []string) {
 			return
 		case "delete":
 			runInstancesDelete(args[1:])
+			return
+		case "set-upstreams":
+			runInstancesSetUpstreams(args[1:])
 			return
 		}
 	}

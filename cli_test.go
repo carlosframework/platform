@@ -674,6 +674,90 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 	}
 }
 
+// TestAddPreservesUpstreamsOnReAdd carries Task 3's review forward (registry
+// doc at cli.go:194-198, now closed by runAdd): a bare re-`carlos add` over a
+// host that already carries a multi-upstream set must not blank it. Upsert's
+// addrs/health columns are plain overwrites, and until this fix a Route
+// literal built from add's own flags — none of which name Addrs/Health —
+// would clobber whatever `carlos instances set-upstreams` (or a converged
+// reconcile pass) had established, the same shape of hazard a plain
+// excluded.environment once caused.
+//
+// SetUpstreams (internal/registry) is used directly, not through a CLI verb,
+// to establish the set: it is the narrow setter reconcile itself converges
+// through, and no `carlos` command exposes it standalone — set-upstreams
+// (Task 8, instances_cli.go) speaks to a console, and this test wants
+// nothing else about the write path in flight.
+func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	const host = "kass.example.com"
+	if out, err := run("add", "-registry", regPath, "-app", "kass",
+		"-addr", "127.0.0.1:9001", host); err != nil {
+		t.Fatalf("add: %v\n%s", err, out)
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	defer reg.Close()
+	const wantAddrs = "127.0.0.1:9001,127.0.0.1:9002"
+	const wantHealth = `{"path":"/healthz","status":200}`
+	if err := reg.SetUpstreams(host, "", wantAddrs, wantHealth); err != nil {
+		t.Fatalf("SetUpstreams: %v", err)
+	}
+
+	// A re-add naming -addr again (an operator's ordinary "the same command I
+	// used the first time") must still carry the established set forward.
+	if out, err := run("add", "-registry", regPath, "-app", "kass",
+		"-addr", "127.0.0.1:9001", host); err != nil {
+		t.Fatalf("re-add: %v\n%s", err, out)
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get after re-add: %+v, %v", rt, err)
+	}
+	if rt.Addrs != wantAddrs {
+		t.Errorf("Addrs after re-add = %q, want %q preserved", rt.Addrs, wantAddrs)
+	}
+	if rt.Health != wantHealth {
+		t.Errorf("Health after re-add = %q, want %q preserved", rt.Health, wantHealth)
+	}
+	if rt.Addr != "127.0.0.1:9001" {
+		t.Errorf("Addr after re-add = %q, want the explicit -addr to still win", rt.Addr)
+	}
+
+	// A re-add naming NO -addr at all must not blank the legacy Addr column
+	// either — this box-local verb only carries what its own flags set.
+	if out, err := run("add", "-registry", regPath, "-app", "kass", host); err != nil {
+		t.Fatalf("re-add with no -addr: %v\n%s", err, out)
+	}
+	rt, err = reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get after flagless re-add: %+v, %v", rt, err)
+	}
+	if rt.Addr != "127.0.0.1:9001" {
+		t.Errorf("Addr after a flagless re-add = %q, want the established addr preserved", rt.Addr)
+	}
+	if rt.Addrs != wantAddrs || rt.Health != wantHealth {
+		t.Errorf("Addrs/Health after a flagless re-add = %q/%q, want both still preserved", rt.Addrs, rt.Health)
+	}
+}
+
 // --- release versioning: the CLI surface -------------------------------
 //
 // (release versioning spec, 2026-08-08.) Driven through the real binary in

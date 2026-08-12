@@ -654,12 +654,16 @@ func (r *Registry) Delete(host string) error {
 // branch (reconcile.go, the `existing.Provisioned && ...` case) converges
 // through narrow setters (convergeOwned, SetHibernate, SetSeed), never a
 // full-row Upsert, so a reconcile tick on an already-owned host cannot blank
-// what SetUpstreams wrote. The one remaining plain-overwrite blanker is
-// `carlos add` re-run over an existing host (cli.go:194-198): its Upsert
-// builds a Route literal with no Addrs/Health fields, so re-adding a host
-// with an established multi-upstream set still blanks it, the same way a
-// plain excluded.environment once silently unbound a route. That gap is
-// this CLI verb's, not routeFor's, and is the next task's job to close.
+// what SetUpstreams wrote. The one remaining plain-overwrite risk was
+// `carlos add` re-run over an existing host: its Upsert builds a Route
+// literal from flags alone, none of which name Addrs/Health, so re-adding a
+// host with an established multi-upstream set would blank it, the same way a
+// plain excluded.environment once silently unbound a route. Closed at the
+// CLI's own door (cli.go's runAdd, Task 8): when a route already exists for
+// the host, its Addrs/Health (and Addr, when the invocation named none of its
+// own) are copied onto the literal before this call, the same
+// preserve-what-you-don't-manage shape as the CASE columns above, just done
+// by the caller instead of the ON CONFLICT clause.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -919,11 +923,11 @@ func (r *Registry) SetUnit(host, unit string) error {
 // — but provision.routeFor now carries Record.Addrs/Health onto every route
 // it mints, and the reconcile pass's owned-route branch never calls Upsert
 // (it converges through narrow setters, this one included), so a reconcile
-// tick cannot blank what a prior SetUpstreams call wrote. The surviving
-// plain-overwrite hazard is `carlos add` re-run over an existing host
-// (cli.go:194-198): its Upsert carries no Addrs/Health, so re-adding a host
-// still blanks an established multi-upstream set — a CLI-side gap, not a
-// SetUpstreams or reconcile one, and the next task's job to close.
+// tick cannot blank what a prior SetUpstreams call wrote. The one other
+// plain-overwrite path, `carlos add` re-run over an existing host, is closed
+// at the CLI's own door (cli.go's runAdd, Task 8) rather than here: that verb
+// now copies an existing route's Addrs/Health onto the literal it builds
+// before calling Upsert, so a re-add cannot blank what this setter wrote.
 //
 // All THREE upstream columns move together, and that is the point: addr is
 // the legacy single-upstream spelling of the same fact addrs carries, and

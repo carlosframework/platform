@@ -646,6 +646,195 @@ func TestInstanceListSendsFilters(t *testing.T) {
 	}
 }
 
+// TestInstanceListDecodesUpstreams pins the LIST join's wire shape (Task 8):
+// each record's "upstreams" array decodes into apiInstanceRecord.Upstreams,
+// and a record carrying no such key (the ordinary, single-upstream majority)
+// decodes to nil rather than an empty-but-present slice — the distinction
+// upstreamsCell's "-" rendering depends on.
+func TestInstanceListDecodesUpstreams(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"instances": []map[string]any{
+				{"host": "up.example.com", "upstreams": []map[string]any{
+					{"addr": "10.0.0.1:8090", "up": true},
+					{"addr": "10.0.0.2:8090", "up": false},
+				}},
+				{"host": "solo.example.com"},
+			},
+			"truncated": false, "total": 2,
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	recs, _, _, err := s.instanceList(context.Background(), apiAcct{Seg: "bah"}, "app", "", "")
+	if err != nil {
+		t.Fatalf("instanceList: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("recs = %+v, want 2", recs)
+	}
+	if len(recs[0].Upstreams) != 2 || !recs[0].Upstreams[0].Up || recs[0].Upstreams[1].Up {
+		t.Fatalf("recs[0].Upstreams = %+v, want [10.0.0.1:8090 up, 10.0.0.2:8090 down]", recs[0].Upstreams)
+	}
+	if recs[1].Upstreams != nil {
+		t.Fatalf("recs[1].Upstreams = %+v, want nil for a record with no upstreams key", recs[1].Upstreams)
+	}
+}
+
+// TestInstanceCreateSendsAddrsAndProbe pins instanceCreate's request body
+// (Task 8): -addr/-health-path/-health-status land as addrs/probe on the
+// POST, alongside host/region/channel exactly as before, and are OMITTED
+// entirely (not sent as null or empty) when the caller passes neither —
+// today's create request, byte for byte, for a caller that never heard of
+// the new flags.
+func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"host": "a.example.com", "channel": "stable"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
+		"a.example.com", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
+		&instanceProbeReq{Path: "/healthz", Status: 200})
+	if err != nil {
+		t.Fatalf("instanceCreate: %v", err)
+	}
+	if rec.Host != "a.example.com" || rec.Channel != "stable" {
+		t.Fatalf("rec = %+v", rec)
+	}
+	var got struct {
+		Addrs []string `json:"addrs"`
+		Probe struct {
+			Path   string `json:"path"`
+			Status int    `json:"status"`
+		} `json:"probe"`
+	}
+	if err := json.Unmarshal([]byte(gotBody), &got); err != nil {
+		t.Fatalf("request body unmarshal: %v\nbody: %s", err, gotBody)
+	}
+	if len(got.Addrs) != 2 || got.Addrs[0] != "10.0.0.1:8090" || got.Addrs[1] != "10.0.0.2:8090" {
+		t.Fatalf("request addrs = %+v", got.Addrs)
+	}
+	if got.Probe.Path != "/healthz" || got.Probe.Status != 200 {
+		t.Fatalf("request probe = %+v", got.Probe)
+	}
+
+	// No addrs/probe given at all: neither key crosses the wire.
+	gotBody = ""
+	if _, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
+		"b.example.com", "", "", nil, nil); err != nil {
+		t.Fatalf("instanceCreate (no addrs/probe): %v", err)
+	}
+	if strings.Contains(gotBody, "addrs") || strings.Contains(gotBody, "probe") {
+		t.Fatalf("request body = %q, want no addrs/probe key when neither was given", gotBody)
+	}
+}
+
+// TestInstanceSetUpstreamsPatches pins instanceSetUpstreams' whole contract
+// (Task 8, the CLI front over Task 7's PATCH): the HTTP method, the path
+// (mirrors instanceDelete's /instances/<host> escaping), the addrs/probe
+// wire shape, AND the three-way "absent vs explicit-empty vs a real value"
+// distinction the PATCH door depends on — a nil *[]string must send no
+// "addrs" key at all, while a non-nil pointer to an empty slice must send
+// "addrs":[] (the door's own clear spelling, apiinstances.go).
+func TestInstanceSetUpstreamsPatches(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"host": "a.example.com"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	addrs := []string{"10.0.0.1:8090", "10.0.0.2:8090"}
+	rec, err := s.instanceSetUpstreams(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com",
+		&addrs, &instanceProbeReq{Path: "/up", Status: 204})
+	if err != nil {
+		t.Fatalf("instanceSetUpstreams: %v", err)
+	}
+	if rec.Host != "a.example.com" {
+		t.Fatalf("rec = %+v", rec)
+	}
+	if gotMethod != http.MethodPatch {
+		t.Fatalf("method = %s, want PATCH", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/bah/app/instances/a.example.com" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	var got struct {
+		Addrs []string `json:"addrs"`
+		Probe struct {
+			Path   string `json:"path"`
+			Status int    `json:"status"`
+		} `json:"probe"`
+	}
+	if err := json.Unmarshal([]byte(gotBody), &got); err != nil {
+		t.Fatalf("request body unmarshal: %v\nbody: %s", err, gotBody)
+	}
+	if len(got.Addrs) != 2 || got.Addrs[1] != "10.0.0.2:8090" {
+		t.Fatalf("request addrs = %+v", got.Addrs)
+	}
+	if got.Probe.Path != "/up" || got.Probe.Status != 204 {
+		t.Fatalf("request probe = %+v", got.Probe)
+	}
+
+	// addrs=nil (flag not given): no "addrs" key at all — "leave it alone".
+	gotBody = ""
+	if _, err := s.instanceSetUpstreams(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com",
+		nil, nil); err != nil {
+		t.Fatalf("instanceSetUpstreams (nil addrs): %v", err)
+	}
+	if strings.Contains(gotBody, "addrs") {
+		t.Fatalf("request body = %q, want no addrs key for a nil pointer", gotBody)
+	}
+
+	// addrs=&[]string{} (an explicit -addrs '' clear): "addrs":[] on the wire.
+	gotBody = ""
+	empty := []string{}
+	if _, err := s.instanceSetUpstreams(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com",
+		&empty, nil); err != nil {
+		t.Fatalf("instanceSetUpstreams (empty addrs): %v", err)
+	}
+	if !strings.Contains(gotBody, `"addrs":[]`) {
+		t.Fatalf("request body = %q, want an explicit \"addrs\":[]", gotBody)
+	}
+}
+
+// TestInstanceSetUpstreamsSurfacesRefusalVerbatim pins the self-review rule
+// this task carries: the PATCH door's own refusal text (ValidateShape's or
+// the "nothing to update" 400) reaches the caller byte-for-byte — it names
+// the offending upstream or the missing field, which is the only thing an
+// operator can act on, and paraphrasing it here would throw that away.
+func TestInstanceSetUpstreamsSurfacesRefusalVerbatim(t *testing.T) {
+	const wantMsg = "addr \"garbage\": want a TCP upstream as host:port (e.g. 127.0.0.1:8090)"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"error": wantMsg})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	addrs := []string{"garbage"}
+	_, err := s.instanceSetUpstreams(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", &addrs, nil)
+	if err == nil {
+		t.Fatal("instanceSetUpstreams: want an error, got nil")
+	}
+	if err.Error() != wantMsg {
+		t.Fatalf("error = %q, want the door's own message %q verbatim", err.Error(), wantMsg)
+	}
+}
+
 // ---- Task 5: the four verbs wired to resolveMode --------------------------
 
 // loginTo saves one live credential for origin/address and returns it, so a
