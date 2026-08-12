@@ -125,6 +125,20 @@ func TestFingerprintSeesAddrsAndHealthChanges(t *testing.T) {
 	if fp2 == fp3 {
 		t.Fatal("health change invisible to Fingerprint")
 	}
+	// The fingerprint moves on ANY column change, so the two moves above don't
+	// prove SetUpstreams wrote the right value into the right column — an
+	// addrs<->health argument swap inside SetUpstreams would move the
+	// fingerprint too. Check the values landed where asked.
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addrs != "10.0.0.1:3000,10.0.0.3:3000" {
+		t.Fatalf("Addrs = %q, want the second SetUpstreams' addrs arg", got.Addrs)
+	}
+	if got.Health != `{"path":"/up","status":200}` {
+		t.Fatalf("Health = %q, want the second SetUpstreams' health arg", got.Health)
+	}
 }
 
 // AddrList must fold the legacy single Addr into a one-element list when
