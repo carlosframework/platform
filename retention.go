@@ -51,7 +51,7 @@ func runReleasesRetention(args []string) {
 	}
 
 	sess := requireRetentionAPISession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	ctx := context.Background()
 	switch {

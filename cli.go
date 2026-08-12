@@ -1552,7 +1552,11 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 // string-coupled to this function's internal flag name the way
 // fs.Lookup("account") would be.
 func accountFlags(fs *flag.FlagSet) (raw, rawID *string, resolve func() string) {
-	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	// Empty default, two meanings by mode: API mode resolves it to the
+	// caller's own account (resolvedAccount, apimode.go); direct mode's
+	// resolveAccount reads "" as ops exactly as it always has, so box and
+	// script behavior is unchanged.
+	acct := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one; ops in direct mode)")
 	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves -account)")
 	return acct, acctID, func() string { return resolveAccount(*regPath, *acct, *acctID) }
@@ -1694,7 +1698,7 @@ func runShip(args []string) {
 		// branch defers the cleanup of a scratch tarball up to 256MiB).
 		// Evaluated as an argument, the refusal lands before runShipAPI's
 		// body has registered a defer at all.
-		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, *label, noteText, capsSet, true); err != nil {
+		if err := runShipAPI(sess, resolvedAccount(sess, acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, *label, noteText, capsSet, true); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -1958,7 +1962,7 @@ func runPromote(args []string) {
 			// flag silently do nothing.
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
@@ -2034,7 +2038,7 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
@@ -2131,7 +2135,7 @@ func runVersionTarget(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		if fs.NArg() == 0 {
 			vt, err := sess.versionTarget(context.Background(), acct, *app)
@@ -2276,7 +2280,7 @@ func runReleases(args []string) {
 	}
 	var rows []releaseRow
 	if sess != nil {
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		rels, err := sess.releases(context.Background(), acct, *app)
 		if err != nil {
@@ -2323,7 +2327,7 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)
@@ -2444,7 +2448,7 @@ func ledgerAPISession(consoleFlag string) *apiSession {
 // sqid only, so the console's own symmetric resolution can never name-match
 // it.
 func ledgerAccountFlags(fs *flag.FlagSet) (raw, rawID *string) {
-	return fs.String("account", "ops", "account (sqid or name) the app belongs to — resolved by the console"),
+	return fs.String("account", "", "account (sqid or name) the app belongs to — resolved by the console (default: your only account, or the configured/chosen one)"),
 		fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 }
 
@@ -2481,7 +2485,7 @@ func runLedgerAppend(args []string) {
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
-	a, err := sess.ledgerAppend(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
+	a, err := sess.ledgerAppend(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2507,7 +2511,7 @@ func runLedgerHead(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	h, err := sess.ledgerHead(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name)
+	h, err := sess.ledgerHead(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, name)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2530,7 +2534,7 @@ func runLedgerList(args []string) {
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
-	body, err := sess.ledgerList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
+	body, err := sess.ledgerList(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2587,7 +2591,7 @@ func runLedgerPublish(args []string) {
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
-	got, err := sess.ledgerPublish(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, m)
+	got, err := sess.ledgerPublish(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, m)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2633,7 +2637,7 @@ func runLedgerBlob(args []string) {
 		if len(data) > ledger.MaxBlob {
 			log.Fatalf("ledger blob: %s is %d bytes, exceeds the %d byte cap", path, len(data), ledger.MaxBlob)
 		}
-		sha, err := sess.ledgerBlob(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, data)
+		sha, err := sess.ledgerBlob(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, name, data)
 		if err != nil {
 			log.Fatal(err)
 		}

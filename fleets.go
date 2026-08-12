@@ -155,7 +155,7 @@ func validBoxLabel(label string) error {
 func runFleetsCreate(args []string) {
 	fs := flag.NewFlagSet("fleets create", flag.ExitOnError)
 	bucket := fs.String("bucket", "", "the customer's own data bucket (must already exist)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) to own the fleet")
+	acctRaw := fs.String("account", "", "account (sqid or name) to own the fleet (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -170,7 +170,7 @@ func runFleetsCreate(args []string) {
 	bucketV := strings.TrimSpace(*bucket)
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	f, err := sess.createFleet(context.Background(), acct, name, bucketV)
 	if err != nil {
@@ -182,7 +182,7 @@ func runFleetsCreate(args []string) {
 
 func runFleetsAddBox(args []string) {
 	fs := flag.NewFlagSet("fleets add-box", flag.ExitOnError)
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to add the box through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -199,7 +199,7 @@ func runFleetsAddBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	token, err := sess.addFleetBox(context.Background(), acct, fleet, label)
 	if err != nil {
@@ -210,7 +210,7 @@ func runFleetsAddBox(args []string) {
 
 func runFleetsRotateToken(args []string) {
 	fs := flag.NewFlagSet("fleets rotate-token", flag.ExitOnError)
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to rotate through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -227,7 +227,7 @@ func runFleetsRotateToken(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	token, err := sess.rotateFleetBoxToken(context.Background(), acct, fleet, label)
 	if err != nil {
@@ -273,7 +273,7 @@ func printFleetToken(fleet, label, token string, rotated bool) {
 // "named, empty", not the value in *tags.
 func runFleetsTagBox(args []string) {
 	fs := flag.NewFlagSet("fleets tag-box", flag.ExitOnError)
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to tag through (default: the only logged-in one)")
 	tags := fs.String("tags", "", `comma-separated tags, full replace ("" clears every tag) — required`)
@@ -305,7 +305,7 @@ func runFleetsTagBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	if err := sess.tagFleetBox(context.Background(), acct, fleet, label, tagsV); err != nil {
 		log.Fatalf("fleets tag-box: %v", err)
@@ -319,7 +319,7 @@ func runFleetsTagBox(args []string) {
 
 func runFleetsDetachBox(args []string) {
 	fs := flag.NewFlagSet("fleets detach-box", flag.ExitOnError)
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to detach through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -336,7 +336,7 @@ func runFleetsDetachBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	if err := sess.detachFleetBox(context.Background(), acct, fleet, label); err != nil {
 		log.Fatalf("fleets detach-box: %v", err)
@@ -346,13 +346,13 @@ func runFleetsDetachBox(args []string) {
 
 func runFleetsList(args []string) {
 	fs := flag.NewFlagSet("fleets ls", flag.ExitOnError)
-	acctRaw := fs.String("account", "ops", "account (sqid or name) to list fleets for")
+	acctRaw := fs.String("account", "", "account (sqid or name) to list fleets for (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	fs.Parse(args)
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	fleets, err := sess.listFleets(context.Background(), acct)
 	if err != nil {

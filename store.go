@@ -142,7 +142,7 @@ func runStoreCreate(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	res, err := sess.storeCreate(context.Background(), acct, name, strings.TrimSpace(*envPrefix))
 	if err != nil {
@@ -166,7 +166,7 @@ func runStoreStatus(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	res, err := sess.storeGet(context.Background(), acct, name)
 	if err != nil {
@@ -191,7 +191,7 @@ func runStoreGrant(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*bucket))
 	if err != nil {
@@ -216,7 +216,7 @@ func runStoreRotate(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	res, err := sess.storeRotate(context.Background(), acct, name, *finish)
 	if err != nil {

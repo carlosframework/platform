@@ -215,7 +215,7 @@ func runEnvSet(args []string) {
 		for k, v := range kv {
 			set[k] = appconfig.Var{Kind: "env", Value: v}
 		}
-		if _, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+		if _, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}
@@ -247,7 +247,7 @@ func runEnvUnset(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		removed, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+		removed, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
@@ -281,7 +281,7 @@ func runEnvList(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		cfg, err := sess.configGet(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *environment)
+		cfg, err := sess.configGet(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *environment)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -397,7 +397,7 @@ func runEnvExecDelivery(args []string) {
 		if value != "" {
 			wire = value
 		}
-		if _, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+		if _, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 			apiConfigApply{ExecDelivery: &wire}); err != nil {
 			log.Fatal(err)
 		}
@@ -427,7 +427,7 @@ func runEnvEnvironments(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		cfg, err := sess.configGet(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, "")
+		cfg, err := sess.configGet(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, "")
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -477,7 +477,7 @@ func runEnvSync(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		if err := sess.configSync(context.Background(), apiAccount(acctRaw, acctIDRaw), *app); err != nil {
+		if err := sess.configSync(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app); err != nil {
 			log.Fatal(err)
 		}
 	} else if err := appconfig.TouchGeneration(context.Background(), openStore(), acctOf(), *app); err != nil {
@@ -608,7 +608,7 @@ func runSecretsSet(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		pub := secretsPubKeyAPI(sess, apiAccount(acctRaw, acctIDRaw), *app)
+		pub := secretsPubKeyAPI(sess, resolvedAccount(sess, acctRaw, acctIDRaw), *app)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			env, err := appconfig.Seal(pub, []byte(v))
@@ -617,7 +617,7 @@ func runSecretsSet(args []string) {
 			}
 			set[k] = appconfig.Var{Kind: "secret", Envelope: env}
 		}
-		if _, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+		if _, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}
@@ -658,7 +658,7 @@ func runSecretsUnset(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		removed, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+		removed, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
@@ -704,7 +704,7 @@ func runSecretsList(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		cfg, err := sess.configGet(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *environment)
+		cfg, err := sess.configGet(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *environment)
 		if err != nil {
 			log.Fatal(err)
 		}

@@ -199,7 +199,7 @@ func runAppsDelete(args []string) {
 	}
 
 	if mode == "signed-in" {
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		res, err := sess.trashApp(context.Background(), acct, app)
 		if err != nil {
@@ -319,7 +319,7 @@ func runAppsRestore(args []string) {
 	}
 
 	if mode == "signed-in" {
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		res, err := sess.restoreApp(context.Background(), acct, app)
 		if err != nil {
@@ -382,7 +382,7 @@ func runAppsCreate(args []string) {
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
-	acctRaw := fs.String("account", "ops", "account (sqid or name) to claim the app in")
+	acctRaw := fs.String("account", "", "account (sqid or name) to claim the app in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -415,7 +415,7 @@ func runAppsCreate(args []string) {
 			"box-side way to hand a name to an address. To claim through a console instead,\n" +
 			"unset the store env and run: carlos auth login -console <url>")
 	}
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2)
 	if err != nil {
@@ -475,7 +475,7 @@ func runAppsPlace(args []string) {
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — placement is
 	// console-tracked state, API mode only, same as apps create above.
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to place through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -519,7 +519,7 @@ func runAppsPlace(args []string) {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Placement is console-tracked\n" +
 			"state: log in instead — carlos auth login -console <url>")
 	}
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	if err := sess.place(context.Background(), acct, strings.TrimSpace(*app), target2); err != nil {
 		log.Fatalf("apps place: %v", err)

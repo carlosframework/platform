@@ -38,7 +38,7 @@ func runRestart(args []string) {
 	}
 
 	sess := requireRestartAPISession(*consoleFlag)
-	acct := apiAccount(acctRaw, acctIDRaw)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
 	res, err := sess.restart(context.Background(), acct, name)
 	if err != nil {

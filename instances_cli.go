@@ -118,7 +118,7 @@ func runInstancesEnable(args []string) {
 			}
 			seedReq = &argv
 		}
-		acct := apiAccount(acctRaw, acctIDRaw)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
 		m, err := sess.instancesEnable(context.Background(), acct, *app, channelReq, seedReq)
 		if err != nil {
@@ -241,7 +241,7 @@ func runInstancesCreate(args []string) {
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
 	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
 	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" || *host == "" {
@@ -249,7 +249,7 @@ func runInstancesCreate(args []string) {
 	}
 	sess := requireAPISession("create", *consoleFlag)
 	printUsing(stdout, sess)
-	rec, err := sess.instanceCreate(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+	rec, err := sess.instanceCreate(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel))
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
@@ -264,14 +264,14 @@ func runInstancesList(args []string) {
 	match := fs.String("match", "", "only hosts containing this substring")
 	health := fs.String("health", "", "only this state: running, serving, setting-up, asleep, no-readings, not-responding, failed")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
 	sess := requireAPISession("list", *consoleFlag)
-	recs, truncated, total, err := sess.instanceList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *match, *health)
+	recs, truncated, total, err := sess.instanceList(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *match, *health)
 	if err != nil {
 		log.Fatalf("instances list: %v", err)
 	}
@@ -304,7 +304,7 @@ func runInstancesDelete(args []string) {
 	app := fs.String("app", "", "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose record to retire")
 	consoleFlag := fs.String("console", "", "console to delete through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" || *host == "" {
@@ -312,7 +312,7 @@ func runInstancesDelete(args []string) {
 	}
 	sess := requireAPISession("delete", *consoleFlag)
 	printUsing(stdout, sess)
-	if err := sess.instanceDelete(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, strings.TrimSpace(*host)); err != nil {
+	if err := sess.instanceDelete(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, strings.TrimSpace(*host)); err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",
