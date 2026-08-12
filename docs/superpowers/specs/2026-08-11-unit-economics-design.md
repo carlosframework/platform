@@ -266,9 +266,7 @@ as a follow-up gap rather than built now.
 - All additive. Boxes need the new edge binary (ship → promote →
   converge) before egress data accrues; console deploys with the usual
   restart rule.
-- The Cost Explorer IAM grant (pinfra for flagship, `infra/tito` for
-  tito) is an operator-queue tofu apply; until it lands, the reconcile
-  panel runs in manual-entry mode.
+- The Cost Explorer IAM grant (`enable_cost_explorer = true` on the console box's `region-host` module block — pinfra for flagship, `infra/tito` for tito) is an operator-queue tofu apply; until it lands, the reconcile panel runs in manual-entry mode.
 - The dashboard is useful on day one from existing CPU/mem history;
   edge, storage and census series fill in as they accrue.
 
