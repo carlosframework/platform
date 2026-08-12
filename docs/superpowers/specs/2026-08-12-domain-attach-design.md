@@ -134,9 +134,12 @@ GET    /api/cli/apps/{account}/{app}/domains          list + stamps
 DELETE /api/cli/apps/{account}/{app}/domains/{host}   detach
 ```
 
-Standard gate ordering (session → CSRF → owner, byte-identical 404),
-audit entries, serial bump after every write. App-token capable (#151's
-requirement, inherited).
+Gating follows the CLI-API family's pattern, not the browser doors':
+bearer token (app-token tried first, exact sqid+app binding), byte-
+identical 404 for every non-answer, rate limit on the token hash, audit
+entries, serial bump after every write. The browser Settings door (§6)
+carries the session → CSRF → owner-404 ordering instead — both doors call
+the same attach/detach core.
 
 For an alias attach the door's only write is the claim (with `route` set)
 plus the serial bump — the `route_aliases` row is derived box-side, never
