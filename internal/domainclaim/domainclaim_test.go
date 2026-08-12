@@ -3,7 +3,9 @@ package domainclaim
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"sort"
 	"testing"
 	"time"
 
@@ -40,6 +42,38 @@ func TestGetRoundTripsAndKeyShape(t *testing.T) {
 	if out != in {
 		t.Fatalf("round trip: got %+v want %+v", out, in)
 	}
+
+	// Verify JSON schema: assert that the on-disk bytes have exactly the expected keys
+	// to catch typos in struct tags (e.g. "account" → "accnt").
+	rawBody, _, err := s.Get(ctx, Key("example.com"))
+	if err != nil {
+		t.Fatalf("raw Get: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawBody, &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	gotKeys := make([]string, 0, len(m))
+	for k := range m {
+		gotKeys = append(gotKeys, k)
+	}
+	sort.Strings(gotKeys)
+	wantKeys := []string{"account", "app", "created_at", "host", "route", "schema"}
+	if !equal(gotKeys, wantKeys) {
+		t.Fatalf("JSON keys: got %v, want %v", gotKeys, wantKeys)
+	}
+}
+
+func equal(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestListForAppFiltersOtherOwners(t *testing.T) {

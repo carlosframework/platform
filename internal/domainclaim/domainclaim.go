@@ -70,8 +70,9 @@ func Delete(ctx context.Context, s release.Store, host string) error {
 }
 
 // ListForApp returns the claims held by one account+app pair. Claims that
-// fail to parse are skipped: a malformed claim is #151's reconciler's
-// problem to surface, not a reason to blank an app's Settings list.
+// cannot be read or parsed are skipped: a malformed or unreachable claim is
+// #151's reconciler's problem to surface, not a reason to blank an app's
+// Settings list.
 func ListForApp(ctx context.Context, s release.Store, account, app string) ([]Claim, error) {
 	keys, err := s.List(ctx, prefix)
 	if err != nil {
