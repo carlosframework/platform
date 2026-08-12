@@ -732,6 +732,21 @@ func authWhoami(out io.Writer, args []string) error {
 	if who.ExpiresAt != "" {
 		mutedf(out, "  expires:  %s", who.ExpiresAt)
 	}
+	// Memberships are a bonus line, not part of whoami's contract: identity
+	// already printed, and a console from before GET /api/cli/apps (or a
+	// blip fetching it) must not make whoami look broken — so ANY error
+	// here degrades to silence rather than a message.
+	var acc struct {
+		Accounts []apiAccountEntry `json:"accounts"`
+	}
+	if _, err := newConsoleClient(c.Console, c.Token).
+		do(context.Background(), http.MethodGet, "/api/cli/apps", nil, &acc); err == nil && len(acc.Accounts) > 0 {
+		rows := make([]string, 0, len(acc.Accounts))
+		for _, a := range acc.Accounts {
+			rows = append(rows, fmt.Sprintf("%s (%s)", a.Name, a.Sqid))
+		}
+		mutedf(out, "  accounts: %s", strings.Join(rows, ", "))
+	}
 	return nil
 }
 

@@ -2778,3 +2778,248 @@ func TestAPISessionCreateAppSendsPlace(t *testing.T) {
 		t.Fatalf("empty place must not travel as a non-empty value; got %q", gotPlace)
 	}
 }
+
+// accountsConsole is a console stub for the omitted--account resolution
+// tests: it serves GET /api/cli/apps with the given status and body, and
+// counts how often the endpoint is consulted.
+func accountsConsole(t *testing.T, status int, body string) (*apiSession, *int) {
+	t.Helper()
+	hits := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps" || r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		hits++
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(ts.Close)
+	return newTestSession(ts.URL), &hits
+}
+
+func TestDefaultAccountSingleMembership(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","role":"owner","apps":[]}]}`)
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bdk" || !a.Exact {
+		t.Fatalf("one membership = %+v, %v; want its sqid, exact", a, err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want 1", *hits)
+	}
+	if !strings.Contains(out.String(), "account: tom@keymail.dev (bdk)") {
+		t.Fatalf("the resolved account must be printed; got:\n%s", out.String())
+	}
+}
+
+// forceTerminal pins interactiveTerminal for one test — the real check
+// reads process file descriptors, which a test controls in neither
+// direction (under `go test` stdin is /dev/null, a char device).
+func forceTerminal(t *testing.T, tty bool) {
+	t.Helper()
+	old := interactiveTerminal
+	interactiveTerminal = func() bool { return tty }
+	t.Cleanup(func() { interactiveTerminal = old })
+}
+
+func TestDefaultAccountSeveralNonTTY(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	// No terminal: several memberships take the non-interactive refusal —
+	// which names every account.
+	_, err := s.defaultAccount(context.Background())
+	want := "you belong to several accounts — say which with -account: tom@keymail.dev (bdk), acme (bce)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("several = %v\nwant %q", err, want)
+	}
+}
+
+func TestDefaultAccountChooserPicksSavesAndMemoizes(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("2\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bce" || !a.Exact {
+		t.Fatalf("chooser pick = %+v, %v; want acme's sqid, exact", a, err)
+	}
+	// y saved the pair to ./.carlos/config (cwd is a temp dir here).
+	cfg, err := loadConfig(filepath.Join(".carlos", "config"))
+	if err != nil || cfg.Account != "acme" || cfg.Console != s.console {
+		t.Fatalf("saved config = %+v, %v; want the acme/%s pair", cfg, err, s.console)
+	}
+	if !strings.Contains(out.String(), "saved: acme") {
+		t.Fatalf("the save must be confirmed:\n%s", out.String())
+	}
+
+	// Asking again is memoized: same answer, no second fetch, no second
+	// chooser (the input reader is already drained — a re-prompt would
+	// EOF into the refusal).
+	a2, err := s.defaultAccount(context.Background())
+	if err != nil || a2 != a {
+		t.Fatalf("second resolution = %+v, %v; want the memoized first", a2, err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want 1 — resolution happens once per invocation", *hits)
+	}
+}
+
+func TestDefaultAccountChooserSaveFailureIsNotFatal(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("1\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	// A read-only working directory: the config walk still reads fine
+	// (nothing exists to read), but MkdirAll(".carlos") cannot create.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cwd, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(cwd, 0o755) })
+	// The human answered; the account is known; the save is bookkeeping.
+	// A read-only checkout must not turn the answer into a dead ship.
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bdk" {
+		t.Fatalf("pick with failing save = %+v, %v; want the pick to stand", a, err)
+	}
+	if !strings.Contains(out.String(), "not saved") {
+		t.Fatalf("a failed save must be said out loud:\n%s", out.String())
+	}
+}
+
+func TestDefaultAccountOldConsoleFallsBackToOps(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusNotFound, "404 page not found\n")
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "ops" || a.Exact {
+		t.Fatalf("old console = %+v, %v; want the pre-discovery ops default", a, err)
+	}
+}
+
+func TestDefaultAccountOpsFallbackIsSaidOutLoud(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusNotFound, "404 page not found\n")
+
+	// The fallback must not be silent: an invisible ops followed by the
+	// membership 404 is the three-failures-deep riddle #157 is about.
+	if _, err := s.defaultAccount(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "account: ops") || !strings.Contains(out.String(), s.console) {
+		t.Fatalf("the ops fallback must name itself and the console:\n%s", out.String())
+	}
+}
+
+func TestDefaultAccountZeroMemberships(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
+
+	if _, err := s.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), s.console) {
+		t.Fatalf("zero memberships = %v, want an error naming the console", err)
+	}
+}
+
+func TestDefaultAccountAuthErrorSurfaces(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusUnauthorized, `{"error":"token expired"}`)
+
+	// A 401 is an answer about the TOKEN, not about memberships — it must
+	// surface, never turn into an ops fallback that then 404s confusingly.
+	if _, err := s.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "token expired") {
+		t.Fatalf("401 = %v, want the console's own diagnosis", err)
+	}
+}
+
+func TestDefaultAccountConfigDefault(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
+
+	// A config account paired with THIS console is honored without asking
+	// the console anything.
+	cfgPath := writeConfig(t, ".", `{"console": "`+s.console+`", "account": "acme"}`)
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "acme" || a.Exact {
+		t.Fatalf("config account = %+v, %v; want the name, resolved server-side", a, err)
+	}
+	if *hits != 0 {
+		t.Fatalf("endpoint hits = %d, want 0 — config answered it", *hits)
+	}
+	if !strings.Contains(out.String(), "acme") || !strings.Contains(out.String(), cfgPath) {
+		t.Fatalf("the config-sourced account and its file must be printed; got:\n%s", out.String())
+	}
+
+	// A config account with NO console is ignored: the pair is one fact,
+	// and an account key that applied to every console would let a
+	// checked-in file redirect ships across stacks. With zero memberships
+	// behind it, resolution reports those — proving the fall-through.
+	// (Each check below uses a fresh session: resolution memoizes per
+	// invocation, and these are separate invocations.)
+	writeConfig(t, ".", `{"account": "acme"}`)
+	s2 := newTestSession(s.console)
+	if _, err = s2.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "no account") {
+		t.Fatalf("consoleless config account = %v, want fall-through to memberships", err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want exactly the fall-through call", *hits)
+	}
+
+	// Paired with a DIFFERENT console it is ignored the same way.
+	writeConfig(t, ".", `{"console": "https://other.example", "account": "acme"}`)
+	s3 := newTestSession(s.console)
+	if _, err = s3.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "no account") {
+		t.Fatalf("mismatched config console = %v, want fall-through to memberships", err)
+	}
+	if *hits != 2 {
+		t.Fatalf("endpoint hits = %d, want one per fall-through", *hits)
+	}
+}
+
+func TestResolvedAccountExplicitFlagsBypass(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
+
+	raw, rawID := "acme", ""
+	if a := resolvedAccount(s, &raw, &rawID); a.Seg != "acme" || a.Exact {
+		t.Fatalf("-account acme = %+v", a)
+	}
+	raw, rawID = "", "bdk"
+	if a := resolvedAccount(s, &raw, &rawID); a.Seg != "bdk" || !a.Exact {
+		t.Fatalf("-account-id bdk = %+v", a)
+	}
+	if *hits != 0 {
+		t.Fatalf("explicit flags must never consult the endpoint; hits = %d", *hits)
+	}
+}
