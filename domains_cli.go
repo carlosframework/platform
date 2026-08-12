@@ -18,15 +18,17 @@ import (
 
 const domainsUsage = `usage: carlos domains <attach|detach|list> [flags]
 
-  attach -app <a> [-route <r>] [flags] <hostname>
+  attach -app <a> [-route <r>] [-wildcard] [-catchall] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
                   -route (default: the app's single instance record, if it
-                  has exactly one — otherwise -route is required)
+                  has exactly one — otherwise -route is required).
+                  -wildcard/-catchall are capability flips: naming either
+                  one changes it, an unset flag leaves it as it was.
   detach -app <a> [flags] <hostname>
                   release a hostname claim
   list   -app <a> [flags]
                   this app's hostname claims, joined to the fleet's own
-                  readings sweep (DNS/CERT-EXPIRES)
+                  readings sweep (DNS/CERT-EXPIRES/WILDCARD/CATCHALL/DELEGATION)
 
   -account    <a>       account (sqid or name; default "ops")
   -account-id <id>      account sqid, matched as a sqid ONLY
@@ -38,7 +40,7 @@ route, and writes it. The hostname comes live on the box that owns the route
 at its next domains pass.
 `
 
-const domainsAttachUsage = `usage: carlos domains attach -app <a> [-route <r>] [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
+const domainsAttachUsage = `usage: carlos domains attach -app <a> [-route <r>] [-wildcard] [-catchall] [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
 `
 
 const domainsDetachUsage = `usage: carlos domains detach -app <a> [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
@@ -71,6 +73,8 @@ func runDomainsAttach(args []string) {
 	fs := flag.NewFlagSet("domains attach", flag.ExitOnError)
 	app := fs.String("app", "", "app the hostname belongs to")
 	route := fs.String("route", "", "route hostname to attach to")
+	wildcard := fs.Bool("wildcard", false, "enable a delegated wildcard cert for this hostname (needs a CNAME — see the 422 message if refused)")
+	catchall := fs.Bool("catchall", false, "derive a *.<host> catch-all alias to the same route (needs -wildcard)")
 	consoleFlag := fs.String("console", "", "console to attach through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
@@ -79,10 +83,27 @@ func runDomainsAttach(args []string) {
 	if *app == "" || host == "" || fs.NArg() > 1 {
 		log.Fatal(domainsAttachUsage)
 	}
+	// -wildcard/-catchall are tri-state, the same reason apps place's
+	// -target is: an omitted flag must leave the claim's current capability
+	// untouched, and the bool value alone cannot distinguish "not named"
+	// from "named, false" (an explicit -catchall=false is a real request to
+	// turn it off). fs.Visit reports only flags actually present on the
+	// command line.
+	var wildcardArg, catchallArg *bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "wildcard":
+			v := *wildcard
+			wildcardArg = &v
+		case "catchall":
+			v := *catchall
+			catchallArg = &v
+		}
+	})
 	sess := requireAPISession("attach", *consoleFlag)
 	printUsing(stdout, sess)
 	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAccount(acctRaw, acctIDRaw),
-		*app, host, strings.TrimSpace(*route))
+		*app, host, strings.TrimSpace(*route), wildcardArg, catchallArg)
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
 	}
@@ -134,7 +155,12 @@ func runDomainsList(args []string) {
 		log.Fatalf("domains list: %v", err)
 	}
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES")
+	// WILDCARD/CATCHALL print "yes" or "" (the route table's -hibernate/HIB
+	// convention, cli.go), never "no" — a blank cell reads as "not set"
+	// without shouting it. DELEGATION is a tri-state the door itself never
+	// fabricates: "-" covers both "no delegation zone configured" and
+	// "wildcard is off", the two cases the door omits the field for.
+	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION")
 	for _, r := range recs {
 		dns := r.DNSStatus
 		if dns == "" {
@@ -144,7 +170,20 @@ func runDomainsList(args []string) {
 		if r.CertExpiresAt > 0 {
 			cert = time.Unix(r.CertExpiresAt, 0).UTC().Format("2006-01-02")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Host, r.Route, r.Status, dns, cert)
+		wildcard := ""
+		if r.Wildcard {
+			wildcard = "yes"
+		}
+		catchall := ""
+		if r.Catchall {
+			catchall = "yes"
+		}
+		delegation := r.DelegationStatus
+		if delegation == "" {
+			delegation = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Host, r.Route, r.Status, dns, cert, wildcard, catchall, delegation)
 	}
 	w.Flush()
 }
