@@ -28,33 +28,53 @@ bucket keys and stays.</p>
 {{end}}
 
 <h2>Domains &amp; TLS</h2>
-{{if .Detail.Domains}}
+{{if .Settings.Domains}}
 <div class="tablewrap">
 <table>
   <tr><th>Domain</th><th>Type</th><th>DNS</th><th>TLS</th></tr>
-  {{range .Detail.Domains}}
+  {{range $i, $d := .Settings.Domains}}
   <tr>
-    <td><code>{{.Domain}}</code></td>
-    <td>{{.Type}}</td>
-    <td>{{if .DNS}}{{.DNS}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
-    <td>{{if .TLS}}{{.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
+    <td><code>{{$d.Domain}}</code></td>
+    <td>{{$d.Type}}</td>
+    <td>{{if $d.DNS}}{{$d.DNS}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
+    <td>{{if $d.TLS}}{{$d.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
   </tr>
-  {{if .Guidance}}
-  <tr><td colspan="4" class="small">{{.Guidance}}</td></tr>
+  {{if $d.Guidance}}
+  <tr><td colspan="4" class="small">{{$d.Guidance}}</td></tr>
+  {{end}}
+  {{if and $.IsOwner $d.Claimed}}
+  <tr><td colspan="4" class="small">
+    <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/domains/detach" class="settings-row">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="host" value="{{$d.Domain}}">
+      <label class="visually-hidden" for="detach-confirm-{{$i}}">Type {{$d.Domain}} to confirm detaching it</label>
+      <input type="text" id="detach-confirm-{{$i}}" name="confirm"
+        placeholder="type {{$d.Domain}} to confirm" autocomplete="off" required>
+      <button type="submit" class="btn-sm btn-danger">Detach</button>
+    </form>
+  </td></tr>
   {{end}}
   {{end}}
 </table>
 </div>
 {{else}}<p class="small">No domains yet — the first shipped route brings one.</p>{{end}}
-<h3>Add a custom domain</h3>
-<p class="small">A custom domain is attached where the app runs — on its box,
-by an operator:</p>
-<pre><code>carlos add -host www.example.com -app {{.Detail.App}} -account {{.Account.Sqid}} \
-  -channel stable ...</code></pre>
-<p class="small">Then point the domain's A record at this deployment's edge;
-the certificate is minted on the first request and renews on its own.
-Attaching a domain from this page, without the box, is on the platform's
-roadmap.</p>
+{{if .IsOwner}}
+<h3>Attach a custom domain</h3>
+{{if .Settings.OnlyPlatformDomain}}<p class="small">This app already answers
+at its platform domain; attaching adds addresses, it never removes one.</p>{{end}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/domains/attach" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="attach-host">Domain</label>
+  <input type="text" id="attach-host" name="host" placeholder="www.example.com" required>
+  {{if .Settings.NeedsChannel}}
+  <label class="visually-hidden" for="attach-channel">Channel</label>
+  <input type="text" id="attach-channel" name="channel" placeholder="channel (e.g. stable)">
+  {{end}}
+  <button type="submit" class="btn-sm">Attach domain</button>
+</form>
+<p class="small">Point the domain's A record at this deployment's edge;
+the certificate is minted on the first request and renews on its own.</p>
+{{end}}
 
 {{if and .Settings .Settings.MismatchTarget}}
 <h2>Account</h2>

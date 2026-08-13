@@ -140,14 +140,26 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 // route, write. Idempotent by design (the titogo contract): re-attaching a
 // hostname this app already holds is 200 with created false, converging the
 // route if it moved, and a hostname anyone ELSE holds is the neutral 409.
+//
+// The optional kind/channel body fields are `carlos deploy`'s first-route
+// extras (#82): kind "static" routes the attach through the shared
+// attachDomain core (domainattach.go) instead of the route-defaulting below
+// (which needs an instance record a static app never has). The core itself
+// decides what the attach means — an app holding a ready route gets an
+// alias claim naming it; one holding none gets the claim AND a declared
+// static provision record the reconciler materializes as the app's first
+// route. route and kind together are refused: an alias target and a
+// first-route mint are two different instructions.
 func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
 		return
 	}
 	var in struct {
-		Host  string `json:"host"`
-		Route string `json:"route"`
+		Host    string `json:"host"`
+		Route   string `json:"route"`
+		Kind    string `json:"kind"`
+		Channel string `json:"channel"`
 		// Wildcard and Catchall are the woodstar-carloku capability flips
 		// (Task 5), decoded as pointers so an ABSENT field means "leave
 		// unchanged" — the same tri-state rule apps place's -target and
@@ -175,8 +187,37 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
+	if in.Kind != "" && in.Route != "" {
+		jsonError(w, http.StatusBadRequest,
+			"route and kind are two different instructions — name a route to alias, or a kind to mint, not both")
+		return
+	}
+	if in.Kind != "" && in.Kind != "static" {
+		jsonError(w, http.StatusBadRequest, "kind must be \"static\"")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	if in.Kind == "static" {
+		// The shared core decides alias-vs-first-route itself (readyRouteHost
+		// is ITS question — no pre-read here): a ready route makes this an
+		// ordinary alias claim naming it, none makes the host the app's
+		// first route (claim + declared static record). The answer comes
+		// from the core's result: on the first-route branch the host IS the
+		// route the record just declared; on the alias branch it is the
+		// route the claim names.
+		res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		route := res.Claim.Route
+		if res.FirstRoute {
+			route = host
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": res.Created})
+		return
+	}
 	route, ok := s.resolveAliasRoute(ctx, w, acct, app, in.Route)
 	if !ok {
 		return
@@ -363,6 +404,22 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The first-route half (#82): a claim with an empty Route minted the
+	// app's own primary route via a declared provision record, and that
+	// record must go BEFORE the claim — the mirror of attach's claim-then-
+	// record order, so a failure here cannot leave a record materializing a
+	// route for a host anyone may now claim. Only the caller's own
+	// first-route claim takes this branch; every other shape (absent,
+	// another owner's, an alias) skips it silently and DetachClaim's own
+	// neutrality answers as before.
+	if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
+		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
+		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+			log.Printf("console: api domains detach %s/%s %s: record delete: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
+			return
+		}
+	}
 	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api domains detach %s/%s %s: %v", acct.Sqid, app, host, err)
@@ -381,13 +438,19 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 // (host, route) joined with what the fleet actually reports for it. Status is
 // "live" or "pending" and never absent; the two reading columns omit when
 // unstamped, the same unknown-stays-absent convention status.AliasReading
-// itself uses.
+// itself uses. Guidance is the point-your-DNS-here instruction, present
+// exactly when DNSStatus is anything but "pointing" — the same words and
+// the same condition as the console Settings page (domainGuidance, view.go),
+// so `carlos deploy`'s DNS-guidance exit and the page a member opens next
+// can never tell them two different stories. Additive: a client that
+// predates it simply never decodes it.
 type domainListItem struct {
 	Host          string `json:"host"`
 	Route         string `json:"route"`
 	Status        string `json:"status"`
 	DNSStatus     string `json:"dns_status,omitempty"`
 	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Guidance      string `json:"guidance,omitempty"`
 	// Wildcard and Catchall (Task 5) copy the claim's own capability bits
 	// verbatim — always present, true or false, the same "known state"
 	// convention Created/Removed use on the attach/detach answers (never
@@ -446,6 +509,9 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 			item.Status = "live"
 			item.DNSStatus = reading.DNSStatus
 			item.CertExpiresAt = reading.CertExpiresAt
+		}
+		if item.DNSStatus != "pointing" {
+			item.Guidance = domainGuidance(c.Host, s.cfg.EdgeIPs)
 		}
 		// Each stamp is a live, sequential, uncancellable-per-call DNS round
 		// trip on the request path (lookupCNAME) — capped at

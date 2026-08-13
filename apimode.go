@@ -1547,6 +1547,13 @@ type apiInstanceRecord struct {
 	Channel   string `json:"channel"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by"`
+	// Kind is the record's route class ("instance" | "service" | "static";
+	// empty means instance — provision.Record's own contract). The wire has
+	// carried it since the route-records design (the list embeds the whole
+	// record); the client decodes it so deploy can tell a first-route
+	// STATIC record (#82's attach writes one) from a real instance — a
+	// static record is a static-deploy target, not an instance to adopt.
+	Kind string `json:"kind"`
 	// StagedVersion is the console's additive staged_version join (Task 8,
 	// issue #78): whichever version a box's adopt pass last reported for
 	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
@@ -1759,7 +1766,10 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 // Wildcard/Catchall are always present (true or false, never omitted — the
 // door knows both for every claim); DelegationStatus is "delegated"/
 // "missing", empty when the deployment has no delegation zone configured or
-// the claim doesn't have Wildcard.
+// the claim doesn't have Wildcard. Guidance is the point-your-DNS-here text
+// (the console Settings page's own wording), present only while DNSStatus
+// is not "pointing" — additive, so a console that predates it simply never
+// sends it.
 type apiDomainRecord struct {
 	Host             string `json:"host"`
 	Route            string `json:"route"`
@@ -1769,7 +1779,26 @@ type apiDomainRecord struct {
 	Wildcard         bool   `json:"wildcard"`
 	Catchall         bool   `json:"catchall"`
 	DelegationStatus string `json:"delegation_status,omitempty"`
+	Guidance         string `json:"guidance,omitempty"`
 }
+
+// domainListError wraps a domainList failure with the one extra fact its
+// own signature has no room for: the HTTP status (0 when the request never
+// got an HTTP response at all — a transport failure). deploy.go's callers
+// need to tell apart three meanings a bare error string cannot carry: "this
+// console predates the /domains door" (404), "this credential is not
+// allowed to see it" (401/403 — a real problem, must stay fatal), and "the
+// door exists but is unwell right now" (a transport failure, or any other
+// 5xx — worth a warning, not aborting an otherwise-successful deploy over).
+// Error()/Unwrap() make it a transparent drop-in wherever domainList's
+// error was already being printed or compared.
+type domainListError struct {
+	status int
+	err    error
+}
+
+func (e *domainListError) Error() string { return e.err.Error() }
+func (e *domainListError) Unwrap() error { return e.err }
 
 // domainAttach asks the console to claim host for app, pointed at route (a
 // route hostname, or "" to let the console default it to the app's single
@@ -1785,13 +1814,24 @@ type apiDomainRecord struct {
 // hostname) surfaces as "hostname unavailable" verbatim, and a 422 (bad
 // wildcard/catchall request) surfaces its own message verbatim too —
 // apiErrorFromBody's json-first decode doing the work either way.
-func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route string, wildcard, catchall *bool) (created bool, resolvedRoute string, err error) {
+//
+// kind and channel are `carlos deploy`'s first-route extras (#82): kind
+// "static" tells a console holding no ready route for this app to mint the
+// host AS the app's first route (a declared static record) instead of
+// refusing to default an alias target, and channel names the channel that
+// record follows. Both empty is the plain alias attach, and empty strings
+// are omitted from the body, so a console that predates the fields never
+// sees them. route and kind together are the door's 400 — an alias target
+// and a first-route mint are two different instructions.
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool) (created bool, resolvedRoute string, err error) {
 	in := struct {
 		Host     string `json:"host"`
 		Route    string `json:"route,omitempty"`
+		Kind     string `json:"kind,omitempty"`
+		Channel  string `json:"channel,omitempty"`
 		Wildcard *bool  `json:"wildcard,omitempty"`
 		Catchall *bool  `json:"catchall,omitempty"`
-	}{host, route, wildcard, catchall}
+	}{host, route, kind, channel, wildcard, catchall}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
 		return false, "", err
@@ -1833,14 +1873,16 @@ func (s *apiSession) domainDetach(ctx context.Context, a apiAcct, app, host stri
 }
 
 // domainList reads the app's hostname claims, each joined to the fleet's
-// readings sweep for status/dns_status/cert_expires_at.
+// readings sweep for status/dns_status/cert_expires_at. Failures come back
+// wrapped in *domainListError so deploy's degrade paths can read the HTTP
+// status; the wrapper is transparent (Error/Unwrap) everywhere else.
 func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]apiDomainRecord, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains"))
 	if err != nil {
-		return nil, err
+		return nil, &domainListError{err: err}
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return nil, &domainListError{status: status, err: apiErrorFromBody(status, body)}
 	}
 	var res struct {
 		Domains []apiDomainRecord `json:"domains"`

@@ -74,6 +74,9 @@ func runDeploy(args []string) {
 	if line := deployingLine(hosts, channel); line != "" {
 		fmt.Fprintln(stdout, line)
 	}
+	if staticDeploy && *hostFlag != "" {
+		attachUnclaimedHost(ctx, sess, acct, *app, *hostFlag, *kind, channel, recs)
+	}
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
@@ -126,6 +129,9 @@ func runDeploy(args []string) {
 		logsHint: fmt.Sprintf("carlos logs -app %s -account %s -stream platform", *app, acct.Seg),
 	}
 	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, diag); err != nil {
+		if staticDeploy && *hostFlag != "" && isConnectionClassFailure(err) {
+			failDeployDNSGuidance(ctx, sess, acct, *app, *hostFlag)
+		}
 		log.Fatalf("deploy: %v", err)
 	}
 }
@@ -177,15 +183,32 @@ func deployingLine(hosts []string, channel string) string {
 //     "no instance follows this channel — promoted, nothing to watch" shape.
 //     It keeps its old behaviour verbatim: this branch must not demand -host
 //     from a binary app, nor tell it about static recheck windows.
+//
+// "No records" is judged KIND-AWARE, not by len(recs) == 0: a first-route
+// domain attach (#82) writes a Kind=="static" provision record, so the very
+// first `deploy -kind static -host <h>` leaves a record behind and every
+// redeploy after it would otherwise fall off the static path — losing the
+// recheck note and the DNS-guidance exit, and refusing a SECOND static
+// host with "no instance with host". Static records ARE static-deploy
+// targets; only a real instance/service record pulls a -kind static deploy
+// onto the instance path.
 func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 	channels func() ([]apiChannel, error)) (channel string, hosts []string, static bool, err error) {
-	if len(recs) == 0 && kind == "static" {
-		hosts, err := staticDeployHosts(hostFlag)
+	if kind == "static" && staticOnlyRecords(recs) {
+		hosts, err := staticDeployHosts(hostFlag, recs)
 		if err != nil {
 			return "", nil, true, err
 		}
 		if channelFlag != "" {
 			return channelFlag, hosts, true, nil
+		}
+		// A static record that names the deploy's own -host already knows
+		// its channel — the record the first deploy's attach wrote. Same
+		// convenience the instance path has always had (resolveDeployChannel
+		// resolves from the -host record); a host with no record yet — the
+		// SECOND static domain — falls through to the channels listing.
+		if ch := staticRecordChannel(recs, hostFlag); ch != "" {
+			return ch, hosts, true, nil
 		}
 		chans, err := channels()
 		if err != nil {
@@ -215,19 +238,84 @@ func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 	return channel, hosts, false, err
 }
 
-// staticDeployHosts resolves the hosts a NO-INSTANCE deploy watches. There is
-// nothing to resolve them FROM — that is the whole point — so the flag is
-// required, and its absence is refused before ship and promote run rather
-// than after, when the only remaining honest report would be "promoted,
-// nothing to watch".
-func staticDeployHosts(hostFlag string) ([]string, error) {
-	if hostFlag == "" {
-		return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
-			"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
-			"Name the hostname the site answers on, so the deploy can watch it:\n" +
-			"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
+// staticOnlyRecords reports whether recs holds nothing but Kind=="static"
+// records — the condition under which a -kind static deploy stays on the
+// static path. Zero records is trivially true (the original no-records
+// static shape, issue #112); any instance/service record pulls the deploy
+// onto the instance path exactly as before this predicate existed.
+func staticOnlyRecords(recs []apiInstanceRecord) bool {
+	for _, r := range recs {
+		if r.Kind != "static" {
+			return false
+		}
 	}
-	return []string{hostFlag}, nil
+	return true
+}
+
+// staticRecordChannel resolves a static-path deploy's channel from the
+// records themselves — the record a first-route attach wrote already knows
+// what its domain follows, so a redeploy needs no -channel and no
+// channels-listing round trip. With -host, it is that host's record's
+// channel; without, it is the single distinct non-empty channel the records
+// agree on — the no-host redeploy is watching THOSE hosts, so their own
+// channel is the only one that keeps the promote and the watch pointed at
+// the same thing (a channels listing that happened to hold one OTHER
+// channel would promote onto it while watching hosts following another).
+// "" — host unrecorded, records disagreeing, or nothing recorded — sends
+// the caller to the channels listing (and its refusal names -channel).
+func staticRecordChannel(recs []apiInstanceRecord, host string) string {
+	if host != "" {
+		for _, r := range recs {
+			if r.Host == host {
+				return r.Channel
+			}
+		}
+		return ""
+	}
+	channel := ""
+	for _, r := range recs {
+		if r.Channel == "" {
+			continue
+		}
+		if channel == "" {
+			channel = r.Channel
+		} else if r.Channel != channel {
+			return "" // disagreeing records: a human picks, via -channel
+		}
+	}
+	return channel
+}
+
+// staticDeployHosts resolves the hosts a static-path deploy watches. -host
+// names one explicitly (an unrecorded host is fine — it is the SECOND
+// static domain, about to be attached on the way through). Without the
+// flag, the app's own static records are the next best source: each one
+// names a host this app serves, written by an earlier deploy's attach. Only
+// an app with neither — no flag, no records — has nothing to resolve a host
+// from, and that absence is refused before ship and promote run rather than
+// after, when the only remaining honest report would be "promoted, nothing
+// to watch".
+func staticDeployHosts(hostFlag string, recs []apiInstanceRecord) ([]string, error) {
+	if hostFlag != "" {
+		return []string{hostFlag}, nil
+	}
+	var hosts []string
+	for _, r := range recs {
+		// Static records only, so the helper holds its own invariant
+		// rather than trusting the caller's gate: an instance record's
+		// host is adopted and watched via the instance path, never here.
+		if r.Kind != "static" {
+			continue
+		}
+		hosts = append(hosts, r.Host)
+	}
+	if len(hosts) > 0 {
+		return hosts, nil
+	}
+	return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
+		"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
+		"Name the hostname the site answers on, so the deploy can watch it:\n" +
+		"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
 }
 
 // staticDeployChannel picks the channel a NO-INSTANCE deploy promotes to,
@@ -260,6 +348,233 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 	sort.Strings(names)
 	return "", fmt.Errorf("this app has several channels and no instances to resolve one from — "+
 		"pass -channel to pick one: %s", strings.Join(names, ", "))
+}
+
+// attachUnclaimedHost auto-attaches -host before shipping, when this deploy
+// is targeting a fresh static host with no route of its own yet (self-serve
+// custom domains, #82/#151): the app's first deploy to a brand-new hostname
+// should not need a separate `carlos domains attach` first. recs is the
+// SAME instance list runDeploy already fetched for deployTargets — checked
+// again here rather than assumed empty, so this stays correct even if a
+// future caller ever reaches it with records present.
+//
+// domainList is read BEFORE any attach POST, and its answer is decisive:
+// re-attaching a host this app already holds is a harmless idempotent 200
+// on the merged door (same-owner converge — #151's claim-writer contract),
+// but it is still a write request this deploy has no business sending: the
+// list already proves there is nothing to do, and only a host held by a
+// DIFFERENT owner answers 409 "hostname unavailable".
+//
+// Since the kind-aware static gate, this runs on REDEPLOYS too (records
+// present), not just the first deploy — so a 401/403 on the GET aborting
+// the whole deploy is a question worth answering: the domains door sits
+// behind the SAME instanceGate as the instanceList runDeploy has already
+// passed, so a token that got this far can list domains too, and a 401/403
+// here means the credential genuinely lost authority mid-deploy — worth
+// stopping for, not degrading past.
+func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord) {
+	domains, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		switch {
+		case domainsDoorMissing(err):
+			// A console that predates the /domains door (Task 8 wires the
+			// real one; not every box has adopted it yet). Silence is only
+			// honest when nothing was going to be attached anyway — an
+			// instance already answering this host means so, regardless of
+			// the door. A genuinely unclaimed host (no instance, and now no
+			// way to check domainList either) gets a note instead of a
+			// silent skip: without the door this deploy cannot attach it,
+			// and a member watching "deploying https://<host>" scroll by
+			// with no explanation would have no idea DNS was never even
+			// checked.
+			if !hostHasInstance(host, recs) {
+				mutedf(stdout, "this console has no domains door yet — attach %s to %s in the console before "+
+					"DNS can be checked; continuing without auto-attach\n", host, app)
+			}
+			return
+		case domainListDegradable(err):
+			// A transport failure or 5xx: the door exists but is unwell
+			// right now, not a reason to abort a deploy that would
+			// otherwise succeed. 401/403 do NOT take this branch — those
+			// mean the credential itself lacks authority, which is worth
+			// stopping for.
+			mutedf(stdout, "could not check custom domains for %s (%v) — continuing without auto-attach\n", host, err)
+			return
+		default:
+			log.Fatalf("deploy: list domains: %v", err)
+		}
+	}
+	if !domainNeedsAttach(host, recs, domains) {
+		return
+	}
+	// kind travels only when it is "static" — the one shape a first-route
+	// attach accepts (attachDomain, internal/console/domainattach.go); empty
+	// leaves the field out of the wire body entirely rather than sending a
+	// value the server would refuse. attachUnclaimedHost is only ever
+	// reached with kind == "static" (runDeploy gates the call on
+	// staticDeploy, which deployTargets only sets true for that kind), so
+	// this collapses to "static" in practice — kept as one variable rather
+	// than a second hardcoded literal in the printed line below, so the two
+	// can never drift apart and say different things.
+	attachKind := ""
+	if kind == "static" {
+		attachKind = kind
+	}
+	// The door, not this call's own request, decides alias-vs-first-route
+	// (spec §4's "one deliberate asymmetry"): resolvedRoute is the host
+	// itself on a genuine first-route attach, or a DIFFERENT route when the
+	// app already had one ready and the door aliased onto it instead —
+	// which can happen even though attachKind asked for "static", since a
+	// ready route always wins over minting a second one (§1's yes/no
+	// split lives door-side). Printing attachKind/channel unconditionally
+	// here would claim a first route was minted when the door actually
+	// aliased, so the two cases get two different lines, and the alias one
+	// never names a channel — an alias serves the primary's channel, not
+	// one of its own.
+	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel, nil, nil)
+	if err != nil {
+		log.Fatalf("deploy: attach %s: %v", host, err)
+	}
+	if resolvedRoute == host {
+		fmt.Fprintf(stdout, "%s %s (first route: %s, channel %s)\n", colorFor(stdout).ok("attached"), host, attachKind, channel)
+	} else {
+		fmt.Fprintf(stdout, "%s %s (aliases %s)\n", colorFor(stdout).ok("attached"), host, resolvedRoute)
+	}
+}
+
+// hostHasInstance reports whether host is already answered by one of the
+// app's instance records — the one fact attachUnclaimedHost can still trust
+// even when domainList itself cannot be read (the door is missing, or
+// unwell): an instance already serving this host never needed an attach in
+// the first place, regardless of what domainList would have said.
+func hostHasInstance(host string, recs []apiInstanceRecord) bool {
+	for _, r := range recs {
+		if r.Host == host {
+			return true
+		}
+	}
+	return false
+}
+
+// domainNeedsAttach reports whether host is a fresh target this deploy must
+// attach before shipping: present in NEITHER the app's instance records (an
+// existing instance already answers it) NOR its already-claimed domains (an
+// earlier deploy's attach, or a manual `carlos domains attach`). Either
+// match means false. The merged door would answer a same-owner re-attach
+// with an idempotent 200 (not the 409 an EARLIER contract draft promised),
+// so skipping here is POST-avoidance, not failure-avoidance: the list
+// already said there is nothing to do, and a repeated `carlos deploy` should
+// send zero attach writes, not one no-op per run.
+func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomainRecord) bool {
+	if hostHasInstance(host, recs) {
+		return false
+	}
+	for _, d := range domains {
+		if d.Host == host {
+			return false
+		}
+	}
+	return true
+}
+
+// domainsDoorMissing reports whether err is a domainList 404 — the shape
+// apiErrorFromBody gives ANY 404 whose body carries no JSON "error" field,
+// which is exactly what an unregistered route (a console that predates the
+// /domains door, Task 8) answers. By the time attachUnclaimedHost calls
+// domainList, runDeploy has already listed this exact account+app's
+// instances successfully — so "unknown account/app" is already ruled out,
+// and a domainList 404 here can only mean the door itself does not exist
+// yet.
+func domainsDoorMissing(err error) bool {
+	var dle *domainListError
+	return errors.As(err, &dle) && dle.status == http.StatusNotFound
+}
+
+// domainListDegradable reports whether a domainList failure should stand
+// auto-attach down with a warning rather than aborting the whole deploy: a
+// transport-level failure (status 0 — the request never got an HTTP
+// response at all) or any 5xx. 401/403 are deliberately excluded — those
+// mean the credential itself lacks authority to see this app's domains,
+// which is worth stopping the deploy for, not silently continuing past. An
+// error that isn't even a *domainListError (never expected from
+// domainList, but defensive) is treated as NOT degradable, so an unknown
+// shape stays fatal rather than silently swallowed.
+func domainListDegradable(err error) bool {
+	var dle *domainListError
+	if !errors.As(err, &dle) {
+		return false
+	}
+	return dle.status == 0 || (dle.status >= 500 && dle.status < 600)
+}
+
+// isConnectionClassFailure reports whether a watchVersion timeout's error
+// text names a target that never even answered — the "unreachable: ..."
+// diag watchVersion emits when http.Client.Get itself failed (DNS
+// resolution, connection refused, TLS handshake: every shape a domain whose
+// DNS is not yet pointing here produces), as opposed to a reachable origin
+// that simply isn't serving the right version yet. watchVersion reports one
+// combined string, not a structured per-host reason, so a substring check is
+// what there is to go on here — precise enough because deploy only ever
+// reaches this with -host naming the single target that timed out.
+func isConnectionClassFailure(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unreachable:")
+}
+
+// dnsGuidanceMessage decides the honest, spec'd exit text for a
+// connection-class watch timeout, from the app's domainList entry for
+// host — or reports ok=false when neither arm applies, telling the caller
+// to fall back to the plain watchVersion timeout report instead of
+// guessing. Two arms, keyed off domainList's own DNS verdict for the host:
+//
+//   - DNSStatus == "pointing": DNS is right, so a connection-class failure
+//     means something else is missing — the certificate, almost always,
+//     since first-route attach mints the record before ACME has had a chance
+//     to run. Says so, and to re-run SHORTLY (this should resolve itself).
+//   - DNSStatus != "pointing" (elsewhere, or never checked) WITH guidance:
+//     the DNS-not-pointing report, the console's own Create: text verbatim.
+//
+// A host absent from domains, or present with DNSStatus != "pointing" and
+// no guidance yet (checked, but the console has nothing to say), is
+// deliberately ok=false — a guessed-at guidance line this call cannot back
+// up would be worse than the generic timeout report already in hand.
+func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcct) (msg string, ok bool) {
+	for _, d := range domains {
+		if d.Host != host {
+			continue
+		}
+		switch {
+		case d.DNSStatus == "pointing":
+			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
+				"Watch with 'carlos domains list -app %s -account %s'; re-run this deploy shortly — the shipped release is already promoted.",
+				host, app, acct.Seg), true
+		case d.DNSStatus != "pointing" && d.Guidance != "":
+			return fmt.Sprintf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
+				"Watch with 'carlos domains list -app %s -account %s'; re-run this deploy any time — the shipped release is already promoted.",
+				host, d.Guidance, app, acct.Seg), true
+		default:
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// failDeployDNSGuidance turns a connection-class watch timeout into the
+// honest report the spec asks for: the deploy itself already succeeded
+// (shipped and promoted), so the exit text says what's still missing and
+// how to fix it, never "deploy failed". It still exits nonzero (log.Fatal,
+// same as every other refusal in this file): the URL does not yet serve the
+// release, and this must never read as success. Falls through silently
+// (letting the caller's own generic watch-error message stand) when
+// domainList itself cannot be read, or dnsGuidanceMessage finds neither arm
+// applies.
+func failDeployDNSGuidance(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
+	domains, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		return
+	}
+	if msg, ok := dnsGuidanceMessage(domains, host, app, acct); ok {
+		log.Fatal(msg)
+	}
 }
 
 // requireDeployAPISession resolves signed-in mode for deploy, refusing

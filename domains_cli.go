@@ -102,8 +102,9 @@ func runDomainsAttach(args []string) {
 	})
 	sess := requireAPISession("attach", *consoleFlag)
 	printUsing(stdout, sess)
-	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAccount(acctRaw, acctIDRaw),
-		*app, host, strings.TrimSpace(*route), wildcardArg, catchallArg)
+	acct := apiAccount(acctRaw, acctIDRaw)
+	ctx := context.Background()
+	created, resolvedRoute, err := sess.domainAttach(ctx, acct, *app, host, strings.TrimSpace(*route), "", "", wildcardArg, catchallArg)
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
 	}
@@ -111,6 +112,43 @@ func runDomainsAttach(args []string) {
 		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("attached"), host, resolvedRoute)
 	} else {
 		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("already attached"), host, resolvedRoute)
+	}
+	printDomainDNSLine(ctx, sess, acct, *app, host)
+}
+
+// printDomainDNSLine completes the job `carlos domains attach` promises
+// (spec §5: "Attach output always ends with the DNS records to create and
+// the current stamp — the command completes the job or says exactly what is
+// left"): it re-fetches the domain list and prints the just-attached host's
+// own DNS stamp, so the member never needs a second command (let alone a
+// console visit) to learn whether the domain is live. Degrades quietly on a
+// list failure or a missing row (an old console, or a claim the sweep has
+// not reached yet with no readable answer) — the attach line above already
+// reported the thing that matters (whether the write happened), so a DNS
+// line this call cannot back up is skipped rather than guessed at.
+func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
+	domains, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		return
+	}
+	for _, d := range domains {
+		if d.Host != host {
+			continue
+		}
+		if d.DNSStatus == "pointing" {
+			fmt.Fprintln(stdout, "DNS: pointing")
+			return
+		}
+		dns := d.DNSStatus
+		if dns == "" {
+			dns = "pending"
+		}
+		if d.Guidance != "" {
+			fmt.Fprintf(stdout, "DNS: %s — %s\n", dns, d.Guidance)
+		} else {
+			fmt.Fprintf(stdout, "DNS: %s\n", dns)
+		}
+		return
 	}
 }
 
@@ -160,7 +198,9 @@ func runDomainsList(args []string) {
 	// without shouting it. DELEGATION is a tri-state the door itself never
 	// fabricates: "-" covers both "no delegation zone configured" and
 	// "wildcard is off", the two cases the door omits the field for.
-	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION")
+	// GUIDANCE (last — it is the long free-text column) is the door's own
+	// point-your-DNS-here instruction, "-" when the domain is pointing.
+	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION\tGUIDANCE")
 	for _, r := range recs {
 		dns := r.DNSStatus
 		if dns == "" {
@@ -182,8 +222,12 @@ func runDomainsList(args []string) {
 		if delegation == "" {
 			delegation = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Host, r.Route, r.Status, dns, cert, wildcard, catchall, delegation)
+		guidance := r.Guidance
+		if guidance == "" {
+			guidance = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Host, r.Route, r.Status, dns, cert, wildcard, catchall, delegation, guidance)
 	}
 	w.Flush()
 }

@@ -693,6 +693,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
+	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/detach", s.handleAppDomainDetach)
 
 	// Customer fleets (Task 9): the owner's own remote boxes and what's
 	// placed on them — member-readable, owner-gated for rotate/detach
@@ -2251,8 +2255,15 @@ func (s *Server) audit(acct *Account, app, addr, action, detail string) {
 // it, because rewriting a different id there would re-home every platform
 // domain the account owns. It also covers the accounts that predate this
 // feature (the built-in ops account, and any minted while the bucket was
-// unreachable). Best-effort: failures are logged, never fail the page.
+// unreachable). Best-effort: failures are logged, never fail the page — which
+// a bucketless console (s.cfg.Releases == nil) is the extreme case of: there
+// is nothing to read OR backfill, so every appPage view on such a console
+// panicked here until #82 Task 5's Settings-without-a-bucket coverage caught
+// it; nil is now just another "nothing to do" the caller never sees.
 func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
+	if s.cfg.Releases == nil {
+		return
+	}
 	key := AccountManifestKey(acct.Sqid)
 	_, _, err := s.cfg.Releases.Get(ctx, key)
 	if err == nil {
