@@ -278,6 +278,14 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 	fc := &fakeDomainsConsole{attachCreated: true, detachRemoved: true}
 	fc.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/cli/apps":
+			// The memberships fetch resolvedAccount makes when -account is
+			// omitted (project-defaults spec) — before this row existed the
+			// catch-all GET below answered it with domains JSON, which
+			// decodes to zero memberships and a fatal.
+			json.NewEncoder(w).Encode(map[string]any{"accounts": []map[string]any{
+				{"sqid": "bab", "name": "ops", "role": "owner", "apps": []string{"tito"}},
+			}})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/domains"):
 			fc.lastAttachPath = r.URL.Path
 			json.NewDecoder(r.Body).Decode(&fc.lastAttachBody)
@@ -543,11 +551,15 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 	}{
 		{"domains no args", []string{"domains"}, "usage: carlos domains"},
 		{"domains bogus verb", []string{"domains", "bogus"}, "usage: carlos domains"},
-		{"attach no app", []string{"domains", "attach", "tickets.example.com"}, "usage: carlos domains attach"},
+		// The no-app cases stop on the missing SESSION since the
+		// project-defaults spec (2026-08-13): -app resolves once a session
+		// exists, so with nothing configured the real blocker is named —
+		// not a usage line for a flag that is no longer required.
+		{"attach no app", []string{"domains", "attach", "tickets.example.com"}, "no deployment target configured"},
 		{"attach no positional host", []string{"domains", "attach", "-app", "tito"}, "usage: carlos domains attach"},
-		{"detach no app", []string{"domains", "detach", "tickets.example.com"}, "usage: carlos domains detach"},
+		{"detach no app", []string{"domains", "detach", "tickets.example.com"}, "no deployment target configured"},
 		{"detach no positional host", []string{"domains", "detach", "-app", "tito"}, "usage: carlos domains detach"},
-		{"list no app", []string{"domains", "list"}, "usage: carlos domains list"},
+		{"list no app", []string{"domains", "list"}, "no deployment target configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := run(tc.args...)

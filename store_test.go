@@ -526,22 +526,16 @@ func TestStoreVerbDispatchAndRefusals(t *testing.T) {
 		}
 	}
 
-	// Missing -app, one representative per sub-verb (each builds its own
-	// usage line — the shape restart.go's own missing-app test pins).
-	for _, tc := range []struct {
-		sub, want string
-	}{
-		{"create", "usage: carlos store create -app"},
-		{"status", "usage: carlos store status -app"},
-		{"grant", "usage: carlos store grant -app"},
-		{"rotate", "usage: carlos store rotate -app"},
-	} {
-		out, err := run(nil, "store", tc.sub)
+	// -app is resolvable since the project-defaults spec (2026-08-13), so a
+	// missing -app with nothing configured stops on the REAL blocker — no
+	// session — not on a usage line for a flag that is no longer required.
+	for _, sub := range []string{"create", "status", "grant", "rotate"} {
+		out, err := run(nil, "store", sub)
 		if err == nil {
-			t.Fatalf("carlos store %s with no -app exited 0:\n%s", tc.sub, out)
+			t.Fatalf("carlos store %s with no -app exited 0:\n%s", sub, out)
 		}
-		if !strings.Contains(out, tc.want) {
-			t.Fatalf("carlos store %s with no -app = %q, want %q", tc.sub, out, tc.want)
+		if !strings.Contains(out, "no deployment target configured") {
+			t.Fatalf("carlos store %s with no -app = %q, want the no-target refusal", sub, out)
 		}
 	}
 

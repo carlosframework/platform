@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"net/http"
@@ -3483,6 +3484,101 @@ func TestResolveModeUnconfiguredPromptsForURL(t *testing.T) {
 	sess, err := resolveMode("")
 	if err != nil || sess == nil || sess.console != fc.ts.URL {
 		t.Fatalf("URL-prompt login = %v, %v", sess, err)
+	}
+}
+
+func TestDefaultAppSingleSharesTheFetch(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","apps":["taskmonger"]}]}`)
+
+	// Account then app: one invocation, ONE fetch answering both.
+	acct, err := s.defaultAccount(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := s.defaultApp(context.Background(), acct, false)
+	if err != nil || app != "taskmonger" {
+		t.Fatalf("one app = %q, %v", app, err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want 1 shared fetch", *hits)
+	}
+	if !strings.Contains(out.String(), "app: taskmonger") {
+		t.Fatalf("the resolved app must be printed:\n%s", out.String())
+	}
+}
+
+func TestDefaultAppSeveralNonTTY(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","apps":["shop","blog"]}]}`)
+
+	_, err := s.defaultApp(context.Background(), apiAcct{Seg: "bdk", Exact: true}, false)
+	want := "account tom@keymail.dev has several apps — say which with -app: shop, blog"
+	if err == nil || err.Error() != want {
+		t.Fatalf("several = %v\nwant %q", err, want)
+	}
+}
+
+func TestDefaultAppChooserSaves(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("2\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","apps":["shop","blog"]}]}`)
+
+	app, err := s.defaultApp(context.Background(), apiAcct{Seg: "bdk", Exact: true}, true)
+	if err != nil || app != "blog" {
+		t.Fatalf("chooser pick = %q, %v", app, err)
+	}
+	cfg, err := loadConfig(filepath.Join(".carlos", "config"))
+	if err != nil || cfg.App != "blog" || cfg.Console != s.console || cfg.Account != "tom@keymail.dev" {
+		t.Fatalf("saved config = %+v, %v; want console+account+app together", cfg, err)
+	}
+}
+
+func TestDefaultAppZeroIsTyped(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","apps":[]}]}`)
+
+	_, err := s.defaultApp(context.Background(), apiAcct{Seg: "bdk", Exact: true}, false)
+	var na *noAppsError
+	if err == nil || !errors.As(err, &na) || na.Account != "tom@keymail.dev" ||
+		!strings.Contains(err.Error(), "carlos apps create") {
+		t.Fatalf("zero apps = %v, want the typed no-apps refusal naming the fix", err)
+	}
+}
+
+func TestDefaultAppConfigPairing(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","apps":["shop","blog"]}]}`)
+
+	// Paired with THIS console: honored without any fetch.
+	writeConfig(t, ".", `{"console": "`+s.console+`", "app": "shop"}`)
+	app, err := s.defaultApp(context.Background(), apiAcct{Seg: "bdk", Exact: true}, false)
+	if err != nil || app != "shop" || *hits != 0 {
+		t.Fatalf("config app = %q, %v, hits=%d", app, err, *hits)
+	}
+
+	// Paired with ANOTHER console: ignored — falls through to the account's
+	// apps, which are ambiguous here, proving the fall-through.
+	writeConfig(t, ".", `{"console": "https://other.example", "app": "shop"}`)
+	forceTerminal(t, false)
+	s2 := newTestSession(s.console)
+	if _, err := s2.defaultApp(context.Background(), apiAcct{Seg: "bdk", Exact: true}, false); err == nil ||
+		!strings.Contains(err.Error(), "several apps") {
+		t.Fatalf("mismatched config console = %v, want fall-through", err)
 	}
 }
 

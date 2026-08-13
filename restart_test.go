@@ -122,12 +122,16 @@ func TestRestartVerbRefusals(t *testing.T) {
 		return string(out), err
 	}
 
+	// -app is resolvable since the project-defaults spec (2026-08-13), so a
+	// bare `carlos restart` with nothing configured stops on the REAL
+	// blocker — no session — not on a usage line for a flag that is no
+	// longer required.
 	out, err := run(nil, "restart")
 	if err == nil {
 		t.Fatalf("restart with no -app exited 0:\n%s", out)
 	}
-	if !strings.Contains(out, "usage: carlos restart -app") {
-		t.Fatalf("restart with no -app = %q, want the usage line", out)
+	if !strings.Contains(out, "no deployment target configured") {
+		t.Fatalf("bare restart = %q, want the no-target refusal", out)
 	}
 
 	// Direct bucket mode: refused in restart's OWN words, naming the login

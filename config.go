@@ -42,9 +42,72 @@ const defaultConsole = "https://platform.carlosframework.com"
 type cliConfig struct {
 	Console string `json:"console"`
 	Account string `json:"account"`
+	// The project-defaults block (2026-08-13 spec): what this checkout
+	// deploys as. App is honored by every app-scoped verb; Kind/Artifact/
+	// Target answer zero-arg `carlos deploy`. All console-paired like
+	// Account: a file's defaults mean THIS stack.
+	App      string `json:"app"`
+	Kind     string `json:"kind"`
+	Artifact string `json:"artifact"`
+	Target   string `json:"target"`
 	// UpdateCheck: "off" disables the once-a-day newer-release hint
 	// (update.go). Any other value — including absent — leaves it on.
 	UpdateCheck string `json:"update_check"`
+}
+
+// walkConfig finds the nearest .carlos/config (cwd upward, then global)
+// that pick() accepts, returning it with its path. The zero config and ""
+// mean "no file said anything". Every per-key default walk (account, app,
+// update_check) is this walk with a different pick.
+func walkConfig(pick func(cliConfig) bool) (cliConfig, string, error) {
+	if dir, werr := os.Getwd(); werr == nil {
+		for {
+			path := filepath.Join(dir, ".carlos", "config")
+			cfg, err := loadConfig(path)
+			if err != nil {
+				return cliConfig{}, "", err
+			}
+			if pick(cfg) {
+				return cfg, path, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	path, perr := globalConfigPath()
+	if perr != nil {
+		return cliConfig{}, "", nil
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return cliConfig{}, "", err
+	}
+	if !pick(cfg) {
+		return cliConfig{}, "", nil
+	}
+	return cfg, path, nil
+}
+
+// configApp resolves the configured default APP: the nearest file whose
+// app key is set, with that same file's console for the pairing rule —
+// exactly configAccount's contract, for the sibling key.
+func configApp() (app, source, fileConsole string, err error) {
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.App != "" })
+	if err != nil || src == "" {
+		return "", "", "", err
+	}
+	return cfg.App, src, cfg.Console, nil
+}
+
+// configDeploy resolves the project's deploy block: the nearest file that
+// names an artifact, whole — kind/artifact/target travel together, and
+// mixing halves of two files would ship one project's bytes with
+// another's shape.
+func configDeploy() (cfg cliConfig, source string, err error) {
+	return walkConfig(func(c cliConfig) bool { return c.Artifact != "" })
 }
 
 // loadConfig reads one .carlos/config whole. A missing file is a zero
@@ -75,6 +138,12 @@ func loadConfig(path string) (cliConfig, error) {
 		cfg.Console = n
 	}
 	cfg.Account = strings.TrimSpace(cfg.Account)
+	// Same trim for every defaults key: {"app": "shop "} would otherwise
+	// travel as shop%20 and 404 confusingly.
+	cfg.App = strings.TrimSpace(cfg.App)
+	cfg.Kind = strings.TrimSpace(cfg.Kind)
+	cfg.Artifact = strings.TrimSpace(cfg.Artifact)
+	cfg.Target = strings.TrimSpace(cfg.Target)
 	return cfg, nil
 }
 
@@ -139,36 +208,11 @@ func configDefault() (console, source string, err error) {
 // stack, and -console to a different stack must not drag the other stack's
 // account along.
 func configAccount() (account, source, fileConsole string, err error) {
-	if dir, werr := os.Getwd(); werr == nil {
-		for {
-			path := filepath.Join(dir, ".carlos", "config")
-			cfg, err := loadConfig(path)
-			if err != nil {
-				return "", "", "", err
-			}
-			if cfg.Account != "" {
-				return cfg.Account, path, cfg.Console, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	path, perr := globalConfigPath()
-	if perr != nil {
-		// No home directory means no global config — a state, not an error.
-		return "", "", "", nil
-	}
-	cfg, err := loadConfig(path)
-	if err != nil {
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.Account != "" })
+	if err != nil || src == "" {
 		return "", "", "", err
 	}
-	if cfg.Account == "" {
-		return "", "", "", nil
-	}
-	return cfg.Account, path, cfg.Console, nil
+	return cfg.Account, src, cfg.Console, nil
 }
 
 // globalConfigPath is ~/.carlos/config — the same directory that holds

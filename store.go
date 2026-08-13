@@ -132,19 +132,20 @@ func runStoreCreate(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to declare through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	if name == "" {
-		log.Fatal("usage: carlos store create -app <a> [-env-prefix <PREFIX>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
+	usage := "usage: carlos store create -app <a> [-env-prefix <PREFIX>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 	// Client-side gate before the server's, the same one every write verb in
 	// this file applies: a name the console is certain to refuse should cost
 	// a typo nothing.
-	if err := validAppName(name); err != nil {
-		log.Fatalf("store create: %v", err)
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("store create: %v", err)
+		}
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
 	res, err := sess.storeCreate(context.Background(), acct, name, strings.TrimSpace(*envPrefix))
 	if err != nil {
 		log.Fatalf("store create: %v", err)
@@ -159,16 +160,17 @@ func runStoreStatus(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	if name == "" {
-		log.Fatal("usage: carlos store status -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
-	if err := validAppName(name); err != nil {
-		log.Fatalf("store status: %v", err)
+	usage := "usage: carlos store status -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("store status: %v", err)
+		}
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
 	res, err := sess.storeGet(context.Background(), acct, name)
 	if err != nil {
 		log.Fatalf("store status: %v", err)
@@ -184,16 +186,17 @@ func runStoreGrant(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to grant through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	if name == "" {
-		log.Fatal("usage: carlos store grant -app <a> [-bucket <name>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
-	if err := validAppName(name); err != nil {
-		log.Fatalf("store grant: %v", err)
+	usage := "usage: carlos store grant -app <a> [-bucket <name>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("store grant: %v", err)
+		}
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
 	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*bucket))
 	if err != nil {
 		log.Fatalf("store grant: %v", err)
@@ -209,16 +212,17 @@ func runStoreRotate(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to rotate through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	if name == "" {
-		log.Fatal("usage: carlos store rotate -app <a> [-finish] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
-	if err := validAppName(name); err != nil {
-		log.Fatalf("store rotate: %v", err)
+	usage := "usage: carlos store rotate -app <a> [-finish] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("store rotate: %v", err)
+		}
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
 	res, err := sess.storeRotate(context.Background(), acct, name, *finish)
 	if err != nil {
 		log.Fatalf("store rotate: %v", err)
