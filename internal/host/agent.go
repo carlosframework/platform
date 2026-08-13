@@ -139,6 +139,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -303,6 +304,7 @@ func RunAgent(args []string) {
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
 	go retentionLoop(reg)
+	go registrySnapshotLoop(reg)
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
@@ -318,6 +320,15 @@ func RunAgent(args []string) {
 	// calling it directly would block the front door forever.
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
 		go tunnelLoop(e)
+		// The edge owns the health probers, so its state table is only
+		// reachable once it exists — statusLoop (already running above) reads
+		// it through this published source on its next tick. Method value, so
+		// the loop always sees the CURRENT probe set: Reload replaces probers
+		// behind this handle without the heartbeat needing to be re-wired.
+		setUpstreamSource(e.UpstreamStates)
+		m := edge.NewUsageMeter()
+		e.EnableUsage(m)
+		go usageLoop(m.Drain)
 	})
 
 	// The edge has drained; take the children down too (they're this process's
@@ -1610,6 +1621,46 @@ func shouldSkipPublisherElection(getenv func(string) string) bool {
 	return getenv("CARLOS_FLEET") != ""
 }
 
+// upstreamSource holds the live edge's UpstreamStates method, published by
+// RunAgent's edge-ready callback and read by statusLoop's probe set — the same
+// shape tunnelStateVal uses for tunnel state (tunnel_client.go), and for the
+// same reason: the status loop starts BEFORE the edge exists (RunAgent spawns
+// the loops, then builds and serves the edge), so the two cannot be wired by
+// passing a handle down.
+//
+// A func rather than the *edge.Edge itself, so what this package's tests
+// inject is the same one value production sets — no fake Edge, no probe
+// goroutine a test would have no way to stop.
+var upstreamSource atomic.Value // func() map[string][]status.UpstreamState
+
+// setUpstreamSource publishes (or, with nil, withdraws) the probe-state
+// source. Called once, from the edge-ready callback.
+func setUpstreamSource(fn func() map[string][]status.UpstreamState) {
+	if fn == nil {
+		upstreamSource.Store(func() map[string][]status.UpstreamState { return nil })
+		return
+	}
+	upstreamSource.Store(fn)
+}
+
+// upstreamStates reads the current probe table for the heartbeat, or nil when
+// no source has been published yet.
+//
+// nil is the honest answer for every box shape that has no edge probe table to
+// report: `carlos edge` run without the agent, an agent whose ready callback
+// hasn't fired yet, and the overwhelmingly common case of a box with no
+// multi-upstream route at all. All three publish no upstreams key rather than
+// an empty object (status.CollectBox's omitempty rule) — a box that isn't
+// probing and a box running code that predates this field stay
+// indistinguishable on the wire.
+func upstreamStates() map[string][]status.UpstreamState {
+	fn, _ := upstreamSource.Load().(func() map[string][]status.UpstreamState)
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
 // statusLoop runs the fleet status page's 5-minute tick, forever, once armed
 // — see the package doc comment above for the full env contract. Missing
 // CARLOS_STATUS_BUCKET disables the loop with one log line, the same
@@ -1775,6 +1826,12 @@ func statusLoop(reg *registry.Registry) {
 			DiskFreeBytes: readDiskFreeBytes(),
 			Release:       version.Build,
 			Tunnel:        tunnelState(),
+			// The edge's probe table, read WHOLE every tick (never merged
+			// with the last one), so a route this box has stopped probing
+			// leaves no ghost behind in the next snapshot. nil until the
+			// edge-ready callback publishes the source, and on any box that
+			// probes nothing — both publish no key at all.
+			Upstreams: upstreamStates(),
 		}
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it

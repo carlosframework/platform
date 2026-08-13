@@ -249,3 +249,49 @@ func HostDenied(host string, deny []string) bool {
 	}
 	return false
 }
+
+// ErrCatchallNeedsWildcard is returned by SetClaimCapabilities for a
+// catchall request without wildcard: a catch-all nobody can serve TLS for
+// is a config error, not a state — refused at the write path, never stored.
+var ErrCatchallNeedsWildcard = errors.New("catchall requires wildcard (no cert could serve the catch-all)")
+
+// SetClaimCapabilities is the ONLY writer of a claim's Wildcard/Catchall
+// fields. AttachClaim's converge deliberately repoints Route and nothing
+// else — it can preserve these fields but never set them (#151's ruling) —
+// so capability changes go through this CAS read-modify-write, which
+// preserves every other field. Owner-gated: a caller who does not hold the
+// claim gets the same neutral ErrHostUnavailable the attach door uses, and
+// a missing claim answers identically (no existence oracle).
+func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, app string, wildcard, catchall bool) (changed bool, err error) {
+	if catchall && !wildcard {
+		return false, ErrCatchallNeedsWildcard
+	}
+	for attempt := 0; ; attempt++ {
+		cur, etag, err := getClaimETag(ctx, s, host)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, ErrHostUnavailable
+		} else if err != nil {
+			return false, err
+		}
+		if cur.Account != account || cur.App != app {
+			return false, ErrHostUnavailable
+		}
+		if cur.Wildcard == wildcard && cur.Catchall == catchall {
+			return false, nil
+		}
+		next := *cur
+		next.Wildcard = wildcard
+		next.Catchall = catchall
+		body, err := json.Marshal(next)
+		if err != nil {
+			return false, err
+		}
+		if _, err := s.Put(ctx, ClaimKey(host), body, etag); err == nil {
+			return true, nil
+		} else if errors.Is(err, release.ErrCASConflict) && attempt < 3 {
+			continue
+		} else {
+			return false, err
+		}
+	}
+}

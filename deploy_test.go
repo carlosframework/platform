@@ -528,7 +528,7 @@ func TestAPISessionDomainListAndAttachWireShape(t *testing.T) {
 	}
 
 	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
-		"fresh.example.test", "", "static", "canary/live")
+		"fresh.example.test", "", "static", "canary/live", nil, nil)
 	if err != nil {
 		t.Fatalf("domainAttach: %v", err)
 	}
@@ -568,7 +568,7 @@ func TestAPISessionDomainAttachRefusalSurfacesVerbatim(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"error": tc.msg})
 		}))
 		_, _, err := newTestSession(ts.URL).domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
-			"x.test", "", "static", "canary/live")
+			"x.test", "", "static", "canary/live", nil, nil)
 		ts.Close()
 		if err == nil || !strings.Contains(err.Error(), tc.msg) {
 			t.Fatalf("status %d: err = %v, want %q verbatim", tc.status, err, tc.msg)

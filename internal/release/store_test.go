@@ -217,6 +217,32 @@ func TestDirStoreListMod(t *testing.T) {
 	}
 }
 
+func TestDirStoreListSizes(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if _, err := s.Put(ctx, "apps/bab/hello/one.bin", []byte("12345"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, "apps/bab/hello/two.bin", []byte("1234567890"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, "apps/other/x.bin", []byte("1"), ""); err != nil {
+		t.Fatal(err)
+	}
+	sizes, err := s.ListSizes(ctx, "apps/bab/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := int64(0)
+	for _, ks := range sizes {
+		total += ks.Size
+	}
+	if len(sizes) != 2 || total != 15 {
+		t.Fatalf("sizes = %+v", sizes)
+	}
+	var _ SizeLister = s // interface satisfaction
+}
+
 // TestS3StoreLive exercises the production store against a real bucket —
 // only when CARLOS_TEST_S3_BUCKET is set; the type otherwise just compiles.
 func TestS3StoreLive(t *testing.T) {

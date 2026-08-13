@@ -63,6 +63,8 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "economics":
+		runEconomics(args)
 	case "store":
 		runStore(args)
 	case "logs":
@@ -154,7 +156,8 @@ Your apps — ship and run software on a CARLOS deployment
                    it — "carlos version target -app <a> 0.5.0"
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
-  instances       an app's instances: enable | create | list | delete
+  instances       an app's instances: enable | create | list | delete |
+                   set-upstreams
   domains         a customer's own hostname attached to an app's route:
                    attach | detach | list
   logs            an app's merged log timeline: its own output plus platform
@@ -179,6 +182,7 @@ Your deployment — stand up and administer boxes, routes and accounts
                    revoke a capability, hibernate it, change its backing
   instances       with no sub-verb: list THIS box's registry routes
   release-keygen  mint the root signing key, or a scoped signing key
+  economics       record the month's AWS bill for the economics dashboard
   status          -live: what every box last reported; -dry-run: leak check
 
 On the host — what systemd runs; rarely typed by hand

@@ -136,6 +136,65 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatalf("record survived delete")
 	}
 
+	// --- create with -addr/-health-*, then set-upstreams (Task 8) ----------
+	haHost := "ha." + domain
+	buf.Reset()
+	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", haHost,
+		"-addr", "10.0.0.1:8090,10.0.0.2:8090", "-health-path", "/healthz", "-health-status", "204"})
+	if want := "created instance " + haHost; !strings.Contains(buf.String(), want) {
+		t.Fatalf("create -addr stdout = %q, want %q", buf.String(), want)
+	}
+	haRec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
+	if err != nil {
+		t.Fatalf("record after create -addr: %v", err)
+	}
+	if len(haRec.Addrs) != 2 || haRec.Addrs[0] != "10.0.0.1:8090" || haRec.Addrs[1] != "10.0.0.2:8090" {
+		t.Fatalf("record.Addrs = %v, want the two -addr entries", haRec.Addrs)
+	}
+	if haRec.Health == nil || haRec.Health.Path != "/healthz" || haRec.Health.Status != 204 {
+		t.Fatalf("record.Health = %+v, want {Path: /healthz, Status: 204}", haRec.Health)
+	}
+
+	// list must show the UPSTREAMS column, "-" here since no box has
+	// reported this fleet-fresh host through the status join yet.
+	buf.Reset()
+	runInstancesList([]string{"-app", "titogo", "-account", "ops"})
+	listOut := buf.String()
+	if !strings.Contains(listOut, "UPSTREAMS") {
+		t.Fatalf("list stdout = %q, want an UPSTREAMS column header", listOut)
+	}
+	if !strings.Contains(listOut, haHost) {
+		t.Fatalf("list stdout = %q, want the multi-upstream host listed", listOut)
+	}
+
+	// set-upstreams repoints the whole set and probe in one PATCH.
+	buf.Reset()
+	runInstancesSetUpstreams([]string{"-app", "titogo", "-account", "ops", "-host", haHost,
+		"-addrs", "10.0.0.3:8090", "-health-path", "/up", "-health-status", "200"})
+	if want := "updated upstreams for " + haHost; !strings.Contains(buf.String(), want) {
+		t.Fatalf("set-upstreams stdout = %q, want %q", buf.String(), want)
+	}
+	haRec, err = provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
+	if err != nil {
+		t.Fatalf("record after set-upstreams: %v", err)
+	}
+	if len(haRec.Addrs) != 1 || haRec.Addrs[0] != "10.0.0.3:8090" {
+		t.Fatalf("record.Addrs after set-upstreams = %v, want [10.0.0.3:8090]", haRec.Addrs)
+	}
+	if haRec.Health == nil || haRec.Health.Path != "/up" || haRec.Health.Status != 200 {
+		t.Fatalf("record.Health after set-upstreams = %+v, want {Path: /up, Status: 200}", haRec.Health)
+	}
+
+	// set-upstreams naming NEITHER -addrs nor a -health-* flag reaches the
+	// console's own refusal, surfaced verbatim rather than a client-side
+	// message that would paraphrase it (self-review rule this task carries).
+	// That path is log.Fatal, same as every other malformed-invocation path
+	// in this file (instances_cli_test.go's own doc comment: no argv test
+	// harness exists here for os.Exit paths) — pinned instead at the client
+	// layer, where the request/response round trip is actually observable:
+	// TestInstanceSetUpstreamsSurfacesRefusalVerbatim (apimode_test.go)
+	// proves instanceSetUpstreams returns the door's error text unmodified.
+
 	// The whole flow ran through the console: nothing here may have touched
 	// a local registry.
 	checkNoRegistry()

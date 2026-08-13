@@ -68,6 +68,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	want := Route{
 		Host: "b.example.com", Slug: "b", Kind: "instance",
 		Socket: "", Addr: "127.0.0.1:8080",
+		Addrs:  "10.0.0.1:3000,10.0.0.2:3000",
+		Health: `{"path":"/up","status":200}`,
 		Status: "ready", LastError: "prior fail",
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
@@ -88,6 +90,118 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	}
 	if *got != want {
 		t.Fatalf("round trip mismatch:\n got  %+v\n want %+v", *got, want)
+	}
+}
+
+// An addrs or health change must move the edge's Fingerprint — the edge only
+// reloads on a fingerprint move, so a column it can't see means serving a
+// stale upstream set (or a stale/absent probe) forever.
+func TestFingerprintSeesAddrsAndHealthChanges(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "service", Addrs: "10.0.0.1:3000,10.0.0.2:3000", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.3:3000", ""); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("addrs change invisible to Fingerprint — edge would serve a stale upstream set forever")
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.3:3000", `{"path":"/up","status":200}`); err != nil {
+		t.Fatal(err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp3 {
+		t.Fatal("health change invisible to Fingerprint")
+	}
+	// The fingerprint moves on ANY column change, so the two moves above don't
+	// prove SetUpstreams wrote the right value into the right column — an
+	// addrs<->health argument swap inside SetUpstreams would move the
+	// fingerprint too. Check the values landed where asked.
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addrs != "10.0.0.1:3000,10.0.0.3:3000" {
+		t.Fatalf("Addrs = %q, want the second SetUpstreams' addrs arg", got.Addrs)
+	}
+	if got.Health != `{"path":"/up","status":200}` {
+		t.Fatalf("Health = %q, want the second SetUpstreams' health arg", got.Health)
+	}
+}
+
+// AddrList must fold the legacy single Addr into a one-element list when
+// Addrs is empty, split Addrs on the comma when it isn't, and return nil
+// (not an empty slice) when the route carries no upstream at all.
+func TestAddrListFoldsLegacyAddr(t *testing.T) {
+	if got := (Route{Addr: "a:1"}).AddrList(); len(got) != 1 || got[0] != "a:1" {
+		t.Fatalf("fold = %v", got)
+	}
+	if got := (Route{Addrs: "a:1,b:2"}).AddrList(); len(got) != 2 || got[1] != "b:2" {
+		t.Fatalf("split = %v", got)
+	}
+	if got := (Route{}).AddrList(); got != nil {
+		t.Fatalf("empty = %v", got)
+	}
+}
+
+// TestSetUpstreamsRetiresLegacyAddr: the setter owns ALL THREE upstream
+// columns, in both directions. A route migrating from the legacy single addr
+// to a set must come out of the write with addr EMPTY — AddrList folds addr
+// in whenever addrs is empty, so an addr left standing is a decommissioned
+// upstream lying in wait for the next time the set is cleared, and the
+// provision pass's shape comparison would call the row permanently divergent
+// in the meantime.
+func TestSetUpstreamsRetiresLegacyAddr(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "service", Addr: "10.0.0.9:9443", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpstreams("m.example.com", "", "10.0.0.1:3000,10.0.0.2:3000", `{"path":"/up"}`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "" {
+		t.Errorf("Addr = %q after migrating to an addrs set, want it retired", got.Addr)
+	}
+	if list := got.AddrList(); len(list) != 2 || list[0] != "10.0.0.1:3000" {
+		t.Errorf("AddrList = %v, want exactly the new set", list)
+	}
+
+	// And back the other way: a route returning to a single upstream must not
+	// keep the set beside it.
+	if err := reg.SetUpstreams("m.example.com", "10.0.0.9:9443", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("m.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Addrs != "" || got.Health != "" {
+		t.Errorf("Addrs/Health = %q/%q, want both retired", got.Addrs, got.Health)
+	}
+	if list := got.AddrList(); len(list) != 1 || list[0] != "10.0.0.9:9443" {
+		t.Errorf("AddrList = %v, want the single upstream", list)
+	}
+}
+
+func TestSetUpstreamsErrorsOnUnmatchedHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetUpstreams("nope.example.com", "", "a:1", ""); err == nil {
+		t.Fatal("SetUpstreams on an unmatched host: want error, got nil")
 	}
 }
 
@@ -1626,6 +1740,129 @@ func TestFingerprintIgnoresAUnitStamp(t *testing.T) {
 	}
 }
 
+// The other half of TestFingerprintIgnoresAGrant and
+// TestFingerprintIgnoresAUnitStamp: what the edge is right to ignore, the
+// cold-standby snapshot must NOT ignore. caps and unit are box-scoped rows
+// nothing else in the bucket can rebuild, so if SnapshotFingerprint sat
+// still for them the snapshot pass would never fire and a restore would come
+// back without them. These two tests pin the divergence in both directions
+// at once — Fingerprint still still, SnapshotFingerprint moved.
+func TestSnapshotFingerprintSeesACapsGrant(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "mail.example.com", Kind: "instance", App: "mail",
+		Addr: "127.0.0.1:8091", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCaps("mail.example.com", "", "net_bind_service"); err != nil {
+		t.Fatal(err)
+	}
+	afterSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSnap == beforeSnap {
+		t.Fatalf("SnapshotFingerprint unchanged across a caps grant (%s) — the snapshot pass would never fire, and a cold-standby restore would silently drop the grant", beforeSnap)
+	}
+	if afterEdge != beforeEdge {
+		t.Fatalf("Fingerprint moved on a caps grant (%s -> %s) — the edge-reload digest must stay indifferent to it", beforeEdge, afterEdge)
+	}
+}
+
+func TestSnapshotFingerprintSeesAUnitStamp(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "console.example.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUnit("console.example.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	afterSnap, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterEdge, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSnap == beforeSnap {
+		t.Fatalf("SnapshotFingerprint unchanged across a unit stamp (%s) — a restored console route would come back unstamped and stop auto-cycling", beforeSnap)
+	}
+	if afterEdge != beforeEdge {
+		t.Fatalf("Fingerprint moved on a unit stamp (%s -> %s)", beforeEdge, afterEdge)
+	}
+}
+
+// Determinism: repeated calls over an unchanged registry must agree, or the
+// snapshot pass writes a generation every 5 minutes forever. (This is the
+// property that ruled out hashing the VACUUM INTO page image.)
+func TestSnapshotFingerprintStableAcrossCalls(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "a.example.com", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		again, err := reg.SnapshotFingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again != first {
+			t.Fatalf("SnapshotFingerprint call %d = %s, want %s — an unstable digest snapshots on every pass", i+2, again, first)
+		}
+	}
+}
+
+// An account rename has no route column behind it, and only the snapshot can
+// restore the accounts table — so it has to move the snapshot digest even
+// though no route changed at all.
+func TestSnapshotFingerprintSeesAnAccountWrite(t *testing.T) {
+	reg := openTestRegistry(t)
+	before, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.sql.Exec(`INSERT INTO accounts (id, sqid, name) VALUES (?, ?, ?)`, 4242, "zzz", "later"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatalf("SnapshotFingerprint unchanged across an accounts write (%s)", before)
+	}
+}
+
 func TestValidTunnelNameLengthBoundary(t *testing.T) {
 	ok32 := "01234567890123456789012345678901" // 32 chars
 	if len(ok32) != 32 {
@@ -2041,6 +2278,48 @@ func TestFingerprintCoversAliases(t *testing.T) {
 	}
 }
 
+// TestFingerprintCoversWildcardDomains is Task 4's carry-over from Task 2's
+// review: wildcard_domains rows (Task 3's reconcile-derived delegated
+// wildcard parents) were entirely absent from Fingerprint, so a new
+// delegated parent landing (or leaving) the registry would not move the
+// digest the edge's 2s Watch poll keys off — it would sit unrouted until the
+// wildcard manager's own 12h tick, rather than reaching wildcard.go's
+// refresh() (registered via Edge.OnReload) within the usual 2s bound. This
+// pins the fix the same way TestFingerprintCoversAliases pins route_aliases:
+// an Upsert and a Delete of a wildcard_domains row must both move the
+// fingerprint.
+func TestFingerprintCoversWildcardDomains(t *testing.T) {
+	reg := openTestRegistry(t)
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "myapp", CreatedAt: 1}); err != nil {
+		t.Fatalf("UpsertWildcardDomain: %v", err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp1 {
+		t.Fatal("Fingerprint blind to a wildcard_domains UpsertWildcardDomain")
+	}
+
+	if err := reg.DeleteWildcardDomain("woodstar.app"); err != nil {
+		t.Fatalf("DeleteWildcardDomain: %v", err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp3 == fp2 {
+		t.Fatal("Fingerprint blind to a DeleteWildcardDomain")
+	}
+	if fp3 != fp1 {
+		t.Fatalf("Fingerprint after add+remove = %s, want back to the original %s", fp3, fp1)
+	}
+}
+
 // TestMigrateIdempotentWithAliases pins migrate()'s additive contract for the
 // new table: opening an already-migrated registry a second time (CREATE
 // TABLE IF NOT EXISTS route_aliases) must not error.
@@ -2068,5 +2347,34 @@ func TestMigrateIdempotentWithAliases(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Alias != "extra.example.com" {
 		t.Fatalf("route_aliases row lost across a second Open: %+v", got)
+	}
+}
+
+func TestWildcardDomains(t *testing.T) {
+	r := openTestRegistry(t)
+
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay", CreatedAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "example.org", Account: "bad", App: "other", CreatedAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	// Upsert by host: same host, new owner fields win.
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay2", CreatedAt: 300}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Host != "example.org" || got[1].Host != "woodstar.app" || got[1].App != "woodstar-relay2" {
+		t.Fatalf("list = %+v", got)
+	}
+	if err := r.DeleteWildcardDomain("example.org"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r.ListWildcardDomains()
+	if len(got) != 1 || got[0].Host != "woodstar.app" {
+		t.Fatalf("after delete: %+v", got)
 	}
 }

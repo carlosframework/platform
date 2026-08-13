@@ -8,12 +8,17 @@
 //     domain to the account's own platform subdomain — so a member can
 //     bring an app live on <app>.<sqid>.<apps-domain> with a login alone,
 //     and custom domains stay an operator act.
-//   - `create` / `list` / `delete` — the CLI front over the console's
-//     instance-record verbs (spec §9's "natural follow-up slice", built
-//     here because the records were otherwise API-only: the one
-//     day-to-day surface with no carlos command). API mode ONLY: a
+//   - `create` / `list` / `delete` / `set-upstreams` — the CLI front over
+//     the console's instance-record verbs (spec §9's "natural follow-up
+//     slice", built here because the records were otherwise API-only: the
+//     one day-to-day surface with no carlos command). API mode ONLY: a
 //     record is a console-authorized write, and the box-side operator
-//     equivalent has always been `carlos add`.
+//     equivalent has always been `carlos add`. set-upstreams is the CLI
+//     front over the multi-upstream repoint PATCH (HA design, issue #152):
+//     `carlos add` remains the box-local, registry-direct way to place a
+//     route by hand — this is its console-authorized, member-facing
+//     counterpart for repointing an already-provisioned instance's upstream
+//     set without a box shell.
 package main
 
 import (
@@ -197,8 +202,11 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 }
 
 const instancesRecordsUsage = `usage: carlos instances create -app <a> -host <h> [-region <r>] [-channel <c>]
-       carlos instances list   -app <a> [-match <substr>] [-health <slug>]
-       carlos instances delete -app <a> -host <h>
+                                [-addr <a:p,...>] [-health-path <p>] [-health-status <n>]
+       carlos instances list          -app <a> [-match <substr>] [-health <slug>]
+       carlos instances delete        -app <a> -host <h>
+       carlos instances set-upstreams -app <a> -host <h> [-addrs <a:p,...>]
+                                       [-health-path <p>] [-health-status <n>]
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
@@ -208,11 +216,44 @@ box's reconcile pass materializes the route. Common flags:
   -account-id <id>      account sqid, matched as a sqid ONLY
   -console    <origin>  console to act through (default: the only logged-in one)
 
+create-only flags:
+
+  -addr          <a:p,...>  comma-separated TCP upstream set, host:port each
+                             (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means
+                             the platform's own default upstream
+  -health-path   <p>        states the WHOLE probe alongside -health-status
+                             (default "/"); honoured for a single -addr too
+                             — that is exactly how you probe one
+  -health-status <n>        probe's expected response status (default 200);
+                             fields neither flag names take the platform's
+                             own defaults, not "unset"
+
 list-only flags:
 
   -match  <substr>  only hosts containing this substring
   -health <slug>    only this state: running, serving, setting-up, asleep,
                      no-readings, not-responding, failed
+
+set-upstreams-only flags:
+
+  -addrs         <a:p,...>  comma-separated TCP upstream set, host:port each,
+                             replacing the record's whole upstream set;
+                             omitted leaves the existing set alone, an
+                             explicit -addrs "" clears it to empty (refused
+                             with a 400 for a kind:instance record — emptying
+                             an addr-backed instance route reverts it to a
+                             socket-backed shape, and the DerivesPaths rail
+                             refuses that transition in place; delete and
+                             re-create instead)
+  -health-path   <p>        states the WHOLE probe block, replacing whatever
+                             was there — NOT a per-field update: a field
+                             neither flag names reverts to the platform's own
+                             default, even if a prior probe had set it
+  -health-status <n>        probe's expected response status; -health-path
+                             and -health-status may be given together or
+                             alone — either one, given at all, replaces the
+                             whole probe (omitting both leaves the existing
+                             probe untouched)
 
 Operators placing routes by hand on a box use carlos add, not this.
 `
@@ -240,6 +281,9 @@ func runInstancesCreate(args []string) {
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
 	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
+	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
+	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
+	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
 	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
@@ -247,15 +291,69 @@ func runInstancesCreate(args []string) {
 	if *app == "" || *host == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	addrs := parseAddrList(*addr, set["addr"])
+	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
 	sess := requireAPISession("create", *consoleFlag)
 	printUsing(stdout, sess)
 	rec, err := sess.instanceCreate(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
-		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel))
+		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s (channel %s)\n", colorFor(stdout).ok("created instance"), rec.Host, rec.Channel)
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
+}
+
+// parseAddrList splits a comma-separated -addr/-addrs flag into the wire's
+// []string, trimming whitespace and dropping empty elements the same way
+// -regions' comma-split does (instances_cli.go's runInstancesEnable). given
+// is fs.Visit's "was this flag on the command line at all" — an absent flag
+// must return nil (the wire's "leave/default", not an empty, explicit list),
+// which a bare `raw == ""` check cannot tell apart from `-addr ""`.
+func parseAddrList(raw string, given bool) []string {
+	if !given {
+		return nil
+	}
+	var out []string
+	for _, a := range strings.Split(raw, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// parseProbeFlags builds the wire's optional probe block from -health-path/
+// -health-status: nil when NEITHER flag was given (leave/default, matching
+// parseAddrList's given-vs-absent split), populated when either was — a
+// caller may set only the path, only the status, or both, and this is where
+// that distinction is made before it reaches the request struct's `omitempty`
+// pointer.
+func parseProbeFlags(path string, status int, pathGiven, statusGiven bool) *instanceProbeReq {
+	if !pathGiven && !statusGiven {
+		return nil
+	}
+	return &instanceProbeReq{Path: strings.TrimSpace(path), Status: status}
+}
+
+// upstreamsCell renders the joined per-upstream probe state as "2/3"
+// (up/total) — "-" when the record carries none, which is the ordinary case
+// for a single-upstream record (the join is omitempty on the wire, so a
+// pre-Task-8 console and a plain single-upstream record both decode to a nil
+// slice here) and for a talking-to-an-old-console read.
+func upstreamsCell(ups []apiUpstreamState) string {
+	if len(ups) == 0 {
+		return "-"
+	}
+	up := 0
+	for _, u := range ups {
+		if u.Up {
+			up++
+		}
+	}
+	return fmt.Sprintf("%d/%d", up, len(ups))
 }
 
 func runInstancesList(args []string) {
@@ -276,13 +374,13 @@ func runInstancesList(args []string) {
 		log.Fatalf("instances list: %v", err)
 	}
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tVERSION\tHEALTH\tCREATED\tBY")
+	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tVERSION\tHEALTH\tUPSTREAMS\tCREATED\tBY")
 	for _, r := range recs {
 		rowHealth := r.Health
 		if rowHealth == "" {
 			rowHealth = "—" // an old console: the field predates it, not "unhealthy"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.StagedVersion, rowHealth, r.CreatedAt, r.CreatedBy)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.StagedVersion, rowHealth, upstreamsCell(r.Upstreams), r.CreatedAt, r.CreatedBy)
 	}
 	w.Flush()
 	if truncated {
@@ -317,4 +415,60 @@ func runInstancesDelete(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",
 		colorFor(stdout).ok("deleted instance"), *host)
+}
+
+// runInstancesSetUpstreams is `carlos instances set-upstreams` — the CLI
+// front over handleAPIInstanceUpdate's PATCH (Task 7, issue #152): repoint a
+// live instance's upstream set and/or its probe without a box shell. Unlike
+// create/list/delete this is an update to an ALREADY-provisioned record, so
+// there is deliberately no -region/-channel here — those have their own
+// doors (placement, and there is none for channel via this record; see
+// spec §9).
+//
+// Neither -addrs nor a -health-* flag is required by this parser: the
+// console's own refusal ("nothing to update — send addrs, probe, or both")
+// is left to fire when a caller gives neither, so that refusal's wording
+// reaches the operator verbatim rather than being paraphrased here — the
+// self-review rule this task carries (ValidateShape's own sentences are
+// operator guidance, not something to summarize).
+func runInstancesSetUpstreams(args []string) {
+	fs := flag.NewFlagSet("instances set-upstreams", flag.ExitOnError)
+	app := fs.String("app", "", "app the instance belongs to")
+	host := fs.String("host", "", "instance host whose upstream set to repoint")
+	addrsFlag := fs.String("addrs", "", "comma-separated TCP upstream set, host:port each, replacing the record's whole upstream set; omitted leaves the existing set alone; an explicit -addrs \"\" clears it (400 for a kind:instance record — the DerivesPaths rail refuses that shape transition in place)")
+	healthPath := fs.String("health-path", "", "states the WHOLE probe block, replacing whatever was there — not a per-field update; a field neither flag names reverts to the platform's own default")
+	healthStatus := fs.Int("health-status", 0, "probe's expected response status; either -health-path or -health-status, given at all, replaces the whole probe")
+	consoleFlag := fs.String("console", "", "console to update through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	if *app == "" || *host == "" {
+		log.Fatal(instancesRecordsUsage)
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	var addrs *[]string
+	if set["addrs"] {
+		list := parseAddrList(*addrsFlag, true)
+		if list == nil {
+			// -addrs given but empty (or all-whitespace) — the wire's explicit
+			// "clear the set" spelling ("addrs":[]), not "leave it alone"
+			// (which is what a nil *[]string would mean). parseAddrList's
+			// given=true already tells nil from absent for this caller;
+			// this turns that nil into the non-nil empty slice the PATCH
+			// door requires to see a clear rather than a no-op.
+			list = []string{}
+		}
+		addrs = &list
+	}
+	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
+	sess := requireAPISession("set-upstreams", *consoleFlag)
+	printUsing(stdout, sess)
+	rec, err := sess.instanceSetUpstreams(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+		strings.TrimSpace(*host), addrs, probe)
+	if err != nil {
+		log.Fatalf("instances set-upstreams: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("updated upstreams for"), rec.Host)
+	mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
 }

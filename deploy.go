@@ -431,7 +431,7 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	// aliased, so the two cases get two different lines, and the alias one
 	// never names a channel — an alias serves the primary's channel, not
 	// one of its own.
-	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel)
+	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel, nil, nil)
 	if err != nil {
 		log.Fatalf("deploy: attach %s: %v", host, err)
 	}

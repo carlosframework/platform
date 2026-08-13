@@ -168,6 +168,26 @@ var (
 	_ ModLister = (*S3Store)(nil)
 )
 
+// KeySize is one object and its byte size.
+type KeySize struct {
+	Key  string
+	Size int64
+}
+
+// SizeLister is the optional sized-listing extension the economics storage
+// sweep needs. Like ModLister it is NOT part of Store and NOT forwarded by
+// NewPrefixStore — callers type-assert and degrade ("unswept") when the
+// backing store cannot answer.
+type SizeLister interface {
+	ListSizes(ctx context.Context, prefix string) ([]KeySize, error)
+}
+
+// Both real stores answer ListSizes; only fakes fall back.
+var (
+	_ SizeLister = (*DirStore)(nil)
+	_ SizeLister = (*S3Store)(nil)
+)
+
 // ---- DirStore ---------------------------------------------------------------
 
 // DirStore keeps objects as files under a root directory — the test double
@@ -301,6 +321,48 @@ func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
 			return err
 		}
 		out = append(out, KeyMod{Key: key, Mod: info.ModTime()})
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, err
+}
+
+// ListSizes mirrors ListMod's walk, collecting each file's byte size instead
+// of its mtime.
+func (d *DirStore) ListSizes(_ context.Context, prefix string) ([]KeySize, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []KeySize
+	err := filepath.WalkDir(d.root, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // an empty store lists empty, like an empty bucket
+			}
+			return err
+		}
+		if de.IsDir() || strings.HasSuffix(p, ".tmp") {
+			return nil
+		}
+		rel, err := filepath.Rel(d.root, p)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		if !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+		info, err := de.Info()
+		if err != nil {
+			// Vanished between readdir and stat — another process's delete
+			// racing this walk (in-process writers all hold d.mu). A file
+			// that is gone is not listed; it does not break the listing.
+			// Untestable deterministically, so pinned by comment alone.
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		out = append(out, KeySize{Key: key, Size: info.Size()})
 		return nil
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
@@ -457,7 +519,17 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch stri
 	}
 	out, err := s.Client.PutObject(ctx, in)
 	if err != nil {
-		if s3CASConflict(err) {
+		// A replace-only write whose object has been DELETED under it comes
+		// back 404/NoSuchKey, not 412: there is no etag left to fail the
+		// precondition against. That is still a lost conditional write — the
+		// caller decided this body from bytes that no longer exist — so it
+		// classifies as a CAS conflict rather than escaping as an opaque
+		// transport error, which is what made a concurrently-deleted instance
+		// record answer 502 ("could not update — try again", forever) instead
+		// of the 409 the door already handles. Scoped to the ifMatch branch on
+		// purpose: on a create-only write (IfNoneMatch:*) a 404 is not an
+		// expected answer at all and must not be masked into a conflict.
+		if s3CASConflict(err) || (ifMatch != "" && s3NotFound(err)) {
 			return "", fmt.Errorf("s3store: %s: %w", key, ErrCASConflict)
 		}
 		return "", err
@@ -493,6 +565,26 @@ func (s *S3Store) ListMod(ctx context.Context, prefix string) ([]KeyMod, error) 
 		}
 		for _, o := range page.Contents {
 			out = append(out, KeyMod{Key: aws.ToString(o.Key), Mod: aws.ToTime(o.LastModified)})
+		}
+	}
+	return out, nil
+}
+
+// ListSizes mirrors ListMod's paginator loop, collecting each object's byte
+// size instead of its LastModified stamp.
+func (s *S3Store) ListSizes(ctx context.Context, prefix string) ([]KeySize, error) {
+	var out []KeySize
+	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
+		Bucket: &s.Bucket,
+		Prefix: &prefix,
+	})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range page.Contents {
+			out = append(out, KeySize{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size)})
 		}
 	}
 	return out, nil

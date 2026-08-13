@@ -188,10 +188,32 @@
   .chip-health-attention { background: var(--warn, #a6790f); color: var(--bg); }
   .chip-health-notdeployed { border: 1px solid var(--rule); color: var(--muted); }
   .chip-health-unknown { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
+  /* /fleet/economics/accounts (Task 14): FreeTierPos chips. "inside" (all
+     usage covered by the free tier, zero revenue) is the pure-cost-sink
+     case worth a second look, so it gets the same bordered warn tone as
+     chip-stale/chip-health-unknown — a fact to watch, not yet an outage.
+     "partial" (some usage billable, some free-tier-covered — the ordinary
+     lifecycle state) is a neutral accent border, chip-canary's tone.
+     "paying" (nothing left free) is chip-health-ok's bordered good tone. */
+  .chip-freetier-inside { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
+  .chip-freetier-partial { border: 1px solid var(--accent); color: var(--accent); }
+  .chip-freetier-paying { border: 1px solid var(--good); color: var(--good); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }
   .chips { display: flex; flex-wrap: wrap; margin: 0 0 1rem; }
+  /* /fleet/economics (Task 13): a box's utilization as a filled bar, CSS
+     width only — the initial render needs no JS, and the inline knob script
+     updates .bar-fill's width style in place on recompute. */
+  .bar { display: inline-block; width: 6rem; height: 0.5rem; border-radius: 999px; background: var(--accent-soft); vertical-align: middle; overflow: hidden; }
+  .bar-fill { display: block; height: 100%; background: var(--accent); }
+  /* The knob drawer: one row per rate-card number, label then control,
+     narrower than .settings-row's button-row spacing since these are all
+     text/number inputs with no submit button riding along on the same line. */
+  .knob-row { display: flex; gap: 0.6rem; align-items: center; margin: 0 0 0.5rem; flex-wrap: wrap; }
+  .knob-row label { min-width: 12rem; color: var(--muted); font-size: 0.9rem; }
+  .knob-row input[type=number], .knob-row input[type=text] { width: 8rem; }
+  .knob-row input[type=range] { width: 12rem; }
   /* The app flow diagram (flow.go): the release path drawn as the pipeline it
      is, with the addresses each channel feeds hanging under it.
 

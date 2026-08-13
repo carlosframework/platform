@@ -137,6 +137,47 @@ func TestS3Store_CASReplaceAgainstRGW(t *testing.T) {
 	})
 }
 
+// TestS3Store_IfMatchOnDeletedObjectIsCASConflict: a replace-only write whose
+// object was DELETED under it comes back 404/NoSuchKey rather than 412 —
+// there is no etag left to fail the precondition against. It is still a lost
+// conditional write (the caller decided this body from bytes that no longer
+// exist), and classifying it as anything else surfaces as a 502 "could not
+// update, try again" that will never succeed, on a door that already knows how
+// to answer a conflict. Found reviewing the instance-record PATCH, 2026-08-12.
+//
+// The create-only half is the guard on the guard: on an If-None-Match:* write
+// a 404 is not an expected answer at all, and masking it into a conflict would
+// hide a broken store behind a retry-shaped error.
+func TestS3Store_IfMatchOnDeletedObjectIsCASConflict(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>` +
+			`<Error><Code>NoSuchKey</Code><Message>the object was deleted</Message></Error>`))
+	}))
+	t.Cleanup(srv.Close)
+	rgwEnv(t, srv.URL)
+	s, err := NewS3Store(ctx, "b")
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+
+	_, err = s.Put(ctx, "apps/bab/titogo/instances/ha.go.tito.io.json", []byte(`{"schema":1}`), `"abc123"`)
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("If-Match Put against a deleted object = %v, want ErrCASConflict", err)
+	}
+	if _, err := s.Put(ctx, "apps/bab/titogo/instances/ha.go.tito.io.json", []byte(`{"schema":1}`), ""); errors.Is(err, ErrCASConflict) {
+		t.Fatalf("create-only Put reported a 404 as a CAS conflict: %v", err)
+	} else if err == nil {
+		t.Fatal("create-only Put against a 404-ing store returned no error at all")
+	}
+}
+
 // TestS3Store_CASStillRejectsAStaleEtag is the safety half. Stripping quotes
 // must FIX compare-and-swap, not remove it: a genuinely stale etag has to keep
 // losing, or every CAS in CARLOS silently becomes a blind overwrite.

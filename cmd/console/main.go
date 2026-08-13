@@ -251,6 +251,12 @@ func serve() {
 		StoreProvisioner: storeProvisioner,
 		StoreDeployment:  storeDeployment,
 		StoreOperators:   storeOperators(),
+		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
+		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
+		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
+		// Deliberately independent of PLATFORM_APPS_DOMAIN (#167's blind
+		// spot), so it is read raw here rather than folded into appsDomain().
+		DelegationZone: os.Getenv("CARLOS_ACME_DELEGATION_ZONE"),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -260,6 +266,11 @@ func serve() {
 	// here rather than in NewServer so constructing a Server — which every
 	// console test does — never starts a goroutine or sends mail.
 	go srv.StartAlertWatcher(context.Background())
+	// The economics pass writes the daily usage/census/storage/statement
+	// objects and pulls the AWS bill (internal/console/economicspass.go).
+	// Same placement rule as the alert watcher: started here, never in
+	// NewServer, so constructing a Server stays goroutine-free.
+	go srv.StartEconomicsPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	log.Printf("console: %s listening on %s", origin, addr)
 	log.Fatal(http.ListenAndServe(addr, srv))

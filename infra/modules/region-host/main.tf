@@ -9,6 +9,8 @@
 # not include this region's bucket — a wrong-region wake fails loudly at
 # the IAM layer.
 
+data "aws_region" "current" {}
+
 data "aws_ami" "debian_arm64" {
   most_recent = true
   owners      = [var.ami_owner]
@@ -141,6 +143,26 @@ resource "aws_iam_role_policy" "host_route53" {
   })
 }
 
+# Cost Explorer read for the economics dashboard's daily bill pull
+# (internal/console/cepull.go). Off by default: only the box that runs the
+# console needs it, and ce:GetCostAndUsage has no resource-level scoping —
+# it reads the whole account's cost lines, so the grant is deliberate.
+resource "aws_iam_role_policy" "host_costexplorer" {
+  count = var.enable_cost_explorer ? 1 : 0
+  name  = "${var.iam_name}-costexplorer"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["ce:GetCostAndUsage"]
+        Resource = "*"
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role_policy_attachment" "host_ssm" {
   role       = aws_iam_role.host.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
@@ -179,4 +201,24 @@ resource "aws_eip" "host" {
   domain   = "vpc"
   instance = aws_instance.host.id
   tags     = { Name = var.name }
+}
+
+# HA ladder rung 0 (2026-08-12 spec): system-status failure recovers the
+# instance onto healthy hardware, keeping instance id, EIP and volumes.
+resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
+  count               = var.enable_auto_recovery ? 1 : 0
+  alarm_name          = "${var.name}-auto-recover"
+  alarm_description   = "EC2 system-status-check failure — auto-recovers ${var.name} onto healthy hardware."
+  namespace           = "AWS/EC2"
+  metric_name         = "StatusCheckFailed_System"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  alarm_actions       = ["arn:aws:automate:${data.aws_region.current.region}:ec2:recover"]
+  dimensions = {
+    InstanceId = aws_instance.host.id
+  }
+  tags = { Name = "${var.name}-auto-recover" }
 }

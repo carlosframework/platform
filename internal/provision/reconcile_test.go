@@ -159,6 +159,9 @@ func TestReconcileMintsEveryShape(t *testing.T) {
 		{Schema: 1, Host: "svc.go.tito.io", Slug: "svc", App: "tito", Account: sqid,
 			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
 			Addr: "127.0.0.1:7000", Environment: "staging", CreatedAt: time.Now()},
+		{Schema: 1, Host: "ha.go.tito.io", Slug: "ha", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+			Addrs: []string{"127.0.0.1:7001", "127.0.0.1:7002"}, CreatedAt: time.Now()},
 	}
 	for _, rec := range recs {
 		if err := CreateRecord(ctx, s, rec); err != nil {
@@ -219,6 +222,21 @@ func TestReconcileMintsEveryShape(t *testing.T) {
 	}
 	if svc != wantSvc {
 		t.Errorf("service route = %+v, want %+v", svc, wantSvc)
+	}
+
+	// The routeFor -> reg.Upsert hand-off, pinned end-to-end through a real
+	// mint pass: a multi-addr record's Addrs (and its implied default
+	// Health) must reach the row Reconcile actually wrote, not just the
+	// value routeFor returns in isolation (TestRouteForCarriesAddrsAndHealth
+	// covers that half). This is the fix for the hazard Task 2 flagged —
+	// SetUpstreams was safe in isolation, but every mint-path Upsert would
+	// have blanked it, had routeFor not been taught to carry the columns.
+	ha := *mustGet(t, reg, "ha.go.tito.io")
+	if ha.Addrs != "127.0.0.1:7001,127.0.0.1:7002" {
+		t.Errorf("multi-addr record's Addrs did not reach the registry row: %q", ha.Addrs)
+	}
+	if ha.Health == "" {
+		t.Error("multi-addr record's default Health did not reach the registry row")
 	}
 }
 
@@ -569,6 +587,209 @@ func TestReconcileAbsentStatusNamedDoesNotStompOptIn(t *testing.T) {
 	}
 	if !mustGet(t, reg, "acme.go.tito.io").StatusNamed {
 		t.Error("an absent StatusNamed stamped its default over an operator's opt-in")
+	}
+}
+
+// haRecord is the multi-upstream fixture: a service route fronting two
+// processes, the shape the HA design (issue #152) added Addrs/Health for.
+func haRecord(sqid string) Record {
+	return Record{Schema: 1, Host: "ha.go.tito.io", Slug: "ha", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+		Addrs: []string{"127.0.0.1:7001", "127.0.0.1:7002"}, CreatedAt: time.Now()}
+}
+
+// TestReconcileConvergesUpstreams: a record whose upstream set (or probe
+// config) changes AFTER the route was minted converges onto the owned row
+// within one pass, exactly as Channel and Environment do.
+//
+// This is the drift Task 7's review found: registry.SetUpstreams existed with
+// no non-test caller and the owned-row branch compared Kind/Addr/Unit/Socket/
+// DBPath only, so a record that gained, lost or reordered an upstream kept
+// serving the set it was minted with forever — silently, since the drift log
+// never looked at those columns either. The console's PATCH door writes
+// exactly this record field, so without this converge that door would move
+// the bucket and nothing else.
+func TestReconcileConvergesUpstreams(t *testing.T) {
+	s, sqid := setup(t)
+	rec := haRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "ha.go.tito.io")
+	if before.Addrs != "127.0.0.1:7001,127.0.0.1:7002" {
+		t.Fatalf("minted Addrs = %q, want the pair", before.Addrs)
+	}
+
+	// One upstream replaced: the row must follow the record.
+	rec.Addrs = []string{"127.0.0.1:7001", "127.0.0.1:7003"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "ha.go.tito.io")
+	if after.Addrs != "127.0.0.1:7001,127.0.0.1:7003" {
+		t.Errorf("Addrs = %q, want the record's new set — the record moved and the row did not", after.Addrs)
+	}
+	after.Addrs = before.Addrs
+	if after != before {
+		t.Errorf("the upstream converge touched more than Addrs: before %+v after %+v", before, after)
+	}
+
+	// ORDER is shape-significant (shapeMismatch compares the joined column
+	// verbatim), so a reordered record is a converge, not a no-op.
+	rec.Addrs = []string{"127.0.0.1:7003", "127.0.0.1:7001"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "ha.go.tito.io").Addrs; got != "127.0.0.1:7003,127.0.0.1:7001" {
+		t.Errorf("Addrs = %q, want the record's order", got)
+	}
+
+	// The probe config converges through the same setter, and lands
+	// fully-defaulted — an un-defaulted interval_ms of 0 reaching the edge
+	// would be a tight-loop probe against a customer upstream.
+	rec.Health = &Health{Path: "/healthz"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var probe Health
+	if err := json.Unmarshal([]byte(mustGet(t, reg, "ha.go.tito.io").Health), &probe); err != nil {
+		t.Fatalf("row Health is not probe JSON: %v", err)
+	}
+	if probe.Path != "/healthz" || probe.IntervalMS != 2000 || probe.Status != 200 {
+		t.Errorf("converged probe = %+v, want /healthz with the platform defaults filled in", probe)
+	}
+
+	// A pass over an unchanged record writes nothing further: converge is
+	// idempotent, not a write every tick.
+	steady := *mustGet(t, reg, "ha.go.tito.io")
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if again := *mustGet(t, reg, "ha.go.tito.io"); again != steady {
+		t.Errorf("a second pass over an unchanged record moved the row: %+v -> %+v", steady, again)
+	}
+}
+
+// TestReconcileConvergesLegacyAddrToAddrs is the migration this whole feature
+// exists to make possible: a tenant that has been serving on ONE addr since
+// before Addrs existed (kass, keymail, the consoles) gains a second upstream
+// through the console's PATCH door, which rewrites the record from Addr to
+// Addrs. The row must end up agreeing with the record on ALL THREE upstream
+// columns.
+//
+// Found in review, 2026-08-12: converging addrs while leaving the row's addr
+// standing cost three separate things — the pass logged "record describes a
+// different route SHAPE ... carlos remove" every tick forever, the row could
+// never be re-adopted (shapeMismatch compares addr), and clearing the set
+// later would resurrect the decommissioned upstream through AddrList's fold.
+func TestReconcileConvergesLegacyAddrToAddrs(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "whole.go.tito.io", Slug: "whole", App: "tito", Account: sqid,
+		Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+		Addr: "127.0.0.1:9443", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "whole.go.tito.io"); got.Addr != "127.0.0.1:9443" || got.Addrs != "" {
+		t.Fatalf("legacy mint = addr %q addrs %q, want the single addr alone", got.Addr, got.Addrs)
+	}
+
+	// What the PATCH door writes: the set stated whole, the legacy spelling
+	// retired.
+	rec.Addr = ""
+	rec.Addrs = []string{"127.0.0.1:9443", "127.0.0.1:9444"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "whole.go.tito.io")
+	if after.Addr != "" {
+		t.Errorf("row Addr = %q after the migration, want it retired — AddrList would fold it back in", after.Addr)
+	}
+	if after.Addrs != "127.0.0.1:9443,127.0.0.1:9444" {
+		t.Errorf("row Addrs = %q, want the record's set", after.Addrs)
+	}
+	if after.Health == "" {
+		t.Error("a multi-upstream row converged without a probe — the edge cannot tell which upstream is dark")
+	}
+	if list := after.AddrList(); len(list) != 2 {
+		t.Errorf("AddrList = %v, want exactly the two upstreams (a stale addr folded back in is live traffic to a dead backend)", list)
+	}
+
+	// The row now IS the route the record describes: no drift, and adoptable
+	// (shapeMismatch is the adoption gate AND the drift test — the two failures
+	// the un-cleared addr caused, asserted at their source).
+	seed := seedJSON(&Manifest{Seed: []string{"seed"}}) // setup()'s manifest
+	if reason := shapeMismatch(after, routeFor(rec, cfg.DataDir, seed)); reason != "" {
+		t.Errorf("converged row still diverges from its record (%s) — the pass would log this every tick and refuse re-adoption", reason)
+	}
+
+	// Clearing the set on a route that no longer has a legacy addr to fall
+	// back on: the columns empty out together, and nothing resurrects.
+	rec.Addrs = nil
+	rec.Kind = "instance" // a service with no upstream is refused by ValidateShape
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cleared := *mustGet(t, reg, "whole.go.tito.io")
+	if cleared.Addr != "" || cleared.Addrs != "" || cleared.Health != "" {
+		t.Errorf("cleared row = addr %q addrs %q health %q, want all three empty", cleared.Addr, cleared.Addrs, cleared.Health)
+	}
+	if cleared.AddrList() != nil {
+		t.Errorf("AddrList = %v after clearing, want nil — a resurrected upstream is traffic to a decommissioned backend", cleared.AddrList())
+	}
+}
+
+// TestReconcileLeavesLegacySingleAddrUpstreamsAlone is the additivity guard
+// on the converge above: every record in a production bucket today is
+// single-Addr or socket-backed, carries no addrs and no probe, and must
+// converge to the same empty columns it has always had — never to a
+// one-element Addrs the fold-back (AddrsOrDefault) would produce.
+func TestReconcileLeavesLegacySingleAddrUpstreamsAlone(t *testing.T) {
+	s, sqid := setup(t)
+	for _, rec := range []Record{
+		acmeRecord(sqid), // socket-backed instance, no addr at all
+		{Schema: 1, Host: "whole.go.tito.io", Slug: "whole", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+			Addr: "127.0.0.1:9443", CreatedAt: time.Now()},
+	} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := map[string]registry.Route{}
+	for _, h := range []string{"acme.go.tito.io", "whole.go.tito.io"} {
+		before[h] = *mustGet(t, reg, h)
+		if before[h].Addrs != "" || before[h].Health != "" {
+			t.Fatalf("%s minted with upstream columns set: %+v", h, before[h])
+		}
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for h, want := range before {
+		if got := *mustGet(t, reg, h); got != want {
+			t.Errorf("%s moved on a converge pass: %+v -> %+v", h, want, got)
+		}
 	}
 }
 
@@ -1602,5 +1823,78 @@ func TestReconcileRefusesAdoptInstanceRouteForStaticRecord(t *testing.T) {
 	// Verify the route was not modified at all
 	if after != before {
 		t.Errorf("a mismatched route was modified: before %+v after %+v", before, after)
+	}
+}
+
+// TestRouteForCarriesAddrsAndHealth is Task 3's mint-side proof: a record
+// with an explicit multi-upstream Addrs set mints a route whose Addrs is the
+// comma-joined string and whose Health carries a fully-materialized default
+// probe (design §Part II). A legacy single-Addr record mints a
+// byte-identical route to before this field existed — routeFor only ever
+// reads the record's EXPLICIT Addrs, never AddrsOrDefault's Addr-folding.
+func TestRouteForCarriesAddrsAndHealth(t *testing.T) {
+	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
+		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
+	rt := routeFor(rec, "/data", "seed")
+	if rt.Addrs != "10.0.0.1:3000,10.0.0.2:3000" {
+		t.Fatalf("Addrs = %q", rt.Addrs)
+	}
+	if rt.Health == "" {
+		t.Fatal("multi-addr record must mint default health JSON")
+	}
+	var h Health
+	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil || h.Path != "/" || h.FailAfter != 3 {
+		t.Fatalf("health JSON = %q (%v)", rt.Health, err)
+	}
+	// Legacy single-addr record: byte-identical route to before this change.
+	old := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable", Kind: "service", Addr: "10.0.0.9:3000"}
+	ort := routeFor(old, "/data", "seed")
+	if ort.Addrs != "" || ort.Health != "" || ort.Addr != "10.0.0.9:3000" {
+		t.Fatalf("legacy record's route changed shape: %+v", ort)
+	}
+}
+
+// TestRouteForMaterializesPartialHealthDefaults is the controller amendment
+// from Task 1's review: a record with EXPLICIT-but-partial probe config
+// (only Path set here) must still mint a route whose Health JSON carries the
+// platform's fully-materialized defaults for every field the record left at
+// zero. An un-defaulted interval_ms of 0 reaching the edge would mean a
+// tight-loop probe against a customer upstream.
+func TestRouteForMaterializesPartialHealthDefaults(t *testing.T) {
+	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
+		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"},
+		Health: &Health{Path: "/healthz"}}
+	rt := routeFor(rec, "/data", "seed")
+	var h Health
+	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil {
+		t.Fatalf("health JSON = %q (%v)", rt.Health, err)
+	}
+	if h.Path != "/healthz" {
+		t.Fatalf("explicit Path lost: %+v", h)
+	}
+	if h.IntervalMS != 2000 {
+		t.Fatalf("partial probe config minted an un-defaulted interval: %+v", h)
+	}
+	if h.FailAfter != 3 {
+		t.Fatalf("partial probe config minted an un-defaulted fail_after: %+v", h)
+	}
+}
+
+// TestShapeMismatchComparesAddrsAndHealth is Task 3's adopt-side proof:
+// shapeMismatch must refuse to adopt a hand-added route whose Addrs or
+// Health disagree with what the record describes, the same guard it already
+// applies to the legacy Addr column.
+func TestShapeMismatchComparesAddrsAndHealth(t *testing.T) {
+	a := registry.Route{Kind: "service", Addrs: "x:1,y:2"}
+	b := registry.Route{Kind: "service", Addrs: "x:1,z:3"}
+	if shapeMismatch(a, b) == "" {
+		t.Fatal("differing addrs adopted silently")
+	}
+	c := registry.Route{Kind: "service", Addrs: "x:1,y:2", Health: `{"path":"/up"}`}
+	if shapeMismatch(a, c) == "" {
+		t.Fatal("differing health adopted silently")
+	}
+	if shapeMismatch(a, registry.Route{Kind: "service", Addrs: "x:1,y:2"}) != "" {
+		t.Fatal("equal shapes must match")
 	}
 }
