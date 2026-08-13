@@ -50,6 +50,15 @@ type apiSession struct {
 	// once for the seal key, once for the write; two chooser prompts there
 	// once sealed a value with one account's key and wrote it to another).
 	defAcct *apiAcct
+	// The memberships response, fetched at most once (listAccounts):
+	// account resolution reads the accounts, app resolution reads each
+	// account's apps — same wire bytes, one request.
+	accts          []apiAccountEntry
+	acctsSupported bool
+	acctsFetched   bool
+	// defApp memoizes defaultApp's answer, defAcct's rule for the sibling
+	// flag: one resolution — and at most one chooser — per invocation.
+	defApp string
 }
 
 // resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
@@ -383,11 +392,17 @@ func apiPath(a apiAcct, app, tail string) string {
 // a real answer (401 expired token, 500) and surfaces via apiErrorFromBody
 // — never swallowed into a fallback.
 func (s *apiSession) listAccounts(ctx context.Context) (accts []apiAccountEntry, supported bool, err error) {
+	// Memoized: account resolution and app resolution both read this, and
+	// one invocation makes at most one fetch, however many of them run.
+	if s.acctsFetched {
+		return s.accts, s.acctsSupported, nil
+	}
 	status, body, err := s.getJSON(ctx, "/api/cli/apps")
 	if err != nil {
 		return nil, false, err
 	}
 	if status == http.StatusNotFound {
+		s.accts, s.acctsSupported, s.acctsFetched = nil, false, true
 		return nil, false, nil
 	}
 	if status != http.StatusOK {
@@ -399,6 +414,7 @@ func (s *apiSession) listAccounts(ctx context.Context) (accts []apiAccountEntry,
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, false, fmt.Errorf("unreadable accounts response from %s: %w", s.console, err)
 	}
+	s.accts, s.acctsSupported, s.acctsFetched = out.Accounts, true, true
 	return out.Accounts, true, nil
 }
 
@@ -488,6 +504,130 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 		}
 	}
 	return apiAcct{Seg: picked.Sqid, Exact: true}, nil
+}
+
+// noAppsError is defaultApp's "this account owns nothing yet" refusal —
+// typed so zero-arg deploy can turn it into the create-an-app offer while
+// every other verb just prints it.
+type noAppsError struct{ Account string }
+
+func (e *noAppsError) Error() string {
+	return fmt.Sprintf("account %s has no apps — create one with: carlos apps create -app <name>", e.Account)
+}
+
+// defaultApp answers an omitted -app (2026-08-13 project-defaults spec):
+// the config default when its file's console pairs with this session,
+// else the resolved account's one app, else the chooser (terminal) or the
+// naming refusal (script). "" with a nil error means this console cannot
+// answer (pre-listing console, or an account the memberships response
+// does not name) — the caller falls back to its own usage error, exactly
+// the pre-spec behavior. offerSave=false lets zero-arg deploy fold the
+// answer into its one combined save instead of prompting twice.
+func (s *apiSession) defaultApp(ctx context.Context, acct apiAcct, offerSave bool) (string, error) {
+	if s.defApp != "" {
+		return s.defApp, nil
+	}
+	name, src, fileConsole, err := configApp()
+	if err != nil {
+		return "", err
+	}
+	if name != "" && fileConsole == s.console {
+		mutedf(stdout, "app: %s (the default from %s)", name, src)
+		s.defApp = name
+		return name, nil
+	}
+	accts, supported, err := s.listAccounts(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !supported {
+		return "", nil
+	}
+	var entry *apiAccountEntry
+	for i := range accts {
+		if accts[i].Sqid == acct.Seg || accts[i].Name == acct.Seg {
+			entry = &accts[i]
+			break
+		}
+	}
+	if entry == nil {
+		// An explicit -account this token's memberships don't name: the
+		// verb's own request will answer that (the membership 404) — app
+		// resolution has nothing to add.
+		return "", nil
+	}
+	switch len(entry.Apps) {
+	case 0:
+		return "", &noAppsError{Account: entry.Name}
+	case 1:
+		mutedf(stdout, "app: %s", entry.Apps[0])
+		s.defApp = entry.Apps[0]
+		return entry.Apps[0], nil
+	}
+	if !interactiveTerminal() {
+		return "", severalAppsErr(entry.Name, entry.Apps)
+	}
+	picked, err := chooseOne(chooserIn, stdout,
+		fmt.Sprintf("account %s has several apps:", entry.Name), "app",
+		entry.Apps, severalAppsErr(entry.Name, entry.Apps))
+	if err != nil {
+		return "", err
+	}
+	s.defApp = picked
+	if offerSave {
+		offerSaveProjectDefaults(s.console, entry.Name, map[string]any{"app": picked},
+			fmt.Sprintf("save %s as this project's default app", picked))
+	}
+	return picked, nil
+}
+
+// offerSaveProjectDefaults is the one save prompt every resolution path
+// shares: console and account always land with whatever extra keys the
+// caller resolved (the file is read as pairs, and a default without its
+// console would silently stop applying). Skipped from $HOME (the
+// "project" file would be the global config) and never fatal — the
+// answers are already in hand, and bookkeeping must not kill the verb.
+func offerSaveProjectDefaults(console, account string, extra map[string]any, question string) {
+	dest := filepath.Join(".carlos", "config")
+	if abs, err := filepath.Abs(dest); err == nil {
+		if gp, gerr := globalConfigPath(); gerr == nil && abs == gp {
+			return
+		}
+	}
+	if !promptYes(stdout, question+" ("+dest+")? [y/N] ") {
+		return
+	}
+	set := map[string]any{"console": console}
+	if account != "" {
+		set["account"] = account
+	}
+	for k, v := range extra {
+		set[k] = v
+	}
+	if err := writeConfigKeys(dest, set, 0o755); err != nil {
+		warnf(stdout, "not saved (%s): %v", dest, err)
+	} else {
+		mutedf(stdout, "saved: project defaults in %s", dest)
+	}
+}
+
+// resolvedApp is defaultApp's verb-facing wrapper, resolvedAccount's rule
+// for the sibling flag: explicit -app travels verbatim; an empty one
+// resolves or dies on the verb's own usage message when this console
+// cannot answer. Fatal for the same reason resolvedAccount is — every
+// caller's next line is the request itself.
+func resolvedApp(sess *apiSession, acct apiAcct, app, usage string) string {
+	if app != "" {
+		return app
+	}
+	r, err := sess.defaultApp(context.Background(), acct, true)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if r == "" {
+		log.Fatal(usage)
+	}
+	return r
 }
 
 // resolvedAccount is apiAccount plus the omitted-flag default: the seam

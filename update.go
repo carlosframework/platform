@@ -172,28 +172,8 @@ func maybeUpdateHint(cmd string) {
 // nearest .carlos/config with an update_check key, else the global. Only
 // the literal "off" disables.
 func configUpdateCheckOff() (bool, error) {
-	if dir, werr := os.Getwd(); werr == nil {
-		for {
-			cfg, err := loadConfig(filepath.Join(dir, ".carlos", "config"))
-			if err != nil {
-				return false, err
-			}
-			if cfg.UpdateCheck != "" {
-				return cfg.UpdateCheck == "off", nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	path, perr := globalConfigPath()
-	if perr != nil {
-		return false, nil
-	}
-	cfg, err := loadConfig(path)
-	if err != nil {
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.UpdateCheck != "" })
+	if err != nil || src == "" {
 		return false, err
 	}
 	return cfg.UpdateCheck == "off", nil
