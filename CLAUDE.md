@@ -47,6 +47,26 @@ commands.** The command alone must complete the job — no follow-up SSM
 session, AWS console visit, or on-box verb may be required for it to
 deliver or verify its result.
 
+## Every change lands through a PR (Paul's rule, 2026-08-10)
+
+**Nothing merges to `main` without a pull request.** No local merge to
+`main`, no direct commit to `main`, no fast-forward "it's only a docs
+change" — every change, however small, goes up as a branch and lands
+through a PR. That includes doc-only edits, one-line fixes, and revert
+commits.
+
+Agents: this rule is on you as much as on people. When work is complete,
+push the branch and open the PR; never offer merging to `main` as an
+option, and never take it if offered. Merging the PR is a human's action.
+
+The reason is timing, not ceremony. `.github/workflows/ci.yml` triggers on
+`pull_request` *and* on `push` to `main`, so a locally merged change does
+still meet the gate — but only **after** it is on `main`, where a red run
+is an incident to clean up rather than a merge that simply doesn't happen.
+The PR is the one place the gate runs against the merge result while the
+change can still be turned away, and the one place the branch's diff is
+read as a single piece rather than commit by commit.
+
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean,
@@ -75,6 +95,21 @@ deliver or verify its result.
 - **Adoption swaps a symlink; it does not restart processes.** Order is:
   promote → adopt → restart. Long-running units (console, keymail relay) need
   the restart; hibernating tenants pick it up on wake.
+- **A route's Channel and Environment belong to its instance record** once the
+  route is `Provisioned` (main, 2026-08-10). The provisioning reconciler
+  converges both from `apps/<sqid>/<app>/instances/<host>.json` on every pass,
+  so a `carlos route -channel` on the box lands and is reverted within seconds
+  of the next serial bump — `carlos route` refuses both axes on such a row and
+  names the record. Reconcile also ADOPTS an existing route whose shape matches
+  an appearing record, which is how the fleet gets backfilled with no box
+  commands. Adoption stamps `Provisioned`, and `Provisioned` is the one
+  condition that GRANTS the removal phase authority over a row (the loop also
+  gates on region/pool scope and on the record being gone) — so adoption is an
+  authority transfer,
+  and the shape match is what stands between a backfill and a retired
+  production route. It refuses any row carrying a column the record cannot
+  express (`Backing`, `Tunnel`, `Caps`) or owned by another pass (`Platform`,
+  `Canary`).
 - **Console security gates are ordered**: session → CSRF → owner (byte-identical
   404) → `requireFreshAuth` LAST. A non-member must never get a redirect that
   confirms an account exists.

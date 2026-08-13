@@ -277,6 +277,11 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/logs", s.handleAPILogs)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
+	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
+	// record — its addr set and its probe — that change while the instance
+	// keeps serving. Same {host} wildcard, same gate, same byte-identical
+	// 404 as its GET and DELETE siblings.
+	s.mux.HandleFunc("PATCH /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceUpdate)
 	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instance-token", s.handleAPIInstanceToken)
 	// The extra-hostname API (apidomains.go, issue #151) — the only door onto

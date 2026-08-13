@@ -89,6 +89,22 @@ const (
 // the identical private home: Box.Metrics.
 var dryRunRouteVersionNeedles = []string{dryRunRouteVersionHost, dryRunRouteVersionVersion}
 
+// dryRunUpstreamHost and dryRunUpstreamAddr are the multi-upstream plan's own
+// needle pair (Task 6) for Box.Metrics.Upstreams — the probe table, which is
+// the most identifying thing this block carries: a route hostname as the KEY
+// and a real backend address inside the value. Distinct strings again from
+// every other needle set here (an address shape no other fixture uses, so a
+// digit collision with dryRunMetricsNeedles' 4242s is impossible), and scoped
+// the same way for the same reason: REQUIRED in status/boxes/*.json, so the
+// self-check can't pass by never populating the field, and BANNED everywhere
+// else DryRun publishes.
+const (
+	dryRunUpstreamHost = "upstream-secret.internal"
+	dryRunUpstreamAddr = "10.77.77.7:7717"
+)
+
+var dryRunUpstreamNeedles = []string{dryRunUpstreamHost, dryRunUpstreamAddr}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -170,6 +186,15 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 		DiskFreeBytes: &diskFree,
 		Release:       "dryrun4242sha",
 		Tunnel:        "reconnecting",
+		// The probe table, keyed by a route host and carrying a backend
+		// address — see dryRunUpstreamNeedles. One up and one down upstream,
+		// so the down one's reason string is exercised too.
+		Upstreams: map[string][]UpstreamState{
+			dryRunUpstreamHost: {
+				{Addr: dryRunUpstreamAddr, Up: true, Since: time.Now().Add(-time.Hour)},
+				{Addr: "10.77.77.8:7717", Up: false, Since: time.Now().Add(-time.Minute), Fails: 3, LastError: "dial: connection refused"},
+			},
+		},
 	}
 	return routes, probes
 }
@@ -279,6 +304,9 @@ func DryRun(dir string, out io.Writer) error {
 	// status/boxes/ object carrying the route_versions fixture, so this
 	// self-check can't pass by simply never exercising RouteVersions.
 	routeVersionKeySeen := false
+	// upstreamKeySeen is the same positive half for the probe table
+	// (dryRunUpstreamNeedles) — Box.Metrics.Upstreams, Task 6.
+	upstreamKeySeen := false
 
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
@@ -324,6 +352,20 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked a route_versions fixture %v — RouteVersions must never reach the public feed", key, leaks)
 		}
 
+		// dryRunUpstreamNeedles: the third scope split, on the same pattern.
+		// Upstreams is Box.Metrics's other hostname-keyed field and the only
+		// one carrying backend ADDRESSES, so status/boxes/*.json is its one
+		// privileged home and fleet.json/index.html must never show either
+		// half of the pair.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunUpstreamNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected upstreams fixtures %v, found none — Upstreams not attached?", key, dryRunUpstreamNeedles)
+			}
+			upstreamKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunUpstreamNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked an upstreams fixture %v — Upstreams must never reach the public feed", key, leaks)
+		}
+
 		// Page assets (index.html, status.css) aren't JSON and simply fail
 		// to decode here — silently skipped, since the band-digit check
 		// only means anything for objects that actually carry Load/Capacity
@@ -341,6 +383,9 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !routeVersionKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — route_versions scope check never ran")
+	}
+	if !upstreamKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — upstreams scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

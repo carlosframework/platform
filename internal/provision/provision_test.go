@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -11,6 +12,71 @@ import (
 
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// A schema-1 record exactly as the flagship and tito buckets hold it today:
+// none of the shape fields exist. Every one must default to what reconcile
+// hardcoded before they were introduced — a non-nil Hibernate here, or a
+// Kind that does not fall back to "instance", rewrites the fleet on the
+// first pass after deploy. This is the additive wire-shape rule stated as a
+// test; do not relax it.
+func TestRecordWireShapeIsAdditive(t *testing.T) {
+	const legacy = `{"schema":1,"host":"acme.go.tito.io","slug":"acme","app":"tito",` +
+		`"account":"bab","pool":"tito","region":"ie","channel":"stable",` +
+		`"created_at":"2026-08-04T09:00:00Z"}`
+	var rec Record
+	if err := json.Unmarshal([]byte(legacy), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Kind != "" {
+		t.Errorf("Kind = %q, want empty", rec.Kind)
+	}
+	if rec.Addr != "" {
+		t.Errorf("Addr = %q, want empty", rec.Addr)
+	}
+	if rec.Unit != "" {
+		t.Errorf("Unit = %q, want empty", rec.Unit)
+	}
+	if rec.Environment != "" {
+		t.Errorf("Environment = %q, want empty", rec.Environment)
+	}
+	if rec.StatusNamed != nil {
+		t.Errorf("StatusNamed = %v, want nil — absent and false are different facts here too", rec.StatusNamed)
+	}
+	if rec.StatusNamedOrDefault() {
+		t.Error("StatusNamedOrDefault() = true, want false — reconcile minted StatusNamed:false for these")
+	}
+	if rec.Hibernate != nil {
+		t.Errorf("Hibernate = %v, want nil — absent and false are different facts here", rec.Hibernate)
+	}
+	if got := rec.KindOrDefault(); got != "instance" {
+		t.Errorf("KindOrDefault() = %q, want instance", got)
+	}
+	if !rec.DerivesPaths() {
+		t.Error("DerivesPaths() = false, want true — a legacy record is a socket-backed instance")
+	}
+	if !rec.HibernateOrDefault() {
+		t.Error("HibernateOrDefault() = false, want true — reconcile mints Hibernate:true for these today")
+	}
+}
+
+// The console rewrites records (plan 2's PUT). A rewrite must not sprout
+// keys the reader before it did not know, so every added field is
+// omitempty and a record carrying none of them marshals to exactly what it
+// marshalled to before.
+func TestRecordMarshalOmitsAbsentShapeFields(t *testing.T) {
+	body, err := json.Marshal(Record{
+		Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
+		Account: "bab", Pool: "tito", Region: "ie", Channel: "stable",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"kind", "addr", "unit", "hibernate", "environment", "status_named"} {
+		if strings.Contains(string(body), `"`+key+`"`) {
+			t.Errorf("marshalled record carries %q when it was never set: %s", key, body)
+		}
+	}
+}
 
 func TestValidHost(t *testing.T) {
 	cases := []struct {
@@ -190,6 +256,59 @@ func TestSetRecordRegion(t *testing.T) {
 
 	if err := SetRecordRegion(ctx, s, "bad", "tito", "missing.go.tito.io", "fleet/pi"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("SetRecordRegion on a missing record: err = %v, want os.ErrNotExist", err)
+	}
+}
+
+// TestUpdateRecordGuardedByETag: the write-back half of the console's PATCH
+// door. Unlike CreateRecord (create-only, a lost race is a permanent 409)
+// and unlike SetRecordRegion (an internal read-modify-write that retries
+// once), this write is guarded by the etag the CALLER read the record under
+// and a lost race SURFACES — the member's request read a record, decided
+// what the new upstream set should be from it, and a silent retry would
+// re-apply that decision on top of a body it never saw.
+func TestUpdateRecordGuardedByETag(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{
+		Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito", Account: "bad",
+		Kind: "service", Addr: "127.0.0.1:7000", Channel: "stable",
+		CreatedAt: time.Now().UTC(), CreatedBy: "alice",
+	}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatalf("CreateRecord: %v", err)
+	}
+
+	got, etag, err := GetRecordETag(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatalf("GetRecordETag: %v", err)
+	}
+	if etag == "" {
+		t.Fatal("GetRecordETag returned no etag — a guarded write-back has nothing to guard on")
+	}
+	if got.Addr != "127.0.0.1:7000" {
+		t.Fatalf("GetRecordETag body = %+v", got)
+	}
+
+	got.Addr = ""
+	got.Addrs = []string{"127.0.0.1:7001", "127.0.0.1:7002"}
+	if err := UpdateRecord(ctx, s, *got, etag); err != nil {
+		t.Fatalf("UpdateRecord: %v", err)
+	}
+	after, err := GetRecord(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Addrs) != 2 || after.Addrs[0] != "127.0.0.1:7001" || after.Addrs[1] != "127.0.0.1:7002" {
+		t.Fatalf("Addrs = %v, want the pair in order", after.Addrs)
+	}
+	if after.CreatedBy != rec.CreatedBy || !after.CreatedAt.Equal(rec.CreatedAt) || after.Channel != rec.Channel {
+		t.Fatalf("UpdateRecord touched the record's identity/provenance: %+v", after)
+	}
+
+	// The same (now stale) etag again is a lost race, surfaced — never a
+	// silent overwrite of whatever landed in between.
+	if err := UpdateRecord(ctx, s, *got, etag); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("UpdateRecord with a stale etag = %v, want release.ErrCASConflict", err)
 	}
 }
 
@@ -421,5 +540,293 @@ func TestPutManifestIfMatch(t *testing.T) {
 	final, err := GetManifest(ctx, s, "bad", "tito")
 	if err != nil || final.Channel != "beta" {
 		t.Fatalf("manifest after stale write = %+v %v, want the guarded update's beta", final, err)
+	}
+}
+
+func TestValidKind(t *testing.T) {
+	for _, k := range []string{"", "instance", "service", "static"} {
+		if !ValidKind(k) {
+			t.Errorf("ValidKind(%q) = false, want true", k)
+		}
+	}
+	// "status" is the platform's own status-page class, not an app's.
+	for _, k := range []string{"status", "Instance", "unti", "instance "} {
+		if ValidKind(k) {
+			t.Errorf("ValidKind(%q) = true, want false", k)
+		}
+	}
+}
+
+func TestValidateShape(t *testing.T) {
+	yes := true
+	base := Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
+		Account: "bab", Channel: "stable"}
+	with := func(f func(*Record)) Record {
+		r := base
+		f(&r)
+		return r
+	}
+	ok := []struct {
+		name string
+		rec  Record
+	}{
+		{"legacy instance", base},
+		{"addr tenant", with(func(r *Record) { r.Addr = "127.0.0.1:8090" })},
+		{"unit-owned tenant", with(func(r *Record) { r.Addr = "127.0.0.1:8090"; r.Unit = "console.service" })},
+		{"service with addr", with(func(r *Record) { r.Kind = "service"; r.Addr = "127.0.0.1:8090" })},
+		{"static", with(func(r *Record) { r.Kind = "static" })},
+		{"explicitly non-hibernating instance", with(func(r *Record) { r.Hibernate = new(bool) })},
+	}
+	for _, c := range ok {
+		if err := ValidateShape(c.rec); err != nil {
+			t.Errorf("%s: ValidateShape = %v, want nil", c.name, err)
+		}
+	}
+	bad := []struct {
+		name string
+		rec  Record
+	}{
+		{"bogus kind", with(func(r *Record) { r.Kind = "unti" })},
+		{"status kind", with(func(r *Record) { r.Kind = "status" })},
+		{"addr without port", with(func(r *Record) { r.Addr = "127.0.0.1" })},
+		{"addr with garbage port", with(func(r *Record) { r.Addr = "127.0.0.1:abc" })},
+		{"unit typo", with(func(r *Record) { r.Unit = "console" })},
+		{"bad environment name", with(func(r *Record) { r.Environment = "Demo" })},
+		{"service with no addr", with(func(r *Record) { r.Kind = "service" })},
+		{"static with addr", with(func(r *Record) { r.Kind = "static"; r.Addr = "127.0.0.1:8090" })},
+		{"static with unit", with(func(r *Record) { r.Kind = "static"; r.Unit = "console.service" })},
+		{"static hibernating", with(func(r *Record) { r.Kind = "static"; r.Hibernate = &yes })},
+		// The same wedge from the other side: edge's activator gate is
+		// `Kind == "instance" && Hibernate`, which Addr does not exclude, so
+		// this route would be armed for a wake it has no socket for.
+		{"addr hibernating", with(func(r *Record) { r.Addr = "127.0.0.1:8090"; r.Hibernate = &yes })},
+		{"addr service hibernating", with(func(r *Record) {
+			r.Kind = "service"
+			r.Addr = "127.0.0.1:8090"
+			r.Hibernate = &yes
+		})},
+	}
+	for _, c := range bad {
+		if err := ValidateShape(c.rec); err == nil {
+			t.Errorf("%s: ValidateShape = nil, want a refusal", c.name)
+		}
+	}
+}
+
+// Design §3.2: the suffix pin stays exactly where the traversal danger is,
+// and nowhere else.
+func TestValidRecordHostFollowsPathDerivation(t *testing.T) {
+	socketBacked := Record{Host: "acme.go.tito.io"}
+	if !ValidRecordHost(socketBacked, "go.tito.io") {
+		t.Error("a socket-backed instance under its own domain was refused")
+	}
+	offDomain := Record{Host: "carloku.com"}
+	if ValidRecordHost(offDomain, "go.tito.io") {
+		t.Error("a socket-backed instance escaped its domain suffix — that is the traversal rail")
+	}
+	static := Record{Host: "carloku.com", Kind: "static"}
+	if !ValidRecordHost(static, "go.tito.io") {
+		t.Error("a static apex was refused; it derives no path and needs shape validation only")
+	}
+	addrBacked := Record{Host: "console.platform.tito.io", Addr: "127.0.0.1:8090"}
+	if !ValidRecordHost(addrBacked, "go.tito.io") {
+		t.Error("an addr-backed tenant off-domain was refused; it derives no path")
+	}
+	hostile := Record{Host: "../../etc/passwd", Kind: "static"}
+	if ValidRecordHost(hostile, "go.tito.io") {
+		t.Error("a hostile host passed the shape check")
+	}
+}
+
+func TestAddrsOrDefaultFoldsLegacyAddr(t *testing.T) {
+	one := Record{Addr: "10.0.0.1:3000"}
+	if got := one.AddrsOrDefault(); len(got) != 1 || got[0] != "10.0.0.1:3000" {
+		t.Fatalf("legacy fold = %v", got)
+	}
+	many := Record{Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
+	if got := many.AddrsOrDefault(); len(got) != 2 {
+		t.Fatalf("addrs = %v", got)
+	}
+	if got := (Record{}).AddrsOrDefault(); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+}
+
+func TestHealthDefaults(t *testing.T) {
+	h := Health{}.WithDefaults()
+	if h.Path != "/" || h.Status != 200 || h.IntervalMS != 2000 || h.FailAfter != 3 || h.RiseAfter != 2 {
+		t.Fatalf("defaults = %+v", h)
+	}
+	// Multi-addr with no explicit health implies default probing.
+	if (Record{Addrs: []string{"a:1", "b:1"}}).HealthOrDefault() == nil {
+		t.Fatal("multi-addr record must default to probed")
+	}
+	// Single legacy addr with no health stays unprobed (today's behavior).
+	if (Record{Addr: "a:1"}).HealthOrDefault() != nil {
+		t.Fatal("legacy single-addr record must stay unprobed")
+	}
+}
+
+func TestValidateShapeMultiAddr(t *testing.T) {
+	base := Record{Host: "x", Kind: "service"}
+	ok := base
+	ok.Addrs = []string{"10.0.0.1:3000", "10.0.0.2:3000"}
+	if err := ValidateShape(ok); err != nil {
+		t.Fatalf("valid multi-addr rejected: %v", err)
+	}
+	bad := base
+	bad.Addrs = []string{"10.0.0.1:3000", "not-an-addr"}
+	if err := ValidateShape(bad); err == nil {
+		t.Fatal("bad element accepted")
+	}
+	both := base
+	both.Addr, both.Addrs = "10.0.0.1:3000", []string{"10.0.0.2:3000"}
+	if err := ValidateShape(both); err == nil {
+		t.Fatal("addr AND addrs together must be rejected — one shape per record")
+	}
+	hib := true
+	sleepy := base
+	sleepy.Addrs, sleepy.Hibernate = []string{"10.0.0.1:3000"}, &hib
+	if err := ValidateShape(sleepy); err == nil {
+		t.Fatal("addrs with hibernate must be rejected (wake-safety invariant)")
+	}
+	dup := base
+	dup.Addrs = []string{"10.0.0.1:3000", "10.0.0.1:3000"}
+	if err := ValidateShape(dup); err == nil {
+		t.Fatal("duplicate upstream must be rejected")
+	}
+}
+
+// TestValidateShapeRefusesLinkLocalUpstream (ruling 2026-08-12): an upstream
+// is an address the EDGE connects to on a caller's behalf, so 169.254.0.0/16
+// — the cloud instance metadata service and its neighbours — is refused at
+// the same door the port range is, in both the legacy Addr and the Addrs
+// spelling.
+//
+// The rail is deliberately MINIMAL: loopback and RFC1918 stay allowed,
+// because that is where every legitimate addr-backed route on the fleet
+// points today (127.0.0.1:8090 consoles, private-subnet tenants). Widening it
+// is a separate ruling, not a tidy-up.
+func TestValidateShapeRefusesLinkLocalUpstream(t *testing.T) {
+	for _, addr := range []string{"169.254.169.254:80", "169.254.0.1:8080"} {
+		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err == nil {
+			t.Errorf("legacy addr %s accepted, want it refused as link-local", addr)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("refusal for %s = %v, want it to say link-local", addr, err)
+		}
+		if err := ValidateShape(Record{Host: "x", Kind: "service",
+			Addrs: []string{"10.0.0.1:3000", addr}}); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as link-local", addr)
+		}
+	}
+	// The allowed neighbours, stated so a later widening has to break a test
+	// rather than slip through: these are live production shapes.
+	for _, addr := range []string{"127.0.0.1:8090", "10.0.0.1:3000", "192.168.1.5:8080", "172.16.0.9:443",
+		"169.254.169.254.example.com:80", "backend.internal:8080"} {
+		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err != nil {
+			t.Errorf("addr %s refused (%v), want it allowed — this rail is metadata-service only", addr, err)
+		}
+	}
+}
+
+// TestAddrsElementsMustBeIPLiterals closes the hole the link-local rail had
+// while it only ran on a parsed IP: a NAME skipped the check entirely, so
+// "md.attacker.example:80" resolving to the metadata service walked through
+// the door the rail exists to guard. The new Addrs set therefore takes IP
+// literals only — the platform dials these addresses itself, and a name is
+// free to resolve somewhere else after the door said yes.
+//
+// The rule is scoped to Addrs BY DESIGN (wire-compat): no record in any
+// bucket carries Addrs yet, while legacy Addr records naming a hostname do
+// exist, and those must keep validating. That asymmetry is pinned below.
+func TestAddrsElementsMustBeIPLiterals(t *testing.T) {
+	svc := func(addrs ...string) Record {
+		return Record{Host: "x", Kind: "service", Addrs: addrs}
+	}
+	for _, addr := range []string{"md.attacker.example:80", "backend.internal:8080", "localhost:8090"} {
+		if err := ValidateShape(svc("10.0.0.1:3000", addr)); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as a name", addr)
+		} else if !strings.Contains(err.Error(), "names a host") {
+			t.Errorf("refusal for %s = %v, want it to say the element names a host", addr, err)
+		}
+	}
+	// Link-local in the OTHER family: the same SSRF, IPv6 clothes. v4
+	// link-local is covered by TestValidateShapeRefusesLinkLocalUpstream.
+	for _, addr := range []string{"[fe80::1]:80", "[fe80::a00:27ff:fe4e:66a1]:8080", "[ff02::1]:80"} {
+		if err := ValidateShape(svc(addr)); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as link-local", addr)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("refusal for %s = %v, want it to say link-local", addr, err)
+		}
+	}
+	// Loopback and RFC1918 literals stay allowed in the Addrs spelling too —
+	// the rail closed the name hole, it did not narrow what an upstream may be.
+	for _, addr := range []string{"127.0.0.1:8090", "10.0.0.1:3000", "192.168.1.5:8080", "172.16.0.9:443", "[::1]:8090"} {
+		if err := ValidateShape(svc(addr)); err != nil {
+			t.Errorf("addrs element %s refused (%v), want it allowed", addr, err)
+		}
+	}
+	// The wire-compat half, stated explicitly: a legacy single Addr naming a
+	// hostname keeps validating. Records like this are in production buckets;
+	// tightening this line stops them materializing.
+	if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: "backend.internal:8080"}); err != nil {
+		t.Errorf("legacy addr with a hostname refused (%v) — records in live buckets carry that shape", err)
+	}
+}
+
+// TestValidateShapeCapsUpstreams: the prober walks a host's upstreams
+// sequentially per tick and the design is sized for a handful of backends per
+// route, so the set has an upper bound at the door.
+func TestValidateShapeCapsUpstreams(t *testing.T) {
+	addrs := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("10.0.%d.%d:3000", i/250, i%250+1)
+		}
+		return out
+	}
+	if err := ValidateShape(Record{Host: "x", Kind: "service", Addrs: addrs(MaxUpstreams)}); err != nil {
+		t.Errorf("%d upstreams refused (%v), want the cap itself allowed", MaxUpstreams, err)
+	}
+	err := ValidateShape(Record{Host: "x", Kind: "service", Addrs: addrs(MaxUpstreams + 1)})
+	if err == nil {
+		t.Fatalf("%d upstreams accepted, want a refusal", MaxUpstreams+1)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprint(MaxUpstreams)) {
+		t.Errorf("refusal = %v, want it to name the limit (%d)", err, MaxUpstreams)
+	}
+}
+
+func TestLegacyRecordStillParses(t *testing.T) {
+	// A record written before addrs/health existed — byte-for-byte old wire shape.
+	raw := []byte(`{"schema":1,"host":"a.example.com","slug":"a","app":"web","account":"bab","channel":"stable","created_at":"2026-08-01T00:00:00Z","kind":"service","addr":"10.0.0.1:3000"}`)
+	var rec Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Addrs != nil || rec.Health != nil {
+		t.Fatalf("legacy record grew fields: %+v", rec)
+	}
+	if got := rec.AddrsOrDefault(); len(got) != 1 || got[0] != "10.0.0.1:3000" {
+		t.Fatalf("legacy fold = %v", got)
+	}
+}
+
+// TestHealthWireTagIsProbeNotHealth pins Record.Health's wire key to
+// "probe": the console's instance-list API already ships "health" for a
+// computed one-word status string (instanceListRecord.Health, parsed by a
+// deployed CLI), so this field must never collide with it. A well-meaning
+// rename back to "health" would silently break that shipped surface.
+func TestHealthWireTagIsProbeNotHealth(t *testing.T) {
+	rec := Record{Host: "x", App: "web", Account: "bab", Channel: "stable", Health: &Health{Path: "/up"}}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"probe":`) {
+		t.Fatalf("marshal dropped the probe key: %s", b)
+	}
+	if strings.Contains(string(b), `"health":`) {
+		t.Fatalf("marshal used the collided health key: %s", b)
 	}
 }

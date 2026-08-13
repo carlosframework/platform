@@ -191,12 +191,45 @@ func runAdd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := r.Upsert(registry.Route{
+	route := registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
 		App: *app, Account: account,
 		Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
 		Unit: *unit, DBPath: *dbPath, Status: "ready",
-	}); err != nil {
+	}
+	if existing != nil {
+		// Carried forward from Task 3's review (registry.go's Upsert doc names
+		// this exact gap at cli.go:194-198): this verb has no flags for a
+		// multi-upstream set or its probe, so it must not be the thing that
+		// blanks one — Upsert's addrs/health columns are plain overwrites, and
+		// a Route literal built above with no Addrs/Health always overwrites
+		// with "". Preserving what this box-local verb doesn't manage mirrors
+		// Upsert's own CASE-preserved columns (environment, caps, tunnel, ...):
+		// an absent flag keeps what was already there.
+		//
+		// An explicit -addr is different, and deliberately NOT folded into
+		// that same "flag wins" story when the row already carries an
+		// established Addrs set (Task 8 review, IMPORTANT 1): silently
+		// clearing Addrs here to let -addr win would build a row
+		// ValidateShape forbids in every other door ("addr and addrs both
+		// set"), and even if it didn't, AddrList and the edge already prefer
+		// Addrs over Addr — the -addr would be dead on arrival, and the next
+		// converge tick would revert it anyway (convergeOwned re-derives Addr
+		// FROM the record's Addrs), the exact "success printed over nothing"
+		// shape issue #69 named. The record — not this box verb — owns
+		// multi-upstream shape, so the fix is a refusal that names the door
+		// that does: `carlos instances set-upstreams`.
+		if *addr != "" && existing.Addrs != "" {
+			log.Fatalf("add %s: -addr %s would coexist with the established multi-upstream set (%s) on this row — "+
+				"a route picks one upstream shape, and the record owns it, not this box verb. Repoint the set with "+
+				"`carlos instances set-upstreams -app %s -host %s -addrs ...` instead of -addr here", host, *addr, existing.Addrs, *app, host)
+		}
+		route.Addrs, route.Health = existing.Addrs, existing.Health
+		if *addr == "" {
+			route.Addr = existing.Addr
+		}
+	}
+	if err := r.Upsert(route); err != nil {
 		log.Fatal(err)
 	}
 	if existing != nil {
@@ -243,6 +276,9 @@ func runInstances(args []string) {
 			return
 		case "delete":
 			runInstancesDelete(args[1:])
+			return
+		case "set-upstreams":
+			runInstancesSetUpstreams(args[1:])
 			return
 		}
 	}
@@ -695,6 +731,7 @@ func runRoute(args []string) {
 		vVersionChange                    // resolved, differs: overridable
 		vUnproven                         // resolved, but nothing proves what would change: never overridable
 		vPlatformOwned                    // Platform+Canary: reconciler owns this column, never overridable
+		vRecordOwned                      // Provisioned: the instance record owns this column, never overridable
 	)
 	type verdict struct {
 		rt   registry.Route
@@ -723,6 +760,12 @@ func runRoute(args []string) {
 						"reconciler's canary-minting pass (internal/domains/reconcile.go), which is idempotent via a\n"+
 						"check on THIS route's own Channel column; any change here is silently reverted on the next\n"+
 						"reconcile pass. This verb does not own this column", from)}
+			case recordOwnedRow(rt):
+				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vRecordOwned, note: fmt.Sprintf(
+					"provisioned route on %s — its channel is owned by the instance record at\n"+
+						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
+						"on every pass; a change here is reverted within seconds of the next serial bump.",
+					from, release.RouteAccount(rt), rt.App, rt.Host)}
 			default:
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
 				anyNeedsCheck = true
@@ -777,6 +820,7 @@ func runRoute(args []string) {
 		eWillWrite                           // clearing, or the bundle exists — proceed
 		eMissing                             // named but absent in the bucket — refuse, no override
 		ePlatformOwned                       // Platform+Canary: the reconciler owns this row, never overridable
+		eRecordOwned                         // Provisioned: the instance record owns this column
 	)
 	type envVerdict struct {
 		rt   registry.Route
@@ -816,6 +860,12 @@ func runRoute(args []string) {
 					"check goes false, from values it derives itself. This verb does not own this row.\n" +
 					"A binding already on such a route (made before this rail existed) survives re-mints and cannot be\n" +
 					"cleared here either: `carlos remove " + rt.Host + "` and let the next reconcile pass re-mint it clean"}
+			case recordOwnedRow(rt):
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eRecordOwned, note: fmt.Sprintf(
+					"provisioned route — its environment is owned by the instance record at\n"+
+						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row on every\n"+
+						"pass. A binding made here (or cleared here) is reverted within seconds of the next serial bump.",
+					release.RouteAccount(rt), rt.App, rt.Host)}
 			case envClear:
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
 			default:
@@ -868,7 +918,7 @@ func runRoute(args []string) {
 		case vUnproven:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — refusing regardless of -allow-version-change: the comparison itself is unproven", v.rt.Host, v.note))
-		case vPlatformOwned:
+		case vPlatformOwned, vRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — refusing regardless of -allow-version-change: no flag overrides a column this verb does not own",
 				v.rt.Host, v.note))
@@ -883,7 +933,7 @@ func runRoute(args []string) {
 			envToWrite = append(envToWrite, v.rt.Host)
 		case eMissing:
 			refusals = append(refusals, fmt.Sprintf("%s: %s", v.rt.Host, v.note))
-		case ePlatformOwned:
+		case ePlatformOwned, eRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
@@ -1018,6 +1068,17 @@ func runRoute(args []string) {
 func platformCanaryOwnedRow(rt registry.Route) bool {
 	return rt.Platform && rt.Canary
 }
+
+// recordOwnedRow reports whether the instance-provisioning reconciler, not
+// this verb, owns this route's Channel and Environment columns.
+//
+// Provisioned is set only by that pass — on mint, and on adoption after it
+// matched the row's shape against the bucket record (internal/provision).
+// The pass converges both columns from the record on every tick, so a write
+// here lands and is reverted within seconds of the next serial bump, with
+// nothing said anywhere. Same structural refusal as platformCanaryOwnedRow,
+// one more owner: the door is the record.
+func recordOwnedRow(rt registry.Route) bool { return rt.Provisioned }
 
 // runRouteGrant is the operator's door to a transfer of box authority: one
 // token, onto or off one route, on this box. Everything it can refuse it

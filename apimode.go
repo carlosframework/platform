@@ -575,17 +575,21 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 	return res.StatusCode, body, nil
 }
 
-// postJSON runs one JSON POST and hands back the status and raw body
-// without interpreting a non-200 as an error itself. Unlike
-// (*consoleClient).do, which keeps only a bare "error" string, promote and
-// rollback need the FULL body on a stable refusal — its console_url would
-// otherwise be discarded before the caller ever sees it.
-func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+// sendJSON runs one JSON request over the given method and hands back the
+// status and raw body without interpreting a non-200 as an error itself —
+// the one request-building body postJSON/putJSON/patchJSON share (Task 8
+// review: three byte-identical copies, method aside, was past the line).
+// Unlike (*consoleClient).do, which keeps only a bare "error" string, some
+// callers (promote, rollback) need the FULL body on a stable refusal — its
+// console_url would otherwise be discarded before the caller ever sees it —
+// which is why this returns the raw body rather than pre-deciding what
+// counts as an error.
+func (s *apiSession) sendJSON(ctx context.Context, method, path string, in any) (int, []byte, error) {
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.base+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, method, s.c.base+path, bytes.NewReader(raw))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -606,6 +610,12 @@ func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []
 		return res.StatusCode, nil, err
 	}
 	return res.StatusCode, body, nil
+}
+
+// postJSON is sendJSON pinned to POST — the console door shape a create or
+// an action verb (promote, restart, ...) always speaks.
+func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	return s.sendJSON(ctx, http.MethodPost, path, in)
 }
 
 // stableRefusal decodes handleAPIPromote/handleAPIRollback's 403 shape
@@ -1309,37 +1319,19 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 	return out.SHA256, nil
 }
 
-// putJSON runs one JSON PUT and hands back the status and raw body without
-// interpreting a non-200 as an error itself — mirrors postJSON exactly
-// (apimode.go), only the HTTP method differs: the config door's write route
-// is PUT (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) —
-// "here is the state this bundle should carry", not an append.
+// putJSON is sendJSON pinned to PUT: the config door's write route is PUT
+// (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) — "here is
+// the state this bundle should carry", not an append.
 func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []byte, error) {
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return 0, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.c.base+path, bytes.NewReader(raw))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	res, err := s.c.httpc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer res.Body.Close()
-	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, nil, offerConsoleMoved(merr)
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return res.StatusCode, nil, err
-	}
-	return res.StatusCode, body, nil
+	return s.sendJSON(ctx, http.MethodPut, path, in)
+}
+
+// patchJSON is sendJSON pinned to PATCH: the instance upstream-repoint door
+// is PATCH (`PATCH /api/cli/apps/{account}/{app}/instances/{host}`,
+// handleAPIInstanceUpdate) — "here is what changed about this record", not
+// the whole state (PUT) or a new one (POST).
+func (s *apiSession) patchJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	return s.sendJSON(ctx, http.MethodPatch, path, in)
 }
 
 // apiConfigVar is one row of a config bundle read back through the console —
@@ -1555,6 +1547,13 @@ type apiInstanceRecord struct {
 	Channel   string `json:"channel"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by"`
+	// Kind is the record's route class ("instance" | "service" | "static";
+	// empty means instance — provision.Record's own contract). The wire has
+	// carried it since the route-records design (the list embeds the whole
+	// record); the client decodes it so deploy can tell a first-route
+	// STATIC record (#82's attach writes one) from a real instance — a
+	// static record is a static-deploy target, not an instance to adopt.
+	Kind string `json:"kind"`
 	// StagedVersion is the console's additive staged_version join (Task 8,
 	// issue #78): whichever version a box's adopt pass last reported for
 	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
@@ -1572,6 +1571,36 @@ type apiInstanceRecord struct {
 	// predates the field. Always empty on a create response, same reason
 	// StagedVersion is.
 	Health string `json:"health"`
+	// Upstreams is the console's per-upstream probe join (Task 8's
+	// instanceListRecord.Upstreams, apiinstances.go) — what lets the LIST's
+	// UPSTREAMS column say "2/3" without a box session. Nil for the
+	// overwhelming majority of records (single upstream, never probed) and
+	// always nil on a create or set-upstreams response: the join is a
+	// list-only best-effort read of the fleet's own snapshots, not something
+	// either write path computes.
+	Upstreams []apiUpstreamState `json:"upstreams,omitempty"`
+}
+
+// apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
+// — redeclared here for the same reason apiInstanceRecord is: this client
+// renders the join, never writes it, and Addr/Up are the only fields the
+// UPSTREAMS column reads. Since/Fails/LastError exist on the wire but have no
+// CLI reader yet, so they are left off rather than pinning a contract nothing
+// here uses.
+type apiUpstreamState struct {
+	Addr string `json:"addr"`
+	Up   bool   `json:"up"`
+}
+
+// instanceProbeReq is the CLI's request-side spelling of provision.Health —
+// redeclared for the same reason apiInstanceRecord is (this client never
+// imports internal/provision): only the two fields `carlos instances
+// create`/`set-upstreams` expose (-health-path, -health-status) cross the
+// wire. Everything else the server-side Health struct carries keeps its
+// platform default, exactly as an omitted probe block always has.
+type instanceProbeReq struct {
+	Path   string `json:"path,omitempty"`
+	Status int    `json:"status,omitempty"`
 }
 
 // instanceCreate asks the console to create one instance record — the
@@ -1579,12 +1608,21 @@ type apiInstanceRecord struct {
 // is what brings the host live. The console stamps pool from the manifest
 // and validates host against the manifest's domain; this side sends only
 // what a caller may choose.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string) (apiInstanceRecord, error) {
+//
+// addrs and probe are the route-shape fields handleAPIInstanceCreate accepts
+// alongside host/region/channel (Task 8's -addr/-health-path/-health-status
+// on `carlos instances create`): addrs nil means the platform's own default
+// upstream (kind defaults to "instance", which needs no addr at all), and
+// probe nil means unprobed — the same "absent, not zero" contract the wire
+// carries for every optional field on this door.
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
-		Host    string `json:"host"`
-		Region  string `json:"region,omitempty"`
-		Channel string `json:"channel,omitempty"`
-	}{host, region, channel}
+		Host    string            `json:"host"`
+		Region  string            `json:"region,omitempty"`
+		Channel string            `json:"channel,omitempty"`
+		Addrs   []string          `json:"addrs,omitempty"`
+		Probe   *instanceProbeReq `json:"probe,omitempty"`
+	}{host, region, channel, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -1595,6 +1633,41 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("instances create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetUpstreams asks the console to repoint one instance's upstream
+// set and/or its probe — `carlos instances set-upstreams`, the CLI front
+// over handleAPIInstanceUpdate's PATCH (Task 7, issue #152).
+//
+// addrs and probe are independently optional, exactly as the door documents
+// (apiinstances.go): a nil addrs leaves the record's upstream set alone, and
+// a nil probe leaves its probe config alone — the caller may repoint one
+// without touching the other. addrs is a POINTER, not a plain slice, so
+// "flag not given" (nil, omitted from the wire) and an explicitly empty
+// -addrs (a pointer to an empty slice, sent as `"addrs":[]`, which clears
+// the set) stay two
+// different requests the way the door's own *[]string distinguishes them —
+// the same precedent apiConfigApply's optional fields set. This client has
+// no way to spell `"probe":null` (an explicit probe CLEAR): nothing here
+// exposes it, since set-upstreams' only probe-side flags ADD or replace a
+// probe, never retract one.
+func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, host string, addrs *[]string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+	in := struct {
+		Addrs *[]string         `json:"addrs,omitempty"`
+		Probe *instanceProbeReq `json:"probe,omitempty"`
+	}{addrs, probe}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-upstreams: unreadable response: %w", err)
 	}
 	return out, nil
 }
@@ -1690,28 +1763,75 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 // CertExpiresAt are the box-stamped reading columns and stay their zero
 // value ("" / 0) for a claim no live box has reported on yet ("pending"),
 // the same absent-stays-absent convention status.AliasReading uses.
+// Wildcard/Catchall are always present (true or false, never omitted — the
+// door knows both for every claim); DelegationStatus is "delegated"/
+// "missing", empty when the deployment has no delegation zone configured or
+// the claim doesn't have Wildcard. Guidance is the point-your-DNS-here text
+// (the console Settings page's own wording), present only while DNSStatus
+// is not "pointing" — additive, so a console that predates it simply never
+// sends it.
 type apiDomainRecord struct {
-	Host          string `json:"host"`
-	Route         string `json:"route"`
-	Status        string `json:"status"`
-	DNSStatus     string `json:"dns_status,omitempty"`
-	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Host             string `json:"host"`
+	Route            string `json:"route"`
+	Status           string `json:"status"`
+	DNSStatus        string `json:"dns_status,omitempty"`
+	CertExpiresAt    int64  `json:"cert_expires_at,omitempty"`
+	Wildcard         bool   `json:"wildcard"`
+	Catchall         bool   `json:"catchall"`
+	DelegationStatus string `json:"delegation_status,omitempty"`
+	Guidance         string `json:"guidance,omitempty"`
 }
+
+// domainListError wraps a domainList failure with the one extra fact its
+// own signature has no room for: the HTTP status (0 when the request never
+// got an HTTP response at all — a transport failure). deploy.go's callers
+// need to tell apart three meanings a bare error string cannot carry: "this
+// console predates the /domains door" (404), "this credential is not
+// allowed to see it" (401/403 — a real problem, must stay fatal), and "the
+// door exists but is unwell right now" (a transport failure, or any other
+// 5xx — worth a warning, not aborting an otherwise-successful deploy over).
+// Error()/Unwrap() make it a transparent drop-in wherever domainList's
+// error was already being printed or compared.
+type domainListError struct {
+	status int
+	err    error
+}
+
+func (e *domainListError) Error() string { return e.err.Error() }
+func (e *domainListError) Unwrap() error { return e.err }
 
 // domainAttach asks the console to claim host for app, pointed at route (a
 // route hostname, or "" to let the console default it to the app's single
-// instance record). created is the caller's own answer — false on a re-
-// attach that changed nothing or only repointed the route — and
-// resolvedRoute is always the route the claim actually carries, whatever
-// this call sent: a caller that omitted -route learns what the server
-// defaulted it to. A 409 (another account or app already holds the
-// hostname) surfaces as "hostname unavailable" verbatim, apiErrorFromBody's
-// json-first decode doing the work — the door never says who holds it.
-func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route string) (created bool, resolvedRoute string, err error) {
+// instance record). wildcard/catchall are the Task 5 capability flips — nil
+// means "leave unchanged" and is never sent on the wire (omitempty), so a
+// bare attach cannot clear a capability the caller never mentioned; the
+// caller (runDomainsAttach) is responsible for turning a bare, unset CLI
+// flag into nil rather than a pointer to false. created is the caller's own
+// answer — false on a re-attach that changed nothing or only repointed the
+// route — and resolvedRoute is always the route the claim actually carries,
+// whatever this call sent: a caller that omitted -route learns what the
+// server defaulted it to. A 409 (another account or app already holds the
+// hostname) surfaces as "hostname unavailable" verbatim, and a 422 (bad
+// wildcard/catchall request) surfaces its own message verbatim too —
+// apiErrorFromBody's json-first decode doing the work either way.
+//
+// kind and channel are `carlos deploy`'s first-route extras (#82): kind
+// "static" tells a console holding no ready route for this app to mint the
+// host AS the app's first route (a declared static record) instead of
+// refusing to default an alias target, and channel names the channel that
+// record follows. Both empty is the plain alias attach, and empty strings
+// are omitted from the body, so a console that predates the fields never
+// sees them. route and kind together are the door's 400 — an alias target
+// and a first-route mint are two different instructions.
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool) (created bool, resolvedRoute string, err error) {
 	in := struct {
-		Host  string `json:"host"`
-		Route string `json:"route,omitempty"`
-	}{host, route}
+		Host     string `json:"host"`
+		Route    string `json:"route,omitempty"`
+		Kind     string `json:"kind,omitempty"`
+		Channel  string `json:"channel,omitempty"`
+		Wildcard *bool  `json:"wildcard,omitempty"`
+		Catchall *bool  `json:"catchall,omitempty"`
+	}{host, route, kind, channel, wildcard, catchall}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
 		return false, "", err
@@ -1753,14 +1873,16 @@ func (s *apiSession) domainDetach(ctx context.Context, a apiAcct, app, host stri
 }
 
 // domainList reads the app's hostname claims, each joined to the fleet's
-// readings sweep for status/dns_status/cert_expires_at.
+// readings sweep for status/dns_status/cert_expires_at. Failures come back
+// wrapped in *domainListError so deploy's degrade paths can read the HTTP
+// status; the wrapper is transparent (Error/Unwrap) everywhere else.
 func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]apiDomainRecord, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains"))
 	if err != nil {
-		return nil, err
+		return nil, &domainListError{err: err}
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return nil, &domainListError{status: status, err: apiErrorFromBody(status, body)}
 	}
 	var res struct {
 		Domains []apiDomainRecord `json:"domains"`

@@ -71,6 +71,32 @@ func (v AppView) AccountMismatch() bool { return len(v.Mismatched) > 0 }
 type DomainView struct {
 	Domain, Type, DNS, TLS string
 	Guidance               string
+	// Claimed is Settings-only (settingsDomains, appsettings.go): true when
+	// this row corresponds to a domain claim this app holds — routed or not
+	// — which is what the Settings page uses to decide whether a detach
+	// form belongs beside the row. A plain domainView row (no claim looked
+	// up) always carries the zero value.
+	Claimed bool
+}
+
+// domainGuidance is the A-record instruction a custom host that is not
+// pointing at this deployment yet gets shown — shared by domainView (a
+// routed custom host) and claimDomainView (a claim with no route yet), so
+// the two rows never drift into different wording for the same instruction.
+func domainGuidance(host string, edgeIPs []string) string {
+	target := "this deployment's edge IP"
+	if len(edgeIPs) > 0 {
+		target = strings.Join(edgeIPs, ", ")
+	}
+	return "Point an A record for " + host + " at " + target + ". Checks run every few minutes."
+}
+
+// claimDomainView folds a domain claim that has no colocated registry row
+// yet into its own Domains placeholder row — an alias claim (which never
+// gets a route row; see domainattach.go) or a first-route claim before the
+// provisioning reconciler has materialized its route.
+func claimDomainView(host string, edgeIPs []string) DomainView {
+	return DomainView{Domain: host, Type: "custom · attaching", Claimed: true, Guidance: domainGuidance(host, edgeIPs)}
 }
 
 // domainView folds one registry route into its Domains row. edgeIPs is the
@@ -99,11 +125,7 @@ func domainView(rt registry.Route, edgeIPs []string) DomainView {
 	// Guidance only for custom + non-pointing: platform domains are ours to
 	// fix, and a pointing custom domain needs no pointing instructions.
 	if !rt.Platform && rt.DNSStatus != "pointing" {
-		target := "this deployment's edge IP"
-		if len(edgeIPs) > 0 {
-			target = strings.Join(edgeIPs, ", ")
-		}
-		dv.Guidance = "Point an A record for " + rt.Host + " at " + target + ". Checks run every few minutes."
+		dv.Guidance = domainGuidance(rt.Host, edgeIPs)
 	}
 	return dv
 }

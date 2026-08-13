@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -36,6 +37,21 @@ type Route struct {
 	Kind   string // instance | service | static
 	Socket string // unix socket upstream; wins over Addr when both set
 	Addr   string // TCP upstream host:port — whole-app tenants (Kass v1)
+	// Addrs is a route's multi-upstream set (HA design, issue #152): a
+	// comma-joined list of TCP upstream host:port entries, "" = none. The
+	// comma-join is safe because every element is validated by
+	// provision.validAddr, whose shape (host:port) cannot itself contain a
+	// comma. Addr above remains the legacy single-upstream field — it is
+	// untouched by multi-upstream tenants and AddrList folds it into a
+	// one-element list when Addrs is empty, so a single-upstream caller sees
+	// no difference.
+	Addrs string
+	// Health is the health-probe config JSON, verbatim, from the record that
+	// minted this route — the canonical json.Marshal of provision.Health
+	// (wire key "probe" on the record; the rename there was JSON-only, so
+	// this column keeps the internal name). "" means unprobed, not a zero or
+	// failing probe.
+	Health string
 	Status string // pending|creating|starting|issuing|ready|failed
 
 	LastError   string
@@ -191,6 +207,22 @@ type Route struct {
 	CreatedAt int64
 }
 
+// AddrList resolves a route's upstream set for a multi-upstream-aware caller:
+// Addrs split on the comma when it is set, else Addr folded into a
+// one-element list for the legacy single-upstream shape, else nil when the
+// route names no TCP upstream at all (a socket-backed or static route). The
+// nil case matters to callers that branch on "has upstreams" — an empty
+// non-nil slice would read as "has zero upstreams", a different fact.
+func (t Route) AddrList() []string {
+	if t.Addrs != "" {
+		return strings.Split(t.Addrs, ",")
+	}
+	if t.Addr != "" {
+		return []string{t.Addr}
+	}
+	return nil
+}
+
 // BackingUnit marks a route whose process is a carlos-app@<host> systemd unit
 // rather than an exec child of the agent. The empty string stays the exec
 // default so pre-existing rows keep today's behavior byte-identical.
@@ -328,6 +360,8 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN seed TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN unit TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN fleet_box TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN addrs TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN health TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -346,6 +380,19 @@ CREATE TABLE IF NOT EXISTS route_aliases (
   dns_checked_at  INTEGER NOT NULL DEFAULT 0,
   cert_expires_at INTEGER NOT NULL DEFAULT 0,
   created_at      INTEGER NOT NULL DEFAULT 0
+);`); err != nil {
+		return err
+	}
+	// wildcard_domains is a derived table (a later reconcile pass owns every
+	// row, materializing domains.Claim records whose Wildcard capability is
+	// set into it) — a plain CREATE TABLE IF NOT EXISTS, same shape as
+	// route_aliases above: additive, so existing DBs migrate on open.
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS wildcard_domains (
+  host       TEXT PRIMARY KEY,
+  account    TEXT NOT NULL DEFAULT '',
+  app        TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
 );`); err != nil {
 		return err
 	}
@@ -510,7 +557,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 33 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 35 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -519,7 +566,7 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, unit, fleet_box, created_at`
+provisioned, seed, unit, fleet_box, addrs, health, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -529,7 +576,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
-		&t.CreatedAt)
+		&t.Addrs, &t.Health, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -626,6 +673,27 @@ func (r *Registry) Delete(host string) error {
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
 // -unit -`), SetSeed, SetFleetBox, and for `provisioned` the row's own
 // deletion.
+//
+// `addrs` and `health` (multi-upstream routing, issue #152) are, by
+// contrast, PLAIN overwrites — see their ON CONFLICT clause below — same as
+// `addr`, `status` and the rest of the un-preserved majority. That is safe
+// against the provision reconcile pass specifically: provision.routeFor
+// (reconcile.go, func routeFor) now carries Record.Addrs/Health onto every
+// route it mints, and the mint branch (reconcile.go, routeFor → reg.Upsert)
+// is the only reconcile branch that calls Upsert at all — the owned-route
+// branch (reconcile.go, the `existing.Provisioned && ...` case) converges
+// through narrow setters (convergeOwned, SetHibernate, SetSeed), never a
+// full-row Upsert, so a reconcile tick on an already-owned host cannot blank
+// what SetUpstreams wrote. The one remaining plain-overwrite risk was
+// `carlos add` re-run over an existing host: its Upsert builds a Route
+// literal from flags alone, none of which name Addrs/Health, so re-adding a
+// host with an established multi-upstream set would blank it, the same way a
+// plain excluded.environment once silently unbound a route. Closed at the
+// CLI's own door (cli.go's runAdd, Task 8): when a route already exists for
+// the host, its Addrs/Health (and Addr, when the invocation named none of its
+// own) are copied onto the literal before this call, the same
+// preserve-what-you-don't-manage shape as the CASE columns above, just done
+// by the caller instead of the ON CONFLICT clause.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -644,7 +712,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -663,13 +731,14 @@ ON CONFLICT(host) DO UPDATE SET
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
   seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END,
   unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
-  fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END`,
+  fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END,
+  addrs=excluded.addrs, health=excluded.health`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
-		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.CreatedAt)
+		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health, t.CreatedAt)
 	return err
 }
 
@@ -861,6 +930,55 @@ func (r *Registry) SetUnit(host, unit string) error {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service) or \"\" to clear", unit)
 	}
 	res, err := r.sql.Exec(`UPDATE routes SET unit = ? WHERE host = ?`, unit, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetUpstreams repoints a route's multi-upstream set as a narrow UPDATE —
+// same rationale as SetChannel/SetUnit: a read-modify-write Upsert racing a
+// deploy's SetVersions or the activator's SetNextDue would clobber those
+// columns, and this is how the provision reconcile pass converges them
+// independently of everything else a full-row Upsert would touch. Unlike
+// environment/caps/tunnel/provisioned/seed/unit/fleet_box, addrs and health
+// are PLAIN overwrites in Upsert (registry.go:684), not preserve-when-empty
+// — but provision.routeFor now carries Record.Addrs/Health onto every route
+// it mints, and the reconcile pass's owned-route branch never calls Upsert
+// (it converges through narrow setters, this one included), so a reconcile
+// tick cannot blank what a prior SetUpstreams call wrote. The one other
+// plain-overwrite path, `carlos add` re-run over an existing host, is closed
+// at the CLI's own door (cli.go's runAdd, Task 8) rather than here: that verb
+// now copies an existing route's Addrs/Health onto the literal it builds
+// before calling Upsert, so a re-add cannot blank what this setter wrote.
+//
+// All THREE upstream columns move together, and that is the point: addr is
+// the legacy single-upstream spelling of the same fact addrs carries, and
+// AddrList folds addr in whenever addrs is empty. A setter that wrote addrs
+// and left addr standing would leave the row saying two different things —
+// the drift log firing every pass forever on a row nothing can converge, and,
+// the moment the addrs set is cleared again, AddrList quietly folding the
+// STALE addr back in and sending live traffic to a decommissioned upstream
+// (found in review, 2026-08-12). Callers hand over the whole upstream shape:
+// addr is the single legacy upstream ("" = none), addrs the already
+// comma-joined set ("" = none), health the probe-config JSON verbatim ("" =
+// unprobed). None is validated here — the rails live at the provision pass's
+// own door (ValidateShape), which runs before a record ever reaches these
+// columns, exactly as SetCaps's callers validate before calling it.
+//
+// Errors on an unmatched host, the SetChannel/SetUnit contract: a silent
+// no-op on a host that does not exist would hide a reconcile pass writing to
+// the wrong row.
+func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET addr = ?, addrs = ?, health = ? WHERE host = ?`,
+		addr, addrs, health, host)
 	if err != nil {
 		return err
 	}
@@ -1163,6 +1281,61 @@ func (r *Registry) SetSeed(host, seed string) error {
 	return nil
 }
 
+// SetProvisioned stamps (or clears) the flag that marks a route as the
+// instance-provisioning reconcile pass's own — a narrow UPDATE, same
+// rationale as SetSeed. It errors when no row matched, the SetChannel
+// contract: the pass must notice a row that vanished under it rather than
+// silently doing nothing.
+//
+// This flag is an authority transfer, not a label: it is the condition that
+// GRANTS the reconcile pass's removal phase authority over a row (that loop
+// also gates on region/pool scope and on the record being gone). Only that pass's
+// adoption step (provision.Reconcile, design §4.2) should ever set it, and
+// it does so only after matching the row's shape against the record.
+func (r *Registry) SetProvisioned(host string, on bool) error {
+	v := 0
+	if on {
+		v = 1
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET provisioned = ? WHERE host = ?`, v, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetStatusNamed flips a route's public-status-page naming opt-in as a narrow
+// UPDATE, same rationale as SetSeed (a read-modify-write Upsert racing a
+// deploy's SetVersions or the activator's SetNextDue would clobber those). It
+// errors when no row matched, the SetChannel contract: the provisioning
+// reconcile pass converges this column from the instance record and must
+// notice a row that vanished under it rather than silently doing nothing.
+func (r *Registry) SetStatusNamed(host string, on bool) error {
+	v := 0
+	if on {
+		v = 1
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status_named = ? WHERE host = ?`, v, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
 // DueInstances returns hibernatable instance routes whose next_due has
 // arrived (0 means no schedule and never matches).
 func (r *Registry) DueInstances(now int64) ([]Route, error) {
@@ -1261,11 +1434,58 @@ func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
 	return err
 }
 
-// Fingerprint summarizes the routes, fleets, fleet_boxes and route_aliases
-// tables over a fresh connection, for the edge's cheap change poll. It is
-// content-accurate: it hashes the actual VALUES of the reload-relevant
-// columns, not a
-// length-weighted aggregate, so two DIFFERENT values of the SAME length
+// WildcardDomain is one derived row of the wildcard_domains table: a
+// customer domain whose claim carries wildcard:true and whose primary
+// route lives on this box — i.e. a delegated wildcard-cert parent the
+// edge should obtain *.host for. Wholly pass-owned, like route_aliases:
+// every row traces to a claim, so removal needs no ownership flag.
+type WildcardDomain struct {
+	Host      string
+	Account   string
+	App       string
+	CreatedAt int64
+}
+
+// ListWildcardDomains returns every wildcard domain, ordered by host.
+func (r *Registry) ListWildcardDomains() ([]WildcardDomain, error) {
+	rows, err := r.sql.Query(`SELECT host, account, app, created_at FROM wildcard_domains ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WildcardDomain
+	for rows.Next() {
+		var w WildcardDomain
+		if err := rows.Scan(&w.Host, &w.Account, &w.App, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// UpsertWildcardDomain inserts or updates a row by host.
+func (r *Registry) UpsertWildcardDomain(w WildcardDomain) error {
+	_, err := r.sql.Exec(`
+INSERT INTO wildcard_domains (host, account, app, created_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(host) DO UPDATE SET account=excluded.account, app=excluded.app, created_at=excluded.created_at`,
+		w.Host, w.Account, w.App, w.CreatedAt)
+	return err
+}
+
+// DeleteWildcardDomain removes host's row. Idempotent: a host already gone
+// is a success, same contract as DeleteAlias.
+func (r *Registry) DeleteWildcardDomain(host string) error {
+	_, err := r.sql.Exec(`DELETE FROM wildcard_domains WHERE host = ?`, host)
+	return err
+}
+
+// Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases and
+// wildcard_domains tables over a fresh connection, for the edge's cheap
+// change poll. It is content-accurate: it hashes the actual VALUES of the
+// reload-relevant columns, not a length-weighted aggregate, so two
+// DIFFERENT values of the SAME length
 // (channel canary/1 -> canary/2, a git short-sha version bump, a rotated
 // sha256 token hash, a failover restamp box-a -> box-b) change the result
 // exactly like any other write. `grants` stays deliberately excluded
@@ -1285,6 +1505,12 @@ func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
 // db_path is hashed too (issue #69): a re-add that only re-points a route's
 // database must reach a running edge, or the activator keeps waking the host
 // on the stale cached path.
+//
+// `addrs` and `health` are hashed too (issue #152, multi-upstream routing): a
+// SetUpstreams call that resizes or reshuffles a route's upstream set, or
+// changes its probe config, is exactly as reload-relevant as an addr rewrite
+// — an edge that never noticed would keep dispatching to a dropped upstream
+// or never start probing a newly-added one.
 //
 // `region` and `fleet_box` are hashed for the customer-fleets placement path,
 // and the two-box e2e (internal/edge/fleet_e2e_test.go) is what proved they
@@ -1309,6 +1535,17 @@ func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
 // the guarantee true for any future writer that mutates a row into a
 // byte-identical shape.
 //
+// wildcard_domains (Task 4 carry from Task 2's review) is hashed for the
+// same reload-latency reason as fleets/fleet_boxes above: the claim-derived
+// delegated wildcard parents (internal/domains' ReconcileAliases, Task 3)
+// land here, and wildcard.go's refresh() runs off Edge.OnReload — which
+// only fires when Watch's 2s Fingerprint poll actually moves. Without this
+// section a new delegated parent (or one going away) would be invisible to
+// that poll and wait for the wildcard manager's own 12h tick instead of the
+// usual few-second bound every other route/alias mutation gets. All four
+// columns are hashed — there is no cadence-stamped column on this table to
+// exclude, unlike route_aliases' dns_status/cert_expires_at.
+//
 // The ORDER BY clauses are what make the digest deterministic across polls;
 // a hypothetical reordering would only cost a redundant reload (idempotent),
 // never a missed change — the failure mode worth engineering against is the
@@ -1324,7 +1561,7 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box
+       db_path, region, fleet_box, addrs, health
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -1334,14 +1571,14 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate int64
-		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox string
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox); err != nil {
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
 			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-			dbPath, region, fleetBox)
+			dbPath, region, fleetBox, addrs, health)
 		n++
 	}
 	if err := rows.Err(); err != nil {
@@ -1411,5 +1648,184 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		return "", err
 	}
 
+	// wildcard_domains: see the doc comment above — this is what lets a
+	// claim-derived delegated wildcard parent reach wildcard.go's refresh()
+	// on the edge's normal 2s poll instead of waiting on its own 12h tick.
+	fmt.Fprint(h, "\x1dwildcard_domains\x1e")
+	wrows, err := db.Query(`SELECT host, account, app, created_at FROM wildcard_domains ORDER BY host`)
+	if err != nil {
+		return "", err
+	}
+	defer wrows.Close()
+	for wrows.Next() {
+		var host, account, app string
+		var createdAt int64
+		if err := wrows.Scan(&host, &account, &app, &createdAt); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1e", host, account, app, createdAt)
+	}
+	if err := wrows.Err(); err != nil {
+		return "", err
+	}
+
 	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
+}
+
+// SnapshotFingerprint summarizes the registry for the SNAPSHOT pass, where
+// Fingerprint summarizes it for the edge's reload poll. The two answer
+// different questions and must not be conflated:
+//
+// Fingerprint hashes only the columns a reload cares about, and deliberately
+// EXCLUDES caps, unit, replication, environment, account, canary and
+// provisioned — they change who restarts a process or what a tenant may do,
+// not what the edge serves. That exclusion is correct for reloads and wrong
+// for snapshots: those box-scoped columns are exactly the rows nothing else
+// in the bucket can rebuild, so a cold-standby restore that misses them
+// silently drops caps grants and console unit stamps. Gating the snapshot on
+// Fingerprint meant a caps grant or a unit stamp never triggered a write at
+// all. So SnapshotFingerprint hashes EVERY column of routes, plus accounts,
+// fleets and fleet_boxes — anything the restore has to reproduce.
+//
+// The routes query is `SELECT rowid, ` + routeCols, so a column added to
+// routeCols is covered here automatically (no fourth place to update); the
+// values are scanned generically and written in column order, which is why
+// this needs no per-column typing the way Fingerprint does.
+//
+// Hashing the VACUUM INTO output instead was rejected: SQLite's page image
+// is not byte-deterministic across runs of identical content (freelist and
+// page-ordering effects), so it would report a change on every pass and
+// snapshot forever.
+//
+// Fresh connection, same reason as Fingerprint and List: a long-lived
+// modernc connection can serve a stale WAL snapshot of another process's
+// commits.
+func (r *Registry) SnapshotFingerprint() (string, error) {
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		return "", err
+	}
+
+	rows, err := db.Query(`SELECT rowid, ` + routeCols + ` FROM routes ORDER BY rowid`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	n := 0
+	vals := make([]sql.NullString, len(cols))
+	dest := make([]any, len(cols))
+	for i := range vals {
+		dest[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return "", err
+		}
+		for _, v := range vals {
+			// NULL and "" must not hash alike: a column that has never been
+			// written is a different restore than one explicitly cleared.
+			if v.Valid {
+				fmt.Fprintf(h, "%s\x1f", v.String)
+			} else {
+				fmt.Fprint(h, "\x00\x1f")
+			}
+		}
+		fmt.Fprint(h, "\x1e")
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	// Section markers, same discipline as Fingerprint: a value can never
+	// migrate across sections and cancel another change out.
+	fmt.Fprint(h, "\x1daccounts\x1e")
+	arows, err := db.Query(`SELECT id, sqid, name FROM accounts ORDER BY id`)
+	if err != nil {
+		return "", err
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var id int64
+		var sqid, name string
+		if err := arows.Scan(&id, &sqid, &name); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1e", id, sqid, name)
+	}
+	if err := arows.Err(); err != nil {
+		return "", err
+	}
+
+	fmt.Fprint(h, "\x1dfleets\x1e")
+	frows, err := db.Query(`SELECT name, account, bucket, rev FROM fleets ORDER BY name`)
+	if err != nil {
+		return "", err
+	}
+	defer frows.Close()
+	for frows.Next() {
+		var name, account, bucket string
+		var rev int64
+		if err := frows.Scan(&name, &account, &bucket, &rev); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1e", name, account, bucket, rev)
+	}
+	if err := frows.Err(); err != nil {
+		return "", err
+	}
+
+	fmt.Fprint(h, "\x1dfleet_boxes\x1e")
+	brows, err := db.Query(`SELECT fleet, label, token_hash, status, rev
+FROM fleet_boxes ORDER BY fleet, label`)
+	if err != nil {
+		return "", err
+	}
+	defer brows.Close()
+	for brows.Next() {
+		var fleet, label, tokenHash, status string
+		var rev int64
+		if err := brows.Scan(&fleet, &label, &tokenHash, &status, &rev); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%d\x1e", fleet, label, tokenHash, status, rev)
+	}
+	if err := brows.Err(); err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
+}
+
+// SnapshotTo writes a consistent single-file copy of the registry to path
+// via VACUUM INTO on a fresh connection — same fresh-connection recipe as
+// Fingerprint (modernc WAL visibility). path must not already exist:
+// modernc's VACUUM INTO silently overwrites an existing file rather than
+// refusing it (unlike upstream SQLite's CLI), so we check first — callers
+// stage into a temp dir. The bound-parameter form (not fmt.Sprintf/%q) is
+// required: %q is Go string escaping, not SQL escaping, so a path
+// containing a backslash gets VACUUM INTO writing to a different on-disk
+// path than the one os.Stat just checked, silently defeating the guard.
+func (r *Registry) SnapshotTo(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("registry: snapshot target already exists: %s", path)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec("VACUUM INTO ?", path)
+	return err
 }

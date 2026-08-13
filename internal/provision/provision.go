@@ -11,13 +11,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -37,6 +41,96 @@ type Record struct {
 	Channel   string    `json:"channel"`
 	CreatedAt time.Time `json:"created_at"`
 	CreatedBy string    `json:"created_by,omitempty"`
+
+	// --- shape fields (2026-08-10 route-records design §3) --------------
+	// Every one is omitempty with a zero value that reproduces the mint
+	// reconcile hardcoded before they existed: a record written by an older
+	// console still materializes a byte-identical route.
+
+	// Kind is the route class: "instance" | "service" | "static". Empty
+	// means "instance", which is what reconcile minted unconditionally
+	// before this field existed.
+	Kind string `json:"kind,omitempty"`
+	// Addr is a TCP upstream as host:port, for whole-app tenants whose
+	// process the platform does not spawn (kass, keymail, titogo, the
+	// consoles). Set means the route proxies to it and derives no socket.
+	Addr string `json:"addr,omitempty"`
+	// Unit is the systemd unit that owns this route's process, so adoption
+	// can cycle it (console.service — issue #110). See registry.Route.Unit
+	// for why a typo here is a route whose adoption silently restarts
+	// nothing; ValidateShape is the door that refuses one.
+	Unit string `json:"unit,omitempty"`
+	// Hibernate is a POINTER because absent and false are different facts:
+	// every record already in a production bucket has no such key, and a
+	// plain bool would read those as false and un-hibernate the fleet on
+	// the first pass after deploy. nil = HibernateOrDefault's derivation.
+	Hibernate *bool `json:"hibernate,omitempty"`
+	// Environment is the named config bundle this route binds to ("" = the
+	// app's default bundle alone). The second member-facing axis of
+	// `carlos route`, and owned by this record for the same reason Channel
+	// is (design §5).
+	Environment string `json:"environment,omitempty"`
+	// StatusNamed opts this app into being named on the public status page.
+	// A POINTER for the same reason Hibernate is: this column is CONVERGED,
+	// so absent must mean "this record does not speak to the status page" —
+	// a plain bool would read every legacy record (and every record whose
+	// writer left the field out) as an explicit false and silently opt out a
+	// route an operator opted in with `carlos add -status-named`. nil =
+	// StatusNamedOrDefault's answer.
+	StatusNamed *bool `json:"status_named,omitempty"`
+
+	// --- multi-upstream fields (2026-08-12, HA design, issue #152) --------
+
+	// Addrs is a route's upstream set, host:port each, for a tenant fronting
+	// more than one process. Mutually exclusive with Addr — a record picks
+	// one shape and ValidateShape refuses both set. Empty means "no
+	// upstreams of its own" (AddrsOrDefault folds Addr in for the legacy
+	// single-upstream case).
+	Addrs []string `json:"addrs,omitempty"`
+	// Health is the route's HTTP probe config. nil means unset;
+	// HealthOrDefault derives the answer (probed once Addrs names more than
+	// one upstream, unprobed otherwise — today's behavior for every record
+	// that predates this field). Wire key is "probe", not "health": the
+	// console's instance-list API already ships "health" for a computed
+	// one-word status string (internal/console/apiinstances.go's
+	// instanceListRecord.Health) that a deployed CLI parses — that surface
+	// is shipped and keeps the name, this field is new and yields it.
+	Health *Health `json:"probe,omitempty"`
+}
+
+// Health is the per-route probe config (HA spec Part II). Zero value =
+// unset; WithDefaults fills in the platform's defaults for whatever the
+// caller left at zero.
+type Health struct {
+	Path       string `json:"path,omitempty"`        // default "/"
+	Status     int    `json:"status,omitempty"`      // default 200
+	HostHeader string `json:"host_header,omitempty"` // default: the route host
+	IntervalMS int    `json:"interval_ms,omitempty"` // default 2000
+	FailAfter  int    `json:"fail_after,omitempty"`  // default 3
+	RiseAfter  int    `json:"rise_after,omitempty"`  // default 2
+}
+
+// WithDefaults fills the five zero-valued fields above with the platform's
+// defaults. HostHeader is deliberately left as-is (including empty) — the
+// edge substitutes the route's own host for an unset HostHeader, and that
+// substitution needs to see "unset", not a value this method invented.
+func (h Health) WithDefaults() Health {
+	if h.Path == "" {
+		h.Path = "/"
+	}
+	if h.Status == 0 {
+		h.Status = 200
+	}
+	if h.IntervalMS == 0 {
+		h.IntervalMS = 2000
+	}
+	if h.FailAfter == 0 {
+		h.FailAfter = 3
+	}
+	if h.RiseAfter == 0 {
+		h.RiseAfter = 2
+	}
+	return h
 }
 
 // Manifest is the wire shape at apps/<sqid>/<app>/instances.json — the app's
@@ -138,6 +232,263 @@ func ValidHostShape(host string) bool {
 		}
 	}
 	return true
+}
+
+// KindOrDefault resolves the record's route class. "" means "instance" —
+// the class reconcile minted unconditionally before Kind existed, and so
+// the only value that keeps a legacy record materializing unchanged.
+func (r Record) KindOrDefault() string {
+	if r.Kind == "" {
+		return "instance"
+	}
+	return r.Kind
+}
+
+// DerivesPaths reports whether this record's route builds filesystem paths
+// out of its host — the <host>.sock and <host>.db segments. It is the hinge
+// two separate rules turn on: which host validator applies (ValidRecordHost:
+// a host that becomes a path segment stays suffix-pinned, one that does not
+// needs only a valid shape), and what hibernation defaults to (only a route
+// with a socket has a process for the activator to wake).
+func (r Record) DerivesPaths() bool {
+	return r.KindOrDefault() == "instance" && len(r.AddrsOrDefault()) == 0
+}
+
+// AddrsOrDefault resolves the record's upstream set: Addrs if set, else the
+// single-element fold of the legacy Addr field, else nil. Every caller that
+// used to branch on Addr != "" reads this instead, so a record minted
+// before Addrs existed proxies to exactly the upstream it always did.
+func (r Record) AddrsOrDefault() []string {
+	if len(r.Addrs) > 0 {
+		return r.Addrs
+	}
+	if r.Addr != "" {
+		return []string{r.Addr}
+	}
+	return nil
+}
+
+// HealthOrDefault resolves the record's probe config: Health if set, else
+// the platform defaults once AddrsOrDefault names more than one upstream
+// (a route fronting several processes needs to know which ones are up),
+// else nil. A single-upstream record — Addrs unset, Addr alone or one
+// element of Addrs — stays unprobed, the behavior every record had before
+// Health existed.
+func (r Record) HealthOrDefault() *Health {
+	if r.Health != nil {
+		return r.Health
+	}
+	if len(r.AddrsOrDefault()) > 1 {
+		h := Health{}.WithDefaults()
+		return &h
+	}
+	return nil
+}
+
+// HibernateOrDefault resolves the tri-state. An explicit value wins. Absent
+// derives: a socket-backed instance hibernates (the activator model, and
+// what reconcile minted unconditionally before this field existed, so every
+// legacy record is unchanged), and everything else does not — a static
+// route has no process to wake, and an addr-backed tenant is always on.
+func (r Record) HibernateOrDefault() bool {
+	if r.Hibernate != nil {
+		return *r.Hibernate
+	}
+	return r.DerivesPaths()
+}
+
+// StatusNamedOrDefault resolves the tri-state. An explicit value wins.
+// Absent is false — the status page's naming is an opt-in, and false is what
+// reconcile minted unconditionally before this field existed, so every legacy
+// record is unchanged. Absent and false are still different facts, and the
+// difference is load-bearing at the converge site: absent leaves the row's
+// column alone (an operator's `carlos add -status-named` survives), while an
+// explicit false clears it.
+func (r Record) StatusNamedOrDefault() bool {
+	if r.StatusNamed != nil {
+		return *r.StatusNamed
+	}
+	return false
+}
+
+// ValidKind pins the record's route-class vocabulary to the set `carlos
+// add` documents. "status" is deliberately absent: the fleet status page's
+// route is the platform's own, not an app's, and nothing should be able to
+// mint one from an app-scoped record.
+func ValidKind(kind string) bool {
+	switch kind {
+	case "", "instance", "service", "static":
+		return true
+	}
+	return false
+}
+
+// MaxUpstreams caps the Addrs set one record may name. The prober probes a
+// host's upstreams SEQUENTIALLY once per interval (internal/edge/prober.go),
+// and every scale figure the multi-upstream design rests on — probe traffic,
+// per-tick wall time, the dashboard's per-upstream table — was drawn for a
+// handful of backends behind one route, not hundreds. The cap is stated at
+// the door so an oversized set is refused where it is typed, rather than
+// discovered as a prober tick that no longer fits inside its own interval.
+const MaxUpstreams = 16
+
+// ValidateShape checks the §3 fields at the door, before a record is written
+// or materialized. The rails live at the door, exactly as they do for
+// registry.SetCaps and SetChannel — Upsert validates no column at all, so a
+// value that reaches the row unvalidated is discovered months later as an
+// adopt pass that restarted nothing (the `-backing unti` incident, cli.go).
+func ValidateShape(rec Record) error {
+	if !ValidKind(rec.Kind) {
+		return fmt.Errorf("kind %q: want instance, service or static (empty means instance)", rec.Kind)
+	}
+	if rec.Addr != "" {
+		if err := validAddr(rec.Addr); err != nil {
+			return err
+		}
+	}
+	if rec.Addr != "" && len(rec.Addrs) > 0 {
+		return errors.New("addr and addrs both set: a record picks one upstream shape — the single legacy addr or the addrs set — drop one of the two")
+	}
+	if len(rec.Addrs) > MaxUpstreams {
+		return fmt.Errorf("addrs: %d upstreams, at most %d: the prober walks a host's upstreams one after another every tick, and the whole design is sized for a handful of backends per route, not hundreds — split the fleet across routes instead", len(rec.Addrs), MaxUpstreams)
+	}
+	if len(rec.Addrs) > 0 {
+		seen := make(map[string]bool, len(rec.Addrs))
+		for _, a := range rec.Addrs {
+			if err := validAddrsElement(a); err != nil {
+				return err
+			}
+			if seen[a] {
+				return fmt.Errorf("addrs: duplicate upstream %q", a)
+			}
+			seen[a] = true
+		}
+	}
+	if rec.Unit != "" && !registry.ValidUnitName(rec.Unit) {
+		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service)", rec.Unit)
+	}
+	if rec.Environment != "" && !appconfig.ValidEnvironmentName(rec.Environment) {
+		return fmt.Errorf("environment %q: want [a-z0-9-]{1,32}", rec.Environment)
+	}
+	if rec.KindOrDefault() == "static" {
+		if len(rec.AddrsOrDefault()) > 0 {
+			return errors.New("kind static with addr: a static route serves a file tree and proxies to nothing — drop one of the two")
+		}
+		if rec.Unit != "" {
+			return errors.New("kind static with unit: a static route has no process for a unit to own — drop one of the two")
+		}
+		if rec.Hibernate != nil && *rec.Hibernate {
+			return errors.New("kind static with hibernate: a static route has no process to wake, so arming the activator for it would wedge the host — drop hibernate")
+		}
+	}
+	if rec.KindOrDefault() == "service" && len(rec.AddrsOrDefault()) == 0 {
+		return errors.New("kind service with no addr: the platform only proxies to a service, so the record must name the upstream it proxies to")
+	}
+	// Same wedge as static+hibernate, arriving from the other side. Addr does
+	// NOT exclude a route from activator management: internal/edge's gate is
+	// `Kind == "instance" && Hibernate && !viaTunnel`, so an addr-backed
+	// instance flagged for hibernation is armed for an exec-child wake it has
+	// no socket for and whose process the platform never spawned.
+	// HibernateOrDefault's own derivation already states the invariant ("an
+	// addr-backed tenant is always on"); this is the door that enforces it.
+	if len(rec.AddrsOrDefault()) > 0 && rec.Hibernate != nil && *rec.Hibernate {
+		return errors.New("addr with hibernate: an addr-backed route proxies to a process the platform does not spawn and has no socket to wake, so arming the activator for it would wedge the host — drop hibernate")
+	}
+	return nil
+}
+
+// validAddr checks one upstream's shape: host:port, with the port an
+// integer in 1..65535. This is the LEGACY single Addr's rail, unchanged:
+// records carrying it exist in production buckets today, some of them naming
+// their backend by hostname, so nothing here may grow stricter. The new Addrs
+// set gets the stricter rail instead — see validAddrsElement.
+func validAddr(a string) error {
+	h, p, err := net.SplitHostPort(a)
+	if err != nil || h == "" || p == "" {
+		return fmt.Errorf("addr %q: want a TCP upstream as host:port (e.g. 127.0.0.1:8090)", a)
+	}
+	// Parse port as integer and validate range 1..65535. net.SplitHostPort
+	// accepts garbage ports (e.g. "127.0.0.1:abc") — we need to refuse them
+	// here at the door, not discover them months later as a route that never
+	// connects (the -backing unti class of incident).
+	portNum, err := strconv.ParseUint(p, 10, 16)
+	if err != nil || portNum == 0 {
+		return fmt.Errorf("addr %q: port must be an integer in the range 1..65535", a)
+	}
+	// 169.254.0.0/16 — IPv4 link-local, which on every cloud box the platform
+	// runs on is the instance metadata service (169.254.169.254) and its
+	// neighbours. An upstream is a URL the edge fetches on the caller's
+	// behalf, so a route pointed there is an SSRF into the box's own
+	// credential endpoint, dressed as an ordinary proxy. Refused at the same
+	// door the port range is, so the record can never reach a box.
+	//
+	// This rail is DELIBERATELY minimal (ruling 2026-08-12): loopback and
+	// RFC1918 stay allowed, because that is where every legitimate addr-backed
+	// route on the fleet points today (127.0.0.1:8090 consoles, private-subnet
+	// tenants). The wider question — whether a MEMBER should be able to state
+	// an upstream at all without a manifest opt-in, and what tenant isolation
+	// means for one — is escalated separately; do not widen this check into an
+	// answer for it.
+	if ip := net.ParseIP(h); ip != nil && ip.To4() != nil && ip.IsLinkLocalUnicast() {
+		return fmt.Errorf("addr %q: 169.254.0.0/16 is link-local (the cloud metadata service lives there) — an upstream must be a real backend address", a)
+	}
+	return nil
+}
+
+// validAddrsElement is validAddr plus the two rails the NEW Addrs set carries
+// and the legacy Addr cannot (wire-compat: no record in any bucket carries
+// Addrs yet, so this field's rules can be written the way they should have
+// been all along, while Addr keeps exactly the checks it shipped with).
+//
+//  1. The host must be an IP LITERAL. validAddr's link-local refusal only
+//     looks at a parsed IP, so a NAME skips it entirely and
+//     "md.attacker.example:80" resolving to 169.254.169.254 walks straight
+//     through the very rail that exists to stop it. A name cannot be
+//     validated at the door at all, in fact: the platform dials these
+//     upstreams itself, and whatever a name resolved to when the record was
+//     written is not what it must resolve to when the edge connects — the
+//     target is free to move after validation. An address that is checked
+//     here and dialled there has to be the same address.
+//  2. Link-local is refused in BOTH families, unicast and multicast:
+//     169.254.0.0/16 AND fe80::/10 (plus ff02::/16), because a box reaches
+//     its metadata service over IPv6 as readily as IPv4 and "[fe80::1]:80"
+//     is the same SSRF wearing the other family's clothes.
+//
+// Everything else validAddr allows stays allowed here — loopback and RFC1918
+// are where every legitimate addr-backed route on the fleet points today
+// (127.0.0.1:8090 consoles, private-subnet tenants). This is the metadata
+// rail closing its own holes, not a widening of it.
+func validAddrsElement(a string) error {
+	if err := validAddr(a); err != nil {
+		return err
+	}
+	h, _, err := net.SplitHostPort(a)
+	if err != nil {
+		return fmt.Errorf("addr %q: want a TCP upstream as host:port (e.g. 127.0.0.1:8090)", a)
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return fmt.Errorf("addrs: upstream %q names a host, not an IP: the platform dials these addresses itself, and a name can resolve somewhere else after this check passes — state the backend's IP address as ip:port (e.g. 10.0.0.1:3000)", a)
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("addrs: upstream %q is link-local (169.254.0.0/16 and fe80::/10, where the cloud metadata service lives) — an upstream must be a real backend address", a)
+	}
+	return nil
+}
+
+// ValidRecordHost applies the host rail this record actually needs (design
+// §3.2). ValidHost is path-traversal defence: it is what keeps a hostile
+// host from reaching the <host>.sock and <host>.db path segments as anything
+// but an opaque, safe component, and it stays exactly where that danger is.
+// A record that derives no filesystem path has no such exposure — its host
+// reaches a bucket key and the edge's routing table only — so it needs the
+// shape check alone, which is what lets an apex (carloku.com) or a console's
+// own hostname be expressed at all.
+func ValidRecordHost(rec Record, domain string) bool {
+	if rec.DerivesPaths() {
+		return ValidHost(rec.Host, domain)
+	}
+	return ValidHostShape(rec.Host)
 }
 
 // regionPoolRe is the shared charset for a region or pool code: lowercase
@@ -291,23 +642,70 @@ func DeleteRecord(ctx context.Context, s release.Store, acct, app, host string) 
 	return s.Delete(ctx, RecordKey(acct, app, host))
 }
 
+// UpdateRecord rewrites an EXISTING instance record, guarded by the etag the
+// caller read it under. Three writes now touch a record and each has its own
+// contract, deliberately:
+//
+//   - CreateRecord is create-only ("" etag): a lost race is a permanent 409,
+//     because two signups for one host must never silently merge.
+//   - SetRecordRegion is an internal read-modify-write that retries once: it
+//     stamps ONE field from a placement decision made elsewhere, so re-reading
+//     and re-applying on a lost race changes nothing about what it meant.
+//   - This one surfaces the conflict. Its caller is the console's member-facing
+//     PATCH door, where the read and the write are one decision — a member sent
+//     the upstream set they wanted GIVEN the record they were shown — so a
+//     silent retry would re-apply that decision on top of a body nobody read,
+//     which is the clobber PutManifestIfMatch's own doc comment records the
+//     cost of.
+//
+// The record is marshaled here, by the same json.Marshal every other writer
+// uses: the caller hands over a whole provision.Record (already
+// ValidateShape'd) and never hand-builds the object body, so field ORDER and
+// omitempty behaviour — which the registry's joined addrs column compares
+// verbatim — cannot drift between the create path and this one.
+//
+// An empty etag is rejected rather than quietly becoming a create-only Put:
+// this verb is "rewrite what I read", and a caller that reached here with no
+// etag read nothing.
+func UpdateRecord(ctx context.Context, s release.Store, rec Record, etag string) error {
+	if etag == "" {
+		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
+			rec.Account, rec.App, rec.Host)
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, RecordKey(rec.Account, rec.App, rec.Host), body, etag)
+	return err
+}
+
 // GetRecord reads and validates one instance record. A body whose own
 // Host/App/Account disagree with the key path it was read from is refused
 // rather than trusted — the same "never guessed at" discipline
 // AccountManifest's sqid-in-path-and-body carries.
 func GetRecord(ctx context.Context, s release.Store, acct, app, host string) (*Record, error) {
-	raw, _, err := s.Get(ctx, RecordKey(acct, app, host))
+	rec, _, err := GetRecordETag(ctx, s, acct, app, host)
+	return rec, err
+}
+
+// GetRecordETag is GetRecord carrying the etag its bytes were read under —
+// for a caller that must write back GUARDED against what it read
+// (UpdateRecord), not against whatever is there at write time. Same seam,
+// same reason, as GetManifestETag beside PutManifestIfMatch.
+func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string) (*Record, string, error) {
+	raw, etag, err := s.Get(ctx, RecordKey(acct, app, host))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var rec Record
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+		return nil, "", fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 	}
 	if rec.Account != acct || rec.App != app || rec.Host != host {
-		return nil, fmt.Errorf("provision: record %s/%s/%s: record disagrees with its own path", acct, app, host)
+		return nil, "", fmt.Errorf("provision: record %s/%s/%s: record disagrees with its own path", acct, app, host)
 	}
-	return &rec, nil
+	return &rec, etag, nil
 }
 
 // ListRecords lists an app's instance records, sorted by host, capped at

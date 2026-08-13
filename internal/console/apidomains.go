@@ -28,6 +28,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -139,14 +140,35 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 // route, write. Idempotent by design (the titogo contract): re-attaching a
 // hostname this app already holds is 200 with created false, converging the
 // route if it moved, and a hostname anyone ELSE holds is the neutral 409.
+//
+// The optional kind/channel body fields are `carlos deploy`'s first-route
+// extras (#82): kind "static" routes the attach through the shared
+// attachDomain core (domainattach.go) instead of the route-defaulting below
+// (which needs an instance record a static app never has). The core itself
+// decides what the attach means — an app holding a ready route gets an
+// alias claim naming it; one holding none gets the claim AND a declared
+// static provision record the reconciler materializes as the app's first
+// route. route and kind together are refused: an alias target and a
+// first-route mint are two different instructions.
 func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
 		return
 	}
 	var in struct {
-		Host  string `json:"host"`
-		Route string `json:"route"`
+		Host    string `json:"host"`
+		Route   string `json:"route"`
+		Kind    string `json:"kind"`
+		Channel string `json:"channel"`
+		// Wildcard and Catchall are the woodstar-carloku capability flips
+		// (Task 5), decoded as pointers so an ABSENT field means "leave
+		// unchanged" — the same tri-state rule apps place's -target and
+		// instances' converge flags already live by. nil never reaches
+		// SetClaimCapabilities: setDomainCapabilities below reads the
+		// claim's current values first and only overrides the one(s) the
+		// caller actually named.
+		Wildcard *bool `json:"wildcard,omitempty"`
+		Catchall *bool `json:"catchall,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -165,8 +187,37 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
+	if in.Kind != "" && in.Route != "" {
+		jsonError(w, http.StatusBadRequest,
+			"route and kind are two different instructions — name a route to alias, or a kind to mint, not both")
+		return
+	}
+	if in.Kind != "" && in.Kind != "static" {
+		jsonError(w, http.StatusBadRequest, "kind must be \"static\"")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	if in.Kind == "static" {
+		// The shared core decides alias-vs-first-route itself (readyRouteHost
+		// is ITS question — no pre-read here): a ready route makes this an
+		// ordinary alias claim naming it, none makes the host the app's
+		// first route (claim + declared static record). The answer comes
+		// from the core's result: on the first-route branch the host IS the
+		// route the record just declared; on the alias branch it is the
+		// route the claim names.
+		res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		route := res.Claim.Route
+		if res.FirstRoute {
+			route = host
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": res.Created})
+		return
+	}
 	route, ok := s.resolveAliasRoute(ctx, w, acct, app, in.Route)
 	if !ok {
 		return
@@ -176,6 +227,14 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// UTC, like every other timestamp written to the bucket: these claims
 		// are read on boxes in other regions.
 		CreatedAt: time.Now().UTC().Format(time.RFC3339), CreatedBy: principal,
+		// Wildcard and Catchall are deliberately NOT populated from `in`
+		// here, even though the request body may carry them: AttachClaim's
+		// create path marshals this literal verbatim, so any value placed on
+		// it lands with no CNAME gate and no delegation-zone check. The only
+		// legal writer of these two fields is SetClaimCapabilities, called
+		// below, AFTER this write has already established ownership (a
+		// review finding on Task 1 — an attach body smuggling
+		// "wildcard":true alongside host/route must not reach this literal).
 	})
 	if errors.Is(err, domains.ErrHostUnavailable) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
@@ -204,7 +263,121 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// for a write that failed would send every box looking for nothing.
 		s.bumpSerial(ctx)
 	}
+	// Capability flip: only when the caller actually named one of the two
+	// fields — a bare attach (both nil) must never touch Wildcard/Catchall,
+	// the same "absent means unchanged" contract the CLI's fs.Visit-gated
+	// flags rely on.
+	if in.Wildcard != nil || in.Catchall != nil {
+		if !s.setDomainCapabilities(w, r, ctx, acct, app, principal, host, in.Wildcard, in.Catchall) {
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
+}
+
+// setDomainCapabilities applies an attach body's optional wildcard/catchall
+// flip AFTER the underlying claim attach above has already succeeded and
+// established ownership. ok=false means a response has already been
+// written — the same resolveAliasRoute convention this file already uses.
+//
+// Absent fields mean "leave unchanged": the door reads the claim's CURRENT
+// capabilities as the baseline and overrides only the field(s) the caller
+// actually named, so a caller flipping catchall alone cannot accidentally
+// clear an already-enabled wildcard, and vice versa.
+func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app, principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
+	cur, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	if err != nil {
+		log.Printf("console: api domains capabilities %s/%s %s: read after attach: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not update the hostname's capabilities — try again")
+		return false
+	}
+	wildcard, catchall := cur.Wildcard, cur.Catchall
+	if wantWildcard != nil {
+		wildcard = *wantWildcard
+	}
+	if wantCatchall != nil {
+		catchall = *wantCatchall
+	}
+	// enabling is the false->true TRANSITION only — re-sending wildcard:true
+	// for a claim that already has it must not re-run the gate. Two reasons:
+	// the CNAME lookup is a live, sequential, request-path DNS round trip
+	// (IMPORTANT-2, Task 5 review), and titogo's router re-attaches every
+	// hostname (with whatever capability flags it was minted with) on every
+	// reload pass — gating on the transition is what keeps a resolver blip
+	// from 422ing an otherwise idempotent, already-successful re-attach.
+	enabling := wantWildcard != nil && *wantWildcard && !cur.Wildcard
+	switch {
+	case wantWildcard != nil && !*wantWildcard:
+		// Disabling wildcard cascades catchall off in the SAME call —
+		// turning off never requires DNS, and a caller disabling wildcard is
+		// not asking for a 422. The door normalizes here rather than calling
+		// SetClaimCapabilities with catchall still true and letting its own
+		// ErrCatchallNeedsWildcard refuse a request that was never asking to
+		// enable anything.
+		catchall = false
+	case enabling:
+		// Enabling wildcard requires a configured delegation zone and a live
+		// _acme-challenge CNAME delegating to it — the claim-derived-
+		// wildcards spec's ACME story (§4): this deployment's own zone
+		// issues the wildcard cert, so it must control the challenge record.
+		if s.delegationZone == "" {
+			jsonError(w, http.StatusUnprocessableEntity, "deployment has no delegation zone configured")
+			return false
+		}
+		if !s.delegationCNAMEDelegated(ctx, host) {
+			jsonError(w, http.StatusUnprocessableEntity,
+				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
+			return false
+		}
+	}
+	capChanged, err := domains.SetClaimCapabilities(ctx, s.cfg.Releases, host, acct.Sqid, app, wildcard, catchall)
+	if errors.Is(err, domains.ErrCatchallNeedsWildcard) {
+		jsonError(w, http.StatusUnprocessableEntity, err.Error())
+		return false
+	} else if errors.Is(err, domains.ErrHostUnavailable) {
+		// The family's byte-identical 404 discipline, copied verbatim (not
+		// jsonError — a distinct shape here would itself be a tell). This
+		// fires only after the attach above already proved ownership, so in
+		// practice it means the claim changed hands between that write and
+		// this one — vanishingly rare, but the response must still leak
+		// nothing to whoever is now asking.
+		http.NotFound(w, r)
+		return false
+	} else if err != nil {
+		log.Printf("console: api domains capabilities %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not update the hostname's capabilities — try again")
+		return false
+	}
+	if capChanged {
+		s.audit(acct, app, principal, "domain-capabilities",
+			fmt.Sprintf("set %s wildcard=%v catchall=%v (cli)", host, wildcard, catchall))
+		s.bumpSerial(ctx)
+		// #165's exported index-writer is called here once it lands — a
+		// capability flip must reach the fast-path claims index (see plan:
+		// claim-derived-wildcards, Task 5 addendum).
+	}
+	return true
+}
+
+// delegationCNAMEDelegated reports whether host's _acme-challenge CNAME
+// already points at this deployment's delegation zone — the same check the
+// attach gate and the list stamp both use, so a claim's delegation_status
+// can never disagree with what an attach would decide right now. Both sides
+// are trailing-dot-normalized before comparing: net.DefaultResolver's
+// LookupCNAME answers with a fully-qualified name (trailing dot), a hand-
+// typed zone rarely carries one, and the comparison must not care which.
+// The comparison is also case-INsensitive (strings.EqualFold): DNS names
+// compare case-insensitively by definition (RFC 4343), and a resolver
+// answers in the record's own authored case — a customer who typed their
+// CNAME target in mixed case must not read as a permanently broken
+// delegation.
+func (s *Server) delegationCNAMEDelegated(ctx context.Context, host string) bool {
+	got, err := s.lookupCNAME(ctx, "_acme-challenge."+host)
+	if err != nil {
+		return false
+	}
+	want := "_acme-challenge." + host + "." + s.delegationZone
+	return strings.EqualFold(strings.TrimSuffix(got, "."), strings.TrimSuffix(want, "."))
 }
 
 // handleAPIDomainDetach releases a hostname. Always 200, whatever was there:
@@ -231,6 +404,22 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The first-route half (#82): a claim with an empty Route minted the
+	// app's own primary route via a declared provision record, and that
+	// record must go BEFORE the claim — the mirror of attach's claim-then-
+	// record order, so a failure here cannot leave a record materializing a
+	// route for a host anyone may now claim. Only the caller's own
+	// first-route claim takes this branch; every other shape (absent,
+	// another owner's, an alias) skips it silently and DetachClaim's own
+	// neutrality answers as before.
+	if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
+		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
+		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+			log.Printf("console: api domains detach %s/%s %s: record delete: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
+			return
+		}
+	}
 	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api domains detach %s/%s %s: %v", acct.Sqid, app, host, err)
@@ -249,13 +438,31 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 // (host, route) joined with what the fleet actually reports for it. Status is
 // "live" or "pending" and never absent; the two reading columns omit when
 // unstamped, the same unknown-stays-absent convention status.AliasReading
-// itself uses.
+// itself uses. Guidance is the point-your-DNS-here instruction, present
+// exactly when DNSStatus is anything but "pointing" — the same words and
+// the same condition as the console Settings page (domainGuidance, view.go),
+// so `carlos deploy`'s DNS-guidance exit and the page a member opens next
+// can never tell them two different stories. Additive: a client that
+// predates it simply never decodes it.
 type domainListItem struct {
 	Host          string `json:"host"`
 	Route         string `json:"route"`
 	Status        string `json:"status"`
 	DNSStatus     string `json:"dns_status,omitempty"`
 	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Guidance      string `json:"guidance,omitempty"`
+	// Wildcard and Catchall (Task 5) copy the claim's own capability bits
+	// verbatim — always present, true or false, the same "known state"
+	// convention Created/Removed use on the attach/detach answers (never
+	// omitted the way an unstamped reading is).
+	Wildcard bool `json:"wildcard"`
+	Catchall bool `json:"catchall"`
+	// DelegationStatus stamps "delegated"/"missing" from the SAME CNAME
+	// check the attach gate uses, live on every list call — never cached
+	// from whenever wildcard was enabled. Omitted (not "unknown") when the
+	// deployment has no delegation zone configured, or the claim doesn't
+	// have Wildcard: there is nothing to report in either case.
+	DelegationStatus string `json:"delegation_status,omitempty"`
 }
 
 // handleAPIDomainList answers `carlos domains list`: this app's claims, each
@@ -280,24 +487,61 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	readings := aliasReadings(ctx, s.cfg.Releases, time.Now())
-	out := make([]domainListItem, 0, len(claims))
+	// This app's claims, host-sorted BEFORE the loop below — not just for
+	// the answer's own stable order (the Store.List contract makes no
+	// promise, and a terminal listing that shuffles between calls reads as
+	// churn), but because the sort order also decides which claims fall
+	// inside domainListCNAMELookupCap: sorting after the loop would let the
+	// store's arbitrary iteration order pick a different 8 hosts every call.
+	var mine []domains.Claim
 	for _, c := range claims {
-		if c.Account != acct.Sqid || c.App != app {
-			continue
+		if c.Account == acct.Sqid && c.App == app {
+			mine = append(mine, c)
 		}
-		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending"}
+	}
+	sort.Slice(mine, func(i, j int) bool { return mine[i].Host < mine[j].Host })
+	out := make([]domainListItem, 0, len(mine))
+	lookups := 0
+	for _, c := range mine {
+		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
+			Wildcard: c.Wildcard, Catchall: c.Catchall}
 		if reading, ok := readings[c.Host]; ok {
 			item.Status = "live"
 			item.DNSStatus = reading.DNSStatus
 			item.CertExpiresAt = reading.CertExpiresAt
 		}
+		if item.DNSStatus != "pointing" {
+			item.Guidance = domainGuidance(c.Host, s.cfg.EdgeIPs)
+		}
+		// Each stamp is a live, sequential, uncancellable-per-call DNS round
+		// trip on the request path (lookupCNAME) — capped at
+		// domainListCNAMELookupCap per list call so an app with dozens of
+		// wildcard-enabled hostnames cannot turn one `carlos domains list`
+		// into dozens of resolver round trips. Hosts beyond the cap (in the
+		// same host-sorted order the answer itself uses) simply omit
+		// delegation_status — the same "nothing to report yet" reading a
+		// disabled wildcard or an unset zone already gets, never an error.
+		if c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap {
+			lookups++
+			if s.delegationCNAMEDelegated(ctx, c.Host) {
+				item.DelegationStatus = "delegated"
+			} else {
+				item.DelegationStatus = "missing"
+			}
+		}
 		out = append(out, item)
 	}
-	// Host-sorted, because the Store.List contract does not promise an order
-	// and a terminal listing that shuffles between calls reads as churn.
-	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	writeJSON(w, http.StatusOK, map[string]any{"domains": out})
 }
+
+// domainListCNAMELookupCap bounds how many live CNAME lookups one
+// `carlos domains list` call may perform (IMPORTANT-2, Task 5 review): the
+// stamp is a real DNS round trip per wildcard-enabled hostname, sequential
+// and on the request path, so an unbounded loop turns a listing into a
+// resolver-latency multiplier. Claims beyond the cap (in host-sorted order)
+// list with delegation_status simply omitted, exactly like an unset zone —
+// never an error, never a partial/misleading stamp.
+const domainListCNAMELookupCap = 8
 
 // aliasReadings builds a hostname -> reading map from every NON-STALE box's
 // own private Metrics.Aliases (status/boxes/*.json), through status.LoadBoxes

@@ -466,6 +466,16 @@ type Config struct {
 	// behind the typed bucket name and a passkey — it spends no money and
 	// destroys only that account's own data.
 	StoreOperators []string
+	// DelegationZone is CARLOS_ACME_DELEGATION_ZONE — this deployment's own
+	// zone that a wildcard-enabled claim's _acme-challenge CNAME must
+	// delegate to (the edge's newWildcardFromEnv reads the same variable for
+	// the same reason: claim-derived-wildcards spec §4). Deliberately
+	// independent of AppsDomain — #167's blind spot was conflating the two.
+	// "" is a legal deployment: wildcard enable then refuses every request
+	// with "deployment has no delegation zone configured" rather than
+	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
+	// construction, same as RedirectHosts is normalized into `redirects`.
+	DelegationZone string
 }
 
 // Server is the console's http.Handler.
@@ -533,6 +543,35 @@ type Server struct {
 	// cliNotified: without this a test racing to fill shipSem would have no
 	// way to know the earlier requests actually hold it yet.
 	shipStarted chan struct{}
+	// delegationZone and lookupCNAME are the wildcard-capability door's two
+	// seams (apidomains.go). delegationZone is cfg.DelegationZone, shape-
+	// validated and normalized once here (normalizeDelegationZone);
+	// lookupCNAME takes the request's own ctx — the same ctx-first idiom
+	// internal/edge/wildcard.go already uses for its DNS lookups — and
+	// defaults to net.DefaultResolver.LookupCNAME. Tests stub it directly on
+	// a constructed Server, the same way they override fx.srv.cfg.DenyDomains
+	// post-construction.
+	delegationZone string
+	lookupCNAME    func(ctx context.Context, host string) (string, error)
+}
+
+// normalizeDelegationZone lowercases, trims, and shape-validates raw (from
+// CARLOS_ACME_DELEGATION_ZONE): a value that isn't a legal hostname degrades
+// to "" — delegation off — rather than being handed to lookupCNAME verbatim
+// or failing boot. Mirrors the edge's own validation of the same variable
+// (internal/edge/wildcard.go's newWildcardFromEnv), so a zone the edge would
+// refuse never gets ACCEPTED here only to make every wildcard-enable request
+// dial a garbage DNS query. "" already has a well-defined, honest answer —
+// every enable request refuses with "deployment has no delegation zone
+// configured" — so a badly-typed zone gets exactly that, not a crash or a
+// distinguishable error.
+func normalizeDelegationZone(raw string) string {
+	zone := strings.ToLower(strings.TrimSpace(raw))
+	if zone != "" && !provision.ValidHostShape(zone) {
+		log.Printf("console: CARLOS_ACME_DELEGATION_ZONE %q is not a valid domain — delegation off, wildcard-enable requests refuse with \"no delegation zone configured\" until it's fixed", raw)
+		return ""
+	}
+	return zone
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -585,7 +624,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
 		// goroutines and buffers without bound.
-		shipSem: make(chan struct{}, 2),
+		shipSem:        make(chan struct{}, 2),
+		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
+		lookupCNAME:    net.DefaultResolver.LookupCNAME,
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
@@ -652,6 +693,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
+	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/detach", s.handleAppDomainDetach)
 
 	// Customer fleets (Task 9): the owner's own remote boxes and what's
 	// placed on them — member-readable, owner-gated for rotate/detach
@@ -2210,8 +2255,15 @@ func (s *Server) audit(acct *Account, app, addr, action, detail string) {
 // it, because rewriting a different id there would re-home every platform
 // domain the account owns. It also covers the accounts that predate this
 // feature (the built-in ops account, and any minted while the bucket was
-// unreachable). Best-effort: failures are logged, never fail the page.
+// unreachable). Best-effort: failures are logged, never fail the page — which
+// a bucketless console (s.cfg.Releases == nil) is the extreme case of: there
+// is nothing to read OR backfill, so every appPage view on such a console
+// panicked here until #82 Task 5's Settings-without-a-bucket coverage caught
+// it; nil is now just another "nothing to do" the caller never sees.
 func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
+	if s.cfg.Releases == nil {
+		return
+	}
 	key := AccountManifestKey(acct.Sqid)
 	_, _, err := s.cfg.Releases.Get(ctx, key)
 	if err == nil {

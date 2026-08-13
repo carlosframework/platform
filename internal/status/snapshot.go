@@ -93,6 +93,16 @@ type Probes struct {
 	// unknown/not-applicable for both, never a guess.
 	Release string
 	Tunnel  string
+	// Upstreams is this box's edge probe table — route host -> per-upstream
+	// state — read WHOLE from the prober on every tick (internal/edge's
+	// Edge.UpstreamStates), never accumulated across ticks. That rebuild is
+	// the field's staleness contract: a route the box has stopped probing
+	// (deleted, or its addrs cleared) simply isn't in the next tick's map, so
+	// no ghost entry can outlive the route that produced it. Empty/nil means
+	// this box probes nothing — the shape of every box with no multi-upstream
+	// route, which is most of them — and publishes as an absent key, not an
+	// empty object.
+	Upstreams map[string][]UpstreamState
 
 	// Aliases is this box's route_aliases rows (registry.RouteAlias), the
 	// agent's reg.ListAliases() read at statusTick — carried through raw so
@@ -102,6 +112,33 @@ type Probes struct {
 	// here means "no aliases known this tick," identical on the wire to "no
 	// alias rows exist."
 	Aliases []registry.RouteAlias
+}
+
+// UpstreamState is one upstream's health as the edge's prober currently sees
+// it: what it believes, when that belief last changed, and why.
+//
+// It lives HERE, in the writer of the snapshot, rather than in internal/edge
+// where the prober that fills it lives, for one reason: this is a WIRE type on
+// status/boxes/<label>.json, and its readers are the console
+// (internal/console's box-detail views, which already parse BoxMetrics) and
+// operators. Declaring it in internal/edge would force every one of those
+// readers to import the edge — the whole ACME/DNS/proxy stack — just to name
+// the shape of a struct it decodes. internal/edge aliases this type instead
+// (type UpstreamState = status.UpstreamState), so the prober keeps writing
+// UpstreamState in its own package with no conversion at the boundary, and the
+// dependency runs edge -> status, the direction that leaves internal/status a
+// leaf over registry/release.
+//
+// Like everything else under Box.Metrics this is PRIVATE: Addr is a real
+// backend address and the map key is a real route host, safe here only because
+// BuildFleet never copies Metrics into the public fleet.json (see the package
+// doc comment).
+type UpstreamState struct {
+	Addr      string    `json:"addr"`
+	Up        bool      `json:"up"`
+	Since     time.Time `json:"since"`                // last transition (or the sync that started this prober)
+	Fails     int       `json:"fails"`                // consecutive probe failures
+	LastError string    `json:"last_error,omitempty"` // dial vs status, for the log/dashboard
 }
 
 // BoxMetrics is the raw, PRIVATE block: real numbers, never banded. It lives
@@ -127,6 +164,19 @@ type BoxMetrics struct {
 	// no versioned route, same "absent, not empty" rule as the rest of this
 	// block.
 	RouteVersions map[string]string `json:"route_versions,omitempty"`
+	// Upstreams is the box's per-upstream probe table, route host -> the
+	// UpstreamState of each addr behind it (multi-upstream routes only; a
+	// single-addr route with no health config is never probed and never
+	// appears). It is RouteVersions' twin in every way that matters here: a
+	// hostname-keyed map that belongs in this block and nowhere else, carried
+	// straight through from Probes.Upstreams with no banding, and omitted
+	// entirely — not present-and-empty — on a box that probes nothing, so
+	// every consumer written before this field parses such a box unchanged.
+	//
+	// Size is bounded by (probed routes × addrs per route) — a handful of
+	// entries on the busiest box today, and self-limiting: only routes an
+	// operator gave an addr list AND a health block are in it at all.
+	Upstreams map[string][]UpstreamState `json:"upstreams,omitempty"`
 	// Aliases is issue #151's per-hostname DNS/cert status, keyed by the
 	// alias hostname — the box's own route_aliases rows only (CollectBox is
 	// called per-box, same scope as RouteVersions above), never a fleet-wide
@@ -432,21 +482,30 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		ExpiredCanaries:    p.ExpiredCanaries,
 	}
 
-	// Metrics attaches only when something is known — an all-unknown Probes
-	// AND no versioned route AND no alias reading publishes no block at all,
-	// the same "unknown stays absent, never a guess" rule every other field
-	// on Box follows, and it keeps a box that can't answer any of the eight
-	// fields indistinguishable on the wire from a box running code that
-	// predates Metrics entirely.
+	// Metrics attaches only when something is known — an all-unknown Probes,
+	// no versioned route, no alias reading AND nothing probed publishes no
+	// block at all, the same "unknown stays absent, never a guess" rule every
+	// other field on Box follows, and it keeps a box that can't answer any of
+	// the eight fields indistinguishable on the wire from a box running code
+	// that predates Metrics entirely. An EMPTY (non-nil) probe or alias table
+	// counts as nothing known for exactly the same reason an empty
+	// routeVersions map does: a box with no multi-upstream route (or no
+	// alias) has nothing to say, not something empty to say.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
-		len(routeVersions) > 0 || len(aliasReadings) > 0 {
+		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel,
 			RouteVersions: routeVersions,
 			Aliases:       aliasReadings,
+			// Carried through as the prober handed it over: proberSet.State
+			// already returns a fresh copy per call, so there is nothing here
+			// for a later probe tick to mutate under the marshaller. An empty
+			// map (rather than nil) reaching this line can only happen
+			// alongside another known field above, and omitempty drops it.
+			Upstreams: p.Upstreams,
 		}
 	}
 
