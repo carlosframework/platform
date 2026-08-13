@@ -138,6 +138,12 @@ func loadConfig(path string) (cliConfig, error) {
 		cfg.Console = n
 	}
 	cfg.Account = strings.TrimSpace(cfg.Account)
+	// Same trim for every defaults key: {"app": "shop "} would otherwise
+	// travel as shop%20 and 404 confusingly.
+	cfg.App = strings.TrimSpace(cfg.App)
+	cfg.Kind = strings.TrimSpace(cfg.Kind)
+	cfg.Artifact = strings.TrimSpace(cfg.Artifact)
+	cfg.Target = strings.TrimSpace(cfg.Target)
 	return cfg, nil
 }
 

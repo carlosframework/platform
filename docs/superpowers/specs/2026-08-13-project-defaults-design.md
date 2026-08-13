@@ -108,6 +108,30 @@ project defaults`).
   empty chooser reader).
 - `carlosTestEnv` rules for anything shelling the binary.
 
+## Review amendments (Opus, 2026-08-13 — all applied)
+
+- **Config artifacts are confined to the config's project tree**
+  (`projectArtifact`): absolute paths, `..`-escapes and out-of-tree
+  symlinks are refused — a committed `{"artifact": "../../.carlos"}`
+  would otherwise pack the operator's credentials and PUBLISH them on
+  the zero-question second run. Artifacts resolve against the config's
+  root, so a saved `./public` works from any subdirectory; the wizard
+  path is unconfined (a human typed it, uncommitted).
+- **Channel-ambiguity is typed** (`errAmbiguousChannel`), never
+  text-matched: the no-instances refusal mentions `-channel` too, and a
+  text match once turned that hard refusal into a ship+promote.
+- The artifact is injected as `fs.Parse([]string{"--", artifact})` — a
+  `-`-prefixed config value is a path, never a flag.
+- **Save offers cover only interactively-resolved values**: the muted
+  single-app auto-resolve never prompts, and deploy suppresses the
+  account/app choosers' inline offers (`deferSaves`) so first-run makes
+  exactly ONE combined offer. Other verbs may still ask once per chooser
+  they actually ran.
+- A config with `artifact` but no `kind` infers kind from what the
+  artifact is (dir → static), as the wizard does.
+- Config values are trimmed; a typo'd created-app name errors as a typo,
+  not as "no apps".
+
 ## Out of scope
 
 - Building artifacts (rastrillo/CI's job — the CLI ships bytes it is

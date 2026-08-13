@@ -59,6 +59,14 @@ type apiSession struct {
 	// defApp memoizes defaultApp's answer, defAcct's rule for the sibling
 	// flag: one resolution — and at most one chooser — per invocation.
 	defApp string
+	// appPrompted records that defaultApp's answer came from the CHOOSER —
+	// only interactively-resolved values belong in a save offer (a silent
+	// single-app auto-resolve prompting "save?" on every run would nag).
+	appPrompted bool
+	// deferSaves suppresses the inline save offers (account chooser, app
+	// chooser): set by zero-arg deploy, whose ONE combined offer at the end
+	// of first-run resolution covers everything (spec: one save offer).
+	deferSaves bool
 }
 
 // resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
@@ -489,6 +497,12 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 			dest = ""
 		}
 	}
+	if s.deferSaves {
+		// Zero-arg deploy makes ONE combined save offer at the end of
+		// first-run resolution — the chooser's own prompt would be a
+		// second question about the same file.
+		dest = ""
+	}
 	picked, save, err := chooseAccount(chooserIn, stdout, s.console, accts, dest)
 	if err != nil {
 		return apiAcct{}, err
@@ -574,7 +588,8 @@ func (s *apiSession) defaultApp(ctx context.Context, acct apiAcct, offerSave boo
 		return "", err
 	}
 	s.defApp = picked
-	if offerSave {
+	s.appPrompted = true
+	if offerSave && !s.deferSaves {
 		offerSaveProjectDefaults(s.console, entry.Name, map[string]any{"app": picked},
 			fmt.Sprintf("save %s as this project's default app", picked))
 	}
