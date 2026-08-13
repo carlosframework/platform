@@ -71,9 +71,6 @@ func runLogs(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, logsUsage) }
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal(logsUsage)
-	}
 
 	q := url.Values{}
 	for k, v := range map[string]string{
@@ -93,8 +90,9 @@ func runLogs(args []string) {
 
 	sess := requireAPISession("logs", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, logsUsage)
 	ctx := context.Background()
-	res, err := sess.logsGet(ctx, acct, *app, q)
+	res, err := sess.logsGet(ctx, acct, app2, q)
 	if err != nil {
 		log.Fatalf("logs: %v", err)
 	}
@@ -127,7 +125,7 @@ func runLogs(args []string) {
 		if cursor != "" {
 			fq.Set("cursor", cursor)
 		}
-		res, err := sess.logsGet(ctx, acct, *app, fq)
+		res, err := sess.logsGet(ctx, acct, app2, fq)
 		if err != nil {
 			// A follow rides through a blip; the next poll answers or the
 			// member interrupts. Say it once per failure, quietly.

@@ -41,10 +41,11 @@ func runDeploy(args []string) {
 	hostFlag := fs.String("host", "", "scope channel resolution and the watch to one instance host (required for an app with no instances, e.g. a static site)")
 	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
-			"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
-			"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>")
+	usage := "usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
+		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
+		"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>"
+	if fs.NArg() == 0 {
+		log.Fatal(usage)
 	}
 	if *ver == "" {
 		*ver = gitShortHead()
@@ -61,6 +62,7 @@ func runDeploy(args []string) {
 	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
 	printUsing(stdout, sess)                      // printed HERE, once: runShipAPI's own banner is suppressed below
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	*app = resolvedApp(sess, acct, *app, usage)
 	ctx := context.Background()
 	recs, _, _, err := sess.instanceList(ctx, acct, *app, "", "")
 	if err != nil {

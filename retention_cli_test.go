@@ -47,11 +47,14 @@ func TestReleasesRetentionRefusesOffPlusKeep(t *testing.T) {
 }
 
 func TestReleasesRetentionNeedsApp(t *testing.T) {
+	// -app resolves since the project-defaults spec (2026-08-13): with
+	// nothing configured the refusal names the missing SESSION, the real
+	// blocker — not a usage line for a flag that is no longer required.
 	out, err := runRetentionCLI(t, "releases", "retention")
 	if err == nil {
 		t.Fatalf("no -app exited 0: %s", out)
 	}
-	if !strings.Contains(out, "usage:") {
-		t.Fatalf("want usage line, got: %s", out)
+	if !strings.Contains(out, "no deployment target configured") {
+		t.Fatalf("want the no-target refusal, got: %s", out)
 	}
 }

@@ -30,11 +30,10 @@ func runReleasesRetention(args []string) {
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos releases retention -app <a> [-keep <n> [-dry-run] | -off] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
-	if name == "" {
-		log.Fatal(usage)
-	}
-	if err := validAppName(name); err != nil {
-		log.Fatalf("releases retention: %v", err)
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("releases retention: %v", err)
+		}
 	}
 	// Client-side gates before the server's: a request the console is
 	// certain to refuse should cost a typo nothing.
@@ -53,6 +52,7 @@ func runReleasesRetention(args []string) {
 	sess := requireRetentionAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
 	ctx := context.Background()
 	switch {
 	case *off:

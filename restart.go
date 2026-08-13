@@ -27,19 +27,20 @@ func runRestart(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to restart through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	if name == "" {
-		log.Fatal("usage: carlos restart -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
-	// Client-side gate before the server's, the same one `carlos apps create`
-	// applies: a name the console is certain to refuse should cost a typo
-	// nothing, and the shared write budget is spent per attempt.
-	if err := validAppName(name); err != nil {
-		log.Fatalf("restart: %v", err)
+	usage := "usage: carlos restart -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	if name != "" {
+		// Client-side gate before the server's, the same one `carlos apps create`
+		// applies: a name the console is certain to refuse should cost a typo
+		// nothing, and the shared write budget is spent per attempt.
+		if err := validAppName(name); err != nil {
+			log.Fatalf("restart: %v", err)
+		}
 	}
 
 	sess := requireRestartAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
 	res, err := sess.restart(context.Background(), acct, name)
 	if err != nil {
 		log.Fatalf("restart: %v", err)

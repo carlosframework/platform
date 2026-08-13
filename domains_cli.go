@@ -80,7 +80,7 @@ func runDomainsAttach(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	host := strings.TrimSpace(fs.Arg(0))
-	if *app == "" || host == "" || fs.NArg() > 1 {
+	if host == "" || fs.NArg() > 1 {
 		log.Fatal(domainsAttachUsage)
 	}
 	// -wildcard/-catchall are tri-state, the same reason apps place's
@@ -103,8 +103,9 @@ func runDomainsAttach(args []string) {
 	sess := requireAPISession("attach", *consoleFlag)
 	printUsing(stdout, sess)
 	acct := apiAccount(acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, domainsAttachUsage)
 	ctx := context.Background()
-	created, resolvedRoute, err := sess.domainAttach(ctx, acct, *app, host, strings.TrimSpace(*route), "", "", wildcardArg, catchallArg)
+	created, resolvedRoute, err := sess.domainAttach(ctx, acct, app2, host, strings.TrimSpace(*route), "", "", wildcardArg, catchallArg)
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
 	}
@@ -113,7 +114,7 @@ func runDomainsAttach(args []string) {
 	} else {
 		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("already attached"), host, resolvedRoute)
 	}
-	printDomainDNSLine(ctx, sess, acct, *app, host)
+	printDomainDNSLine(ctx, sess, acct, app2, host)
 }
 
 // printDomainDNSLine completes the job `carlos domains attach` promises
@@ -160,12 +161,14 @@ func runDomainsDetach(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	host := strings.TrimSpace(fs.Arg(0))
-	if *app == "" || host == "" || fs.NArg() > 1 {
+	if host == "" || fs.NArg() > 1 {
 		log.Fatal(domainsDetachUsage)
 	}
 	sess := requireAPISession("detach", *consoleFlag)
 	printUsing(stdout, sess)
-	removed, err := sess.domainDetach(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, host)
+	acct := apiAccount(acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, domainsDetachUsage)
+	removed, err := sess.domainDetach(context.Background(), acct, app2, host)
 	if err != nil {
 		log.Fatalf("domains detach: %v", err)
 	}
@@ -183,12 +186,11 @@ func runDomainsList(args []string) {
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal(domainsListUsage)
-	}
 	sess := requireAPISession("list", *consoleFlag)
 	printUsing(stdout, sess)
-	recs, err := sess.domainList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
+	acct := apiAccount(acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, domainsListUsage)
+	recs, err := sess.domainList(context.Background(), acct, app2)
 	if err != nil {
 		log.Fatalf("domains list: %v", err)
 	}

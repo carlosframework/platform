@@ -543,11 +543,15 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 	}{
 		{"domains no args", []string{"domains"}, "usage: carlos domains"},
 		{"domains bogus verb", []string{"domains", "bogus"}, "usage: carlos domains"},
-		{"attach no app", []string{"domains", "attach", "tickets.example.com"}, "usage: carlos domains attach"},
+		// The no-app cases stop on the missing SESSION since the
+		// project-defaults spec (2026-08-13): -app resolves once a session
+		// exists, so with nothing configured the real blocker is named —
+		// not a usage line for a flag that is no longer required.
+		{"attach no app", []string{"domains", "attach", "tickets.example.com"}, "no deployment target configured"},
 		{"attach no positional host", []string{"domains", "attach", "-app", "tito"}, "usage: carlos domains attach"},
-		{"detach no app", []string{"domains", "detach", "tickets.example.com"}, "usage: carlos domains detach"},
+		{"detach no app", []string{"domains", "detach", "tickets.example.com"}, "no deployment target configured"},
 		{"detach no positional host", []string{"domains", "detach", "-app", "tito"}, "usage: carlos domains detach"},
-		{"list no app", []string{"domains", "list"}, "usage: carlos domains list"},
+		{"list no app", []string{"domains", "list"}, "no deployment target configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := run(tc.args...)
