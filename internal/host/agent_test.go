@@ -1621,6 +1621,7 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
 // ---- stamped units for the metrics sweep (#110 column) ----------------------
 
 // TestStampedUnitNamesDedupesAndSkipsUnstamped pins the metrics sweep's one
