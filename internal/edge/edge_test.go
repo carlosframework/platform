@@ -162,7 +162,7 @@ func TestReloadPicksUpNewRoute(t *testing.T) {
 }
 
 func TestUnixSocketUpstream(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "u.sock")
+	sock := filepath.Join(tmpSockDir(t), "u.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		// Sandboxed environments block unix-socket listeners (EPERM); that is
@@ -1305,7 +1305,7 @@ func TestCacheBeforeWakeFullCycleOverPurgeSocket(t *testing.T) {
 
 	// The control socket the activator would create for this instance and
 	// hand it as CARLOS_CONTROL_SOCKET.
-	controlSocket := filepath.Join(t.TempDir(), "instance.sock.control")
+	controlSocket := filepath.Join(tmpSockDir(t), "instance.sock.control")
 	pl, err := ListenPurge(controlSocket, "sock-cycle.example.com", cache)
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {

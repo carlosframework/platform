@@ -24,7 +24,7 @@ func dialPurgeSocket(t *testing.T, socketPath string) *http.Client {
 }
 
 func TestListenPurgeRemovesCachedEntry(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpSockDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
 	cache.Put(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
@@ -54,7 +54,7 @@ func TestListenPurgeRemovesCachedEntry(t *testing.T) {
 }
 
 func TestListenPurgeCannotAffectAnotherHost(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpSockDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
 	cache.Put(CacheKey{Host: "other.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
@@ -78,7 +78,7 @@ func TestListenPurgeCannotAffectAnotherHost(t *testing.T) {
 }
 
 func TestListenPurgeSocketFileIsOwnerOnly(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpSockDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
 	if err != nil {
@@ -107,7 +107,7 @@ func TestListenPurgeSocketFileIsOwnerOnly(t *testing.T) {
 // that opens and closes a purge listener back-to-back around a single unit
 // start hits this every time, not just occasionally.
 func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpSockDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
 	if err != nil {
@@ -132,7 +132,7 @@ func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
 // Close can therefore keep issuing purges after Close returns, defeating
 // the whole point of closing the listener.
 func TestListenPurgeCloseRefusesRequestsOnAlreadyEstablishedConnections(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpSockDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
 	cache.Put(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
@@ -172,7 +172,7 @@ func TestListenPurgeCloseRefusesRequestsOnAlreadyEstablishedConnections(t *testi
 }
 
 func TestListenPurgeRemovesStaleSocketFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := tmpSockDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	if err := os.WriteFile(sock, []byte("stale"), 0600); err != nil {
 		t.Fatal(err)

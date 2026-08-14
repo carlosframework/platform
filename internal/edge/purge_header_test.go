@@ -699,7 +699,7 @@ func TestPurgeHeaderScrubbedFromRequestBeforeUpstream(t *testing.T) {
 // The same scrub on the unix-socket proxy: unixProxy and tcpProxy have
 // separate Rewrite funcs, so a fix applied to one is not applied to the other.
 func TestPurgeHeaderScrubbedFromRequestOverUnixSocket(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "u.sock")
+	sock := filepath.Join(tmpSockDir(t), "u.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {
@@ -1575,7 +1575,7 @@ func TestPurgeHostHeaderScrubbedFromRequestBeforeUpstream(t *testing.T) {
 // The same scrub on the unix-socket proxy: unixProxy and tcpProxy have
 // separate Rewrite funcs, so a fix applied to one is not applied to the other.
 func TestPurgeHostHeaderScrubbedFromRequestOverUnixSocket(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "u.sock")
+	sock := filepath.Join(tmpSockDir(t), "u.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {

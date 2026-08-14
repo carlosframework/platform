@@ -2278,14 +2278,28 @@ func TestExecBackendHasSidecar(t *testing.T) {
 // its argv and its CARLOS_CONTROL_SOCKET to two files and exits — the only way
 // to see what the child was ACTUALLY handed, argv and environment both.
 // Returns the two paths.
+// recordTo is one line of a recording script: run cmd, collect its output in
+// a sibling temp file, and MOVE that into place.
+//
+// The move is what makes the file safe to wait on. A plain `cmd > path`
+// creates path empty and fills it as cmd runs, so a reader polling for the
+// path's existence can read it empty or half-written — and waitForFile does
+// exactly that. It never bit while the tests read at the end of a fixed
+// multi-second window, and bit immediately once startRecordedSpawn started
+// reading the moment the file appeared. rename(2) within one directory is
+// atomic: path is absent or it is complete.
+func recordTo(path, cmd string) string {
+	return cmd + " > '" + path + ".part' && mv '" + path + ".part' '" + path + "'\n"
+}
+
 func stageRecordingLive(t *testing.T, b *ExecBackend, host, ver string) (argvPath, envPath string) {
 	t.Helper()
 	dir := t.TempDir()
 	argvPath = filepath.Join(dir, "argv")
 	envPath = filepath.Join(dir, "env")
 	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > '" + argvPath + "'\n" +
-		"printf '%s\\n' \"${CARLOS_CONTROL_SOCKET-<unset>}\" > '" + envPath + "'\n"
+		recordTo(argvPath, "printf '%s\\n' \"$@\"") +
+		recordTo(envPath, "printf '%s\\n' \"${CARLOS_CONTROL_SOCKET-<unset>}\"")
 
 	vdir := filepath.Join(b.OptDir, "versions", ver)
 	if err := os.MkdirAll(vdir, 0o755); err != nil {
@@ -2317,8 +2331,8 @@ func stageRecordingLiveFullEnv(t *testing.T, b *ExecBackend, host, ver string) (
 	argvPath = filepath.Join(dir, "argv")
 	envPath = filepath.Join(dir, "env")
 	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > '" + argvPath + "'\n" +
-		"env > '" + envPath + "'\n"
+		recordTo(argvPath, "printf '%s\\n' \"$@\"") +
+		recordTo(envPath, "env")
 
 	vdir := filepath.Join(b.OptDir, "versions", ver)
 	if err := os.MkdirAll(vdir, 0o755); err != nil {
@@ -2338,19 +2352,77 @@ func stageRecordingLiveFullEnv(t *testing.T, b *ExecBackend, host, ver string) (
 	return argvPath, envPath
 }
 
+// childSpawnWait is how long a recording child gets to be forked, exec'd and
+// write its argv/env file. It is deliberately generous: the budget has to
+// cover a fork+exec of a freshly written shell script on a machine running
+// the whole `go test ./...` suite in parallel, and no run pays for the size
+// of it — every wait below returns the instant the file lands, and
+// startRecordedSpawn ends the health wait as soon as it does.
+//
+// The one second every call site used to pass was not enough. Three of these
+// tests failed on a stock Mac under a full-suite run — reproduced on main,
+// with main's own copy of this file, so it is the budget and not anything
+// about the socket paths.
+const childSpawnWait = 30 * time.Second
+
 // waitForFile polls until path exists (the child writes it concurrently with
 // Start's health wait) and returns its contents.
-func waitForFile(t *testing.T, path string, within time.Duration) string {
+func waitForFile(t *testing.T, path string) string {
 	t.Helper()
-	deadline := time.Now().Add(within)
+	deadline := time.Now().Add(childSpawnWait)
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(path); err == nil {
 			return string(b)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("%s never appeared within %s", path, within)
+	t.Fatalf("%s never appeared within %s", path, childSpawnWait)
 	return ""
+}
+
+// startRecordedSpawn runs b.Start against one of the recording fake binaries,
+// waits for the child to write each of paths, then ENDS the health wait so
+// Start returns at once. It answers Start's Proc and each path's contents, in
+// the order asked for.
+//
+// The cancel is the point. A recording script never binds rt.Socket, so
+// Start's health wait can only ever end at its deadline — which made every
+// test in this cluster cost its whole ctx timeout, and made that timeout the
+// child's real budget too, since Start's failure path Stops the child on the
+// way out. A bigger timeout for robustness would therefore have been paid on
+// every green run, and a 1s waitForFile under a 2s ctx gave the child less
+// budget than it looked like. Waiting for the recording and then cancelling
+// inverts both: the common case ends in milliseconds, and the child's budget
+// can be as generous as childSpawnWait without any run paying for it.
+//
+// Start's error is dropped: the recorder never binds the socket, so a
+// health-wait failure is the expected outcome of every call here. Callers
+// asserting that Start did NOT create something must do it after this
+// returns — Start has finished by then, so "absent" means absent and not
+// merely not-yet-written.
+func startRecordedSpawn(t *testing.T, b *ExecBackend, rt registry.Route, paths ...string) (Proc, []string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), childSpawnWait)
+	defer cancel()
+
+	var proc Proc
+	done := make(chan struct{})
+	go func() {
+		proc, _, _ = b.Start(ctx, rt)
+		close(done)
+	}()
+
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = waitForFile(t, p)
+	}
+	cancel()
+	<-done
+
+	if proc != nil {
+		t.Cleanup(func() { proc.Stop(context.Background()) })
+	}
+	return proc, out
 }
 
 // Start hands the spawned instance its control socket through the ENVIRONMENT
@@ -2384,11 +2456,15 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 	rt := registry.Route{
 		Host:   "control-socket.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 	wantControlSocket := rt.Socket + ".control"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Bespoke rather than startRecordedSpawn: this is the one test in the
+	// cluster whose subject must be observed WHILE the health wait is still
+	// running, so the cancel has to come after the socket poll, not with the
+	// recording.
+	ctx, cancel := context.WithTimeout(context.Background(), childSpawnWait)
 	defer cancel()
 
 	done := make(chan struct{})
@@ -2398,8 +2474,14 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 		close(done)
 	}()
 
+	gotArgv := strings.Fields(waitForFile(t, argvPath))
+	gotEnv := strings.TrimSpace(waitForFile(t, envPath))
+
+	// Still a poll, not a bare Stat, even though the recording above proves
+	// the child is up: Start opens the purge listener AFTER the spawn call
+	// returns (backend_exec.go), so the two have no guaranteed order.
 	found := false
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(childSpawnWait)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(wantControlSocket); err == nil {
 			found = true
@@ -2408,9 +2490,7 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
-	gotEnv := strings.TrimSpace(waitForFile(t, envPath, time.Second))
-
+	cancel()
 	<-done
 	if proc != nil {
 		defer proc.Stop(context.Background())
@@ -2438,20 +2518,18 @@ func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
 	rt := registry.Route{
 		Host:   "no-cache.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	proc, _, _ := b.Start(ctx, rt)
-	if proc != nil {
-		defer proc.Stop(context.Background())
-	}
+	// The Stat comes AFTER startRecordedSpawn, not before: Start has returned
+	// by then, so an absent control socket means Start never created one
+	// rather than not having got round to it yet.
+	_, out := startRecordedSpawn(t, b, rt, envPath)
 
 	if _, err := os.Stat(rt.Socket + ".control"); err == nil {
 		t.Fatal("expected no control socket when ExecBackend.Cache is nil")
 	}
-	if got := strings.TrimSpace(waitForFile(t, envPath, time.Second)); got != "<unset>" {
+	if got := strings.TrimSpace(out[0]); got != "<unset>" {
 		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want it unset when there is no cache", got)
 	}
 }
@@ -2489,18 +2567,13 @@ func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
-	if proc != nil {
-		defer proc.Stop(context.Background())
-	}
+	_, out := startRecordedSpawn(t, b, rt, envPath)
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(out[0], "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -2536,18 +2609,13 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
-	if proc != nil {
-		defer proc.Stop(context.Background())
-	}
+	_, out := startRecordedSpawn(t, b, rt, envPath, argvPath)
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(out[0], "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -2558,7 +2626,7 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 	if got := child["CARLOS_CONTROL_SOCKET"]; got != rt.Socket+".control" {
 		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — the header channel is ADDITIONAL, it does not replace the socket", got, rt.Socket+".control")
 	}
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	gotArgv := strings.Fields(out[1])
 	wantArgv := []string{"--socket", rt.Socket, "--db", filepath.Join(b.DataDir, rt.Host+".db")}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("child argv = %v, want %v — a flag the app binary doesn't parse makes it exit 2 at startup", gotArgv, wantArgv)
@@ -2575,17 +2643,12 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	proc, _, _ := b.Start(ctx, rt)
-	if proc != nil {
-		defer proc.Stop(context.Background())
-	}
+	_, out := startRecordedSpawn(t, b, rt, envPath)
 
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(out[0], "\n") {
 		if k, _, ok := strings.Cut(line, "="); ok && k == "CARLOS_PURGE" {
 			t.Fatalf("child saw %q with no cache configured", line)
 		}
@@ -2616,18 +2679,13 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	proc, _, _ := b.Start(ctx, rt)
-	if proc != nil {
-		defer proc.Stop(context.Background())
-	}
+	_, out := startRecordedSpawn(t, b, rt, envPath)
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(out[0], "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -2663,18 +2721,13 @@ func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	proc, _, _ := b.Start(ctx, rt)
-	if proc != nil {
-		defer proc.Stop(context.Background())
-	}
+	_, out := startRecordedSpawn(t, b, rt, envPath)
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(out[0], "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -2712,7 +2765,7 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 	rt := registry.Route{
 		Host:   "deploy.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 	proc, _, _ := b.Start(ctx, rt) // health-wait failure is expected; the spawn still happened
 	if proc != nil {
@@ -2872,14 +2925,14 @@ func TestExecBackendSeedRunsDeclaredArgvWithDBPath(t *testing.T) {
 		t.Fatalf("Seed: %v", err)
 	}
 
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	gotArgv := strings.Fields(waitForFile(t, argvPath))
 	wantArgv := []string{"seed", "--fixtures", "--db", b.defaultDBPath(host)}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("seed argv = %v, want %v", gotArgv, wantArgv)
 	}
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFile(t, envPath), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -2915,7 +2968,7 @@ func TestExecBackendSeedHonoursRouteDBPath(t *testing.T) {
 	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", DBPath: dbPath, Seed: `["seed"]`}); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	gotArgv := strings.Fields(waitForFile(t, argvPath))
 	wantArgv := []string{"seed", "--db", dbPath}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("seed argv = %v, want %v", gotArgv, wantArgv)
