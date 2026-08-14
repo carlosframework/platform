@@ -78,8 +78,19 @@ func TestAppDomainAttachLowercasesHost(t *testing.T) {
 	if _, err := domains.GetClaim(context.Background(), fx.rel, lower); err != nil {
 		t.Errorf("claim at the lowercase key: %v, want it there", err)
 	}
-	if _, err := domains.GetClaim(context.Background(), fx.rel, mixed); err == nil {
-		t.Error("a claim also landed at the mixed-case key — the door did not normalize")
+	// The negative half is a LISTING, not a Get of the mixed-case key: the
+	// dirstore behind fx.rel is a real directory, and on a case-insensitive
+	// filesystem (APFS, every stock Mac) a Get of the mixed-case key reads
+	// the lowercase file and reports success no matter what the door did.
+	// Listing the prefix answers with the names actually on disk, so this
+	// arm pins "the door wrote one claim, at the normalized key" on every
+	// platform — and pins it harder than two Gets could.
+	keys, err := fx.rel.List(context.Background(), domains.ClaimsPrefix)
+	if err != nil {
+		t.Fatalf("list claims: %v", err)
+	}
+	if len(keys) != 1 || keys[0] != domains.ClaimKey(lower) {
+		t.Errorf("claim keys = %q, want exactly [%q] — the door did not normalize", keys, domains.ClaimKey(lower))
 	}
 }
 
