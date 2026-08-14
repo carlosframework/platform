@@ -59,9 +59,16 @@ func TestE2EDomainsAttachThroughDeploy(t *testing.T) {
 		app       = "sitely"
 		rivalApp  = "rival"
 		channel   = "canary/site"
-		// .test never resolves, so the watch leg's connection-class failure —
-		// the shape a domain nobody has pointed yet produces — is hermetic.
-		host = "e2e-domains.example.test"
+		// The watch leg needs a host that NEVER resolves: only then does it
+		// fail connection-class (isConnectionClassFailure, deploy.go), which
+		// is what routes the exit through the DNS guidance this test pins.
+		// .invalid is the RFC 6761 TLD guaranteed never to resolve. .test is
+		// NOT — it is reserved for exactly the local development tools that
+		// claim it, and a laptop running puma-dev (/etc/resolver/test) or
+		// dnsmasq answers every *.test with 127.0.0.1, where whatever holds
+		// port 80 returns a real HTTP status and the failure stops being
+		// connection-class at all.
+		host = "e2e-domains.example.invalid"
 	)
 
 	tmp := t.TempDir()
@@ -180,7 +187,7 @@ func TestE2EDomainsAttachThroughDeploy(t *testing.T) {
 	// --- 1b. a SECOND static host on the same app: the first deploy's
 	// record must not pull this one off the static path (the kind-aware
 	// gate), and the fresh host attaches through the same door on the way.
-	const second = "e2e-domains-more.example.test"
+	const second = "e2e-domains-more.example.invalid"
 	out, err = run(ownerCreds, "deploy", "-app", app, "-account", "ops", "-kind", "static",
 		"-version", "sha0002", "-channel", channel, "-host", second, "-console", ts.URL,
 		"-timeout", "3s", siteDir)
