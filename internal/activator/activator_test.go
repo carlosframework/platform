@@ -2384,7 +2384,7 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 	rt := registry.Route{
 		Host:   "control-socket.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 	wantControlSocket := rt.Socket + ".control"
 
@@ -2438,7 +2438,7 @@ func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
 	rt := registry.Route{
 		Host:   "no-cache.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2489,7 +2489,7 @@ func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2536,7 +2536,7 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2575,7 +2575,7 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2616,7 +2616,7 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2663,7 +2663,7 @@ func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2712,7 +2712,7 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 	rt := registry.Route{
 		Host:   "deploy.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 	proc, _, _ := b.Start(ctx, rt) // health-wait failure is expected; the spawn still happened
 	if proc != nil {
