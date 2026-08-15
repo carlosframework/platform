@@ -61,20 +61,13 @@ seeding is blocked until #52 merges and a release ships. Apps are placed at
 create via `-place fleet/pi`; records provision on the fleet's boxes
 automatically once the Pi is joined.
 
-Placement does NOT yet produce a route in the platform edge's own registry:
-the Pi adopts fleet-placed records into ITS OWN registry (that's what makes
-it serve them), but the platform edge routes from its own `reg.List()`, and
-nothing creates that row there — `apps place`/`apps create -place` stamps
-Region, it does not mint a route. Until fleet-route materialization lands
-(follow-up), the edge-side step from before fleets existed is still
-required: for each seeded hostname, on the dev edge box, run
-
-    carlos add <hostname>
-
-with NO `-tunnel` flag — placement already supplies the channel once the
-route row exists and `apps place`/`apps create -place` has stamped Region,
-so passing `-tunnel` here would fight that. This is a one-time step per
-hostname; the dev edge's registry watcher picks up the new row within ~2s.
+Placement now produces a route in the platform edge's own registry with no
+box command: the Pi adopts a fleet-placed record into ITS OWN registry
+(that's what makes it serve them), and the platform edge's own reconcile
+pass mints a socketless dispatch row for the same host (Region carried
+through, Socket/DBPath blank), so the edge forwards it through fleetProxy —
+both sides materialize from `apps place`/`apps create -place` stamping
+Region within the pass's own ~2s serial poll; no `carlos add` needed.
 
 Target: ≥5 resident + ≥50 parked.
 

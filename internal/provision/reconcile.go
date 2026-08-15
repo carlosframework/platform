@@ -82,6 +82,24 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 	return rt
 }
 
+// wantRoute is routeFor plus the fleet-dispatch shape a platform box mints
+// for a record it does not itself serve (Reconcile's jurisdiction switch):
+// dispatchOnly blanks Socket and DBPath after derivation, the same shape
+// domains.mintedRoute already uses for a fleet-placed platform apex
+// (internal/domains/reconcile.go) — the record's backing process lives on
+// the fleet box, not this one, so a local socket/db path here would name a
+// file nothing ever creates rather than a route to anything. Every caller
+// that used to call routeFor directly to learn "what should this row look
+// like" goes through this instead, so the dispatch shape can never drift
+// between the mint, converge-shape-check and adopt call sites.
+func wantRoute(rec Record, dataDir, seed string, dispatchOnly bool) registry.Route {
+	rt := routeFor(rec, dataDir, seed)
+	if dispatchOnly {
+		rt.Socket, rt.DBPath = "", ""
+	}
+	return rt
+}
+
 // upstreamCols renders a record's THREE upstream columns exactly as a minted
 // route carries them: the legacy single addr, the comma-joined addr set, and
 // the probe-config JSON.
@@ -327,6 +345,13 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 // the removal phase for the whole pass — a transient read failure must
 // never mass-retire a fleet. Minting is additive and always safe, so it
 // proceeds regardless.
+//
+// A record placed on a fleet (Region a registry.FleetPlacement value) is
+// also minted by every OTHER box that serves the record's pool, not only the
+// fleet's own — as a socketless, dbless DISPATCH row (wantRoute), so that
+// box's own edge can forward the host to the fleet through fleetProxy
+// instead of having no route at all for it. See the jurisdiction switch
+// below.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -336,6 +361,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	if err != nil {
 		return err
 	}
+	// selfIsFleet is this box's OWN placement, computed once: it separates a
+	// fleet box serving its own fleet's records (full-fat, unchanged) from a
+	// platform box that can only reach a fleet-placed record's real backing
+	// process through the edge's fleetProxy — see the jurisdiction switch
+	// below and the removal-phase scope check it mirrors.
+	_, selfIsFleet := registry.FleetPlacement(cfg.Region)
 
 	// --- collect in-scope records --------------------------------------------
 	keys, err := s.List(ctx, "apps/")
@@ -343,6 +374,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		return fmt.Errorf("provision: list apps: %w", err)
 	}
 	recs := map[string]Record{} // host -> record, in-scope only
+	// dispatchOnly marks the hosts (by rec.Host) this pass owns as a fleet
+	// DISPATCH row rather than the record's full-fat local route — set by the
+	// jurisdiction switch below, read by wantRoute at every mint/converge/
+	// adopt call site so the blanked-Socket/DBPath shape can never drift
+	// between them.
+	dispatchOnly := map[string]bool{}
 	// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
 	// but whose body could not be trusted — unparseable JSON, or a body that
 	// disagrees with its own path. Such a host must NEVER be treated as "the
@@ -418,7 +455,19 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			protect[host] = true
 			continue
 		}
-		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+		_, recIsFleet := registry.FleetPlacement(rec.Region)
+		switch {
+		case rec.Region == cfg.Region && poolServed(cfg.Pools, rec.Pool):
+			// This box's own scope, including a fleet box serving its own
+			// fleet's records (rec.Region == cfg.Region == "fleet/<name>").
+		case recIsFleet && !selfIsFleet && poolServed(cfg.Pools, rec.Pool):
+			// A platform box holding a fleet-placed record it does not
+			// itself serve: mint/converge the DISPATCH shape only (wantRoute
+			// blanks Socket/DBPath) so this box's own edge can find the
+			// fleet through registry.FleetPlacement + fleetProxy instead of
+			// 404ing every request that lands here for the host.
+			dispatchOnly[rec.Host] = true
+		default:
 			continue // another agent's jurisdiction, not this pass's business
 		}
 		// Two accounts writing the same host is a collision this pass
@@ -526,17 +575,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// exact route this branch hardcoded before they existed — that is
 			// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
 			// TestReconcileMints.
-			nr := routeFor(rec, cfg.DataDir, seed)
+			nr := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
+			kindLabel := nr.Kind
+			if dispatchOnly[rec.Host] {
+				kindLabel += " dispatch" // operator-visible: this row has no local socket/db by design
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would mint %s route %s (app %q acct %q channel %q)",
-					nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
+					kindLabel, rec.Host, rec.App, rec.Account, rec.Channel)
 				continue
 			}
 			if err := reg.Upsert(nr); err != nil {
 				log.Printf("provision: mint %s: %v", rec.Host, err)
 				continue
 			}
-			log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
+			log.Printf("provision: minted %s route %s (app %q acct %q)", kindLabel, rec.Host, rec.App, rec.Account)
 		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
 			// The columns this record owns (design §4.1, issue #130). Narrow
 			// UPDATEs, never a re-Upsert: a read-modify-write racing a
@@ -578,7 +631,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// widened to prevent. What remains are the columns nothing
 			// converges in place: the route CLASS and the two filesystem paths
 			// derived from it.
-			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
+			if want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host]); want.Kind != existing.Kind ||
 				(rec.Unit != "" && want.Unit != existing.Unit) ||
 				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
@@ -596,7 +649,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// as before: adoption grants this pass's removal phase authority
 			// over the row, so the match test is the only thing standing
 			// between a backfill and a retired production route.
-			want := routeFor(rec, cfg.DataDir, seed)
+			want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
 			if reason := shapeMismatch(existing, want); reason != "" {
 				log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
 					rec.Host, reason)
@@ -640,6 +693,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// absence from the record set this pass just read (the bucket's own
 	// decision to retire the instance, not a guess this pass made).
 	//
+	// Scope mirrors the jurisdiction switch above exactly, including its
+	// dispatch arm: a platform box that minted a fleet-placed record's
+	// DISPATCH row (Region a fleet placement, this box's own Region not) has
+	// the same standing to remove that row once the record disappears as it
+	// had to mint it — rt.Provisioned is what makes that safe, since a
+	// hand-added route with a fleet-shaped Region never carries it. A route
+	// this box neither owns outright NOR minted as a dispatch row is left
+	// alone, same as any other out-of-jurisdiction row.
+	//
 	// What reaches reg.Delete here may carry Backing, Tunnel or Caps even
 	// though shapeMismatch refuses to ADOPT a row carrying any of them: those
 	// refusals cover the adoption instant only. `carlos route -backing/-unit/
@@ -650,7 +712,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// the adoption guard is not mistaken for a standing guarantee.
 	if !readFailed {
 		for _, rt := range routes {
-			if !rt.Provisioned || rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
+			_, rtIsFleet := registry.FleetPlacement(rt.Region)
+			inScope := rt.Region == cfg.Region || (rtIsFleet && !selfIsFleet)
+			if !rt.Provisioned || !inScope || !poolServed(cfg.Pools, rt.Pool) {
 				continue
 			}
 			if _, ok := recs[rt.Host]; ok {

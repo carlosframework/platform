@@ -278,17 +278,28 @@ func TestReconcileScope(t *testing.T) {
 	mustGet(t, reg, "shared.go.tito.io")
 }
 
-// 2b. Fleet placement rides the same Region filter, string-equal, unchanged.
+// 2b. Fleet placement rides the same Region filter, string-equal — but the
+// two sides of the comparison no longer mean the same thing.
 //
 // TestReconcileFleetRegionMatchesByStringEquality pins the customer-fleets
-// plan's Task 5 Step 1: a record placed on a fleet (Region: "fleet/pi") is
-// adopted by a reconcile pass configured for that exact fleet region, and
-// left alone by a pass configured for a different (platform) region —
-// reconcile.go:125's `rec.Region != cfg.Region` is plain string equality,
-// so "fleet/pi" needs no new grammar to be recognized: it's simply another
-// opaque region string, exactly like "ie" or "us" already are. Exercises
-// the real Reconcile entry point (not a reimplementation of the filter) so
-// a future refactor of the scope check can't silently narrow it.
+// plan's Task 5 Step 1: reconcile.go's `rec.Region == cfg.Region` scope test
+// is plain string equality, so "fleet/pi" needs no new grammar to be
+// recognized as a full-fat home region — it's simply another opaque region
+// string, exactly like "ie" or "us" already are. It also now pins the
+// platform-box half of fleet dispatch: a pass configured for a DIFFERENT,
+// non-fleet region ("eu") no longer leaves the host unminted — it mints the
+// record's DISPATCH shape (blank Socket/DBPath) so its own edge can forward
+// through fleetProxy, while the fleet's own box ("fleet/pi") still mints the
+// full-fat route with a real socket/db path. Exercises the real Reconcile
+// entry point (not a reimplementation of the filter) so a future refactor of
+// the scope check can't silently narrow either arm.
+//
+// Two registries, not one: in production each box keeps its own registry, so
+// a platform box's dispatch mint and the fleet box's full-fat mint never
+// share a row. Reusing one registry across both calls would make the second
+// call see the first's (deliberately sparse) dispatch row as an existing
+// Provisioned route and log a shape mismatch instead of minting fresh — an
+// artifact of the test, not something either real box would ever observe.
 func TestReconcileFleetRegionMatchesByStringEquality(t *testing.T) {
 	s, sqid := setup(t)
 	rec := Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
@@ -296,26 +307,81 @@ func TestReconcileFleetRegionMatchesByStringEquality(t *testing.T) {
 	if err := CreateRecord(ctx, s, rec); err != nil {
 		t.Fatal(err)
 	}
-	reg := regWith(t)
 
-	// A pass configured for a platform region must not adopt a fleet-placed
-	// record — "eu" != "fleet/pi", same as any other region mismatch.
-	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "eu", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+	// A pass configured for a platform region mints the DISPATCH shape: same
+	// host/app/account/kind/channel/region as the record, no socket, no db.
+	platformReg := regWith(t)
+	if err := Reconcile(ctx, s, platformReg, ReconcileConfig{Region: "eu", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
 		t.Fatal(err)
 	}
-	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
-		t.Errorf("minted for the wrong region (eu != fleet/pi): %+v %v", rt, err)
+	dispatch := mustGet(t, platformReg, "acme.go.tito.io")
+	if dispatch.Region != "fleet/pi" || dispatch.Socket != "" || dispatch.DBPath != "" || !dispatch.Provisioned {
+		t.Errorf("platform-box dispatch mint = %+v, want region fleet/pi, blank socket/db, provisioned", dispatch)
 	}
 
 	// The fleet's own box — configured with the exact "fleet/pi" region —
-	// adopts it with zero code change: the same Region == cfg.Region check
-	// every platform region already uses.
-	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "fleet/pi", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+	// mints the full-fat route with zero code change: the same Region ==
+	// cfg.Region check every platform region already uses.
+	fleetReg := regWith(t)
+	if err := Reconcile(ctx, s, fleetReg, ReconcileConfig{Region: "fleet/pi", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
 		t.Fatal(err)
 	}
-	got := mustGet(t, reg, "acme.go.tito.io")
-	if got.Region != "fleet/pi" {
-		t.Errorf("adopted route Region = %q, want fleet/pi", got.Region)
+	full := mustGet(t, fleetReg, "acme.go.tito.io")
+	if full.Region != "fleet/pi" || full.Socket == "" {
+		t.Errorf("fleet-box route = %+v, want region fleet/pi with a real socket", full)
+	}
+}
+
+// TestReconcileMintsFleetDispatchRowOnPlatformBox: a record placed on a
+// fleet, reconciled by a box whose own region is unconstrained ("", not
+// itself a fleet), mints a socketless, dbless dispatch row carrying the
+// record's fleet region — the shape internal/edge's
+// registry.FleetPlacement(t.Region) branch dispatches through fleetProxy,
+// and internal/domains/reconcile.go's mintedRoute already uses for a
+// fleet-placed platform apex.
+func TestReconcileMintsFleetDispatchRowOnPlatformBox(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "pi-demo." + sqid + ".oncarlos.com", Slug: "pi-demo", App: "pi-demo",
+		Account: sqid, Pool: "shared", Region: "fleet/pi", Channel: "canary/pi-demo", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "", Pools: []string{"shared"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt := mustGet(t, reg, rec.Host)
+	if rt.Socket != "" || rt.DBPath != "" {
+		t.Fatalf("dispatch row must be socketless/dbless, got socket=%q db=%q", rt.Socket, rt.DBPath)
+	}
+	if rt.Region != "fleet/pi" || !rt.Provisioned {
+		t.Fatalf("row must carry the fleet region and Provisioned, got region=%q prov=%v", rt.Region, rt.Provisioned)
+	}
+	if rt.App != rec.App || rt.Account != rec.Account || rt.Channel != rec.Channel {
+		t.Fatalf("dispatch row = %+v, want app/account/channel to match the record", rt)
+	}
+}
+
+// TestReconcileFleetBoxSkipsForeignFleetRecords: a fleet's own box (Region
+// "fleet/pi") must not mint a dispatch row for a DIFFERENT fleet's record —
+// dispatch minting is a platform-box grant (selfIsFleet false); a fleet box
+// seeing a foreign fleet's record has no more standing over it than any
+// other out-of-jurisdiction record.
+func TestReconcileFleetBoxSkipsForeignFleetRecords(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "x." + sqid + ".oncarlos.com", Slug: "x", App: "x",
+		Account: sqid, Pool: "shared", Region: "fleet/other", Channel: "canary/x", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "fleet/pi", Pools: []string{"shared"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(rec.Host); err != nil || rt != nil {
+		t.Errorf("fleet box must not mint another fleet's dispatch row: %+v %v", rt, err)
 	}
 }
 
@@ -1576,6 +1642,36 @@ func TestReconcileRemovesAdoptedRouteWhenRecordGoes(t *testing.T) {
 	}
 	if rt != nil {
 		t.Errorf("adopted route survived its record's deletion: %+v", rt)
+	}
+}
+
+// A fleet-dispatch row is removable by the platform box that minted it, on
+// the same Provisioned-grants-authority terms as any other row this pass
+// owns: the mirrored scope check in the removal loop (rtIsFleet &&
+// !selfIsFleet) must recognize a dispatch row's Region as this box's
+// business even though it never equals cfg.Region.
+func TestReconcileRemovesFleetDispatchRowWhenRecordGoes(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "pi-demo." + sqid + ".oncarlos.com", Slug: "pi-demo", App: "pi-demo",
+		Account: sqid, Pool: "shared", Region: "fleet/pi", Channel: "canary/pi-demo", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "", Pools: []string{"shared"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, rec.Host) // dispatch row minted first
+
+	if err := DeleteRecord(ctx, s, sqid, "pi-demo", rec.Host); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(rec.Host); err != nil || rt != nil {
+		t.Errorf("retired dispatch row survived: %+v %v", rt, err)
 	}
 }
 
