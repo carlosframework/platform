@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -449,4 +450,90 @@ func TestStatementsPassRejectsInvalidStorageAccountSegment(t *testing.T) {
 	if got, want := st.Meters[usage.MeterStorageGBMonth], 1.0; math.Abs(got-want) > 1e-9 {
 		t.Fatalf("ops storage_gb_month = %v, want %v (invalid segment's bytes must land here)", got, want)
 	}
+}
+
+// TestRollupPresenceHours pins rollupPresenceHours's exact rule (task-3
+// brief): per present hour (a key in Hours), Host["cpu"].N minutes/60 when
+// present; else the max N across any other Host agg; else — Host itself
+// carrying no aggs at all — a flat 60-minute (1.0h) fallback. Two hours: one
+// with Host["cpu"].N=60 (-> 1.0h), one with an empty Host map (-> 1.0h
+// fallback); total 2.0.
+func TestRollupPresenceHours(t *testing.T) {
+	d := metrics.DayRollup{V: 1, Box: "bx", Date: "2026-08-10", Hours: map[string]metrics.HourAgg{
+		"09": {Host: map[string]metrics.Agg{"cpu": {N: 60}}},
+		"10": {Host: map[string]metrics.Agg{}},
+	}}
+	if got, want := rollupPresenceHours(d), 2.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("rollupPresenceHours = %v, want %v", got, want)
+	}
+}
+
+// TestStatementsPassFleetMeters: a fleet box's day rollups price into the
+// owning account's fleet_box_hours_server/device meters, split by the
+// literal "device" tag — bx-server (untagged) contributes to the server
+// meter, bx-pi (tags "pi,device") to the device meter.
+func TestStatementsPassFleetMeters(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 6, 0, 0, 0, time.UTC)
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "fx", Account: "bae", Bucket: "fx-data"}); err != nil {
+		t.Fatal(err)
+	}
+	tokenHash := strings.Repeat("a", 64)
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "fx", Label: "bx-server", TokenHash: tokenHash}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "fx", Label: "bx-pi", TokenHash: tokenHash}); err != nil {
+		t.Fatal(err)
+	}
+	// AddFleetBox's INSERT does not carry tags (schema default '') — a box's
+	// tags are set through the dedicated SetFleetBoxTags writer.
+	if err := reg.SetFleetBoxTags("fx", "bx-pi", "pi,device"); err != nil {
+		t.Fatal(err)
+	}
+
+	serverHours := map[string]metrics.HourAgg{}
+	for h := 0; h < 24; h++ {
+		serverHours[hourKey(h)] = metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {N: 60}}}
+	}
+	putStoreJSON(t, fx.rel, metrics.DayKey("bx-server", "2026-08-10"), metrics.DayRollup{
+		V: 1, Box: "bx-server", Date: "2026-08-10", Hours: serverHours,
+	})
+
+	piHours := map[string]metrics.HourAgg{}
+	for h := 0; h < 12; h++ {
+		piHours[hourKey(h)] = metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {N: 60}}}
+	}
+	putStoreJSON(t, fx.rel, metrics.DayKey("bx-pi", "2026-08-10"), metrics.DayRollup{
+		V: 1, Box: "bx-pi", Date: "2026-08-10", Hours: piHours,
+	})
+
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _, err := fx.rel.Get(ctx, usage.StatementKey("bae", "2026-08"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st usage.Statement
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := st.Meters[usage.MeterFleetBoxHoursServer], 24.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("fleet_box_hours_server = %v, want %v", got, want)
+	}
+	if got, want := st.Meters[usage.MeterFleetBoxHoursDevice], 12.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("fleet_box_hours_device = %v, want %v", got, want)
+	}
+}
+
+// hourKey formats an hour 0-23 as the DayRollup.Hours key shape ("00".."23").
+func hourKey(h int) string {
+	return time.Date(2000, 1, 1, h, 0, 0, 0, time.UTC).Format("15")
 }
