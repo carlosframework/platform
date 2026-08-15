@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -94,6 +95,7 @@ func runLitestream(args []string) {
 	prefix := fs.String("prefix", "", "key prefix inside the bucket for this fleet (required)")
 	region := fs.String("region", "", "S3 region for the replica stanza")
 	out := fs.String("out", defaultConfigPath, "config file to write")
+	lsBin := fs.String("litestream-bin", "litestream", "litestream binary to check the snapshot policy against (pinned release "+litestreamVersion+")")
 	_ = fs.Parse(args)
 
 	if *bucket == "" || *prefix == "" {
@@ -122,6 +124,20 @@ func runLitestream(args []string) {
 		log.Fatalf("litestream: write %s: %v", *out, err)
 	}
 	fmt.Fprintf(os.Stderr, "litestream: %d databases -> s3://%s/%s/ (%s)\n", len(dbs), *bucket, *prefix, *out)
+
+	// The config now STATES a recovery window, so say plainly when the binary
+	// on this box will ignore it. Loud, not fatal: a box on an old litestream
+	// still wants its database SET kept current (that is what carries
+	// console.db), and refusing here would withhold the fix that does work in
+	// order to protest the one that does not.
+	if v := litestreamVersionOutput(*lsBin); !SnapshotPolicySupported(v) {
+		fmt.Fprintf(os.Stderr, `litestream: WARNING — this box's litestream (%s) predates the snapshot
+  policy (0.5+), so the "snapshot: retention: %s" this file now states is
+  IGNORED and the real recovery window stays at litestream's 24h default.
+  The database set below is still correct and still replicated. Upgrade the
+  binary to %s to make the stated window real.
+`, strings.TrimSpace(firstLine(v)), SnapshotRetention, litestreamVersion)
+	}
 	// The one contract line on stdout: the calling unit restarts the
 	// replicator on "changed" and leaves it alone on "unchanged".
 	if wrote {
@@ -150,6 +166,16 @@ func runRestoreVerify(args []string) {
 		os.RemoveAll(tmp) // log.Fatal skips the defer
 		log.Fatal(err)
 	}
+}
+
+// firstLine is the version banner's first line, or a stand-in when the binary
+// answered nothing at all.
+func firstLine(s string) string {
+	if s = strings.TrimSpace(s); s == "" {
+		return "version unknown — binary missing or unreadable"
+	}
+	line, _, _ := strings.Cut(s, "\n")
+	return line
 }
 
 // defaultHibernateMax caps one drill run. Each verification is a full restore

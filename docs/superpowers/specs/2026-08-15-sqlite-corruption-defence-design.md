@@ -113,7 +113,43 @@ files that today need no process, and gains nothing on corruption.
 Revisit only if the shape changes: multi-region reads of one tenant database,
 or multi-writer becoming a real constraint rather than a deliberate one.
 
-## 5. Known follow-ups
+## 5. What the fleet actually looks like (verified 2026-08-15)
+
+Read-only inspection of both platform boxes, before any of this is deployed:
+
+| | flagship (`carlos-flagship-ie`) | tito (`carlos-tito-ie`) |
+| --- | --- | --- |
+| litestream binary | **v0.3.13** (dated Oct 2023) | v0.5.15 |
+| `/etc/litestream.yml` generator | hand-rolled, "GENERATED for the kass tenant" | legacy **`titogo ops litestream`** |
+| databases configured | 5 | 54 |
+| `console.db` on disk | yes, 188 KB | yes, 188 KB |
+| `console.db` replicated | **NO** | **NO** |
+| snapshot policy | none → 24h default | none → 24h default |
+| `carlos-litestream.service` | running but **not enabled** (a reboot ends replication silently) | enabled |
+| `carlos-restore-verify.timer` | enabled | **disabled** — 54 replicas, drilled by nothing |
+| hibernating routes | 6 of 31 | 4 of 47 |
+| carlos binary | c42ec0c | c42ec0c |
+
+Three consequences worth stating plainly:
+
+1. **`carlos ops litestream` is not the generator on either box.** The config
+   fixes in this branch — `console.db` and the snapshot policy — are correct
+   code that changes nothing on the fleet until the verb takes that job over.
+   The `console.db` hole is live on both boxes TODAY and merging this does not
+   close it.
+2. **`hibernate-verify` is independent of all of that.** It reads the registry
+   and `CARLOS_HIBERNATE_*` and uses the embedded litestream library — no
+   generated config, no box binary. Both boxes have the env set and 6 + 4
+   hibernating routes, so that half works the moment it ships.
+3. **A stated policy is not an enforced one.** The flagship's v0.3.13 parses
+   the snapshot stanza, exits 0, lists the databases — and ignores the
+   retention. 0.5.15 does the same with a misspelled key. Parsing proves
+   nothing, so `carlos ops litestream` now checks the BINARY VERSION and warns
+   loudly when the window it just wrote will not be honoured
+   (`SnapshotPolicySupported`). Loud, not fatal: an old box still wants its
+   database set kept current, and that is what carries `console.db`.
+
+## 6. Known follow-ups
 
 - **Console surface.** `control/restore-verify.json` is read from the bucket
   today, like `control/registry-snapshot.json`. A console/API view of "last

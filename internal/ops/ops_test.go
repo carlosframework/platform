@@ -309,3 +309,31 @@ func TestConfigPinsSnapshotRetention(t *testing.T) {
 		t.Fatalf("ParseLitestreamDBs broke on the retention stanza: %v", got)
 	}
 }
+
+// A config that STATES a snapshot policy the installed binary silently
+// ignores is worse than one that states nothing: it reads as a decision
+// someone made. litestream 0.3.13 (still on the flagship, verified 2026-08-15)
+// parses the stanza and drops it on the floor, and 0.5 accepts unknown keys
+// just as quietly — so parsing proves nothing and the VERSION is the only
+// signal there is.
+func TestSnapshotPolicySupported(t *testing.T) {
+	cases := []struct {
+		out  string
+		want bool
+	}{
+		{"v0.3.13", false}, // the flagship's binary, dated 2023
+		{"0.3.13", false},  // some builds print no leading v
+		{"v0.4.9", false},  // still pre-snapshot-policy
+		{"0.5.15", true},   // tito's binary, and the repo's pin
+		{"v0.5.14", true},  // the vendored library version
+		{"v1.0.0", true},   // a future major must not regress to "unsupported"
+		{"litestream v0.5.15\n", true},
+		{"", false}, // unknown is treated as unsupported: warn, never assume
+		{"not-a-version", false},
+	}
+	for _, c := range cases {
+		if got := SnapshotPolicySupported(c.out); got != c.want {
+			t.Errorf("SnapshotPolicySupported(%q) = %v, want %v", c.out, got, c.want)
+		}
+	}
+}

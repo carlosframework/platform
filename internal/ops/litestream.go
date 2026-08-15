@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,6 +64,56 @@ const (
 	SnapshotInterval  = 24 * time.Hour
 	SnapshotRetention = 7 * 24 * time.Hour
 )
+
+// SnapshotPolicySupported reports whether `litestream version` output names a
+// binary that HONOURS the snapshot stanza LitestreamConfig writes. The policy
+// arrived with litestream 0.5; 0.3 and 0.4 parse the stanza and drop it on the
+// floor.
+//
+// This exists because parsing is not evidence. Verified on the fleet
+// 2026-08-15: the flagship's litestream v0.3.13 accepts the generated config,
+// exits 0, lists the databases — and ignores the retention entirely. So does
+// 0.5.15 when handed a misspelled key. A config that STATES a recovery window
+// nothing enforces is worse than one that states none, because it reads as a
+// decision someone made and checked.
+//
+// Unparseable output is UNSUPPORTED, never assumed-fine: the whole point is to
+// refuse to claim a window we cannot show is real.
+func SnapshotPolicySupported(versionOutput string) bool {
+	f := strings.Fields(strings.TrimSpace(versionOutput))
+	if len(f) == 0 {
+		return false
+	}
+	v := strings.TrimPrefix(f[len(f)-1], "v") // "litestream v0.5.15" or "0.5.15"
+	major, rest, ok := strings.Cut(v, ".")
+	if !ok {
+		return false
+	}
+	minor, _, _ := strings.Cut(rest, ".")
+	maj, err := strconv.Atoi(major)
+	if err != nil {
+		return false
+	}
+	min, err := strconv.Atoi(minor)
+	if err != nil {
+		return false
+	}
+	if maj > 0 {
+		return true // a future 1.x must not regress to "unsupported"
+	}
+	return min >= 5
+}
+
+// litestreamVersionOutput runs `<bin> version`. A binary that is missing or
+// will not answer yields "", which SnapshotPolicySupported treats as
+// unsupported.
+func litestreamVersionOutput(bin string) string {
+	out, err := exec.Command(bin, "version").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
 
 // LitestreamConfig renders the generated /etc/litestream.yml. Deliberately
 // minimal — path + replica URL + region, plus the snapshot policy above — so
