@@ -5,19 +5,27 @@ package console
 // these assertions pin the exact shape a cold box depends on — ordering,
 // the fleet contract's exact env-key set (no more, no less), plain
 // `carlos bootstrap` (never -offcloud: a managed box authenticates via its
-// EC2 instance profile, -offcloud is for boxes without one), and that the
-// plaintext fleet token never leaves the host.env heredoc.
+// EC2 instance profile, -offcloud is for boxes without one), the diagnostic
+// breadcrumbs a box with no SSM/SSH otherwise has no way to surface,
+// timeouts/lock-waits that keep a hostile network or a racing apt-daily
+// from hanging first boot forever, IMDS confinement + persisted-script
+// cleanup, and that every param is refused before it can reach a heredoc
+// that is later SOURCED AS ROOT.
 
 import (
 	"strings"
 	"testing"
 )
 
+// testToken is a valid mintFleetToken-shaped plaintext: 64 lowercase hex
+// characters (hex.EncodeToString of 32 random bytes).
+const testToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+
 func testBoxUserDataParams() boxUserDataParams {
 	return boxUserDataParams{
 		Fleet:         "acme",
 		Label:         "box1",
-		Token:         "shhh-supersecret-token",
+		Token:         testToken,
 		TunnelURL:     "https://edge.acme.oncarlos.com",
 		Bucket:        "carlos-fleet-acme-eu-west-1",
 		BucketRegion:  "eu-west-1",
@@ -44,41 +52,57 @@ func heredocBody(t *testing.T, script, opener string) string {
 	return rest[:end]
 }
 
+func mustBuild(t *testing.T, p boxUserDataParams) string {
+	t.Helper()
+	script, err := buildBoxUserData(p)
+	if err != nil {
+		t.Fatalf("buildBoxUserData: unexpected error: %v", err)
+	}
+	return script
+}
+
 func TestBuildBoxUserDataOrderAndShape(t *testing.T) {
 	p := testBoxUserDataParams()
-	script := buildBoxUserData(p)
+	script := mustBuild(t, p)
 
 	if !strings.HasPrefix(script, "#!/bin/bash -eu\n") {
 		t.Fatalf("script must start with a plain bash shebang (-eu), got prefix %q", script[:min(40, len(script))])
 	}
+	if !strings.Contains(script, "set -o pipefail") {
+		t.Fatalf("script must set pipefail")
+	}
 
-	// The host-init shape (pinfra flagship/host-init.sh, transliterated):
-	// carlos user, the three dirs, /data 0711, the tmpfiles line — in order.
-	hostInitMarkers := []string{
+	// Every element this cold box depends on, in the order it must run.
+	markers := []string{
+		"set -o pipefail",
+		"breadcrumb() {",
+		"trap 'breadcrumb \"carlos managed box — first boot FAILED at line $LINENO (exit $?)\"' ERR",
 		"useradd --system --home /opt/carlos --shell /usr/sbin/nologin carlos",
 		"mkdir -p /data /opt/carlos/versions /opt/carlos/live /etc/carlos",
+		"chown -R carlos:carlos /data",
 		"chmod 0711 /data",
 		"d /run/carlos 0755 carlos carlos -",
 		"systemd-tmpfiles --create",
-	}
-
-	// The host.env heredoc opener, the curl fetch, install, bootstrap,
-	// and the final service start — in order, after the host-init shape.
-	afterMarkers := []string{
+		"apt-get -o DPkg::Lock::Timeout=120 update -q",
+		"apt-get -o DPkg::Lock::Timeout=120 install -qy unattended-upgrades curl",
+		"systemctl enable --now unattended-upgrades",
 		"cat >/etc/carlos/host.env <<'EOF'",
 		"chmod 0600 /etc/carlos/host.env",
-		"curl -fsS",
+		"curl -fsS --connect-timeout 10 --max-time 60",
 		"Carlos-Tunnel-Name: $CARLOS_TUNNEL_NAME",
 		"Authorization: Bearer $CARLOS_TUNNEL_TOKEN",
 		"$CARLOS_TUNNEL_URL/store/o/bootstrap/carlos",
+		"sleep 10",
 		"install -m 0755",
 		"/opt/carlos/carlos bootstrap",
+		"169.254.169.254",
+		"shred -u /var/lib/cloud/instance/user-data.txt",
 		"systemctl start carlos-edge",
+		"carlos managed box — first boot ok $CARLOS_FLEET/$CARLOS_FLEET_BOX",
 	}
 
-	all := append(append([]string{}, hostInitMarkers...), afterMarkers...)
 	last := -1
-	for _, m := range all {
+	for _, m := range markers {
 		idx := strings.Index(script, m)
 		if idx == -1 {
 			t.Fatalf("script missing expected marker %q", m)
@@ -89,19 +113,12 @@ func TestBuildBoxUserDataOrderAndShape(t *testing.T) {
 		last = idx
 	}
 
-	// Retry loop: 5 attempts, 10s sleep.
-	if !strings.Contains(script, "sleep 10") {
-		t.Fatalf("script missing 10s retry sleep")
-	}
 	if strings.Count(script, "curl -fsS") != 1 {
 		t.Fatalf("expected exactly one curl invocation (inside the retry loop), got %d", strings.Count(script, "curl -fsS"))
 	}
 
-	// chmod 0600 (hygiene: the file holds a bearer token) precedes bootstrap,
-	// which runs PLAIN — never -offcloud. A managed box has a real EC2
-	// instance profile (Task 8's provisioner); -offcloud (bootstrap.go:116)
-	// is for boxes that have none, and gates on a staged 0600
-	// /etc/carlos/credentials file this box never stages.
+	// chmod 0600 precedes bootstrap — hygiene ordering, not a bootstrap
+	// precondition (bootstrap never gates on host.env's mode).
 	chmodIdx := strings.Index(script, "chmod 0600 /etc/carlos/host.env")
 	bootstrapIdx := strings.Index(script, "/opt/carlos/carlos bootstrap")
 	if chmodIdx == -1 || bootstrapIdx == -1 || chmodIdx >= bootstrapIdx {
@@ -109,6 +126,12 @@ func TestBuildBoxUserDataOrderAndShape(t *testing.T) {
 	}
 	if strings.Contains(script, "-offcloud") {
 		t.Fatalf("script must not pass -offcloud: a managed box authenticates via its EC2 instance profile, not a staged credentials file")
+	}
+
+	// A managed box never chowns /opt/carlos to the service user — root
+	// units exec the binary directly.
+	if strings.Contains(script, "chown -R carlos:carlos /data /opt/carlos") {
+		t.Fatalf("script must not chown /opt/carlos to carlos — only /data needs service-user ownership")
 	}
 
 	// Heredoc delimiter must be quoted so nothing in the env values expands.
@@ -123,7 +146,7 @@ func TestBuildBoxUserDataOrderAndShape(t *testing.T) {
 
 func TestBuildBoxUserDataHostEnvKeys(t *testing.T) {
 	p := testBoxUserDataParams()
-	script := buildBoxUserData(p)
+	script := mustBuild(t, p)
 
 	body := heredocBody(t, script, "cat >/etc/carlos/host.env <<'EOF'")
 
@@ -178,6 +201,7 @@ func TestBuildBoxUserDataHostEnvKeys(t *testing.T) {
 		"STATUS_BOX_REGION=eu-west-1",
 		"CARLOS_HIBERNATE_BUCKET=carlos-fleet-acme-eu-west-1",
 		"CARLOS_RELEASE_PUBKEY=base64pubkeymaterial==",
+		"CARLOS_TUNNEL_TOKEN=" + testToken,
 	}
 	for _, want := range wantLines {
 		if !strings.Contains(body, want) {
@@ -194,9 +218,23 @@ func TestBuildBoxUserDataHostEnvKeys(t *testing.T) {
 	}
 }
 
+func TestBuildBoxUserDataTunnelURLTrailingSlashTrimmed(t *testing.T) {
+	p := testBoxUserDataParams()
+	p.TunnelURL = "https://edge.acme.oncarlos.com/"
+	script := mustBuild(t, p)
+
+	body := heredocBody(t, script, "cat >/etc/carlos/host.env <<'EOF'")
+	if !strings.Contains(body, "CARLOS_TUNNEL_URL=https://edge.acme.oncarlos.com\n") {
+		t.Fatalf("trailing slash on TunnelURL must be trimmed before it lands in host.env; body:\n%s", body)
+	}
+	if strings.Contains(body, "oncarlos.com/\n") {
+		t.Fatalf("host.env still carries the trailing slash — the store door's literal /store/ prefix match would 404 forever")
+	}
+}
+
 func TestBuildBoxUserDataTokenOnlyInHeredoc(t *testing.T) {
 	p := testBoxUserDataParams()
-	script := buildBoxUserData(p)
+	script := mustBuild(t, p)
 
 	body := heredocBody(t, script, "cat >/etc/carlos/host.env <<'EOF'")
 
@@ -216,5 +254,147 @@ func TestBuildBoxUserDataTokenOnlyInHeredoc(t *testing.T) {
 	// not re-embed the plaintext.
 	if !strings.Contains(script, "Authorization: Bearer $CARLOS_TUNNEL_TOKEN") {
 		t.Fatalf("curl Authorization header must reference $CARLOS_TUNNEL_TOKEN, not a re-embedded literal")
+	}
+}
+
+func TestBuildBoxUserDataBreadcrumbsAndDiagnostics(t *testing.T) {
+	p := testBoxUserDataParams()
+	script := mustBuild(t, p)
+
+	for _, want := range []string{
+		// No SSM/SSH: every failure path plus success write a console +
+		// motd breadcrumb, the only zero-box-access diagnostic channel.
+		"echo \"$*\" >/dev/console",
+		"echo \"$*\" >>/etc/motd",
+		"trap 'breadcrumb \"carlos managed box — first boot FAILED at line $LINENO (exit $?)\"' ERR",
+		"could not fetch the bootstrap binary after 5 attempts",
+		"carlos managed box — first boot ok $CARLOS_FLEET/$CARLOS_FLEET_BOX",
+		// No SSM agent install — the fleet instance profile has no
+		// ssmmessages permissions, named as the reason in-script.
+		"no ssmmessages permissions",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing diagnostics marker %q", want)
+		}
+	}
+
+	// No SSM agent install block (dropped from host-init.sh's shape).
+	if strings.Contains(script, "amazon-ssm-agent") {
+		t.Fatalf("script must not install the SSM agent — the fleet instance profile grants no ssmmessages permissions")
+	}
+}
+
+func TestBuildBoxUserDataAptLockAndCurlTimeouts(t *testing.T) {
+	p := testBoxUserDataParams()
+	script := mustBuild(t, p)
+
+	if strings.Count(script, "-o DPkg::Lock::Timeout=120") != 2 {
+		t.Fatalf("both apt-get update and install must wait out the dpkg lock, got %d occurrences", strings.Count(script, "-o DPkg::Lock::Timeout=120"))
+	}
+	if !strings.Contains(script, "--connect-timeout 10") || !strings.Contains(script, "--max-time 60") {
+		t.Fatalf("curl fetch must bound both connect and total time so a black-holed edge cannot hang first boot forever")
+	}
+}
+
+func TestBuildBoxUserDataIMDSConfinementAndCleanup(t *testing.T) {
+	p := testBoxUserDataParams()
+	script := mustBuild(t, p)
+
+	// IMDS confined to root + carlos, tolerant of iptables being absent.
+	if !strings.Contains(script, "command -v iptables") {
+		t.Fatalf("script must tolerate a box with no iptables rather than failing first boot")
+	}
+	for _, want := range []string{
+		"-d 169.254.169.254 -m owner --uid-owner root -j ACCEPT",
+		"-d 169.254.169.254 -m owner --uid-owner carlos -j ACCEPT",
+		"-d 169.254.169.254 -j DROP",
+		"iptables not present",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing IMDS confinement marker %q", want)
+		}
+	}
+	if !strings.Contains(script, "RESIDUAL") {
+		t.Fatalf("script must state the residual (root retains IMDS/file access either way)")
+	}
+
+	// The persisted user-data copies (which carried the plaintext token)
+	// are shredded, best-effort.
+	for _, want := range []string{
+		"shred -u /var/lib/cloud/instance/user-data.txt",
+		"/var/lib/cloud/instances/*/user-data.txt",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing persisted-user-data cleanup marker %q", want)
+		}
+	}
+
+	// IMDS confinement + cleanup both run AFTER bootstrap, per the review
+	// ruling, and BEFORE the service starts.
+	bootstrapIdx := strings.Index(script, "/opt/carlos/carlos bootstrap")
+	imdsIdx := strings.Index(script, "169.254.169.254")
+	shredIdx := strings.Index(script, "shred -u /var/lib/cloud/instance/user-data.txt")
+	startIdx := strings.Index(script, "systemctl start carlos-edge")
+	if bootstrapIdx == -1 || imdsIdx == -1 || shredIdx == -1 || startIdx == -1 {
+		t.Fatalf("missing one of bootstrap/IMDS/shred/start markers")
+	}
+	if !(bootstrapIdx < imdsIdx && imdsIdx < shredIdx && shredIdx < startIdx) {
+		t.Fatalf("expected bootstrap < IMDS confinement < shred cleanup < service start, got %d, %d, %d, %d", bootstrapIdx, imdsIdx, shredIdx, startIdx)
+	}
+}
+
+func TestBuildBoxUserDataParamRefusals(t *testing.T) {
+	base := testBoxUserDataParams()
+
+	cases := []struct {
+		name    string
+		mutate  func(p *boxUserDataParams)
+		wantErr bool
+	}{
+		{"valid params round-trip", func(p *boxUserDataParams) {}, false},
+		{"fleet with newline", func(p *boxUserDataParams) { p.Fleet = "acme\nrm -rf /" }, true},
+		{"fleet with uppercase", func(p *boxUserDataParams) { p.Fleet = "Acme" }, true},
+		{"fleet with slash", func(p *boxUserDataParams) { p.Fleet = "acme/evil" }, true},
+		{"fleet empty", func(p *boxUserDataParams) { p.Fleet = "" }, true},
+		{"fleet too long", func(p *boxUserDataParams) { p.Fleet = strings.Repeat("a", 33) }, true},
+		{"label with dollar", func(p *boxUserDataParams) { p.Label = "box$(whoami)" }, true},
+		{"label with backtick", func(p *boxUserDataParams) { p.Label = "box`id`" }, true},
+		{"label with space", func(p *boxUserDataParams) { p.Label = "box 1" }, true},
+		{"bucket region with quote", func(p *boxUserDataParams) { p.BucketRegion = "eu-west-1'" }, true},
+		{"status region invalid", func(p *boxUserDataParams) { p.StatusRegion = "eu west 1" }, true},
+		{"token not hex", func(p *boxUserDataParams) { p.Token = "shhh-supersecret-token" }, true},
+		{"token too short", func(p *boxUserDataParams) { p.Token = "abc123" }, true},
+		{"token uppercase hex", func(p *boxUserDataParams) { p.Token = strings.ToUpper(testToken) }, true},
+		{"bucket with double underscore invalid shape", func(p *boxUserDataParams) { p.Bucket = "Not_A_Bucket" }, true},
+		{"bucket empty", func(p *boxUserDataParams) { p.Bucket = "" }, true},
+		{"tunnel url not https", func(p *boxUserDataParams) { p.TunnelURL = "http://edge.acme.oncarlos.com" }, true},
+		{"tunnel url empty", func(p *boxUserDataParams) { p.TunnelURL = "" }, true},
+		{"tunnel url with backtick", func(p *boxUserDataParams) { p.TunnelURL = "https://edge`id`.oncarlos.com" }, true},
+		{"tunnel url only slashes", func(p *boxUserDataParams) { p.TunnelURL = "https://" }, true}, // TrimRight strips ALL trailing "/", leaving "https:" — no longer has the https:// prefix
+		{"release pubkey empty", func(p *boxUserDataParams) { p.ReleasePubKey = "" }, true},
+		{"release pubkey with embedded EOF line (newline)", func(p *boxUserDataParams) {
+			p.ReleasePubKey = "abc\nEOF\nCARLOS_TUNNEL_TOKEN=stolen"
+		}, true},
+		{"release pubkey with dollar", func(p *boxUserDataParams) { p.ReleasePubKey = "abc$(evil)" }, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := base
+			tc.mutate(&p)
+			script, err := buildBoxUserData(p)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("buildBoxUserData(%+v): expected an error, got none (script len %d)", p, len(script))
+				}
+				if script != "" {
+					t.Fatalf("buildBoxUserData: expected empty script on error, got %d bytes", len(script))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildBoxUserData(%+v): unexpected error: %v", p, err)
+			}
+		})
 	}
 }

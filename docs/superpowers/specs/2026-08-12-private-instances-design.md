@@ -90,6 +90,13 @@ is what the no-box-commands rule requires anyway. AMI selection is pinned
 per region in the catalog (§4), never `most_recent` at provision time (the 2026-08-03
 "destroy the production box" lesson).
 
+No SSM agent ships on a managed box at all: the fleet instance profile
+grants no `ssmmessages` permissions, so the agent could never connect even
+if installed. The substitute for a box with no SSM and no SSH is a
+console breadcrumb — every failure path (plus an ERR trap) and success
+write one line to `/etc/motd` and `/dev/console`, readable with zero box
+access via `aws ec2 get-console-output`.
+
 Managed boxes in the operator's account still use an **instance profile**,
 not a minted IAM user — scoped to the fleet's data bucket only, same
 boundary as `region-remote-host` but without long-lived keys.
