@@ -260,10 +260,13 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 	}
 	// A platform-managed fleet's boxes are metal this platform provisioned
 	// and owns — minting a bearer credential for one is Task 10's door
-	// (`carlos boxes rm` and its siblings), never this BYO one. Refusal is
-	// byte-identical to apiFleet's own 404, not a distinguishable message: a
-	// non-member probing for managed fleets must learn nothing either way.
-	if managed, _ := reg.FleetManaged(fleet.Name); managed {
+	// (`carlos boxes rm` and its siblings), never this BYO one. fleet.Managed
+	// comes straight off apiFleet's own GetFleet read, so a registry error
+	// here can never wave a request through: the only way past this line is
+	// a row that positively read Managed=false. Refusal is byte-identical to
+	// apiFleet's own 404, not a distinguishable message — a non-member
+	// probing for managed fleets must learn nothing either way.
+	if fleet.Managed {
 		http.NotFound(w, r)
 		return
 	}
@@ -382,6 +385,15 @@ func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A managed box's tags are the platform's own record of what the box
+	// IS — the instance type the billing path reads — never a shape this
+	// account-facing BYO door may overwrite; the platform writes managed-box
+	// tags through the registry directly. Same fail-closed apiFleet.Managed
+	// read, same byte-identical 404, as add-box/detach above.
+	if fleet.Managed {
+		http.NotFound(w, r)
+		return
+	}
 	if !s.cli.write.allow(addr, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
@@ -427,10 +439,12 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	// Same managed-fleet wall as add-box (above): a platform-managed box's
-	// lifecycle belongs to Task 10's door end to end, so this BYO verb never
-	// touches it — byte-identical 404, not a distinguishable refusal.
-	if managed, _ := reg.FleetManaged(fleet.Name); managed {
+	// Same managed-fleet wall as add-box (above), same reasoning: fleet.Managed
+	// is apiFleet's own read, so this fails closed on any registry trouble —
+	// a platform-managed box's lifecycle belongs to Task 10's door end to
+	// end, so this BYO verb never touches it, and the refusal is
+	// byte-identical to apiFleet's own 404.
+	if fleet.Managed {
 		http.NotFound(w, r)
 		return
 	}
@@ -1181,6 +1195,16 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	// Same managed-fleet wall as handleAPIFleetDetachBox, on the browser's
+	// own path to the identical SetFleetBoxStatus write — the fleet page's
+	// live "Detach" button is otherwise a second, unwalled door onto
+	// platform-owned metal. Refusal matches resolveOwnedFleet's own
+	// unknown/foreign-fleet answer (plain http.NotFound), so a managed
+	// fleet's page is indistinguishable from one that does not exist.
+	if fleet.Managed {
+		http.NotFound(w, r)
+		return
+	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
@@ -1224,6 +1248,14 @@ func (s *Server) handleFleetTagBoxPage(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// Same managed-fleet wall as handleAPIFleetTagBox: a managed box's tags
+	// are the platform's own record (the billing path reads them), never a
+	// shape the browser's owner-only tag form may overwrite. Refusal matches
+	// resolveOwnedFleet's own unknown/foreign-fleet answer.
+	if fleet.Managed {
+		http.NotFound(w, r)
 		return
 	}
 	back := func(kind, msg string) {

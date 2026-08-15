@@ -693,17 +693,62 @@ func TestCreateManagedFleetRoundTrip(t *testing.T) {
 }
 
 // TestCreateManagedFleetRejectsExistingName: unlike CreateFleet,
-// CreateManagedFleet has no "created" return for a caller to check — Task
-// 10's provision walk is its only caller and always names a fleet it has not
-// seen before, so a name collision (managed or not) is a plain error rather
-// than a silent no-op.
+// CreateManagedFleet has no "created" return for a caller to check — a name
+// collision (managed or not) always answers wrapping ErrFleetExists, never a
+// silent no-op, and errors.Is against it is how a re-runnable caller (Task
+// 10's provision walk) is meant to tell this ordinary collision apart from a
+// genuine failure — the identical distinction ErrFleetBoxActive gives
+// AddFleetBox's callers.
 func TestCreateManagedFleetRejectsExistingName(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.CreateManagedFleet("acme", "amadan", "acme-data"); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.CreateManagedFleet("acme", "intruder", "stolen"); err == nil {
+	err := reg.CreateManagedFleet("acme", "intruder", "stolen")
+	if err == nil {
 		t.Fatal("CreateManagedFleet over an existing name: got nil error, want one")
+	}
+	if !errors.Is(err, ErrFleetExists) {
+		t.Fatalf("CreateManagedFleet over an existing name: err = %v, want it to wrap ErrFleetExists", err)
+	}
+}
+
+// TestUpsertFleetDoesNotReHomeManagedFleet pins the WHERE managed = 0 guard
+// on UpsertFleet's DO UPDATE: a call naming a MANAGED fleet's name (an
+// unrelated caller, or a stale customer script, passing the same name) must
+// change nothing about that row — not the account, not the bucket — since
+// UpsertFleet is a customer-facing write path and a platform-provisioned
+// fleet's ownership must never move through it.
+func TestUpsertFleetDoesNotReHomeManagedFleet(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.CreateManagedFleet("acme", "platform-owner", "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "intruder", Bucket: "stolen"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.GetFleet("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Account != "platform-owner" || got.Bucket != "acme-data" || !got.Managed {
+		t.Fatalf("UpsertFleet re-homed a managed fleet: %+v, want account=platform-owner bucket=acme-data Managed=true untouched", got)
+	}
+
+	// The ordinary (non-managed) case is unaffected: UpsertFleet still
+	// updates a BYO fleet's account/bucket exactly as before.
+	if err := reg.UpsertFleet(Fleet{Name: "byo", Account: "amadan", Bucket: "byo-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertFleet(Fleet{Name: "byo", Account: "amadan", Bucket: "byo-data-v2"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.GetFleet("byo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Bucket != "byo-data-v2" {
+		t.Fatalf("UpsertFleet on an ordinary BYO fleet = %+v, want the update to land (bucket=byo-data-v2)", got)
 	}
 }
 

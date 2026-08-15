@@ -25,6 +25,16 @@ import (
 // return could not do without brittle string matching.
 var ErrFleetBoxActive = errors.New("registry: fleet already has an active box under that label")
 
+// ErrFleetExists is CreateManagedFleet's signal that its RowsAffected guard
+// fired — the name already names a fleet, managed or not — as opposed to any
+// other failure (a bad shape, a tx/busy/disk error) that reaches its caller.
+// errors.Is against this is how a re-runnable caller (Task 10's provision
+// walk, which may see the SAME managed fleet name on a later pass) tells
+// "this name is already taken" apart from "something is actually broken",
+// the identical reasoning ErrFleetBoxActive's doc comment gives for why a
+// plain fmt.Errorf a caller could only string-match against is not enough.
+var ErrFleetExists = errors.New("registry: fleet already exists")
+
 // Fleet is one account-owned collection of remote boxes.
 type Fleet struct {
 	Name      string // ValidTunnelName
@@ -163,6 +173,17 @@ func (r *Registry) freshFleetsConn() (*sql.DB, error) {
 }
 
 // UpsertFleet inserts or updates a fleet's account/bucket linkage by name.
+//
+// The DO UPDATE is gated `WHERE managed = 0`: a platform-provisioned fleet's
+// ownership never moves via upsert — CreateManagedFleet is the only writer
+// of a managed row's account, and UpsertFleet re-homing one out from under
+// it (an unrelated caller passing the same name) would silently hand a
+// customer control of platform-owned metal. The WHERE clause means the
+// conflicting INSERT simply does nothing to a managed row rather than
+// erroring — this function has always been "no news is good news" about
+// whether it created or updated, so a managed name refuses the same quiet
+// way an ordinary conflict would resolve, without changing this method's
+// error contract.
 func (r *Registry) UpsertFleet(f Fleet) error {
 	if !ValidTunnelName(f.Name) {
 		return fmt.Errorf("invalid fleet name %q", f.Name)
@@ -174,7 +195,8 @@ func (r *Registry) UpsertFleet(f Fleet) error {
 INSERT INTO fleets (name, account, bucket, created_at, rev)
 VALUES (?, ?, ?, ?, 1)
 ON CONFLICT(name) DO UPDATE SET
-  account = excluded.account, bucket = excluded.bucket, rev = fleets.rev + 1`,
+  account = excluded.account, bucket = excluded.bucket, rev = fleets.rev + 1
+WHERE fleets.managed = 0`,
 		f.Name, f.Account, f.Bucket, f.CreatedAt)
 	return err
 }
@@ -252,10 +274,15 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 // "did I win" check — see CreateFleet's doc comment for why a read-then-write
 // would be wrong here too), with the managed bit set in the same INSERT
 // rather than a second write that could observe a half-created row. Unlike
-// CreateFleet it reports no "created" bool: Task 10's provision walk is its
-// only caller and always names a fleet it has not seen before, so a name
-// collision — managed or not — is treated as a plain error rather than a
-// silent no-op a caller with no way to check would never notice.
+// CreateFleet it reports no "created" bool — a collision (managed or not)
+// always answers wrapping ErrFleetExists, never a silent no-op. Task 10's
+// provision walk is re-runnable and MAY call this again over a name it
+// already created: that caller detects the collision with errors.Is against
+// ErrFleetExists, then decides for itself (via GetFleet/FleetManaged) whether
+// the existing row is its own earlier run continuing — this function makes
+// no such judgment, since a name that already exists but is NOT managed, or
+// is managed under a DIFFERENT account, must refuse exactly the same as any
+// other collision.
 func (r *Registry) CreateManagedFleet(name, account, bucket string) error {
 	if !ValidTunnelName(name) {
 		return fmt.Errorf("invalid fleet name %q", name)
@@ -273,17 +300,19 @@ ON CONFLICT(name) DO NOTHING`,
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("fleet %q already exists", name)
+		return fmt.Errorf("fleet %q already exists: %w", name, ErrFleetExists)
 	}
 	return nil
 }
 
 // FleetManaged reports whether name is a platform-managed fleet — see
 // Fleet.Managed's doc comment. A fleet that does not exist reports (false,
-// nil): every caller that matters (the BYO doors, console/fleets.go) only
-// asks after apiFleet has already proven the fleet exists and is the
-// caller's own, so "unknown" never actually reaches here — and treating it
-// the same as "not managed" costs nothing when it does.
+// nil) rather than an error. Task 10's provision walk is the caller this
+// exists for (its own re-run check against ErrFleetExists, above); the
+// console's BYO doors do NOT call this — they already have the row from
+// apiFleet's GetFleet (which selects the same column) and read fleet.Managed
+// directly, so a registry error on THIS call can never wave a request
+// through past a wall that fails open.
 func (r *Registry) FleetManaged(name string) (bool, error) {
 	var managed bool
 	err := r.sql.QueryRow(`SELECT managed FROM fleets WHERE name = ?`, name).Scan(&managed)

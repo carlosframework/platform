@@ -267,6 +267,67 @@ func TestFleetDetachBoxRefusesManagedFleet(t *testing.T) {
 	}
 }
 
+// TestFleetDetachBoxPageRefusesManagedFleet: the browser's owner-only
+// "Detach" form on the fleet page is a SECOND door onto the same
+// SetFleetBoxStatus write handleAPIFleetDetachBox makes — it must refuse a
+// managed fleet exactly as the CLI API door does, or the page's live Detach
+// button would be an unwalled way onto platform-owned metal. Refusal is
+// resolveOwnedFleet's own byte-identical http.NotFound, not a flash.
+func TestFleetDetachBoxPageRefusesManagedFleet(t *testing.T) {
+	fx, _ := fleetFixture(t, "code-fleetpage-managed-detach")
+	reg := openTestReg(t, fx)
+	if err := reg.CreateManagedFleet("acme", fx.sqid, "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: strings.Repeat("a", 64), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-managed-detach-browser")
+	csrf := sessionToken(t, fx, c)
+
+	want := canonicalNotFound(t)
+	status, hdr, body := postFormHeaders(t, c, fx.u("/fleets/acme/detach"), url.Values{"csrf": {csrf}, "label": {"pi-1"}})
+	assertNotFound(t, "detach-page on a managed fleet", want, status, hdr, body)
+
+	boxes, err := reg.ListFleetBoxes("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Status != "active" {
+		t.Fatalf("managed fleet's box changed status despite the refusal: %+v", boxes)
+	}
+}
+
+// TestFleetTagBoxRefusesManagedFleet: a managed box's tags are the
+// platform's own record (the billing path reads them) — the CLI API's
+// tag-box door answers the byte-identical apiFleet 404 rather than
+// overwriting them, and the box's stored tags are untouched.
+func TestFleetTagBoxRefusesManagedFleet(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleet-managed-tagbox")
+	reg := openTestReg(t, fx)
+	if err := reg.CreateManagedFleet("acme", fx.sqid, "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: strings.Repeat("a", 64), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBoxTags("acme", "pi-1", "gpu-large"); err != nil {
+		t.Fatal(err)
+	}
+	want := canonicalNotFound(t)
+	status, h, out := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/acme/boxes/pi-1/tags", token, `{"tags":"office"}`)
+	assertNotFound(t, "tag-box on a managed fleet", want, status, h, out)
+
+	boxes, err := reg.ListFleetBoxes("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Tags != "gpu-large" {
+		t.Fatalf("managed fleet's box tags changed despite the refusal: %+v", boxes)
+	}
+}
+
 // TestFleetRotateBoxAllowedOnManagedFleet: rotate stays allowed on a managed
 // fleet — token hygiene is trust-neutral, the one BYO verb the managed-fleet
 // wall deliberately does NOT block (task-2-brief.md).
@@ -1229,6 +1290,41 @@ func TestFleetPageTagBoxBadGrammarFlashesErrorNothingWritten(t *testing.T) {
 	}
 	if boxes[0].Tags != "office" {
 		t.Fatalf("registry tags after rejected write = %q, want unchanged office", boxes[0].Tags)
+	}
+}
+
+// TestFleetPageTagBoxRefusesManagedFleet: the browser's owner-only Tag form
+// is a second door onto SetFleetBoxTags and must refuse a managed fleet the
+// same way handleAPIFleetTagBox does — a managed box's tags are the
+// platform's own record, never a shape this page's form may overwrite.
+// Refusal is resolveOwnedFleet's own byte-identical http.NotFound.
+func TestFleetPageTagBoxRefusesManagedFleet(t *testing.T) {
+	fx, _ := fleetFixture(t, "code-fleetpage-managed-tagbox")
+	reg := openTestReg(t, fx)
+	if err := reg.CreateManagedFleet("acme", fx.sqid, "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: strings.Repeat("a", 64), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBoxTags("acme", "pi-1", "gpu-large"); err != nil {
+		t.Fatal(err)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-managed-tagbox-browser")
+	csrf := sessionToken(t, fx, c)
+
+	want := canonicalNotFound(t)
+	status, hdr, body := postFormHeaders(t, c, fx.u("/fleets/acme/tags"),
+		url.Values{"csrf": {csrf}, "label": {"pi-1"}, "tags": {"office"}})
+	assertNotFound(t, "tag-box-page on a managed fleet", want, status, hdr, body)
+
+	boxes, err := reg.ListFleetBoxes("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Tags != "gpu-large" {
+		t.Fatalf("managed fleet's box tags changed despite the refusal: %+v", boxes)
 	}
 }
 
