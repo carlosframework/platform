@@ -95,6 +95,33 @@ type stubS3 struct {
 	deleteBucket  func(*awss3.DeleteBucketInput) (*awss3.DeleteBucketOutput, error)
 	listObjectsV2 func(*awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error)
 	deleteObjects func(*awss3.DeleteObjectsInput) (*awss3.DeleteObjectsOutput, error)
+	// The three hardening puts default to a no-op success when unset: they run
+	// on EVERY EnsureBucket, so unlike the verbs above their nil case is "the
+	// test doesn't care", not "unexpected call".
+	putPublicAccessBlock func(*awss3.PutPublicAccessBlockInput) (*awss3.PutPublicAccessBlockOutput, error)
+	putBucketVersioning  func(*awss3.PutBucketVersioningInput) (*awss3.PutBucketVersioningOutput, error)
+	putBucketEncryption  func(*awss3.PutBucketEncryptionInput) (*awss3.PutBucketEncryptionOutput, error)
+}
+
+func (s *stubS3) PutPublicAccessBlock(_ context.Context, in *awss3.PutPublicAccessBlockInput, _ ...func(*awss3.Options)) (*awss3.PutPublicAccessBlockOutput, error) {
+	if s.putPublicAccessBlock == nil {
+		return &awss3.PutPublicAccessBlockOutput{}, nil
+	}
+	return s.putPublicAccessBlock(in)
+}
+
+func (s *stubS3) PutBucketVersioning(_ context.Context, in *awss3.PutBucketVersioningInput, _ ...func(*awss3.Options)) (*awss3.PutBucketVersioningOutput, error) {
+	if s.putBucketVersioning == nil {
+		return &awss3.PutBucketVersioningOutput{}, nil
+	}
+	return s.putBucketVersioning(in)
+}
+
+func (s *stubS3) PutBucketEncryption(_ context.Context, in *awss3.PutBucketEncryptionInput, _ ...func(*awss3.Options)) (*awss3.PutBucketEncryptionOutput, error) {
+	if s.putBucketEncryption == nil {
+		return &awss3.PutBucketEncryptionOutput{}, nil
+	}
+	return s.putBucketEncryption(in)
 }
 
 func (s *stubS3) CreateBucket(_ context.Context, in *awss3.CreateBucketInput, _ ...func(*awss3.Options)) (*awss3.CreateBucketOutput, error) {
@@ -454,6 +481,44 @@ func TestEnsureBucketUsEast1NoLocationConstraint(t *testing.T) {
 	}
 	if gotConstraint {
 		t.Fatal("us-east-1 must not set CreateBucketConfiguration")
+	}
+}
+
+// EnsureBucket hardens every bucket it creates: public access blocked (all
+// four vectors), versioning enabled, default SSE-S3 encryption.
+func TestEnsureBucketHardens(t *testing.T) {
+	var pab *s3types.PublicAccessBlockConfiguration
+	var versioning s3types.BucketVersioningStatus
+	var sse s3types.ServerSideEncryption
+	p := &awsProvisioner{region: "eu-west-1", s3: &stubS3{t: t,
+		createBucket: func(*awss3.CreateBucketInput) (*awss3.CreateBucketOutput, error) {
+			return &awss3.CreateBucketOutput{}, nil
+		},
+		putPublicAccessBlock: func(in *awss3.PutPublicAccessBlockInput) (*awss3.PutPublicAccessBlockOutput, error) {
+			pab = in.PublicAccessBlockConfiguration
+			return &awss3.PutPublicAccessBlockOutput{}, nil
+		},
+		putBucketVersioning: func(in *awss3.PutBucketVersioningInput) (*awss3.PutBucketVersioningOutput, error) {
+			versioning = in.VersioningConfiguration.Status
+			return &awss3.PutBucketVersioningOutput{}, nil
+		},
+		putBucketEncryption: func(in *awss3.PutBucketEncryptionInput) (*awss3.PutBucketEncryptionOutput, error) {
+			sse = in.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm
+			return &awss3.PutBucketEncryptionOutput{}, nil
+		},
+	}}
+	if _, err := p.EnsureBucket(context.Background(), "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if pab == nil || !aws.ToBool(pab.BlockPublicAcls) || !aws.ToBool(pab.IgnorePublicAcls) ||
+		!aws.ToBool(pab.BlockPublicPolicy) || !aws.ToBool(pab.RestrictPublicBuckets) {
+		t.Fatalf("public access not fully blocked: %+v", pab)
+	}
+	if versioning != s3types.BucketVersioningStatusEnabled {
+		t.Fatalf("versioning = %q, want Enabled", versioning)
+	}
+	if sse != s3types.ServerSideEncryptionAes256 {
+		t.Fatalf("sse = %q, want AES256", sse)
 	}
 }
 
