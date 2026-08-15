@@ -453,17 +453,21 @@ func TestStatementsPassRejectsInvalidStorageAccountSegment(t *testing.T) {
 }
 
 // TestRollupPresenceHours pins rollupPresenceHours's exact rule (task-3
-// brief): per present hour (a key in Hours), Host["cpu"].N minutes/60 when
-// present; else the max N across any other Host agg; else — Host itself
-// carrying no aggs at all — a flat 60-minute (1.0h) fallback. Two hours: one
-// with Host["cpu"].N=60 (-> 1.0h), one with an empty Host map (-> 1.0h
-// fallback); total 2.0.
+// brief, clamp added in review fix round 1): per present hour (a key in
+// Hours), Host["cpu"].N minutes/60 when present; else the max N across any
+// other Host agg; else — Host itself carrying no aggs at all — a flat
+// 60-minute (1.0h) fallback; each hour's contribution then clamps to at
+// most 1.0. Three hours: Host["cpu"].N=60 (-> 1.0h), an empty Host map
+// (-> 1.0h fallback), and Host["cpu"].N=90 — more than 60 samples in one
+// hour, e.g. a mid-hour agent restart — which must still clamp to 1.0h, not
+// 1.5h; total 3.0.
 func TestRollupPresenceHours(t *testing.T) {
 	d := metrics.DayRollup{V: 1, Box: "bx", Date: "2026-08-10", Hours: map[string]metrics.HourAgg{
 		"09": {Host: map[string]metrics.Agg{"cpu": {N: 60}}},
 		"10": {Host: map[string]metrics.Agg{}},
+		"11": {Host: map[string]metrics.Agg{"cpu": {N: 90}}},
 	}}
-	if got, want := rollupPresenceHours(d), 2.0; math.Abs(got-want) > 1e-9 {
+	if got, want := rollupPresenceHours(d), 3.0; math.Abs(got-want) > 1e-9 {
 		t.Fatalf("rollupPresenceHours = %v, want %v", got, want)
 	}
 }
@@ -471,7 +475,11 @@ func TestRollupPresenceHours(t *testing.T) {
 // TestStatementsPassFleetMeters: a fleet box's day rollups price into the
 // owning account's fleet_box_hours_server/device meters, split by the
 // literal "device" tag — bx-server (untagged) contributes to the server
-// meter, bx-pi (tags "pi,device") to the device meter.
+// meter, bx-pi (tags "pi,device") to the device meter. Rollups are written
+// under fleets/<fleet>/ — the SAME prefix a door-backed fleet box's write
+// ACL admits (internal/edge/storedoor.go aclWrite) and resolveStatusPrefix
+// (internal/host/agent.go) defaults a fleet box's publishing to — proving
+// fleetMeters reads the real path, not the platform root.
 func TestStatementsPassFleetMeters(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
@@ -497,11 +505,12 @@ func TestStatementsPassFleetMeters(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	fleetPrefix := "fleets/fx/"
 	serverHours := map[string]metrics.HourAgg{}
 	for h := 0; h < 24; h++ {
 		serverHours[hourKey(h)] = metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {N: 60}}}
 	}
-	putStoreJSON(t, fx.rel, metrics.DayKey("bx-server", "2026-08-10"), metrics.DayRollup{
+	putStoreJSON(t, fx.rel, fleetPrefix+metrics.DayKey("bx-server", "2026-08-10"), metrics.DayRollup{
 		V: 1, Box: "bx-server", Date: "2026-08-10", Hours: serverHours,
 	})
 
@@ -509,7 +518,7 @@ func TestStatementsPassFleetMeters(t *testing.T) {
 	for h := 0; h < 12; h++ {
 		piHours[hourKey(h)] = metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {N: 60}}}
 	}
-	putStoreJSON(t, fx.rel, metrics.DayKey("bx-pi", "2026-08-10"), metrics.DayRollup{
+	putStoreJSON(t, fx.rel, fleetPrefix+metrics.DayKey("bx-pi", "2026-08-10"), metrics.DayRollup{
 		V: 1, Box: "bx-pi", Date: "2026-08-10", Hours: piHours,
 	})
 
