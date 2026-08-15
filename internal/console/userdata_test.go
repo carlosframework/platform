@@ -3,8 +3,9 @@ package console
 // buildBoxUserData (userdata.go) is the entire first boot for a
 // platform-provisioned fleet box: no operator ever follows up on it, so
 // these assertions pin the exact shape a cold box depends on — ordering,
-// the fleet contract's exact env-key set (no more, no less), the
-// chmod-before-bootstrap precondition (bootstrap.go:149-168), and that the
+// the fleet contract's exact env-key set (no more, no less), plain
+// `carlos bootstrap` (never -offcloud: a managed box authenticates via its
+// EC2 instance profile, -offcloud is for boxes without one), and that the
 // plaintext fleet token never leaves the host.env heredoc.
 
 import (
@@ -71,7 +72,7 @@ func TestBuildBoxUserDataOrderAndShape(t *testing.T) {
 		"Authorization: Bearer $CARLOS_TUNNEL_TOKEN",
 		"$CARLOS_TUNNEL_URL/store/o/bootstrap/carlos",
 		"install -m 0755",
-		"/opt/carlos/carlos bootstrap -offcloud",
+		"/opt/carlos/carlos bootstrap",
 		"systemctl start carlos-edge",
 	}
 
@@ -96,11 +97,18 @@ func TestBuildBoxUserDataOrderAndShape(t *testing.T) {
 		t.Fatalf("expected exactly one curl invocation (inside the retry loop), got %d", strings.Count(script, "curl -fsS"))
 	}
 
-	// chmod 0600 must precede the bootstrap invocation.
+	// chmod 0600 (hygiene: the file holds a bearer token) precedes bootstrap,
+	// which runs PLAIN — never -offcloud. A managed box has a real EC2
+	// instance profile (Task 8's provisioner); -offcloud (bootstrap.go:116)
+	// is for boxes that have none, and gates on a staged 0600
+	// /etc/carlos/credentials file this box never stages.
 	chmodIdx := strings.Index(script, "chmod 0600 /etc/carlos/host.env")
-	bootstrapIdx := strings.Index(script, "/opt/carlos/carlos bootstrap -offcloud")
+	bootstrapIdx := strings.Index(script, "/opt/carlos/carlos bootstrap")
 	if chmodIdx == -1 || bootstrapIdx == -1 || chmodIdx >= bootstrapIdx {
-		t.Fatalf("chmod 0600 /etc/carlos/host.env (%d) must precede bootstrap -offcloud (%d)", chmodIdx, bootstrapIdx)
+		t.Fatalf("chmod 0600 /etc/carlos/host.env (%d) must precede bootstrap (%d)", chmodIdx, bootstrapIdx)
+	}
+	if strings.Contains(script, "-offcloud") {
+		t.Fatalf("script must not pass -offcloud: a managed box authenticates via its EC2 instance profile, not a staged credentials file")
 	}
 
 	// Heredoc delimiter must be quoted so nothing in the env values expands.

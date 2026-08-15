@@ -83,10 +83,11 @@ via the store door (`bootstrap/carlos` — the sanctioned no-credentials
 path), write `host.env` (fleet contract: `CARLOS_FLEET`, `CARLOS_FLEET_BOX`,
 `CARLOS_REGION=fleet/<name>`, `CARLOS_RELEASE_PUBKEY`, `CARLOS_TUNNEL_URL/
 _NAME/_TOKEN`, `CARLOS_TRUST_TIER=0`, `CARLOS_STATUS_PREFIX=fleets/<name>/`),
-run `carlos bootstrap -offcloud`, start `carlos-edge`. The operator-run
-SSM bootstrap step disappears for managed boxes — which is what the
-no-box-commands rule requires anyway. AMI selection is pinned per region
-in the catalog (§4), never `most_recent` at provision time (the 2026-08-03
+run `carlos bootstrap` (plain: the box authenticates via its instance
+profile; `-offcloud` exists for boxes without one), start `carlos-edge`.
+The operator-run SSM bootstrap step disappears for managed boxes — which
+is what the no-box-commands rule requires anyway. AMI selection is pinned
+per region in the catalog (§4), never `most_recent` at provision time (the 2026-08-03
 "destroy the production box" lesson).
 
 Managed boxes in the operator's account still use an **instance profile**,

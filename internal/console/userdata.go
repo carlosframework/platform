@@ -87,11 +87,9 @@ CARLOS_STATUS_PREFIX=fleets/%s/
 STATUS_BOX_REGION=%s
 EOF
 chown carlos:carlos /etc/carlos/host.env
+# 0600 is hygiene, not a bootstrap precondition — the file holds a bearer
+# token, and CARLOS_TUNNEL_TOKEN in it is the only secret this box carries.
 chmod 0600 /etc/carlos/host.env
-
-# carlos bootstrap -offcloud refuses to proceed unless host.env is already
-# staged at exactly 0600 (internal/host/bootstrap.go:149-168) — the chmod
-# above MUST run before it.
 
 # Load the file just written rather than re-embedding any of it below: the
 # fleet token must appear nowhere in this script except the heredoc above.
@@ -122,7 +120,10 @@ done
 
 install -m 0755 /opt/carlos/carlos.fetched /opt/carlos/carlos
 rm -f /opt/carlos/carlos.fetched
-/opt/carlos/carlos bootstrap -offcloud
+# Plain bootstrap: a managed box authenticates via its EC2 instance profile.
+# The off-cloud flag (bootstrap.go:116) is for boxes with none, and it gates
+# on a staged 0600 /etc/carlos/credentials file this box never stages.
+/opt/carlos/carlos bootstrap
 systemctl start carlos-edge
 `,
 		p.BucketRegion,
