@@ -1710,8 +1710,9 @@ func runShip(args []string) {
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> [-version <sha>] [-label <one line>] [-notes <text> | -notes-file <file>] [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	usage := "usage: carlos ship -app <a> [-version <sha>] [-label <one line>] [-notes <text> | -notes-file <file>] [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>"
+	if fs.NArg() == 0 {
+		log.Fatal(usage)
 	}
 
 	// -notes and -notes-file are two spellings of ONE manifest field, so both
@@ -1743,9 +1744,18 @@ func runShip(args []string) {
 	// for anything semantically wrong. Direct mode would find out again in
 	// release.Ship and API mode again in the console, but neither of those is
 	// where a human is standing.
-	capsSet, err := readCapabilities(*capsFile, *app)
-	if err != nil {
-		log.Fatal(err)
+	// Validated against the app NAME, which may still be empty here when
+	// -app is left to resolution — so with an omitted -app the read happens
+	// again after resolution (below), and this pre-split pass only runs
+	// when the name is already known. Both doors still refuse the same
+	// bytes with the same message; an omitted -app just moves the moment.
+	var capsSet *caps.Set
+	if *app != "" {
+		var err error
+		capsSet, err = readCapabilities(*capsFile, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -1765,12 +1775,24 @@ func runShip(args []string) {
 		// runShipAPI's body has registered a defer at all.
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, *label, noteText, capsSet, false); err != nil {
+		app2 := resolvedApp(sess, acct, *app, usage)
+		if *app == "" {
+			// -app came from resolution: the capability block is validated
+			// now, against the real name.
+			capsSet, err = readCapabilities(*capsFile, app2)
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
+		if err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	files := map[string][]byte{}
 	arts := map[string]release.Artifact{}
 	addFile := func(name string, data []byte) {
@@ -2010,8 +2032,9 @@ func runPromote(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos promote -app <a> [-hotfix] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <version> <channel>")
+	usage := "usage: carlos promote -app <a> [-hotfix] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <version> <channel>"
+	if fs.NArg() != 2 {
+		log.Fatal(usage)
 	}
 	version, channel := fs.Arg(0), fs.Arg(1)
 
@@ -2031,18 +2054,22 @@ func runPromote(args []string) {
 		}
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		res, err := sess.promote(context.Background(), acct, *app, version, channel)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		res, err := sess.promote(context.Background(), acct, app2, version, channel)
 		if err != nil {
 			log.Fatal(err)
 		}
 		if res.NoOp {
-			mutedf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
+			mutedf(stdout, "%s %s is already on %s — nothing to do\n", app2, version, channel)
 		} else {
-			fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, version, channel)
+			fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), app2, version, channel)
 		}
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	res, err := releaseSigner().PromoteOnLadder(context.Background(), openStore(),
 		acctOf(), *app, channel, version,
 		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
@@ -2096,9 +2123,7 @@ func runChannels(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
+	usage := "usage: carlos channels -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -2107,7 +2132,8 @@ func runChannels(args []string) {
 	if sess != nil {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		chans, err := sess.channels(context.Background(), acct, *app)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		chans, err := sess.channels(context.Background(), acct, app2)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -2117,7 +2143,7 @@ func runChannels(args []string) {
 		// fails degrades to a tag-less table — the question this verb answers
 		// is "what is each channel serving", and no tag has ever been part of
 		// that answer.
-		tags, err := sess.tags(context.Background(), acct, *app)
+		tags, err := sess.tags(context.Background(), acct, app2)
 		if err != nil {
 			mutedf(stdout, "(tags unreadable: %v)\n", err)
 		}
@@ -2138,6 +2164,9 @@ func runChannels(args []string) {
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	acct := acctOf()
 	s := openStore()
 	prefix := release.ChannelsPrefix(acct, *app)
@@ -2185,16 +2214,9 @@ func runVersionTarget(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read or set through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() > 1 {
-		log.Fatal("usage: carlos version target -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [<semver>]")
-	}
-
-	// unset is what both modes print when no target has ever been set, and it
-	// names the way to set one: an operator meeting this line is one command
-	// away from the feature, and the command is not guessable from "none".
-	unset := func() {
-		mutedf(stdout, "no version target set\n")
-		mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", *app)
+	usage := "usage: carlos version target -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [<semver>]"
+	if fs.NArg() > 1 {
+		log.Fatal(usage)
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -2204,8 +2226,17 @@ func runVersionTarget(args []string) {
 	if sess != nil {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		// unset is what both modes print when no target has ever been set, and
+		// it names the way to set one: an operator meeting this line is one
+		// command away from the feature, and the command is not guessable
+		// from "none".
+		unset := func() {
+			mutedf(stdout, "no version target set\n")
+			mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", app2)
+		}
 		if fs.NArg() == 0 {
-			vt, err := sess.versionTarget(context.Background(), acct, *app)
+			vt, err := sess.versionTarget(context.Background(), acct, app2)
 			if err != nil {
 				log.Fatal(err)
 			}
@@ -2219,7 +2250,7 @@ func runVersionTarget(args []string) {
 			}
 			return
 		}
-		stored, err := sess.setVersionTarget(context.Background(), acct, *app, fs.Arg(0))
+		stored, err := sess.setVersionTarget(context.Background(), acct, app2, fs.Arg(0))
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -2227,6 +2258,13 @@ func runVersionTarget(args []string) {
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
+	unset := func() {
+		mutedf(stdout, "no version target set\n")
+		mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", *app)
+	}
 	acct := acctOf()
 	s := openStore()
 	if fs.NArg() == 0 {
@@ -2337,19 +2375,19 @@ func runReleases(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos releases -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
+	usage := "usage: carlos releases -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
 	var rows []releaseRow
+	appName := *app
 	if sess != nil {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		rels, err := sess.releases(context.Background(), acct, *app)
+		appName = resolvedApp(sess, acct, *app, usage)
+		rels, err := sess.releases(context.Background(), acct, appName)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -2357,14 +2395,17 @@ func runReleases(args []string) {
 			rows = append(rows, releaseRow{Version: r.Version, Label: r.Label, Kind: r.Kind, BuiltAt: r.BuiltAt, Tag: r.Tag})
 		}
 	} else {
-		rows, err = localReleases(context.Background(), openStore(), acctOf(), *app)
+		if appName == "" {
+			log.Fatal(usage)
+		}
+		rows, err = localReleases(context.Background(), openStore(), acctOf(), appName)
 		if err != nil {
 			log.Fatal(err)
 		}
 	}
 
 	if len(rows) == 0 {
-		mutedf(stdout, "no releases yet — carlos ship -app %s <files>\n", *app)
+		mutedf(stdout, "no releases yet — carlos ship -app %s <files>\n", appName)
 		return
 	}
 	w := newTable(stdout)
@@ -2385,8 +2426,9 @@ func runRollback(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos rollback -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <channel>")
+	usage := "usage: carlos rollback -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <channel>"
+	if fs.NArg() != 1 {
+		log.Fatal(usage)
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -2396,13 +2438,17 @@ func runRollback(args []string) {
 	if sess != nil {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
+		app2 := resolvedApp(sess, acct, *app, usage)
+		if err := sess.rollback(context.Background(), acct, app2, fs.Arg(0)); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), *app, fs.Arg(0))
+		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), app2, fs.Arg(0))
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	if err := releaseSigner().Rollback(context.Background(), openStore(), acctOf(), *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
@@ -2525,8 +2571,9 @@ func runLedgerAppend(args []string) {
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos ledger append -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->")
+	usage := "usage: carlos ledger append -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->"
+	if fs.NArg() != 2 {
+		log.Fatal(usage)
 	}
 	name, src := fs.Arg(0), fs.Arg(1)
 	if !ledger.ValidName(name) {
@@ -2552,7 +2599,9 @@ func runLedgerAppend(args []string) {
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
-	a, err := sess.ledgerAppend(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	a, err := sess.ledgerAppend(context.Background(), acct, app2, name, json.RawMessage(raw))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2569,8 +2618,9 @@ func runLedgerHead(args []string) {
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos ledger head -app <a> [-account <acct>] [-account-id <sqid>] <ledger>")
+	usage := "usage: carlos ledger head -app <a> [-account <acct>] [-account-id <sqid>] <ledger>"
+	if fs.NArg() != 1 {
+		log.Fatal(usage)
 	}
 	name := fs.Arg(0)
 	if !ledger.ValidName(name) {
@@ -2578,7 +2628,9 @@ func runLedgerHead(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	h, err := sess.ledgerHead(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, name)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	h, err := sess.ledgerHead(context.Background(), acct, app2, name)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2595,13 +2647,13 @@ func runLedgerList(args []string) {
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos ledger list -app <a> [-account <acct>] [-account-id <sqid>]")
-	}
+	usage := "usage: carlos ledger list -app <a> [-account <acct>] [-account-id <sqid>]"
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
-	body, err := sess.ledgerList(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	body, err := sess.ledgerList(context.Background(), acct, app2)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2619,7 +2671,7 @@ func runLedgerList(args []string) {
 	case res.Manifest.Public:
 		title := res.Manifest.Title
 		if title == "" {
-			title = *app
+			title = app2
 		}
 		fmt.Fprintf(stdout, "published %q: %s\n", title, strings.Join(res.Manifest.Ledgers, ", "))
 	default:
@@ -2645,8 +2697,9 @@ func runLedgerPublish(args []string) {
 	title := fs.String("title", "", "display title for the published set")
 	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ledger publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>...")
+	usage := "usage: carlos ledger publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>..."
+	if fs.NArg() == 0 {
+		log.Fatal(usage)
 	}
 	names := fs.Args()
 	for _, n := range names {
@@ -2657,8 +2710,10 @@ func runLedgerPublish(args []string) {
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
 	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
-	got, err := sess.ledgerPublish(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, m)
+	got, err := sess.ledgerPublish(context.Background(), acct, app2, m)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -2673,10 +2728,10 @@ func runLedgerPublish(args []string) {
 		verb = "unpublished"
 	}
 	if len(got.Ledgers) == 0 {
-		fmt.Fprintf(stdout, "%s %s: no public ledgers\n", verb, *app)
+		fmt.Fprintf(stdout, "%s %s: no public ledgers\n", verb, app2)
 		return
 	}
-	fmt.Fprintf(stdout, "%s %s: public ledgers now [%s]\n", verb, *app, strings.Join(got.Ledgers, " "))
+	fmt.Fprintf(stdout, "%s %s: public ledgers now [%s]\n", verb, app2, strings.Join(got.Ledgers, " "))
 }
 
 func runLedgerBlob(args []string) {
@@ -2685,8 +2740,9 @@ func runLedgerBlob(args []string) {
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() < 2 {
-		log.Fatal("usage: carlos ledger blob -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>...")
+	usage := "usage: carlos ledger blob -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>..."
+	if fs.NArg() < 2 {
+		log.Fatal(usage)
 	}
 	name := fs.Arg(0)
 	if !ledger.ValidName(name) {
@@ -2696,6 +2752,8 @@ func runLedgerBlob(args []string) {
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
 	for _, path := range files {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -2704,7 +2762,7 @@ func runLedgerBlob(args []string) {
 		if len(data) > ledger.MaxBlob {
 			log.Fatalf("ledger blob: %s is %d bytes, exceeds the %d byte cap", path, len(data), ledger.MaxBlob)
 		}
-		sha, err := sess.ledgerBlob(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, name, data)
+		sha, err := sess.ledgerBlob(context.Background(), acct, app2, name, data)
 		if err != nil {
 			log.Fatal(err)
 		}

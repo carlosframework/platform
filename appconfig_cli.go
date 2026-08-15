@@ -196,9 +196,7 @@ func runEnvSet(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos env set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]")
-	}
+	usage := "usage: carlos env set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
 	kv, err := parseKV(fs.Args())
 	if err != nil {
@@ -211,18 +209,23 @@ func runEnvSet(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			set[k] = appconfig.Var{Kind: "env", Value: v}
 		}
-		if _, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+		if _, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	if err := saveEnvVars(context.Background(), openStore(), acctOf(), *app, *environment, kv); err != nil {
 		log.Fatal(err)
 	}
@@ -236,8 +239,9 @@ func runEnvUnset(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos env unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]")
+	usage := "usage: carlos env unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]"
+	if fs.NArg() == 0 {
+		log.Fatal(usage)
 	}
 	checkEnvironmentFlag(*environment)
 
@@ -247,15 +251,20 @@ func runEnvUnset(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		removed, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		removed, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), app2, bundleLabel(*environment))
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	removed, err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args())
 	if err != nil {
 		log.Fatal(err)
@@ -270,9 +279,7 @@ func runEnvList(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos env list -app <a> [-environment <name>] [-console <origin>]")
-	}
+	usage := "usage: carlos env list -app <a> [-environment <name>] [-console <origin>]"
 	checkEnvironmentFlag(*environment)
 
 	sess, err := resolveMode(*consoleFlag)
@@ -281,14 +288,19 @@ func runEnvList(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		cfg, err := sess.configGet(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *environment)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		cfg, err := sess.configGet(context.Background(), acct, app2, *environment)
 		if err != nil {
 			log.Fatal(err)
 		}
-		printEnvList(*app, *environment, cfg.ExecDelivery, envVarsFromAPI(cfg.Vars))
+		printEnvList(app2, *environment, cfg.ExecDelivery, envVarsFromAPI(cfg.Vars))
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	m, err := loadBundle(context.Background(), openStore(), acctOf(), *app, *environment)
 	if err != nil {
 		log.Fatal(err)
@@ -362,8 +374,9 @@ func runEnvExecDelivery(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos env exec-delivery -app <a> [-console <origin>] file|off")
+	usage := "usage: carlos env exec-delivery -app <a> [-console <origin>] file|off"
+	if fs.NArg() != 1 {
+		log.Fatal(usage)
 	}
 	if *environment != "" {
 		log.Fatal(`carlos env exec-delivery: -environment is refused — exec_delivery is APP-LEVEL ONLY, read from the ` +
@@ -387,8 +400,11 @@ func runEnvExecDelivery(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	appName := *app
 	if sess != nil {
 		printUsing(os.Stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		appName = resolvedApp(sess, acct, *app, usage)
 		// The wire vocabulary is "file"/"off", never "" — value is "" for
 		// the local SetExecDelivery convention (clearing the field), but
 		// the console's PUT decodes ExecDelivery as a pointer where nil
@@ -397,17 +413,22 @@ func runEnvExecDelivery(args []string) {
 		if value != "" {
 			wire = value
 		}
-		if _, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+		if _, err := sess.configApply(context.Background(), acct, appName,
 			apiConfigApply{ExecDelivery: &wire}); err != nil {
 			log.Fatal(err)
 		}
-	} else if err := appconfig.SetExecDelivery(context.Background(), openStore(), acctOf(), *app, value); err != nil {
-		log.Fatal(err)
+	} else {
+		if *app == "" {
+			log.Fatal(usage)
+		}
+		if err := appconfig.SetExecDelivery(context.Background(), openStore(), acctOf(), *app, value); err != nil {
+			log.Fatal(err)
+		}
 	}
 	if value == "" {
-		fmt.Printf("%s off for %s\n", colorFor(os.Stdout).ok("exec-delivery"), *app)
+		fmt.Printf("%s off for %s\n", colorFor(os.Stdout).ok("exec-delivery"), appName)
 	} else {
-		fmt.Printf("%s %s for %s\n", colorFor(os.Stdout).ok("exec-delivery"), value, *app)
+		fmt.Printf("%s %s for %s\n", colorFor(os.Stdout).ok("exec-delivery"), value, appName)
 	}
 }
 
@@ -417,9 +438,7 @@ func runEnvEnvironments(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos env environments -app <a> [-console <origin>]")
-	}
+	usage := "usage: carlos env environments -app <a> [-console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -427,7 +446,9 @@ func runEnvEnvironments(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		cfg, err := sess.configGet(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, "")
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		cfg, err := sess.configGet(context.Background(), acct, app2, "")
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -437,6 +458,9 @@ func runEnvEnvironments(args []string) {
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	names, err := appconfig.ListEnvironments(context.Background(), openStore(), acctOf(), *app)
 	if err != nil {
 		log.Fatal(err)
@@ -467,25 +491,31 @@ func runEnvSync(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos env sync -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
-	}
+	usage := "usage: carlos env sync -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
+	appName := *app
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		if err := sess.configSync(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app); err != nil {
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		appName = resolvedApp(sess, acct, *app, usage)
+		if err := sess.configSync(context.Background(), acct, appName); err != nil {
 			log.Fatal(err)
 		}
-	} else if err := appconfig.TouchGeneration(context.Background(), openStore(), acctOf(), *app); err != nil {
-		log.Fatal(err)
+	} else {
+		if *app == "" {
+			log.Fatal(usage)
+		}
+		if err := appconfig.TouchGeneration(context.Background(), openStore(), acctOf(), *app); err != nil {
+			log.Fatal(err)
+		}
 	}
 	fmt.Printf("%s for %s — exec-backed instances converge within seconds; "+
 		"unit-backed routes within seconds where the box's carlos-adopt.path trigger is armed, "+
-		"else on the next hourly root pass\n", colorFor(os.Stdout).ok("config sync requested"), *app)
+		"else on the next hourly root pass\n", colorFor(os.Stdout).ok("config sync requested"), appName)
 }
 
 const secretsUsage = `usage: carlos secrets <command>
@@ -583,9 +613,7 @@ func runSecretsSet(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos secrets set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]")
-	}
+	usage := "usage: carlos secrets set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
 	kv, err := parseKV(fs.Args())
 	if err != nil {
@@ -614,7 +642,8 @@ func runSecretsSet(args []string) {
 		// writing it into another's config — an undecryptable secret whose
 		// only symptom is a render failure in the hourly adopt log.
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		pub := secretsPubKeyAPI(sess, acct, *app)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		pub := secretsPubKeyAPI(sess, acct, app2)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			env, err := appconfig.Seal(pub, []byte(v))
@@ -623,14 +652,17 @@ func runSecretsSet(args []string) {
 			}
 			set[k] = appconfig.Var{Kind: "secret", Envelope: env}
 		}
-		if _, err := sess.configApply(context.Background(), acct, *app,
+		if _, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	pub := secretsPubKey()
 	sealed := make(map[string]string, len(kv))
 	for k, v := range kv {
@@ -653,8 +685,9 @@ func runSecretsUnset(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos secrets unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]")
+	usage := "usage: carlos secrets unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]"
+	if fs.NArg() == 0 {
+		log.Fatal(usage)
 	}
 	checkEnvironmentFlag(*environment)
 
@@ -664,15 +697,20 @@ func runSecretsUnset(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		removed, err := sess.configApply(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		removed, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), app2, bundleLabel(*environment))
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	removed, err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args())
 	if err != nil {
 		log.Fatal(err)
@@ -699,9 +737,7 @@ func runSecretsList(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal("usage: carlos secrets list -app <a> [-environment <name>] [-console <origin>]")
-	}
+	usage := "usage: carlos secrets list -app <a> [-environment <name>] [-console <origin>]"
 	checkEnvironmentFlag(*environment)
 
 	sess, err := resolveMode(*consoleFlag)
@@ -710,7 +746,9 @@ func runSecretsList(args []string) {
 	}
 	if sess != nil {
 		printUsing(os.Stdout, sess)
-		cfg, err := sess.configGet(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *environment)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		app2 := resolvedApp(sess, acct, *app, usage)
+		cfg, err := sess.configGet(context.Background(), acct, app2, *environment)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -720,10 +758,13 @@ func runSecretsList(args []string) {
 				keys = append(keys, v.Key)
 			}
 		}
-		printSecretsList(*app, *environment, keys)
+		printSecretsList(app2, *environment, keys)
 		return
 	}
 
+	if *app == "" {
+		log.Fatal(usage)
+	}
 	m, err := loadBundle(context.Background(), openStore(), acctOf(), *app, *environment)
 	if err != nil {
 		log.Fatal(err)

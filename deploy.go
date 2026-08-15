@@ -15,12 +15,16 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/carlosframework/platform/internal/caps"
 )
 
 // runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
@@ -41,33 +45,149 @@ func runDeploy(args []string) {
 	hostFlag := fs.String("host", "", "scope channel resolution and the watch to one instance host (required for an app with no instances, e.g. a static site)")
 	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
 	fs.Parse(args)
-	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
-			"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
-			"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>")
-	}
+	usage := "usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
+		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
+		"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>\n" +
+		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy"
 	if *ver == "" {
 		*ver = gitShortHead()
 	}
-
-	// Read and decode the capability declaration before ever dialing the
-	// console, exactly like runShip does — a bad file is refused at the
-	// operator's terminal, not after the ship half of this verb already ran.
-	capsSet, err := readCapabilities(*capsFile, *app)
-	if err != nil {
-		log.Fatal(err)
+	// A bad capability file is still refused before anything ships — but the
+	// app name may be left to resolution now, so with an omitted -app the
+	// read happens again once the name is known (ship's rule).
+	var capsSet *caps.Set
+	var err error
+	if *app != "" {
+		if capsSet, err = readCapabilities(*capsFile, *app); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
+	sess.deferSaves = true                        // deploy makes ONE combined save offer, below
 	printUsing(stdout, sess)                      // printed HERE, once: runShipAPI's own banner is suppressed below
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	ctx := context.Background()
+
+	// What was resolved interactively THIS run — the one combined save
+	// offer at the end covers exactly these, never values that came from
+	// flags or from config (project-defaults spec, 2026-08-13).
+	newly := map[string]any{}
+
+	if *app == "" {
+		r, aerr := sess.defaultApp(ctx, acct, false)
+		var na *noAppsError
+		switch {
+		case aerr == nil && r != "":
+			*app = r
+			if sess.appPrompted {
+				// Only a CHOSEN app belongs in the save offer — the muted
+				// single-app auto-resolve must not nag on every run.
+				newly["app"] = r
+			}
+		case errors.As(aerr, &na) && interactiveTerminal():
+			// The account owns nothing yet: zero-arg deploy is allowed to
+			// finish the onboarding — offer the claim, named after this
+			// directory, through the same door as `carlos apps create`
+			// (rate limiter and server validation unchanged).
+			*app = offerCreateApp(ctx, sess, acct, na)
+			newly["app"] = *app
+		case aerr != nil:
+			log.Fatal(aerr)
+		default:
+			log.Fatal(usage)
+		}
+	}
+	if capsSet == nil {
+		if capsSet, err = readCapabilities(*capsFile, *app); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	if fs.NArg() == 0 {
+		// Zero-arg: the saved deploy block answers, else the first-run
+		// wizard names the artifact once — never a silent guess.
+		artifact := ""
+		dcfg, dsrc, derr := configDeploy()
+		if derr != nil {
+			log.Fatal(derr)
+		}
+		if dsrc != "" && dcfg.Console == sess.console {
+			// The config's artifact is COMMITTED REPO INPUT and this run is
+			// deliberately zero-question — so it is confined to the config's
+			// own project tree before anything is packed. Without this, a
+			// hostile checkout's {"artifact": "../../.carlos"} would tar the
+			// operator's credentials and publish them to the edge on the very
+			// flow this feature exists to sell (review 2026-08-13, finding 1).
+			artifact, err = projectArtifact(dsrc, dcfg.Artifact)
+			if err != nil {
+				log.Fatalf("deploy: %v", err)
+			}
+			if !flagWasSet(fs, "kind") && dcfg.Kind != "" {
+				*kind = dcfg.Kind
+			}
+			if !flagWasSet(fs, "target") && dcfg.Target != "" {
+				*target = dcfg.Target
+			}
+			mutedf(stdout, "deploying %s (%s — the defaults from %s)", artifact, *kind, dsrc)
+		} else if interactiveTerminal() {
+			var k, tgt string
+			artifact, k, tgt, err = deployArtifactWizard()
+			if err != nil {
+				log.Fatal(err)
+			}
+			if !flagWasSet(fs, "kind") {
+				*kind = k
+			}
+			if !flagWasSet(fs, "target") && tgt != "" {
+				*target = tgt
+			}
+			newly["artifact"] = artifact
+			newly["kind"] = *kind
+			if *kind == "binary" {
+				newly["target"] = *target
+			}
+		} else {
+			log.Fatal("deploy: nothing to ship — pass -app and a binary or site directory, " +
+				"or run carlos deploy once at a terminal to save this project's defaults")
+		}
+		fi, err := os.Stat(artifact)
+		if err != nil {
+			log.Fatalf("deploy: artifact %s: %v (the saved default may be stale — edit .carlos/config)", artifact, err)
+		}
+		// A config that names an artifact but no kind must not ship a
+		// directory as a "binary" (the flag's default): what the artifact IS
+		// decides, exactly as the wizard infers it.
+		if !flagWasSet(fs, "kind") && dcfg.Kind == "" && fi.IsDir() {
+			*kind = "static"
+		}
+		// "--" so an artifact path starting with "-" is a PATH, never a
+		// flag: without it a config value like "-kind=static" would mutate
+		// the deploy's shape instead of being shipped (or refused).
+		fs.Parse([]string{"--", artifact})
+	}
+
+	if len(newly) > 0 && interactiveTerminal() {
+		offerSaveProjectDefaults(sess.console, sess.accountName(acct), newly,
+			"save these as this project's deploy defaults")
+	}
+
 	recs, _, _, err := sess.instanceList(ctx, acct, *app, "", "")
 	if err != nil {
 		log.Fatalf("deploy: list instances: %v", err)
 	}
 	channel, hosts, staticDeploy, err := deployTargets(recs, *kind, *channelFlag, *hostFlag,
 		func() ([]apiChannel, error) { return sess.channels(ctx, acct, *app) })
+	if errors.Is(err, errAmbiguousChannel) && *channelFlag == "" && interactiveTerminal() {
+		// The refusal's own advice is "name one with -channel" — at a
+		// terminal, ask instead of quoting the flag back. Typed, never
+		// text-matched: only a genuine several-channels ambiguity may be
+		// answered this way (a no-instances refusal must stay a refusal).
+		if picked, ok := chooseDeployChannel(ctx, sess, acct, *app); ok {
+			channel, hosts, staticDeploy, err = deployTargets(recs, *kind, picked, *hostFlag,
+				func() ([]apiChannel, error) { return sess.channels(ctx, acct, *app) })
+		}
+	}
 	if err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
@@ -167,6 +287,179 @@ func deployingLine(hosts []string, channel string) string {
 		return "deploying https://" + hosts[0]
 	}
 	return fmt.Sprintf("deploying %d instances on %s", len(hosts), channel)
+}
+
+// projectArtifact confines a config-sourced artifact to the config's own
+// project tree: dsrc is <root>/.carlos/config, and the artifact must
+// resolve — symlinks included — to somewhere under <root>. Absolute paths
+// and ..-escapes are refused outright; the wizard path never comes here
+// (a human typed that answer at this terminal, and it is not committed
+// input). Returns the root-resolved path the deploy should actually use,
+// so a saved "./public" works from any subdirectory of the project.
+func projectArtifact(dsrc, artifact string) (string, error) {
+	if artifact == "" {
+		return "", fmt.Errorf("%s names no artifact", dsrc)
+	}
+	if filepath.IsAbs(artifact) {
+		return "", fmt.Errorf("%s names an absolute artifact (%s) — refusing; a project default must be a path inside the checkout", dsrc, artifact)
+	}
+	root := filepath.Dir(filepath.Dir(dsrc))
+	resolved := filepath.Join(root, artifact)
+	escapeErr := fmt.Errorf("%s names an artifact outside the project (%s) — refusing; a project default must be a path inside the checkout", dsrc, artifact)
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", escapeErr
+	}
+	// Symlinks are part of the same escape surface: a committed "site"
+	// symlink pointing at $HOME resolves inside the tree lexically and
+	// outside it physically.
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	realArtifact, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		return "", fmt.Errorf("artifact %s: %w (the saved default may be stale — edit %s)", artifact, err, dsrc)
+	}
+	rel, err = filepath.Rel(realRoot, realArtifact)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", escapeErr
+	}
+	return resolved, nil
+}
+
+// flagWasSet reports whether the user typed a flag — the wizard and the
+// saved deploy block must never override an explicit -kind or -target.
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// deployArtifactWizard is first-run zero-arg deploy's one real question:
+// WHAT ships. A conventional site directory (public/, dist/, _site/) only
+// ever pre-fills the prompt — the human confirms; detection never decides.
+// A directory answers static; a regular file answers binary, with the
+// target prompted (linux-arm64 pre-filled, the fleet's shape).
+func deployArtifactWizard() (artifact, kind, target string, err error) {
+	suggestion := ""
+	for _, d := range []string{"public", "dist", "_site"} {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			if suggestion != "" {
+				suggestion = "" // two candidates: suggest neither
+				break
+			}
+			suggestion = "./" + d
+		}
+	}
+	prompt := "artifact to deploy (binary or site directory): "
+	if suggestion != "" {
+		prompt = fmt.Sprintf("artifact to deploy [%s]: ", suggestion)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		ans := promptLine(stdout, prompt)
+		if ans == "" {
+			ans = suggestion
+		}
+		if ans == "" {
+			// An accidental Enter with nothing pre-filled is a miss, not
+			// the end — the retry below asks once more.
+			continue
+		}
+		fi, serr := os.Stat(ans)
+		if serr != nil {
+			fmt.Fprintf(stdout, "%s does not exist\n", ans)
+			continue
+		}
+		if fi.IsDir() {
+			return ans, "static", "", nil
+		}
+		target = promptLine(stdout, "built for (GOOS-GOARCH) [linux-arm64]: ")
+		if target == "" {
+			target = "linux-arm64"
+		}
+		return ans, "binary", target, nil
+	}
+	return "", "", "", errors.New("deploy: nothing to ship — build the project first, then name its binary or site directory")
+}
+
+// offerCreateApp turns defaultApp's no-apps refusal into zero-arg deploy's
+// onboarding step: claim a name — this directory's, when it is a valid app
+// name — through the createApp door, or die with the refusal the other
+// verbs print. Declining is the refusal too: deploy cannot proceed without
+// an app, and inventing one silently is not on the table.
+func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noAppsError) string {
+	name := ""
+	if cwd, err := os.Getwd(); err == nil {
+		base := filepath.Base(cwd)
+		if validAppName(base) == nil {
+			name = base
+		}
+	}
+	fmt.Fprintf(stdout, "account %s has no apps yet.\n", na.Account)
+	if name != "" {
+		if !promptYes(stdout, fmt.Sprintf("create %q (this directory's name)? [y/N] ", name)) {
+			log.Fatal(na)
+		}
+	} else {
+		name = promptLine(stdout, "app name to create (lowercase letters, digits, dashes): ")
+		if name == "" {
+			log.Fatal(na)
+		}
+		if verr := validAppName(name); verr != nil {
+			// The typo is the story, not the empty account.
+			log.Fatalf("deploy: %v", verr)
+		}
+	}
+	res, err := sess.createApp(ctx, acct, name, "")
+	if err != nil {
+		log.Fatalf("deploy: create app: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s %s in account %s\n", colorFor(stdout).ok("created app"), res.App, res.Account)
+	return res.App
+}
+
+// chooseDeployChannel is the interactive form of "say which with -channel":
+// the app's verified channels, numbered. ok=false (no terminal answer, or
+// fewer than two clean channels to choose between) sends the caller back
+// to the original refusal — the chooser must never invent an option the
+// flag could not have named.
+func chooseDeployChannel(ctx context.Context, sess *apiSession, acct apiAcct, app string) (string, bool) {
+	chans, err := sess.channels(ctx, acct, app)
+	if err != nil {
+		return "", false
+	}
+	names := make([]string, 0, len(chans))
+	for _, ch := range chans {
+		if ch.Err == "" {
+			names = append(names, ch.Channel)
+		}
+	}
+	if len(names) < 2 {
+		return "", false
+	}
+	picked, err := chooseOne(chooserIn, stdout, "this app releases onto several channels:", "channel",
+		names, errors.New("no channel chosen"))
+	if err != nil {
+		return "", false
+	}
+	return picked, true
+}
+
+// accountName answers what to CALL acct in a saved config: the memoized
+// memberships entry's name when the fetch has happened, else the segment
+// as given — a name resolves on any future run, and a sqid still works.
+func (s *apiSession) accountName(acct apiAcct) string {
+	for i := range s.accts {
+		if s.accts[i].Sqid == acct.Seg || s.accts[i].Name == acct.Seg {
+			return s.accts[i].Name
+		}
+	}
+	return acct.Seg
 }
 
 // deployTargets decides what this deploy promotes to and what it then watches,
@@ -346,9 +639,16 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 			"pass -channel to name the channel to promote onto")
 	}
 	sort.Strings(names)
-	return "", fmt.Errorf("this app has several channels and no instances to resolve one from — "+
-		"pass -channel to pick one: %s", strings.Join(names, ", "))
+	return "", fmt.Errorf("%w: this app has several channels and no instances to resolve one from — "+
+		"pass -channel to pick one: %s", errAmbiguousChannel, strings.Join(names, ", "))
 }
+
+// errAmbiguousChannel marks the two refusals that mean "several channels,
+// pick one" — the ONLY refusals the interactive chooser may answer for.
+// Matching on error text once turned the no-instances refusal (which merely
+// MENTIONS -channel) into a ship+promote after an unrelated question
+// (review 2026-08-13, finding 2).
+var errAmbiguousChannel = errors.New("ambiguous channel")
 
 // attachUnclaimedHost auto-attaches -host before shipping, when this deploy
 // is targeting a fresh static host with no route of its own yet (self-serve
@@ -653,7 +953,7 @@ func resolveDeployChannel(recs []apiInstanceRecord, hostFlag string) (channel st
 		}
 		fmt.Fprintf(&b, "%s: %s", ch, strings.Join(byChannel[ch], ", "))
 	}
-	return "", nil, errors.New(b.String())
+	return "", nil, fmt.Errorf("%w: %s", errAmbiguousChannel, b.String())
 }
 
 // filterChannelHosts computes the hosts an EXPLICIT -channel deploy should

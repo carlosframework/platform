@@ -22,6 +22,9 @@ type apiAccountEntry struct {
 	Name string `json:"name"`
 	Sqid string `json:"sqid"`
 	Role string `json:"role"`
+	// Apps rides the same response (handleAPIApps) — resolvedApp reads it,
+	// so account AND app resolution share one fetch per invocation.
+	Apps []string `json:"apps"`
 }
 
 // severalAccountsErr refuses an ambiguous omitted -account, naming every
@@ -78,6 +81,39 @@ func promptLine(out io.Writer, prompt string) string {
 // is no.
 func promptYes(out io.Writer, prompt string) bool {
 	return strings.EqualFold(promptLine(out, prompt), "y")
+}
+
+// chooseOne asks which of items an omitted flag means: intro, a numbered
+// list, `<noun> [1-N]:`. A junk answer re-prompts once; two misses or EOF
+// return refuse — the same non-interactive refusal the caller would have
+// used without a terminal, so both paths error identically.
+func chooseOne(in io.Reader, out io.Writer, intro, noun string, items []string, refuse error) (string, error) {
+	fmt.Fprintln(out, intro)
+	for i, it := range items {
+		fmt.Fprintf(out, "  %d. %s\n", i+1, it)
+	}
+	sc := bufio.NewScanner(in)
+	if in == chooserIn {
+		sc = chooserScanner()
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		fmt.Fprintf(out, "%s [1-%d]: ", noun, len(items))
+		if !sc.Scan() {
+			return "", refuse
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(sc.Text())); err == nil && n >= 1 && n <= len(items) {
+			return items[n-1], nil
+		}
+	}
+	return "", refuse
+}
+
+// severalAppsErr refuses an ambiguous omitted -app, naming every app so
+// the refusal itself answers "what could I have said" — severalAccountsErr
+// for the sibling flag.
+func severalAppsErr(account string, apps []string) error {
+	return fmt.Errorf("account %s has several apps — say which with -app: %s",
+		account, strings.Join(apps, ", "))
 }
 
 // chooseAccount asks which account an omitted -account means, then — when

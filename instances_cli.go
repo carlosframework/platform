@@ -86,10 +86,7 @@ func runInstancesEnable(args []string) {
 	consoleFlag := fs.String("console", "", "console to enable through (signed-in mode only; default: the only logged-in one)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal(instancesEnableUsage)
-	}
-	if !release.ValidApp(*app) {
+	if *app != "" && !release.ValidApp(*app) {
 		log.Fatalf("carlos instances enable: %q is not a valid app name", *app)
 	}
 	set := map[string]bool{}
@@ -125,7 +122,8 @@ func runInstancesEnable(args []string) {
 		}
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-		m, err := sess.instancesEnable(context.Background(), acct, *app, channelReq, seedReq)
+		app2 := resolvedApp(sess, acct, *app, instancesEnableUsage)
+		m, err := sess.instancesEnable(context.Background(), acct, app2, channelReq, seedReq)
 		if err != nil {
 			log.Fatalf("instances enable: %v", err)
 		}
@@ -139,6 +137,9 @@ func runInstancesEnable(args []string) {
 	// the "not a valid channel" refusal it has always been (the flag's
 	// default moved from "stable" to "" for the signed-in mode's
 	// preserve-vs-replace split; set[] is what keeps the two cases apart).
+	if *app == "" {
+		log.Fatal(instancesEnableUsage)
+	}
 	if *domain == "" {
 		log.Fatal(instancesEnableUsage)
 	}
@@ -288,7 +289,7 @@ func runInstancesCreate(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
-	if *app == "" || *host == "" {
+	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
 	set := map[string]bool{}
@@ -297,7 +298,9 @@ func runInstancesCreate(args []string) {
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
 	sess := requireAPISession("create", *consoleFlag)
 	printUsing(stdout, sess)
-	rec, err := sess.instanceCreate(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	rec, err := sess.instanceCreate(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
@@ -365,11 +368,10 @@ func runInstancesList(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
-	if *app == "" {
-		log.Fatal(instancesRecordsUsage)
-	}
 	sess := requireAPISession("list", *consoleFlag)
-	recs, truncated, total, err := sess.instanceList(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *match, *health)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	recs, truncated, total, err := sess.instanceList(context.Background(), acct, app2, *match, *health)
 	if err != nil {
 		log.Fatalf("instances list: %v", err)
 	}
@@ -405,12 +407,14 @@ func runInstancesDelete(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
-	if *app == "" || *host == "" {
+	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
 	sess := requireAPISession("delete", *consoleFlag)
 	printUsing(stdout, sess)
-	if err := sess.instanceDelete(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, strings.TrimSpace(*host)); err != nil {
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	if err := sess.instanceDelete(context.Background(), acct, app2, strings.TrimSpace(*host)); err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",
@@ -442,7 +446,7 @@ func runInstancesSetUpstreams(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
-	if *app == "" || *host == "" {
+	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
 	set := map[string]bool{}
@@ -464,7 +468,9 @@ func runInstancesSetUpstreams(args []string) {
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
 	sess := requireAPISession("set-upstreams", *consoleFlag)
 	printUsing(stdout, sess)
-	rec, err := sess.instanceSetUpstreams(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	rec, err := sess.instanceSetUpstreams(context.Background(), acct, app2,
 		strings.TrimSpace(*host), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances set-upstreams: %v", err)
