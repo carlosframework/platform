@@ -60,9 +60,11 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
@@ -236,6 +238,7 @@ func serve() {
 	}
 	st := openConsoleDB()
 	storeProvisioner, storeDeployment := storeBackend()
+	computeProvisioner, computeBucketPrefix := computeBackend()
 	srv, err := console.NewServer(console.Config{
 		Origin:           origin,
 		Keymail:          envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
@@ -251,6 +254,11 @@ func serve() {
 		StoreProvisioner: storeProvisioner,
 		StoreDeployment:  storeDeployment,
 		StoreOperators:   storeOperators(),
+		// Managed private instances (Task 10): the compute provisioner, the
+		// fleet-bucket prefix, and the per-account box quota default.
+		Compute:             computeProvisioner,
+		ComputeBucketPrefix: computeBucketPrefix,
+		BoxQuotaDefault:     boxQuotaDefault(),
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
 		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
@@ -406,6 +414,62 @@ func storeBackend() (objstore.Provisioner, objstore.Deployment) {
 		log.Fatal(err)
 	}
 	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix}
+}
+
+// computeBackend builds the compute half of the console's config from
+// CARLOS_COMPUTE_* (private-instances, Task 10): the Provisioner that launches
+// and terminates managed boxes, plus the bucket-name prefix every fleet's data
+// bucket carries. Unset CARLOS_COMPUTE_BACKEND is a legal deployment — box
+// rental is simply unavailable and the doors refuse — exactly like an unset
+// store backend.
+//
+// EVERY DEFECT IS FATAL HERE, at boot, for the same reason storeBackend's are:
+// a typo'd backend that fell back to "unconfigured" would answer "this
+// deployment cannot rent boxes" to an operator who configured one, and the
+// bucket prefix is stamped into bucket names AND an IAM policy resource, so a
+// console booted without a legal prefix would create an estate the record then
+// points at wrongly.
+func computeBackend() (compute.Provisioner, string) {
+	backend := strings.TrimSpace(os.Getenv("CARLOS_COMPUTE_BACKEND"))
+	if backend == "" {
+		return nil, ""
+	}
+	if backend != "aws" {
+		log.Fatalf("console: CARLOS_COMPUTE_BACKEND %q is not a backend this build knows — the only value is \"aws\" (leave it unset for a deployment that does not rent boxes)", backend)
+	}
+	prefix := strings.TrimSpace(os.Getenv("CARLOS_COMPUTE_BUCKET_PREFIX"))
+	if prefix == "" {
+		log.Fatal("console: CARLOS_COMPUTE_BACKEND is set — also set CARLOS_COMPUTE_BUCKET_PREFIX (fleet data buckets are <prefix>-<fleet>; e.g. carlos-fleet)")
+	}
+	// A fleet data bucket is "<prefix>-<fleet>"; the shortest legal fleet name
+	// is one character, so the prefix must be able to begin an S3 bucket name
+	// even then — the same tightest-case check storeBackend applies to its own
+	// prefix.
+	if !objstore.ValidBucketName(prefix + "-a") {
+		log.Fatalf("console: CARLOS_COMPUTE_BUCKET_PREFIX %q cannot start an S3 bucket name — lowercase letters, digits, dots and hyphens only, starting alphanumeric (e.g. carlos-fleet)", prefix)
+	}
+	p, err := compute.NewAWS(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	return p, prefix
+}
+
+// boxQuotaDefault parses CARLOS_BOXES_QUOTA_DEFAULT — the fallback per-account
+// managed-box quota. Unset (or 0) leaves the store's own small default (2). A
+// non-numeric or negative value is fatal at boot rather than silently ignored:
+// the number gates spending real money, so a typo must not quietly widen or
+// disable it.
+func boxQuotaDefault() int {
+	v := strings.TrimSpace(os.Getenv("CARLOS_BOXES_QUOTA_DEFAULT"))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		log.Fatalf("console: CARLOS_BOXES_QUOTA_DEFAULT %q must be a non-negative integer", v)
+	}
+	return n
 }
 
 // storeOperators parses CARLOS_STORE_OPERATORS (comma-separated addresses) —

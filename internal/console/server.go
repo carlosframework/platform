@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -513,6 +514,23 @@ type Config struct {
 	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
 	// construction, same as RedirectHosts is normalized into `redirects`.
 	DelegationZone string
+	// Compute is the cloud provisioner the managed-box doors launch and
+	// terminate instances through (private-instances, Task 10), built at boot
+	// from CARLOS_COMPUTE_BACKEND. nil is an ordinary deployment shape: box
+	// rental is simply unavailable and the doors refuse with 503, exactly like
+	// StoreProvisioner. The fleet DATA bucket rides StoreProvisioner (a
+	// managed fleet's data bucket is created and reaped through the same
+	// objstore seam as a tenant store); Compute owns only the EC2/IAM half.
+	Compute compute.Provisioner
+	// ComputeBucketPrefix is CARLOS_COMPUTE_BUCKET_PREFIX — the head of every
+	// managed-fleet data bucket name (`<prefix>-<fleet>`). Stamped into a
+	// bucket name and an IAM policy resource, so it is validated fatal-at-boot
+	// (main.go) the same way CARLOS_STORE_BUCKET_PREFIX is.
+	ComputeBucketPrefix string
+	// BoxQuotaDefault is CARLOS_BOXES_QUOTA_DEFAULT — the fallback per-account
+	// managed-box quota, applied into the store at construction
+	// (SetBoxQuotaDefault). 0 leaves the store's own default (2) in place.
+	BoxQuotaDefault int
 }
 
 // Server is the console's http.Handler.
@@ -648,6 +666,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		return nil, err
 	}
 	km.SetSigningKey(key)
+	// The env box-quota default flows into the store here — BoxQuota is a store
+	// method and the store is the one place the fallback can live.
+	st.SetBoxQuotaDefault(cfg.BoxQuotaDefault)
 	s := &Server{
 		cfg:       cfg,
 		store:     st,

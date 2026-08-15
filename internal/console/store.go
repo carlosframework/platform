@@ -37,6 +37,12 @@ const (
 // deployment bucket.
 type Store struct {
 	db *sql.DB
+	// boxQuotaDefault is the fallback per-account managed-box quota when no
+	// override row exists (BoxQuota). Set from CARLOS_BOXES_QUOTA_DEFAULT via
+	// SetBoxQuotaDefault at console start; 2 until then, so a store opened by a
+	// test or a verb reads a sane number rather than 0 (which would refuse
+	// every provision).
+	boxQuotaDefault int
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -64,7 +70,7 @@ func Open(path string) (*Store, error) {
 			return nil, err
 		}
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, boxQuotaDefault: defaultBoxQuota}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -179,6 +185,35 @@ func (s *Store) migrate() error {
   address TEXT NOT NULL,
   firing  INTEGER NOT NULL,
   PRIMARY KEY (box, rule, address)
+);`,
+		// ---- managed boxes (private-instances, Task 10) --------------------
+		// The box-as-product record the box_hours meter accrues against and the
+		// terminate/reap walks read: one row per provisioned box, keyed by an
+		// autoincrement id because a (fleet, label) pair is re-rentable over
+		// time (one live row at a time — terminated_at = 0 means live). account
+		// is the account SQID (registry.Fleet.Account space), the same key the
+		// economics sweep attributes fleet usage under. hourly_usd is the
+		// catalog rate captured AT PROVISION TIME — a later catalog edit never
+		// silently reprices a running box (spec §4).
+		`CREATE TABLE IF NOT EXISTS rented_boxes (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  account        TEXT NOT NULL,
+  fleet          TEXT NOT NULL,
+  label          TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  region         TEXT NOT NULL,
+  instance_type  TEXT NOT NULL,
+  cloud_id       TEXT NOT NULL,
+  hourly_usd     REAL NOT NULL,
+  provisioned_at INTEGER NOT NULL,
+  terminated_at  INTEGER NOT NULL DEFAULT 0
+);`,
+		// Per-account box quota override (operator-set). Absent = the env
+		// default (CARLOS_BOXES_QUOTA_DEFAULT, boxQuotaDefault below). Keyed by
+		// account SQID, same as rented_boxes.account.
+		`CREATE TABLE IF NOT EXISTS box_quota_overrides (
+  account TEXT PRIMARY KEY,
+  quota   INTEGER NOT NULL
 );`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -1735,4 +1770,115 @@ func (s *Store) SigningKey() (*ecdsa.PrivateKey, error) {
 		return nil, err
 	}
 	return load()
+}
+
+// ---- managed boxes (private-instances, Task 10) -----------------------------
+
+// defaultBoxQuota is the per-account managed-box quota a deployment gets when
+// CARLOS_BOXES_QUOTA_DEFAULT is unset (plan Task 10). Small on purpose: box
+// rental is members spending the operator's money continuously, so the door
+// opens narrow and an operator widens it per account (SetBoxQuota).
+const defaultBoxQuota = 2
+
+// RentedBox is one provisioned managed box — the box-as-product record the
+// box_hours meter accrues against and the terminate/reap walks read. Account
+// is the account SQID; TerminatedAt is nil while the box is live.
+type RentedBox struct {
+	Account, Fleet, Label, Provider, Region, InstanceType, CloudID string
+	HourlyUSD                                                      float64
+	ProvisionedAt                                                  time.Time
+	TerminatedAt                                                   *time.Time
+}
+
+// SetBoxQuotaDefault sets the fallback per-account box quota (the env default,
+// CARLOS_BOXES_QUOTA_DEFAULT). Called once at console start; a value <= 0 is
+// ignored so a mis-set env never disables rental outright by turning the
+// default into a permanent refusal.
+func (s *Store) SetBoxQuotaDefault(n int) {
+	if n > 0 {
+		s.boxQuotaDefault = n
+	}
+}
+
+// CreateRentedBox records a freshly provisioned box. A plain insert: the
+// provision walk chooses each label so no LIVE row for (fleet, label) already
+// exists (chooseBoxLabels), and EnsureBox is itself idempotent, so a re-run
+// after a mid-walk failure never reaches here twice for the same live box.
+func (s *Store) CreateRentedBox(b RentedBox) error {
+	_, err := s.db.Exec(`INSERT INTO rented_boxes
+  (account, fleet, label, provider, region, instance_type, cloud_id, hourly_usd, provisioned_at, terminated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		b.Account, b.Fleet, b.Label, b.Provider, b.Region, b.InstanceType, b.CloudID,
+		b.HourlyUSD, b.ProvisionedAt.UTC().Unix())
+	return err
+}
+
+// ListRentedBoxes returns every box row for account, newest first; account ""
+// returns every account's rows (the retention reap's whole-fleet view).
+func (s *Store) ListRentedBoxes(account string) ([]RentedBox, error) {
+	rows, err := s.db.Query(`SELECT account, fleet, label, provider, region, instance_type,
+  cloud_id, hourly_usd, provisioned_at, terminated_at FROM rented_boxes
+  WHERE (? = '' OR account = ?) ORDER BY provisioned_at DESC, id DESC`, account, account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RentedBox
+	for rows.Next() {
+		var b RentedBox
+		var prov, term int64
+		if err := rows.Scan(&b.Account, &b.Fleet, &b.Label, &b.Provider, &b.Region,
+			&b.InstanceType, &b.CloudID, &b.HourlyUSD, &prov, &term); err != nil {
+			return nil, err
+		}
+		b.ProvisionedAt = time.Unix(prov, 0).UTC()
+		if term != 0 {
+			t := time.Unix(term, 0).UTC()
+			b.TerminatedAt = &t
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// MarkRentedBoxTerminated stamps the LIVE (fleet, label) row terminated.
+// Guarded by terminated_at = 0 so a re-run of the rm walk (or a second rm) is a
+// no-op rather than overwriting the original termination time; a (fleet, label)
+// with no live row simply matches nothing, which the caller treats as
+// already-terminated success.
+func (s *Store) MarkRentedBoxTerminated(fleet, label string, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE rented_boxes SET terminated_at = ?
+  WHERE fleet = ? AND label = ? AND terminated_at = 0`, at.UTC().Unix(), fleet, label)
+	return err
+}
+
+// ActiveBoxCount is how many live (un-terminated) boxes account holds — the
+// number the quota gate compares against BoxQuota before a provision.
+func (s *Store) ActiveBoxCount(account string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM rented_boxes WHERE account = ? AND terminated_at = 0`,
+		account).Scan(&n)
+	return n, err
+}
+
+// BoxQuota is account's managed-box quota: its override if one is set, else the
+// deployment default. A read failure falls back to the default rather than
+// erroring — the caller (the provision walk's quota gate) treats an unreadable
+// override as "no override", never as authority to exceed the default.
+func (s *Store) BoxQuota(account string) int {
+	var q int
+	err := s.db.QueryRow(`SELECT quota FROM box_quota_overrides WHERE account = ?`, account).Scan(&q)
+	if err != nil {
+		return s.boxQuotaDefault
+	}
+	return q
+}
+
+// SetBoxQuota records a per-account override (the operator-only quota door).
+// quota 0 is a legal value — a hard "no boxes for this account" — distinct from
+// having no override at all (which reads the default).
+func (s *Store) SetBoxQuota(account string, quota int) error {
+	_, err := s.db.Exec(`INSERT INTO box_quota_overrides (account, quota) VALUES (?, ?)
+  ON CONFLICT(account) DO UPDATE SET quota = excluded.quota`, account, quota)
+	return err
 }

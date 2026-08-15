@@ -312,6 +312,16 @@ func (s *Server) registerCLIRoutes() {
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/place", s.handleAPIPlace)
+	// The managed-box API (boxes.go, private-instances Task 10) — rent, list
+	// and remove platform-provisioned cloud boxes. create/ls are member verbs
+	// (account-scoped 404 + write budget, like the fleet doors); rm is the
+	// terminate-and-park walk. `quota` is a literal beside the {fleet} wildcard
+	// (the mux prefers a literal regardless of registration order, so a fleet
+	// named "quota" is no ambiguity) and its door is operator-only.
+	s.mux.HandleFunc("POST /api/cli/boxes/{account}", s.handleAPIBoxCreate)
+	s.mux.HandleFunc("GET /api/cli/boxes/{account}", s.handleAPIBoxList)
+	s.mux.HandleFunc("POST /api/cli/boxes/{account}/quota", s.handleAPIBoxQuota)
+	s.mux.HandleFunc("POST /api/cli/boxes/{account}/{fleet}/{label}/rm", s.handleAPIBoxRm)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,

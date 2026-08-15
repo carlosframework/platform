@@ -77,6 +77,12 @@ func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
 	if err := s.billPass(ctx, now); err != nil {
 		log.Printf("console: bill pass: %v", err)
 	}
+	// Managed-box retention (private-instances, Task 10): reap parked, expired,
+	// fully-terminated fleets. Same degrade-independently posture — a reap
+	// failure logs and the pass still returns nil.
+	if err := s.reapRetiredFleets(ctx, now); err != nil {
+		log.Printf("console: reap retired fleets: %v", err)
+	}
 	return nil
 }
 
