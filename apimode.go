@@ -2383,3 +2383,110 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 	}
 	return nil
 }
+
+// ---- carlos boxes: rented managed instances (Task 10's doors) -------------
+
+// boxPath builds one /api/cli/boxes/{account}/... path — fleetPath's exact
+// shape, for the sibling family of doors (internal/console/boxes.go).
+func boxPath(a apiAcct, tail string) string {
+	p := "/api/cli/boxes/" + url.PathEscape(a.Seg) + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
+}
+
+// apiBoxView is the wire shape handleAPIBoxCreate/handleAPIBoxList send
+// (internal/console/boxes.go's boxView) — never a token, never the fleet's
+// bearer credential. HeartbeatAge is "" until a box's first heartbeat has
+// joined, and only ever set for a still-live box.
+type apiBoxView struct {
+	Fleet         string  `json:"fleet"`
+	Label         string  `json:"label"`
+	Provider      string  `json:"provider"`
+	Region        string  `json:"region"`
+	InstanceType  string  `json:"instance_type"`
+	CloudID       string  `json:"cloud_id"`
+	HourlyUSD     float64 `json:"hourly_usd"`
+	ProvisionedAt string  `json:"provisioned_at"`
+	Terminated    bool    `json:"terminated,omitempty"`
+	TerminatedAt  string  `json:"terminated_at,omitempty"`
+	HeartbeatAge  string  `json:"heartbeat_age,omitempty"`
+}
+
+// boxesCreate rents count boxes into fleet (created if it does not already
+// exist) — `carlos boxes create`. The response is the freshly provisioned
+// rows; none of them carry a heartbeat age yet (a box that was just
+// launched cannot have dialed in already), which is why runBoxesCreate
+// polls boxesList afterward rather than trusting this response alone.
+func (s *apiSession) boxesCreate(ctx context.Context, a apiAcct, fleet, region, instanceType string, count int) ([]apiBoxView, error) {
+	in := struct {
+		Fleet        string `json:"fleet"`
+		Region       string `json:"region"`
+		InstanceType string `json:"instance_type"`
+		Count        int    `json:"count"`
+	}{fleet, region, instanceType, count}
+	status, body, err := s.postJSON(ctx, boxPath(a, ""), in)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Boxes []apiBoxView `json:"boxes"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("boxes create: unreadable response: %w", err)
+	}
+	return res.Boxes, nil
+}
+
+// boxesList answers every box the account holds, live and terminated —
+// `carlos boxes ls`, and also the poll target `carlos boxes create` re-checks
+// until a fresh heartbeat joins.
+func (s *apiSession) boxesList(ctx context.Context, a apiAcct) ([]apiBoxView, error) {
+	status, body, err := s.getJSON(ctx, boxPath(a, ""))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Boxes []apiBoxView `json:"boxes"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("boxes ls: unreadable response: %w", err)
+	}
+	return res.Boxes, nil
+}
+
+// apiBoxRmResult is handleAPIBoxRm's response: BOTH facts a member needs
+// after a destructive box removal — whether a live instance was actually
+// terminated (a prior half-run may have left none to terminate) and the
+// RFC3339 instant the fleet's data bucket is parked until.
+type apiBoxRmResult struct {
+	Fleet       string `json:"fleet"`
+	Label       string `json:"label"`
+	Terminated  bool   `json:"terminated"`
+	ParkedUntil string `json:"parked_until"`
+}
+
+// boxesRm terminates one managed box and parks its fleet's data bucket —
+// `carlos boxes rm`.
+func (s *apiSession) boxesRm(ctx context.Context, a apiAcct, fleet, label string) (apiBoxRmResult, error) {
+	status, body, err := s.postJSON(ctx,
+		boxPath(a, "/"+url.PathEscape(fleet)+"/"+url.PathEscape(label)+"/rm"), struct{}{})
+	if err != nil {
+		return apiBoxRmResult{}, err
+	}
+	if status != http.StatusOK {
+		return apiBoxRmResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiBoxRmResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiBoxRmResult{}, fmt.Errorf("boxes rm: unreadable response: %w", err)
+	}
+	return res, nil
+}

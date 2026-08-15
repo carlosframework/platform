@@ -666,11 +666,22 @@ func (s *Server) handleAPIBoxRm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Park the data bucket (advisory clock; soft on failure).
-	s.writeRetireMarker(r.Context(), fleet.Name, region, time.Now())
+	// Park the data bucket (advisory clock; soft on failure). now is captured
+	// once so the marker's reap_after and the response's parked_until are the
+	// same instant, not two clock reads that could straddle a second.
+	now := time.Now()
+	s.writeRetireMarker(r.Context(), fleet.Name, region, now)
 	s.audit(acct, fleet.Name, addr, "box-rm", "removed managed box "+fleet.Name+"/"+label+" (cli)")
 	s.bumpSerial(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{"fleet": fleet.Name, "label": label, "terminated": live != nil})
+	// parked_until is `carlos boxes rm`'s SECOND fact (CLAUDE.md: the command
+	// alone must complete the job) — terminate-now alone would leave a member
+	// guessing when the data bucket actually goes away.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"fleet":        fleet.Name,
+		"label":        label,
+		"terminated":   live != nil,
+		"parked_until": now.Add(boxParkTTL).UTC().Format(time.RFC3339),
+	})
 }
 
 // handleAPIBoxQuota answers the operator-only quota override door: set (or
