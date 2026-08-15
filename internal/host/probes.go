@@ -12,12 +12,17 @@ package host
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -338,4 +343,50 @@ func readDiskFreeBytes() *int64 {
 	}
 	freeBytes := int64(st.Bavail) * int64(st.Bsize)
 	return &freeBytes
+}
+
+// imdsInstanceType asks EC2 IMDS for this box's instance type (e.g.
+// "t4g.small") via the imds SDK client, which does its own IMDSv2 token
+// handshake internally — unlike readPublicIP's hand-rolled PUT-then-GET,
+// there is no token plumbing here. Bounded to 1s so a box that isn't on EC2
+// at all (no route to the link-local address, not a slow-but-real answer)
+// can't stall whatever loop calls this. Any failure — off-EC2, IMDS
+// disabled, a timeout — returns "", NEVER an error: absence is the normal,
+// silent shape for a Pi or a dev box, not a condition worth a log line.
+func imdsInstanceType(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	out, err := imds.New(imds.Options{}).GetMetadata(ctx, &imds.GetMetadataInput{Path: "instance-type"})
+	if err != nil {
+		return ""
+	}
+	defer out.Content.Close()
+	b, err := io.ReadAll(out.Content)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// instanceTypeFn is the lookup cachedInstanceType calls — a package var
+// rather than a direct call to imdsInstanceType, so tests can substitute a
+// call-counting fake without reaching a real (or absent) IMDS endpoint.
+var instanceTypeFn = imdsInstanceType
+
+var (
+	instanceTypeOnce sync.Once
+	instanceTypeVal  string
+)
+
+// cachedInstanceType probes IMDS at most once per process: the instance type
+// cannot change under a running box, so statusLoop calling this every
+// 5-minute tick would otherwise repeat a link-local round trip forever on
+// every box that will only ever answer empty. The first call pays the (at
+// most 1s) probe cost; every call after returns the cached result
+// immediately, on or off EC2 alike.
+func cachedInstanceType(ctx context.Context) string {
+	instanceTypeOnce.Do(func() {
+		instanceTypeVal = instanceTypeFn(ctx)
+	})
+	return instanceTypeVal
 }

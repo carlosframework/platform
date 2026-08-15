@@ -1761,6 +1761,15 @@ func statusLoop(reg *registry.Registry) {
 	}
 	canaryPub, _ := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 
+	// instanceType is resolved once here, not re-read every tick, mirroring
+	// canaryStore above: IMDS's answer cannot change under a running box, so
+	// cachedInstanceType's own sync.Once already makes every call after the
+	// first free, but paying the (at most 1s) probe cost before the loop's
+	// first tick — rather than inline inside it — keeps that one slow call
+	// off the hot path a stale-DNS or lease-contention log line might be
+	// timed against.
+	instanceType := cachedInstanceType(ctx)
+
 	// status.SnapshotPeriod IS this cadence — the const is named for the tick
 	// below, and every reader that judges a box stale (the published boxes
 	// table, the console's private host detail, `carlos status -live`) measures
@@ -1826,6 +1835,7 @@ func statusLoop(reg *registry.Registry) {
 			DiskFreeBytes: readDiskFreeBytes(),
 			Release:       version.Build,
 			Tunnel:        tunnelState(),
+			InstanceType:  instanceType,
 			// The edge's probe table, read WHOLE every tick (never merged
 			// with the last one), so a route this box has stopped probing
 			// leaves no ghost behind in the next snapshot. nil until the

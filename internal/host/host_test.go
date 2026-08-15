@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1059,6 +1060,50 @@ func TestParseLoad1(t *testing.T) {
 	}
 	if l := parseLoad1(""); l != nil {
 		t.Fatal("empty loadavg must yield nil")
+	}
+}
+
+// TestImdsInstanceTypeOffEC2ReturnsEmpty exercises the real function end to
+// end: this sandbox is not EC2, so the link-local metadata address is
+// unreachable, and imdsInstanceType must come back "" — never an error, and
+// well inside its 1s timeout budget rather than hanging the caller.
+func TestImdsInstanceTypeOffEC2ReturnsEmpty(t *testing.T) {
+	start := time.Now()
+	if got := imdsInstanceType(context.Background()); got != "" {
+		t.Fatalf("imdsInstanceType() off-EC2 = %q, want empty", got)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("imdsInstanceType() took %s, want well under its 1s timeout budget", elapsed)
+	}
+}
+
+// TestCachedInstanceTypeCallsLookupOnlyOnce proves cachedInstanceType's
+// whole reason to exist — the box's instance type can't change while it
+// runs, so statusLoop calling this every 5-minute tick must not repeat the
+// IMDS round trip forever. instanceTypeFn is swapped for a call-counting
+// fake so this proves the caching, not the network path (that's
+// TestImdsInstanceTypeOffEC2ReturnsEmpty's job).
+func TestCachedInstanceTypeCallsLookupOnlyOnce(t *testing.T) {
+	instanceTypeOnce = sync.Once{}
+	origFn := instanceTypeFn
+	defer func() {
+		instanceTypeOnce = sync.Once{}
+		instanceTypeFn = origFn
+	}()
+
+	calls := 0
+	instanceTypeFn = func(ctx context.Context) string {
+		calls++
+		return "t4g.small"
+	}
+
+	for i := 0; i < 3; i++ {
+		if got := cachedInstanceType(context.Background()); got != "t4g.small" {
+			t.Fatalf("cachedInstanceType() call %d = %q, want t4g.small", i, got)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("underlying lookup called %d times, want exactly 1 — must cache for the process lifetime", calls)
 	}
 }
 

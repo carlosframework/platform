@@ -93,6 +93,14 @@ type Probes struct {
 	// unknown/not-applicable for both, never a guess.
 	Release string
 	Tunnel  string
+	// InstanceType is this box's EC2 instance type (e.g. "t4g.small"), read
+	// once from IMDS at agent startup (internal/host's imdsInstanceType) and
+	// cached for the process lifetime — it cannot change under a running
+	// box. "" means off-EC2 (a Pi, a dev laptop, any bare-metal box), the
+	// normal shape for most of the fleet today, never a probe failure worth
+	// surfacing: catalog rate lookup and the operator dashboard treat an
+	// empty instance type as "hardware unknown," not an error.
+	InstanceType string
 	// Upstreams is this box's edge probe table — route host -> per-upstream
 	// state — read WHOLE from the prober on every tick (internal/edge's
 	// Edge.UpstreamStates), never accumulated across ticks. That rebuild is
@@ -153,6 +161,10 @@ type BoxMetrics struct {
 	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
 	Release       string   `json:"release,omitempty"` // running binary's version.Build
 	Tunnel        string   `json:"tunnel,omitempty"`  // ""|"connected"|"reconnecting"
+	// InstanceType is Probes.InstanceType carried straight through — see its
+	// doc comment above. Omitted (not published as "") off-EC2, same
+	// "unknown stays absent" rule as every other field in this block.
+	InstanceType string `json:"instance_type,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -486,18 +498,18 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// no versioned route, no alias reading AND nothing probed publishes no
 	// block at all, the same "unknown stays absent, never a guess" rule every
 	// other field on Box follows, and it keeps a box that can't answer any of
-	// the eight fields indistinguishable on the wire from a box running code
+	// the nine fields indistinguishable on the wire from a box running code
 	// that predates Metrics entirely. An EMPTY (non-nil) probe or alias table
 	// counts as nothing known for exactly the same reason an empty
 	// routeVersions map does: a box with no multi-upstream route (or no
 	// alias) has nothing to say, not something empty to say.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
-		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
+		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" || p.InstanceType != "" ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
-			Release: p.Release, Tunnel: p.Tunnel,
+			Release: p.Release, Tunnel: p.Tunnel, InstanceType: p.InstanceType,
 			RouteVersions: routeVersions,
 			Aliases:       aliasReadings,
 			// Carried through as the prober handed it over: proberSet.State
