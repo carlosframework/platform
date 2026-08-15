@@ -107,7 +107,18 @@
        AccountBySqid lookup). */}}
   {{$known := tierKnown $.Economics.Tiers .Account}}
   <tr data-account="{{.Account}}">
-    <td>{{.Account}}</td>
+    {{/* Account-names batch: a known console name renders as the primary
+         text with the sqid muted+small beside it — the ".small" class
+         already IS the muted treatment (layout.html: font-size 0.9rem,
+         color var(--muted); there is no separate ".muted" class anywhere in
+         these templates, so this reuses ".small" rather than inventing
+         one — apps.html's StableAge span is the same secondary-text
+         pattern). A usage-only ghost row (no console account row at all, so
+         .Name is "") or an explicitly empty name renders the bare sqid
+         alone, exactly as before this batch. The row's data-account
+         attribute above and every other field on this row (the tier form
+         below) still key off .Account, the sqid — display only. */}}
+    <td>{{if .Name}}{{.Name}} <span class="small">{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
     <td>{{printf "%.2f" (index .Meters "app_months")}}</td>
     <td>{{printf "%.2f" (index .Meters "instance_hours")}}</td>
     <td>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>

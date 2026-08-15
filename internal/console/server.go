@@ -1842,7 +1842,7 @@ func (s *Server) handleEconomicsAccounts(w http.ResponseWriter, r *http.Request)
 	}
 	rows := make([]econAccountRow, 0, len(view.Accounts))
 	for _, ae := range view.Accounts {
-		rows = append(rows, econAccountRow{Account: ae.Account, Meters: view.Meters[ae.Account], Econ: ae})
+		rows = append(rows, econAccountRow{Account: ae.Account, Name: view.Names[ae.Account], Meters: view.Meters[ae.Account], Econ: ae})
 	}
 	q := parseEconAccountQuery(r.URL.Query())
 	// Period is the NORMALIZED value LoadEconomics actually priced rows

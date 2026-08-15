@@ -144,6 +144,44 @@ func TestPageEconAccountsPooledFilterAndCount(t *testing.T) {
 	}
 }
 
+// TestPageEconAccountsQMatchesSqidOrNameCaseInsensitive (account-names
+// batch): Q matches EITHER the sqid or the display Name, and the WHOLE match
+// is case-insensitive — a deliberate divergence from the Running tab's Q
+// (listquery.go's instanceQuery.Q, a case-sensitive substring match on
+// host), per Paul's names request implying human-friendly search rather than
+// wire-shaped exactness. econRowsFor's rows carry no Name by default (zero
+// value ""), so a Q that matches nothing's Name still falls through to the
+// sqid half exactly as before.
+func TestPageEconAccountsQMatchesSqidOrNameCaseInsensitive(t *testing.T) {
+	rows := econRowsFor(5)
+	rows[0].Name = "Ops Team"
+	rows[1].Name = "Widgets Inc"
+
+	// Matches by name.
+	p := pageEconAccounts(rows, econAccountQuery{Q: "ops"}, econAccountPageSize)
+	if p.Total != 1 || p.Rows[0].Account != rows[0].Account {
+		t.Fatalf("Q=ops (name match): Total=%d, want 1 matching %q", p.Total, rows[0].Account)
+	}
+
+	// Name match is case-insensitive.
+	p2 := pageEconAccounts(rows, econAccountQuery{Q: "OPS TEAM"}, econAccountPageSize)
+	if p2.Total != 1 || p2.Rows[0].Account != rows[0].Account {
+		t.Fatalf("Q=OPS TEAM (uppercase name match): Total=%d, want 1 matching %q", p2.Total, rows[0].Account)
+	}
+
+	// Sqid still matches, now case-insensitively too.
+	p3 := pageEconAccounts(rows, econAccountQuery{Q: "ACCT-002"}, econAccountPageSize)
+	if p3.Total != 1 || p3.Rows[0].Account != "acct-002" {
+		t.Fatalf("Q=ACCT-002 (uppercase sqid match): Total=%d, want 1 matching acct-002", p3.Total)
+	}
+
+	// A query matching neither sqid nor name: no rows.
+	p4 := pageEconAccounts(rows, econAccountQuery{Q: "nonesuch"}, econAccountPageSize)
+	if p4.Total != 0 {
+		t.Fatalf("Q=nonesuch: Total=%d, want 0", p4.Total)
+	}
+}
+
 func TestPageEconAccountsGarbageCursorStartsOver(t *testing.T) {
 	rows := econRowsFor(5)
 	p := pageEconAccounts(rows, econAccountQuery{Cursor: "!!not-base64!!"}, econAccountPageSize)

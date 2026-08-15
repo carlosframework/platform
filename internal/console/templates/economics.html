@@ -112,8 +112,13 @@
 <table>
   <tr><th>Account</th><th>Cost</th><th>Revenue</th><th title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th><th>Free tier</th></tr>
   {{range .Economics.Accounts}}
+  {{$name := index $.Economics.Names .Account}}
   <tr data-account="{{.Account}}">
-    <td>{{.Account}}</td>
+    {{/* Account-names batch: same treatment as economics_accounts.html's
+         row (see that template's comment on this exact markup) — this page
+         has no econAccountRow, so the name is looked up straight from
+         EconomicsView.Names by sqid rather than carried on the row. */}}
+    <td>{{if $name}}{{$name}} <span class="small">{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
     <td class="js-acct-cost">{{usd .CostUSD}}</td>
     <td class="js-acct-revenue">{{usd .RevenueUSD}}</td>
     <td class="js-acct-margin">{{marginCell .MarginFrac .FreeTierPos}}</td>

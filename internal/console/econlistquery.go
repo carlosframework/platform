@@ -35,14 +35,32 @@ var econPosWords = []string{"inside", "partial", "paying", "pooled"}
 // account (release.RouteAccount universe).
 type econAccountRow struct {
 	Account string
-	Meters  map[string]float64
-	Econ    economics.AccountEconomics
+	// Name is the account's display name (EconomicsView.Names, account-names
+	// batch), joined at row-build time (handleEconomicsAccounts) exactly
+	// like Meters/Econ already are — "" for a usage-only ghost account with
+	// no console row at all, the same shape the render layer already
+	// handles for a missing Tiers entry. Display + search only (pageEconAccounts's
+	// Q filter below); Account stays the sqid this row's every other field
+	// (cursor, form values, data-account attribute) keys off.
+	Name   string
+	Meters map[string]float64
+	Econ   economics.AccountEconomics
 }
 
 // econAccountQuery is one request's list controls. Zero value = everything,
 // first page.
 type econAccountQuery struct {
-	Q      string // substring match on account, trimmed
+	// Q is a substring match against EITHER the account's sqid OR its
+	// display name (econAccountRow.Name, account-names batch), trimmed, and
+	// matched CASE-INSENSITIVELY against both — a deliberate divergence
+	// from the Running tab's instanceQuery.Q (listquery.go), which stays a
+	// case-sensitive substring match on host. Sqids are opaque and short
+	// (case never mattered in practice), but names are operator-typed
+	// English words an operator expects to find regardless of case — Paul's
+	// names request implies human-friendly search, not wire-shaped
+	// exactness, so this Q's matching rule is intentionally NOT the same as
+	// every other list-control Q in this package.
+	Q      string
 	Pos    string // FreeTierPos filter ("" = all)
 	Cursor string // opaque; list resumes after the account inside it
 	// Period is the normalized period this page's rows were priced under
@@ -178,11 +196,17 @@ func pageEconAccounts(rows []econAccountRow, q econAccountQuery, limit int) econ
 	sorted := append([]econAccountRow(nil), rows...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Account < sorted[j].Account })
 
+	// ql is the lower-cased Q, computed once rather than per row — see
+	// econAccountQuery.Q's doc comment for why this match is
+	// case-insensitive against BOTH the sqid and the name, unlike every
+	// other Q in this package.
+	ql := strings.ToLower(q.Q)
+
 	p := econAccountsPage{Counts: map[string]int{}}
 	var matched []econAccountRow
 	for _, r := range sorted {
 		p.Counts[r.Econ.FreeTierPos]++
-		if q.Q != "" && !strings.Contains(r.Account, q.Q) {
+		if ql != "" && !strings.Contains(strings.ToLower(r.Account), ql) && !strings.Contains(strings.ToLower(r.Name), ql) {
 			continue
 		}
 		if q.Pos != "" && r.Econ.FreeTierPos != q.Pos {

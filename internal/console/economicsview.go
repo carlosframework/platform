@@ -77,6 +77,21 @@ type EconomicsView struct {
 	// tierOf. Shared, read-only, like Scenario/Boxes/Bills — see
 	// copyEconomicsView's doc comment.
 	Tiers map[string]string
+	// Names is every live account's display name, keyed by sqid (the SAME
+	// s.store.Accounts() read buildEconomicsView already performs to build
+	// the universe/Tiers, Account.Sqid -> Account.Name) — account-names
+	// batch. Display + search only: the join/key universe (meters,
+	// statements, tiers, cursors, form values) stays sqid-shaped everywhere
+	// unchanged; this map exists purely so the render layer can show a
+	// human name next to the sqid it already has. An account absent from
+	// this map (usage with no matching console account row at all, e.g. a
+	// fleet-only account whose owner never signed up) has no name to show —
+	// same "index returns the zero value" shape as Tiers/tierOf, and the
+	// render layer falls back to the bare sqid for it, exactly as before
+	// this map existed. Shared, read-only, like Scenario/Boxes/Bills/Tiers
+	// — see copyEconomicsView's doc comment; gets no defensive copy of its
+	// own for the same reason Tiers doesn't.
+	Names map[string]string
 	// Pool is this period's fleet-pool ledger (Task 5) — see PoolLedger.
 	Pool PoolLedger
 }
@@ -139,6 +154,15 @@ type economicsPayload struct {
 	// way buildEconomicsView does (Task 6), rather than this struct
 	// shipping a second, potentially stale copy of the same numbers.
 	Tiers map[string]string `json:"tiers"`
+	// Names mirrors EconomicsView.Names (account-names batch) — additive
+	// key, sqid -> display name, for any client-side rendering that wants a
+	// human name next to a sqid without a server round trip. Nothing in
+	// econ_maths_js reads it today (the recompute paths key everything by
+	// sqid, per the join/key universe staying sqid-shaped — see
+	// EconomicsView.Names's own doc comment); it travels here purely for
+	// parity with how "tiers" already does, and so it's available the
+	// moment a future knob-drawer feature wants it.
+	Names map[string]string `json:"names"`
 	// PoolTopupUnitAccrual is Σ 1/daysInMonth(d) over [from, to] — the same
 	// per-day sum poolTopupAccrual folds against Scenario.Pool.TopupUSD
 	// server-side, but with topupUSD fixed at 1 so it carries no dollar
@@ -248,11 +272,12 @@ func economicsPeriodBounds(period string, now time.Time) (from, to time.Time) {
 // freely sort.Slice(view.Accounts, ...) or add/remove top-level Meters
 // entries without racing the cache or another caller doing the same —
 // Task 13's dashboard sort is the motivating case. Every OTHER field
-// (Scenario, Boxes, Bills, Scenarios, DataJSON, Tiers, Pool, ...) is still
-// shared: treat those, and the inner per-account meter maps Meters' values
-// point at, as immutable. Tiers (Task 5) is read-only exactly like Scenario
-// or Bills — nothing mutates it after buildEconomicsView returns, so it
-// gets no defensive copy of its own. Pool is a plain value struct
+// (Scenario, Boxes, Bills, Scenarios, DataJSON, Tiers, Names, Pool, ...) is
+// still shared: treat those, and the inner per-account meter maps Meters'
+// values point at, as immutable. Tiers (Task 5) and Names (account-names
+// batch) are both read-only exactly like Scenario or Bills — nothing
+// mutates either after buildEconomicsView returns, so neither gets a
+// defensive copy of its own. Pool is a plain value struct
 // (PoolLedger), copied for free by copyEconomicsView's `cp := *v`, same as
 // every other non-pointer, non-slice, non-map field on EconomicsView.
 func (s *Server) LoadEconomics(ctx context.Context, period string) (*EconomicsView, error) {
@@ -459,8 +484,14 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	for acct := range sweep.PerAccount {
 		universe[acct] = true
 	}
+	// names (account-names batch): sqid -> display name, from the SAME
+	// accounts read the universe/Tiers loop above already performs — see
+	// EconomicsView.Names's own doc comment for the display-only contract
+	// this map exists under.
+	names := make(map[string]string, len(accounts))
 	for _, a := range accounts {
 		universe[a.Sqid] = true
+		names[a.Sqid] = a.Name
 	}
 
 	// Allocate each box's period cost across the accounts that used it
@@ -600,6 +631,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		PeriodDays:           sweep.PeriodDays,
 		DaysInMonth:          daysInMonth,
 		Tiers:                tiers,
+		Names:                names,
 		PoolTopupUnitAccrual: poolTopupUnitAccrual,
 	}
 	raw, err := json.Marshal(payload)
@@ -623,6 +655,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		DaysInMonth:     daysInMonth,
 		DataJSON:        template.JS(raw),
 		Tiers:           tiers,
+		Names:           names,
 		Pool:            pool,
 	}, nil
 }

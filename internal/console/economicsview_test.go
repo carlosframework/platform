@@ -173,6 +173,29 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	}
 }
 
+// TestLoadEconomicsNamesFromAccounts (account-names batch): EconomicsView.Names
+// is populated sqid->display-name from the SAME s.store.Accounts() read
+// buildEconomicsView already performs for the universe/Tiers — the fixture's
+// built-in account is named "ops" (newConsoleFixture / store.go's backfill),
+// keyed by fixtureAcct (its sqid, "bab"), exactly like Tiers is keyed. The
+// embedded payload carries the same map under "names" (economicsPayload),
+// the JS twin of view.Names, for parity with how "tiers" already travels.
+func TestLoadEconomicsNamesFromAccounts(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	view, err := fx.srv.LoadEconomics(ctx, "mtd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := view.Names[fixtureAcct], "ops"; got != want {
+		t.Fatalf("Names[%q] = %q, want %q (the fixture account's own name)", fixtureAcct, got, want)
+	}
+	if !strings.Contains(string(view.DataJSON), `"names"`) {
+		t.Fatalf("DataJSON missing %q: %s", `"names"`, view.DataJSON)
+	}
+}
+
 // TestLoadEconomicsTierRevenueAndPool: tier-aware pricing (Task 5). A
 // hosted-tier account prices normally — economics.PriceAccount's own
 // RevenueUSD stands. A pool-tier account, even one with real cost AND fleet
