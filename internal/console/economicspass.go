@@ -1245,10 +1245,15 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 // Registered without a method prefix (server.go), same reasoning as
 // handleEconomicsScenarioSave: the method check comes FIRST, before the
 // session/operator gate, so a wrong-method request is byte-identical to an
-// unknown route. Resolves the target account by sqid regardless of viewer
-// (AccountAnyBySqid) — an operator must be able to set the tier on ANY
-// account, including one the operator does not belong to, unlike every
-// member-facing door which resolves through the caller's own membership.
+// unknown route. Resolves the target account by sqid via AccountBySqid, NOT
+// AccountAnyBySqid: AccountBySqid is already viewer-independent — it
+// filters deleted_at, not membership, so it satisfies "an operator can set
+// the tier on ANY account, including one they don't belong to" just fine —
+// and AccountAnyBySqid's doc comment (store.go) reserves it for
+// materialization's one caller alone. Using AccountBySqid also means a
+// tombstoned account's sqid correctly reports "No such account." instead of
+// a false success that writes an inert tier onto a dead row (review, fix
+// round 1).
 func (s *Server) handleEconomicsTierSave(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.NotFound(w, r)
@@ -1280,7 +1285,7 @@ func (s *Server) handleEconomicsTierSave(w http.ResponseWriter, r *http.Request)
 	}
 
 	sqid := strings.TrimSpace(r.FormValue("account"))
-	acct, _, err := s.store.AccountAnyBySqid(sqid)
+	acct, err := s.store.AccountBySqid(sqid)
 	if err != nil {
 		log.Printf("console: economics tier save: lookup %s: %v", sqid, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not look up the account. Please try again.")
@@ -1293,7 +1298,12 @@ func (s *Server) handleEconomicsTierSave(w http.ResponseWriter, r *http.Request)
 
 	tier := r.FormValue("tier")
 	if err := s.store.SetAccountTier(acct.ID, tier); err != nil {
-		back("err", "Invalid tier: "+err.Error())
+		// A fixed message, not err.Error(): sibling doors use human wording,
+		// and echoing arbitrary form input into a Set-Cookie flash risks
+		// exceeding the cookie's size limit and silently dropping the flash
+		// (review, fix round 1). The rejected value still reaches the logs.
+		log.Printf("console: economics tier save: rejected tier %q for %s: %v", tier, sqid, err)
+		back("err", "Tier must be one of: try, pool, hosted, fleet, dedicated — or blank to unset.")
 		return
 	}
 
