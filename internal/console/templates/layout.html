@@ -194,10 +194,15 @@
      chip-stale/chip-health-unknown — a fact to watch, not yet an outage.
      "partial" (some usage billable, some free-tier-covered — the ordinary
      lifecycle state) is a neutral accent border, chip-canary's tone.
-     "paying" (nothing left free) is chip-health-ok's bordered good tone. */
+     "paying" (nothing left free) is chip-health-ok's bordered good tone.
+     "pooled" (Task 5: a try/pool/"" tier account, priced at zero revenue by
+     design, drawing from the fleet pool instead) is a STATUS, not a
+     warning — chip-env's muted neutral tone, the same posture as an
+     ordinary route fact nobody needs to act on. */
   .chip-freetier-inside { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
   .chip-freetier-partial { border: 1px solid var(--accent); color: var(--accent); }
   .chip-freetier-paying { border: 1px solid var(--good); color: var(--good); }
+  .chip-freetier-pooled { border: 1px solid var(--rule); color: var(--muted); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }

@@ -402,6 +402,36 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 	}
 }
 
+// TestEconomicsAccountsPageRendersPooledChip is the fix-round regression for
+// IMPORTANT 2: "pooled" (Task 5's fourth FreeTierPos word) must render as a
+// first-class chip on the accounts page, both on the row itself and as a
+// countable header filter chip — the fixture account here is deliberately
+// left UNTIERED (the default "" tier, pool semantics), so its row lands in
+// "pooled" rather than a priced position, same as a fresh console with no
+// tiers placed yet.
+func TestEconomicsAccountsPageRendersPooledChip(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`class="chip chip-freetier-pooled"`, // the row's own free-tier chip
+		">pooled 1<",                        // the header filter chip, count 1
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
+		}
+	}
+}
+
 // TestEconomicsAccountsPageThreadsPeriod is the fix-round regression for
 // the silent-wrong-data bug: every list control on this page (search form,
 // pos-filter chips, period nav) must carry the SAME period the rows on

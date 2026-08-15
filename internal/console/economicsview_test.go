@@ -301,8 +301,17 @@ func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
 	if got, want := view.Pool.PayingRevenueUSD, hostedRow.RevenueUSD; math.Abs(got-want) > 1e-9 {
 		t.Fatalf("Pool.PayingRevenueUSD = %v, want %v (only hosted/fleet/dedicated revenue)", got, want)
 	}
+	// Independent expected value for the topup term: today's day-of-month
+	// and today's calendar month length, derived from the wall clock
+	// directly rather than read back off view.PeriodDays/view.DaysInMonth
+	// (the SUT's own reported fields) — an "mtd" period is wholly inside
+	// the current month, so per-day accrual (poolTopupAccrual) reduces to
+	// exactly this fraction, same as it always did for "mtd".
+	nowUTC := time.Now().UTC()
+	wantDaysElapsed := float64(nowUTC.Day())
+	wantDaysInMonth := float64(time.Date(nowUTC.Year(), nowUTC.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day())
 	wantPoolUSD := sc.Pool.RevenueFrac*view.Pool.PayingRevenueUSD +
-		sc.Pool.TopupUSD*(float64(view.PeriodDays)/float64(view.DaysInMonth))
+		sc.Pool.TopupUSD*(wantDaysElapsed/wantDaysInMonth)
 	if math.Abs(view.Pool.PoolUSD-wantPoolUSD) > 1e-9 {
 		t.Fatalf("Pool.PoolUSD = %v, want %v", view.Pool.PoolUSD, wantPoolUSD)
 	}
@@ -316,6 +325,41 @@ func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
 
 	if !strings.Contains(string(view.DataJSON), `"tiers"`) {
 		t.Fatalf("DataJSON missing %q: %s", "tiers", view.DataJSON)
+	}
+}
+
+// TestLoadEconomicsPoolTopupAccrualLast is the fix-round regression for
+// IMPORTANT 1: the pool's top-up term must accrue day-by-day
+// (poolTopupAccrual), not the brief's literal PeriodDays/DaysInMonth single
+// fraction — dishonest on period=last, since PeriodDays there counts LAST
+// month's days while DaysInMonth is pinned to THIS month's (a Jan-from-Feb
+// "last" view would credit 31/28 of a month, over 100%). No usage is seeded
+// at all — every live account (just the built-in ops account) sits at its
+// default "" pool tier with zero cost, so PayingRevenueUSD is exactly 0 and
+// PoolUSD reduces to the topup term alone. That lets the assertion use a
+// truly INDEPENDENT expected value — sc.Pool.TopupUSD itself, no formula,
+// no day arithmetic re-derived from the view at all — which per-day accrual
+// over the WHOLE previous calendar month must equal exactly: one full
+// month's top-up, never 110% of one.
+func TestLoadEconomicsPoolTopupAccrualLast(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	sc := economics.DefaultScenario()
+	sc.Name = "test"
+	putStoreJSON(t, fx.rel, economics.ScenarioKey("test"), sc)
+	putStoreJSON(t, fx.rel, economics.ActiveKey, economics.Active{Schema: 1, Name: "test"})
+
+	view, err := fx.srv.LoadEconomics(ctx, "last")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if view.Pool.PayingRevenueUSD != 0 {
+		t.Fatalf("Pool.PayingRevenueUSD = %v, want 0 (no usage seeded, only the pool-tier ops account exists)", view.Pool.PayingRevenueUSD)
+	}
+	if math.Abs(view.Pool.PoolUSD-sc.Pool.TopupUSD) > 1e-9 {
+		t.Fatalf("Pool.PoolUSD = %v, want exactly %v (one full previous month's top-up; PayingRevenueUSD is 0)", view.Pool.PoolUSD, sc.Pool.TopupUSD)
 	}
 }
 

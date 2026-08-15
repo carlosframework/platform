@@ -82,11 +82,12 @@ type EconomicsView struct {
 }
 
 // PoolLedger is one period's fleet-pool revenue-sharing standing: how much
-// the pool holds (a share of paying revenue plus a prorated monthly
-// top-up), how much pool-tier accounts have drawn against it in cost, and
-// the headroom between the two — which MAY be negative (the pool is
-// overdrawn this period) and must be rendered honestly, not clamped to
-// zero. See buildEconomicsView's doc comment for the exact formula; the
+// the pool holds (a share of paying revenue plus a day-accrued monthly
+// top-up — see poolTopupAccrual), how much pool-tier accounts have drawn
+// against it in cost, and the headroom between the two — which MAY be
+// negative (the pool is overdrawn this period) and must be rendered
+// honestly, not clamped to zero. See buildEconomicsView's doc comment for
+// the exact formula; the
 // dashboard's inline knob JS (Task 6) recomputes this same ledger
 // client-side from DataJSON's "tiers"/"scenario"/"meters" rather than this
 // struct being marshalled itself — nothing here carries a json tag.
@@ -232,9 +233,13 @@ func economicsPeriodBounds(period string, now time.Time) (from, to time.Time) {
 // freely sort.Slice(view.Accounts, ...) or add/remove top-level Meters
 // entries without racing the cache or another caller doing the same —
 // Task 13's dashboard sort is the motivating case. Every OTHER field
-// (Scenario, Boxes, Bills, Scenarios, DataJSON, ...) is still shared: treat
-// those, and the inner per-account meter maps Meters' values point at, as
-// immutable.
+// (Scenario, Boxes, Bills, Scenarios, DataJSON, Tiers, Pool, ...) is still
+// shared: treat those, and the inner per-account meter maps Meters' values
+// point at, as immutable. Tiers (Task 5) is read-only exactly like Scenario
+// or Bills — nothing mutates it after buildEconomicsView returns, so it
+// gets no defensive copy of its own. Pool is a plain value struct
+// (PoolLedger), copied for free by copyEconomicsView's `cp := *v`, same as
+// every other non-pointer, non-slice, non-map field on EconomicsView.
 func (s *Server) LoadEconomics(ctx context.Context, period string) (*EconomicsView, error) {
 	period = normalizeEconomicsPeriod(period)
 	c := s.economicsCacheEntry(period)
@@ -388,14 +393,20 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// already draws for the registry itself. Called once per
 	// buildEconomicsView call, which is already the unit the 60s
 	// stale-while-revalidate cache (economicsCacheTTL) bounds — no separate
-	// throttling needed here.
+	// throttling needed here. A registry-less console would otherwise show
+	// TWO banners for the SAME missing registry (loadRoutesForEconomics's
+	// and this one, since fleetMeters opens that identical registry) — see
+	// the warning=="" guard below, which keeps it to one banner, one cause.
 	if fleetMM, ferr := s.fleetMeters(sweepCtx, from, to); ferr != nil {
 		log.Printf("console: load economics: fleet meters unavailable: %v", ferr)
-		msg := fmt.Sprintf("fleet metering unavailable: %v", ferr)
+		// Suppress a second banner when routes are ALREADY degraded
+		// (warning != "" here can only mean loadRoutesForEconomics found no
+		// usable registry, the one thing that precedes this call): fleetMeters
+		// opens that exact same registry, so its failure here is the same
+		// root cause restated, not a second independent fault. One banner,
+		// one cause — still logged above for whoever reads the process log.
 		if warning == "" {
-			warning = msg
-		} else {
-			warning += "; " + msg
+			warning = fmt.Sprintf("fleet metering unavailable: %v", ferr)
 		}
 	} else {
 		for acct, mm := range fleetMM {
@@ -498,13 +509,15 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// override above for pool/try/"" accounts, summing them contributes
 	// nothing extra either way); DrawUSD sums the COST of every pool-tier
 	// account, which is real spend the pool must cover since those
-	// accounts carry no individual revenue of their own. TopupUSD is a
-	// flat MONTHLY figure, prorated to this period exactly like the
-	// dashboard's own MTD-vs-full-month projection denominator
-	// (EconomicsView.DaysInMonth's doc comment): PeriodDays/DaysInMonth,
-	// so a partial "mtd" window doesn't claim a whole month's top-up.
-	// Headroom is Pool-Draw and MAY be negative — rendered honestly, never
-	// clamped (brief).
+	// accounts carry no individual revenue of their own. TopupUSD is
+	// accrued day-by-day over [from, to] — see poolTopupAccrual — NOT the
+	// single PeriodDays/DaysInMonth fraction the brief states literally:
+	// that fraction is dishonest on period=last, whose PeriodDays counts
+	// LAST month's days while DaysInMonth (EconomicsView.DaysInMonth's own
+	// doc comment) is pinned to THIS month's — a Jan-from-Feb "last" view
+	// would credit 31/28 of a month's top-up, over 100%. Headroom is
+	// Pool-Draw and MAY be negative — rendered honestly, never clamped
+	// (brief).
 	var payingRevenue, poolDraw float64
 	for _, row := range accountRows {
 		if isPoolTier(tierOf(tiers, row.Account)) {
@@ -513,8 +526,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 			payingRevenue += row.RevenueUSD
 		}
 	}
-	poolUSD := sc.Pool.RevenueFrac*payingRevenue +
-		sc.Pool.TopupUSD*(float64(sweep.PeriodDays)/float64(daysInMonth))
+	poolUSD := sc.Pool.RevenueFrac*payingRevenue + poolTopupAccrual(from, to, sc.Pool.TopupUSD)
 	pool := PoolLedger{
 		PoolUSD:          poolUSD,
 		DrawUSD:          poolDraw,
@@ -616,6 +628,36 @@ func isPoolTier(tier string) bool {
 	default:
 		return false
 	}
+}
+
+// poolTopupAccrual accrues Scenario.Pool.TopupUSD — a flat MONTHLY figure —
+// day-by-day over [from, to] (both truncated to UTC midnight, inclusive):
+// precedent foldStorageAndCensus's per-day denominator (economicspass.go),
+// applied here because the naive single-fraction reading of the brief
+// (TopupUSD * PeriodDays/DaysInMonth, using ONE daysInMonth for the whole
+// period) is dishonest whenever the period isn't wholly inside the CURRENT
+// calendar month: period=last's PeriodDays counts last month's days while
+// buildEconomicsView's daysInMonth is pinned to THIS month's (see
+// EconomicsView.DaysInMonth's doc comment) — a Jan-from-Feb "last" view
+// would credit 31/28 of a month's top-up, over 100%. Each day here instead
+// contributes topupUSD/daysInMonth(that day's OWN calendar month), so:
+//   - "mtd" (wholly inside the current month) sums to exactly the old
+//     PeriodDays/DaysInMonth fraction — unchanged behavior.
+//   - "last" (the WHOLE previous calendar month) sums to exactly topupUSD —
+//     one full month's top-up, never more or less.
+//   - "7d" straddling a month boundary charges each day at its own month's
+//     rate rather than borrowing one denominator for days in a different
+//     month.
+func poolTopupAccrual(from, to time.Time, topupUSD float64) float64 {
+	fromDay := from.UTC().Truncate(24 * time.Hour)
+	toDay := to.UTC().Truncate(24 * time.Hour)
+	var total float64
+	for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
+		y, mo, _ := d.Date()
+		dim := time.Date(y, mo+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		total += topupUSD / float64(dim)
+	}
+	return total
 }
 
 // loadRoutesForEconomics resolves the routes sweepUsage needs to attribute
