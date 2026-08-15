@@ -57,12 +57,26 @@ func terminateBox(t *testing.T, fx *consoleFixture, cp *compute.MemProvisioner, 
 func boxFixture(t *testing.T, code string) (*consoleFixture, string, *compute.MemProvisioner, *objstore.MemProvisioner) {
 	t.Helper()
 	fx := newConsoleFixture(t)
+	// The CLI issuance spawns notifyCLIIssued off the request goroutine, and it
+	// reads cfg.Origin (authcli.go). We are about to WRITE cfg.Origin below, so
+	// we must let that goroutine finish first or the two race — enable its
+	// completion signal before the ceremony and drain it after.
+	fx.srv.cliNotified = make(chan struct{}, 1)
 	token := cliToken(t, fx, "paul@keymail.dev", code)
+	select {
+	case <-fx.srv.cliNotified:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the CLI-issued notification goroutine to finish")
+	}
 	cp := compute.NewMemProvisioner()
 	op := objstore.NewMemProvisioner("eu-west-1")
 	fx.srv.cfg.Compute = cp
 	fx.srv.cfg.StoreProvisioner = op
 	fx.srv.cfg.ComputeBucketPrefix = "carlos-fleet"
+	// The box user-data's tunnel URL is cfg.Origin, which must be https — the
+	// fixture's listener URL is http, so it is swapped here, once, AFTER the
+	// only concurrent reader (above) has finished and BEFORE any provision walk
+	// (the sole remaining reader) runs.
 	fx.srv.cfg.Origin = "https://edge.example.com"
 	seedBoxCatalog(t, fx)
 	return fx, token, cp, op
