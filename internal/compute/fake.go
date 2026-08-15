@@ -42,6 +42,11 @@ type MemProvisioner struct {
 	// to that method fails with the given error, then the map entry is
 	// gone and subsequent calls succeed normally.
 	FailNext map[string]error
+	// EnsureBoxCalls counts EnsureBox invocations that got PAST the failure
+	// gate — the observable a concurrency test asserts on to prove two racing
+	// provision walks did not both reach the launch (the real AWS double-launch
+	// this fake cannot itself reproduce, since it dedups by (fleet, label) key).
+	EnsureBoxCalls int
 }
 
 // NewMemProvisioner returns an empty fake.
@@ -85,6 +90,7 @@ func (p *MemProvisioner) EnsureBox(ctx context.Context, req BoxRequest) (string,
 	if err := p.takeFailure("EnsureBox"); err != nil {
 		return "", err
 	}
+	p.EnsureBoxCalls++
 	key := req.Fleet + "/" + req.Label
 	if b, ok := p.Boxes[key]; ok && b.State != "terminated" {
 		return b.CloudID, nil
@@ -140,6 +146,23 @@ func (p *MemProvisioner) TerminateBox(ctx context.Context, fleet, region, cloudI
 	}
 	b.State = "terminated"
 	return nil
+}
+
+// ListBoxes answers every non-terminated instance carrying the fleet tag,
+// ignoring region (the fake has one flat estate) — the reap's defensive sweep.
+func (p *MemProvisioner) ListBoxes(ctx context.Context, region, fleet string) ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("ListBoxes"); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, b := range p.byID {
+		if b.Fleet == fleet && b.State != "terminated" {
+			ids = append(ids, b.CloudID)
+		}
+	}
+	return ids, nil
 }
 
 func (p *MemProvisioner) DeleteProfile(ctx context.Context, fleet string) error {

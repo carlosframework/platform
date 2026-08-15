@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,21 +318,21 @@ func TestReapRetiredFleets(t *testing.T) {
 	if _, status, _ := fx.srv.provisionBoxes(ctx, acct, "paul@keymail.dev", "livefleet", "eu-west-1", "t4g.small", 1); status != 0 {
 		t.Fatalf("provision livefleet = %d", status)
 	}
-	fx.srv.writeRetireMarker(ctx, "livefleet", time.Now().Add(-2*boxParkTTL))
+	fx.srv.writeRetireMarker(ctx, "livefleet", "eu-west-1", time.Now().Add(-2*boxParkTTL))
 
 	// Fleet B: box terminated, parked but NOT yet expired — untouched this pass.
 	if _, status, _ := fx.srv.provisionBoxes(ctx, acct, "paul@keymail.dev", "youngfleet", "eu-west-1", "t4g.small", 1); status != 0 {
 		t.Fatalf("provision youngfleet = %d", status)
 	}
 	terminateBox(t, fx, cp, "youngfleet", "b1")
-	fx.srv.writeRetireMarker(ctx, "youngfleet", time.Now()) // reap_after = now+720h, not expired
+	fx.srv.writeRetireMarker(ctx, "youngfleet", "eu-west-1", time.Now()) // reap_after = now+720h, not expired
 
 	// Fleet C: box terminated, parked and expired — MUST be reaped.
 	if _, status, _ := fx.srv.provisionBoxes(ctx, acct, "paul@keymail.dev", "deadfleet", "eu-west-1", "t4g.small", 1); status != 0 {
 		t.Fatalf("provision deadfleet = %d", status)
 	}
 	terminateBox(t, fx, cp, "deadfleet", "b1")
-	fx.srv.writeRetireMarker(ctx, "deadfleet", time.Now().Add(-2*boxParkTTL))
+	fx.srv.writeRetireMarker(ctx, "deadfleet", "eu-west-1", time.Now().Add(-2*boxParkTTL))
 
 	if err := fx.srv.reapRetiredFleets(ctx, time.Now()); err != nil {
 		t.Fatalf("reap: %v", err)
@@ -381,5 +382,100 @@ func TestBoxQuotaDoorOperatorOnly(t *testing.T) {
 	}
 	if q := fx.st.BoxQuota(fx.sqid); q != 5 {
 		t.Fatalf("quota override = %d, want 5", q)
+	}
+}
+
+// Two concurrent create walks for the SAME account/fleet must serialize: with
+// quota 1, exactly one wins and one is refused 413 — never both spending
+// against a stale active=0 read (the double-launch this exists to prevent).
+// The per-account lock also proves EnsureBox ran exactly once.
+func TestProvisionBoxesConcurrentSameAccountSerializes(t *testing.T) {
+	fx, _, cp, _ := boxFixture(t, "code-boxes-concurrent")
+	acct := fixtureAccount(fx)
+	if err := fx.st.SetBoxQuota(fx.sqid, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	statuses := make([]int, 2)
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, status, _ := fx.srv.provisionBoxes(context.Background(), acct, "paul@keymail.dev", "myfleet", "eu-west-1", "t4g.small", 1)
+			statuses[i] = status
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	ok, refused := 0, 0
+	for _, st := range statuses {
+		switch st {
+		case 0:
+			ok++
+		case http.StatusRequestEntityTooLarge:
+			refused++
+		default:
+			t.Fatalf("unexpected walk status %d", st)
+		}
+	}
+	if ok != 1 || refused != 1 {
+		t.Fatalf("concurrent walks: %d ok, %d refused; want exactly 1 each (quota not enforced atomically)", ok, refused)
+	}
+	live := 0
+	boxes, _ := fx.st.ListRentedBoxes(fx.sqid)
+	for _, b := range boxes {
+		if b.TerminatedAt == nil {
+			live++
+		}
+	}
+	if live != 1 {
+		t.Fatalf("live rented boxes = %d, want exactly 1 (quota exceeded under the race)", live)
+	}
+	if cp.EnsureBoxCalls != 1 {
+		t.Fatalf("EnsureBox ran %d times, want exactly 1", cp.EnsureBoxCalls)
+	}
+}
+
+// The reap refuses a fleet that still has a live instance the ledger cannot see
+// (a CreateRentedBox that failed and was never repaired): the defensive
+// ListBoxes sweep finds it, so bucket + profile survive and nothing is
+// terminated blindly.
+func TestReapRefusesStoreInvisibleLiveInstance(t *testing.T) {
+	fx, _, cp, op := boxFixture(t, "code-boxes-invisible")
+	acct := fixtureAccount(fx)
+	ctx := context.Background()
+
+	if _, status, _ := fx.srv.provisionBoxes(ctx, acct, "paul@keymail.dev", "ghostfleet", "eu-west-1", "t4g.small", 1); status != 0 {
+		t.Fatalf("provision ghostfleet = %d", status)
+	}
+	// Simulate the stranded state: the ledger row is gone (marked terminated),
+	// but the cloud instance is still live — exactly a CreateRentedBox that
+	// never landed. MarkRentedBoxTerminated stamps the row; the fake instance is
+	// left running (we do NOT call cp.TerminateBox).
+	if err := fx.st.MarkRentedBoxTerminated("ghostfleet", "b1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.writeRetireMarker(ctx, "ghostfleet", "eu-west-1", time.Now().Add(-2*boxParkTTL))
+
+	if err := fx.srv.reapRetiredFleets(ctx, time.Now()); err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if _, ok := op.Buckets["carlos-fleet-ghostfleet"]; !ok {
+		t.Fatalf("bucket reaped despite a live cloud instance the ledger could not see")
+	}
+	if _, ok := cp.Profiles["ghostfleet"]; !ok {
+		t.Fatalf("profile reaped despite a live cloud instance")
+	}
+	if mb := cp.Boxes["ghostfleet/b1"]; mb == nil || mb.State == "terminated" {
+		t.Fatalf("reap must not terminate the instance blindly: %+v", mb)
+	}
+	// The marker survives so a later pass re-checks.
+	if _, _, err := fx.rel.Get(ctx, "fleets/ghostfleet/retire.json"); err != nil {
+		t.Fatalf("retire marker deleted despite refused reap: %v", err)
 	}
 }

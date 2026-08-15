@@ -608,6 +608,28 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// boxLocks serializes the managed-box provision walk per ACCOUNT (keyed by
+	// sqid): the console is single-process per deployment, so an in-process
+	// mutex is the whole story. Per-account, not per-fleet, so the quota gate
+	// is atomic across a member's fleets — without it, two concurrent `boxes
+	// create` walks both read active=0, both pass the quota gate, both pick
+	// label b1 and (AWS's findBox/RunInstances being a TOCTOU with no
+	// ClientToken) launch TWO instances for the same (fleet, label), the second
+	// of which orphans on rm and bills forever. See lockAccountBoxes.
+	boxLocks sync.Map // sqid -> *sync.Mutex
+}
+
+// lockAccountBoxes takes the per-account box-walk lock and returns its unlock.
+// The lock spans the WHOLE provision walk (quota read through the last box's
+// commit), which is what turns a concurrent second walk into a strictly
+// sequential re-run — and a re-run reads the first walk's committed rows, so it
+// either completes different labels or refuses at the now-accurate quota,
+// rather than double-spending.
+func (s *Server) lockAccountBoxes(sqid string) func() {
+	m, _ := s.boxLocks.LoadOrStore(sqid, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // normalizeDelegationZone lowercases, trims, and shape-validates raw (from

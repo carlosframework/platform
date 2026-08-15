@@ -46,16 +46,22 @@ const maxBoxesPerRequest = 16
 const boxParkTTL = 720 * time.Hour
 
 // fleetRetire is the park marker written to fleets/<fleet>/retire.json on box
-// rm: the moment the fleet was parked and the moment the reap may take it.
+// rm: the moment the fleet was parked, the moment the reap may take it, and the
+// cloud region the reap's defensive ListBoxes sweep must check (a fleet's data
+// bucket and IAM role are region-agnostic, but its instances are not — the
+// region is recorded from the box being removed).
 type fleetRetire struct {
 	ParkedAt  time.Time `json:"parked_at"`
 	ReapAfter time.Time `json:"reap_after"`
+	Region    string    `json:"region,omitempty"`
 }
 
 // boxMirror is the additive, token-FREE info object mirrored to
-// fleets/<fleet>/boxes/<label>.json for the box's own visibility (spec §1:
-// "mirrored to the bucket for the box's own visibility"). Never the token, and
-// never the price — this is the box looking at itself, not the ledger.
+// fleets/<fleet>/boxes/<label>.json in the DEPLOYMENT bucket (s.cfg.Releases) —
+// NOT the fleet's own data bucket. The box reaches its own copy through the
+// tunnel-fronted, prefix-scoped store the same way it writes its heartbeats
+// under fleets/<fleet>/ (CARLOS_STATUS_PREFIX). Never the token, and never the
+// price — this is the box looking at itself, not the ledger.
 type boxMirror struct {
 	Provider      string    `json:"provider"`
 	Region        string    `json:"region"`
@@ -164,6 +170,12 @@ func (s *Server) provisionBoxes(ctx context.Context, acct *Account, addr, fleetN
 	if count > maxBoxesPerRequest {
 		return nil, http.StatusBadRequest, fmt.Sprintf("at most %d boxes per request", maxBoxesPerRequest)
 	}
+
+	// Serialize the WHOLE walk per account: the quota gate, the label choice
+	// and the launches must be atomic against a concurrent second walk, or two
+	// walks both spend against a stale active=0 read (see lockAccountBoxes).
+	unlock := s.lockAccountBoxes(acct.Sqid)
+	defer unlock()
 
 	// --- catalog lookup -----------------------------------------------------
 	cat, err := release.ReadCatalog(ctx, s.cfg.Releases, s.cfg.ReleasePub)
@@ -390,13 +402,13 @@ func (s *Server) writeBoxMirror(ctx context.Context, fleet, label string, b Rent
 	}
 }
 
-// writeRetireMarker parks the fleet's data bucket: records parked_at (now) and
-// reap_after (now + boxParkTTL). Create-or-replace so a later rm resets the
-// clock; advisory (soft on failure) — the box is already terminated, and a
-// failed marker only means the reap does not run yet, never a live box left
-// billing.
-func (s *Server) writeRetireMarker(ctx context.Context, fleet string, now time.Time) {
-	body, err := json.Marshal(fleetRetire{ParkedAt: now.UTC(), ReapAfter: now.UTC().Add(boxParkTTL)})
+// writeRetireMarker parks the fleet's data bucket: records parked_at (now),
+// reap_after (now + boxParkTTL) and the region the reap sweep must check.
+// Create-or-replace so a later rm resets the clock; advisory (soft on failure)
+// — the box is already terminated, and a failed marker only means the reap does
+// not run yet, never a live box left billing.
+func (s *Server) writeRetireMarker(ctx context.Context, fleet, region string, now time.Time) {
+	body, err := json.Marshal(fleetRetire{ParkedAt: now.UTC(), ReapAfter: now.UTC().Add(boxParkTTL), Region: region})
 	if err != nil {
 		log.Printf("console: retire marker %s: marshal: %v", fleet, err)
 		return
@@ -426,6 +438,24 @@ func (s *Server) readRetireMarker(ctx context.Context, fleet string) (*fleetReti
 		return nil, jerr
 	}
 	return &fr, nil
+}
+
+// deleteFleetPrefix best-effort removes every object under fleets/<fleet>/ in
+// the deployment bucket (the marker, box mirrors, heartbeats). Soft throughout:
+// each failure logs and the sweep continues, since the fleet's role and data
+// bucket are already gone by the time this runs.
+func (s *Server) deleteFleetPrefix(ctx context.Context, fleet string) {
+	prefix := "fleets/" + fleet + "/"
+	keys, err := s.cfg.Releases.List(ctx, prefix)
+	if err != nil {
+		log.Printf("console: reap fleets: list %s: %v", prefix, err)
+		return
+	}
+	for _, key := range keys {
+		if err := s.cfg.Releases.Delete(ctx, key); err != nil {
+			log.Printf("console: reap fleets: delete %s: %v", key, err)
+		}
+	}
 }
 
 // ---- doors ------------------------------------------------------------------
@@ -592,9 +622,20 @@ func (s *Server) handleAPIBoxRm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var live *RentedBox
+	// region is what the retire marker records for the reap's defensive sweep:
+	// the live box's region, or — if the box is already terminated — the last
+	// recorded region for this (fleet, label).
+	var region string
 	for i := range boxes {
-		if boxes[i].Fleet == fleet.Name && boxes[i].Label == label && boxes[i].TerminatedAt == nil {
+		if boxes[i].Fleet != fleet.Name || boxes[i].Label != label {
+			continue
+		}
+		if region == "" {
+			region = boxes[i].Region
+		}
+		if boxes[i].TerminatedAt == nil {
 			live = &boxes[i]
+			region = boxes[i].Region
 			break
 		}
 	}
@@ -626,7 +667,7 @@ func (s *Server) handleAPIBoxRm(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Park the data bucket (advisory clock; soft on failure).
-	s.writeRetireMarker(r.Context(), fleet.Name, time.Now())
+	s.writeRetireMarker(r.Context(), fleet.Name, region, time.Now())
 	s.audit(acct, fleet.Name, addr, "box-rm", "removed managed box "+fleet.Name+"/"+label+" (cli)")
 	s.bumpSerial(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"fleet": fleet.Name, "label": label, "terminated": live != nil})
@@ -715,9 +756,16 @@ func (s *Server) reapRetiredFleets(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("console: reap fleets: %w", err)
 	}
 	liveByFleet := map[string]bool{}
+	// regionByFleet is a fallback for a marker written before the region field
+	// existed: any rented_box row for the fleet gives the region the defensive
+	// sweep needs, terminated or not.
+	regionByFleet := map[string]string{}
 	for _, b := range allBoxes {
 		if b.TerminatedAt == nil {
 			liveByFleet[b.Fleet] = true
+		}
+		if regionByFleet[b.Fleet] == "" {
+			regionByFleet[b.Fleet] = b.Region
 		}
 	}
 	for _, f := range fleets {
@@ -733,7 +781,30 @@ func (s *Server) reapRetiredFleets(ctx context.Context, now time.Time) error {
 			continue // not parked, or not yet expired
 		}
 		if liveByFleet[f.Name] {
-			continue // a live box: never reaped, whatever the marker says
+			continue // a live box we know about: never reaped
+		}
+		// Defensive sweep: a box that was launched but never recorded (a
+		// CreateRentedBox that failed and was never re-run-repaired) is
+		// invisible to liveByFleet above. Before deleting the fleet's role and
+		// bucket, ask the cloud directly — and REFUSE the reap (leave the
+		// marker for the next pass) if anything is still running there, rather
+		// than stripping the role off a live, billing instance.
+		region := marker.Region
+		if region == "" {
+			region = regionByFleet[f.Name]
+		}
+		if region == "" {
+			log.Printf("console: reap fleets: %s has no known region for the safety sweep; leaving it parked", f.Name)
+			continue
+		}
+		ids, err := s.cfg.Compute.ListBoxes(ctx, region, f.Name)
+		if err != nil {
+			log.Printf("console: reap fleets: %s: list boxes in %s: %v", f.Name, region, err)
+			continue
+		}
+		if len(ids) > 0 {
+			log.Printf("console: reap fleets: %s still has %d live instance(s) in %s (%v) unknown to the ledger — leaving it parked, terminating none", f.Name, len(ids), region, ids)
+			continue
 		}
 		if err := s.cfg.StoreProvisioner.EmptyBucket(ctx, f.Bucket); err != nil {
 			log.Printf("console: reap fleets: empty bucket %s (fleet %s): %v", f.Bucket, f.Name, err)
@@ -747,10 +818,13 @@ func (s *Server) reapRetiredFleets(ctx context.Context, now time.Time) error {
 			log.Printf("console: reap fleets: delete profile %s: %v", f.Name, err)
 			continue
 		}
-		// Terminal: drop the marker so this fleet is not re-reaped hourly.
-		if err := s.cfg.Releases.Delete(ctx, fleetRetireKey(f.Name)); err != nil {
-			log.Printf("console: reap fleets: delete marker %s: %v", f.Name, err)
-		}
+		// Best-effort: sweep the fleet's own objects out of the DEPLOYMENT
+		// bucket — the box mirrors (fleets/<fleet>/boxes/<label>.json), the
+		// heartbeats, and the marker itself. EmptyBucket above only cleared the
+		// separate DATA bucket; these live under s.cfg.Releases. A failure here
+		// logs and does not block the reap — the fleet's authority (role) and
+		// data (bucket) are already gone, which is the part that matters.
+		s.deleteFleetPrefix(ctx, f.Name)
 		log.Printf("console: reaped retired fleet %s (bucket %s)", f.Name, f.Bucket)
 	}
 	return nil

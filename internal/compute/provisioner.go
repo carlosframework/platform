@@ -27,6 +27,14 @@ type Provisioner interface {
 	// success and never a termination — the destructive verb must be at
 	// least as sure of what it is addressing as the constructive one.
 	TerminateBox(ctx context.Context, fleet, region, cloudID string) error
+	// ListBoxes answers the cloud ids of every NON-TERMINATED instance
+	// carrying the fleet's managed-fleet tag in region — the defensive sweep
+	// the console's retention reap runs before it deletes a fleet's bucket and
+	// role. A box that was launched but never recorded (a CreateRentedBox that
+	// failed and was never repaired by re-run) is invisible to the console's
+	// own rows; this is the one way to see it, so the reap can refuse rather
+	// than abandon it running and billing.
+	ListBoxes(ctx context.Context, region, fleet string) (cloudIDs []string, err error)
 	// DeleteProfile removes the fleet's role + profile once its last box
 	// is gone. Absent succeeds.
 	DeleteProfile(ctx context.Context, fleet string) error

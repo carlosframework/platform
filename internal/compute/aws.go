@@ -205,6 +205,53 @@ func boxFilters(fleet, label string) []ec2types.Filter {
 	}
 }
 
+// fleetFilters is boxFilters minus the label: every non-terminated instance
+// carrying this fleet's tag, whatever its label — the retention reap's
+// defensive sweep. Same state set as boxFilters, and for the same reason: a
+// stopping/stopped box still exists and still bills, so it must block a reap.
+func fleetFilters(fleet string) []ec2types.Filter {
+	return []ec2types.Filter{
+		{Name: aws.String("tag:" + tagFleet), Values: []string{fleet}},
+		{Name: aws.String("instance-state-name"), Values: []string{"pending", "running", "stopping", "stopped"}},
+	}
+}
+
+// ListBoxes answers every non-terminated instance id carrying the fleet tag in
+// region — the reap's "is anything still running here" check. The NextToken
+// walk matters: a truncated first page read as "nothing here" would let the
+// reap delete a fleet's role out from under a still-running box.
+func (p *awsProvisioner) ListBoxes(ctx context.Context, region, fleet string) ([]string, error) {
+	if fleet == "" {
+		return nil, errors.New("compute: ListBoxes needs a fleet")
+	}
+	client, err := p.ec2For(ctx, p.regionOr(region))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	var token *string
+	for {
+		out, err := client.DescribeInstances(ctx, &awsec2.DescribeInstancesInput{
+			Filters:   fleetFilters(fleet),
+			NextToken: token,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compute: list boxes for fleet %q in %s: %w", fleet, p.regionOr(region), err)
+		}
+		for _, r := range out.Reservations {
+			for _, inst := range r.Instances {
+				if id := aws.ToString(inst.InstanceId); id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+		if out.NextToken == nil || aws.ToString(out.NextToken) == "" {
+			return ids, nil
+		}
+		token = out.NextToken
+	}
+}
+
 // ---- policy documents ---------------------------------------------------
 
 type servicePrincipal struct {
