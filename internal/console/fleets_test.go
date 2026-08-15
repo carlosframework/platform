@@ -220,6 +220,71 @@ func TestFleetDetachBoxFlipsStatus(t *testing.T) {
 	}
 }
 
+// TestFleetAddBoxRefusesManagedFleet: a platform-managed fleet's add-box
+// door answers the byte-identical apiFleet 404 rather than minting a box —
+// Task 10's own door is the only path onto a managed fleet's metal
+// (2026-08-13-private-instances task-2-brief.md).
+func TestFleetAddBoxRefusesManagedFleet(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleet-managed-addbox")
+	reg := openTestReg(t, fx)
+	if err := reg.CreateManagedFleet("acme", fx.sqid, "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	want := canonicalNotFound(t)
+	status, h, out := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/acme/boxes", token, `{"label":"pi-1"}`)
+	assertNotFound(t, "add-box on a managed fleet", want, status, h, out)
+
+	boxes, err := reg.ListFleetBoxes("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 0 {
+		t.Fatalf("managed fleet gained a box despite the refusal: %+v", boxes)
+	}
+}
+
+// TestFleetDetachBoxRefusesManagedFleet mirrors add-box: the same wall, the
+// same byte-identical 404, on the detach door.
+func TestFleetDetachBoxRefusesManagedFleet(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleet-managed-detach")
+	reg := openTestReg(t, fx)
+	if err := reg.CreateManagedFleet("acme", fx.sqid, "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: strings.Repeat("a", 64), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	want := canonicalNotFound(t)
+	status, h, out := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/acme/boxes/pi-1/detach", token, `{}`)
+	assertNotFound(t, "detach on a managed fleet", want, status, h, out)
+
+	boxes, err := reg.ListFleetBoxes("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Status != "active" {
+		t.Fatalf("managed fleet's box changed status despite the refusal: %+v", boxes)
+	}
+}
+
+// TestFleetRotateBoxAllowedOnManagedFleet: rotate stays allowed on a managed
+// fleet — token hygiene is trust-neutral, the one BYO verb the managed-fleet
+// wall deliberately does NOT block (task-2-brief.md).
+func TestFleetRotateBoxAllowedOnManagedFleet(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleet-managed-rotate")
+	reg := openTestReg(t, fx)
+	if err := reg.CreateManagedFleet("acme", fx.sqid, "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: strings.Repeat("a", 64), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes/pi-1/rotate", map[string]string{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("rotate on a managed fleet = %d %v, want 200 — token hygiene is trust-neutral", status, body)
+	}
+}
+
 // TestAPIFleetTagBox: a full-replace tag write lands in the registry and
 // shows up on the list door's "tags" field; bad grammar 400s; an unknown
 // label 404s byte-identical to rotate's own unknown-label 404 (both are

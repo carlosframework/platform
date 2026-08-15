@@ -31,6 +31,13 @@ type Fleet struct {
 	Account   string // owning account identity, same domain as Route.Account
 	Bucket    string // customer data bucket name
 	CreatedAt int64
+	// Managed is true for a platform-provisioned fleet — one whose cloud
+	// resources this platform owns, as opposed to an ordinary BYO
+	// (bring-your-own) fleet a customer registered themselves. Only
+	// CreateManagedFleet sets it; CreateFleet and UpsertFleet never do, so a
+	// fleet's trust placement is fixed at the moment it is created, not
+	// something a later write can flip.
+	Managed bool
 }
 
 // FleetBox is one box registered to a Fleet. (Fleet, Label) is the channel
@@ -108,6 +115,12 @@ CREATE TABLE IF NOT EXISTS fleets (
   created_at INTEGER NOT NULL,
   rev        INTEGER NOT NULL DEFAULT 0
 );`); err != nil {
+		return err
+	}
+	// managed: additive (2026-08-13-private-instances task-2-brief.md).
+	// Pre-change rows read as false — an ordinary BYO fleet, never
+	// platform-managed; only CreateManagedFleet's INSERT ever sets it true.
+	if _, err := r.sql.Exec(`ALTER TABLE fleets ADD COLUMN managed INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
 	}
 	if _, err := r.sql.Exec(`
@@ -199,9 +212,9 @@ ON CONFLICT(name) DO NOTHING`,
 
 // GetFleet returns the fleet named name, or (nil, nil) if there is none.
 func (r *Registry) GetFleet(name string) (*Fleet, error) {
-	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at FROM fleets WHERE name = ?`, name)
+	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at, managed FROM fleets WHERE name = ?`, name)
 	var f Fleet
-	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt)
+	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.Managed)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -218,7 +231,7 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT name, account, bucket, created_at FROM fleets ORDER BY name`)
+	rows, err := db.Query(`SELECT name, account, bucket, created_at, managed FROM fleets ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -226,12 +239,61 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 	var out []Fleet
 	for rows.Next() {
 		var f Fleet
-		if err := rows.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt); err != nil {
+		if err := rows.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.Managed); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
 	}
 	return out, rows.Err()
+}
+
+// CreateManagedFleet is CreateFleet's platform-provisioned twin: the same
+// insert-only atomicity (ON CONFLICT DO NOTHING, RowsAffected the atomic
+// "did I win" check — see CreateFleet's doc comment for why a read-then-write
+// would be wrong here too), with the managed bit set in the same INSERT
+// rather than a second write that could observe a half-created row. Unlike
+// CreateFleet it reports no "created" bool: Task 10's provision walk is its
+// only caller and always names a fleet it has not seen before, so a name
+// collision — managed or not — is treated as a plain error rather than a
+// silent no-op a caller with no way to check would never notice.
+func (r *Registry) CreateManagedFleet(name, account, bucket string) error {
+	if !ValidTunnelName(name) {
+		return fmt.Errorf("invalid fleet name %q", name)
+	}
+	res, err := r.sql.Exec(`
+INSERT INTO fleets (name, account, bucket, created_at, managed, rev)
+VALUES (?, ?, ?, ?, 1, 1)
+ON CONFLICT(name) DO NOTHING`,
+		name, account, bucket, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("fleet %q already exists", name)
+	}
+	return nil
+}
+
+// FleetManaged reports whether name is a platform-managed fleet — see
+// Fleet.Managed's doc comment. A fleet that does not exist reports (false,
+// nil): every caller that matters (the BYO doors, console/fleets.go) only
+// asks after apiFleet has already proven the fleet exists and is the
+// caller's own, so "unknown" never actually reaches here — and treating it
+// the same as "not managed" costs nothing when it does.
+func (r *Registry) FleetManaged(name string) (bool, error) {
+	var managed bool
+	err := r.sql.QueryRow(`SELECT managed FROM fleets WHERE name = ?`, name).Scan(&managed)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return managed, nil
 }
 
 // AddFleetBox registers a box to a fleet. It errors if the fleet does not

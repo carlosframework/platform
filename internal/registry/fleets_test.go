@@ -654,6 +654,102 @@ func TestFleetBoxTagsFingerprintMoves(t *testing.T) {
 	}
 }
 
+// TestCreateManagedFleetRoundTrip pins CreateManagedFleet/FleetManaged
+// against Task 10's contract (2026-08-13-private-instances task-2-brief.md):
+// a platform-managed fleet reads back Managed=true through both GetFleet and
+// FleetManaged, and an ordinary CreateFleet-made fleet reads back
+// Managed=false through both — the managed bit is CreateManagedFleet's alone
+// to set.
+func TestCreateManagedFleetRoundTrip(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.CreateManagedFleet("acme", "amadan", "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.GetFleet("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || !got.Managed {
+		t.Fatalf("GetFleet(managed fleet) = %+v, want Managed=true", got)
+	}
+	managed, err := reg.FleetManaged("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !managed {
+		t.Fatal("FleetManaged(acme) = false, want true")
+	}
+
+	if _, err := reg.CreateFleet(Fleet{Name: "byo", Account: "amadan", Bucket: "byo-data"}); err != nil {
+		t.Fatal(err)
+	}
+	byoManaged, err := reg.FleetManaged("byo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byoManaged {
+		t.Fatal("FleetManaged(byo) = true, want false — CreateFleet never sets the managed bit")
+	}
+}
+
+// TestCreateManagedFleetRejectsExistingName: unlike CreateFleet,
+// CreateManagedFleet has no "created" return for a caller to check — Task
+// 10's provision walk is its only caller and always names a fleet it has not
+// seen before, so a name collision (managed or not) is a plain error rather
+// than a silent no-op.
+func TestCreateManagedFleetRejectsExistingName(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.CreateManagedFleet("acme", "amadan", "acme-data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.CreateManagedFleet("acme", "intruder", "stolen"); err == nil {
+		t.Fatal("CreateManagedFleet over an existing name: got nil error, want one")
+	}
+}
+
+// TestFleetsMigrateFromPreManagedDB mirrors TestFleetBoxesPreTagsRowsParse
+// (below), one table over: a fleets row written before the managed column
+// existed is simulated by creating the table without it and inserting a raw
+// row, then Open() (which runs migrateFleets) must still open the file and
+// GetFleet must read the row back with Managed == false.
+func TestFleetsMigrateFromPreManagedDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE fleets (
+  name       TEXT PRIMARY KEY,
+  account    TEXT NOT NULL,
+  bucket     TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  rev        INTEGER NOT NULL DEFAULT 0
+);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO fleets (name, account, bucket, created_at) VALUES (?, ?, ?, ?)`,
+		"acme", "amadan", "acme-data", 1700000000); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open over a pre-managed DB: %v", err)
+	}
+	defer r.Close()
+	got, err := r.GetFleet("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Managed {
+		t.Fatalf("pre-managed row should default Managed=false: %+v", got)
+	}
+}
+
 // TestFleetBoxesPreTagsRowsParse mirrors TestFleetBoxMigratesFromPreChangeDB
 // (registry_test.go): a fleet_boxes row written before the tags column
 // existed is simulated by creating the table without it and inserting a raw

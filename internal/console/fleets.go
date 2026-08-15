@@ -258,6 +258,15 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A platform-managed fleet's boxes are metal this platform provisioned
+	// and owns — minting a bearer credential for one is Task 10's door
+	// (`carlos boxes rm` and its siblings), never this BYO one. Refusal is
+	// byte-identical to apiFleet's own 404, not a distinguishable message: a
+	// non-member probing for managed fleets must learn nothing either way.
+	if managed, _ := reg.FleetManaged(fleet.Name); managed {
+		http.NotFound(w, r)
+		return
+	}
 	if !s.cli.write.allow(addr, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
@@ -416,6 +425,13 @@ func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request) {
 	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
 	if !ok {
+		return
+	}
+	// Same managed-fleet wall as add-box (above): a platform-managed box's
+	// lifecycle belongs to Task 10's door end to end, so this BYO verb never
+	// touches it — byte-identical 404, not a distinguishable refusal.
+	if managed, _ := reg.FleetManaged(fleet.Name); managed {
+		http.NotFound(w, r)
 		return
 	}
 	if !s.cli.write.allow(addr, time.Now()) {
