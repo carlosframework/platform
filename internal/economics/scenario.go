@@ -47,6 +47,9 @@ type RateSheet struct {
 	EgressGBUSD       float64 `json:"egress_gb_usd"`
 	StorageGBMonthUSD float64 `json:"storage_gb_month_usd"`
 	InstanceHourUSD   float64 `json:"instance_hour_usd"`
+	BoxMonthServerUSD float64 `json:"box_month_server_usd"`
+	BoxMonthDeviceUSD float64 `json:"box_month_device_usd"`
+	MemGBHourUSD      float64 `json:"mem_gb_hour_usd"`
 }
 
 // FreeTier is per-account monthly allowances, subtracted from meters before
@@ -56,6 +59,18 @@ type FreeTier struct {
 	EgressGB   float64 `json:"egress_gb"`
 	MemGBHours float64 `json:"mem_gb_hours"`
 	StorageGB  float64 `json:"storage_gb"`
+}
+
+// FleetBreak is a volume discount on fleet box pricing.
+type FleetBreak struct {
+	MinBoxes float64 `json:"min_boxes"`
+	Discount float64 `json:"discount"`
+}
+
+// Pool is a revenue-sharing pool for fleet deployments.
+type Pool struct {
+	RevenueFrac float64 `json:"revenue_frac"`
+	TopupUSD    float64 `json:"topup_usd"`
 }
 
 // Scenario is one complete knob-set, stored at ScenarioKey(Name).
@@ -68,6 +83,8 @@ type Scenario struct {
 	Margin     float64    `json:"margin"` // cost-plus: (price-cost)/price, so 0.8 = 5x cost
 	Sheet      RateSheet  `json:"sheet"`
 	FreeTier   FreeTier   `json:"free_tier"`
+	FleetBreak FleetBreak `json:"fleet_break"`
+	Pool       Pool       `json:"pool"`
 	// BillServices names which of a bill's Services lines the dashboard's
 	// model-vs-bill reconciliation (Task 13) counts as CARLOS spend — the
 	// "counts as CARLOS" checkbox state, round-tripped through the saved
@@ -129,8 +146,13 @@ func DefaultScenario() Scenario {
 			EgressGBUSD:       0.15,
 			StorageGBMonthUSD: 0.05,
 			InstanceHourUSD:   0.01,
+			BoxMonthServerUSD: 5,
+			BoxMonthDeviceUSD: 1,
+			MemGBHourUSD:      0,
 		},
-		FreeTier: FreeTier{Apps: 1, EgressGB: 10, MemGBHours: 400, StorageGB: 1},
+		FreeTier:   FreeTier{Apps: 1, EgressGB: 10, MemGBHours: 400, StorageGB: 1},
+		FleetBreak: FleetBreak{MinBoxes: 10, Discount: 0.4},
+		Pool:       Pool{RevenueFrac: 0.10, TopupUSD: 200},
 	}
 }
 
@@ -156,6 +178,27 @@ func (sc *Scenario) Validate() error {
 	}
 	if _, ok := sc.RateCard.Boxes[""]; !ok {
 		return fmt.Errorf("economics: rate card needs a %q default box spec", "")
+	}
+	if sc.FleetBreak.Discount < 0 || sc.FleetBreak.Discount >= 1 {
+		return fmt.Errorf("economics: fleet_break.discount %v: want [0,1)", sc.FleetBreak.Discount)
+	}
+	if sc.FleetBreak.MinBoxes < 0 {
+		return fmt.Errorf("economics: fleet_break.min_boxes %v: want >= 0", sc.FleetBreak.MinBoxes)
+	}
+	if sc.Pool.RevenueFrac < 0 || sc.Pool.RevenueFrac > 1 {
+		return fmt.Errorf("economics: pool.revenue_frac %v: want [0,1]", sc.Pool.RevenueFrac)
+	}
+	if sc.Pool.TopupUSD < 0 {
+		return fmt.Errorf("economics: pool.topup_usd %v: want >= 0", sc.Pool.TopupUSD)
+	}
+	if sc.Sheet.BoxMonthServerUSD < 0 {
+		return fmt.Errorf("economics: sheet.box_month_server_usd %v: want >= 0", sc.Sheet.BoxMonthServerUSD)
+	}
+	if sc.Sheet.BoxMonthDeviceUSD < 0 {
+		return fmt.Errorf("economics: sheet.box_month_device_usd %v: want >= 0", sc.Sheet.BoxMonthDeviceUSD)
+	}
+	if sc.Sheet.MemGBHourUSD < 0 {
+		return fmt.Errorf("economics: sheet.mem_gb_hour_usd %v: want >= 0", sc.Sheet.MemGBHourUSD)
 	}
 	return nil
 }
