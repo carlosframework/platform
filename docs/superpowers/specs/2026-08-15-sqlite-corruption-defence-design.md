@@ -149,6 +149,40 @@ Three consequences worth stating plainly:
    (`SnapshotPolicySupported`). Loud, not fatal: an old box still wants its
    database set kept current, and that is what carries `console.db`.
 
+## 5a. What the first live runs taught (2026-08-15/16, rolled at 104e261)
+
+Both boxes rolled; both drills run. The first results:
+
+- **flagship `hibernate-verify`**: 4 of 6 proven, 2 `unverified` ("no replica
+  yet" — registered but never woken). The first time those replicas had ever
+  been shown to restore.
+- **tito `hibernate-verify`**: 4 of 4 proven, 0 unverified.
+- **tito `restore-verify`** (re-enabled after the fix): "all 27 replicas
+  restore clean", 194.9M peak — where the same drill was OOM-killed at 256.2M
+  before copies were deleted as they were checked.
+- `control/restore-verify.json` published to both deployment buckets and read
+  back from S3 with no session on either box.
+
+And one thing the fix had only half-solved. The flagship's
+`hibernate-verify` peaked at **485.6M against the 512M ceiling**, because its
+largest hibernating tenant (`seapointish.bag.oncarlos.com.db`) is **412M** and
+`PrivateTmp=yes` puts the restored copy on a tmpfs, where it is charged to the
+cgroup as memory. Deleting copies as they are checked bounded the peak at the
+largest single database — but on tmpfs that still means **the ceiling has to
+exceed the biggest tenant**, so the drill would begin failing on exactly the
+databases it exists to vouch for, about 30M of growth away.
+
+The fix is to stop restoring into RAM: both drill units now carry
+`CacheDirectory=carlos-verify` and `Environment=TMPDIR=%C/carlos-verify`, so
+restores land on disk and `MemoryMax` bounds litestream's working set (tens of
+MB) rather than tenant size. Pinned by
+`TestVerifyDrillsRestoreToDiskNotTmpfs`, because it is a one-line property
+that regresses silently — the drill keeps passing right up until a tenant
+grows.
+
+The general lesson, worth carrying: **under `PrivateTmp=yes`, temp files are
+memory.** Any unit that stages data through /tmp is charged for it.
+
 ## 6. Known follow-ups
 
 - **Console surface.** `control/restore-verify.json` is read from the bucket

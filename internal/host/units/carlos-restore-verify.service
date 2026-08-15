@@ -13,6 +13,16 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/opt/carlos/carlos ops restore-verify -config /etc/litestream.yml
 EnvironmentFile=/data/litestream.env
+# Restore into a DISK-backed directory, not the PrivateTmp tmpfs. A restored
+# database on tmpfs is charged to this cgroup as memory, so the drill's peak
+# tracked the size of the fleet's largest tenant and would OOM the moment one
+# outgrew MemoryMax — measured on the flagship 2026-08-15, a 412M tenant
+# produced a 485.6M peak against a 512M ceiling. On disk, the peak is
+# litestream's own working set (tens of MB) and the drill stops competing with
+# the tenants it exists to protect. systemd creates and cleans %C/carlos-verify
+# and binds it writable despite ProtectSystem=strict.
+CacheDirectory=carlos-verify
+Environment=TMPDIR=%C/carlos-verify
 User=carlos
 Group=carlos
 CapabilityBoundingSet=
@@ -23,13 +33,12 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
-# PrivateTmp=yes makes this unit's /tmp a tmpfs, so every byte the drill
-# restores is charged to THIS cgroup against the limit below — the restored
-# files are the memory. carlos-tito-ie, 2026-08-15: 54 databases totalling
-# 247M were OOM-killed at a "256.2M memory peak" after ~40 clean restores,
-# because copies accumulated. RestoreVerify now deletes each copy once it is
-# checked, so the peak is the LARGEST SINGLE database rather than their sum;
-# 512M leaves room for a database several times bigger than today's largest
-# (149M) plus litestream's own working set. Raise it if a single tenant
-# database ever approaches this, and see ops.RestoreVerify for the rest.
+# With TMPDIR on disk (above) this bounds litestream's WORKING SET, not the
+# databases — measured 194.9M for tito's 27 replicas and 485.6M on the
+# flagship back when a 412M tenant still landed in tmpfs. A ceiling costs
+# nothing unused, so it stays generous. Two earlier lessons are kept here
+# because both are load-bearing: tito was OOM-killed at "256.2M memory peak"
+# on 2026-08-15 when restored copies ACCUMULATED (RestoreVerify now deletes
+# each once checked — see its comment), and tmpfs is why the files counted as
+# memory at all.
 MemoryMax=512M
