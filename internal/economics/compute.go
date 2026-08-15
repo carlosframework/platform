@@ -85,7 +85,8 @@ func billable(meters map[string]float64, meter string, allowance float64) float6
 // PriceAccount prices one account's meters plus its allocated box cost
 // under sc. These formulas are mirrored verbatim by the dashboard's inline
 // knob JS (economics.html) — change both together or the page will disagree
-// with the server it loaded from.
+// with the server it loaded from. Fleet box and mem overage formulas are
+// also mirrored in the JS (Task 6).
 func PriceAccount(sc Scenario, account string, meters map[string]float64, allocatedUSD float64) AccountEconomics {
 	rc := sc.RateCard
 	cost := allocatedUSD +
@@ -109,6 +110,9 @@ func PriceAccount(sc Scenario, account string, meters map[string]float64, alloca
 			bEgress*sc.Sheet.EgressGBUSD +
 			bStorage*sc.Sheet.StorageGBMonthUSD +
 			meters[usage.MeterInstanceHours]*sc.Sheet.InstanceHourUSD
+		// Mem overage (rate-sheet mode only)
+		memOverage := billable(meters, usage.MeterMemGBHours, ft.MemGBHours)
+		revenue += memOverage * sc.Sheet.MemGBHourUSD
 	} else { // cost-plus
 		billableCost := allocatedUSD*computeFrac +
 			bEgress*rc.EgressGBUSD +
@@ -116,6 +120,17 @@ func PriceAccount(sc Scenario, account string, meters map[string]float64, alloca
 			bStorage*rc.StorageGBMonthUSD
 		revenue = billableCost / (1 - sc.Margin)
 	}
+
+	// Fleet box revenue (both modes)
+	fleetRevenue := (meters[usage.MeterFleetBoxHoursServer]/HoursPerMonth)*sc.Sheet.BoxMonthServerUSD +
+		(meters[usage.MeterFleetBoxHoursDevice]/HoursPerMonth)*sc.Sheet.BoxMonthDeviceUSD
+
+	// Apply volume break if applicable
+	avgBoxes := (meters[usage.MeterFleetBoxHoursServer] + meters[usage.MeterFleetBoxHoursDevice]) / HoursPerMonth
+	if sc.FleetBreak.MinBoxes > 0 && avgBoxes >= sc.FleetBreak.MinBoxes {
+		fleetRevenue *= (1 - sc.FleetBreak.Discount)
+	}
+	revenue += fleetRevenue
 
 	margin := 0.0
 	if revenue > 0 {

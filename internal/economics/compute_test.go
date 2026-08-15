@@ -105,3 +105,58 @@ func TestProject(t *testing.T) {
 	approx(t, "project", Project(10, 10, 30), 30)
 	approx(t, "zero covered", Project(10, 0, 30), 0)
 }
+
+func TestPriceAccountFleetBoxes(t *testing.T) {
+	sc := DefaultScenario()
+	sc.Mode = "rate-sheet"
+	sc.Sheet = RateSheet{BoxMonthServerUSD: 5, BoxMonthDeviceUSD: 1}
+	sc.FreeTier = FreeTier{}
+	// 2 server boxes + 5 device boxes, full month.
+	meters := map[string]float64{
+		usage.MeterFleetBoxHoursServer: 2 * 730,
+		usage.MeterFleetBoxHoursDevice: 5 * 730,
+	}
+	ae := PriceAccount(sc, "bae", meters, 0)
+	approx(t, "fleet revenue", ae.RevenueUSD, 2*5+5*1) // $15
+}
+
+func TestPriceAccountFleetVolumeBreak(t *testing.T) {
+	sc := DefaultScenario()
+	sc.Mode = "rate-sheet"
+	sc.Sheet = RateSheet{BoxMonthServerUSD: 5}
+	sc.FleetBreak = FleetBreak{MinBoxes: 10, Discount: 0.4}
+	sc.FreeTier = FreeTier{}
+	meters := map[string]float64{usage.MeterFleetBoxHoursServer: 12 * 730}
+	ae := PriceAccount(sc, "bae", meters, 0)
+	approx(t, "discounted", ae.RevenueUSD, 12*5*0.6) // $36
+	// 9.99 avg boxes: no break.
+	meters[usage.MeterFleetBoxHoursServer] = 9.99 * 730
+	ae = PriceAccount(sc, "bae", meters, 0)
+	approx(t, "no break", ae.RevenueUSD, 9.99*5)
+}
+
+func TestPriceAccountFleetAddsInCostPlusToo(t *testing.T) {
+	sc := DefaultScenario()
+	sc.Mode = "cost-plus"
+	sc.Margin = 0.5
+	sc.Sheet.BoxMonthServerUSD = 5
+	sc.RateCard.EgressGBUSD = 0.10
+	sc.RateCard.RequestsPer1kUSD, sc.RateCard.StorageGBMonthUSD = 0, 0
+	sc.FreeTier = FreeTier{}
+	meters := map[string]float64{
+		usage.MeterEgressGB:            10,      // $1 cost -> $2 cost-plus revenue
+		usage.MeterFleetBoxHoursServer: 1 * 730, // + $5 box-month
+	}
+	ae := PriceAccount(sc, "bae", meters, 0)
+	approx(t, "combined", ae.RevenueUSD, 2+5)
+}
+
+func TestPriceAccountMemOverage(t *testing.T) {
+	sc := DefaultScenario()
+	sc.Mode = "rate-sheet"
+	sc.Sheet = RateSheet{MemGBHourUSD: 0.01}
+	sc.FreeTier = FreeTier{MemGBHours: 100}
+	meters := map[string]float64{usage.MeterMemGBHours: 400}
+	ae := PriceAccount(sc, "bab", meters, 0)
+	approx(t, "overage", ae.RevenueUSD, 3.0) // 300 over * $0.01
+}
