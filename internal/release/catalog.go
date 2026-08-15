@@ -55,14 +55,24 @@ const CatalogKey = "economics/catalog.json"
 
 // SetCatalog writes the catalog, root key only, CAS over whatever is there
 // (a concurrent write surfaces as ErrCASConflict — re-ask, never overwrite
-// blind). SetAt is stamped here, bumped strictly past the existing object's
-// own SetAt on a same-second rewrite — see ProductionFlag's SetProduction
-// for why: two writes inside one wall-clock second would otherwise share a
-// SetAt, and anything treating an equal SetAt as "nothing new" would
-// silently swallow the second write.
+// blind). Only c.Rows is read from the caller's Catalog — Schema, Actor and
+// SetAt are stamped here, exactly as SetProduction stamps ProductionFlag's
+// own fields; c itself must be non-nil (a nil c is the caller's bug, not a
+// state this function tries to make sense of). Rows are validated BEFORE
+// the store is ever touched — production.go's own order (ValidAccount/
+// ValidApp ahead of any read: SetProduction's first two checks) — so a
+// transient store failure never masks a validation error the caller could
+// have been told about for free. SetAt is stamped after the read, bumped
+// strictly past the existing object's own SetAt on a same-second rewrite —
+// see ProductionFlag's SetProduction for why: two writes inside one
+// wall-clock second would otherwise share a SetAt, and anything treating an
+// equal SetAt as "nothing new" would silently swallow the second write.
 func SetCatalog(ctx context.Context, s Store, priv ed25519.PrivateKey, c *Catalog, actor string) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return fmt.Errorf("set catalog: no usable release signing key")
+	}
+	if err := ValidateCatalogRows(c.Rows); err != nil {
+		return fmt.Errorf("set catalog: %w", err)
 	}
 	raw, etag, err := s.Get(ctx, CatalogKey)
 	if errors.Is(err, os.ErrNotExist) {

@@ -30,6 +30,16 @@ import (
 // the day is written — and catches up promptly after a console restart.
 const economicsPassInterval = time.Hour
 
+// catalogSetAtLayout is the wire format of the catalog save form's hidden
+// "set_at" field (the lost-update guard, review finding — Task 6
+// follow-up): server.go's catalogSetAtHidden template func writes it,
+// handleEconomicsCatalogSave below parses it back with the identical
+// layout. RFC3339Nano rather than time.RFC3339 only because it round-trips
+// ANY precision without loss; release.SetCatalog always truncates SetAt to
+// the second in practice, so the fractional part is simply absent on the
+// wire either way.
+const catalogSetAtLayout = time.RFC3339Nano
+
 // StartEconomicsPass runs economicsPass immediately and then hourly until
 // ctx is done. Started from cmd/console's serve(), deliberately NOT from
 // NewServer — the StartAlertWatcher rule: test servers never grow
@@ -1212,6 +1222,32 @@ func (s *Server) handleEconomicsCatalogSave(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Lost-update guard (review finding, Task 6 follow-up): the hidden
+	// "set_at" field carries the SetAt the operator's page was actually
+	// rendered from (catalogSetAtHidden, server.go) — compared here
+	// against whatever is stored RIGHT NOW, so a page loaded before
+	// someone else's save landed refuses instead of silently replacing
+	// their change wholesale. release.SetCatalog's own CAS only catches a
+	// race against the millisecond of this handler's own write; it cannot
+	// see a save that already landed and was already read back by this
+	// operator's stale page load. An unverifiable current catalog refuses
+	// too — there is nothing safe to compare a submitted SetAt against,
+	// and treating "cannot verify" as "nothing to conflict with" would
+	// repeat, one layer up, the exact mistake ReadCatalog's doc comment
+	// warns callers against.
+	current, err := release.ReadCatalog(r.Context(), s.cfg.Releases, s.cfg.ReleasePub)
+	if err != nil {
+		log.Printf("console: economics catalog save: read current: %v", err)
+		s.renderMessage(w, r, http.StatusConflict, "Catalog changed",
+			"The current catalog could not be verified, so this save cannot confirm it isn't overwriting a change you haven't seen. Reload the page once it can be read again.")
+		return
+	}
+	if catalogSetAtStale(current, r.FormValue("set_at")) {
+		s.renderMessage(w, r, http.StatusConflict, "Catalog changed",
+			"Someone else saved the catalog since this page was loaded — reload /fleet/economics and try again.")
+		return
+	}
+
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/fleet/economics", http.StatusSeeOther)
@@ -1228,6 +1264,29 @@ func (s *Server) handleEconomicsCatalogSave(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	back("ok", "Saved the instance catalog.")
+}
+
+// catalogSetAtStale is the lost-update guard's comparison
+// (handleEconomicsCatalogSave): true when submitted (the hidden "set_at"
+// field a save form was rendered with, catalogSetAtHidden's output —
+// server.go) does not match what is stored right now. An empty submitted
+// value is legal ONLY when current is also nil — the create case, where the
+// operator's page genuinely had no catalog to carry a SetAt from. Any other
+// mismatch, including a submitted value that fails to parse (a hand-crafted
+// or corrupted form post), counts as stale: fail toward refusing the save,
+// never toward silently accepting an unverifiable claim of freshness.
+func catalogSetAtStale(current *release.Catalog, submitted string) bool {
+	if current == nil {
+		return submitted != ""
+	}
+	if submitted == "" {
+		return true
+	}
+	parsed, err := time.Parse(catalogSetAtLayout, submitted)
+	if err != nil {
+		return true
+	}
+	return !parsed.Equal(current.SetAt)
 }
 
 // handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos

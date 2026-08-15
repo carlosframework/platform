@@ -177,6 +177,21 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return fmt.Sprintf("$%.2f", v)
 	},
+	// usd4 is usd's twin at four decimal places — the ONE place %.2f loses
+	// real information: a per-hour instance rate. A box quoted at
+	// $0.0816/hour rounds to $0.08 under usd, and anything under half a
+	// cent an hour rounds to $0.00 — silent on the one page that is the
+	// operator's visual confirmation of the price they just root-signed.
+	// Review finding (Task 6 follow-up), catalog table's $/hour column only.
+	"usd4": func(v float64) string {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "—"
+		}
+		if v < 0 {
+			return fmt.Sprintf("-$%.4f", -v)
+		}
+		return fmt.Sprintf("$%.4f", v)
+	},
 	// pctf is pct (above) for a plain, never-nil float64 — margin and
 	// utilization fractions (economics.AccountEconomics.MarginFrac,
 	// BoxEconomics.Utilization) are always populated, never a *float64
@@ -377,6 +392,20 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"catalogRowsJSON": func(rows []release.CatalogRow) (string, error) {
 		raw, err := json.Marshal(rows)
 		return string(raw), err
+	},
+	// catalogSetAtHidden renders the lost-update guard's hidden form
+	// value: the SetAt the operator's page was actually rendered from, ""
+	// when there is no catalog yet (the create case — see
+	// handleEconomicsCatalogSave's staleness check, which treats "" as
+	// legal only when the store ALSO currently has none). catalogSetAtParse
+	// (economicspass.go) is this value's exact read-back twin — change the
+	// layout in both places together or a legitimate save starts refusing
+	// itself as stale.
+	"catalogSetAtHidden": func(c *release.Catalog) string {
+		if c == nil {
+			return ""
+		}
+		return c.SetAt.UTC().Format(catalogSetAtLayout)
 	},
 }).ParseFS(tmplFS, "templates/*.html"))
 
@@ -914,11 +943,18 @@ type page struct {
 	EconQuery    econAccountQuery
 
 	// /fleet/economics: the root-signed instance-type catalog (Task 6),
-	// read alongside the rest of the page — nil means no catalog has been
-	// set yet (release.ReadCatalog's own "missing" contract) or the read
-	// itself degraded (handleEconomics logs and leaves this nil rather than
-	// failing the whole page, same posture as Hosts above).
-	Catalog *release.Catalog
+	// read alongside the rest of the page — nil+empty CatalogErr means no
+	// catalog has been set yet (release.ReadCatalog's own "missing"
+	// contract, nil, nil). Nil+non-empty CatalogErr is the OTHER case
+	// ReadCatalog's doc comment insists callers never collapse into the
+	// first: unreadable, unverifiable (wrong key, tampered) or malformed —
+	// review finding, Task 6 follow-up. The template must render these two
+	// differently: "no catalog set" is not the same claim as "a catalog
+	// exists here but could not be verified", and showing the former for
+	// the latter is an affirmative false statement to the one human who
+	// could otherwise notice a tampered price list.
+	Catalog    *release.Catalog
+	CatalogErr string
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
@@ -1784,17 +1820,26 @@ func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
 	}
 	// The instance-type catalog (Task 6) is decoration on this page, same
 	// posture as Hosts on /fleet: a read failure logs and leaves the
-	// section empty rather than failing a page that already has its
-	// answer.
-	cat, err := release.ReadCatalog(r.Context(), s.cfg.Releases, s.cfg.ReleasePub)
-	if err != nil {
-		log.Printf("console: economics: catalog: %v", err)
+	// section rendering a DEGRADED state rather than failing a page that
+	// already has its answer — but "degraded" and "empty" are different
+	// claims. cat==nil, catalogErr=="" is ReadCatalog's genuine "nothing
+	// set yet" (nil, nil); cat==nil, catalogErr!="" is everything else
+	// (unreadable, unverifiable, malformed) — ReadCatalog's own doc
+	// comment forbids a caller collapsing the second into the first, and
+	// this page is the one place an operator could actually notice a
+	// tampered price list, so it must say so rather than showing the
+	// empty-state copy (review finding, Task 6 follow-up).
+	cat, catErr := release.ReadCatalog(r.Context(), s.cfg.Releases, s.cfg.ReleasePub)
+	catalogErr := ""
+	if catErr != nil {
+		log.Printf("console: economics: catalog: %v", catErr)
+		catalogErr = catErr.Error()
 		cat = nil
 	}
 	// CanPromote doubles as "a signing key is configured on this host" here
 	// — the same condition handleEconomicsCatalogSave gates its write on,
 	// so the edit form only renders where the door would actually accept it.
-	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view, Catalog: cat, CanPromote: s.cfg.Key != nil}
+	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view, Catalog: cat, CatalogErr: catalogErr, CanPromote: s.cfg.Key != nil}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "economics", p)
 }

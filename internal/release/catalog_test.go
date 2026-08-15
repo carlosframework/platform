@@ -269,6 +269,39 @@ func TestSetCatalogRefusesInvalidRows(t *testing.T) {
 	}
 }
 
+// alwaysFailGetStore fails every Get unconditionally — used to prove
+// SetCatalog validates rows BEFORE it ever touches the store (review
+// finding, Task 6 follow-up): if validation ran after the Get, an invalid
+// row on a broken store would come back as this store's generic read
+// error, masking the actual problem (the row) behind an unrelated one (the
+// store).
+type alwaysFailGetStore struct {
+	Store
+	err error
+}
+
+func (a *alwaysFailGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	return nil, "", a.err
+}
+
+func TestSetCatalogValidatesRowsBeforeTouchingStore(t *testing.T) {
+	ctx := context.Background()
+	priv, _ := testKeys(t)
+	s := &alwaysFailGetStore{err: errors.New("bucket on fire")}
+	err := SetCatalog(ctx, s, priv, &Catalog{Schema: 1, Rows: []CatalogRow{
+		{Provider: "aws", Region: "eu-west-1", InstanceType: "m7g.large", Arch: "arm64", HourlyUSD: 0, AMI: "ami-1", RootGB: 40},
+	}}, "paul@keymail.dev")
+	if err == nil {
+		t.Fatal("SetCatalog with an invalid row on a broken store succeeded, want a refusal")
+	}
+	if strings.Contains(err.Error(), "bucket on fire") {
+		t.Fatalf("SetCatalog error = %v, want the ROW validation error, not the store's — the store must never be touched before rows are validated", err)
+	}
+	if !strings.Contains(err.Error(), "hourly_usd") {
+		t.Fatalf("SetCatalog error = %v, want it to name the actual row problem (hourly_usd)", err)
+	}
+}
+
 // An empty rows list is a legitimate catalog (nothing for sale yet, not an
 // error) — the zero value round-trips like anything else.
 func TestSetCatalogAllowsEmptyRows(t *testing.T) {

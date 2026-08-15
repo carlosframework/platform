@@ -215,16 +215,25 @@
 
 {{/* Instance catalog (Task 6): the root-signed price list private-instance
      provisioning reads to quote and rent a dedicated box. Read-only table
-     from .Catalog (nil when nothing has been set yet, or the read
-     degraded — handleEconomics's own doc comment) plus a raw-JSON save
-     form, the same "textarea of the whole shape" pattern as the manual
-     bill form above: no per-field inputs, since ONE JSON array round-trips
-     every row's seven fields at once and this table only needs to stay in
-     sync with whatever release.CatalogRow carries, not grow a knob per
-     field. 503 (no signing key on this host) renders no form at all — the
-     door would refuse it anyway. */}}
+     from .Catalog (nil+no .CatalogErr when nothing has been set yet; nil+
+     .CatalogErr when the read degraded — handleEconomics's own doc
+     comment on why these two render DIFFERENT copy, review finding) plus
+     a raw-JSON save form, the same "textarea of the whole shape" pattern
+     as the manual bill form above: no per-field inputs, since ONE JSON
+     array round-trips every row's seven fields at once and this table
+     only needs to stay in sync with whatever release.CatalogRow carries,
+     not grow a knob per field. 503 (no signing key on this host) renders
+     no form at all — the door would refuse it anyway. The hidden set_at
+     field is the lost-update guard (review finding): it carries the
+     SetAt this page was rendered from, "" when .Catalog is nil (covers
+     BOTH the no-catalog-yet and could-not-verify cases — either way there
+     is no known-good SetAt to submit), and
+     handleEconomicsCatalogSave refuses the save if the store's current
+     SetAt has moved on since. */}}
 <h2>Instance catalog</h2>
-{{if .Catalog}}
+{{if .CatalogErr}}
+<p class="small error">{{icon "triangle-alert"}} The instance catalog could not be verified: {{.CatalogErr}}</p>
+{{else if .Catalog}}
 <p class="small">Set {{fmtTime .Catalog.SetAt}}{{if .Catalog.Actor}} by {{.Catalog.Actor}}{{end}}</p>
 {{if .Catalog.Rows}}
 <div class="tablewrap">
@@ -236,7 +245,7 @@
     <td>{{.Region}}</td>
     <td>{{.InstanceType}}</td>
     <td>{{.Arch}}</td>
-    <td>{{usd .HourlyUSD}}</td>
+    <td>{{usd4 .HourlyUSD}}</td>
     <td>{{.AMI}}</td>
     <td>{{.RootGB}}</td>
   </tr>
@@ -251,6 +260,7 @@
 <p class="small">Paste the whole row set as JSON and save — this replaces the catalog wholesale, root-signed. Each row: provider, region, instance_type, arch, hourly_usd, ami, root_gb.</p>
 <form method="post" action="/fleet/economics/catalog">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="set_at" value="{{catalogSetAtHidden .Catalog}}">
   <p><textarea name="rows" rows="8" cols="80" placeholder='[{"provider":"aws","region":"eu-west-1","instance_type":"m7g.large","arch":"arm64","hourly_usd":0.0816,"ami":"ami-0123456789abcdef0","root_gb":40}]'>{{if .Catalog}}{{catalogRowsJSON .Catalog.Rows}}{{end}}</textarea></p>
   <button type="submit">Save catalog</button>
 </form>

@@ -159,10 +159,185 @@ func TestEconomicsPageRendersCatalog(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/fleet/economics = %d, want 200", status)
 	}
-	for _, want := range []string{"m7g.large", "eu-west-1", "ami-0123456789abcdef0"} {
+	// "0.0816" (review finding, Task 6 follow-up): the $/hour column must
+	// render at full precision, not usd's %.2f — that rounds this exact
+	// rate to $0.08 and would round anything under half a cent an hour to
+	// $0.00, on the one page that is the operator's visual confirmation of
+	// the price they just root-signed.
+	for _, want := range []string{"m7g.large", "eu-west-1", "ami-0123456789abcdef0", "0.0816"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/fleet/economics with a set catalog missing %q in:\n%s", want, body)
 		}
+	}
+}
+
+// TestEconomicsPageCatalogUnverifiable is the review finding this task's
+// follow-up round exists for: an UNVERIFIABLE catalog object (wrong key,
+// tampered bytes — anything ReadCatalog returns a non-nil error for, as
+// opposed to a genuinely absent object) must never render the same
+// empty-state copy as "no catalog configured" — that is an affirmative
+// false claim to the one human who could otherwise notice a tampered price
+// list. handleEconomics must keep degrading (a 200, not a 500) while
+// saying so.
+func TestEconomicsPageCatalogUnverifiable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Not valid signedWrapper JSON at all — ReadCatalog must return a real
+	// error here, not (nil, nil).
+	if _, err := fx.rel.Put(context.Background(), release.CatalogKey, []byte("not a signed wrapper"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release.ReadCatalog(context.Background(), fx.rel, fx.pub); err == nil {
+		t.Fatal("ReadCatalog on a corrupt object returned no error — this test's premise is broken")
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics")
+	if status != http.StatusOK {
+		t.Fatalf("/fleet/economics with an unverifiable catalog = %d, want 200 (degraded, not failed)", status)
+	}
+	if strings.Contains(body, "No catalog has been set yet.") {
+		t.Fatal("/fleet/economics with an unverifiable catalog rendered the EMPTY-state copy — an affirmative false claim that nothing is configured")
+	}
+	if !strings.Contains(body, "could not be verified") {
+		t.Fatalf("/fleet/economics with an unverifiable catalog missing the could-not-verify copy:\n%s", body)
+	}
+}
+
+// catalogSetAtOf reads and formats fx's stored catalog's SetAt exactly the
+// way the page's hidden form field would — server.go's catalogSetAtHidden
+// and catalogSetAtLayout (economicspass.go), not reimplemented, so this
+// test exercises the same read-back path the real form does.
+func catalogSetAtOf(t *testing.T, fx *consoleFixture) string {
+	t.Helper()
+	cat, err := release.ReadCatalog(context.Background(), fx.rel, fx.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cat == nil {
+		return ""
+	}
+	return cat.SetAt.UTC().Format(catalogSetAtLayout)
+}
+
+// TestCatalogSaveLostUpdateGuard is the review finding's operator
+// lost-update scenario, both directions: operator A loads the page
+// (catalogSetAtOf captures what A's form would carry), operator B saves a
+// change, and A's stale submission must be refused rather than silently
+// replacing B's write wholesale — then, separately, a submission carrying
+// the CURRENT set_at must succeed.
+func TestCatalogSaveLostUpdateGuard(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	csrf := sessionToken(t, fx, c)
+	ctx := context.Background()
+
+	seed := &release.Catalog{Schema: 1, Rows: []release.CatalogRow{{
+		Provider: "aws", Region: "eu-west-1", InstanceType: "m7g.large",
+		Arch: "arm64", HourlyUSD: 0.08, AMI: "ami-seed", RootGB: 40,
+	}}}
+	if err := release.SetCatalog(ctx, fx.rel, fx.priv, seed, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	staleSetAt := catalogSetAtOf(t, fx) // what operator A's page would have carried
+
+	// Operator B saves a change — SetAt moves on.
+	bChange := &release.Catalog{Schema: 1, Rows: []release.CatalogRow{{
+		Provider: "aws", Region: "us-east-1", InstanceType: "m7g.xlarge",
+		Arch: "arm64", HourlyUSD: 0.16, AMI: "ami-b", RootGB: 80,
+	}}}
+	if err := release.SetCatalog(ctx, fx.rel, fx.priv, bChange, "operator-b@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direction 1: operator A submits with the STALE set_at — refused,
+	// B's write survives untouched.
+	aRows := `[{"provider":"aws","region":"eu-west-2","instance_type":"m7g.large","arch":"arm64","hourly_usd":0.09,"ami":"ami-a","root_gb":40}]`
+	staleForm := url.Values{"csrf": {csrf}, "rows": {aRows}, "set_at": {staleSetAt}}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/fleet/economics/catalog", staleForm); status != http.StatusConflict {
+		t.Fatalf("stale catalog save = %d, want 409", status)
+	}
+	after, err := release.ReadCatalog(ctx, fx.rel, fx.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Rows) != 1 || after.Rows[0].AMI != "ami-b" {
+		t.Fatalf("catalog after a refused stale save = %+v, want B's write untouched", after)
+	}
+
+	// Direction 2: operator A reloads (picking up B's current set_at) and
+	// resubmits — succeeds.
+	freshSetAt := catalogSetAtOf(t, fx)
+	freshForm := url.Values{"csrf": {csrf}, "rows": {aRows}, "set_at": {freshSetAt}}
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/fleet/economics/catalog", freshForm)
+	if status != http.StatusSeeOther || loc != "/fleet/economics" {
+		t.Fatalf("fresh catalog save = %d -> %q, want 303 -> /fleet/economics", status, loc)
+	}
+	after, err = release.ReadCatalog(ctx, fx.rel, fx.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Rows) != 1 || after.Rows[0].AMI != "ami-a" {
+		t.Fatalf("catalog after a fresh save = %+v, want A's write to have landed", after)
+	}
+}
+
+// TestCatalogSaveCreateAllowsEmptySetAt: the create case (no catalog exists
+// yet) must not require a set_at at all — an empty hidden field, exactly
+// what catalogSetAtHidden renders when .Catalog is nil, is legal.
+func TestCatalogSaveCreateAllowsEmptySetAt(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	csrf := sessionToken(t, fx, c)
+	form := url.Values{"csrf": {csrf}, "rows": {sampleCatalogRowsJSON(t)}, "set_at": {""}}
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/fleet/economics/catalog", form)
+	if status != http.StatusSeeOther || loc != "/fleet/economics" {
+		t.Fatalf("create with empty set_at = %d -> %q, want 303 -> /fleet/economics", status, loc)
+	}
+}
+
+// TestCatalogSaveRefusesEmptySetAtOverExisting: the mirror image — a form
+// submitted with NO set_at (the create-case shape) against a store that
+// now HAS a catalog must refuse as stale, not silently wholesale-replace
+// it. This is the shape a stale page load produces when operator A's page
+// was rendered before ANY catalog existed and operator B has since created
+// one.
+func TestCatalogSaveRefusesEmptySetAtOverExisting(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	csrf := sessionToken(t, fx, c)
+	ctx := context.Background()
+
+	seed := &release.Catalog{Schema: 1, Rows: []release.CatalogRow{{
+		Provider: "aws", Region: "eu-west-1", InstanceType: "m7g.large",
+		Arch: "arm64", HourlyUSD: 0.08, AMI: "ami-seed", RootGB: 40,
+	}}}
+	if err := release.SetCatalog(ctx, fx.rel, fx.priv, seed, "operator-b@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	form := url.Values{"csrf": {csrf}, "rows": {sampleCatalogRowsJSON(t)}, "set_at": {""}}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/fleet/economics/catalog", form); status != http.StatusConflict {
+		t.Fatalf("empty-set_at save over an existing catalog = %d, want 409", status)
+	}
+	after, err := release.ReadCatalog(ctx, fx.rel, fx.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Rows) != 1 || after.Rows[0].AMI != "ami-seed" {
+		t.Fatalf("catalog after a refused empty-set_at save = %+v, want the seeded write untouched", after)
 	}
 }
 
