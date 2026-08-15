@@ -1240,6 +1240,75 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 	back("ok", "Saved the "+month+" bill.")
 }
 
+// handleEconomicsTierSave sets one account's fleet-pool tier (economics-v2,
+// Task 4) — Task 5's placement pass reads it back via Store.AccountTiers.
+// Registered without a method prefix (server.go), same reasoning as
+// handleEconomicsScenarioSave: the method check comes FIRST, before the
+// session/operator gate, so a wrong-method request is byte-identical to an
+// unknown route. Resolves the target account by sqid regardless of viewer
+// (AccountAnyBySqid) — an operator must be able to set the tier on ANY
+// account, including one the operator does not belong to, unlike every
+// member-facing door which resolves through the caller's own membership.
+func (s *Server) handleEconomicsTierSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics tier save: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/fleet/economics/accounts", http.StatusSeeOther)
+	}
+
+	sqid := strings.TrimSpace(r.FormValue("account"))
+	acct, _, err := s.store.AccountAnyBySqid(sqid)
+	if err != nil {
+		log.Printf("console: economics tier save: lookup %s: %v", sqid, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not look up the account. Please try again.")
+		return
+	}
+	if acct == nil {
+		back("err", "No such account.")
+		return
+	}
+
+	tier := r.FormValue("tier")
+	if err := s.store.SetAccountTier(acct.ID, tier); err != nil {
+		back("err", "Invalid tier: "+err.Error())
+		return
+	}
+
+	back("ok", "Set "+sqid+"'s tier to "+tierLabel(tier)+".")
+}
+
+// tierLabel renders SetAccountTier's empty-string value as something a flash
+// message can say, rather than a blank space between two words.
+func tierLabel(tier string) string {
+	if tier == "" {
+		return "unassigned"
+	}
+	return tier
+}
+
 // handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos
 // economics bill`, Task 15). Registered without a method prefix
 // (server.go); the method check comes first, same reasoning as

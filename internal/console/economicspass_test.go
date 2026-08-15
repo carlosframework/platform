@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -545,4 +547,127 @@ func TestStatementsPassFleetMeters(t *testing.T) {
 // hourKey formats an hour 0-23 as the DayRollup.Hours key shape ("00".."23").
 func hourKey(h int) string {
 	return time.Date(2000, 1, 1, h, 0, 0, 0, time.UTC).Format("15")
+}
+
+// TestAccountTierStore: SetAccountTier writes a validated tier that
+// AccountTiers then reports keyed by sqid; an invalid tier is rejected with
+// no write; an unknown account id is a silent no-op, matching this store's
+// UPDATE...WHERE convention elsewhere (e.g. ReapAccount's deleted_at guard)
+// rather than a distinguishable error a caller would need to branch on.
+func TestAccountTierStore(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	id := testAccountID()
+	sqid := "test-tier-1"
+	if err := s.CreateAccount(id, sqid, "Tierco", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Freshly created account defaults to the empty tier.
+	tiers, err := s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[sqid], ""; got != want {
+		t.Fatalf("fresh account tier = %q, want %q", got, want)
+	}
+
+	if err := s.SetAccountTier(id, "pool"); err != nil {
+		t.Fatal(err)
+	}
+	tiers, err = s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[sqid], "pool"; got != want {
+		t.Fatalf("account tier after SetAccountTier = %q, want %q", got, want)
+	}
+
+	// Invalid tier: rejected, no write.
+	if err := s.SetAccountTier(id, "bogus"); err == nil {
+		t.Fatal("SetAccountTier with an invalid tier returned nil error, want a rejection")
+	}
+	tiers, err = s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[sqid], "pool"; got != want {
+		t.Fatalf("account tier after a rejected invalid write = %q, want unchanged %q", got, want)
+	}
+
+	// Unknown account id: no-op, no error.
+	if err := s.SetAccountTier(id+999999, "fleet"); err != nil {
+		t.Fatalf("SetAccountTier on an unknown id returned an error, want a silent no-op: %v", err)
+	}
+
+	// A deleted account is excluded from AccountTiers, same filter as
+	// Accounts().
+	if err := s.DeleteAccount(id, now); err != nil {
+		t.Fatal(err)
+	}
+	tiers, err = s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tiers[sqid]; ok {
+		t.Fatalf("AccountTiers still reports a deleted account: %+v", tiers)
+	}
+}
+
+// TestEconomicsTierDoor: POST /fleet/economics/tier is registered without a
+// method prefix (server.go), same reasoning as
+// TestEconomicsWriteDoorsRejectNonPOST — a wrong-method request must be
+// byte-identical to an unknown route, both signed out and signed in as a
+// non-operator, before the operator gate, before CSRF. An operator POST
+// resolves the account by sqid (regardless of viewer, via
+// AccountAnyBySqid), sets its tier and redirects to
+// /fleet/economics/accounts.
+func TestEconomicsTierDoor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	out := newBrowser(t)
+	ghostStatus, _, ghostBody := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+
+	const path = "/fleet/economics/tier"
+
+	// Signed out: GET and POST alike must be the ghost 404.
+	if status, _, body := get(t, out, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+		t.Fatalf("signed-out GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// Signed in, not an operator: GET is the ghost 404 (method-first).
+	if status, _, body := get(t, c, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+		t.Fatalf("non-operator GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	// Signed in, not an operator: POST is the same ghost 404 (gate before
+	// CSRF).
+	form := url.Values{"csrf": {csrf}, "account": {fx.sqid}, "tier": {"pool"}}
+	if status, _, body := postForm(t, c, fx.ts.URL+path, form); status != ghostStatus || body != ghostBody {
+		t.Fatalf("non-operator POST %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Operator GET: still the ghost 404 (method check runs first).
+	if status, _, body := get(t, c, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+		t.Fatalf("operator GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	// Operator POST, happy path: sets the tier and redirects.
+	status, loc, _ := postForm(t, c, fx.ts.URL+path, form)
+	if status != http.StatusSeeOther || loc != "/fleet/economics/accounts" {
+		t.Fatalf("operator tier POST = %d -> %q, want 303 -> /fleet/economics/accounts", status, loc)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[fx.sqid], "pool"; got != want {
+		t.Fatalf("account tier after operator POST = %q, want %q", got, want)
+	}
 }

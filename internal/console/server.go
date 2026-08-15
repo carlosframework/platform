@@ -660,6 +660,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
+	// Account tier (economics-v2, Task 4): same bare-registration/method-
+	// first reasoning as the two doors above.
+	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()

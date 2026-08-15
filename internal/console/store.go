@@ -217,6 +217,12 @@ func (s *Store) migrate() error {
 		// existing row defaults to "", identical to "never placed" under the
 		// old route-only reading.
 		`ALTER TABLE apps ADD COLUMN placement TEXT NOT NULL DEFAULT '';`,
+		// Fleet pool assignment (economics-v2, Task 4): the operator-set
+		// pricing/capacity tier driving Task 5's placement into a fleet pool.
+		// "" means "never assigned" — every existing row defaults to it,
+		// identical to "unassigned" under the old tier-less reading. See
+		// SetAccountTier for the fixed set of non-empty values.
+		`ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL DEFAULT '';`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -774,6 +780,56 @@ WHERE deleted_at = 0 ORDER BY name`)
 		}
 		a.CreatedAt = time.Unix(created, 0).UTC()
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// validAccountTiers is the fixed set SetAccountTier accepts — "" (never
+// assigned) plus economics-v2's fleet-pool tiers. Kept as a package-level
+// set rather than inlined so a future consumer (Task 5's placement pass) can
+// range over the same set without duplicating it.
+var validAccountTiers = map[string]bool{
+	"":          true,
+	"try":       true,
+	"pool":      true,
+	"hosted":    true,
+	"fleet":     true,
+	"dedicated": true,
+}
+
+// SetAccountTier records accountID's fleet-pool tier (economics-v2, Task 4)
+// — Task 5's placement pass reads it back via AccountTiers. Rejects any
+// value outside validAccountTiers with a clear error rather than writing an
+// unrecognized string a downstream placement pass would silently ignore. An
+// accountID matching no row is a silent no-op (the UPDATE simply touches
+// zero rows) — this store's existing convention for a keyed UPDATE with no
+// distinguishable "not found" case (see ReapAccount's deleted_at-guarded
+// UPDATE).
+func (s *Store) SetAccountTier(accountID int64, tier string) error {
+	if !validAccountTiers[tier] {
+		return fmt.Errorf("console: invalid account tier %q", tier)
+	}
+	_, err := s.db.Exec(`UPDATE accounts SET tier = ? WHERE id = ?`, tier, accountID)
+	return err
+}
+
+// AccountTiers returns every live account's tier keyed by sqid — Task 5's
+// placement pass input. Filtered by deleted_at like Accounts(): a retired
+// account carries no tier into fleet-pool placement, same posture as it
+// carrying no usage into the economics pass.
+func (s *Store) AccountTiers() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT sqid, tier FROM accounts WHERE deleted_at = 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var sqid, tier string
+		if err := rows.Scan(&sqid, &tier); err != nil {
+			return nil, err
+		}
+		out[sqid] = tier
 	}
 	return out, rows.Err()
 }
