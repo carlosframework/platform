@@ -217,6 +217,21 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return tier
 	},
+	// tierKnown reports whether acct has a real console account row at all
+	// (present as a key in EconomicsView.Tiers, via the comma-ok form —
+	// html/template's "index" can't distinguish absent from an explicit ""
+	// tier, which is exactly the distinction this exists for). A usage-only
+	// account (fleet or edge traffic with no matching accounts-table row —
+	// e.g. a fleet-only account whose owner never signed up) is absent from
+	// the map entirely: economics_accounts.html renders its tier chip but
+	// WITHOUT the per-row tier-set form, since POSTing that form's account
+	// sqid to /fleet/economics/tier can only ever fail with "No such
+	// account." (handleEconomicsTierSave's AccountBySqid lookup) — fix
+	// round, Task 6 review, IMPORTANT 2.
+	"tierKnown": func(tiers map[string]string, acct string) bool {
+		_, ok := tiers[acct]
+		return ok
+	},
 	"add": func(vs ...float64) float64 {
 		var sum float64
 		for _, v := range vs {

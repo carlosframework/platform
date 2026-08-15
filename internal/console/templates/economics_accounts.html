@@ -96,6 +96,16 @@
   </tr>
   {{range .EconAccounts.Rows}}
   {{$tier := index $.Economics.Tiers .Account}}
+  {{/* tierKnown (fix round, Task 6 review IMPORTANT 2): "index" above
+       can't distinguish "absent from the map entirely" (a usage-only
+       account with NO console/accounts-table row — e.g. a fleet-only
+       account whose owner never signed up) from "present with the
+       explicit "" tier" (a real console account nobody has tiered yet) —
+       both read $tier=="". Only the second case gets the tier-set form:
+       POSTing the first's sqid to /fleet/economics/tier can only ever
+       fail with "No such account." (handleEconomicsTierSave's
+       AccountBySqid lookup). */}}
+  {{$known := tierKnown $.Economics.Tiers .Account}}
   <tr data-account="{{.Account}}">
     <td>{{.Account}}</td>
     <td>{{printf "%.2f" (index .Meters "app_months")}}</td>
@@ -110,9 +120,11 @@
     <td class="js-acct-freetier"><span class="chip chip-freetier-{{.Econ.FreeTierPos}}">{{.Econ.FreeTierPos}}</span></td>
     <td>
       <span class="chip chip-tier-{{tierWord $tier}}">{{tierWord $tier}}</span>
+      {{if $known}}
       {{/* Progressive: a plain <select> + submit button, no JS required —
            the door (POST /fleet/economics/tier, handleEconomicsTierSave)
-           already exists (Task 4/5). */}}
+           already exists (Task 4/5). Only rendered for a REAL console
+           account (see $known's doc comment above). */}}
       <form method="post" action="/fleet/economics/tier">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="account" value="{{.Account}}">
@@ -126,6 +138,7 @@
         </select>
         <button type="submit">Set</button>
       </form>
+      {{end}}
     </td>
   </tr>
   {{end}}
@@ -136,6 +149,10 @@ a fraction of a calendar month and a sum of hours run, the meters this platform
 actually keeps. CPU-h/GB-h are box-side compute meters; egress and storage are
 edge/S3 meters. Cost and would-be revenue are this account's own share plus its
 allocated box cost, under the active scenario.</p>
+{{/* MINOR 3 (fix round, Task 6 review): the Margin column's title=
+     tooltip is invisible on touch/keyboard — this legend carries the
+     same two notes visibly, for everyone. */}}
+<p class="small">Margin: pooled rows show an em-dash — their revenue is shared through the fleet pool, not individually priced. Fleet-tier rows can legitimately show 100% margin — fleet boxes are customer-owned hardware, zero cost to the platform, by design.</p>
 {{if .EconAccounts.NextURL}}<p class="small"><a href="{{.EconAccounts.NextURL}}">Next {{len .EconAccounts.Rows}} shown of {{.EconAccounts.Total}} &rarr;</a></p>{{end}}
 {{else if or .EconQuery.Q .EconQuery.Pos}}
 <p>No accounts match.</p>

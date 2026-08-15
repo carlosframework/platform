@@ -611,12 +611,16 @@ func TestEconomicsPagePooledMarginIsDash(t *testing.T) {
 	}
 }
 
-// TestEconomicsPageFleetMarginLegend is carried ruling 4: fleet-only
-// accounts read 100%% margin by design (customer hardware, zero cost to the
-// platform — PriceAccount's cost formula has no fleet term at all), and a
-// number that looks like a modelling error gets an explanation somewhere on
-// the page (dashboard-truth rule, CLAUDE.md) — either a title= tooltip on
-// the margin cell/header or a legend line. Checked on both pages.
+// TestEconomicsPageFleetMarginLegend is carried ruling 4 PLUS the fix-round
+// MINOR 3 (Task 6 review): fleet-only accounts read 100%% margin by design
+// (customer hardware, zero cost to the platform — PriceAccount's cost
+// formula has no fleet term at all), and a number that looks like a
+// modelling error gets an explanation somewhere on the page (dashboard-truth
+// rule, CLAUDE.md). The title= tooltip on the Margin header is invisible on
+// touch/keyboard, so both notes ALSO need a visible one-line legend under
+// each table — this asserts the tooltip AND the legend paragraph, on both
+// pages, not just "the text appears somewhere" (which the tooltip alone
+// would already satisfy and silently let the legend regress).
 func TestEconomicsPageFleetMarginLegend(t *testing.T) {
 	// A margin-column explanation only means anything once the accounts
 	// table itself renders (both pages hide the table entirely with zero
@@ -631,8 +635,12 @@ func TestEconomicsPageFleetMarginLegend(t *testing.T) {
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
 	}
-	if !strings.Contains(buf.String(), "customer-owned hardware") && !strings.Contains(buf.String(), "customer hardware") {
-		t.Fatalf("/fleet/economics missing a fleet-margin explanation (title= or legend):\n%s", buf.String())
+	html := buf.String()
+	if !strings.Contains(html, `title="Pooled rows`) {
+		t.Fatalf("/fleet/economics missing the Margin header's title= tooltip:\n%s", html)
+	}
+	if !strings.Contains(html, `<p class="small">Margin: pooled rows show an em-dash`) {
+		t.Fatalf("/fleet/economics missing the VISIBLE margin legend line (MINOR 3 — tooltips alone are invisible on touch/keyboard):\n%s", html)
 	}
 
 	rows := pageEconAccounts([]econAccountRow{{Account: fixtureAcct, Meters: map[string]float64{}, Econ: row}}, econAccountQuery{}, econAccountPageSize)
@@ -641,8 +649,12 @@ func TestEconomicsPageFleetMarginLegend(t *testing.T) {
 	if err := templates.ExecuteTemplate(&bufAcct, "economics_accounts", pAcct); err != nil {
 		t.Fatalf("render economics_accounts: %v", err)
 	}
-	if !strings.Contains(bufAcct.String(), "customer-owned hardware") && !strings.Contains(bufAcct.String(), "customer hardware") {
-		t.Fatalf("/fleet/economics/accounts missing a fleet-margin explanation (title= or legend):\n%s", bufAcct.String())
+	htmlAcct := bufAcct.String()
+	if !strings.Contains(htmlAcct, `title="Pooled rows`) {
+		t.Fatalf("/fleet/economics/accounts missing the Margin header's title= tooltip:\n%s", htmlAcct)
+	}
+	if !strings.Contains(htmlAcct, `<p class="small">Margin: pooled rows show an em-dash`) {
+		t.Fatalf("/fleet/economics/accounts missing the VISIBLE margin legend line (MINOR 3):\n%s", htmlAcct)
 	}
 }
 
@@ -782,5 +794,82 @@ func TestEconomicsAccountsPageTierChipAndForm(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
 		}
+	}
+}
+
+// TestEconomicsAccountsPageTierFormOnlyForConsoleRows is the fix-round
+// regression for IMPORTANT 2 (Task 6 review): a usage-only account — real
+// traffic (usage.EdgeRow.Account is read directly by sweepUsage,
+// economicspass.go, independent of any registry route) under a sqid that
+// never got a console account row (accounts table) — is absent from
+// EconomicsView.Tiers entirely (Store.AccountTiers only ever selects live
+// accounts-table rows). Its row must still render a plain "unassigned"
+// chip, but WITHOUT the per-row tier-set form: POSTing that form's account
+// sqid to /fleet/economics/tier can only ever fail with "No such account."
+// (handleEconomicsTierSave's AccountBySqid lookup). A REAL console row that
+// simply has no tier assigned yet (the explicit "" default — fixtureAcct
+// here, left untouched) is a different case entirely and must still get
+// the form: index can't tell the two apart, which is exactly why tierKnown
+// (server.go) exists.
+func TestEconomicsAccountsPageTierFormOnlyForConsoleRows(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+
+	// A usage-only account: edge traffic under a sqid with no accounts-table
+	// row at all. A DIFFERENT box than seedEconomicsGolden's "box1", so this
+	// writes its own EdgeDay object rather than colliding with the one
+	// seedEconomicsGolden already created (putStoreJSON is create-only).
+	const ghostAcct = "ghostacct"
+	date := usage.DayOf(time.Now())
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("boxghost", date), usage.EdgeDay{
+		V: 1, Box: "boxghost", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"ghost.example.com": {Account: ghostAcct, App: "ghostapp", Requests: 100, BytesOut: 1e6},
+		}},
+	})
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
+	}
+
+	// The usage-only ghost account's row: unassigned chip, no form.
+	rowStart := strings.Index(body, fmt.Sprintf(`data-account="%s"`, ghostAcct))
+	if rowStart < 0 {
+		t.Fatalf("/fleet/economics/accounts missing a row for the usage-only account %q in:\n%s", ghostAcct, body)
+	}
+	rowEnd := strings.Index(body[rowStart:], "</tr>")
+	if rowEnd < 0 {
+		t.Fatalf("unterminated row for %q in:\n%s", ghostAcct, body)
+	}
+	ghostRow := body[rowStart : rowStart+rowEnd]
+	if !strings.Contains(ghostRow, `class="chip chip-tier-unassigned"`) {
+		t.Fatalf("usage-only account %q row missing the unassigned chip:\n%s", ghostAcct, ghostRow)
+	}
+	if strings.Contains(ghostRow, "<form") {
+		t.Fatalf("usage-only account %q row must NOT render the tier-set form (no console row to set a tier on):\n%s", ghostAcct, ghostRow)
+	}
+
+	// A real console-row account with no tier assigned yet (fixtureAcct,
+	// untouched — the explicit "" default) still gets the form.
+	fixtureRowStart := strings.Index(body, fmt.Sprintf(`data-account="%s"`, fixtureAcct))
+	if fixtureRowStart < 0 {
+		t.Fatalf("/fleet/economics/accounts missing a row for %q in:\n%s", fixtureAcct, body)
+	}
+	fixtureRowEnd := strings.Index(body[fixtureRowStart:], "</tr>")
+	if fixtureRowEnd < 0 {
+		t.Fatalf("unterminated row for %q in:\n%s", fixtureAcct, body)
+	}
+	fixtureRow := body[fixtureRowStart : fixtureRowStart+fixtureRowEnd]
+	if !strings.Contains(fixtureRow, `class="chip chip-tier-unassigned"`) {
+		t.Fatalf("console-row account %q (untiered) row missing the unassigned chip:\n%s", fixtureAcct, fixtureRow)
+	}
+	if !strings.Contains(fixtureRow, "<form") || !strings.Contains(fixtureRow, "/fleet/economics/tier") {
+		t.Fatalf("console-row account %q (untiered) row must still render the tier-set form:\n%s", fixtureAcct, fixtureRow)
 	}
 }
