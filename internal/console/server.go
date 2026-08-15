@@ -751,6 +751,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
 	s.mux.HandleFunc("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
 	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
+	// The rent flow (Task 12): same gate shape, its own GET/POST pair beside
+	// BYO's — one implementation of the actual walk (boxes.go's
+	// provisionBoxes), two console routes plus the CLI API door.
+	s.mux.HandleFunc("GET /a/{sqid}/fleet/rent", s.handleFleetRentForm)
+	s.mux.HandleFunc("POST /a/{sqid}/fleet/rent", s.handleFleetRentSubmit)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
@@ -1080,6 +1085,21 @@ type page struct {
 	// never re-derivable from a later view of this same page.
 	RotatedLabel string
 	RotatedToken string
+
+	// /a/{sqid}/fleet/rent (accountfleet.go, Task 12): the priced catalog a
+	// member picks a box from, and their quota headroom — RentRemaining is
+	// pre-clamped to >=0 so the template never needs template-side
+	// arithmetic. RentFleet/RentRegion/RentInstanceType/RentCount echo the
+	// submitted form back ONLY on a refused POST's inline re-render, so a
+	// refusal never costs the member what they already typed.
+	RentRows         []rentRow
+	RentQuota        int
+	RentActive       int
+	RentRemaining    int
+	RentFleet        string
+	RentRegion       string
+	RentInstanceType string
+	RentCount        string
 }
 
 // IsOwner is the template's one permission question.
