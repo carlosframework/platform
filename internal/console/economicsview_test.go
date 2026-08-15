@@ -83,6 +83,15 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	putStoreJSON(t, fx.rel, economics.ScenarioKey("test"), sc)
 	putStoreJSON(t, fx.rel, economics.ActiveKey, economics.Active{Schema: 1, Name: "test"})
 
+	// Task 5 (tier-aware revenue): an untiered account is pool-tier by
+	// default and prices at RevenueUSD=0 — this test's revenue assertions
+	// need the fixture account tiered "hosted" to keep meaning under that
+	// rule. Sanctioned test-only change (economics-v2 plan, Task 5); no
+	// production behavior here.
+	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
+		t.Fatal(err)
+	}
+
 	view, err := fx.srv.LoadEconomics(ctx, "mtd")
 	if err != nil {
 		t.Fatal(err)
@@ -161,6 +170,152 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	// dropping the S3-storage line entirely).
 	if got, want := acctRow.CostUSD, wantStorage*sc.RateCard.StorageGBMonthUSD; got < want {
 		t.Fatalf("acctRow.CostUSD = %v, want >= %v (must include the storage line)", got, want)
+	}
+}
+
+// TestLoadEconomicsTierRevenueAndPool: tier-aware pricing (Task 5). A
+// hosted-tier account prices normally — economics.PriceAccount's own
+// RevenueUSD stands. A pool-tier account, even one with real cost AND fleet
+// meters merged into its meters map (interface (a)'s merge, proven via
+// view.Meters below), gets RevenueUSD=0/MarginFrac=0 and FreeTierPos
+// overridden to "pooled" in the VIEW layer — never economics.PriceAccount's
+// own "inside"/"partial"/"paying", which is exactly the trap the carried
+// ruling calls out: a fleet-only pool account has real (fleet) revenue by
+// PriceAccount's tier-unaware maths, so naively zeroing revenue and then
+// recomputing FreeTierPos off that zero would misreport it "inside" the
+// free tier rather than "pooled". PoolLedger sums the paying side's revenue
+// and the pool side's cost per economicsview.go's documented formula,
+// top-up prorated to the period via view's own PeriodDays/DaysInMonth.
+func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	date := usage.DayOf(time.Now())
+	cpu, mem := 0.5, 1e9
+	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {
+				"cpu":       {Avg: cpu, N: 60},
+				"mem_bytes": {Avg: mem, N: 60},
+			},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("box1", date), roll)
+
+	// A second, pool-tier account with no console app and no registered
+	// route of its own — CreateAccount alone is enough for it to land in
+	// s.store.Accounts() and therefore the pricing universe.
+	poolID := testAccountID()
+	poolAcct := "poolsqid"
+	if err := fx.st.CreateAccount(poolID, poolAcct, "Poolco", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edge usage for both accounts on the same box's edge day: fixtureAcct
+	// gets the golden test's revenue-bearing traffic, poolAcct gets its own
+	// smaller row — EdgeRow.Account is read directly by sweepUsage with no
+	// registry route required (economicspass.go's edge loop).
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
+		V: 1, Box: "box1", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"b.example.com": {Account: poolAcct, App: "poolapp", Requests: 1000, BytesOut: 1e9},
+		}},
+	})
+
+	// Fleet meters (Task 3) attributed to poolAcct — proves interface (a)'s
+	// merge reaches an account that never touched a platform route at all.
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "fx", Account: poolAcct, Bucket: "fx-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "fx", Label: "bx1", TokenHash: strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	putStoreJSON(t, fx.rel, "fleets/fx/"+metrics.DayKey("bx1", date), metrics.DayRollup{
+		V: 1, Box: "bx1", Date: date, Hours: map[string]metrics.HourAgg{
+			"09": {Host: map[string]metrics.Agg{"cpu": {N: 60}}},
+		},
+	})
+
+	sc := economics.DefaultScenario()
+	sc.Name = "test"
+	putStoreJSON(t, fx.rel, economics.ScenarioKey("test"), sc)
+	putStoreJSON(t, fx.rel, economics.ActiveKey, economics.Active{Schema: 1, Name: "test"})
+
+	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAccountTier(poolID, "pool"); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := fx.srv.LoadEconomics(ctx, "mtd")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hostedRow, poolRow *economics.AccountEconomics
+	for i := range view.Accounts {
+		switch view.Accounts[i].Account {
+		case fixtureAcct:
+			hostedRow = &view.Accounts[i]
+		case poolAcct:
+			poolRow = &view.Accounts[i]
+		}
+	}
+	if hostedRow == nil {
+		t.Fatalf("no AccountEconomics row for hosted %q in %+v", fixtureAcct, view.Accounts)
+	}
+	if poolRow == nil {
+		t.Fatalf("no AccountEconomics row for pool %q in %+v", poolAcct, view.Accounts)
+	}
+
+	if hostedRow.RevenueUSD <= 0 {
+		t.Fatalf("hostedRow.RevenueUSD = %v, want > 0", hostedRow.RevenueUSD)
+	}
+	if poolRow.RevenueUSD != 0 {
+		t.Fatalf("poolRow.RevenueUSD = %v, want 0 (pool tier)", poolRow.RevenueUSD)
+	}
+	if poolRow.MarginFrac != 0 {
+		t.Fatalf("poolRow.MarginFrac = %v, want 0 (pool tier)", poolRow.MarginFrac)
+	}
+	if poolRow.CostUSD <= 0 {
+		t.Fatalf("poolRow.CostUSD = %v, want > 0 (its cost stands)", poolRow.CostUSD)
+	}
+	if poolRow.FreeTierPos != "pooled" {
+		t.Fatalf("poolRow.FreeTierPos = %q, want %q", poolRow.FreeTierPos, "pooled")
+	}
+	if got := view.Meters[poolAcct][usage.MeterFleetBoxHoursServer]; got <= 0 {
+		t.Fatalf("Meters[%q][fleet_box_hours_server] = %v, want > 0 (fleet meters merged)", poolAcct, got)
+	}
+
+	if got, want := view.Pool.PayingRevenueUSD, hostedRow.RevenueUSD; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("Pool.PayingRevenueUSD = %v, want %v (only hosted/fleet/dedicated revenue)", got, want)
+	}
+	wantPoolUSD := sc.Pool.RevenueFrac*view.Pool.PayingRevenueUSD +
+		sc.Pool.TopupUSD*(float64(view.PeriodDays)/float64(view.DaysInMonth))
+	if math.Abs(view.Pool.PoolUSD-wantPoolUSD) > 1e-9 {
+		t.Fatalf("Pool.PoolUSD = %v, want %v", view.Pool.PoolUSD, wantPoolUSD)
+	}
+	if math.Abs(view.Pool.DrawUSD-poolRow.CostUSD) > 1e-9 {
+		t.Fatalf("Pool.DrawUSD = %v, want %v (sum of pool-tier CostUSD)", view.Pool.DrawUSD, poolRow.CostUSD)
+	}
+	wantHeadroom := view.Pool.PoolUSD - view.Pool.DrawUSD
+	if math.Abs(view.Pool.HeadroomUSD-wantHeadroom) > 1e-9 {
+		t.Fatalf("Pool.HeadroomUSD = %v, want %v (Pool - Draw)", view.Pool.HeadroomUSD, wantHeadroom)
+	}
+
+	if !strings.Contains(string(view.DataJSON), `"tiers"`) {
+		t.Fatalf("DataJSON missing %q: %s", "tiers", view.DataJSON)
 	}
 }
 

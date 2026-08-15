@@ -370,6 +370,17 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedEconomicsGolden(t, fx)
 
+	// Task 5 (tier-aware revenue): an untiered account is pool-tier by
+	// default and renders FreeTierPos "pooled", not a priced position —
+	// this test wants the fixture priced normally to assert a real
+	// "partial" chip, so it needs the fixture account tiered "hosted".
+	// Same sanctioned pattern as economicsview_test.go's
+	// TestLoadEconomicsGolden (economics-v2 plan, Task 5); no production
+	// behavior change.
+	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
+		t.Fatal(err)
+	}
+
 	c := signInPaul(t, fx)
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)

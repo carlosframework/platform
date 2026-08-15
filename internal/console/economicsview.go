@@ -69,6 +69,30 @@ type EconomicsView struct {
 	// view regardless of Period — only "mtd" ever renders it.
 	DaysInMonth int
 	DataJSON    template.JS // the embedded payload — see economicsPayload
+	// Tiers is every live account's fleet-pool tier, keyed by sqid (Store.
+	// AccountTiers, Task 4) — Task 6's econAccountRow reads it at render.
+	// An account absent from this map (usage with no console row at all,
+	// e.g. a fleet-only account whose owner never signed up) carries pool
+	// semantics, same as an account present with the explicit "" tier — see
+	// tierOf. Shared, read-only, like Scenario/Boxes/Bills — see
+	// copyEconomicsView's doc comment.
+	Tiers map[string]string
+	// Pool is this period's fleet-pool ledger (Task 5) — see PoolLedger.
+	Pool PoolLedger
+}
+
+// PoolLedger is one period's fleet-pool revenue-sharing standing: how much
+// the pool holds (a share of paying revenue plus a prorated monthly
+// top-up), how much pool-tier accounts have drawn against it in cost, and
+// the headroom between the two — which MAY be negative (the pool is
+// overdrawn this period) and must be rendered honestly, not clamped to
+// zero. See buildEconomicsView's doc comment for the exact formula; the
+// dashboard's inline knob JS (Task 6) recomputes this same ledger
+// client-side from DataJSON's "tiers"/"scenario"/"meters" rather than this
+// struct being marshalled itself — nothing here carries a json tag.
+type PoolLedger struct {
+	PoolUSD, DrawUSD, HeadroomUSD float64
+	PayingRevenueUSD              float64 // the revenue the frac applies to
 }
 
 // BoxEconomics is one box, priced under Scenario over the period.
@@ -107,6 +131,13 @@ type economicsPayload struct {
 	// additive key, the JS twin of the Go-side project() call's third
 	// argument.
 	DaysInMonth int `json:"daysInMonth"`
+	// Tiers mirrors EconomicsView.Tiers (Task 5) — additive key. The pool
+	// ledger itself is NOT part of this payload: "pool" scenario knobs
+	// already travel inside Scenario above, so the JS twin recomputes
+	// PoolLedger client-side from Tiers + Scenario.Pool + Meters the same
+	// way buildEconomicsView does (Task 6), rather than this struct
+	// shipping a second, potentially stale copy of the same numbers.
+	Tiers map[string]string `json:"tiers"`
 }
 
 // economicsCacheEntry is one period's cached sweep — the metricsCache
@@ -343,6 +374,42 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
 
+	// Fleet meters (Task 3's fleetMeters) fold into sweep.PerAccount exactly
+	// like statementsPass's own union merge (economicspass.go) — an account
+	// with ONLY fleet usage and no platform route still needs its meter
+	// keys before universe below is built from sweep.PerAccount's keys, or
+	// it would never get a priced row at all.
+	//
+	// Unlike statementsPass (a WRITE pass, which refuses the whole run on a
+	// fleetMeters error — see that function's doc comment), THIS is a READ
+	// path: a bad registry read or a bucket hiccup under a fleet prefix
+	// degrades to "no fleet meters this render" plus a visible Warning,
+	// never a failed dashboard — the same asymmetry loadRoutesForEconomics
+	// already draws for the registry itself. Called once per
+	// buildEconomicsView call, which is already the unit the 60s
+	// stale-while-revalidate cache (economicsCacheTTL) bounds — no separate
+	// throttling needed here.
+	if fleetMM, ferr := s.fleetMeters(sweepCtx, from, to); ferr != nil {
+		log.Printf("console: load economics: fleet meters unavailable: %v", ferr)
+		msg := fmt.Sprintf("fleet metering unavailable: %v", ferr)
+		if warning == "" {
+			warning = msg
+		} else {
+			warning += "; " + msg
+		}
+	} else {
+		for acct, mm := range fleetMM {
+			dst := sweep.PerAccount[acct]
+			if dst == nil {
+				dst = map[string]float64{}
+				sweep.PerAccount[acct] = dst
+			}
+			for meter, v := range mm {
+				dst[meter] += v
+			}
+		}
+	}
+
 	sc, scenarioWarning := s.loadActiveScenario(sweepCtx)
 
 	scenarioNames, err := s.listScenarioNames(sweepCtx)
@@ -355,6 +422,10 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// still gets a row" reasoning statementsPass documents (economicspass.go)
 	// applies to the dashboard just as much as to statements.
 	accounts, err := s.store.Accounts()
+	if err != nil {
+		return nil, fmt.Errorf("console: load economics: %w", err)
+	}
+	tiers, err := s.store.AccountTiers()
 	if err != nil {
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
@@ -392,7 +463,24 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 			mm = map[string]float64{}
 		}
 		meters[acct] = mm
-		accountRows = append(accountRows, economics.PriceAccount(sc, acct, mm, totalAllocated[acct]))
+		row := economics.PriceAccount(sc, acct, mm, totalAllocated[acct])
+		// Tier-aware revenue (Task 5): PriceAccount stays tier-unaware by
+		// design (see its own doc comment) — a pool/try/"" account's
+		// revenue is pooled, not individually priced, so this view
+		// overrides the priced row for those tiers AFTER PriceAccount runs.
+		// Its cost stands untouched. FreeTierPos is overridden too, not
+		// left at whatever PriceAccount computed: a fleet-only pool account
+		// can carry real (fleet) revenue under PriceAccount's tier-unaware
+		// maths, so naively zeroing revenue and recomputing "inside" off
+		// that zero would misreport it as sitting inside the free tier
+		// rather than pooled — the carried ruling this override exists to
+		// satisfy.
+		if isPoolTier(tierOf(tiers, acct)) {
+			row.RevenueUSD = 0
+			row.MarginFrac = 0
+			row.FreeTierPos = "pooled"
+		}
+		accountRows = append(accountRows, row)
 	}
 	// CostUSD desc, Account asc on ties — a stable tie-break so the
 	// zero-cost tail (every account with no usage this period, all tied at
@@ -403,6 +491,36 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		}
 		return accountRows[i].Account < accountRows[j].Account
 	})
+
+	// PoolLedger (Task 5): PayingRevenueUSD sums the revenue of every
+	// account priced normally (hosted/fleet/dedicated — i.e. everything
+	// NOT pool-tier, since accountRows already carries the RevenueUSD=0
+	// override above for pool/try/"" accounts, summing them contributes
+	// nothing extra either way); DrawUSD sums the COST of every pool-tier
+	// account, which is real spend the pool must cover since those
+	// accounts carry no individual revenue of their own. TopupUSD is a
+	// flat MONTHLY figure, prorated to this period exactly like the
+	// dashboard's own MTD-vs-full-month projection denominator
+	// (EconomicsView.DaysInMonth's doc comment): PeriodDays/DaysInMonth,
+	// so a partial "mtd" window doesn't claim a whole month's top-up.
+	// Headroom is Pool-Draw and MAY be negative — rendered honestly, never
+	// clamped (brief).
+	var payingRevenue, poolDraw float64
+	for _, row := range accountRows {
+		if isPoolTier(tierOf(tiers, row.Account)) {
+			poolDraw += row.CostUSD
+		} else {
+			payingRevenue += row.RevenueUSD
+		}
+	}
+	poolUSD := sc.Pool.RevenueFrac*payingRevenue +
+		sc.Pool.TopupUSD*(float64(sweep.PeriodDays)/float64(daysInMonth))
+	pool := PoolLedger{
+		PoolUSD:          poolUSD,
+		DrawUSD:          poolDraw,
+		HeadroomUSD:      poolUSD - poolDraw,
+		PayingRevenueUSD: payingRevenue,
+	}
 
 	// Revenue attribution to boxes: for each account, boxShare =
 	// allocated[box][acct] / totalAllocated[acct] (0 when the total is 0),
@@ -449,6 +567,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		CoveredDays: sweep.CoveredDays,
 		PeriodDays:  sweep.PeriodDays,
 		DaysInMonth: daysInMonth,
+		Tiers:       tiers,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -470,7 +589,33 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		PeriodDays:      sweep.PeriodDays,
 		DaysInMonth:     daysInMonth,
 		DataJSON:        template.JS(raw),
+		Tiers:           tiers,
+		Pool:            pool,
 	}, nil
+}
+
+// tierOf returns acct's fleet-pool tier from tiers — "" (pool semantics,
+// same as the explicit "pool" tier — see isPoolTier) both when acct is
+// simply absent from tiers (usage with no matching console account row,
+// e.g. a fleet-only account) and when it's present with the explicit ""
+// tier (a live account never yet placed). A plain map index already
+// returns the zero value for a missing key, so this exists purely to give
+// that lookup one named call site, per the brief.
+func tierOf(tiers map[string]string, acct string) string {
+	return tiers[acct]
+}
+
+// isPoolTier reports whether tier draws from the shared fleet-pool rather
+// than being individually priced — the "", "try" and "pool" tiers (Task 4's
+// validAccountTiers minus the three that price normally: hosted, fleet,
+// dedicated).
+func isPoolTier(tier string) bool {
+	switch tier {
+	case "", "try", "pool":
+		return true
+	default:
+		return false
+	}
 }
 
 // loadRoutesForEconomics resolves the routes sweepUsage needs to attribute

@@ -67,11 +67,19 @@ func AllocateBox(rc RateCard, al Allocation, b BoxLoad) (perAccount map[string]f
 
 // AccountEconomics is one account priced under one scenario.
 type AccountEconomics struct {
-	Account     string
-	CostUSD     float64
-	RevenueUSD  float64
-	MarginFrac  float64 // (revenue-cost)/revenue, 0 when revenue is 0
-	FreeTierPos string  // "inside" | "partial" | "paying"
+	Account    string
+	CostUSD    float64
+	RevenueUSD float64
+	MarginFrac float64 // (revenue-cost)/revenue, 0 when revenue is 0
+	// FreeTierPos is "inside" | "partial" | "paying" as computed by this
+	// function — plus a fourth word, "pooled", that PriceAccount itself
+	// never produces: economics-v2's fleet-pool tiers (try/pool/"") draw
+	// from a shared pool rather than being individually priced, so the
+	// console view layer (buildEconomicsView, internal/console/
+	// economicsview.go) overrides FreeTierPos to "pooled" for those tiers
+	// AFTER calling PriceAccount, rather than this function knowing about
+	// tiers at all — PriceAccount stays tier-unaware by design (Task 5).
+	FreeTierPos string
 }
 
 func billable(meters map[string]float64, meter string, allowance float64) float64 {
