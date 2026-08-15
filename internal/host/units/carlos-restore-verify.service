@@ -23,4 +23,13 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
-MemoryMax=256M
+# PrivateTmp=yes makes this unit's /tmp a tmpfs, so every byte the drill
+# restores is charged to THIS cgroup against the limit below — the restored
+# files are the memory. carlos-tito-ie, 2026-08-15: 54 databases totalling
+# 247M were OOM-killed at a "256.2M memory peak" after ~40 clean restores,
+# because copies accumulated. RestoreVerify now deletes each copy once it is
+# checked, so the peak is the LARGEST SINGLE database rather than their sum;
+# 512M leaves room for a database several times bigger than today's largest
+# (149M) plus litestream's own working set. Raise it if a single tenant
+# database ever approaches this, and see ops.RestoreVerify for the rest.
+MemoryMax=512M

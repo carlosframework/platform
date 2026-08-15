@@ -43,4 +43,8 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
-MemoryMax=256M
+# Same tmpfs-is-memory arithmetic as carlos-restore-verify.service (read its
+# note): PrivateTmp charges every restored byte to this cgroup. This drill is
+# one-at-a-time by construction — lease.VerifyReplica deletes each throwaway
+# copy in a defer — so the peak is one database, and the same 512M applies.
+MemoryMax=512M

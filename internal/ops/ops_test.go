@@ -337,3 +337,53 @@ func TestSnapshotPolicySupported(t *testing.T) {
 		}
 	}
 }
+
+// The drill must hold ONE restored database at a time, not all of them.
+//
+// This is not tidiness. carlos-restore-verify.service runs PrivateTmp=yes, so
+// its temp dir is a tmpfs whose pages are charged to the unit's own cgroup —
+// accumulating every restored copy there spends MemoryMax on files. Measured
+// on carlos-tito-ie 2026-08-15: 54 databases totalling 247M against
+// MemoryMax=256M, killed by the OOM killer at "256.2M memory peak" after ~40
+// clean restores. Deleting each copy once it has been checked bounds the peak
+// at the LARGEST SINGLE database instead of their sum.
+func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
+	dbs := []string{"/data/a.db", "/data/b.db", "/data/c.db"}
+	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig(dbs, "b", "p", "eu-west-1")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	maxSeen := 0
+	prev := restoreAndCheckFn
+	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
+		// Stand in for a restore: leave a file behind, like the real one does.
+		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), []byte("restored"), 0o600); err != nil {
+			return err
+		}
+		ents, err := os.ReadDir(tmpDir)
+		if err != nil {
+			return err
+		}
+		if len(ents) > maxSeen {
+			maxSeen = len(ents)
+		}
+		return nil
+	}
+	t.Cleanup(func() { restoreAndCheckFn = prev })
+
+	if err := RestoreVerify("litestream", cfgPath, tmp); err != nil {
+		t.Fatalf("RestoreVerify: %v", err)
+	}
+	if maxSeen > 1 {
+		t.Fatalf("as many as %d restored copies were held at once — the drill spends MemoryMax on tmpfs files", maxSeen)
+	}
+	left, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("RestoreVerify left %d file(s) behind", len(left))
+	}
+}

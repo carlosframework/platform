@@ -264,9 +264,23 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 	return dbs, nil
 }
 
+// restoreAndCheckFn is the per-database restore behind a package var, so the
+// one-at-a-time property below is testable without S3 or a litestream binary.
+var restoreAndCheckFn = restoreAndCheck
+
 // RestoreVerify restores every database in the generated config from S3 into
 // tmpDir and proves each opens clean. Returns an error on any failure so the
 // caller (a oneshot unit) can exit non-zero where the fleet sweeps see it.
+//
+// Exactly ONE restored copy exists at a time: each is deleted as soon as it
+// has been checked. This is a memory constraint, not housekeeping —
+// carlos-restore-verify.service runs PrivateTmp=yes, so tmpDir is a tmpfs and
+// every byte written there is charged to the unit's own cgroup against
+// MemoryMax. Keeping all of them meant the drill's peak was the SUM of the
+// fleet's databases: measured on carlos-tito-ie 2026-08-15, 54 databases
+// totalling 247M under MemoryMax=256M, OOM-killed at a "256.2M memory peak"
+// after ~40 clean restores — a drill that grew its own failure as the fleet
+// grew. The peak is now the largest single database.
 func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -279,16 +293,22 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 
 	failures := 0
 	for _, db := range dbs {
-		if err := restoreAndCheck(litestreamBin, cfgPath, db, tmpDir); err != nil {
+		// Sweep this database's copy however the check ends — a failure must
+		// not leave the wreckage behind for the next restore to be charged for.
+		out := filepath.Join(tmpDir, filepath.Base(db))
+		err := restoreAndCheckFn(litestreamBin, cfgPath, db, tmpDir)
+		if err != nil {
+			removeRestored(out)
 			// One retry after a pause: a database created moments ago may not
 			// have finished its first replication pass yet.
 			time.Sleep(retryDelay)
-			err = restoreAndCheck(litestreamBin, cfgPath, db, tmpDir)
-			if err != nil {
-				failures++
-				fmt.Printf("FAIL  %s: %v\n", db, err)
-				continue
-			}
+			err = restoreAndCheckFn(litestreamBin, cfgPath, db, tmpDir)
+		}
+		removeRestored(out) // every path, success included
+		if err != nil {
+			failures++
+			fmt.Printf("FAIL  %s: %v\n", db, err)
+			continue
 		}
 		fmt.Printf("ok    %s\n", db)
 	}
@@ -297,6 +317,16 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 	}
 	fmt.Printf("restore-verify: all %d replicas restore clean\n", len(dbs))
 	return nil
+}
+
+// removeRestored deletes one restored copy and the sidecars an open may have
+// attached beside it (CheckRestoredDB's read-only DSN does not stop the driver
+// creating a -wal). Errors are dropped: this is reclamation, and a file that
+// is already gone is the outcome wanted.
+func removeRestored(path string) {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		_ = os.Remove(p)
+	}
 }
 
 // restoreAndCheck pulls one database back from its replica and runs the same
