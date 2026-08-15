@@ -645,6 +645,53 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 	return nil
 }
 
+// accrueBoxHours folds each rented box's month-to-date existence into the
+// box_hours meter of its owning account. It mirrors app_months (the other
+// whole-month-shaped meter statementsPass writes): the value is the
+// MONTH-TO-DATE TOTAL, recomputed from the box records every pass and folded
+// into the fresh meters map — never a delta added onto whatever was stored.
+// UpsertStatement replaces the whole statement, so a re-run recomputes the
+// same total and cannot double-count (the idempotence property
+// TestStatementsPassAccruesBoxHours pins).
+//
+// Every RentedBox row is a platform-managed box — CreateRentedBox is reached
+// only by the managed-provision walk (boxes.go), never for a BYO fleet — so
+// there is no Managed/BYO discriminator here. That split matters only for the
+// dashboard COST model (buildEconomicsView), where the bucket sweep discovers
+// fleet boxes the platform does NOT own and must not price at its own rate.
+func accrueBoxHours(meters map[string]map[string]float64, boxes []RentedBox, from, to time.Time) {
+	for _, b := range boxes {
+		h := boxHoursInWindow(b, from, to)
+		if h <= 0 {
+			continue
+		}
+		mm := meters[b.Account]
+		if mm == nil {
+			mm = map[string]float64{}
+			meters[b.Account] = mm
+		}
+		mm[usage.MeterBoxHours] += h
+	}
+}
+
+// boxHoursInWindow is a box's existence within [from, to] in hours:
+// min(to, TerminatedAt) - max(from, ProvisionedAt), clamped to zero for a box
+// provisioned after the window or terminated before it.
+func boxHoursInWindow(b RentedBox, from, to time.Time) float64 {
+	start := b.ProvisionedAt
+	if from.After(start) {
+		start = from
+	}
+	end := to
+	if b.TerminatedAt != nil && b.TerminatedAt.Before(end) {
+		end = *b.TerminatedAt
+	}
+	if d := end.Sub(start); d > 0 {
+		return d.Hours()
+	}
+	return 0
+}
+
 // statementsPass folds the month's metrics, edge and storage days (plus
 // census, for app_months) into one usage.Statement per account, create-or-
 // replace via usage.UpsertStatement — safe to run repeatedly as new days'
@@ -682,6 +729,14 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	if err := s.foldStorageAndCensus(ctx, monthStart, nowUTC, meters); err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
+	// box_hours: month-to-date existence per rented box, folded into its
+	// owning account's meters (accrueBoxHours) so the union below picks the
+	// account up even if it has no other usage this month.
+	boxes, err := s.store.ListRentedBoxes("")
+	if err != nil {
+		return fmt.Errorf("console: statements pass: list rented boxes: %w", err)
+	}
+	accrueBoxHours(meters, boxes, monthStart, nowUTC)
 	coveredDays := sweep.CoveredDays
 
 	// Every account gets a statement this pass, even one with zero usage —

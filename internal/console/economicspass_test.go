@@ -346,6 +346,69 @@ func TestStatementsPassGolden(t *testing.T) {
 	}
 }
 
+// TestStatementsPassAccruesBoxHours: a rented box provisioned mid-month
+// accrues min(now, TerminatedAt) - max(monthStart, ProvisionedAt) in hours
+// onto its owning account's box_hours statement line — the whole-month-shaped
+// meter's month-to-date total, priced (by consumers) at the box's own captured
+// rate, never here. Re-running the pass recomputes the same total and must not
+// double-count (UpsertStatement replaces the whole statement). A box
+// provisioned after the window contributes nothing.
+func TestStatementsPassAccruesBoxHours(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+
+	// Live box provisioned mid-month (Aug 10 06:00). Accrues from provision to
+	// now: start = max(monthStart, prov) = prov (after the month start).
+	prov := time.Date(2026, 8, 10, 6, 0, 0, 0, time.UTC)
+	if err := fx.st.CreateRentedBox(RentedBox{
+		Account: fixtureAcct, Fleet: "myfleet", Label: "box-a", Provider: "aws",
+		Region: "eu-west-1", InstanceType: "t4g.small", CloudID: "i-aaa",
+		HourlyUSD: 0.0184, ProvisionedAt: prov,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A box provisioned AFTER now — must contribute nothing (clamped to zero).
+	future := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
+	if err := fx.st.CreateRentedBox(RentedBox{
+		Account: fixtureAcct, Fleet: "myfleet", Label: "box-future", Provider: "aws",
+		Region: "eu-west-1", InstanceType: "t4g.small", CloudID: "i-fff",
+		HourlyUSD: 0.0184, ProvisionedAt: future,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	readBoxHours := func() float64 {
+		t.Helper()
+		raw, _, err := fx.rel.Get(ctx, usage.StatementKey(fixtureAcct, "2026-08"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st usage.Statement
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Meters[usage.MeterBoxHours]
+	}
+
+	want := now.Sub(prov).Hours() // only the live mid-month box counts
+	if got := readBoxHours(); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("box_hours = %v, want %v (mid-month provision to now; future box excluded)", got, want)
+	}
+
+	// Idempotence: a second pass at the SAME now recomputes the same total,
+	// never a doubled one — the statement stores the MTD value, not a delta add.
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := readBoxHours(); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("box_hours after a second pass = %v, want %v (re-run must not double-count)", got, want)
+	}
+}
+
 // TestSweepUsageDiscoversFleetPrefixedBoxes: a fleet box publishes under
 // fleets/<name>/… (CARLOS_STATUS_PREFIX) — the same metrics/boxes and
 // usage/edge day-rollup object shapes as a root-level box, just prefixed —
