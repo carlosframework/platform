@@ -75,6 +75,43 @@ func TestMemProvisionerDescribeBoxLifecycle(t *testing.T) {
 	}
 }
 
+// TestMemProvisionerEnsureBoxRelaunchesAfterTerminate pins the relaunch
+// contract: a terminated instance does not count as carrying the
+// (fleet, label) tags, so EnsureBox after TerminateBox launches a fresh
+// instance with a new id, while the old id keeps answering "terminated"
+// (matching EC2, where dead ids remain describable for a while).
+func TestMemProvisionerEnsureBoxRelaunchesAfterTerminate(t *testing.T) {
+	ctx := context.Background()
+	p := NewMemProvisioner()
+	req := BoxRequest{Fleet: "f1", Label: "web-1", UserData: "first"}
+
+	id1, err := p.EnsureBox(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.TerminateBox(ctx, id1); err != nil {
+		t.Fatal(err)
+	}
+
+	req2 := BoxRequest{Fleet: "f1", Label: "web-1", UserData: "second"}
+	id2, err := p.EnsureBox(ctx, req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id2 == id1 {
+		t.Fatalf("EnsureBox after TerminateBox reused the dead id %q", id1)
+	}
+	if state, err := p.DescribeBox(ctx, id2); err != nil || state != "running" {
+		t.Fatalf("new box: %q %v", state, err)
+	}
+	if state, err := p.DescribeBox(ctx, id1); err != nil || state != "terminated" {
+		t.Fatalf("old id should still describe as terminated: %q %v", state, err)
+	}
+	if box := p.Boxes["f1/web-1"]; box.CloudID != id2 || box.UserData != "second" {
+		t.Fatalf("Boxes entry not repointed at the replacement: %+v", box)
+	}
+}
+
 // TestMemProvisionerUserDataRecorded pins the fake's recorded state for
 // Task 10's walk test: it must be able to assert on the cloud-init body a
 // walk handed to EnsureBox, keyed by the same (fleet, label) identity.

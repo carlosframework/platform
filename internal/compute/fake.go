@@ -79,9 +79,13 @@ func (p *MemProvisioner) EnsureBox(ctx context.Context, req BoxRequest) (string,
 		return "", err
 	}
 	key := req.Fleet + "/" + req.Label
-	if b, ok := p.Boxes[key]; ok {
+	if b, ok := p.Boxes[key]; ok && b.State != "terminated" {
 		return b.CloudID, nil
 	}
+	// A terminated instance does not count as carrying the tags: mint a
+	// replacement. The old record stays reachable through byID (matching
+	// EC2, where dead ids remain describable for a while) but Boxes now
+	// points at the new one.
 	p.nextID++
 	b := &MemBox{
 		CloudID:  fmt.Sprintf("i-fake-%d", p.nextID),

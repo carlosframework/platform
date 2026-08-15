@@ -12,7 +12,9 @@ type Provisioner interface {
 	// profile scoped to exactly bucketARN, and answers the profile name.
 	EnsureProfile(ctx context.Context, fleet, bucketARN string) (profile string, err error)
 	// EnsureBox launches the instance if no live instance carries the
-	// (fleet, label) tags, and answers its cloud id either way.
+	// (fleet, label) tags, and answers its cloud id either way. A
+	// terminated instance does not count as carrying the tags: EnsureBox
+	// after TerminateBox launches a replacement with a new id.
 	EnsureBox(ctx context.Context, req BoxRequest) (cloudID string, err error)
 	// DescribeBox answers lifecycle state ("pending"|"running"|
 	// "terminated"|"absent") for a cloud id.
