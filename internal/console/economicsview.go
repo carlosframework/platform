@@ -333,9 +333,9 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// comment for why this must be the full month, not PeriodDays.
 	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
-	routes, warning := s.loadRoutesForEconomics(sweepCtx)
+	routes, reg, warning := s.loadRoutesForEconomics(sweepCtx)
 
-	sweep, err := s.sweepUsage(sweepCtx, from, to, routes)
+	sweep, err := s.sweepUsage(sweepCtx, from, to, routes, reg)
 	if err != nil {
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
@@ -485,16 +485,21 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 // unit), and the dashboard still renders with a visible warning rather than
 // a blank 500 — precedent: commit 0958fa3, instances health degrading on a
 // console with no registry rather than failing the page.
-func (s *Server) loadRoutesForEconomics(ctx context.Context) (routes []registry.Route, warning string) {
+//
+// The same reg is also returned for sweepUsage's fleet-account lookups
+// (boxRef.account, economicspass.go) — a second open would just re-read the
+// same file for no reason, and reg degrades exactly like routes: nil on
+// failure, sweepScopes falls every fleet's usage to release.OpsAccount.
+func (s *Server) loadRoutesForEconomics(ctx context.Context) (routes []registry.Route, reg *registry.Registry, warning string) {
 	reg, err := s.openPassRegistry()
 	if err != nil {
-		return nil, fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", err)
+		return nil, nil, fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", err)
 	}
 	routes, err = reg.List()
 	if err != nil {
-		return nil, fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", err)
+		return nil, nil, fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", err)
 	}
-	return routes, ""
+	return routes, reg, ""
 }
 
 // loadActiveScenario resolves economics.ActiveKey -> named scenario ->

@@ -227,12 +227,18 @@ type usageSweep struct {
 	PerAccount map[string]map[string]float64 // account -> meter -> value
 	PerBox     map[string]economics.BoxLoad  // box -> period load (Hours, per-account CPU/mem)
 	BoxDays    map[string]int                // box -> days with any metrics rollup
-	// CoveredDays counts UTC days in [from, to] with at least one source
-	// object — a metrics day rollup on any box, an edge day on any box, or
-	// the day's storage sweep (checked here for validity only, never
-	// accumulated — see below) — out of PeriodDays. A day with none of
-	// those contributes nothing, uncovered, never a zero standing in for
-	// missing data (package usage's "modelling, not invoice" posture).
+	// CoveredDays counts UTC days in [from, to] with at least one PLATFORM
+	// (root-scoped) source object — a metrics day rollup on a root-level
+	// box, an edge day on a root-level box, or the day's storage sweep
+	// (checked here for validity only, never accumulated — see below) — out
+	// of PeriodDays. A day with none of those contributes nothing, uncovered,
+	// never a zero standing in for missing data (package usage's "modelling,
+	// not invoice" posture). A fleet-scoped box's day rollup still feeds
+	// PerAccount/PerBox/BoxDays/EgressMetered below, exactly like a
+	// root-level box's — it just never flips a day covered on its own: a
+	// fleet's deployment cadence has nothing to do with whether THIS
+	// platform's own telemetry landed, and letting it count would change
+	// what CoveredDays has always meant to every existing statement.
 	CoveredDays, PeriodDays int
 	// EgressMetered marks every box that has EVER written a usage/edge day
 	// (discovered via ListDirs on usage.EdgeBoxesPrefix, independent of
@@ -281,6 +287,13 @@ type usageSweep struct {
 // instead of one box's local file, does this stop being inert on anything
 // but a single-box deployment.
 //
+// A fleet-scoped box is the one case that does NOT wait on that structural
+// fix: unlike a second platform box, a fleet is owned by exactly one
+// account already on record (registry.Fleet.Account), so sweepScopes
+// resolves it directly and the metrics loop below attributes every unit
+// sampled on that box to it, bypassing unitOwner (and this registry's route
+// list, which was never going to contain the fleet box's routes) entirely.
+//
 // boxRef names one box's telemetry inside a scope (the platform root or one
 // fleet's namespace under fleets/<name>/, per CARLOS_STATUS_PREFIX): label
 // is the bare box name as published, the argument metrics.DayKey and
@@ -289,19 +302,28 @@ type usageSweep struct {
 // the actual object; display is the PerBox/EgressMetered/BoxDays key —
 // label unchanged at the root, "<fleet>/<label>" under a fleet, so a fleet
 // box can never collide with a root-level box of the same label (that key
-// also feeds RateCard.Boxes lookups and the dashboard).
+// also feeds RateCard.Boxes lookups and the dashboard); account is the
+// fleet's owning account (empty at the root, where unitOwner decides
+// per-unit instead) — release.OpsAccount when the fleet's registry row is
+// missing or unreadable, fail-visible rather than fail-wrong.
 type boxRef struct {
-	display, label, root string
+	display, label, root, account string
 }
 
 // sweepScopes returns the platform root plus one scope per fleet discovered
-// under fleets/ — s.cfg.Releases.ListDirs(ctx, "fleets/") errors are
-// swallowed here (a store with nothing under fleets/ yet is the common
-// case, not a failure) and a fleet whose OWN metrics/edge listing fails
-// logs and drops just that fleet, mirroring provision.Reconcile's removal-
-// phase idiom (reconcile.go): a transient read failure on one fleet must
-// never blank out telemetry for every other box.
-func (s *Server) sweepScopes(ctx context.Context) (metricsBoxes, edgeBoxes []boxRef, err error) {
+// under fleets/. A failure listing fleets/ ITSELF is logged and treated as
+// "no fleets" rather than failing the whole sweep — both Store
+// implementations answer (nil, nil) for a prefix with nothing under it
+// (DirStore: os.ReadDir's fs.ErrNotExist; S3Store: an empty page, no
+// CommonPrefixes), so an error here is always a genuine bucket failure, not
+// the ordinary "no fleets provisioned yet" case. A fleet whose OWN
+// metrics/edge listing fails logs and drops just that fleet, mirroring
+// provision.Reconcile's removal-phase idiom (reconcile.go): a transient
+// read failure on one fleet must never blank out telemetry for every other
+// box. reg resolves each fleet's owning account (registry.Fleet.Account);
+// nil is legal (mirrors sweepUsage's own routes parameter) and, like a
+// missing/unreadable fleet row, falls to release.OpsAccount.
+func (s *Server) sweepScopes(ctx context.Context, reg *registry.Registry) (metricsBoxes, edgeBoxes []boxRef, err error) {
 	rootMetrics, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
 	if err != nil {
 		return nil, nil, fmt.Errorf("console: sweep usage: %w", err)
@@ -319,7 +341,11 @@ func (s *Server) sweepScopes(ctx context.Context) (metricsBoxes, edgeBoxes []box
 		edgeBoxes = append(edgeBoxes, boxRef{display: label, label: label})
 	}
 
-	fleetDirs, _ := s.cfg.Releases.ListDirs(ctx, "fleets/")
+	fleetDirs, ferr := s.cfg.Releases.ListDirs(ctx, "fleets/")
+	if ferr != nil {
+		log.Printf("console: sweep usage: list fleets/: %v", ferr)
+		fleetDirs = nil
+	}
 	for _, fd := range fleetDirs {
 		fleet := strings.TrimSuffix(strings.TrimPrefix(fd, "fleets/"), "/")
 		fMetricsPrefix := fd + metricsBoxesPrefix
@@ -329,25 +355,49 @@ func (s *Server) sweepScopes(ctx context.Context) (metricsBoxes, edgeBoxes []box
 			log.Printf("console: sweep usage: fleet %s: list metrics boxes: %v", fleet, ferr)
 			continue
 		}
+		// A failure here drops fMetrics too — this fleet's already-listed
+		// metrics boxes are discarded along with its edge boxes, not kept
+		// half-scoped. Acceptable: the pass runs hourly, so a transient
+		// listing failure self-heals on the next tick rather than needing
+		// partial-scope bookkeeping here.
 		fEdge, ferr := s.cfg.Releases.ListDirs(ctx, fEdgePrefix)
 		if ferr != nil {
 			log.Printf("console: sweep usage: fleet %s: list edge boxes: %v", fleet, ferr)
 			continue
 		}
+
+		account := release.OpsAccount
+		if reg == nil {
+			log.Printf("console: sweep usage: fleet %s: no registry available; attributing its usage to %s", fleet, release.OpsAccount)
+		} else if f, gerr := reg.GetFleet(fleet); gerr != nil {
+			log.Printf("console: sweep usage: fleet %s: get fleet: %v; attributing its usage to %s", fleet, gerr, release.OpsAccount)
+		} else if f == nil {
+			log.Printf("console: sweep usage: fleet %s: no such fleet in the registry; attributing its usage to %s", fleet, release.OpsAccount)
+		} else if f.Account != "" {
+			account = f.Account
+		}
+
 		for _, p := range fMetrics {
 			label := strings.TrimSuffix(strings.TrimPrefix(p, fMetricsPrefix), "/")
-			metricsBoxes = append(metricsBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd})
+			metricsBoxes = append(metricsBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd, account: account})
 		}
 		for _, p := range fEdge {
 			label := strings.TrimSuffix(strings.TrimPrefix(p, fEdgePrefix), "/")
-			edgeBoxes = append(edgeBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd})
+			edgeBoxes = append(edgeBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd, account: account})
 		}
 	}
 	return metricsBoxes, edgeBoxes, nil
 }
 
-func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route) (*usageSweep, error) {
-	metricsBoxes, edgeBoxes, err := s.sweepScopes(ctx)
+// reg resolves a fleet-scoped box's owning account (registry.Fleet.Account)
+// for direct attribution — see boxRef's doc comment. It is independent of
+// routes (unitOwner's own argument, root-scope only) for the same reason
+// routes is caller-resolved: the two callers need opposite failure
+// behaviour on a missing/unmounted registry, so reg, like routes, may be
+// nil — sweepScopes degrades every fleet's account to release.OpsAccount
+// rather than erroring.
+func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route, reg *registry.Registry) (*usageSweep, error) {
+	metricsBoxes, edgeBoxes, err := s.sweepScopes(ctx, reg)
 	if err != nil {
 		return nil, err
 	}
@@ -399,13 +449,23 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 				log.Printf("console: sweep usage: parse %s: %v", key, jerr)
 				continue
 			}
-			covered = true
+			if b.root == "" {
+				covered = true // platform telemetry only — see CoveredDays's doc comment
+			}
 			sweep.BoxDays[box]++
 			bl := boxLoad(box)
 			bl.Hours += float64(len(roll.Hours))
 			for _, hour := range roll.Hours {
 				for unit, um := range hour.Units {
-					acct, _, _ := unitOwner(routes, unit)
+					// A fleet-scoped box's units are attributed to its
+					// fleet's owning account directly (boxRef.account,
+					// resolved in sweepScopes) — unitOwner matches against
+					// THIS console's own local registry, which never has
+					// routes for a box that isn't this box.
+					acct := b.account
+					if b.root == "" {
+						acct, _, _ = unitOwner(routes, unit)
+					}
 					mm := touch(acct)
 					var instN int
 					var cpuCoreHours, memGBHours float64
@@ -442,7 +502,9 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 				log.Printf("console: sweep usage: parse %s: %v", key, jerr)
 				continue
 			}
-			covered = true
+			if b.root == "" {
+				covered = true // platform telemetry only — see CoveredDays's doc comment
+			}
 			for _, rows := range ed.Hours {
 				for _, row := range rows {
 					acct := row.Account
@@ -596,7 +658,7 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	month := usage.MonthOf(nowUTC)
 	monthStart := time.Date(y, mo, 1, 0, 0, 0, 0, time.UTC)
 
-	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, routes)
+	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, routes, reg)
 	if err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}

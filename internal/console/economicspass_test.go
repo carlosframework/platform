@@ -352,15 +352,20 @@ func TestStatementsPassGolden(t *testing.T) {
 // and sweepUsage must find it under a key namespaced "<fleet>/<label>", not
 // the bare label, so it can never collide with a root-level box of the same
 // name (that key feeds RateCard.Boxes lookups and the dashboard). Reuses
-// TestStatementsPassGolden's golden day-rollup bytes (same cpu/mem avgs, one
-// hour bucket) rather than inventing a second shape.
+// TestStatementsPassGolden's golden day-rollup bytes for the fleet box's
+// shape (same cpu/mem avgs, one hour bucket) rather than inventing a second
+// shape, and additionally seeds a ROOT-level box under the SAME bare label
+// "pi-1" with a DIFFERENT hour count (two buckets, not one) — proving the
+// two are tracked as genuinely distinct entries, not that one is merely
+// absent (a vacuous "no collision" check would still pass with nothing
+// seeded at the root at all).
 func TestSweepUsageDiscoversFleetPrefixedBoxes(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	date := "2026-08-10"
 
 	cpu, mem := 0.5, 1e9
-	roll := metrics.DayRollup{V: 1, Box: "pi-1", Date: date, Hours: map[string]metrics.HourAgg{
+	fleetRoll := metrics.DayRollup{V: 1, Box: "pi-1", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
 			"carlos-app@a.example.com.service": {
 				"cpu":       {Avg: cpu, N: 60},
@@ -371,7 +376,7 @@ func TestSweepUsageDiscoversFleetPrefixedBoxes(t *testing.T) {
 	// fleets/pi/metrics/boxes/pi-1/days/2026-08-10.json — a fleet's day
 	// rollup is the platform's own metrics.DayKey shape, just prefixed by
 	// its fleet's namespace.
-	putStoreJSON(t, fx.rel, "fleets/pi/"+metrics.DayKey("pi-1", date), roll)
+	putStoreJSON(t, fx.rel, "fleets/pi/"+metrics.DayKey("pi-1", date), fleetRoll)
 	// fleets/pi/usage/edge/pi-1/days/2026-08-10.json
 	putStoreJSON(t, fx.rel, "fleets/pi/"+usage.EdgeDayKey("pi-1", date), usage.EdgeDay{
 		V: 1, Box: "pi-1", Date: date,
@@ -380,28 +385,200 @@ func TestSweepUsageDiscoversFleetPrefixedBoxes(t *testing.T) {
 		}},
 	})
 
+	// A ROOT-level box sharing the bare label "pi-1", two hour buckets this
+	// time — its own distinct data, not a stand-in for "absent".
+	rootRoll := metrics.DayRollup{V: 1, Box: "pi-1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@b.example.com.service": {"cpu": {Avg: cpu, N: 60}},
+		}},
+		"10": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@b.example.com.service": {"cpu": {Avg: cpu, N: 60}},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("pi-1", date), rootRoll)
+
 	from := time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC)
 	to := from
-	sweep, err := fx.srv.sweepUsage(ctx, from, to, nil)
+	sweep, err := fx.srv.sweepUsage(ctx, from, to, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	bl, ok := sweep.PerBox["pi/pi-1"]
+	fleetBox, ok := sweep.PerBox["pi/pi-1"]
 	if !ok {
 		t.Fatalf("PerBox missing %q: %+v", "pi/pi-1", sweep.PerBox)
 	}
-	if bl.Hours != 1 {
-		t.Fatalf("PerBox[%q].Hours = %v, want 1 (one hour bucket, %q, in the golden day)", "pi/pi-1", bl.Hours, "09")
+	if fleetBox.Hours != 1 {
+		t.Fatalf("PerBox[%q].Hours = %v, want 1 (one hour bucket, %q, in the golden day)", "pi/pi-1", fleetBox.Hours, "09")
 	}
 	if !sweep.EgressMetered["pi/pi-1"] {
 		t.Fatalf("EgressMetered[%q] = false, want true (fleets/pi/usage/edge/pi-1/ has a day)", "pi/pi-1")
 	}
 
-	// A root-level box sharing the bare label must never be shadowed by, or
-	// collide with, the fleet-scoped one.
-	if _, ok := sweep.PerBox["pi-1"]; ok {
-		t.Fatal(`PerBox contains bare "pi-1" — a fleet box must be namespaced "<fleet>/<label>", never bare`)
+	// The root-level "pi-1" must exist too, with ITS OWN two-hour value —
+	// not shadowed by, merged with, or absent because of the fleet box.
+	rootBox, ok := sweep.PerBox["pi-1"]
+	if !ok {
+		t.Fatalf("PerBox missing bare %q — the root-level box must still be tracked under its own key", "pi-1")
+	}
+	if rootBox.Hours != 2 {
+		t.Fatalf("PerBox[%q].Hours = %v, want 2 (two hour buckets seeded at the root)", "pi-1", rootBox.Hours)
+	}
+}
+
+// TestSweepUsageAttributesFleetUsageToItsOwningAccount: a unit sampled on a
+// fleet box can never match a route in THIS console's own local registry —
+// unitOwner checks against routes for boxes that dial in here, not for
+// routes live on a remote fleet box — so an unmatched fleet unit must not
+// fall through to release.OpsAccount the way an ordinary unmatched
+// root-level unit does. A fleet is owned by exactly one account
+// (registry.Fleet.Account); sweepUsage attributes every unit sampled on a
+// fleet-scoped box straight to that account, bypassing unitOwner entirely.
+// A second box on a fleet with NO registry row proves the fail-visible
+// fallback: still release.OpsAccount, but because the fleet is unknown, not
+// because unitOwner shrugged.
+func TestSweepUsageAttributesFleetUsageToItsOwningAccount(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	date := "2026-08-10"
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fleetOwner = "acme"
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "pi", Account: fleetOwner, Bucket: "acme-bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	// "ghost" is never registered — its box's usage must still land
+	// SOMEWHERE visible (release.OpsAccount), not silently vanish.
+
+	cpu := 0.5
+	unitRoll := func(box string) metrics.DayRollup {
+		return metrics.DayRollup{V: 1, Box: box, Date: date, Hours: map[string]metrics.HourAgg{
+			"09": {Units: map[string]map[string]metrics.Agg{
+				// A unit no route in THIS registry names — the whole point.
+				"carlos-app@unknown-fleet-host.service": {"cpu": {Avg: cpu, N: 60}},
+			}},
+		}}
+	}
+	putStoreJSON(t, fx.rel, "fleets/pi/"+metrics.DayKey("pi-1", date), unitRoll("pi-1"))
+	putStoreJSON(t, fx.rel, "fleets/ghost/"+metrics.DayKey("ghost-1", date), unitRoll("ghost-1"))
+
+	from := time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC)
+	sweep, err := fx.srv.sweepUsage(ctx, from, from, nil, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := sweep.PerAccount[fleetOwner][usage.MeterCPUCoreHours]; math.Abs(got-0.5) > 1e-9 {
+		t.Fatalf("PerAccount[%q][cpu_core_hours] = %v, want 0.5 (the fleet's owning account)", fleetOwner, got)
+	}
+	if got := sweep.PerAccount[release.OpsAccount][usage.MeterCPUCoreHours]; math.Abs(got-0.5) > 1e-9 {
+		t.Fatalf("PerAccount[%q][cpu_core_hours] = %v, want 0.5 (the unregistered fleet's fail-visible fallback)", release.OpsAccount, got)
+	}
+}
+
+// TestSweepUsageCoveredDaysExcludesFleetOnlyDays: CoveredDays counts a day
+// with PLATFORM (root-scoped) telemetry only — a fleet-scoped box's rollup
+// still feeds PerBox/BoxDays/EgressMetered/PerAccount, but never flips a
+// day covered on its own, matching usageSweep.CoveredDays's doc comment. A
+// root-level box's day on the SAME date then flips it, proving the gate is
+// on scope, not on the day simply lacking any object at all.
+func TestSweepUsageCoveredDaysExcludesFleetOnlyDays(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	date := "2026-08-10"
+
+	fleetRoll := metrics.DayRollup{V: 1, Box: "pi-1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {"cpu": {Avg: 0.5, N: 60}},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, "fleets/pi/"+metrics.DayKey("pi-1", date), fleetRoll)
+
+	from := time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC)
+	sweep, err := fx.srv.sweepUsage(ctx, from, from, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweep.CoveredDays != 0 {
+		t.Fatalf("CoveredDays = %d, want 0 (a fleet-only day must not count as covered)", sweep.CoveredDays)
+	}
+	if sweep.BoxDays["pi/pi-1"] != 1 {
+		t.Fatalf("BoxDays[%q] = %d, want 1 — a fleet-only day is excluded from COVERAGE, not dropped entirely", "pi/pi-1", sweep.BoxDays["pi/pi-1"])
+	}
+
+	// Add a root-level box's day, same date: covered flips to 1.
+	rootRoll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {"cpu": {Avg: 0.5, N: 60}},
+		}},
+	}}
+	putStoreJSON(t, fx.rel, metrics.DayKey("box1", date), rootRoll)
+
+	sweep2, err := fx.srv.sweepUsage(ctx, from, from, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweep2.CoveredDays != 1 {
+		t.Fatalf("CoveredDays = %d, want 1 once a root-level box also has this day", sweep2.CoveredDays)
+	}
+}
+
+// fleetListFailingStore is a release.Store whose ListDirs fails for exactly
+// one prefix and defers to the wrapped store for everything else — the
+// erroringStore/legacyTripwire shape (internal/release/qualified_test.go),
+// used here to prove one fleet's OWN listing failure logs and skips just
+// that fleet, leaving every other scope (root, and any other fleet) intact.
+type fleetListFailingStore struct {
+	release.Store
+	failPrefix string
+	err        error
+}
+
+func (f *fleetListFailingStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == f.failPrefix {
+		return nil, f.err
+	}
+	return f.Store.ListDirs(ctx, prefix)
+}
+
+// TestSweepUsageOneFleetListingFailureSkipsOnlyThatFleet: a bucket read
+// failure listing ONE fleet's metrics/boxes/ must not fail sweepUsage as a
+// whole (economicspass.go's removal-phase-style fail-safe) — it logs and
+// drops that fleet while a second, healthy fleet's telemetry survives.
+func TestSweepUsageOneFleetListingFailureSkipsOnlyThatFleet(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	date := "2026-08-10"
+
+	roll := func(box string) metrics.DayRollup {
+		return metrics.DayRollup{V: 1, Box: box, Date: date, Hours: map[string]metrics.HourAgg{
+			"09": {Units: map[string]map[string]metrics.Agg{
+				"u": {"cpu": {Avg: 0.5, N: 60}},
+			}},
+		}}
+	}
+	putStoreJSON(t, fx.rel, "fleets/broken/"+metrics.DayKey("b-1", date), roll("b-1"))
+	putStoreJSON(t, fx.rel, "fleets/ok/"+metrics.DayKey("ok-1", date), roll("ok-1"))
+
+	fx.srv.cfg.Releases = &fleetListFailingStore{
+		Store:      fx.rel,
+		failPrefix: "fleets/broken/metrics/boxes/",
+		err:        errors.New("simulated bucket failure"),
+	}
+
+	from := time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC)
+	sweep, err := fx.srv.sweepUsage(ctx, from, from, nil, nil)
+	if err != nil {
+		t.Fatalf("sweepUsage errored on a single fleet's listing failure, want it to log and continue: %v", err)
+	}
+	if _, ok := sweep.PerBox["broken/b-1"]; ok {
+		t.Fatal(`PerBox contains "broken/b-1" — the failing fleet's box should have been skipped`)
+	}
+	if _, ok := sweep.PerBox["ok/ok-1"]; !ok {
+		t.Fatalf("PerBox missing %q — a healthy fleet's telemetry must survive another fleet's listing failure", "ok/ok-1")
 	}
 }
 
