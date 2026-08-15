@@ -1,0 +1,63 @@
+{{define "fleet_rent"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">Fleet · {{.Account.Name}}</p>
+  <h1>Rent boxes</h1>
+  <p class="lede">Dedicated boxes we provision in our own cloud account and bill by the hour,
+  attached to your account as a managed fleet — the same fleet mechanics as bringing your own,
+  except we run the metal.</p>
+</div>
+
+<h2>Before you rent</h2>
+<ul>
+  <li><strong>No customer shell access.</strong> The console and CLI are the entire interface.</li>
+  <li><strong>Single-box apps 503 when the box is down; nothing migrates.</strong> A one-box fleet
+  is dedicated capacity and isolation, not availability — put an app on more than one box if it
+  needs to survive one of them going down.</li>
+  <li>Billed hourly at the catalog rate below, captured onto each box the moment it is rented — a
+  later catalog price change never reprices a box you already hold.</li>
+</ul>
+
+<h2>Catalog</h2>
+{{if .RentRows}}
+<div class="tablewrap">
+<table>
+  <tr><th>Provider</th><th>Region</th><th>Instance type</th><th>$/hour</th></tr>
+  {{range .RentRows}}
+  <tr>
+    <td>{{.Provider}}</td>
+    <td>{{.Region}}</td>
+    <td>{{.InstanceType}}</td>
+    <td>{{usd4 .HourlyUSD}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No priced instance types are configured for this deployment yet — ask an
+operator to set the catalog.</p>{{end}}
+
+<p class="small">Quota: {{.RentActive}} of {{.RentQuota}} boxes in use, {{.RentRemaining}} remaining.</p>
+
+{{if .RentRows}}
+<h2>Rent a box</h2>
+<form method="post" action="{{.Base}}/fleet/rent">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <p><label>Fleet name<br>
+    <input type="text" name="fleet" value="{{.RentFleet}}" required maxlength="32"
+      pattern="[a-z0-9-]{1,32}" placeholder="myfleet"></label></p>
+  <p><label>Region<br>
+    <input type="text" name="region" value="{{.RentRegion}}" required
+      placeholder="eu-west-1" list="rent-regions"></label></p>
+  <p><label>Instance type<br>
+    <input type="text" name="instance_type" value="{{.RentInstanceType}}" required
+      placeholder="t4g.small" list="rent-types"></label></p>
+  <p><label>Count<br>
+    <input type="number" name="count" value="{{if .RentCount}}{{.RentCount}}{{else}}1{{end}}"
+      min="1" max="16"></label></p>
+  <datalist id="rent-regions">{{range .RentRows}}<option value="{{.Region}}">{{end}}</datalist>
+  <datalist id="rent-types">{{range .RentRows}}<option value="{{.InstanceType}}">{{end}}</datalist>
+  <p><button type="submit" class="btn">Rent</button></p>
+</form>
+{{end}}
+{{template "bottom" .}}{{end}}

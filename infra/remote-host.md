@@ -78,6 +78,86 @@ and `carlos route -tunnel` ceremony documented above applies only to platform
 remote boxes (tito hq), NOT fleet boxes — fleet instances are placed at app
 create time and boxes auto-join fleet registries.
 
+## Managed fleets (console-provisioned EC2 boxes)
+
+A managed fleet is different from the customer/off-cloud fleets above: the
+CONSOLE provisions the boxes itself, on the deployment's own AWS account,
+through its `compute.Provisioner` (AWS backend). The console box's host role
+carries the provisioning authority; nothing here runs on the boxes it creates.
+
+### 1. Apply the grant (pinfra)
+
+The provisioning authority is a scoped inline policy on the console box's host
+role: `flagship/compute-provision.tf` in the platform-infrastructure repo
+(modelled on `tito/object-store.tf`). It grants EC2 launch/tag/terminate, the
+`iam:*` verbs for the fleet instance profiles, and S3 for the fleet data
+buckets — every statement scoped to the managed-fleet tag or the
+`carlos-fleet-*` / `<bucket-prefix>-*` namespaces. **Apply is an operator
+action** (same queue as the other flagship grants). Applying the grant alone
+changes no behaviour — it only widens what the role MAY do once the backend
+env below is set.
+
+### 2. Set the env, then restart — in this order
+
+The order is load-bearing: **grant applied → env set → console restart.**
+Setting the backend before the grant is applied makes every launch fail at IAM;
+setting env without restarting the console leaves the old process running the
+old (no-compute) config. Set on the console box's `host.env`:
+
+    CARLOS_COMPUTE_BACKEND=aws
+    CARLOS_COMPUTE_BUCKET_PREFIX=carlos-fleet-flagship
+    CARLOS_BOXES_QUOTA_DEFAULT=2
+
+`CARLOS_COMPUTE_BUCKET_PREFIX` **must equal** `local.compute_bucket_prefix` in
+`compute-provision.tf` — the S3 grant is scoped to `<prefix>-*`, so a mismatch
+means the console can create no fleet bucket it can then reach. Fleet data
+buckets are named `<prefix>-<fleet>`. `CARLOS_BOXES_QUOTA_DEFAULT` is the
+per-account default box quota (`2` if unset). Like `CARLOS_STORE_*`, a set
+`CARLOS_COMPUTE_BACKEND` with missing siblings is fatal at boot, not silent.
+
+Then restart the console so it re-reads the env (see the console-restart rule
+in the deploy runbook).
+
+### 3. Pin the catalog AMI per region — never float it
+
+Catalog AMI rows are pinned to an explicit `ami-…` id **per region, by the
+operator.** Do NOT wire the catalog to a "most recent Debian" lookup: on
+2026-08-03 a floating AMI selection silently re-pointed a box to a newer image
+mid-fleet, and a box's image must never change under it without an operator
+deciding so. The `region-host` module's own `data.aws_ami` lookup is for the
+console box itself; managed-fleet catalog rows are hand-pinned.
+
+Look up the current Debian arm64 AMI id for a region (Debian owns account
+`136693071363`; the module's default name pattern is `debian-13-arm64-*`):
+
+    aws ec2 describe-images --region eu-west-1 --owners 136693071363 \
+      --filters 'Name=name,Values=debian-13-arm64-*' 'Name=architecture,Values=arm64' \
+      --query 'sort_by(Images, &CreationDate)[-1].[ImageId,Name]' --output text
+
+Record that exact `ami-…` id in the catalog row for that region, and update it
+only when you deliberately choose to roll the fleet image.
+
+### Per-account facts to confirm before enabling a region
+
+Each of these fails a launch (or over/under-grants) if unmet, and none is
+enforced by the grant itself:
+
+- **A default VPC must exist in every catalog region.** The provisioner
+  launches with no explicit subnet, so RunInstances fails `VPCIdNotSpecified`
+  in any region whose default VPC was deleted. Confirm (or recreate) it per
+  region before adding that region to the catalog.
+- **AMIs and SSM parameters are region-scoped.** An `ami-…` id, and any
+  `/carlos/*` SSM parameter the box reads, exist only in the region they were
+  created in. Pin/stage them per region — a copied id from another region
+  resolves to nothing.
+- **Default EBS CMK.** The provisioner launches `Encrypted:true` with no
+  `KmsKeyId`, which uses the AWS-managed `aws/ebs` key and needs no KMS grant.
+  If the account has a **default EBS customer-managed key** set (EC2 → Settings
+  → "Always encrypt new EBS volumes"), launches fail unless the console box
+  role also gets `kms:CreateGrant` on that key. Confirm the setting per
+  account; add the KMS grant to `compute-provision.tf` only if a default CMK
+  is in force.
+
 ## Security note
 
 In `-dev` (HTTP) edge mode the registration bearer token travels in clear

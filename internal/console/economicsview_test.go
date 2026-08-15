@@ -265,3 +265,93 @@ func TestLoadEconomicsAccountsSortStableOnTies(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildEconomicsViewRentedBoxMarginAndBYOExclusion: a MANAGED fleet's
+// rented box shows on the dashboard as BOTH a cost (its captured rate, priced
+// through the synthesized rate-card spec) AND a revenue (Hours × HourlyUSD,
+// its captured rental rate) — so its margin is visible. A BYO fleet's box,
+// discovered by the same sweep, must NOT enter the cost model (Task 3's
+// deferred #3): the platform neither owns nor rents it out, so pricing it at
+// the platform's rate would invent a cost that isn't ours. It therefore has
+// no box row at all.
+func TestBuildEconomicsViewRentedBoxMarginAndBYOExclusion(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A managed fleet owned by the fixture account, and a BYO fleet.
+	if err := reg.CreateManagedFleet("managed", fx.sqid, "managed-data"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "byo", Account: "zzz", Bucket: "byo-data"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The managed fleet's box has a priced rented_box record: HourlyUSD is the
+	// captured catalog rate. No explicit RateCard.Boxes entry, so its cost spec
+	// is synthesized from that captured rate.
+	const captured = 0.10
+	if err := fx.st.CreateRentedBox(RentedBox{
+		Account: fx.sqid, Fleet: "managed", Label: "m-1", Provider: "aws",
+		Region: "eu-west-1", InstanceType: "t4g.small", CloudID: "i-m1",
+		HourlyUSD: captured, ProvisionedAt: time.Now().Add(-3 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	date := usage.DayOf(time.Now())
+	roll := func(box string) metrics.DayRollup {
+		return metrics.DayRollup{V: 1, Box: box, Date: date, Hours: map[string]metrics.HourAgg{
+			"09": {Units: map[string]map[string]metrics.Agg{
+				"carlos-app@some-fleet-host.service": {"cpu": {Avg: 0.5, N: 60}, "mem_bytes": {Avg: 1e9, N: 60}},
+			}},
+		}}
+	}
+	putStoreJSON(t, fx.rel, "fleets/managed/"+metrics.DayKey("m-1", date), roll("m-1"))
+	putStoreJSON(t, fx.rel, "fleets/byo/"+metrics.DayKey("b-1", date), roll("b-1"))
+
+	view, err := fx.srv.buildEconomicsView(ctx, "mtd")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var managedRow *BoxEconomics
+	for i := range view.Boxes {
+		switch view.Boxes[i].Box {
+		case "managed/m-1":
+			managedRow = &view.Boxes[i]
+		case "byo/b-1":
+			t.Fatalf("a BYO fleet's box entered the cost model: %+v", view.Boxes[i])
+		}
+	}
+	if managedRow == nil {
+		t.Fatalf("no box row for the managed rented box %q in %+v", "managed/m-1", view.Boxes)
+	}
+	// One hour bucket in the rollup => Hours == 1.
+	if managedRow.Hours != 1 {
+		t.Fatalf("managed box Hours = %v, want 1", managedRow.Hours)
+	}
+	// Cost is priced (synthesized spec at the captured rate) — a real cost line.
+	if managedRow.CostUSD <= 0 {
+		t.Fatalf("managed box CostUSD = %v, want > 0 (cost side visible)", managedRow.CostUSD)
+	}
+	// Revenue is the captured rental rate, Hours × HourlyUSD — NOT attribution.
+	if math.Abs(managedRow.RevenueUSD-1*captured) > 1e-9 {
+		t.Fatalf("managed box RevenueUSD = %v, want %v (Hours × captured HourlyUSD)", managedRow.RevenueUSD, captured)
+	}
+	// Default-cost case (no operator rate-card override): the captured HourlyUSD
+	// is the platform's all-in per-hour rate, so cost and revenue are the SAME
+	// multiplication (Hours × captured) via two code paths — equal to float
+	// precision, NOT merely close. Any inherited additive-cost field in the
+	// synthesized spec (e.g. EBSGB, which AllocateBox adds to the total but
+	// never to the split) would break this exact equality and invent a loss
+	// (money review, Important 1). Tolerance is 1e-9, matching the RevenueUSD
+	// assertion above — a cent-wide window would let the ~$0.0036/h EBS term
+	// slip through at this 1-hour fixture, guarding nothing.
+	if math.Abs(managedRow.CostUSD-managedRow.RevenueUSD) > 1e-9 {
+		t.Fatalf("managed box CostUSD %v vs RevenueUSD %v: want exactly equal (default-cost margin ≈ 0, no fabricated loss)", managedRow.CostUSD, managedRow.RevenueUSD)
+	}
+}

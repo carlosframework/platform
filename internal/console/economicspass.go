@@ -30,6 +30,16 @@ import (
 // the day is written — and catches up promptly after a console restart.
 const economicsPassInterval = time.Hour
 
+// catalogSetAtLayout is the wire format of the catalog save form's hidden
+// "set_at" field (the lost-update guard, review finding — Task 6
+// follow-up): server.go's catalogSetAtHidden template func writes it,
+// handleEconomicsCatalogSave below parses it back with the identical
+// layout. RFC3339Nano rather than time.RFC3339 only because it round-trips
+// ANY precision without loss; release.SetCatalog always truncates SetAt to
+// the second in practice, so the fractional part is simply absent on the
+// wire either way.
+const catalogSetAtLayout = time.RFC3339Nano
+
 // StartEconomicsPass runs economicsPass immediately and then hourly until
 // ctx is done. Started from cmd/console's serve(), deliberately NOT from
 // NewServer — the StartAlertWatcher rule: test servers never grow
@@ -66,6 +76,12 @@ func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
 	}
 	if err := s.billPass(ctx, now); err != nil {
 		log.Printf("console: bill pass: %v", err)
+	}
+	// Managed-box retention (private-instances, Task 10): reap parked, expired,
+	// fully-terminated fleets. Same degrade-independently posture — a reap
+	// failure logs and the pass still returns nil.
+	if err := s.reapRetiredFleets(ctx, now); err != nil {
+		log.Printf("console: reap retired fleets: %v", err)
 	}
 	return nil
 }
@@ -227,12 +243,18 @@ type usageSweep struct {
 	PerAccount map[string]map[string]float64 // account -> meter -> value
 	PerBox     map[string]economics.BoxLoad  // box -> period load (Hours, per-account CPU/mem)
 	BoxDays    map[string]int                // box -> days with any metrics rollup
-	// CoveredDays counts UTC days in [from, to] with at least one source
-	// object — a metrics day rollup on any box, an edge day on any box, or
-	// the day's storage sweep (checked here for validity only, never
-	// accumulated — see below) — out of PeriodDays. A day with none of
-	// those contributes nothing, uncovered, never a zero standing in for
-	// missing data (package usage's "modelling, not invoice" posture).
+	// CoveredDays counts UTC days in [from, to] with at least one PLATFORM
+	// (root-scoped) source object — a metrics day rollup on a root-level
+	// box, an edge day on a root-level box, or the day's storage sweep
+	// (checked here for validity only, never accumulated — see below) — out
+	// of PeriodDays. A day with none of those contributes nothing, uncovered,
+	// never a zero standing in for missing data (package usage's "modelling,
+	// not invoice" posture). A fleet-scoped box's day rollup still feeds
+	// PerAccount/PerBox/BoxDays/EgressMetered below, exactly like a
+	// root-level box's — it just never flips a day covered on its own: a
+	// fleet's deployment cadence has nothing to do with whether THIS
+	// platform's own telemetry landed, and letting it count would change
+	// what CoveredDays has always meant to every existing statement.
 	CoveredDays, PeriodDays int
 	// EgressMetered marks every box that has EVER written a usage/edge day
 	// (discovered via ListDirs on usage.EdgeBoxesPrefix, independent of
@@ -272,22 +294,128 @@ type usageSweep struct {
 //
 // unitOwner attributes a sampled unit against routes, which — for both
 // current callers — is this CONSOLE's own box-local registry, while this
-// sweep iterates units published by every box under metrics/boxes/. On a
-// multi-box deployment a unit sampled on a box other than this console's own
-// can fail to match any route in this registry and silently fall to
-// release.OpsAccount, indistinguishable from the intended platform-overhead
-// fallback. Both production deployments are single-box today, so this is
-// currently inert; the structural fix is routes-as-bucket-records (PR #137,
-// unmerged), which would give every pass a registry view that spans boxes
-// instead of one box's local file.
-func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route) (*usageSweep, error) {
-	metricsBoxes, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
+// sweep iterates units published by every box under metrics/boxes/, root
+// and fleet-prefixed alike. On a multi-box deployment a unit sampled on a
+// box other than this console's own can fail to match any route in this
+// registry and silently fall to release.OpsAccount, indistinguishable from
+// the intended platform-overhead fallback. Multi-box attribution rides
+// route records: only once every pass reads a registry view spanning boxes,
+// instead of one box's local file, does this stop being inert on anything
+// but a single-box deployment.
+//
+// A fleet-scoped box is the one case that does NOT wait on that structural
+// fix: unlike a second platform box, a fleet is owned by exactly one
+// account already on record (registry.Fleet.Account), so sweepScopes
+// resolves it directly and the metrics loop below attributes every unit
+// sampled on that box to it, bypassing unitOwner (and this registry's route
+// list, which was never going to contain the fleet box's routes) entirely.
+//
+// boxRef names one box's telemetry inside a scope (the platform root or one
+// fleet's namespace under fleets/<name>/, per CARLOS_STATUS_PREFIX): label
+// is the bare box name as published, the argument metrics.DayKey and
+// usage.EdgeDayKey expect; root is the key prefix ("" at the platform root,
+// "fleets/<name>/" under a fleet) placed in front of their output to reach
+// the actual object; display is the PerBox/EgressMetered/BoxDays key —
+// label unchanged at the root, "<fleet>/<label>" under a fleet, so a fleet
+// box can never collide with a root-level box of the same label (that key
+// also feeds RateCard.Boxes lookups and the dashboard); account is the
+// fleet's owning account (empty at the root, where unitOwner decides
+// per-unit instead) — release.OpsAccount when the fleet's registry row is
+// missing or unreadable, fail-visible rather than fail-wrong.
+type boxRef struct {
+	display, label, root, account string
+}
+
+// sweepScopes returns the platform root plus one scope per fleet discovered
+// under fleets/. A failure listing fleets/ ITSELF is logged and treated as
+// "no fleets" rather than failing the whole sweep — both Store
+// implementations answer (nil, nil) for a prefix with nothing under it
+// (DirStore: os.ReadDir's fs.ErrNotExist; S3Store: an empty page, no
+// CommonPrefixes), so an error here is always a genuine bucket failure, not
+// the ordinary "no fleets provisioned yet" case. A fleet whose OWN
+// metrics/edge listing fails logs and drops just that fleet, mirroring
+// provision.Reconcile's removal-phase idiom (reconcile.go): a transient
+// read failure on one fleet must never blank out telemetry for every other
+// box. reg resolves each fleet's owning account (registry.Fleet.Account);
+// nil is legal (mirrors sweepUsage's own routes parameter) and, like a
+// missing/unreadable fleet row, falls to release.OpsAccount.
+func (s *Server) sweepScopes(ctx context.Context, reg *registry.Registry) (metricsBoxes, edgeBoxes []boxRef, err error) {
+	rootMetrics, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
+		return nil, nil, fmt.Errorf("console: sweep usage: %w", err)
 	}
-	edgeBoxes, err := s.cfg.Releases.ListDirs(ctx, usage.EdgeBoxesPrefix)
+	rootEdge, err := s.cfg.Releases.ListDirs(ctx, usage.EdgeBoxesPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
+		return nil, nil, fmt.Errorf("console: sweep usage: %w", err)
+	}
+	for _, p := range rootMetrics {
+		label := strings.TrimSuffix(strings.TrimPrefix(p, metricsBoxesPrefix), "/")
+		metricsBoxes = append(metricsBoxes, boxRef{display: label, label: label})
+	}
+	for _, p := range rootEdge {
+		label := strings.TrimSuffix(strings.TrimPrefix(p, usage.EdgeBoxesPrefix), "/")
+		edgeBoxes = append(edgeBoxes, boxRef{display: label, label: label})
+	}
+
+	fleetDirs, ferr := s.cfg.Releases.ListDirs(ctx, "fleets/")
+	if ferr != nil {
+		log.Printf("console: sweep usage: list fleets/: %v", ferr)
+		fleetDirs = nil
+	}
+	for _, fd := range fleetDirs {
+		fleet := strings.TrimSuffix(strings.TrimPrefix(fd, "fleets/"), "/")
+		fMetricsPrefix := fd + metricsBoxesPrefix
+		fEdgePrefix := fd + usage.EdgeBoxesPrefix
+		fMetrics, ferr := s.cfg.Releases.ListDirs(ctx, fMetricsPrefix)
+		if ferr != nil {
+			log.Printf("console: sweep usage: fleet %s: list metrics boxes: %v", fleet, ferr)
+			continue
+		}
+		// A failure here drops fMetrics too — this fleet's already-listed
+		// metrics boxes are discarded along with its edge boxes, not kept
+		// half-scoped. Acceptable: the pass runs hourly, so a transient
+		// listing failure self-heals on the next tick rather than needing
+		// partial-scope bookkeeping here.
+		fEdge, ferr := s.cfg.Releases.ListDirs(ctx, fEdgePrefix)
+		if ferr != nil {
+			log.Printf("console: sweep usage: fleet %s: list edge boxes: %v", fleet, ferr)
+			continue
+		}
+
+		account := release.OpsAccount
+		if reg == nil {
+			log.Printf("console: sweep usage: fleet %s: no registry available; attributing its usage to %s", fleet, release.OpsAccount)
+		} else if f, gerr := reg.GetFleet(fleet); gerr != nil {
+			log.Printf("console: sweep usage: fleet %s: get fleet: %v; attributing its usage to %s", fleet, gerr, release.OpsAccount)
+		} else if f == nil {
+			log.Printf("console: sweep usage: fleet %s: no such fleet in the registry; attributing its usage to %s", fleet, release.OpsAccount)
+		} else if f.Account != "" {
+			account = f.Account
+		}
+
+		for _, p := range fMetrics {
+			label := strings.TrimSuffix(strings.TrimPrefix(p, fMetricsPrefix), "/")
+			metricsBoxes = append(metricsBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd, account: account})
+		}
+		for _, p := range fEdge {
+			label := strings.TrimSuffix(strings.TrimPrefix(p, fEdgePrefix), "/")
+			edgeBoxes = append(edgeBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd, account: account})
+		}
+	}
+	return metricsBoxes, edgeBoxes, nil
+}
+
+// reg resolves a fleet-scoped box's owning account (registry.Fleet.Account)
+// for direct attribution — see boxRef's doc comment. It is independent of
+// routes (unitOwner's own argument, root-scope only) for the same reason
+// routes is caller-resolved: the two callers need opposite failure
+// behaviour on a missing/unmounted registry, so reg, like routes, may be
+// nil — sweepScopes degrades every fleet's account to release.OpsAccount
+// rather than erroring.
+func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route, reg *registry.Registry) (*usageSweep, error) {
+	metricsBoxes, edgeBoxes, err := s.sweepScopes(ctx, reg)
+	if err != nil {
+		return nil, err
 	}
 
 	sweep := &usageSweep{
@@ -299,9 +427,8 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 	// A box is metered for egress the moment it has EVER written a day —
 	// independent of the swept period, matching the struct's "wrote any
 	// usage/edge day" contract.
-	for _, boxPrefix := range edgeBoxes {
-		box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
-		sweep.EgressMetered[box] = true
+	for _, b := range edgeBoxes {
+		sweep.EgressMetered[b.display] = true
 	}
 
 	touch := func(acct string) map[string]float64 {
@@ -326,24 +453,35 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 		date := usage.DayOf(d)
 		covered := false
 
-		for _, boxPrefix := range metricsBoxes {
-			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, metricsBoxesPrefix), "/")
-			raw, _, gerr := s.cfg.Releases.Get(ctx, metrics.DayKey(box, date))
+		for _, b := range metricsBoxes {
+			box := b.display
+			key := b.root + metrics.DayKey(b.label, date)
+			raw, _, gerr := s.cfg.Releases.Get(ctx, key)
 			if gerr != nil {
 				continue // missing = skip, uncovered by this box
 			}
 			var roll metrics.DayRollup
 			if jerr := json.Unmarshal(raw, &roll); jerr != nil {
-				log.Printf("console: sweep usage: parse %s: %v", metrics.DayKey(box, date), jerr)
+				log.Printf("console: sweep usage: parse %s: %v", key, jerr)
 				continue
 			}
-			covered = true
+			if b.root == "" {
+				covered = true // platform telemetry only — see CoveredDays's doc comment
+			}
 			sweep.BoxDays[box]++
 			bl := boxLoad(box)
 			bl.Hours += float64(len(roll.Hours))
 			for _, hour := range roll.Hours {
 				for unit, um := range hour.Units {
-					acct, _, _ := unitOwner(routes, unit)
+					// A fleet-scoped box's units are attributed to its
+					// fleet's owning account directly (boxRef.account,
+					// resolved in sweepScopes) — unitOwner matches against
+					// THIS console's own local registry, which never has
+					// routes for a box that isn't this box.
+					acct := b.account
+					if b.root == "" {
+						acct, _, _ = unitOwner(routes, unit)
+					}
 					mm := touch(acct)
 					var instN int
 					var cpuCoreHours, memGBHours float64
@@ -369,18 +507,20 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 			sweep.PerBox[box] = bl
 		}
 
-		for _, boxPrefix := range edgeBoxes {
-			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
-			raw, _, gerr := s.cfg.Releases.Get(ctx, usage.EdgeDayKey(box, date))
+		for _, b := range edgeBoxes {
+			key := b.root + usage.EdgeDayKey(b.label, date)
+			raw, _, gerr := s.cfg.Releases.Get(ctx, key)
 			if gerr != nil {
 				continue // missing = skip, uncovered by this box
 			}
 			var ed usage.EdgeDay
 			if jerr := json.Unmarshal(raw, &ed); jerr != nil {
-				log.Printf("console: sweep usage: parse %s: %v", usage.EdgeDayKey(box, date), jerr)
+				log.Printf("console: sweep usage: parse %s: %v", key, jerr)
 				continue
 			}
-			covered = true
+			if b.root == "" {
+				covered = true // platform telemetry only — see CoveredDays's doc comment
+			}
 			for _, rows := range ed.Hours {
 				for _, row := range rows {
 					acct := row.Account
@@ -505,6 +645,53 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 	return nil
 }
 
+// accrueBoxHours folds each rented box's month-to-date existence into the
+// box_hours meter of its owning account. It mirrors app_months (the other
+// whole-month-shaped meter statementsPass writes): the value is the
+// MONTH-TO-DATE TOTAL, recomputed from the box records every pass and folded
+// into the fresh meters map — never a delta added onto whatever was stored.
+// UpsertStatement replaces the whole statement, so a re-run recomputes the
+// same total and cannot double-count (the idempotence property
+// TestStatementsPassAccruesBoxHours pins).
+//
+// Every RentedBox row is a platform-managed box — CreateRentedBox is reached
+// only by the managed-provision walk (boxes.go), never for a BYO fleet — so
+// there is no Managed/BYO discriminator here. That split matters only for the
+// dashboard COST model (buildEconomicsView), where the bucket sweep discovers
+// fleet boxes the platform does NOT own and must not price at its own rate.
+func accrueBoxHours(meters map[string]map[string]float64, boxes []RentedBox, from, to time.Time) {
+	for _, b := range boxes {
+		h := boxHoursInWindow(b, from, to)
+		if h <= 0 {
+			continue
+		}
+		mm := meters[b.Account]
+		if mm == nil {
+			mm = map[string]float64{}
+			meters[b.Account] = mm
+		}
+		mm[usage.MeterBoxHours] += h
+	}
+}
+
+// boxHoursInWindow is a box's existence within [from, to] in hours:
+// min(to, TerminatedAt) - max(from, ProvisionedAt), clamped to zero for a box
+// provisioned after the window or terminated before it.
+func boxHoursInWindow(b RentedBox, from, to time.Time) float64 {
+	start := b.ProvisionedAt
+	if from.After(start) {
+		start = from
+	}
+	end := to
+	if b.TerminatedAt != nil && b.TerminatedAt.Before(end) {
+		end = *b.TerminatedAt
+	}
+	if d := end.Sub(start); d > 0 {
+		return d.Hours()
+	}
+	return 0
+}
+
 // statementsPass folds the month's metrics, edge and storage days (plus
 // census, for app_months) into one usage.Statement per account, create-or-
 // replace via usage.UpsertStatement — safe to run repeatedly as new days'
@@ -534,7 +721,7 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	month := usage.MonthOf(nowUTC)
 	monthStart := time.Date(y, mo, 1, 0, 0, 0, 0, time.UTC)
 
-	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, routes)
+	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, routes, reg)
 	if err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
@@ -542,6 +729,14 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	if err := s.foldStorageAndCensus(ctx, monthStart, nowUTC, meters); err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
+	// box_hours: month-to-date existence per rented box, folded into its
+	// owning account's meters (accrueBoxHours) so the union below picks the
+	// account up even if it has no other usage this month.
+	boxes, err := s.store.ListRentedBoxes("")
+	if err != nil {
+		return fmt.Errorf("console: statements pass: list rented boxes: %w", err)
+	}
+	accrueBoxHours(meters, boxes, monthStart, nowUTC)
 	coveredDays := sweep.CoveredDays
 
 	// Every account gets a statement this pass, even one with zero usage —
@@ -1030,6 +1225,129 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	back("ok", "Saved the "+month+" bill.")
+}
+
+// handleEconomicsCatalogSave writes the root-signed instance-type catalog
+// (private-instances spec, Task 6) — same gate shape as
+// handleEconomicsScenarioSave/handleEconomicsBillSave above: method check
+// first (registered without a prefix, same "never leak the route via a 405"
+// reasoning), then session -> IsOperator -> a bare http.NotFound
+// byte-identical with an unknown route, BEFORE CSRF (role existence must
+// never be probeable).
+//
+// Unlike the scenario/bill objects, the catalog is ROOT-SIGNED — it takes
+// exactly the key handlePromote uses (s.cfg.Key), checked and refused the
+// same way (503, "running read-only") on a deployment with no signing key
+// configured. Rows are validated with release.ValidateCatalogRows BEFORE
+// SetCatalog is ever called, so a bad row reports its own 4xx here rather
+// than being indistinguishable from a genuine store failure inside
+// SetCatalog's own error — the same split handleEconomicsScenarioSave makes
+// by calling sc.Validate() ahead of putScenario.
+func (s *Server) handleEconomicsCatalogSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics catalog save: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.cfg.Key == nil {
+		s.renderMessage(w, r, http.StatusServiceUnavailable, "Catalog writes disabled",
+			"No signing key on this host — the console is running read-only.")
+		return
+	}
+
+	var rows []release.CatalogRow
+	if err := json.Unmarshal([]byte(r.FormValue("rows")), &rows); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid catalog", "Could not parse the rows JSON: "+err.Error())
+		return
+	}
+	if err := release.ValidateCatalogRows(rows); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid catalog", err.Error())
+		return
+	}
+
+	// Lost-update guard (review finding, Task 6 follow-up): the hidden
+	// "set_at" field carries the SetAt the operator's page was actually
+	// rendered from (catalogSetAtHidden, server.go) — compared here
+	// against whatever is stored RIGHT NOW, so a page loaded before
+	// someone else's save landed refuses instead of silently replacing
+	// their change wholesale. release.SetCatalog's own CAS only catches a
+	// race against the millisecond of this handler's own write; it cannot
+	// see a save that already landed and was already read back by this
+	// operator's stale page load. An unverifiable current catalog refuses
+	// too — there is nothing safe to compare a submitted SetAt against,
+	// and treating "cannot verify" as "nothing to conflict with" would
+	// repeat, one layer up, the exact mistake ReadCatalog's doc comment
+	// warns callers against.
+	current, err := release.ReadCatalog(r.Context(), s.cfg.Releases, s.cfg.ReleasePub)
+	if err != nil {
+		log.Printf("console: economics catalog save: read current: %v", err)
+		s.renderMessage(w, r, http.StatusConflict, "Catalog changed",
+			"The current catalog could not be verified, so this save cannot confirm it isn't overwriting a change you haven't seen. Reload the page once it can be read again.")
+		return
+	}
+	if catalogSetAtStale(current, r.FormValue("set_at")) {
+		s.renderMessage(w, r, http.StatusConflict, "Catalog changed",
+			"Someone else saved the catalog since this page was loaded — reload /fleet/economics and try again.")
+		return
+	}
+
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/fleet/economics", http.StatusSeeOther)
+	}
+
+	cat := &release.Catalog{Schema: 1, Rows: rows}
+	if err := release.SetCatalog(r.Context(), s.cfg.Releases, s.cfg.Key, cat, addr); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			back("err", "Someone else saved the catalog — try again.")
+			return
+		}
+		log.Printf("console: economics catalog save: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not save the catalog. Please try again.")
+		return
+	}
+	back("ok", "Saved the instance catalog.")
+}
+
+// catalogSetAtStale is the lost-update guard's comparison
+// (handleEconomicsCatalogSave): true when submitted (the hidden "set_at"
+// field a save form was rendered with, catalogSetAtHidden's output —
+// server.go) does not match what is stored right now. An empty submitted
+// value is legal ONLY when current is also nil — the create case, where the
+// operator's page genuinely had no catalog to carry a SetAt from. Any other
+// mismatch, including a submitted value that fails to parse (a hand-crafted
+// or corrupted form post), counts as stale: fail toward refusing the save,
+// never toward silently accepting an unverifiable claim of freshness.
+func catalogSetAtStale(current *release.Catalog, submitted string) bool {
+	if current == nil {
+		return submitted != ""
+	}
+	if submitted == "" {
+		return true
+	}
+	parsed, err := time.Parse(catalogSetAtLayout, submitted)
+	if err != nil {
+		return true
+	}
+	return !parsed.Equal(current.SetAt)
 }
 
 // handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos

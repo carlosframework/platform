@@ -32,6 +32,12 @@ type s3API interface {
 	DeleteBucket(ctx context.Context, in *awss3.DeleteBucketInput, optFns ...func(*awss3.Options)) (*awss3.DeleteBucketOutput, error)
 	ListObjectsV2(ctx context.Context, in *awss3.ListObjectsV2Input, optFns ...func(*awss3.Options)) (*awss3.ListObjectsV2Output, error)
 	DeleteObjects(ctx context.Context, in *awss3.DeleteObjectsInput, optFns ...func(*awss3.Options)) (*awss3.DeleteObjectsOutput, error)
+	// The three hardening puts EnsureBucket applies after CreateBucket — each
+	// a wholesale overwrite, so re-running the bucket step re-applies (and
+	// repairs) them.
+	PutPublicAccessBlock(ctx context.Context, in *awss3.PutPublicAccessBlockInput, optFns ...func(*awss3.Options)) (*awss3.PutPublicAccessBlockOutput, error)
+	PutBucketVersioning(ctx context.Context, in *awss3.PutBucketVersioningInput, optFns ...func(*awss3.Options)) (*awss3.PutBucketVersioningOutput, error)
+	PutBucketEncryption(ctx context.Context, in *awss3.PutBucketEncryptionInput, optFns ...func(*awss3.Options)) (*awss3.PutBucketEncryptionOutput, error)
 }
 
 // iamAPI is the subset of *iam.Client awsProvisioner calls.
@@ -188,7 +194,52 @@ func (p *awsProvisioner) EnsureBucket(ctx context.Context, name string) (string,
 			return "", fmt.Errorf("objstore: create bucket %q: %w", name, err)
 		}
 	}
+	if err := p.hardenBucket(ctx, name); err != nil {
+		return "", err
+	}
 	return p.region, nil
+}
+
+// hardenBucket applies the three baseline protections every CARLOS-provisioned
+// bucket must carry: block all four public-access vectors, enable object
+// versioning (so an accidental or malicious overwrite/delete is recoverable),
+// and default server-side encryption (SSE-S3/AES256). Each Put is a wholesale
+// overwrite, so this is idempotent — re-running EnsureBucket re-applies and
+// repairs a setting that drifted, exactly like PutUserPolicy does for a store
+// user's inline policy. Split out so both the ordinary store bucket and the
+// managed-fleet data bucket (private-instances, Task 10) inherit the identical
+// posture through the one EnsureBucket seam.
+func (p *awsProvisioner) hardenBucket(ctx context.Context, name string) error {
+	if _, err := p.s3.PutPublicAccessBlock(ctx, &awss3.PutPublicAccessBlockInput{
+		Bucket: aws.String(name),
+		PublicAccessBlockConfiguration: &s3types.PublicAccessBlockConfiguration{
+			BlockPublicAcls:       aws.Bool(true),
+			IgnorePublicAcls:      aws.Bool(true),
+			BlockPublicPolicy:     aws.Bool(true),
+			RestrictPublicBuckets: aws.Bool(true),
+		},
+	}); err != nil {
+		return fmt.Errorf("objstore: block public access on %q: %w", name, err)
+	}
+	if _, err := p.s3.PutBucketVersioning(ctx, &awss3.PutBucketVersioningInput{
+		Bucket:                  aws.String(name),
+		VersioningConfiguration: &s3types.VersioningConfiguration{Status: s3types.BucketVersioningStatusEnabled},
+	}); err != nil {
+		return fmt.Errorf("objstore: enable versioning on %q: %w", name, err)
+	}
+	if _, err := p.s3.PutBucketEncryption(ctx, &awss3.PutBucketEncryptionInput{
+		Bucket: aws.String(name),
+		ServerSideEncryptionConfiguration: &s3types.ServerSideEncryptionConfiguration{
+			Rules: []s3types.ServerSideEncryptionRule{{
+				ApplyServerSideEncryptionByDefault: &s3types.ServerSideEncryptionByDefault{
+					SSEAlgorithm: s3types.ServerSideEncryptionAes256,
+				},
+			}},
+		},
+	}); err != nil {
+		return fmt.Errorf("objstore: enable default encryption on %q: %w", name, err)
+	}
+	return nil
 }
 
 // EmptyBucket deletes every object in name, paginating ListObjectsV2 and

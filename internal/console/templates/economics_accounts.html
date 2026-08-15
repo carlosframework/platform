@@ -71,6 +71,7 @@
     <th scope="col">Account</th>
     <th scope="col">App-months</th>
     <th scope="col">Instance-hours</th>
+    <th scope="col">Box-hours</th>
     <th scope="col">CPU-h</th>
     <th scope="col">GB-h</th>
     <th scope="col">Egress GB</th>
@@ -85,6 +86,7 @@
     <td>{{.Account}}</td>
     <td>{{printf "%.2f" (index .Meters "app_months")}}</td>
     <td>{{printf "%.2f" (index .Meters "instance_hours")}}</td>
+    <td>{{printf "%.2f" (index .Meters "box_hours")}}</td>
     <td>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>
     <td>{{printf "%.2f" (index .Meters "mem_gb_hours")}}</td>
     <td>{{printf "%.2f" (index .Meters "egress_gb")}}</td>
@@ -99,9 +101,11 @@
 </div>
 <p class="small">App-months and instance-hours are accumulators, not live counts —
 a fraction of a calendar month and a sum of hours run, the meters this platform
-actually keeps. CPU-h/GB-h are box-side compute meters; egress and storage are
-edge/S3 meters. Cost and would-be revenue are this account's own share plus its
-allocated box cost, under the active scenario.</p>
+actually keeps. Box-hours is the month-to-date existence of this account's rented
+dedicated boxes (billed at each box's own captured rate, not the rate sheet).
+CPU-h/GB-h are box-side compute meters; egress and storage are edge/S3 meters.
+Cost and would-be revenue are this account's own share plus its allocated box
+cost, under the active scenario.</p>
 {{if .EconAccounts.NextURL}}<p class="small"><a href="{{.EconAccounts.NextURL}}">Next {{len .EconAccounts.Rows}} shown of {{.EconAccounts.Total}} &rarr;</a></p>{{end}}
 {{else if or .EconQuery.Q .EconQuery.Pos}}
 <p>No accounts match.</p>

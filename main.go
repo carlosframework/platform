@@ -92,6 +92,8 @@ func main() {
 		RunApps(args)
 	case "fleets":
 		RunFleets(args)
+	case "boxes":
+		RunBoxes(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -176,6 +178,9 @@ Your deployment — stand up and administer boxes, routes and accounts
                    detach-box | ls — box tokens print exactly once, at mint
                    or rotate, and a compromised box needs detach-box, not
                    rotate-token
+  boxes           CARLOS-managed cloud instances, rented and billed on your
+                   behalf: create | ls | rm — create waits for a heartbeat
+                   before printing a placement hint
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

@@ -95,13 +95,21 @@ type BoxEconomics struct {
 // keeps this safe to embed inside a literal <script> block, so it must stay
 // in effect: never swap this for an Encoder with escaping turned off.
 type economicsPayload struct {
-	Scenario    economics.Scenario            `json:"scenario"`
-	Meters      map[string]map[string]float64 `json:"meters"`
-	BoxLoads    map[string]economics.BoxLoad  `json:"boxLoads"`
-	BoxSpecs    map[string]economics.BoxSpec  `json:"boxSpecs"`
-	Bills       []economics.Bill              `json:"bills"`
-	CoveredDays int                           `json:"coveredDays"`
-	PeriodDays  int                           `json:"periodDays"`
+	Scenario economics.Scenario            `json:"scenario"`
+	Meters   map[string]map[string]float64 `json:"meters"`
+	BoxLoads map[string]economics.BoxLoad  `json:"boxLoads"`
+	BoxSpecs map[string]economics.BoxSpec  `json:"boxSpecs"`
+	// RentedRevenue is the captured-rate rental revenue (Hours × HourlyUSD)
+	// for each rented box, keyed by its "<fleet>/<label>" sweep name. The
+	// knob-drawer recompute (economics.html) uses it verbatim for a rented
+	// box's Revenue/Profit cells instead of the tenant-attribution formula —
+	// the rate is captured data, invariant under a scenario tweak. Additive
+	// (omitempty): a box absent from the map is priced by attribution, exactly
+	// as before this field existed.
+	RentedRevenue map[string]float64 `json:"rentedRevenue,omitempty"`
+	Bills         []economics.Bill   `json:"bills"`
+	CoveredDays   int                `json:"coveredDays"`
+	PeriodDays    int                `json:"periodDays"`
 	// DaysInMonth mirrors EconomicsView.DaysInMonth (this struct's doc
 	// comment above explains why it must NOT be confused with PeriodDays) —
 	// additive key, the JS twin of the Go-side project() call's third
@@ -333,9 +341,9 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// comment for why this must be the full month, not PeriodDays.
 	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
-	routes, warning := s.loadRoutesForEconomics(sweepCtx)
+	routes, reg, warning := s.loadRoutesForEconomics(sweepCtx)
 
-	sweep, err := s.sweepUsage(sweepCtx, from, to, routes)
+	sweep, err := s.sweepUsage(sweepCtx, from, to, routes, reg)
 	if err != nil {
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
@@ -366,17 +374,47 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		universe[a.Sqid] = true
 	}
 
-	// Allocate each box's period cost across the accounts that used it
-	// (economics.AllocateBox), and remember each account's TOTAL allocated
-	// cost across every box it touched — PriceAccount needs that total, and
-	// the per-box revenue attribution below needs each box's SHARE of it.
+	// Rented (platform-managed) boxes: their captured per-hour rate is both the
+	// cost basis (synthesized into the rate card when the operator hasn't named
+	// an explicit spec) and, at Hours × HourlyUSD, the revenue this box earns.
+	// Keyed by the sweep display name "<fleet>/<label>" (sweepScopes), the same
+	// key sweep.PerBox and RateCard.Boxes use.
+	rented, err := s.store.ListRentedBoxes("")
+	if err != nil {
+		return nil, fmt.Errorf("console: load economics: list rented boxes: %w", err)
+	}
+	rentedByName := make(map[string]RentedBox, len(rented))
+	for _, b := range rented {
+		rentedByName[b.Fleet+"/"+b.Label] = b
+	}
+
+	// The cost model prices only boxes the platform actually pays for: its own
+	// root-level boxes, and MANAGED fleets' boxes. A BYO fleet's box is
+	// telemetry we see but hardware we neither own nor rent out, so it never
+	// enters the cost model at our own rate (Task 3's deferred #3). Managed
+	// rented boxes with no explicit RateCard.Boxes entry get a spec synthesized
+	// from their captured rate (sc gets a private, copied Boxes map first, so
+	// the augmentation never mutates a shared scenario or the DefaultScenario).
+	managed := map[string]bool{}
+	sc.RateCard.Boxes = augmentBoxSpecs(sc.RateCard.Boxes, rentedByName, sweep.PerBox)
+	costLoads := make(map[string]economics.BoxLoad, len(sweep.PerBox))
+	for box, load := range sweep.PerBox {
+		if boxCostEligible(box, reg, rentedByName, managed) {
+			costLoads[box] = load
+		}
+	}
+
+	// Allocate each cost-eligible box's period cost across the accounts that
+	// used it (economics.AllocateBox), and remember each account's TOTAL
+	// allocated cost across every box it touched — PriceAccount needs that
+	// total, and the per-box revenue attribution below needs each box's SHARE.
 	type boxAlloc struct {
 		perAccount        map[string]float64
 		idleUSD, totalUSD float64
 	}
-	allocByBox := make(map[string]boxAlloc, len(sweep.PerBox))
+	allocByBox := make(map[string]boxAlloc, len(costLoads))
 	totalAllocated := map[string]float64{}
-	for box, load := range sweep.PerBox {
+	for box, load := range costLoads {
 		perAcct, idle, total := economics.AllocateBox(sc.RateCard, sc.Allocation, load)
 		allocByBox[box] = boxAlloc{perAccount: perAcct, idleUSD: idle, totalUSD: total}
 		for acct, usd := range perAcct {
@@ -404,20 +442,35 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		return accountRows[i].Account < accountRows[j].Account
 	})
 
-	// Revenue attribution to boxes: for each account, boxShare =
-	// allocated[box][acct] / totalAllocated[acct] (0 when the total is 0),
-	// box.RevenueUSD += acct.RevenueUSD * boxShare (brief step 3 formula).
-	boxRows := make([]BoxEconomics, 0, len(sweep.PerBox))
-	for box, load := range sweep.PerBox {
+	// Revenue per box. A rented (managed) box earns its captured rental rate
+	// directly — Hours × HourlyUSD (economics.PriceRentedBoxes), never the
+	// allocation attribution and never a rate-sheet rate — which is what makes
+	// its margin (revenue − cost) visible on the dashboard. rentedRevenue
+	// carries that same figure into the payload so the knob-drawer recompute
+	// (economics.html) uses it verbatim: the rental rate is captured data, not
+	// a knob, so it is invariant under a scenario tweak. Every OTHER box (a
+	// root-level platform box shared across tenants) keeps the attribution
+	// formula: boxShare = allocated[box][acct] / totalAllocated[acct] (0 when
+	// the total is 0), box.RevenueUSD += acct.RevenueUSD × boxShare.
+	rentedRevenue := map[string]float64{}
+	boxRows := make([]BoxEconomics, 0, len(costLoads))
+	for box, load := range costLoads {
 		alloc := allocByBox[box]
 		var revenue float64
-		for _, ae := range accountRows {
-			total := totalAllocated[ae.Account]
-			if total == 0 {
-				continue
+		if rb, ok := rentedByName[box]; ok {
+			revenue = economics.PriceRentedBoxes([]economics.RentedBoxHours{
+				{Account: rb.Account, Hours: load.Hours, HourlyUSD: rb.HourlyUSD},
+			})
+			rentedRevenue[box] = revenue
+		} else {
+			for _, ae := range accountRows {
+				total := totalAllocated[ae.Account]
+				if total == 0 {
+					continue
+				}
+				share := alloc.perAccount[ae.Account] / total
+				revenue += ae.RevenueUSD * share
 			}
-			share := alloc.perAccount[ae.Account] / total
-			revenue += ae.RevenueUSD * share
 		}
 		util := 0.0
 		if alloc.totalUSD > 0 {
@@ -441,14 +494,15 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	}
 
 	payload := economicsPayload{
-		Scenario:    sc,
-		Meters:      meters,
-		BoxLoads:    sweep.PerBox,
-		BoxSpecs:    sc.RateCard.Boxes,
-		Bills:       bills,
-		CoveredDays: sweep.CoveredDays,
-		PeriodDays:  sweep.PeriodDays,
-		DaysInMonth: daysInMonth,
+		Scenario:      sc,
+		Meters:        meters,
+		BoxLoads:      costLoads,
+		BoxSpecs:      sc.RateCard.Boxes,
+		RentedRevenue: rentedRevenue,
+		Bills:         bills,
+		CoveredDays:   sweep.CoveredDays,
+		PeriodDays:    sweep.PeriodDays,
+		DaysInMonth:   daysInMonth,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -473,6 +527,81 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	}, nil
 }
 
+// augmentBoxSpecs returns a COPY of base with a spec synthesized from each
+// rented box's captured rate, for any rented box that is actually swept this
+// period and has no explicit entry already. Copying first is deliberate: base
+// is a scenario's live Boxes map (a DefaultScenario's or an unmarshalled one),
+// and mutating it in place would leak synthesized rows into a shared or reused
+// scenario. An explicit operator-set spec always wins — this only fills the
+// gap.
+//
+// The synthesized spec inherits the default ("") box's Cores/MemGB — the ONLY
+// fields AllocateBox uses to split a shared box's cost by resource share, so
+// inheriting them keeps that split working (the pre-existing behaviour when an
+// unlisted box fell back to the "" spec) — and overrides HourUSD to the box's
+// captured catalog rate. EBSGB is deliberately zeroed: AllocateBox adds
+// EBSGB×EBSGBMonthUSD×Hours/730 to the box TOTAL but never to the per-account
+// split, so inheriting the default's EBSGB would purely inflate cost with no
+// allocation benefit and invent a LOSS (money review, Important 1) — the
+// captured HourlyUSD is already the platform's all-in per-hour box rate.
+// Pricing at that rate yields margin ≈ 0 (cost ≈ revenue) until the operator
+// names their real (lower) cost, the honest default rather than an invented
+// profit OR loss. A RentedBox record carries no capacity of its own, so the
+// default spec's Cores/MemGB are the best available estimate for the split.
+func augmentBoxSpecs(base map[string]economics.BoxSpec, rentedByName map[string]RentedBox, swept map[string]economics.BoxLoad) map[string]economics.BoxSpec {
+	out := make(map[string]economics.BoxSpec, len(base)+len(rentedByName))
+	for k, v := range base {
+		out[k] = v
+	}
+	for name, b := range rentedByName {
+		if _, swept := swept[name]; !swept {
+			continue
+		}
+		if _, named := out[name]; named {
+			continue
+		}
+		spec := out[""] // the default Cores/MemGB; "" is guaranteed present by Scenario.Validate
+		spec.HourUSD = b.HourlyUSD
+		spec.EBSGB = 0 // captured HourlyUSD is already all-in; EBS is not split, only inflates cost
+		out[name] = spec
+	}
+	return out
+}
+
+// boxCostEligible reports whether a swept box enters the platform cost model.
+// A root-level box (no "/") is the platform's own and always counts. A
+// fleet-scoped box "<fleet>/<label>" counts only when its fleet is
+// platform-MANAGED (registry.Fleet.Managed): a BYO fleet's box is telemetry
+// the platform sees but hardware it does not own or pay for, so pricing it at
+// the platform's own rate would invent a cost that isn't ours (Task 3's
+// deferred #3). A box with a rented_box record is recognized as managed
+// without a registry read (that record exists only for a managed provision),
+// which also keeps it eligible when the registry is degraded (reg nil); any
+// other fleet box with no registry to consult is excluded, failing toward NOT
+// inventing cost. managed memoizes FleetManaged across boxes of one sweep.
+func boxCostEligible(box string, reg *registry.Registry, rentedByName map[string]RentedBox, managed map[string]bool) bool {
+	fleet, _, isFleet := strings.Cut(box, "/")
+	if !isFleet {
+		return true
+	}
+	if _, ok := rentedByName[box]; ok {
+		return true
+	}
+	if reg == nil {
+		return false
+	}
+	m, ok := managed[fleet]
+	if !ok {
+		var err error
+		if m, err = reg.FleetManaged(fleet); err != nil {
+			log.Printf("console: load economics: fleet %s managed lookup: %v; excluding its box from the cost model", fleet, err)
+			m = false
+		}
+		managed[fleet] = m
+	}
+	return m
+}
+
 // loadRoutesForEconomics resolves the routes sweepUsage needs to attribute
 // sampled units to accounts, DEGRADING rather than failing when the
 // registry is missing or unreadable — the opposite of openPassRegistry's
@@ -485,16 +614,21 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 // unit), and the dashboard still renders with a visible warning rather than
 // a blank 500 — precedent: commit 0958fa3, instances health degrading on a
 // console with no registry rather than failing the page.
-func (s *Server) loadRoutesForEconomics(ctx context.Context) (routes []registry.Route, warning string) {
+//
+// The same reg is also returned for sweepUsage's fleet-account lookups
+// (boxRef.account, economicspass.go) — a second open would just re-read the
+// same file for no reason, and reg degrades exactly like routes: nil on
+// failure, sweepScopes falls every fleet's usage to release.OpsAccount.
+func (s *Server) loadRoutesForEconomics(ctx context.Context) (routes []registry.Route, reg *registry.Registry, warning string) {
 	reg, err := s.openPassRegistry()
 	if err != nil {
-		return nil, fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", err)
+		return nil, nil, fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", err)
 	}
 	routes, err = reg.List()
 	if err != nil {
-		return nil, fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", err)
+		return nil, nil, fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", err)
 	}
-	return routes, ""
+	return routes, reg, ""
 }
 
 // loadActiveScenario resolves economics.ActiveKey -> named scenario ->

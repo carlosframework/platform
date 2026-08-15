@@ -213,6 +213,60 @@
 {{template "econ_knob_drawer" .}}
 </div>
 
+{{/* Instance catalog (Task 6): the root-signed price list private-instance
+     provisioning reads to quote and rent a dedicated box. Read-only table
+     from .Catalog (nil+no .CatalogErr when nothing has been set yet; nil+
+     .CatalogErr when the read degraded — handleEconomics's own doc
+     comment on why these two render DIFFERENT copy, review finding) plus
+     a raw-JSON save form, the same "textarea of the whole shape" pattern
+     as the manual bill form above: no per-field inputs, since ONE JSON
+     array round-trips every row's seven fields at once and this table
+     only needs to stay in sync with whatever release.CatalogRow carries,
+     not grow a knob per field. 503 (no signing key on this host) renders
+     no form at all — the door would refuse it anyway. The hidden set_at
+     field is the lost-update guard (review finding): it carries the
+     SetAt this page was rendered from, "" when .Catalog is nil (covers
+     BOTH the no-catalog-yet and could-not-verify cases — either way there
+     is no known-good SetAt to submit), and
+     handleEconomicsCatalogSave refuses the save if the store's current
+     SetAt has moved on since. */}}
+<h2>Instance catalog</h2>
+{{if .CatalogErr}}
+<p class="small error">{{icon "triangle-alert"}} The instance catalog could not be verified: {{.CatalogErr}}</p>
+{{else if .Catalog}}
+<p class="small">Set {{fmtTime .Catalog.SetAt}}{{if .Catalog.Actor}} by {{.Catalog.Actor}}{{end}}</p>
+{{if .Catalog.Rows}}
+<div class="tablewrap">
+<table>
+  <tr><th>Provider</th><th>Region</th><th>Instance type</th><th>Arch</th><th>$/hour</th><th>AMI</th><th>Root GB</th></tr>
+  {{range .Catalog.Rows}}
+  <tr>
+    <td>{{.Provider}}</td>
+    <td>{{.Region}}</td>
+    <td>{{.InstanceType}}</td>
+    <td>{{.Arch}}</td>
+    <td>{{usd4 .HourlyUSD}}</td>
+    <td>{{.AMI}}</td>
+    <td>{{.RootGB}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No rows in the catalog.</p>{{end}}
+{{else}}<p class="small">No catalog has been set yet.</p>{{end}}
+{{if .CanPromote}}
+<details class="reveal">
+<summary>Edit catalog</summary>
+<p class="small">Paste the whole row set as JSON and save — this replaces the catalog wholesale, root-signed. Each row: provider, region, instance_type, arch, hourly_usd, ami, root_gb.</p>
+<form method="post" action="/fleet/economics/catalog">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="set_at" value="{{catalogSetAtHidden .Catalog}}">
+  <p><textarea name="rows" rows="8" cols="80" placeholder='[{"provider":"aws","region":"eu-west-1","instance_type":"m7g.large","arch":"arm64","hourly_usd":0.0816,"ami":"ami-0123456789abcdef0","root_gb":40}]'>{{if .Catalog}}{{catalogRowsJSON .Catalog.Rows}}{{end}}</textarea></p>
+  <button type="submit">Save catalog</button>
+</form>
+</details>
+{{else}}<p class="small">No signing key on this host — catalog editing is disabled.</p>{{end}}
+
 <script type="application/json" id="econ-data">{{.Economics.DataJSON}}</script>
 <script>
 (function () {
@@ -293,13 +347,22 @@
       var load = payload.boxLoads[box];
       var alloc = boxResults[box];
       if (!load || !alloc) { return; }
-      var revenue = 0;
-      Object.keys(alloc.perAccount).forEach(function (acct) {
-        var total = totalAllocated[acct];
-        if (!total) { return; }
-        var share = alloc.perAccount[acct] / total;
-        revenue += (accounts[acct] ? accounts[acct].revenueUSD : 0) * share;
-      });
+      // A rented box earns its captured rental rate directly (server-computed
+      // Hours × HourlyUSD, invariant under a knob tweak); every other box is
+      // attributed its tenants' revenue by allocated share. Mirrors the Go
+      // boxRows loop (economicsview.go).
+      var revenue;
+      if (payload.rentedRevenue && payload.rentedRevenue[box] != null) {
+        revenue = payload.rentedRevenue[box];
+      } else {
+        revenue = 0;
+        Object.keys(alloc.perAccount).forEach(function (acct) {
+          var total = totalAllocated[acct];
+          if (!total) { return; }
+          var share = alloc.perAccount[acct] / total;
+          revenue += (accounts[acct] ? accounts[acct].revenueUSD : 0) * share;
+        });
+      }
       var util = alloc.totalUSD > 0 ? 1 - alloc.idleUSD / alloc.totalUSD : 0;
       setCellText(row, ".js-hours", load.hours.toFixed(2));
       setCellText(row, ".js-cost", usd(alloc.totalUSD));

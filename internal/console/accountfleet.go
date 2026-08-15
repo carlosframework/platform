@@ -26,11 +26,16 @@ package console
 
 import (
 	"context"
+	"crypto/subtle"
+	"fmt"
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // sharedFleetCard is the platform's own fleet as this account sees it:
@@ -220,4 +225,159 @@ func (s *Server) handleFleetBYO(w http.ResponseWriter, r *http.Request) {
 	p.Title = "Bring your own fleet"
 	p.ActiveNav = "fleet"
 	s.render(w, http.StatusOK, "fleet_byo", p)
+}
+
+// ---- Rent boxes (Task 12: 2026-08-13-private-instances-design.md §5) -------
+//
+// The console door onto provisionBoxes (boxes.go) — the SAME walk
+// handleAPIBoxCreate drives, not a copy: one implementation, two doors. This
+// file only assembles what the page needs to show and translates the walk's
+// (status, message) into either a redirect-with-flash (ordinary success) or
+// an inline re-render (an ordinary refusal — quota, unknown catalog row,
+// name conflict — none of which are the member's fault to chase through a
+// flash banner on a page that has forgotten what they typed).
+
+// rentRow is one catalog row as the rent page presents it to a member
+// choosing a box: the four facts a purchase decision needs, never the AMI or
+// root_gb (a provisioning detail, not something to pick between).
+type rentRow struct {
+	Provider     string
+	Region       string
+	InstanceType string
+	HourlyUSD    float64
+}
+
+// assembleFleetRent reads the priced catalog and this account's quota
+// headroom — the two facts both the GET page and a refused POST re-render
+// need. Soft-fail like the rest of this file: a catalog or quota read that
+// cannot complete costs its own section, never the page. A missing catalog
+// (release.ReadCatalog's own (nil, nil) contract) is empty rows, not a warn
+// — "no catalog configured yet" is not a fault.
+func (s *Server) assembleFleetRent(ctx context.Context, acct *Account) (rows []rentRow, quota, active int, warn string) {
+	quota = s.store.BoxQuota(acct.Sqid)
+	active, err := s.store.ActiveBoxCount(acct.Sqid)
+	if err != nil {
+		log.Printf("console: fleet rent %s: active count: %v", acct.Sqid, err)
+		warn = "Could not check your box quota."
+	}
+	if s.cfg.Releases == nil || len(s.cfg.ReleasePub) == 0 {
+		return nil, quota, active, warn
+	}
+	cat, err := release.ReadCatalog(ctx, s.cfg.Releases, s.cfg.ReleasePub)
+	if err != nil {
+		log.Printf("console: fleet rent %s: read catalog: %v", acct.Sqid, err)
+		if warn == "" {
+			warn = "Could not read the instance catalog."
+		}
+		return nil, quota, active, warn
+	}
+	if cat == nil {
+		return nil, quota, active, warn
+	}
+	rows = make([]rentRow, 0, len(cat.Rows))
+	for _, row := range cat.Rows {
+		rows = append(rows, rentRow{
+			Provider: row.Provider, Region: row.Region,
+			InstanceType: row.InstanceType, HourlyUSD: row.HourlyUSD,
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Region != rows[j].Region {
+			return rows[i].Region < rows[j].Region
+		}
+		return rows[i].InstanceType < rows[j].InstanceType
+	})
+	return rows, quota, active, warn
+}
+
+// fillRentPage fills the chrome + the assembled catalog/quota section — the
+// GET render and the POST's own-page refusal re-render share every field
+// down to this, so a refusal never shows a stale or half-built page.
+func (s *Server) fillRentPage(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role string) page {
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Rent boxes"
+	p.ActiveNav = "fleet"
+	rows, quota, active, warn := s.assembleFleetRent(r.Context(), acct)
+	p.RentRows = rows
+	p.RentQuota = quota
+	p.RentActive = active
+	p.RentRemaining = quota - active
+	if p.RentRemaining < 0 {
+		p.RentRemaining = 0
+	}
+	if warn != "" && p.FlashErr == "" {
+		p.FlashErr = warn
+	}
+	return p
+}
+
+// handleFleetRentForm serves GET /a/{sqid}/fleet/rent: the priced catalog to
+// choose from and this account's quota headroom. Gate is handleFleetBYO's —
+// a read, so a member sees exactly what an owner does.
+func (s *Server) handleFleetRentForm(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.fillRentPage(w, r, addr, raw, acct, role)
+	s.render(w, http.StatusOK, "fleet_rent", p)
+}
+
+// handleFleetRentSubmit answers the rent form's POST: drive provisionBoxes,
+// the SAME walk both doors call (boxes.go's package doc comment). Gate
+// matches every other account-scoped write in this package — membership,
+// then CSRF — with no owner check on top: renting is a member action, the
+// same posture `carlos boxes create` takes for any bearer on the account
+// (apiAccount has no role gate either).
+//
+// provisionBoxes' translation contract (boxes.go): (out, 0, "") landed —
+// flash + redirect to the fleet this fleet's new boxes belong to, the same
+// "go look at the thing you just changed" fleets.go's own mutation POSTs
+// use (fleetPageURL). A non-zero status with an EMPTY message is the
+// cross-account fleet-name refusal, answered as a byte-identical 404 exactly
+// as handleAPIBoxCreate answers it — never a message that would confirm a
+// managed fleet by that name exists in another account. Any OTHER non-zero
+// status (quota, unknown catalog row, name conflict, a cloud call that
+// failed) is an ORDINARY refusal: re-render this same page, catalog and
+// quota headroom and all, with the walk's own message inline — never a bare
+// redirect-to-flash that leaves the member re-typing what they just chose,
+// and never a 500 for a refusal the walk itself already classified.
+func (s *Server) handleFleetRentSubmit(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	fleet := strings.TrimSpace(r.FormValue("fleet"))
+	region := strings.TrimSpace(r.FormValue("region"))
+	instanceType := strings.TrimSpace(r.FormValue("instance_type"))
+	count, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("count")))
+
+	out, status, msg := s.provisionBoxes(r.Context(), acct, addr, fleet, region, instanceType, count)
+	switch {
+	case status == http.StatusNotFound && msg == "":
+		http.NotFound(w, r)
+		return
+	case status != 0:
+		p := s.fillRentPage(w, r, addr, raw, acct, role)
+		p.RentFleet, p.RentRegion, p.RentInstanceType = fleet, region, instanceType
+		if count > 0 {
+			p.RentCount = strconv.Itoa(count)
+		}
+		p.FlashErr = msg
+		s.render(w, status, "fleet_rent", p)
+		return
+	}
+	// provisionBoxes already audits one line per box provisioned (boxes.go) —
+	// this door adds no second entry, only the flash the browser needs.
+	n := len(out.Provisioned)
+	noun := "box"
+	if n != 1 {
+		noun = "boxes"
+	}
+	s.setFlash(w, "ok", fmt.Sprintf("Provisioned %d %s on %s.", n, noun, fleet))
+	http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet), http.StatusSeeOther)
 }

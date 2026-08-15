@@ -144,6 +144,31 @@ func PriceAccount(sc Scenario, account string, meters map[string]float64, alloca
 	return AccountEconomics{Account: account, CostUSD: cost, RevenueUSD: revenue, MarginFrac: margin, FreeTierPos: pos}
 }
 
+// RentedBoxHours is one rented box's metered existence over a period, carrying
+// the rate captured on its box record (never a scenario RateSheet rate). The
+// Account it belongs to is carried for callers that group revenue per account;
+// PriceRentedBoxes itself only sums.
+type RentedBoxHours struct {
+	Account   string
+	Hours     float64
+	HourlyUSD float64
+}
+
+// PriceRentedBoxes totals rented-box revenue at each row's OWN captured rate:
+// Σ Hours × HourlyUSD. This is the customer-facing rental price a rented box
+// earns — deliberately the box's captured catalog rate (usage.MeterBoxHours's
+// doc comment), never Sheet.InstanceHourUSD, which prices ordinary shared
+// instance-hours under a rate sheet. The platform's own COST for the same box
+// is a separate figure (RateCard.Boxes, AllocateBox); the gap between the two
+// is the visible margin.
+func PriceRentedBoxes(rows []RentedBoxHours) float64 {
+	var total float64
+	for _, r := range rows {
+		total += r.Hours * r.HourlyUSD
+	}
+	return total
+}
+
 // Project scales a month-to-date figure to a full month by covered days.
 func Project(mtd float64, coveredDays, daysInMonth int) float64 {
 	if coveredDays <= 0 {

@@ -79,6 +79,14 @@ only the fleet, with *no* bucket or parameter grants; statelessness is
 imposed, not promised). Generalise it only when a second deployment
 wants one.
 
+Also not a module: the **managed-fleet compute-provision grant**
+(`flagship/compute-provision.tf` in the platform-infrastructure repo) is a
+scoped inline policy that lets the console box's host role launch and manage
+per-fleet EC2 boxes. It is a deployment-local grant on the existing host role,
+not a reusable shape — see the "Managed fleets" section of
+[`../remote-host.md`](../remote-host.md) for the env contract, the
+apply-then-set order, and the per-account facts to confirm.
+
 ## region-remote-host
 
 What an off-cloud CARLOS host (customer fleets and tito's hq)

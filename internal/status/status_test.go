@@ -236,6 +236,60 @@ func TestCollectBoxCarriesRawMetrics(t *testing.T) {
 	}
 }
 
+// ---- Task 4: instance_type (IMDS instance type, private) ------------------
+
+// TestCollectBoxCarriesInstanceType proves CollectBox attaches
+// Probes.InstanceType onto Box.Metrics.InstanceType unbanded, like Release
+// and Tunnel above, and that the wire key is "instance_type".
+func TestCollectBoxCarriesInstanceType(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", InstanceType: "t4g.small"}, time.Now())
+	if b.Metrics == nil || b.Metrics.InstanceType != "t4g.small" {
+		t.Fatalf("metrics.instance_type = %+v, want t4g.small", b.Metrics)
+	}
+	j, err := json.Marshal(b.Metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(j), `"instance_type":"t4g.small"`) {
+		t.Fatalf("marshaled metrics missing instance_type: %s", j)
+	}
+}
+
+// TestInstanceTypeWireAdditive proves the field is additive in both
+// directions per CLAUDE.md's "wire-shape changes are additive" rule: a
+// snapshot written before this field existed (no such key in metrics) must
+// still parse, reading InstanceType as "" rather than failing or guessing —
+// the off-EC2 shape every Pi/dev box publishes today. A box that DOES know
+// its instance type round-trips it unchanged through WriteBox.
+func TestInstanceTypeWireAdditive(t *testing.T) {
+	old := `{"generated_at":"2026-08-04T00:00:00Z","label":"box-old","routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},"adoption_running":null,"expired_canaries":null,"metrics":{"release":"abc1234"}}`
+	var b status.Box
+	if err := json.Unmarshal([]byte(old), &b); err != nil {
+		t.Fatalf("a pre-instance-type snapshot must still parse: %v", err)
+	}
+	if b.Metrics == nil || b.Metrics.InstanceType != "" {
+		t.Fatalf("instance_type = %q, want empty for a snapshot written before the field existed", b.Metrics.InstanceType)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	fresh := status.CollectBox(nil, status.Probes{MachineID: "m2", InstanceType: "c7g.medium"}, time.Now())
+	if err := status.WriteBox(ctx, s, fresh); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, "status/boxes/"+fresh.Label+".json")
+	if err != nil {
+		t.Fatalf("Get written box: %v", err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(raw, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	if round.Metrics == nil || round.Metrics.InstanceType != "c7g.medium" {
+		t.Errorf("written box instance_type = %+v, want c7g.medium: %s", round.Metrics, raw)
+	}
+}
+
 // TestCollectBoxOmitsMetricsWhenAllUnknown proves the all-unknown case
 // really omits the block rather than attaching an empty-but-present
 // BoxMetrics{} — the same "unknown stays absent" rule every other Box field

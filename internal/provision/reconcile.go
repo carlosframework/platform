@@ -82,6 +82,24 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 	return rt
 }
 
+// wantRoute is routeFor plus the fleet-dispatch shape a platform box mints
+// for a record it does not itself serve (Reconcile's jurisdiction switch):
+// dispatchOnly blanks Socket and DBPath after derivation, the same shape
+// domains.mintedRoute already uses for a fleet-placed platform apex
+// (internal/domains/reconcile.go) — the record's backing process lives on
+// the fleet box, not this one, so a local socket/db path here would name a
+// file nothing ever creates rather than a route to anything. Every caller
+// that used to call routeFor directly to learn "what should this row look
+// like" goes through this instead, so the dispatch shape can never drift
+// between the mint, converge-shape-check and adopt call sites.
+func wantRoute(rec Record, dataDir, seed string, dispatchOnly bool) registry.Route {
+	rt := routeFor(rec, dataDir, seed)
+	if dispatchOnly {
+		rt.Socket, rt.DBPath = "", ""
+	}
+	return rt
+}
+
 // upstreamCols renders a record's THREE upstream columns exactly as a minted
 // route carries them: the legacy single addr, the comma-joined addr set, and
 // the probe-config JSON.
@@ -327,6 +345,13 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 // the removal phase for the whole pass — a transient read failure must
 // never mass-retire a fleet. Minting is additive and always safe, so it
 // proceeds regardless.
+//
+// A record placed on a fleet (Region a registry.FleetPlacement value) is
+// also minted by every other NON-FLEET box that serves the record's pool,
+// not only the fleet's own — as a socketless, dbless DISPATCH row
+// (wantRoute), so that box's own edge can forward the host to the fleet
+// through fleetProxy instead of having no route at all for it. See the
+// jurisdiction switch below.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -336,6 +361,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	if err != nil {
 		return err
 	}
+	// selfIsFleet is this box's OWN placement, computed once: it separates a
+	// fleet box serving its own fleet's records (full-fat, unchanged) from a
+	// platform box that can only reach a fleet-placed record's real backing
+	// process through the edge's fleetProxy — see the jurisdiction switch
+	// below and the removal-phase scope check it mirrors.
+	_, selfIsFleet := registry.FleetPlacement(cfg.Region)
 
 	// --- collect in-scope records --------------------------------------------
 	keys, err := s.List(ctx, "apps/")
@@ -343,6 +374,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		return fmt.Errorf("provision: list apps: %w", err)
 	}
 	recs := map[string]Record{} // host -> record, in-scope only
+	// dispatchOnly marks the hosts (by rec.Host) this pass owns as a fleet
+	// DISPATCH row rather than the record's full-fat local route — set by the
+	// jurisdiction switch below, read by wantRoute at every mint/converge/
+	// adopt call site so the blanked-Socket/DBPath shape can never drift
+	// between them.
+	dispatchOnly := map[string]bool{}
 	// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
 	// but whose body could not be trusted — unparseable JSON, or a body that
 	// disagrees with its own path. Such a host must NEVER be treated as "the
@@ -418,7 +455,44 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			protect[host] = true
 			continue
 		}
-		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+		_, recIsFleet := registry.FleetPlacement(rec.Region)
+		// dispatch is a LOCAL verdict for this one record — not yet written
+		// to dispatchOnly. Two records can name the same host (a real
+		// collision the dup check below exists to arbitrate), and if this
+		// record turns out to be the LOSER, its dispatch-or-not verdict must
+		// never reach dispatchOnly at all: writing it here, before the dup
+		// check, let a fleet-placed loser mark the WINNER's host
+		// dispatch-only — the winner then minted socketless despite being
+		// this box's own full-fat record, with nothing in the log but an
+		// ordinary duplicate-host line to explain why.
+		dispatch := false
+		switch {
+		case rec.Region == cfg.Region && poolServed(cfg.Pools, rec.Pool):
+			// This box's own scope, including a fleet box serving its own
+			// fleet's records (rec.Region == cfg.Region == "fleet/<name>").
+		case recIsFleet && !selfIsFleet && poolServed(cfg.Pools, rec.Pool):
+			// A platform box holding a fleet-placed record it does not
+			// itself serve: mint/converge the DISPATCH shape only (wantRoute
+			// blanks Socket/DBPath) so this box's own edge can find the
+			// fleet through registry.FleetPlacement + fleetProxy instead of
+			// 404ing every request that lands here for the host.
+			//
+			// A dispatch row is deliberately left release.Adoptable (Kind
+			// instance, App set, not Platform, Status ready) rather than
+			// filtered out of the three passes that key on it —
+			// host/agent.go's fastMembers 2s canary sweep stages releases
+			// for it, appconfig/sync.go decrypts and syncs its app config,
+			// and caps_pass.go advisory-lists it as an exec candidate — on
+			// PURPOSE: this box's own adopt pass is what stamps t.Version on
+			// the row, and edge.go's versionHeader (what `carlos deploy`
+			// polls) reads that stamp. Excluding dispatch rows from adoption
+			// would leave every platform box's edge answering with a blank
+			// or stale X-Carlos-Version for a fleet-placed host forever. The
+			// staging and decrypted-config cost this buys on a box the app
+			// never runs on is accepted: config exposure adds nothing while
+			// a deployment shares one secrets key across every box (#179).
+			dispatch = true
+		default:
 			continue // another agent's jurisdiction, not this pass's business
 		}
 		// Two accounts writing the same host is a collision this pass
@@ -431,6 +505,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		recs[rec.Host] = rec
+		dispatchOnly[rec.Host] = dispatch
 	}
 
 	// --- manifest seed cache, per (acct, app), lazily -------------------------
@@ -526,17 +601,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// exact route this branch hardcoded before they existed — that is
 			// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
 			// TestReconcileMints.
-			nr := routeFor(rec, cfg.DataDir, seed)
+			nr := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
+			kindLabel := nr.Kind
+			if dispatchOnly[rec.Host] {
+				kindLabel += " dispatch" // operator-visible: this row has no local socket/db by design
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would mint %s route %s (app %q acct %q channel %q)",
-					nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
+					kindLabel, rec.Host, rec.App, rec.Account, rec.Channel)
 				continue
 			}
 			if err := reg.Upsert(nr); err != nil {
 				log.Printf("provision: mint %s: %v", rec.Host, err)
 				continue
 			}
-			log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
+			log.Printf("provision: minted %s route %s (app %q acct %q)", kindLabel, rec.Host, rec.App, rec.Account)
 		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
 			// The columns this record owns (design §4.1, issue #130). Narrow
 			// UPDATEs, never a re-Upsert: a read-modify-write racing a
@@ -577,15 +656,106 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// healthy row — the exact "undiagnosable refusal" this message was
 			// widened to prevent. What remains are the columns nothing
 			// converges in place: the route CLASS and the two filesystem paths
-			// derived from it.
-			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
-				(rec.Unit != "" && want.Unit != existing.Unit) ||
-				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
+			// derived from it — except for the one path-only transition the
+			// switch below converges (fleet placement clearing them), because
+			// dispatchOnly proves the record's desired value for both is "".
+			//
+			// Region is part of classDiffers, not a fourth "converges in
+			// place" column: the dispatch-clearing arm below is safe ONLY
+			// because a Region-converged row (existing.Region already
+			// "fleet/<name>") is what the edge's FleetPlacement dispatch
+			// case actually matches on. A row this pass has not (yet) seen
+			// Region converge on — existing.Region still "ie" while the
+			// record has moved to "fleet/pi", the state before
+			// console.SetPlacement or an earlier pass has reached this
+			// registry — must NOT have its Socket/DBPath blanked here: with
+			// Region still local, blanking them would leave a route neither
+			// the local Socket path nor the fleet dispatch path can serve,
+			// silently turning "warns, keeps serving the old socket" into
+			// "serves nothing." Falling through to the loud default arm
+			// below is correct in that state — it warns AND leaves the row
+			// exactly as it was, still serving locally until Region itself
+			// converges (by whatever process converges it: SetPlacement, or
+			// a fresh mint after removal) and this arm can safely run.
+			want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
+			classDiffers := want.Kind != existing.Kind || want.Region != existing.Region ||
+				(rec.Unit != "" && want.Unit != existing.Unit)
+			pathsDiffer := want.Socket != existing.Socket || want.DBPath != existing.DBPath
+			switch {
+			case !classDiffers && !pathsDiffer:
+				// Already converged; nothing to log or write.
+			case !classDiffers && dispatchOnly[rec.Host]:
+				// `carlos apps place` moving an already-provisioned LOCAL
+				// instance onto a fleet mid-lifecycle is this feature's most
+				// likely path, and it leaves exactly this row: the class and
+				// unit agree, only the two process-location columns differ,
+				// because the record now wants the dispatch shape (blank
+				// Socket/DBPath — wantRoute derives that from dispatchOnly)
+				// and the row still carries the local instance's real ones.
+				// That is convergeable, not a shape mismatch: dispatchOnly
+				// being true is what proves `want`'s Socket/DBPath are both
+				// "", so clearing the row's Socket/DBPath can never write a
+				// stray path somewhere this pass doesn't fully own the shape
+				// of.
+				//
+				// Narrow CAS setters, never Upsert — this branch's whole
+				// discipline (see convergeOwned's doc comment: a read-modify-
+				// write racing SetVersions/SetNextDue must not clobber them).
+				// Nothing here TOUCHES the parked database file on disk —
+				// only the row's pointer to it.
+				//
+				// classDiffers above already guarantees existing.Region is
+				// the fleet placement (a Region-diverged row takes the
+				// default arm instead, never this one) — dropping the
+				// pointer here does not change what a HUB edge serves: it
+				// dispatches through fleetProxy on Region alone
+				// (registry.FleetPlacement + e.tunnels != nil), checked
+				// before Socket, so the stale local Socket was already dead
+				// weight on that edge. A HUB-LESS edge (e.tunnels == nil)
+				// has no fleet case to fall into at all and degrades straight
+				// to Socket/Addr (internal/edge/edge.go) — for THAT edge,
+				// clearing Socket here removes its only remaining fallback
+				// and the host goes unserved. That is the accepted dark-fleet
+				// contract for a box with no hub, not a bug this convergence
+				// introduces: a hub-less edge was never going to reach the
+				// fleet-placed backend either way, tunnel or no tunnel.
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would converge %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
+						rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
+					continue
+				}
+				// The combined "converged" line below is the record of what
+				// actually landed — it must not print over a setter that
+				// refused, or the log would claim a shape the row does not
+				// carry. Each setter logs its own failure; the success line
+				// only follows when everything it claims is true.
+				ok := true
+				if existing.Socket != want.Socket {
+					if err := reg.SetSocket(rec.Host, existing.Socket, want.Socket); err != nil {
+						log.Printf("provision: converge socket on %s: %v", rec.Host, err)
+						ok = false
+					}
+				}
+				if existing.DBPath != want.DBPath {
+					if err := reg.SetDBPath(rec.Host, existing.DBPath, want.DBPath); err != nil {
+						log.Printf("provision: converge db path on %s: %v", rec.Host, err)
+						ok = false
+					}
+				}
+				if ok {
+					log.Printf("provision: converged %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
+						rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
+				}
+			default:
+				// Every OTHER shape disagreement — including the reverse
+				// migration (a dispatch row whose record has moved back to
+				// this box) — is left exactly as before: not converged in
+				// place, logged loudly, `carlos remove` the last resort.
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-					"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+					"(kind %q/%q unit %q/%q region %q/%q socket %q/%q db %q/%q) — not converged in place; "+
 					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
 					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
-					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
+					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit, want.Region, existing.Region,
 					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 			}
 		default:
@@ -596,7 +766,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// as before: adoption grants this pass's removal phase authority
 			// over the row, so the match test is the only thing standing
 			// between a backfill and a retired production route.
-			want := routeFor(rec, cfg.DataDir, seed)
+			want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
 			if reason := shapeMismatch(existing, want); reason != "" {
 				log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
 					rec.Host, reason)
@@ -640,6 +810,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// absence from the record set this pass just read (the bucket's own
 	// decision to retire the instance, not a guess this pass made).
 	//
+	// Scope mirrors the jurisdiction switch above exactly, including its
+	// dispatch arm: a platform box that minted a fleet-placed record's
+	// DISPATCH row (Region a fleet placement, this box's own Region not) has
+	// the same standing to remove that row once the record disappears as it
+	// had to mint it — rt.Provisioned is what makes that safe, since a
+	// hand-added route with a fleet-shaped Region never carries it. A route
+	// this box neither owns outright NOR minted as a dispatch row is left
+	// alone, same as any other out-of-jurisdiction row.
+	//
 	// What reaches reg.Delete here may carry Backing, Tunnel or Caps even
 	// though shapeMismatch refuses to ADOPT a row carrying any of them: those
 	// refusals cover the adoption instant only. `carlos route -backing/-unit/
@@ -650,7 +829,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// the adoption guard is not mistaken for a standing guarantee.
 	if !readFailed {
 		for _, rt := range routes {
-			if !rt.Provisioned || rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
+			_, rtIsFleet := registry.FleetPlacement(rt.Region)
+			inScope := rt.Region == cfg.Region || (rtIsFleet && !selfIsFleet)
+			if !rt.Provisioned || !inScope || !poolServed(cfg.Pools, rt.Pool) {
 				continue
 			}
 			if _, ok := recs[rt.Host]; ok {

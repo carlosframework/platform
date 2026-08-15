@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -176,6 +177,21 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 			return fmt.Sprintf("-$%.2f", -v)
 		}
 		return fmt.Sprintf("$%.2f", v)
+	},
+	// usd4 is usd's twin at four decimal places — the ONE place %.2f loses
+	// real information: a per-hour instance rate. A box quoted at
+	// $0.0816/hour rounds to $0.08 under usd, and anything under half a
+	// cent an hour rounds to $0.00 — silent on the one page that is the
+	// operator's visual confirmation of the price they just root-signed.
+	// Review finding (Task 6 follow-up), catalog table's $/hour column only.
+	"usd4": func(v float64) string {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "—"
+		}
+		if v < 0 {
+			return fmt.Sprintf("-$%.4f", -v)
+		}
+		return fmt.Sprintf("$%.4f", v)
 	},
 	// pctf is pct (above) for a plain, never-nil float64 — margin and
 	// utilization fractions (economics.AccountEconomics.MarginFrac,
@@ -370,6 +386,28 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// (economics_accounts.html) — see econlistquery.go's doc comment on the
 	// func itself for why it preserves Q/Pos but drops Cursor.
 	"econPeriodURL": econPeriodURL,
+	// catalogRowsJSON marshals the instance catalog's rows for the edit
+	// form's textarea — scenarioJSON's twin for the door at
+	// /fleet/economics/catalog (handleEconomicsCatalogSave), which parses
+	// this same shape back.
+	"catalogRowsJSON": func(rows []release.CatalogRow) (string, error) {
+		raw, err := json.Marshal(rows)
+		return string(raw), err
+	},
+	// catalogSetAtHidden renders the lost-update guard's hidden form
+	// value: the SetAt the operator's page was actually rendered from, ""
+	// when there is no catalog yet (the create case — see
+	// handleEconomicsCatalogSave's staleness check, which treats "" as
+	// legal only when the store ALSO currently has none). catalogSetAtParse
+	// (economicspass.go) is this value's exact read-back twin — change the
+	// layout in both places together or a legitimate save starts refusing
+	// itself as stale.
+	"catalogSetAtHidden": func(c *release.Catalog) string {
+		if c == nil {
+			return ""
+		}
+		return c.SetAt.UTC().Format(catalogSetAtLayout)
+	},
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -476,6 +514,23 @@ type Config struct {
 	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
 	// construction, same as RedirectHosts is normalized into `redirects`.
 	DelegationZone string
+	// Compute is the cloud provisioner the managed-box doors launch and
+	// terminate instances through (private-instances, Task 10), built at boot
+	// from CARLOS_COMPUTE_BACKEND. nil is an ordinary deployment shape: box
+	// rental is simply unavailable and the doors refuse with 503, exactly like
+	// StoreProvisioner. The fleet DATA bucket rides StoreProvisioner (a
+	// managed fleet's data bucket is created and reaped through the same
+	// objstore seam as a tenant store); Compute owns only the EC2/IAM half.
+	Compute compute.Provisioner
+	// ComputeBucketPrefix is CARLOS_COMPUTE_BUCKET_PREFIX — the head of every
+	// managed-fleet data bucket name (`<prefix>-<fleet>`). Stamped into a
+	// bucket name and an IAM policy resource, so it is validated fatal-at-boot
+	// (main.go) the same way CARLOS_STORE_BUCKET_PREFIX is.
+	ComputeBucketPrefix string
+	// BoxQuotaDefault is CARLOS_BOXES_QUOTA_DEFAULT — the fallback per-account
+	// managed-box quota, applied into the store at construction
+	// (SetBoxQuotaDefault). 0 leaves the store's own default (2) in place.
+	BoxQuotaDefault int
 }
 
 // Server is the console's http.Handler.
@@ -553,6 +608,28 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// boxLocks serializes the managed-box provision walk per ACCOUNT (keyed by
+	// sqid): the console is single-process per deployment, so an in-process
+	// mutex is the whole story. Per-account, not per-fleet, so the quota gate
+	// is atomic across a member's fleets — without it, two concurrent `boxes
+	// create` walks both read active=0, both pass the quota gate, both pick
+	// label b1 and (AWS's findBox/RunInstances being a TOCTOU with no
+	// ClientToken) launch TWO instances for the same (fleet, label), the second
+	// of which orphans on rm and bills forever. See lockAccountBoxes.
+	boxLocks sync.Map // sqid -> *sync.Mutex
+}
+
+// lockAccountBoxes takes the per-account box-walk lock and returns its unlock.
+// The lock spans the WHOLE provision walk (quota read through the last box's
+// commit), which is what turns a concurrent second walk into a strictly
+// sequential re-run — and a re-run reads the first walk's committed rows, so it
+// either completes different labels or refuses at the now-accurate quota,
+// rather than double-spending.
+func (s *Server) lockAccountBoxes(sqid string) func() {
+	m, _ := s.boxLocks.LoadOrStore(sqid, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // normalizeDelegationZone lowercases, trims, and shape-validates raw (from
@@ -611,6 +688,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		return nil, err
 	}
 	km.SetSigningKey(key)
+	// The env box-quota default flows into the store here — BoxQuota is a store
+	// method and the store is the one place the fallback can live.
+	st.SetBoxQuotaDefault(cfg.BoxQuotaDefault)
 	s := &Server{
 		cfg:       cfg,
 		store:     st,
@@ -659,6 +739,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// wrong-method request is byte-identical to an unknown route.
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
+	// The root-signed instance-type catalog (Task 6): same gate shape and
+	// same no-method-prefix reasoning as the two doors above.
+	s.mux.HandleFunc("/fleet/economics/catalog", s.handleEconomicsCatalogSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
@@ -668,6 +751,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
 	s.mux.HandleFunc("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
 	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
+	// The rent flow (Task 12): same gate shape, its own GET/POST pair beside
+	// BYO's — one implementation of the actual walk (boxes.go's
+	// provisionBoxes), two console routes plus the CLI API door.
+	s.mux.HandleFunc("GET /a/{sqid}/fleet/rent", s.handleFleetRentForm)
+	s.mux.HandleFunc("POST /a/{sqid}/fleet/rent", s.handleFleetRentSubmit)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
@@ -902,6 +990,20 @@ type page struct {
 	EconAccounts econAccountsPage
 	EconQuery    econAccountQuery
 
+	// /fleet/economics: the root-signed instance-type catalog (Task 6),
+	// read alongside the rest of the page — nil+empty CatalogErr means no
+	// catalog has been set yet (release.ReadCatalog's own "missing"
+	// contract, nil, nil). Nil+non-empty CatalogErr is the OTHER case
+	// ReadCatalog's doc comment insists callers never collapse into the
+	// first: unreadable, unverifiable (wrong key, tampered) or malformed —
+	// review finding, Task 6 follow-up. The template must render these two
+	// differently: "no catalog set" is not the same claim as "a catalog
+	// exists here but could not be verified", and showing the former for
+	// the latter is an affirmative false statement to the one human who
+	// could otherwise notice a tampered price list.
+	Catalog    *release.Catalog
+	CatalogErr string
+
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
 	// are decoration on this page and must never be the reason it fails.
@@ -983,6 +1085,21 @@ type page struct {
 	// never re-derivable from a later view of this same page.
 	RotatedLabel string
 	RotatedToken string
+
+	// /a/{sqid}/fleet/rent (accountfleet.go, Task 12): the priced catalog a
+	// member picks a box from, and their quota headroom — RentRemaining is
+	// pre-clamped to >=0 so the template never needs template-side
+	// arithmetic. RentFleet/RentRegion/RentInstanceType/RentCount echo the
+	// submitted form back ONLY on a refused POST's inline re-render, so a
+	// refusal never costs the member what they already typed.
+	RentRows         []rentRow
+	RentQuota        int
+	RentActive       int
+	RentRemaining    int
+	RentFleet        string
+	RentRegion       string
+	RentInstanceType string
+	RentCount        string
 }
 
 // IsOwner is the template's one permission question.
@@ -1764,7 +1881,28 @@ func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
 		return
 	}
-	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view}
+	// The instance-type catalog (Task 6) is decoration on this page, same
+	// posture as Hosts on /fleet: a read failure logs and leaves the
+	// section rendering a DEGRADED state rather than failing a page that
+	// already has its answer — but "degraded" and "empty" are different
+	// claims. cat==nil, catalogErr=="" is ReadCatalog's genuine "nothing
+	// set yet" (nil, nil); cat==nil, catalogErr!="" is everything else
+	// (unreadable, unverifiable, malformed) — ReadCatalog's own doc
+	// comment forbids a caller collapsing the second into the first, and
+	// this page is the one place an operator could actually notice a
+	// tampered price list, so it must say so rather than showing the
+	// empty-state copy (review finding, Task 6 follow-up).
+	cat, catErr := release.ReadCatalog(r.Context(), s.cfg.Releases, s.cfg.ReleasePub)
+	catalogErr := ""
+	if catErr != nil {
+		log.Printf("console: economics: catalog: %v", catErr)
+		catalogErr = catErr.Error()
+		cat = nil
+	}
+	// CanPromote doubles as "a signing key is configured on this host" here
+	// — the same condition handleEconomicsCatalogSave gates its write on,
+	// so the edit form only renders where the door would actually accept it.
+	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view, Catalog: cat, CatalogErr: catalogErr, CanPromote: s.cfg.Key != nil}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "economics", p)
 }
