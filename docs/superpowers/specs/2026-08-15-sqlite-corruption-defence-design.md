@@ -172,16 +172,36 @@ largest single database — but on tmpfs that still means **the ceiling has to
 exceed the biggest tenant**, so the drill would begin failing on exactly the
 databases it exists to vouch for, about 30M of growth away.
 
-The fix is to stop restoring into RAM: both drill units now carry
-`CacheDirectory=carlos-verify` and `Environment=TMPDIR=%C/carlos-verify`, so
-restores land on disk and `MemoryMax` bounds litestream's working set (tens of
-MB) rather than tenant size. Pinned by
+Both drill units now carry `CacheDirectory=carlos-verify` and
+`Environment=TMPDIR=%C/carlos-verify`, so restores land on disk. Pinned by
 `TestVerifyDrillsRestoreToDiskNotTmpfs`, because it is a one-line property
 that regresses silently — the drill keeps passing right up until a tenant
 grows.
 
-The general lesson, worth carrying: **under `PrivateTmp=yes`, temp files are
-memory.** Any unit that stages data through /tmp is charged for it.
+**What that actually buys, stated correctly.** The first framing of this fix
+(in PR #204) claimed the ceiling would then bound litestream's working set
+rather than tenant size. That is WRONG, and the box said so: page cache is
+charged to the cgroup just as tmpfs is, so the reported peak barely moved
+(485.6M on tmpfs → 494.4M on disk, same 412M tenant; tito's box-wide drill did
+fall, 194.9M → 141.3M). What changes is not the number but **what the ceiling
+does when the restore does not fit**:
+
+| | hitting `MemoryMax` |
+| --- | --- |
+| tmpfs (unevictable) | **kills** the drill |
+| page cache (reclaimable) | **throttles** it |
+
+Measured on the flagship, same 412M database, `MemoryMax=128M`: on tmpfs,
+oom-killed after 8.3s; on disk, still running after ten minutes under reclaim,
+stopped by hand. So a tenant outgrowing the ceiling now degrades instead of
+failing — but size is not irrelevant, because a badly undersized ceiling makes
+the drill crawl. `MemoryMax` must still sit comfortably above the largest
+single database. (Watch item: `seapointish.bag.oncarlos.com.db` was 412M
+against a 512M ceiling on 2026-08-16.)
+
+The general lesson, worth carrying: **files a unit stages are charged to its
+cgroup — tmpfs fatally, page cache survivably.** The fix for a drill that OOMs
+is to get the bytes onto disk; the fix for one that crawls is a bigger ceiling.
 
 ## 6. Known follow-ups
 
