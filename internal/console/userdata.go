@@ -32,18 +32,16 @@ var slugRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 // token-format change doesn't silently start failing every launch.
 var tokenHexRe = regexp.MustCompile(`^[0-9a-f]{32,128}$`)
 
-// shellDangerous reports whether s carries a character that must never
-// reach host.env unescaped. host.env is SOURCED as root
-// (". /etc/carlos/host.env") right after this script writes it, so a
-// quote, `$`, or backtick surviving into a value is a root code-execution
-// path, not just a syntax hazard — and a newline is dangerous in a second,
-// distinct way: a value containing one could smuggle a bare "EOF" line and
-// truncate the heredoc mid-file, corrupting every line the script writes
-// after it (a multi-line ReleasePubKey is the realistic way this happens,
-// no attacker required).
-func shellDangerous(s string) bool {
-	return strings.ContainsAny(s, "\n'\"$`")
-}
+// tunnelURLRe and releasePubKeyRe are the last two params that used to be
+// checked by a denylist of "dangerous" characters (shellDangerous) — round-2
+// review (reproduced: `CARLOS_RELEASE_PUBKEY=abc;touch PWNED` sourced from
+// host.env as root) showed the denylist missed `;`, `&`, `|`, `<`, `>`.
+// EVERY param this file validates is now an allowlist match, no exceptions:
+// a denylist only ever proves what its author thought to list.
+var (
+	tunnelURLRe     = regexp.MustCompile(`^https://[a-z0-9.-]+(:[0-9]+)?$`)
+	releasePubKeyRe = regexp.MustCompile(`^[A-Za-z0-9+/=]{16,512}$`)
+)
 
 // buildBoxUserData renders the cloud-init user-data for a fleet box as a
 // plain bash script (no #cloud-config — same mechanism
@@ -79,9 +77,14 @@ func shellDangerous(s string) bool {
 // /etc/motd on any failure (an ERR trap) or on success, since a managed box
 // has no SSM agent and no SSH — `aws ec2 get-console-output` is the only
 // zero-box-access channel there is; confines IMDS (169.254.169.254) to root
-// and the carlos uid after bootstrap, so no app workload on the box can read
-// the instance profile's live credentials; and shreds the on-disk copies of
-// this very script that cloud-init persists (they carry the fleet token).
+// and the carlos uid after bootstrap via an NFTABLES rule (not iptables:
+// internal/host/adopt_advice.go's nftGateUIDs — run every carlos-adopt.timer
+// pass — only ever reads `nft -n list ruleset`, so an iptables-only gate
+// reports to that advisory as no gate at all), mirroring
+// platform-infrastructure/scripts/harden-host.sh's exact rule shape (table
+// carlos_imds, chain out) so the two stay idempotent against each other; and
+// shreds the on-disk copies of this very script that cloud-init persists
+// (they carry the fleet token).
 func buildBoxUserData(p boxUserDataParams) (string, error) {
 	if !slugRe.MatchString(p.Fleet) {
 		return "", fmt.Errorf("fleet %q must match %s", p.Fleet, slugRe)
@@ -103,13 +106,15 @@ func buildBoxUserData(p boxUserDataParams) (string, error) {
 	}
 	// Trailing slash: the store door dispatches on a literal "/store/"
 	// prefix match, so "<url>//store/..." (a trailing slash on the tunnel
-	// URL plus the leading slash below) 404s forever.
+	// URL plus the leading slash below) 404s forever. Trim BEFORE the
+	// allowlist match, not after — a trailing "/" must never sneak past by
+	// matching first and trimming a script-visible value second.
 	tunnelURL := strings.TrimRight(p.TunnelURL, "/")
-	if tunnelURL == "" || !strings.HasPrefix(tunnelURL, "https://") || shellDangerous(tunnelURL) {
-		return "", fmt.Errorf("tunnel URL %q must be a non-empty https:// URL with no shell metacharacters", p.TunnelURL)
+	if !tunnelURLRe.MatchString(tunnelURL) {
+		return "", fmt.Errorf("tunnel URL %q must match %s (after trimming any trailing slash)", p.TunnelURL, tunnelURLRe)
 	}
-	if p.ReleasePubKey == "" || shellDangerous(p.ReleasePubKey) {
-		return "", errors.New("release pubkey must be non-empty and contain no shell metacharacters")
+	if !releasePubKeyRe.MatchString(p.ReleasePubKey) {
+		return "", fmt.Errorf("release pubkey must match %s", releasePubKeyRe)
 	}
 
 	return fmt.Sprintf(`#!/bin/bash -eu
@@ -221,24 +226,50 @@ rm -f /opt/carlos/carlos.fetched
 
 # Confine IMDS (169.254.169.254) to root and the carlos service user: any
 # local uid can otherwise read the instance profile's live AWS credentials
-# straight off the metadata service. Managed boxes only, and best-effort —
-# an iptables failure or absence must not fail first boot, so it
-# breadcrumbs instead of dying. RESIDUAL: root retains access either way;
-# this defends app workloads, not root.
-if command -v iptables >/dev/null 2>&1; then
-  iptables -A OUTPUT -d 169.254.169.254 -m owner --uid-owner root -j ACCEPT || breadcrumb "carlos: IMDS confinement root ACCEPT rule failed"
-  iptables -A OUTPUT -d 169.254.169.254 -m owner --uid-owner carlos -j ACCEPT || breadcrumb "carlos: IMDS confinement carlos ACCEPT rule failed"
-  iptables -A OUTPUT -d 169.254.169.254 -j DROP || breadcrumb "carlos: IMDS confinement DROP rule failed"
-else
-  breadcrumb "carlos: iptables not present — IMDS not confined to root/carlos uids"
+# straight off the metadata service. nftables, not iptables: this is the
+# gate internal/host/adopt_advice.go's nftGateUIDs reads every adopt pass,
+# and the exact table/chain/rule shape platform-infrastructure's
+# scripts/harden-host.sh already writes on hardened shared-pool boxes — same
+# shape here so the two never fight over the ruleset. Managed boxes only,
+# and best-effort: nft absent, an install failure, or any rule failing must
+# not fail first boot, so it breadcrumbs instead of dying.
+setup_imds_nft_gate() {
+  command -v nft >/dev/null 2>&1 || apt-get -o DPkg::Lock::Timeout=120 install -qy nftables >/dev/null 2>&1 || return 1
+  cuid=$(id -u carlos) || return 1
+  nft add table inet carlos_imds 2>/dev/null || true
+  nft flush table inet carlos_imds || return 1
+  nft add chain inet carlos_imds out "{ type filter hook output priority 0 ; policy accept ; }" || return 1
+  nft add rule inet carlos_imds out ip daddr 169.254.169.254 meta skuid 0 accept || return 1
+  nft add rule inet carlos_imds out ip daddr 169.254.169.254 meta skuid "$cuid" accept || return 1
+  nft add rule inet carlos_imds out ip daddr 169.254.169.254 drop || return 1
+  # Persistence: mirror harden-host.sh's own mechanism exactly — nftables
+  # has no ruleset-reload-on-boot without it. An include file (so a later
+  # harden-host.sh re-run's own write to the same path stays the single
+  # source) plus the enabled service is what makes the gate REBOOT
+  # -PERSISTENT; nft's live "add" calls above only ever affect the running
+  # kernel ruleset, gone at the next boot on their own.
+  nft list table inet carlos_imds >/etc/nftables-carlos-imds.conf || return 1
+  grep -q nftables-carlos-imds /etc/nftables.conf 2>/dev/null || echo 'include "/etc/nftables-carlos-imds.conf"' >>/etc/nftables.conf
+  systemctl enable nftables >/dev/null 2>&1 || breadcrumb "carlos: nftables.service enable failed — IMDS gate is live THIS BOOT ONLY, will not survive a reboot"
+  return 0
+}
+# RESIDUAL, both branches: root always keeps IMDS access (this gate defends
+# app workloads, not root), and cloud-init's on-disk copies below are
+# world-readable until the shred/rm lines run, whether or not the gate
+# above ever takes effect.
+if ! setup_imds_nft_gate; then
+  breadcrumb "carlos: nft IMDS gate not established — IMDS not confined to root/carlos uids"
 fi
 
 # cloud-init persists this whole script — including the fleet token above —
-# world-readable at these paths. The IMDS rule above closes the live
-# re-fetch path; this removes the on-disk copies. Same residual as above:
-# root can always read them before this line runs.
+# world-readable at multiple paths that vary by cloud-init version/config:
+# the raw user-data blob, and on some layouts a copy of just the shell
+# portion under scripts/. The IMDS gate above closes the live re-fetch
+# path; this best-effort removes every on-disk copy this script knows
+# about — not a guaranteed-exhaustive list, since cloud-init's layout is
+# not a stable contract. Same residual as above either way.
 shred -u /var/lib/cloud/instance/user-data.txt 2>/dev/null || rm -f /var/lib/cloud/instance/user-data.txt 2>/dev/null || true
-for f in /var/lib/cloud/instances/*/user-data.txt; do
+for f in /var/lib/cloud/instances/*/user-data.txt /var/lib/cloud/instance/scripts/* /var/lib/cloud/instances/*/scripts/*; do
   [ -e "$f" ] || continue
   shred -u "$f" 2>/dev/null || rm -f "$f" 2>/dev/null || true
 done

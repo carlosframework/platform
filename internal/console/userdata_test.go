@@ -288,8 +288,11 @@ func TestBuildBoxUserDataAptLockAndCurlTimeouts(t *testing.T) {
 	p := testBoxUserDataParams()
 	script := mustBuild(t, p)
 
-	if strings.Count(script, "-o DPkg::Lock::Timeout=120") != 2 {
-		t.Fatalf("both apt-get update and install must wait out the dpkg lock, got %d occurrences", strings.Count(script, "-o DPkg::Lock::Timeout=120"))
+	// apt-get update, apt-get install (base packages), and the nftables
+	// install fallback inside the IMDS gate setup — all three wait out the
+	// dpkg lock rather than dying on first contention with apt-daily.
+	if strings.Count(script, "-o DPkg::Lock::Timeout=120") != 3 {
+		t.Fatalf("every apt-get invocation must wait out the dpkg lock, got %d occurrences", strings.Count(script, "-o DPkg::Lock::Timeout=120"))
 	}
 	if !strings.Contains(script, "--connect-timeout 10") || !strings.Contains(script, "--max-time 60") {
 		t.Fatalf("curl fetch must bound both connect and total time so a black-holed edge cannot hang first boot forever")
@@ -300,15 +303,36 @@ func TestBuildBoxUserDataIMDSConfinementAndCleanup(t *testing.T) {
 	p := testBoxUserDataParams()
 	script := mustBuild(t, p)
 
-	// IMDS confined to root + carlos, tolerant of iptables being absent.
-	if !strings.Contains(script, "command -v iptables") {
-		t.Fatalf("script must tolerate a box with no iptables rather than failing first boot")
+	// The gate is nftables, not iptables: internal/host/adopt_advice.go's
+	// nftGateUIDs (read every carlos-adopt.timer pass) only ever parses
+	// `nft -n list ruleset`, so an iptables-only gate would report as no
+	// gate at all to that advisory. The word "iptables" itself may still
+	// appear in an explanatory comment (why nft was chosen instead) — what
+	// must be absent is an actual iptables INVOCATION.
+	if strings.Contains(script, "iptables -A") || strings.Contains(script, "command -v iptables") {
+		t.Fatalf("IMDS gate must be nftables — an iptables-only gate is invisible to internal/host/adopt_advice.go's nftGateUIDs")
+	}
+	if !strings.Contains(script, "command -v nft") {
+		t.Fatalf("script must tolerate a box with no nft rather than failing first boot")
 	}
 	for _, want := range []string{
-		"-d 169.254.169.254 -m owner --uid-owner root -j ACCEPT",
-		"-d 169.254.169.254 -m owner --uid-owner carlos -j ACCEPT",
-		"-d 169.254.169.254 -j DROP",
-		"iptables not present",
+		// Mirrors platform-infrastructure/scripts/harden-host.sh's exact
+		// rule shape (table carlos_imds, chain out) so the advisory's own
+		// parser recognizes it and a later harden-host.sh re-run stays
+		// idempotent against this script's gate rather than laying a
+		// second, divergent one.
+		"nft add table inet carlos_imds",
+		"nft add chain inet carlos_imds out",
+		"nft add rule inet carlos_imds out ip daddr 169.254.169.254 meta skuid 0 accept",
+		`nft add rule inet carlos_imds out ip daddr 169.254.169.254 meta skuid "$cuid" accept`,
+		"nft add rule inet carlos_imds out ip daddr 169.254.169.254 drop",
+		// Persistence: mirrors harden-host.sh's own mechanism — an
+		// nftables.conf include plus the enabled service, since nft's live
+		// "add" calls alone are gone at the next reboot.
+		"nft list table inet carlos_imds >/etc/nftables-carlos-imds.conf",
+		`include "/etc/nftables-carlos-imds.conf"`,
+		"systemctl enable nftables",
+		"nft IMDS gate not established",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing IMDS confinement marker %q", want)
@@ -317,12 +341,17 @@ func TestBuildBoxUserDataIMDSConfinementAndCleanup(t *testing.T) {
 	if !strings.Contains(script, "RESIDUAL") {
 		t.Fatalf("script must state the residual (root retains IMDS/file access either way)")
 	}
+	if !strings.Contains(script, "will not survive a reboot") {
+		t.Fatalf("script must state what does NOT survive a reboot if enabling nftables.service itself fails")
+	}
 
-	// The persisted user-data copies (which carried the plaintext token)
-	// are shredded, best-effort.
+	// The persisted user-data / script copies (which carried the plaintext
+	// token) are shredded, best-effort, across cloud-init's known layouts.
 	for _, want := range []string{
 		"shred -u /var/lib/cloud/instance/user-data.txt",
 		"/var/lib/cloud/instances/*/user-data.txt",
+		"/var/lib/cloud/instance/scripts/*",
+		"/var/lib/cloud/instances/*/scripts/*",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing persisted-user-data cleanup marker %q", want)
@@ -371,11 +400,41 @@ func TestBuildBoxUserDataParamRefusals(t *testing.T) {
 		{"tunnel url empty", func(p *boxUserDataParams) { p.TunnelURL = "" }, true},
 		{"tunnel url with backtick", func(p *boxUserDataParams) { p.TunnelURL = "https://edge`id`.oncarlos.com" }, true},
 		{"tunnel url only slashes", func(p *boxUserDataParams) { p.TunnelURL = "https://" }, true}, // TrimRight strips ALL trailing "/", leaving "https:" — no longer has the https:// prefix
+		// Round-2 review: the old denylist (shellDangerous) missed ; & | < >
+		// entirely — reproduced as root code execution via a
+		// CARLOS_RELEASE_PUBKEY value sourced from host.env. Both remaining
+		// free-form params are allowlist regexes now, so every one of these
+		// must fail on the character never being in the allowed class, not
+		// on being specifically blocked.
+		{"tunnel url with semicolon (reviewer repro shape)", func(p *boxUserDataParams) {
+			p.TunnelURL = "https://edge.acme.oncarlos.com;touch PWNED"
+		}, true},
+		{"tunnel url with double ampersand", func(p *boxUserDataParams) {
+			p.TunnelURL = "https://edge.acme.oncarlos.com&&touch PWNED"
+		}, true},
+		{"tunnel url with pipe", func(p *boxUserDataParams) {
+			p.TunnelURL = "https://edge.acme.oncarlos.com|touch PWNED"
+		}, true},
+		{"tunnel url with redirect", func(p *boxUserDataParams) {
+			p.TunnelURL = "https://edge.acme.oncarlos.com>/etc/passwd"
+		}, true},
 		{"release pubkey empty", func(p *boxUserDataParams) { p.ReleasePubKey = "" }, true},
 		{"release pubkey with embedded EOF line (newline)", func(p *boxUserDataParams) {
 			p.ReleasePubKey = "abc\nEOF\nCARLOS_TUNNEL_TOKEN=stolen"
 		}, true},
 		{"release pubkey with dollar", func(p *boxUserDataParams) { p.ReleasePubKey = "abc$(evil)" }, true},
+		{"release pubkey with semicolon (reviewer repro: abc;touch PWNED)", func(p *boxUserDataParams) {
+			p.ReleasePubKey = "abcdefgh12345678;touch PWNED"
+		}, true},
+		{"release pubkey with double ampersand", func(p *boxUserDataParams) {
+			p.ReleasePubKey = "abcdefgh12345678&&touch PWNED"
+		}, true},
+		{"release pubkey with pipe", func(p *boxUserDataParams) {
+			p.ReleasePubKey = "abcdefgh12345678|touch PWNED"
+		}, true},
+		{"release pubkey with redirect", func(p *boxUserDataParams) {
+			p.ReleasePubKey = "abcdefgh12345678>/etc/passwd"
+		}, true},
 	}
 
 	for _, tc := range cases {
