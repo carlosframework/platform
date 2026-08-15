@@ -32,6 +32,8 @@ var expectedUnits = []string{
 	"carlos-app@.socket",
 	"carlos-config-sync.service",
 	"carlos-edge.service",
+	"carlos-hibernate-verify.service",
+	"carlos-hibernate-verify.timer",
 	"carlos-litestream.service",
 	"carlos-restart.path",
 	"carlos-restart.service",

@@ -4,10 +4,14 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+
+	_ "modernc.org/sqlite"
 )
 
 // TestConfigGenSkipsHibernatingRoutes pins Eleven's two-replicators lesson in
@@ -220,5 +224,88 @@ func TestCheckRestoredDBRejectsEmptySchema(t *testing.T) {
 	}
 	if err := CheckRestoredDB(junk); err == nil {
 		t.Fatal("CheckRestoredDB accepted a non-SQLite file")
+	}
+}
+
+// The console's own SQLite — accounts, ownership, sessions, the deployment's
+// Keymail credentials — lives one directory BELOW dataDir, where FleetDBs'
+// flat <data>/*.db glob cannot see it. Losing it loses who everyone is, so it
+// is included explicitly.
+func TestFleetDBsIncludesConsoleDB(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Absent console: nothing invented, and no error.
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range dbs {
+		if strings.Contains(p, "console") {
+			t.Fatalf("FleetDBs listed a console DB on a box that has none: %v", dbs)
+		}
+	}
+
+	consoleDB := filepath.Join(dir, "console", "console.db")
+	if err := os.MkdirAll(filepath.Dir(consoleDB), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(consoleDB, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err = FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, consoleDB) {
+		t.Fatalf("console DB missing from the replication set: %v", dbs)
+	}
+}
+
+// CONSOLE_DB is the console's own env var for its database; a box that moved
+// it must not silently drop out of replication.
+func TestFleetDBsHonoursConsoleDBEnv(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(t.TempDir(), "moved-console.db")
+	if err := os.WriteFile(elsewhere, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONSOLE_DB", elsewhere)
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, elsewhere) {
+		t.Fatalf("relocated console DB missing from the replication set: %v", dbs)
+	}
+}
+
+// The generated config must state the recovery window rather than inherit
+// litestream's 24h snapshot retention by silence. A day is the shortest
+// useful window there is: a bad migration noticed on Tuesday is unrecoverable
+// if it landed on Sunday.
+func TestConfigPinsSnapshotRetention(t *testing.T) {
+	cfg := LitestreamConfig([]string{"/data/registry.db"}, "b", "p", "eu-west-1")
+	if !strings.Contains(cfg, "snapshot:") {
+		t.Fatalf("generated config states no snapshot policy — it inherits a 24h window silently:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "retention: "+SnapshotRetention.String()) {
+		t.Fatalf("generated config does not pin retention to %s:\n%s", SnapshotRetention, cfg)
+	}
+	if SnapshotRetention <= 24*time.Hour {
+		t.Fatalf("SnapshotRetention = %s, which is no better than litestream's default", SnapshotRetention)
+	}
+	// And the round-trip the restore-verify verb depends on must survive it.
+	if got := ParseLitestreamDBs(cfg); len(got) != 1 || got[0] != "/data/registry.db" {
+		t.Fatalf("ParseLitestreamDBs broke on the retention stanza: %v", got)
 	}
 }
