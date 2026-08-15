@@ -29,6 +29,13 @@ Type=oneshot
 # wrong store.
 EnvironmentFile=-/etc/carlos/host.env
 ExecStart=/opt/carlos/carlos ops hibernate-verify
+# Disk, not the PrivateTmp tmpfs — see carlos-restore-verify.service's note.
+# This drill hit it hardest: the flagship's largest hibernating tenant is 412M
+# and the first live run peaked at 485.6M against a 512M ceiling, i.e. the
+# drill was ~30M of tenant growth away from failing on the very databases it
+# is there to vouch for.
+CacheDirectory=carlos-verify
+Environment=TMPDIR=%C/carlos-verify
 User=carlos
 Group=carlos
 CapabilityBoundingSet=
@@ -43,8 +50,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
-# Same tmpfs-is-memory arithmetic as carlos-restore-verify.service (read its
-# note): PrivateTmp charges every restored byte to this cgroup. This drill is
-# one-at-a-time by construction — lease.VerifyReplica deletes each throwaway
-# copy in a defer — so the peak is one database, and the same 512M applies.
+# Bounds the working set, not the databases (TMPDIR is on disk above). This
+# drill is one-at-a-time by construction — lease.VerifyReplica deletes each
+# throwaway copy in a defer — so the same generous 512M ceiling applies.
 MemoryMax=512M
