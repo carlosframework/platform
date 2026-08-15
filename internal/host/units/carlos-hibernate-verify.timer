@@ -1,0 +1,15 @@
+# Daily restore drill for the activator-owned replicas — see
+# carlos-hibernate-verify.service. Deliberately at 03:00 rather than
+# carlos-restore-verify.timer's midnight: both drills pull whole databases
+# back from S3, and running them in the same window would double the box's
+# restore load for no gain.
+[Unit]
+Description=carlos hibernate-verify daily timer
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
