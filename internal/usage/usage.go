@@ -14,13 +14,15 @@ import "time"
 
 // Meter identifiers — the canonical billing vocabulary.
 const (
-	MeterCPUCoreHours   = "cpu_core_hours"
-	MeterMemGBHours     = "mem_gb_hours"
-	MeterEgressGB       = "egress_gb"
-	MeterRequests1k     = "requests_1k"
-	MeterStorageGBMonth = "storage_gb_month"
-	MeterAppMonths      = "app_months"
-	MeterInstanceHours  = "instance_hours"
+	MeterCPUCoreHours        = "cpu_core_hours"
+	MeterMemGBHours          = "mem_gb_hours"
+	MeterEgressGB            = "egress_gb"
+	MeterRequests1k          = "requests_1k"
+	MeterStorageGBMonth      = "storage_gb_month"
+	MeterAppMonths           = "app_months"
+	MeterInstanceHours       = "instance_hours"
+	MeterFleetBoxHoursServer = "fleet_box_hours_server"
+	MeterFleetBoxHoursDevice = "fleet_box_hours_device"
 )
 
 // DayOf is the UTC date label used in every usage key.

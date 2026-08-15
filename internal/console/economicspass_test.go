@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -448,5 +451,246 @@ func TestStatementsPassRejectsInvalidStorageAccountSegment(t *testing.T) {
 	}
 	if got, want := st.Meters[usage.MeterStorageGBMonth], 1.0; math.Abs(got-want) > 1e-9 {
 		t.Fatalf("ops storage_gb_month = %v, want %v (invalid segment's bytes must land here)", got, want)
+	}
+}
+
+// TestRollupPresenceHours pins rollupPresenceHours's exact rule (task-3
+// brief, clamp added in review fix round 1): per present hour (a key in
+// Hours), Host["cpu"].N minutes/60 when present; else the max N across any
+// other Host agg; else — Host itself carrying no aggs at all — a flat
+// 60-minute (1.0h) fallback; each hour's contribution then clamps to at
+// most 1.0. Three hours: Host["cpu"].N=60 (-> 1.0h), an empty Host map
+// (-> 1.0h fallback), and Host["cpu"].N=90 — more than 60 samples in one
+// hour, e.g. a mid-hour agent restart — which must still clamp to 1.0h, not
+// 1.5h; total 3.0.
+func TestRollupPresenceHours(t *testing.T) {
+	d := metrics.DayRollup{V: 1, Box: "bx", Date: "2026-08-10", Hours: map[string]metrics.HourAgg{
+		"09": {Host: map[string]metrics.Agg{"cpu": {N: 60}}},
+		"10": {Host: map[string]metrics.Agg{}},
+		"11": {Host: map[string]metrics.Agg{"cpu": {N: 90}}},
+	}}
+	if got, want := rollupPresenceHours(d), 3.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("rollupPresenceHours = %v, want %v", got, want)
+	}
+}
+
+// TestStatementsPassFleetMeters: a fleet box's day rollups price into the
+// owning account's fleet_box_hours_server/device meters, split by the
+// literal "device" tag — bx-server (untagged) contributes to the server
+// meter, bx-pi (tags "pi,device") to the device meter. Rollups are written
+// under fleets/<fleet>/ — the SAME prefix a door-backed fleet box's write
+// ACL admits (internal/edge/storedoor.go aclWrite) and resolveStatusPrefix
+// (internal/host/agent.go) defaults a fleet box's publishing to — proving
+// fleetMeters reads the real path, not the platform root.
+func TestStatementsPassFleetMeters(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 6, 0, 0, 0, time.UTC)
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "fx", Account: "bae", Bucket: "fx-data"}); err != nil {
+		t.Fatal(err)
+	}
+	tokenHash := strings.Repeat("a", 64)
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "fx", Label: "bx-server", TokenHash: tokenHash}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "fx", Label: "bx-pi", TokenHash: tokenHash}); err != nil {
+		t.Fatal(err)
+	}
+	// AddFleetBox's INSERT does not carry tags (schema default '') — a box's
+	// tags are set through the dedicated SetFleetBoxTags writer.
+	if err := reg.SetFleetBoxTags("fx", "bx-pi", "pi,device"); err != nil {
+		t.Fatal(err)
+	}
+
+	fleetPrefix := "fleets/fx/"
+	serverHours := map[string]metrics.HourAgg{}
+	for h := 0; h < 24; h++ {
+		serverHours[hourKey(h)] = metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {N: 60}}}
+	}
+	putStoreJSON(t, fx.rel, fleetPrefix+metrics.DayKey("bx-server", "2026-08-10"), metrics.DayRollup{
+		V: 1, Box: "bx-server", Date: "2026-08-10", Hours: serverHours,
+	})
+
+	piHours := map[string]metrics.HourAgg{}
+	for h := 0; h < 12; h++ {
+		piHours[hourKey(h)] = metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {N: 60}}}
+	}
+	putStoreJSON(t, fx.rel, fleetPrefix+metrics.DayKey("bx-pi", "2026-08-10"), metrics.DayRollup{
+		V: 1, Box: "bx-pi", Date: "2026-08-10", Hours: piHours,
+	})
+
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _, err := fx.rel.Get(ctx, usage.StatementKey("bae", "2026-08"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st usage.Statement
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := st.Meters[usage.MeterFleetBoxHoursServer], 24.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("fleet_box_hours_server = %v, want %v", got, want)
+	}
+	if got, want := st.Meters[usage.MeterFleetBoxHoursDevice], 12.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("fleet_box_hours_device = %v, want %v", got, want)
+	}
+}
+
+// hourKey formats an hour 0-23 as the DayRollup.Hours key shape ("00".."23").
+func hourKey(h int) string {
+	return time.Date(2000, 1, 1, h, 0, 0, 0, time.UTC).Format("15")
+}
+
+// TestAccountTierStore: SetAccountTier writes a validated tier that
+// AccountTiers then reports keyed by sqid; an invalid tier is rejected with
+// no write; an unknown account id is a silent no-op, matching this store's
+// UPDATE...WHERE convention elsewhere (e.g. ReapAccount's deleted_at guard)
+// rather than a distinguishable error a caller would need to branch on.
+func TestAccountTierStore(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	id := testAccountID()
+	sqid := "test-tier-1"
+	if err := s.CreateAccount(id, sqid, "Tierco", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Freshly created account defaults to the empty tier.
+	tiers, err := s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[sqid], ""; got != want {
+		t.Fatalf("fresh account tier = %q, want %q", got, want)
+	}
+
+	if err := s.SetAccountTier(id, "pool"); err != nil {
+		t.Fatal(err)
+	}
+	tiers, err = s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[sqid], "pool"; got != want {
+		t.Fatalf("account tier after SetAccountTier = %q, want %q", got, want)
+	}
+
+	// Invalid tier: rejected, no write.
+	if err := s.SetAccountTier(id, "bogus"); err == nil {
+		t.Fatal("SetAccountTier with an invalid tier returned nil error, want a rejection")
+	}
+	tiers, err = s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[sqid], "pool"; got != want {
+		t.Fatalf("account tier after a rejected invalid write = %q, want unchanged %q", got, want)
+	}
+
+	// Unknown account id: no-op, no error.
+	if err := s.SetAccountTier(id+999999, "fleet"); err != nil {
+		t.Fatalf("SetAccountTier on an unknown id returned an error, want a silent no-op: %v", err)
+	}
+
+	// A deleted account is excluded from AccountTiers, same filter as
+	// Accounts().
+	if err := s.DeleteAccount(id, now); err != nil {
+		t.Fatal(err)
+	}
+	tiers, err = s.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tiers[sqid]; ok {
+		t.Fatalf("AccountTiers still reports a deleted account: %+v", tiers)
+	}
+}
+
+// TestEconomicsTierDoor: POST /fleet/economics/tier is registered without a
+// method prefix (server.go), same reasoning as
+// TestEconomicsWriteDoorsRejectNonPOST — a wrong-method request must be
+// byte-identical to an unknown route, both signed out and signed in as a
+// non-operator, before the operator gate, before CSRF. An operator POST
+// resolves the account by sqid (via AccountBySqid — already
+// viewer-independent, since it filters deleted_at rather than membership),
+// sets its tier and redirects to /fleet/economics/accounts.
+func TestEconomicsTierDoor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	out := newBrowser(t)
+	ghostStatus, _, ghostBody := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+
+	const path = "/fleet/economics/tier"
+
+	// Signed out: GET is the ghost 404.
+	if status, _, body := get(t, out, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+		t.Fatalf("signed-out GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+	// Signed out: POST is the same ghost 404 too (method check runs before
+	// the session gate, but a signed-out POST must still be indistinguishable
+	// from an unknown route — no session cookie means no CSRF token to send
+	// at all).
+	signedOutForm := url.Values{"csrf": {""}, "account": {fx.sqid}, "tier": {"pool"}}
+	if status, _, body := postForm(t, out, fx.ts.URL+path, signedOutForm); status != ghostStatus || body != ghostBody {
+		t.Fatalf("signed-out POST %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// Signed in, not an operator: GET is the ghost 404 (method-first).
+	if status, _, body := get(t, c, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+		t.Fatalf("non-operator GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	// Signed in, not an operator: POST is the same ghost 404 (gate before
+	// CSRF).
+	opForm := url.Values{"csrf": {csrf}, "account": {fx.sqid}, "tier": {"pool"}}
+	if status, _, body := postForm(t, c, fx.ts.URL+path, opForm); status != ghostStatus || body != ghostBody {
+		t.Fatalf("non-operator POST %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Operator GET: still the ghost 404 (method check runs first).
+	if status, _, body := get(t, c, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+		t.Fatalf("operator GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+	}
+
+	// Operator POST, wrong CSRF: 403, same shape TestScenarioSaveGateAndValidation
+	// pins for the sibling doors — the gate runs AFTER the operator check,
+	// so this is a real 403, not the ghost 404.
+	badCSRFForm := url.Values{"csrf": {"not-the-real-token"}, "account": {fx.sqid}, "tier": {"pool"}}
+	if status, _, _ := postForm(t, c, fx.ts.URL+path, badCSRFForm); status != http.StatusForbidden {
+		t.Fatalf("operator POST with wrong CSRF = %d, want %d", status, http.StatusForbidden)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers[fx.sqid]; got != "" {
+		t.Fatalf("account tier after a wrong-CSRF POST = %q, want unchanged %q", got, "")
+	}
+
+	// Operator POST, happy path: sets the tier and redirects.
+	status, loc, _ := postForm(t, c, fx.ts.URL+path, opForm)
+	if status != http.StatusSeeOther || loc != "/fleet/economics/accounts" {
+		t.Fatalf("operator tier POST = %d -> %q, want 303 -> /fleet/economics/accounts", status, loc)
+	}
+	tiers, err = fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tiers[fx.sqid], "pool"; got != want {
+		t.Fatalf("account tier after operator POST = %q, want %q", got, want)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -505,19 +506,212 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 	return nil
 }
 
+// rollupPresenceHours converts one box's day rollup into billable box-hours
+// under the fleet-hours presence rule (task-3 brief): fleet-box rollups may
+// carry only the host-level aggregate (no per-unit CPU sampling — the box
+// runs no CARLOS-managed unit at all, just the remote-host-agent itself), so
+// presence is derived from the Host aggs rather than Units. For each PRESENT
+// hour (a key in d.Hours, regardless of what it carries):
+//   - Host["cpu"].N minutes/60 when the host cpu agg is present;
+//   - else the max N across whatever OTHER Host aggs the hour does carry;
+//   - else — Host itself has no aggs at all for the hour — a flat 60-minute
+//     (1.0h) fallback, since a present-but-metric-less hour key still means
+//     the box was up and dialed in for that hour.
+//
+// Each hour's contribution is clamped to at most 1.0 (review, fix round 1):
+// a mid-hour agent restart can land more than 60 samples in one hour bucket
+// — mergeExistingChunk dedups exact-timestamp collisions only, not a
+// restart's fresh cadence landing alongside the old one — and an N above 60
+// must read as "fully present that hour", never as more than one hour billed
+// for one hour of wall time.
+func rollupPresenceHours(d metrics.DayRollup) float64 {
+	var total float64
+	for _, hour := range d.Hours {
+		var minutes float64
+		if cpu, ok := hour.Host["cpu"]; ok {
+			minutes = float64(cpu.N)
+		} else if maxN := maxHostAggN(hour.Host); maxN > 0 {
+			minutes = float64(maxN)
+		} else {
+			minutes = 60
+		}
+		total += math.Min(1.0, minutes/60)
+	}
+	return total
+}
+
+// maxHostAggN returns the largest N across host's Agg entries, 0 for an
+// empty (or nil) map.
+func maxHostAggN(host map[string]metrics.Agg) int {
+	maxN := 0
+	for _, agg := range host {
+		if agg.N > maxN {
+			maxN = agg.N
+		}
+	}
+	return maxN
+}
+
+// hasDeviceTag reports whether tags (FleetBox.Tags' comma-separated list)
+// carries the literal segment "device" — the device-vs-server meter split.
+func hasDeviceTag(tags string) bool {
+	for _, tag := range strings.Split(tags, ",") {
+		if tag == "device" {
+			return true
+		}
+	}
+	return false
+}
+
+// fleetMeters derives per-account fleet box-hours for [from, to]: for every
+// box registered to every fleet (ALL statuses — a detached box's past hours
+// still bill, same posture as a deleted-account's already-written days),
+// account -> {fleet_box_hours_server, fleet_box_hours_device}, split by
+// whether the box's Tags carry the literal "device" tag.
+//
+// Deliberately a SECOND bounded read over metrics day objects, not an
+// extension of sweepUsage's single pass: sweepUsage iterates every box under
+// metrics/boxes/ once and attributes by UNIT (unitOwner), which has no
+// concept of a fleet box at all — a fleet box's day rollup carries no units
+// most of the time (see rollupPresenceHours's doc comment), only a host
+// aggregate, so folding this in there would mean threading a
+// (fleet,label)->owner map through sweepUsage's hot loop and its
+// box-vs-fleet-box branching for a meter family only two of usageSweep's
+// several callers need at all. This keeps sweepUsage and its existing tests
+// completely untouched: the read here is bounded to exactly the boxes that
+// ARE fleet boxes (one Get per (fleet,label) per day in range; a day with no
+// rollup is skipped, same missing-means-skip convention sweepUsage itself
+// uses).
+//
+// Fleet box rollups do NOT live at the platform root's metrics.DayKey(label,
+// date) — a door-backed fleet box's write ACL admits only
+// fleets/<own fleet>/** (internal/edge/storedoor.go's aclRead/aclWrite), and
+// resolveStatusPrefix (internal/host/agent.go) defaults every door-backed
+// box's publish prefix to "fleets/<fleet>/" for exactly that reason. This
+// reads each fleet's rollups through the same
+// release.NewPrefixStore(s.cfg.Releases, "fleets/"+fleet+"/") rebase the
+// console's own fleet page already uses for heartbeats
+// (loadFleetPage/fleets.go), with the plain metrics.DayKey(label, date)
+// inside it — so the map below is keyed by (fleet, label), not label alone.
+//
+// (fleet, label) keying also means a same-labeled box in two DIFFERENT
+// fleets is not a collision at all — each lives under its own fleet prefix
+// at a distinct object key, so both are read and billed independently.
+// (Review, fix round 1: an earlier version of this function keyed by label
+// alone and resolved a same-label clash to the alphabetically-first fleet —
+// which, under prefixed reads, would have been silent DATA LOSS for the
+// second fleet's box-hours, not a display-only tie-break. Removed entirely,
+// not just fixed, since the underlying ambiguity no longer exists.)
+//
+// Known gaps, recorded rather than fixed at modelling grade (review, fix
+// round 1):
+//   - A fleet box provisioned before this prefixing existed — a grandfathered
+//     bucket-backed box publishing straight to the platform root, or one an
+//     operator hand-configured with CARLOS_STATUS_PREFIX="" — is invisible to
+//     this meter: its rollups never appear under fleets/<fleet>/, so it
+//     contributes zero fleet box-hours, and its sampled units (if any) fall
+//     through unitOwner's unmatched case to release.OpsAccount like any other
+//     unrecognized unit, same as a platform box's stray unit would. This
+//     closes itself once the box (re)publishes under its fleet prefix — no
+//     separate migration is needed.
+//   - fleetMeters failing makes statementsPass itself fail (see
+//     statementsPass's doc comment for why that's deliberate here).
+//   - Retagging a box "device" mid-month re-prices the box's ENTIRE current
+//     month the next time this pass runs, not just days after the retag —
+//     statements are a create-OR-REPLACE snapshot of the whole month to
+//     date, not an append-only ledger, so there is no "as of" boundary to
+//     honor. Modelling-grade, matching every other meter this pass derives.
+func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[string]map[string]float64, error) {
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("console: fleet meters: %w", err)
+	}
+	fleets, err := reg.ListFleets()
+	if err != nil {
+		return nil, fmt.Errorf("console: fleet meters: %w", err)
+	}
+
+	type boxOwner struct {
+		acct   string
+		device bool
+	}
+	type boxKey struct{ fleet, label string }
+	boxes := map[boxKey]boxOwner{}
+
+	for _, f := range fleets {
+		fboxes, err := reg.ListFleetBoxes(f.Name)
+		if err != nil {
+			return nil, fmt.Errorf("console: fleet meters: list boxes %s: %w", f.Name, err)
+		}
+		for _, b := range fboxes {
+			boxes[boxKey{fleet: f.Name, label: b.Label}] = boxOwner{acct: f.Account, device: hasDeviceTag(b.Tags)}
+		}
+	}
+
+	out := map[string]map[string]float64{}
+	touch := func(acct string) map[string]float64 {
+		mm := out[acct]
+		if mm == nil {
+			mm = map[string]float64{}
+			out[acct] = mm
+		}
+		return mm
+	}
+
+	fromDay := from.UTC().Truncate(24 * time.Hour)
+	toDay := to.UTC().Truncate(24 * time.Hour)
+	for bk, owner := range boxes {
+		meter := usage.MeterFleetBoxHoursServer
+		if owner.device {
+			meter = usage.MeterFleetBoxHoursDevice
+		}
+		fleetStore := release.NewPrefixStore(s.cfg.Releases, "fleets/"+bk.fleet+"/")
+		for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
+			date := usage.DayOf(d)
+			key := metrics.DayKey(bk.label, date)
+			raw, _, gerr := fleetStore.Get(ctx, key)
+			if gerr != nil {
+				continue // missing = skip, same convention as sweepUsage
+			}
+			var roll metrics.DayRollup
+			if jerr := json.Unmarshal(raw, &roll); jerr != nil {
+				log.Printf("console: fleet meters: parse fleets/%s/%s: %v", bk.fleet, key, jerr)
+				continue
+			}
+			touch(owner.acct)[meter] += rollupPresenceHours(roll)
+		}
+	}
+	return out, nil
+}
+
 // statementsPass folds the month's metrics, edge and storage days (plus
-// census, for app_months) into one usage.Statement per account, create-or-
-// replace via usage.UpsertStatement — safe to run repeatedly as new days'
-// objects appear. It is a thin caller: open the registry (refusing early —
-// see openPassRegistry — since this is the WRITE pass), sweep the whole
-// month to date (sweepUsage), fold in storage/census meters
-// (foldStorageAndCensus), then upsert.
+// census, for app_months, and fleet box-hours, for fleet_box_hours_server/
+// device) into one usage.Statement per account, create-or-replace via
+// usage.UpsertStatement — safe to run repeatedly as new days' objects
+// appear. It is a thin caller: open the registry (refusing early — see
+// openPassRegistry — since this is the WRITE pass), sweep the whole month to
+// date (sweepUsage), fold in storage/census meters (foldStorageAndCensus),
+// fold in fleet meters (fleetMeters — a union merge, since an account with
+// ONLY fleet usage and no platform routes at all must still get every meter
+// key it's owed), then upsert.
 //
 // Known shortfall, recorded rather than fixed at modelling grade: an account
 // deleted mid-month drops out of s.store.Accounts() (its query filters
 // deleted_at), so this pass stops upserting its statement from the day of
 // deletion onward — the account's last statement object simply stops moving
 // forward, rather than the month closing it out explicitly.
+//
+// fleetMeters failing (a bad registry read, a bucket hiccup under a fleet
+// prefix) makes this WHOLE pass return an error rather than upsert
+// statements missing that account's fleet hours — deliberate (review, fix
+// round 1): a billing meter silently going to zero for a tick is worse than
+// this hourly pass simply not moving the statement forward that tick and
+// trying again next hour with the same last-good numbers still standing.
+// This is the WRITE side's posture only — Task 5's read side
+// (buildEconomicsView) must NOT inherit it: a live view degrading to "could
+// not read fleet hours" for one request is fine, refusing the whole
+// economics page over it is not, the same asymmetry sweepUsage's own doc
+// comment draws between its two callers.
 func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	reg, err := s.openPassRegistry()
 	if err != nil {
@@ -541,6 +735,20 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	meters := sweep.PerAccount // account -> meter -> value; folded into below
 	if err := s.foldStorageAndCensus(ctx, monthStart, nowUTC, meters); err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
+	}
+	fleetMM, err := s.fleetMeters(ctx, monthStart, nowUTC)
+	if err != nil {
+		return fmt.Errorf("console: statements pass: %w", err)
+	}
+	for acct, mm := range fleetMM {
+		dst := meters[acct]
+		if dst == nil {
+			dst = map[string]float64{}
+			meters[acct] = dst
+		}
+		for meter, v := range mm {
+			dst[meter] += v
+		}
 	}
 	coveredDays := sweep.CoveredDays
 
@@ -1030,6 +1238,85 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	back("ok", "Saved the "+month+" bill.")
+}
+
+// handleEconomicsTierSave sets one account's fleet-pool tier (economics-v2,
+// Task 4) — Task 5's placement pass reads it back via Store.AccountTiers.
+// Registered without a method prefix (server.go), same reasoning as
+// handleEconomicsScenarioSave: the method check comes FIRST, before the
+// session/operator gate, so a wrong-method request is byte-identical to an
+// unknown route. Resolves the target account by sqid via AccountBySqid, NOT
+// AccountAnyBySqid: AccountBySqid is already viewer-independent — it
+// filters deleted_at, not membership, so it satisfies "an operator can set
+// the tier on ANY account, including one they don't belong to" just fine —
+// and AccountAnyBySqid's doc comment (store.go) reserves it for
+// materialization's one caller alone. Using AccountBySqid also means a
+// tombstoned account's sqid correctly reports "No such account." instead of
+// a false success that writes an inert tier onto a dead row (review, fix
+// round 1).
+func (s *Server) handleEconomicsTierSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics tier save: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/fleet/economics/accounts", http.StatusSeeOther)
+	}
+
+	sqid := strings.TrimSpace(r.FormValue("account"))
+	acct, err := s.store.AccountBySqid(sqid)
+	if err != nil {
+		log.Printf("console: economics tier save: lookup %s: %v", sqid, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not look up the account. Please try again.")
+		return
+	}
+	if acct == nil {
+		back("err", "No such account.")
+		return
+	}
+
+	tier := r.FormValue("tier")
+	if err := s.store.SetAccountTier(acct.ID, tier); err != nil {
+		// A fixed message, not err.Error(): sibling doors use human wording,
+		// and echoing arbitrary form input into a Set-Cookie flash risks
+		// exceeding the cookie's size limit and silently dropping the flash
+		// (review, fix round 1). The rejected value still reaches the logs.
+		log.Printf("console: economics tier save: rejected tier %q for %s: %v", tier, sqid, err)
+		back("err", "Tier must be one of: try, pool, hosted, fleet, dedicated — or blank to unset.")
+		return
+	}
+
+	back("ok", "Set "+sqid+"'s tier to "+tierLabel(tier)+".")
+}
+
+// tierLabel renders SetAccountTier's empty-string value as something a flash
+// message can say, rather than a blank space between two words.
+func tierLabel(tier string) string {
+	if tier == "" {
+		return "unassigned"
+	}
+	return tier
 }
 
 // handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos

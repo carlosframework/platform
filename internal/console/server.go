@@ -193,6 +193,45 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return fmt.Sprintf("%.1f×", 1/(1-margin))
 	},
+	// marginCell renders MarginFrac as pctf normally, but an em-dash for a
+	// pooled row (FreeTierPos=="pooled") — Task 6's carried ruling: a
+	// pool/try/""-tier account's revenue is pooled, not individually priced
+	// (buildEconomicsView's tier override), so its MarginFrac is genuinely
+	// 0 — but "0%" reads as an account LOSING money, not one that simply
+	// isn't priced on its own. The JS twin (econ_maths_js's marginCell)
+	// mirrors this exactly.
+	"marginCell": func(frac float64, pos string) string {
+		if pos == "pooled" {
+			return "—"
+		}
+		return fmt.Sprintf("%.0f%%", frac*100)
+	},
+	// tierWord renders a fleet-pool tier (store.go's validAccountTiers) for
+	// display: "" (never assigned) reads "unassigned" rather than a blank
+	// chip label; every other value (try/pool/hosted/fleet/dedicated)
+	// passes through unchanged. Feeds both a tier chip's visible text and
+	// its "chip-tier-<word>" class (economics_accounts.html, Task 6).
+	"tierWord": func(tier string) string {
+		if tier == "" {
+			return "unassigned"
+		}
+		return tier
+	},
+	// tierKnown reports whether acct has a real console account row at all
+	// (present as a key in EconomicsView.Tiers, via the comma-ok form —
+	// html/template's "index" can't distinguish absent from an explicit ""
+	// tier, which is exactly the distinction this exists for). A usage-only
+	// account (fleet or edge traffic with no matching accounts-table row —
+	// e.g. a fleet-only account whose owner never signed up) is absent from
+	// the map entirely: economics_accounts.html renders its tier chip but
+	// WITHOUT the per-row tier-set form, since POSTing that form's account
+	// sqid to /fleet/economics/tier can only ever fail with "No such
+	// account." (handleEconomicsTierSave's AccountBySqid lookup) — fix
+	// round, Task 6 review, IMPORTANT 2.
+	"tierKnown": func(tiers map[string]string, acct string) bool {
+		_, ok := tiers[acct]
+		return ok
+	},
 	"add": func(vs ...float64) float64 {
 		var sum float64
 		for _, v := range vs {
@@ -660,6 +699,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
+	// Account tier (economics-v2, Task 4): same bare-registration/method-
+	// first reasoning as the two doors above.
+	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()

@@ -21,9 +21,14 @@ import (
 const econAccountPageSize = 50
 
 // econPosWords is every economics.AccountEconomics.FreeTierPos value, in the
-// order the header lists them. A new position joins PriceAccount
-// (internal/economics/compute.go), this list, and nothing else.
-var econPosWords = []string{"inside", "partial", "paying"}
+// order the header lists them — three of them ("inside", "partial",
+// "paying") are economics.PriceAccount's own words; the fourth, "pooled",
+// is never produced by PriceAccount at all (see its doc comment) — it is
+// buildEconomicsView's override for try/pool/"" tier accounts
+// (economicsview.go). A new position joins PriceAccount OR
+// buildEconomicsView's override, this list, and the chip-freetier-<word>
+// CSS rule in layout.html — nothing else.
+var econPosWords = []string{"inside", "partial", "paying", "pooled"}
 
 // econAccountRow is one priced account joined with its own meter readings —
 // EconomicsView.Accounts and EconomicsView.Meters, keyed by the same

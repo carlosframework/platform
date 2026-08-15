@@ -370,6 +370,17 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedEconomicsGolden(t, fx)
 
+	// Task 5 (tier-aware revenue): an untiered account is pool-tier by
+	// default and renders FreeTierPos "pooled", not a priced position —
+	// this test wants the fixture priced normally to assert a real
+	// "partial" chip, so it needs the fixture account tiered "hosted".
+	// Same sanctioned pattern as economicsview_test.go's
+	// TestLoadEconomicsGolden (economics-v2 plan, Task 5); no production
+	// behavior change.
+	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
+		t.Fatal(err)
+	}
+
 	c := signInPaul(t, fx)
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
@@ -384,6 +395,36 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 		">2.00<",                             // the egress-GB meter cell (2e9 bytes seeded)
 		`class="chip chip-freetier-partial"`, // the free-tier chip, this fixture's position
 		`id="econ-data"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+// TestEconomicsAccountsPageRendersPooledChip is the fix-round regression for
+// IMPORTANT 2: "pooled" (Task 5's fourth FreeTierPos word) must render as a
+// first-class chip on the accounts page, both on the row itself and as a
+// countable header filter chip — the fixture account here is deliberately
+// left UNTIERED (the default "" tier, pool semantics), so its row lands in
+// "pooled" rather than a priced position, same as a fresh console with no
+// tiers placed yet.
+func TestEconomicsAccountsPageRendersPooledChip(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`class="chip chip-freetier-pooled"`, // the row's own free-tier chip
+		">pooled 1<",                        // the header filter chip, count 1
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
@@ -462,5 +503,373 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 	//    leaving exactly "?pos=partial" — no period=, no cursor=.
 	if !strings.Contains(body, `href="?pos=partial"`) {
 		t.Fatalf("missing the Month-to-date period link preserving pos=partial with no period/cursor:\n%s", body)
+	}
+}
+
+// ---- Task 6: pool tile, v2 knobs, tier chips -------------------------------
+
+// TestEconomicsPagePoolTile proves the dashboard renders id="tile-pool" with
+// the "POOL $X · draw $Y · headroom $Z" figures straight from
+// EconomicsView.Pool — templates.ExecuteTemplate against a hand-built view
+// (TestEconomicsPageMTDShowsProjection's pattern), so the expected dollar
+// strings are exact, known numbers rather than whatever a real sweep
+// produces.
+func TestEconomicsPagePoolTile(t *testing.T) {
+	view := &EconomicsView{
+		Period: "mtd",
+		Pool:   PoolLedger{PoolUSD: 123.45, DrawUSD: 50, HeadroomUSD: 73.45, PayingRevenueUSD: 1000},
+	}
+	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
+		t.Fatalf("render economics: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`id="tile-pool"`,
+		"POOL",
+		`id="tile-pool-usd">` + usd(123.45),
+		"draw",
+		`id="tile-pool-draw">` + usd(50),
+		"headroom",
+		`id="tile-pool-headroom">` + usd(73.45),
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("/fleet/economics missing pool tile string %q in:\n%s", want, html)
+		}
+	}
+}
+
+// TestEconomicsPagePoolTileNegativeHeadroomWarns: a negative HeadroomUSD (the
+// pool is overdrawn this period) must render honestly — never clamped to
+// zero (PoolLedger's own doc comment) — AND in the page's existing warning
+// styling, per the brief. The headroom span carries class="error" (the same
+// class every other on-page warning uses — layout.html's ".error { color:
+// var(--bad); }") exactly when HeadroomUSD is negative, never otherwise.
+func TestEconomicsPagePoolTileNegativeHeadroomWarns(t *testing.T) {
+	view := &EconomicsView{
+		Period: "mtd",
+		Pool:   PoolLedger{PoolUSD: 10, DrawUSD: 50, HeadroomUSD: -40},
+	}
+	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
+		t.Fatalf("render economics: %v", err)
+	}
+	html := buf.String()
+	if !strings.Contains(html, `id="tile-pool-headroom" class="error"`) {
+		t.Fatalf("/fleet/economics: negative headroom must carry the warning class:\n%s", html)
+	}
+	if !strings.Contains(html, `class="error">`+usd(-40)) {
+		t.Fatalf("/fleet/economics missing the honest negative headroom figure %q in:\n%s", usd(-40), html)
+	}
+
+	// Positive headroom: no warning class at all.
+	viewOK := &EconomicsView{Period: "mtd", Pool: PoolLedger{PoolUSD: 50, DrawUSD: 10, HeadroomUSD: 40}}
+	pOK := page{Title: "Fleet economics", CSRF: "tok", Economics: viewOK}
+	var bufOK bytes.Buffer
+	if err := templates.ExecuteTemplate(&bufOK, "economics", pOK); err != nil {
+		t.Fatalf("render economics (positive headroom): %v", err)
+	}
+	if strings.Contains(bufOK.String(), `id="tile-pool-headroom" class="error"`) {
+		t.Fatalf("/fleet/economics: positive headroom must not carry the warning class:\n%s", bufOK.String())
+	}
+}
+
+// TestEconomicsPagePooledMarginIsDash is the carried ruling (Task 6 review,
+// point 3): a pooled row's margin cell renders an em-dash, never "0%" —
+// PriceAccount's MarginFrac is genuinely 0 for the pool override
+// (buildEconomicsView), but "0%" reads as a account LOSING money, not one
+// that simply isn't individually priced. Checked on both /fleet/economics
+// and /fleet/economics/accounts, server-rendered (no JS in this test suite).
+func TestEconomicsPagePooledMarginIsDash(t *testing.T) {
+	pooledRow := economics.AccountEconomics{Account: fixtureAcct, CostUSD: 5, RevenueUSD: 0, MarginFrac: 0, FreeTierPos: "pooled"}
+
+	view := &EconomicsView{Period: "mtd", Accounts: []economics.AccountEconomics{pooledRow}}
+	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
+		t.Fatalf("render economics: %v", err)
+	}
+	html := buf.String()
+	if !strings.Contains(html, `class="js-acct-margin">—<`) {
+		t.Fatalf("/fleet/economics: pooled row's margin cell must be an em-dash, not a percentage:\n%s", html)
+	}
+	if strings.Contains(html, `class="js-acct-margin">0%<`) {
+		t.Fatalf("/fleet/economics: pooled row's margin cell must not render \"0%%\":\n%s", html)
+	}
+
+	rows := pageEconAccounts([]econAccountRow{{Account: fixtureAcct, Meters: map[string]float64{}, Econ: pooledRow}}, econAccountQuery{}, econAccountPageSize)
+	pAcct := page{Title: "Fleet economics: accounts", CSRF: "tok", Economics: view, EconAccounts: rows, EconQuery: econAccountQuery{}}
+	var bufAcct bytes.Buffer
+	if err := templates.ExecuteTemplate(&bufAcct, "economics_accounts", pAcct); err != nil {
+		t.Fatalf("render economics_accounts: %v", err)
+	}
+	htmlAcct := bufAcct.String()
+	if !strings.Contains(htmlAcct, `class="js-acct-margin">—<`) {
+		t.Fatalf("/fleet/economics/accounts: pooled row's margin cell must be an em-dash, not a percentage:\n%s", htmlAcct)
+	}
+}
+
+// TestEconomicsPageFleetMarginLegend is carried ruling 4 PLUS the fix-round
+// MINOR 3 (Task 6 review): fleet-only accounts read 100%% margin by design
+// (customer hardware, zero cost to the platform — PriceAccount's cost
+// formula has no fleet term at all), and a number that looks like a
+// modelling error gets an explanation somewhere on the page (dashboard-truth
+// rule, CLAUDE.md). The title= tooltip on the Margin header is invisible on
+// touch/keyboard, so both notes ALSO need a visible one-line legend under
+// each table — this asserts the tooltip AND the legend paragraph, on both
+// pages, not just "the text appears somewhere" (which the tooltip alone
+// would already satisfy and silently let the legend regress).
+func TestEconomicsPageFleetMarginLegend(t *testing.T) {
+	// A margin-column explanation only means anything once the accounts
+	// table itself renders (both pages hide the table entirely with zero
+	// rows), so this seeds one row on each — not a claim that the row
+	// itself is a fleet account, just enough for the header/legend markup
+	// carrying the explanation to be on screen at all.
+	row := economics.AccountEconomics{Account: fixtureAcct, CostUSD: 0, RevenueUSD: 10, MarginFrac: 1, FreeTierPos: "paying"}
+
+	view := &EconomicsView{Period: "mtd", Accounts: []economics.AccountEconomics{row}}
+	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
+		t.Fatalf("render economics: %v", err)
+	}
+	html := buf.String()
+	if !strings.Contains(html, `title="Pooled rows`) {
+		t.Fatalf("/fleet/economics missing the Margin header's title= tooltip:\n%s", html)
+	}
+	if !strings.Contains(html, `<p class="small">Margin: pooled rows show an em-dash`) {
+		t.Fatalf("/fleet/economics missing the VISIBLE margin legend line (MINOR 3 — tooltips alone are invisible on touch/keyboard):\n%s", html)
+	}
+
+	rows := pageEconAccounts([]econAccountRow{{Account: fixtureAcct, Meters: map[string]float64{}, Econ: row}}, econAccountQuery{}, econAccountPageSize)
+	pAcct := page{Title: "Fleet economics: accounts", CSRF: "tok", Economics: view, EconAccounts: rows, EconQuery: econAccountQuery{}}
+	var bufAcct bytes.Buffer
+	if err := templates.ExecuteTemplate(&bufAcct, "economics_accounts", pAcct); err != nil {
+		t.Fatalf("render economics_accounts: %v", err)
+	}
+	htmlAcct := bufAcct.String()
+	if !strings.Contains(htmlAcct, `title="Pooled rows`) {
+		t.Fatalf("/fleet/economics/accounts missing the Margin header's title= tooltip:\n%s", htmlAcct)
+	}
+	if !strings.Contains(htmlAcct, `<p class="small">Margin: pooled rows show an em-dash`) {
+		t.Fatalf("/fleet/economics/accounts missing the VISIBLE margin legend line (MINOR 3):\n%s", htmlAcct)
+	}
+}
+
+// TestEconomicsKnobDrawerHasV2Knobs proves the shared knob drawer
+// (econ_knob_drawer) exposes all seven new economics-v2 knobs the brief
+// names, with values sourced from the active scenario — box_month_server_usd
+// and box_month_device_usd and mem_gb_hour_usd (Sheet), fleet_break.min_boxes
+// and fleet_break.discount, pool.revenue_frac and pool.topup_usd.
+func TestEconomicsKnobDrawerHasV2Knobs(t *testing.T) {
+	sc := economics.DefaultScenario()
+	sc.Sheet.BoxMonthServerUSD = 7.5
+	sc.Sheet.BoxMonthDeviceUSD = 1.5
+	sc.Sheet.MemGBHourUSD = 0.02
+	sc.FleetBreak.MinBoxes = 12
+	sc.FleetBreak.Discount = 0.3
+	sc.Pool.RevenueFrac = 0.15
+	sc.Pool.TopupUSD = 250
+
+	view := &EconomicsView{Period: "mtd", Scenario: sc}
+	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
+		t.Fatalf("render economics: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`id="knob-sheet-box-month-server-usd" value="7.5"`,
+		`id="knob-sheet-box-month-device-usd" value="1.5"`,
+		`id="knob-sheet-mem-gb-hour-usd" value="0.02"`,
+		`id="knob-fleet-break-min-boxes" value="12"`,
+		`id="knob-fleet-break-discount" value="0.3"`,
+		`id="knob-pool-revenue-frac" value="0.15"`,
+		`id="knob-pool-topup-usd" value="250"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("knob drawer missing %q in:\n%s", want, html)
+		}
+	}
+}
+
+// TestEconomicsJSTwinsShape is a structural stand-in for a browser test (this
+// suite has no headless DOM — same rationale as
+// TestEconomicsPageBillServicesGuardShape): greps the served page's inline
+// script for the exact shapes the carried rulings (Task 6 review) demand, so
+// a future edit that drops one of them fails a test instead of only a manual
+// re-review.
+//
+// Ruling 1 (JS meter guards + fleet formulas): every new meter read is
+// guarded against undefined, the fleet revenue term sits OUTSIDE the
+// cost-plus/rate-sheet branch (mirroring compute.go's PriceAccount exactly),
+// the volume-break discount applies only when min_boxes>0 AND avg boxes
+// clears it, and the rate-sheet arm's mem overage term is present.
+//
+// Ruling 2 (tier-aware JS): a tierOf/isPoolTier pair mirrors
+// economicsview.go's same-named functions, and poolLedger mirrors
+// buildEconomicsView's PoolLedger construction — including the exact
+// linear-scaling topup term (payload.poolTopupUnitAccrual × the live
+// topup_usd knob) rather than any client-side re-derivation of the per-day
+// sum.
+func TestEconomicsJSTwinsShape(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics")
+	if status != 200 {
+		t.Fatalf("/fleet/economics = %d, want 200:\n%s", status, body)
+	}
+
+	for _, want := range []string{
+		// Ruling 1: guarded fleet meter reads, fleet term outside the mode
+		// branch, the SAME bMem binding used in the rate-sheet arm's mem
+		// overage term.
+		`(meters.fleet_box_hours_server || 0)`,
+		`(meters.fleet_box_hours_device || 0)`,
+		"bMem * sc.sheet.mem_gb_hour_usd",
+		"revenue += fleetRevenue",
+		"sc.fleet_break.min_boxes > 0 && avgBoxes >= sc.fleet_break.min_boxes",
+		// Ruling 2: tier helpers + pool ledger twin, exact linear topup scaling.
+		"function tierOf(",
+		"function isPoolTier(",
+		"function poolLedger(",
+		"sc.pool.topup_usd * payload.poolTopupUnitAccrual",
+		// Ruling 3: marginCell renders the em-dash, never "0%", for a pooled row.
+		"function marginCell(",
+		`pos === "pooled"`,
+		// readScenarioFromDOM reads all seven new knobs back into the scenario.
+		"sc.sheet.box_month_server_usd = numVal(",
+		"sc.sheet.box_month_device_usd = numVal(",
+		"sc.sheet.mem_gb_hour_usd = numVal(",
+		"sc.fleet_break.min_boxes = numVal(",
+		"sc.fleet_break.discount = numVal(",
+		"sc.pool.revenue_frac = numVal(",
+		"sc.pool.topup_usd = numVal(",
+		// recompute() applies the tier override AFTER priceAccount, so a knob
+		// tweak can never flip a pooled row back to priced.
+		"var tiers = payload.tiers || {};",
+		"isPoolTier(tierOf(tiers, acct))",
+		`a.freeTierPos = "pooled";`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics inline script missing %q", want)
+		}
+	}
+}
+
+// TestEconomicsAccountsPageTierChipAndForm proves the accounts page renders
+// a chip-tier-<tier> chip for a tiered account and a per-row operator form
+// (progressive: a plain <select>+submit, works without JS) posting to
+// /fleet/economics/tier — the door economicspass.go's
+// handleEconomicsTierSave already serves (Task 4/5).
+func TestEconomicsAccountsPageTierChipAndForm(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`class="chip chip-tier-hosted"`,
+		`action="/fleet/economics/tier"`,
+		fmt.Sprintf(`name="account" value="%s"`, fixtureAcct),
+		`<select name="tier">`,
+		`value="hosted" selected`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+// TestEconomicsAccountsPageTierFormOnlyForConsoleRows is the fix-round
+// regression for IMPORTANT 2 (Task 6 review): a usage-only account — real
+// traffic (usage.EdgeRow.Account is read directly by sweepUsage,
+// economicspass.go, independent of any registry route) under a sqid that
+// never got a console account row (accounts table) — is absent from
+// EconomicsView.Tiers entirely (Store.AccountTiers only ever selects live
+// accounts-table rows). Its row must still render a plain "unassigned"
+// chip, but WITHOUT the per-row tier-set form: POSTing that form's account
+// sqid to /fleet/economics/tier can only ever fail with "No such account."
+// (handleEconomicsTierSave's AccountBySqid lookup). A REAL console row that
+// simply has no tier assigned yet (the explicit "" default — fixtureAcct
+// here, left untouched) is a different case entirely and must still get
+// the form: index can't tell the two apart, which is exactly why tierKnown
+// (server.go) exists.
+func TestEconomicsAccountsPageTierFormOnlyForConsoleRows(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+
+	// A usage-only account: edge traffic under a sqid with no accounts-table
+	// row at all. A DIFFERENT box than seedEconomicsGolden's "box1", so this
+	// writes its own EdgeDay object rather than colliding with the one
+	// seedEconomicsGolden already created (putStoreJSON is create-only).
+	const ghostAcct = "ghostacct"
+	date := usage.DayOf(time.Now())
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("boxghost", date), usage.EdgeDay{
+		V: 1, Box: "boxghost", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"ghost.example.com": {Account: ghostAcct, App: "ghostapp", Requests: 100, BytesOut: 1e6},
+		}},
+	})
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
+	}
+
+	// The usage-only ghost account's row: unassigned chip, no form.
+	rowStart := strings.Index(body, fmt.Sprintf(`data-account="%s"`, ghostAcct))
+	if rowStart < 0 {
+		t.Fatalf("/fleet/economics/accounts missing a row for the usage-only account %q in:\n%s", ghostAcct, body)
+	}
+	rowEnd := strings.Index(body[rowStart:], "</tr>")
+	if rowEnd < 0 {
+		t.Fatalf("unterminated row for %q in:\n%s", ghostAcct, body)
+	}
+	ghostRow := body[rowStart : rowStart+rowEnd]
+	if !strings.Contains(ghostRow, `class="chip chip-tier-unassigned"`) {
+		t.Fatalf("usage-only account %q row missing the unassigned chip:\n%s", ghostAcct, ghostRow)
+	}
+	if strings.Contains(ghostRow, "<form") {
+		t.Fatalf("usage-only account %q row must NOT render the tier-set form (no console row to set a tier on):\n%s", ghostAcct, ghostRow)
+	}
+
+	// A real console-row account with no tier assigned yet (fixtureAcct,
+	// untouched — the explicit "" default) still gets the form.
+	fixtureRowStart := strings.Index(body, fmt.Sprintf(`data-account="%s"`, fixtureAcct))
+	if fixtureRowStart < 0 {
+		t.Fatalf("/fleet/economics/accounts missing a row for %q in:\n%s", fixtureAcct, body)
+	}
+	fixtureRowEnd := strings.Index(body[fixtureRowStart:], "</tr>")
+	if fixtureRowEnd < 0 {
+		t.Fatalf("unterminated row for %q in:\n%s", fixtureAcct, body)
+	}
+	fixtureRow := body[fixtureRowStart : fixtureRowStart+fixtureRowEnd]
+	if !strings.Contains(fixtureRow, `class="chip chip-tier-unassigned"`) {
+		t.Fatalf("console-row account %q (untiered) row missing the unassigned chip:\n%s", fixtureAcct, fixtureRow)
+	}
+	if !strings.Contains(fixtureRow, "<form") || !strings.Contains(fixtureRow, "/fleet/economics/tier") {
+		t.Fatalf("console-row account %q (untiered) row must still render the tier-set form:\n%s", fixtureAcct, fixtureRow)
 	}
 }

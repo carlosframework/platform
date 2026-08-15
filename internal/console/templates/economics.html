@@ -23,7 +23,16 @@
      and its own recompute() share one source for both the editable knobs
      and the maths, instead of a second ~300-line copy. See
      economics_accounts.html's header comment for that page's (smaller)
-     recompute(). */}}
+     recompute().
+
+     DataJSON payload keys (economicsPayload, economicsview.go) this page's
+     JS reads — every key here must match that struct's json tag exactly,
+     the same rule the struct's own doc comment states from the Go side:
+     scenario, meters, boxLoads, boxSpecs, bills, coveredDays, periodDays,
+     daysInMonth, tiers, poolTopupUnitAccrual (Task 6 — the dimensionless
+     Σ 1/daysInMonth(d) over the period; econ_maths_js's poolLedger scales
+     it by the live pool.topup_usd knob rather than re-deriving the per-day
+     sum client-side — see that field's own doc comment for why). */}}
 {{define "economics"}}{{template "top" .}}
 <h1>Fleet economics</h1>
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
@@ -83,24 +92,40 @@
     <p class="tile-value" id="tile-margin">{{pctf $margin}}</p>
     <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
   </div>
+  {{/* Fleet pool tile (Task 6): PoolLedger's own doc comment (economicsview.go)
+       for the exact formula — a share of paying revenue plus a day-accrued
+       monthly top-up, against the pool-tier accounts' own real spend. Headroom
+       MAY be negative (the pool is overdrawn this period) and renders honestly,
+       never clamped — the negative case carries the page's existing warning
+       styling (.error, same class every other on-page warning uses) on the
+       headroom figure alone, not the whole tile. */}}
+  <div class="tile" id="tile-pool">
+    <h2>Fleet pool</h2>
+    <p class="tile-value">POOL <span id="tile-pool-usd">{{usd .Economics.Pool.PoolUSD}}</span> &middot; draw <span id="tile-pool-draw">{{usd .Economics.Pool.DrawUSD}}</span> &middot; headroom <span id="tile-pool-headroom"{{if lt .Economics.Pool.HeadroomUSD 0.0}} class="error"{{end}}>{{usd .Economics.Pool.HeadroomUSD}}</span></p>
+    <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+  </div>
 </section>
 
 <h2>Accounts</h2>
 {{if .Economics.Accounts}}
 <div class="tablewrap">
 <table>
-  <tr><th>Account</th><th>Cost</th><th>Revenue</th><th>Margin</th><th>Free tier</th></tr>
+  <tr><th>Account</th><th>Cost</th><th>Revenue</th><th title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th><th>Free tier</th></tr>
   {{range .Economics.Accounts}}
   <tr data-account="{{.Account}}">
     <td>{{.Account}}</td>
     <td class="js-acct-cost">{{usd .CostUSD}}</td>
     <td class="js-acct-revenue">{{usd .RevenueUSD}}</td>
-    <td class="js-acct-margin">{{pctf .MarginFrac}}</td>
+    <td class="js-acct-margin">{{marginCell .MarginFrac .FreeTierPos}}</td>
     <td class="js-acct-freetier">{{.FreeTierPos}}</td>
   </tr>
   {{end}}
 </table>
 </div>
+{{/* MINOR 3 (fix round, Task 6 review): the Margin column's title=
+     tooltip is invisible on touch/keyboard — this legend carries the
+     same two notes visibly, for everyone. */}}
+<p class="small">Margin: pooled rows show an em-dash — their revenue is shared through the fleet pool, not individually priced. Fleet-tier rows can legitimately show 100% margin — fleet boxes are customer-owned hardware, zero cost to the platform, by design.</p>
 {{else}}<p class="small">No accounts to price this period.</p>{{end}}
 <p class="small"><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
 
@@ -245,9 +270,21 @@
     var acctSet = {};
     Object.keys(payload.meters).forEach(function (a) { acctSet[a] = true; });
     Object.keys(totalAllocated).forEach(function (a) { acctSet[a] = true; });
+    var tiers = payload.tiers || {};
     var accounts = {};
     Object.keys(acctSet).forEach(function (acct) {
-      accounts[acct] = priceAccount(sc, acct, payload.meters[acct] || {}, totalAllocated[acct] || 0);
+      var a = priceAccount(sc, acct, payload.meters[acct] || {}, totalAllocated[acct] || 0);
+      // Tier-aware view-layer override (economics-v2 Task 5/Task 6),
+      // applied AFTER priceAccount exactly like buildEconomicsView applies
+      // it after PriceAccount: a pool/try/""-tier account's revenue is
+      // pooled, not individually priced, so a knob tweak must never flip a
+      // pooled row back to priced by recomputing it "inside" the free tier.
+      if (isPoolTier(tierOf(tiers, acct))) {
+        a.revenueUSD = 0;
+        a.marginFrac = 0;
+        a.freeTierPos = "pooled";
+      }
+      accounts[acct] = a;
     });
 
     var revenueTotal = 0, acctCostTotal = 0, idleTotal = 0;
@@ -284,9 +321,22 @@
       if (!a) { return; }
       setCellText(row, ".js-acct-cost", usd(a.costUSD));
       setCellText(row, ".js-acct-revenue", usd(a.revenueUSD));
-      setCellText(row, ".js-acct-margin", pctf(a.marginFrac));
+      setCellText(row, ".js-acct-margin", marginCell(a.marginFrac, a.freeTierPos));
       setCellText(row, ".js-acct-freetier", a.freeTierPos);
     });
+
+    // Fleet pool tile (Task 6): recomputed from the SAME accounts map the
+    // account rows above just used, so a knob tweak (revenue_frac,
+    // topup_usd, or anything upstream of an account's own revenue/cost)
+    // keeps the tile in lockstep with the account table on screen.
+    var pool = poolLedger(sc, tiers, accounts);
+    setText("tile-pool-usd", usd(pool.poolUSD));
+    setText("tile-pool-draw", usd(pool.drawUSD));
+    var poolHeadroomEl = document.getElementById("tile-pool-headroom");
+    if (poolHeadroomEl) {
+      poolHeadroomEl.textContent = usd(pool.headroomUSD);
+      poolHeadroomEl.classList.toggle("error", pool.headroomUSD < 0);
+    }
 
     document.querySelectorAll("[data-box]").forEach(function (row) {
       var box = row.getAttribute("data-box");
@@ -425,6 +475,20 @@
 <div class="knob-row"><label for="knob-sheet-egress-gb-usd">$/GB egress</label><input type="number" step="0.01" min="0" id="knob-sheet-egress-gb-usd" value="{{.Economics.Scenario.Sheet.EgressGBUSD}}"></div>
 <div class="knob-row"><label for="knob-sheet-storage-gb-month-usd">$/GB-month storage</label><input type="number" step="0.01" min="0" id="knob-sheet-storage-gb-month-usd" value="{{.Economics.Scenario.Sheet.StorageGBMonthUSD}}"></div>
 <div class="knob-row"><label for="knob-sheet-instance-hour-usd">$/instance-hour</label><input type="number" step="0.001" min="0" id="knob-sheet-instance-hour-usd" value="{{.Economics.Scenario.Sheet.InstanceHourUSD}}"></div>
+{{/* economics-v2 (Task 6): fleet box + mem-overage rate-sheet knobs — the
+     same three RateSheet fields compute.go's PriceAccount reads under
+     fleetRevenue and the rate-sheet mem-overage term, both modes. */}}
+<div class="knob-row"><label for="knob-sheet-box-month-server-usd">$/box-month (server)</label><input type="number" step="0.01" min="0" id="knob-sheet-box-month-server-usd" value="{{.Economics.Scenario.Sheet.BoxMonthServerUSD}}"></div>
+<div class="knob-row"><label for="knob-sheet-box-month-device-usd">$/box-month (device)</label><input type="number" step="0.01" min="0" id="knob-sheet-box-month-device-usd" value="{{.Economics.Scenario.Sheet.BoxMonthDeviceUSD}}"></div>
+<div class="knob-row"><label for="knob-sheet-mem-gb-hour-usd">$/GB-hour mem overage (rate-sheet)</label><input type="number" step="0.001" min="0" id="knob-sheet-mem-gb-hour-usd" value="{{.Economics.Scenario.Sheet.MemGBHourUSD}}"></div>
+
+<h3>Fleet volume break</h3>
+<div class="knob-row"><label for="knob-fleet-break-min-boxes">Min avg boxes/month</label><input type="number" step="0.1" min="0" id="knob-fleet-break-min-boxes" value="{{.Economics.Scenario.FleetBreak.MinBoxes}}"></div>
+<div class="knob-row"><label for="knob-fleet-break-discount">Discount at/above min</label><input type="number" step="0.01" min="0" max="0.99" id="knob-fleet-break-discount" value="{{.Economics.Scenario.FleetBreak.Discount}}"></div>
+
+<h3>Fleet pool</h3>
+<div class="knob-row"><label for="knob-pool-revenue-frac">Revenue share to pool</label><input type="number" step="0.01" min="0" max="1" id="knob-pool-revenue-frac" value="{{.Economics.Scenario.Pool.RevenueFrac}}"></div>
+<div class="knob-row"><label for="knob-pool-topup-usd">Monthly top-up $</label><input type="number" step="0.01" min="0" id="knob-pool-topup-usd" value="{{.Economics.Scenario.Pool.TopupUSD}}"></div>
 
 <h3>Free tier</h3>
 <div class="knob-row"><label for="knob-ft-apps">Apps</label><input type="number" step="1" min="0" id="knob-ft-apps" value="{{.Economics.Scenario.FreeTier.Apps}}"></div>
@@ -605,7 +669,11 @@
       revenue = bApps * sc.sheet.app_month_usd +
         bEgress * sc.sheet.egress_gb_usd +
         bStorage * sc.sheet.storage_gb_month_usd +
-        (meters.instance_hours || 0) * sc.sheet.instance_hour_usd;
+        (meters.instance_hours || 0) * sc.sheet.instance_hour_usd +
+        // Mem overage, rate-sheet mode only — the SAME bMem binding used
+        // above for computeFrac and the clipped check below, per
+        // compute.go's PriceAccount (economics-v2 Task 2/Task 6).
+        bMem * sc.sheet.mem_gb_hour_usd;
     } else { // cost-plus
       var billableCost = allocatedUSD * computeFrac +
         bEgress * rc.egress_gb_usd +
@@ -613,6 +681,20 @@
         bStorage * rc.storage_gb_month_usd;
       revenue = billableCost / (1 - sc.margin);
     }
+
+    // Fleet box revenue (both modes) — economics-v2 (Task 2/Task 6),
+    // compute.go's PriceAccount transliterated verbatim: the fleet term
+    // sits OUTSIDE the cost-plus/rate-sheet branch above, meter reads
+    // guarded against undefined (an account with no fleet usage never
+    // wrote these keys), volume break applied only when a floor is set AND
+    // cleared.
+    var fleetRevenue = ((meters.fleet_box_hours_server || 0) / HOURS_PER_MONTH) * sc.sheet.box_month_server_usd +
+      ((meters.fleet_box_hours_device || 0) / HOURS_PER_MONTH) * sc.sheet.box_month_device_usd;
+    var avgBoxes = ((meters.fleet_box_hours_server || 0) + (meters.fleet_box_hours_device || 0)) / HOURS_PER_MONTH;
+    if (sc.fleet_break.min_boxes > 0 && avgBoxes >= sc.fleet_break.min_boxes) {
+      fleetRevenue *= (1 - sc.fleet_break.discount);
+    }
+    revenue += fleetRevenue;
 
     var margin = 0;
     if (revenue > 0) { margin = (revenue - cost) / revenue; }
@@ -628,6 +710,51 @@
     else if (clipped) { pos = "partial"; }
 
     return {account: account, costUSD: cost, revenueUSD: revenue, marginFrac: margin, freeTierPos: pos};
+  }
+
+  // tierOf/isPoolTier mirror economicsview.go's same-named functions
+  // (economics-v2 Task 5/Task 6): "" — whether from an explicit blank tier
+  // or the account simply being absent from payload.tiers entirely (a
+  // fleet-only account whose owner never signed up) — is pool semantics,
+  // same as the explicit "try" and "pool" tiers.
+  function tierOf(tiers, acct) {
+    return tiers[acct] || "";
+  }
+  function isPoolTier(tier) {
+    return tier === "" || tier === "try" || tier === "pool";
+  }
+
+  // marginCell is the JS twin of server.go's "marginCell" template func: an
+  // em-dash for a pooled row, never "0%" — see that func's doc comment.
+  function marginCell(frac, pos) {
+    return pos === "pooled" ? "—" : pctf(frac);
+  }
+
+  // poolLedger mirrors buildEconomicsView's PoolLedger construction
+  // (economicsview.go, economics-v2 Task 5/Task 6): paying revenue sums
+  // every non-pool-tier row's revenue, draw sums every pool-tier row's
+  // cost, and the topup term is payload.poolTopupUnitAccrual (the
+  // dimensionless Σ 1/daysInMonth(d) the server accrued this period —
+  // see economicsPayload's doc comment) times the CURRENT topup_usd knob,
+  // reproducing poolTopupAccrual exactly under any knob value without
+  // re-deriving the per-day sum client-side. `rows` is the accounts map
+  // this page's recompute() already built (account -> priceAccount's
+  // result, AFTER the tier override below has been applied) — its
+  // revenueUSD is already 0 for a pool-tier row, but this still checks the
+  // tier explicitly for draw/paying-revenue attribution, exactly like the
+  // Go it mirrors, rather than relying on that zero.
+  function poolLedger(sc, tiers, rows) {
+    var payingRevenue = 0, poolDraw = 0;
+    Object.keys(rows).forEach(function (acct) {
+      var r = rows[acct];
+      if (isPoolTier(tierOf(tiers, acct))) {
+        poolDraw += r.costUSD;
+      } else {
+        payingRevenue += r.revenueUSD;
+      }
+    });
+    var poolUSD = sc.pool.revenue_frac * payingRevenue + sc.pool.topup_usd * payload.poolTopupUnitAccrual;
+    return {poolUSD: poolUSD, drawUSD: poolDraw, headroomUSD: poolUSD - poolDraw, payingRevenueUSD: payingRevenue};
   }
 
   // overheadUSD mirrors the server.go template func of the same name: the
@@ -692,6 +819,15 @@
     sc.sheet.egress_gb_usd = numVal("knob-sheet-egress-gb-usd");
     sc.sheet.storage_gb_month_usd = numVal("knob-sheet-storage-gb-month-usd");
     sc.sheet.instance_hour_usd = numVal("knob-sheet-instance-hour-usd");
+    // economics-v2 (Task 6): the seven new knobs, read back exactly like
+    // every knob above — one place, matching the drawer's ids one-to-one.
+    sc.sheet.box_month_server_usd = numVal("knob-sheet-box-month-server-usd");
+    sc.sheet.box_month_device_usd = numVal("knob-sheet-box-month-device-usd");
+    sc.sheet.mem_gb_hour_usd = numVal("knob-sheet-mem-gb-hour-usd");
+    sc.fleet_break.min_boxes = numVal("knob-fleet-break-min-boxes");
+    sc.fleet_break.discount = numVal("knob-fleet-break-discount");
+    sc.pool.revenue_frac = numVal("knob-pool-revenue-frac");
+    sc.pool.topup_usd = numVal("knob-pool-topup-usd");
     sc.free_tier.apps = numVal("knob-ft-apps");
     sc.free_tier.egress_gb = numVal("knob-ft-egress-gb");
     sc.free_tier.mem_gb_hours = numVal("knob-ft-mem-gb-hours");

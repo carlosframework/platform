@@ -104,6 +104,46 @@ func TestPageEconAccountsPosFilter(t *testing.T) {
 	}
 }
 
+// TestPageEconAccountsPooledFilterAndCount: "pooled" (Task 5's fourth
+// FreeTierPos word, IMPORTANT 2 fix round) must filter and count exactly
+// like the other three positions — pos=pooled is a real, accepted filter,
+// not silently cleared by econPosFromParam, and Counts/Links include it.
+func TestPageEconAccountsPooledFilterAndCount(t *testing.T) {
+	rows := econRowsFor(120)
+	rows[0].Econ.FreeTierPos = "pooled"
+	rows[1].Econ.FreeTierPos = "pooled"
+	rows[2].Econ.FreeTierPos = "partial"
+
+	q := econAccountQuery{Pos: econPosFromParam("pooled")}
+	if q.Pos != "pooled" {
+		t.Fatalf("econPosFromParam(%q) = %q, want %q (pos=pooled must be an accepted filter)", "pooled", q.Pos, "pooled")
+	}
+
+	p := pageEconAccounts(rows, q, econAccountPageSize)
+	if p.Total != 2 {
+		t.Fatalf("Pos=pooled: Total = %d, want 2", p.Total)
+	}
+	for _, r := range p.Rows {
+		if r.Econ.FreeTierPos != "pooled" {
+			t.Fatalf("row %q has FreeTierPos %q, want pooled", r.Account, r.Econ.FreeTierPos)
+		}
+	}
+
+	if p.Counts["pooled"] != 2 || p.Counts["partial"] != 1 || p.Counts["paying"] != 117 {
+		t.Fatalf("Counts = %+v, want pooled:2 partial:1 paying:117", p.Counts)
+	}
+
+	var pooledLink *econPosLink
+	for i := range p.Links {
+		if p.Links[i].Word == "pooled" {
+			pooledLink = &p.Links[i]
+		}
+	}
+	if pooledLink == nil || !pooledLink.Active || pooledLink.Count != 2 {
+		t.Fatalf("pooled link = %+v, want Active=true Count=2", pooledLink)
+	}
+}
+
 func TestPageEconAccountsGarbageCursorStartsOver(t *testing.T) {
 	rows := econRowsFor(5)
 	p := pageEconAccounts(rows, econAccountQuery{Cursor: "!!not-base64!!"}, econAccountPageSize)
