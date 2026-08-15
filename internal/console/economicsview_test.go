@@ -342,4 +342,11 @@ func TestBuildEconomicsViewRentedBoxMarginAndBYOExclusion(t *testing.T) {
 	if math.Abs(managedRow.RevenueUSD-1*captured) > 1e-9 {
 		t.Fatalf("managed box RevenueUSD = %v, want %v (Hours × captured HourlyUSD)", managedRow.RevenueUSD, captured)
 	}
+	// Default-cost case (no operator rate-card override): the captured HourlyUSD
+	// is the platform's all-in per-hour rate, so cost must ≈ revenue (margin ≈
+	// 0) — NOT a loss from an inherited EBS line the split never sees (money
+	// review, Important 1). Within a cent.
+	if math.Abs(managedRow.CostUSD-managedRow.RevenueUSD) > 0.01 {
+		t.Fatalf("managed box CostUSD %v vs RevenueUSD %v: want ≈ equal (default-cost margin ≈ 0, no fabricated loss)", managedRow.CostUSD, managedRow.RevenueUSD)
+	}
 }

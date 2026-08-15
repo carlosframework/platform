@@ -535,15 +535,19 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 // scenario. An explicit operator-set spec always wins — this only fills the
 // gap.
 //
-// The synthesized spec inherits the default ("") box's CAPACITY (Cores/MemGB/
-// EBSGB) and overrides only HourUSD to the box's captured catalog rate. That
-// keeps AllocateBox able to split a shared box's cost by resource share — the
-// pre-existing behaviour when an unlisted box fell back to the "" spec — while
-// sharpening the RATE from the generic default to the box's own. Pricing at
-// the captured rate yields near-zero modelled margin until the operator names
-// their real (lower) cost, the honest default rather than an invented profit.
-// A RentedBox record carries no capacity of its own, so the default spec's
-// capacity is the best available estimate.
+// The synthesized spec inherits the default ("") box's Cores/MemGB — the ONLY
+// fields AllocateBox uses to split a shared box's cost by resource share, so
+// inheriting them keeps that split working (the pre-existing behaviour when an
+// unlisted box fell back to the "" spec) — and overrides HourUSD to the box's
+// captured catalog rate. EBSGB is deliberately zeroed: AllocateBox adds
+// EBSGB×EBSGBMonthUSD×Hours/730 to the box TOTAL but never to the per-account
+// split, so inheriting the default's EBSGB would purely inflate cost with no
+// allocation benefit and invent a LOSS (money review, Important 1) — the
+// captured HourlyUSD is already the platform's all-in per-hour box rate.
+// Pricing at that rate yields margin ≈ 0 (cost ≈ revenue) until the operator
+// names their real (lower) cost, the honest default rather than an invented
+// profit OR loss. A RentedBox record carries no capacity of its own, so the
+// default spec's Cores/MemGB are the best available estimate for the split.
 func augmentBoxSpecs(base map[string]economics.BoxSpec, rentedByName map[string]RentedBox, swept map[string]economics.BoxLoad) map[string]economics.BoxSpec {
 	out := make(map[string]economics.BoxSpec, len(base)+len(rentedByName))
 	for k, v := range base {
@@ -556,8 +560,9 @@ func augmentBoxSpecs(base map[string]economics.BoxSpec, rentedByName map[string]
 		if _, named := out[name]; named {
 			continue
 		}
-		spec := out[""] // the default capacity; "" is guaranteed present by Scenario.Validate
+		spec := out[""] // the default Cores/MemGB; "" is guaranteed present by Scenario.Validate
 		spec.HourUSD = b.HourlyUSD
+		spec.EBSGB = 0 // captured HourlyUSD is already all-in; EBS is not split, only inflates cost
 		out[name] = spec
 	}
 	return out

@@ -145,6 +145,25 @@ dashboard; a managed box reports as **both** a cost line (AWS bill) and a
 revenue line (`box_hours` × rate) — margin per box becomes visible for
 free. Idle on a dedicated box is the customer's to spend, never smeared.
 
+**`box_hours` vs compute telemetry — never bill both (billing-engine
+ruling, 2026-08-15).** A managed box's compute telemetry
+(`instance_hours` / `cpu_core_hours` / `mem_gb_hours`) still accrues onto
+the renter's statement alongside `box_hours`, because the sweep attributes
+a fleet box's units to the fleet's owning account. That compute telemetry
+is retained for the operator's **utilization** view only and MUST NOT be
+billed to the customer alongside `box_hours`: `box_hours` is the
+customer-facing rental meter, and the future billing engine bills
+`box_hours` **or** compute usage for a given box, **never both** — pricing
+a flat rental rate and the same box's metered compute would double-bill the
+customer. There is no double-charge today (nothing prices `box_hours` yet);
+this records the rule so the biller is built to honour it.
+
+A rented-box tenant's **account** revenue column on the dashboard reflects
+cost-plus on modelled compute usage, **not** the flat rental price the
+customer actually pays for the box — that flat price is the box row's
+revenue (`box_hours` × captured rate). The two views answer different
+questions and are not meant to sum.
+
 ## 5. CLI and console surface
 
 - `carlos boxes create -fleet <name> -region <r> -type <t> [-count n]` —
