@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -29,6 +30,14 @@ import (
 // conditions RunInstances on aws:RequestTag/carlos:managed-fleet and
 // terminate/describe on the matching ec2:ResourceTag, so these two strings
 // are a contract with the IAM policy, not a naming preference.
+//
+// Fleet and label are ASSUMED to match ^[a-z0-9-]{1,32}$ — the registry
+// validates them before any of this runs, and this package deliberately
+// takes no dependency on it to re-check. The assumption is load-bearing in
+// two places: the fleet name becomes an IAM role name (carlos-fleet-<fleet>,
+// where an illegal character surfaces as an IAM error about a name the
+// member never typed), and both become EC2 tag VALUES that the identity
+// lookup then filters on exactly.
 const (
 	tagFleet = "carlos:managed-fleet"
 	tagLabel = "carlos:box-label"
@@ -36,6 +45,17 @@ const (
 
 // maxRootGB is gp3's own ceiling per volume.
 const maxRootGB = 16384
+
+// maxUserDataBytes is EC2's own ceiling on user-data, measured BEFORE
+// base64 (which inflates by a third). Over it, RunInstances refuses the
+// whole launch.
+const maxUserDataBytes = 16384
+
+// bucketARNPattern is the only shape EnsureProfile will scope a role to: a
+// concrete S3 bucket ARN. No wildcard, no bare bucket name, no path suffix —
+// this string IS the boundary between one customer's data and the next, and
+// "arn:aws:s3:::*" reads as a perfectly good ARN to IAM.
+var bucketARNPattern = regexp.MustCompile(`^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
 // policyName is the inline policy the fleet role carries. One name, one
 // document per role — PutRolePolicy overwrites it wholesale, so there is
@@ -55,6 +75,7 @@ type ec2API interface {
 // iamAPI is the subset of *iam.Client awsProvisioner calls.
 type iamAPI interface {
 	CreateRole(ctx context.Context, in *iam.CreateRoleInput, optFns ...func(*iam.Options)) (*iam.CreateRoleOutput, error)
+	UpdateAssumeRolePolicy(ctx context.Context, in *iam.UpdateAssumeRolePolicyInput, optFns ...func(*iam.Options)) (*iam.UpdateAssumeRolePolicyOutput, error)
 	PutRolePolicy(ctx context.Context, in *iam.PutRolePolicyInput, optFns ...func(*iam.Options)) (*iam.PutRolePolicyOutput, error)
 	CreateInstanceProfile(ctx context.Context, in *iam.CreateInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.CreateInstanceProfileOutput, error)
 	AddRoleToInstanceProfile(ctx context.Context, in *iam.AddRoleToInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.AddRoleToInstanceProfileOutput, error)
@@ -67,24 +88,19 @@ type iamAPI interface {
 
 // awsProvisioner implements Provisioner against real AWS EC2 + IAM.
 //
-// IAM is global, so one client covers every fleet. EC2 is regional and
-// BoxRequest carries its own region (the catalog row's), so EC2 clients are
-// built per region and cached — the S3ClientFor pattern from objstore, with
-// a cache because a request's region is chosen per call rather than at
-// construction.
+// IAM is global, so one client covers every fleet. EC2 is regional and every
+// verb carries its own region (the catalog row's, recorded on the console's
+// box record), so EC2 clients are built per region and cached — the
+// S3ClientFor pattern from objstore, with a cache because the region is
+// chosen per call rather than at construction.
 type awsProvisioner struct {
-	// region is the ambient region (AWS_REGION / the box's own), used for
-	// DescribeBox and TerminateBox — see regionFor.
+	// region is the ambient region (AWS_REGION / the box's own). It is only
+	// a fallback for a caller that passed none.
 	region string
 	iam    iamAPI
 
 	mu   sync.Mutex
 	ec2s map[string]ec2API // region -> client
-	// boxRegions maps a cloud id to the region EnsureBox launched it into.
-	// DescribeBox and TerminateBox carry ONLY a cloud id (Provisioner's
-	// pinned shape), and an EC2 id is not routable on its own, so this is
-	// what keeps a same-process terminate pointed at the right region.
-	boxRegions map[string]string
 
 	// newEC2 builds a regional client; a seam so tests inject a stub.
 	newEC2 func(ctx context.Context, region string) (ec2API, error)
@@ -102,10 +118,9 @@ func NewAWS(ctx context.Context) (Provisioner, error) {
 		return nil, fmt.Errorf("compute: load aws config: %w", err)
 	}
 	return &awsProvisioner{
-		region:     cfg.Region,
-		iam:        iam.NewFromConfig(cfg),
-		ec2s:       map[string]ec2API{},
-		boxRegions: map[string]string{},
+		region: cfg.Region,
+		iam:    iam.NewFromConfig(cfg),
+		ec2s:   map[string]ec2API{},
 		newEC2: func(ctx context.Context, region string) (ec2API, error) {
 			return EC2ClientFor(ctx, region)
 		},
@@ -149,30 +164,15 @@ func (p *awsProvisioner) ec2For(ctx context.Context, region string) (ec2API, err
 	return built, nil
 }
 
-// regionFor answers the region a cloud id lives in: the region this process
-// launched it into if it did, else the ambient region.
-//
-// KNOWN GAP, deliberately not papered over: after a console restart the
-// launch region is forgotten, so DescribeBox/TerminateBox on a box in a
-// non-ambient region address the wrong region — where a terminate reads as
-// InvalidInstanceID.NotFound, which the idempotence contract maps to
-// success, leaving a running instance nobody is watching. A deployment whose
-// catalog offers exactly one region (the v1 shape) is unaffected. The fix is
-// for the interface to carry the region on those two verbs; the console's
-// box record already stores it.
-func (p *awsProvisioner) regionFor(cloudID string) string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if r, ok := p.boxRegions[cloudID]; ok {
-		return r
+// regionOr answers the caller's region, falling back to the ambient one when
+// the caller passed none. An EC2 id is not routable on its own, so the
+// caller's region is the authority: guessing would aim a terminate at the
+// wrong estate, where an absent id reads as success.
+func (p *awsProvisioner) regionOr(region string) string {
+	if region != "" {
+		return region
 	}
 	return p.region
-}
-
-func (p *awsProvisioner) rememberRegion(cloudID, region string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.boxRegions[cloudID] = region
 }
 
 // ---- names, tags and filters --------------------------------------------
@@ -362,11 +362,12 @@ func (p *awsProvisioner) EnsureBox(ctx context.Context, req BoxRequest) (string,
 		return "", fmt.Errorf("compute: EnsureBox %s/%s needs a root volume size between 1 and %d GB, got %d", req.Fleet, req.Label, maxRootGB, req.RootGB)
 	case req.Profile == "":
 		return "", fmt.Errorf("compute: EnsureBox %s/%s needs the instance profile from EnsureProfile", req.Fleet, req.Label)
+	case len(req.UserData) > maxUserDataBytes:
+		// Refused here, by name, rather than as EC2's own complaint about a
+		// launch nobody can tie back to the cloud-init builder.
+		return "", fmt.Errorf("compute: EnsureBox %s/%s UserData is %d bytes, over EC2's %d-byte limit", req.Fleet, req.Label, len(req.UserData), maxUserDataBytes)
 	}
-	region := req.Region
-	if region == "" {
-		region = p.region
-	}
+	region := p.regionOr(req.Region)
 	client, err := p.ec2For(ctx, region)
 	if err != nil {
 		return "", err
@@ -377,7 +378,6 @@ func (p *awsProvisioner) EnsureBox(ctx context.Context, req BoxRequest) (string,
 		return "", fmt.Errorf("compute: look up box %s/%s in %s: %w", req.Fleet, req.Label, region, err)
 	}
 	if id != "" {
-		p.rememberRegion(id, region)
 		return id, nil
 	}
 
@@ -436,9 +436,7 @@ func (p *awsProvisioner) EnsureBox(ctx context.Context, req BoxRequest) (string,
 	if len(out.Instances) == 0 || aws.ToString(out.Instances[0].InstanceId) == "" {
 		return "", fmt.Errorf("compute: launch box %s/%s in %s: EC2 reported no instance id", req.Fleet, req.Label, region)
 	}
-	newID := aws.ToString(out.Instances[0].InstanceId)
-	p.rememberRegion(newID, region)
-	return newID, nil
+	return aws.ToString(out.Instances[0].InstanceId), nil
 }
 
 // findBox answers the id of a live instance carrying the tag pair, or "".
@@ -469,6 +467,16 @@ func findBox(ctx context.Context, client ec2API, fleet, label string) (string, e
 	}
 }
 
+// tagValue answers the value of key among tags, or "".
+func tagValue(tags []ec2types.Tag, key string) string {
+	for _, t := range tags {
+		if aws.ToString(t.Key) == key {
+			return aws.ToString(t.Value)
+		}
+	}
+	return ""
+}
+
 // rootDeviceName answers the AMI's own root device name.
 func rootDeviceName(ctx context.Context, client ec2API, ami string) (string, error) {
 	out, err := client.DescribeImages(ctx, &awsec2.DescribeImagesInput{ImageIds: []string{ami}})
@@ -492,31 +500,45 @@ func rootDeviceName(ctx context.Context, client ec2API, ami string) (string, err
 // into "terminated" would tell a caller a box that still exists (and still
 // bills) is gone. An id EC2 no longer knows, or an empty answer, is
 // "absent".
-func (p *awsProvisioner) DescribeBox(ctx context.Context, cloudID string) (string, error) {
+func (p *awsProvisioner) DescribeBox(ctx context.Context, region, cloudID string) (string, error) {
 	if cloudID == "" {
 		return "", errors.New("compute: DescribeBox needs a cloud id")
 	}
-	client, err := p.ec2For(ctx, p.regionFor(cloudID))
+	client, err := p.ec2For(ctx, p.regionOr(region))
 	if err != nil {
 		return "", err
 	}
+	inst, err := describeByID(ctx, client, cloudID)
+	if err != nil {
+		return "", fmt.Errorf("compute: describe box %q: %w", cloudID, err)
+	}
+	if inst == nil || inst.State == nil || inst.State.Name == "" {
+		return "absent", nil
+	}
+	return string(inst.State.Name), nil
+}
+
+// describeByID answers the instance with this id, nil if EC2 does not know
+// it (or no longer does — a terminated instance ages out after about an
+// hour). Only a real failure returns an error.
+func describeByID(ctx context.Context, client ec2API, cloudID string) (*ec2types.Instance, error) {
 	out, err := client.DescribeInstances(ctx, &awsec2.DescribeInstancesInput{
 		InstanceIds: []string{cloudID},
 	})
 	if err != nil {
 		if isInstanceNotFound(err) {
-			return "absent", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("compute: describe box %q: %w", cloudID, err)
+		return nil, err
 	}
 	for _, r := range out.Reservations {
-		for _, inst := range r.Instances {
-			if inst.State != nil && inst.State.Name != "" {
-				return string(inst.State.Name), nil
+		for i := range r.Instances {
+			if aws.ToString(r.Instances[i].InstanceId) == cloudID {
+				return &r.Instances[i], nil
 			}
 		}
 	}
-	return "absent", nil
+	return nil, nil
 }
 
 // TerminateBox terminates the instance. Absent (EC2 has aged the id out) and
@@ -524,13 +546,33 @@ func (p *awsProvisioner) DescribeBox(ctx context.Context, cloudID string) (strin
 // walk is re-run to repair, and a second pass must not fail. Anything else,
 // an authorization refusal above all, propagates: an instance that was NOT
 // terminated is an instance still billing the operator.
-func (p *awsProvisioner) TerminateBox(ctx context.Context, cloudID string) error {
+//
+// The pre-flight makes this verb as identity-driven as EnsureBox: an id that
+// EXISTS but does not carry carlos:managed-fleet=<fleet> is refused outright.
+// A cloud id reaching here from a stale or mismatched record — the console's
+// own row, a re-used id, an operator's paste — must not be able to destroy
+// an instance this fleet does not own, and "not ours" is the one shape that
+// must never be swallowed as idempotent success.
+func (p *awsProvisioner) TerminateBox(ctx context.Context, fleet, region, cloudID string) error {
+	if fleet == "" {
+		return errors.New("compute: TerminateBox needs the fleet that owns the box")
+	}
 	if cloudID == "" {
 		return errors.New("compute: TerminateBox needs a cloud id")
 	}
-	client, err := p.ec2For(ctx, p.regionFor(cloudID))
+	client, err := p.ec2For(ctx, p.regionOr(region))
 	if err != nil {
 		return err
+	}
+	inst, err := describeByID(ctx, client, cloudID)
+	if err != nil {
+		return fmt.Errorf("compute: check box %q before terminating: %w", cloudID, err)
+	}
+	if inst == nil {
+		return nil // absent — already gone, or never here
+	}
+	if got := tagValue(inst.Tags, tagFleet); got != fleet {
+		return fmt.Errorf("compute: refusing to terminate %q: it carries %s=%q, not %q", cloudID, tagFleet, got, fleet)
 	}
 	if _, err := client.TerminateInstances(ctx, &awsec2.TerminateInstancesInput{
 		InstanceIds: []string{cloudID},
@@ -561,6 +603,12 @@ func (p *awsProvisioner) EnsureProfile(ctx context.Context, fleet, bucketARN str
 		// the next.
 		return "", fmt.Errorf("compute: EnsureProfile %s needs the fleet bucket ARN", fleet)
 	}
+	if !bucketARNPattern.MatchString(bucketARN) {
+		// A wildcard or bare name here would be a legal-looking ARN that
+		// grants every bucket in the account — checked because the caller
+		// composes this string, and a composition bug is silent otherwise.
+		return "", fmt.Errorf("compute: EnsureProfile %s: %q is not a concrete S3 bucket ARN (arn:aws:s3:::<bucket>, no wildcards)", fleet, bucketARN)
+	}
 	name := profileName(fleet)
 
 	if _, err := p.iam.CreateRole(ctx, &iam.CreateRoleInput{
@@ -569,6 +617,19 @@ func (p *awsProvisioner) EnsureProfile(ctx context.Context, fleet, bucketARN str
 		Description:              aws.String("CARLOS managed fleet " + fleet),
 	}); err != nil && !isEntityAlreadyExists(err) {
 		return "", fmt.Errorf("compute: create role %q: %w", name, err)
+	}
+
+	// The trust document is rewritten unconditionally, for the same reason
+	// PutRolePolicy below is: on the already-exists path CreateRole's
+	// document was DISCARDED, so a role created out of band (or by an older
+	// build, or hand-edited) would be adopted with whatever trust it has —
+	// and then handed this fleet's bucket policy. UpdateAssumeRolePolicy is
+	// a wholesale overwrite, so it repairs that instead of inheriting it.
+	if _, err := p.iam.UpdateAssumeRolePolicy(ctx, &iam.UpdateAssumeRolePolicyInput{
+		RoleName:       aws.String(name),
+		PolicyDocument: aws.String(trustPolicyJSON()),
+	}); err != nil {
+		return "", fmt.Errorf("compute: set trust policy on role %q: %w", name, err)
 	}
 
 	if _, err := p.iam.PutRolePolicy(ctx, &iam.PutRolePolicyInput{
@@ -592,9 +653,11 @@ func (p *awsProvisioner) EnsureProfile(ctx context.Context, fleet, bucketARN str
 		// An instance profile holds at most one role, so IAM answers
 		// LimitExceeded both for "your role is already on it" (the re-run,
 		// a success) and for "someone else's role is on it" (a conflict
-		// that would hand this fleet's boxes a scope nobody here wrote).
-		// Look, rather than swallow the code.
-		if !isLimitExceeded(err) {
+		// that would hand this fleet's boxes a scope nobody here wrote);
+		// EntityAlreadyExists is the same re-run answer in the shape IAM
+		// uses when it recognises the pairing rather than counting it.
+		// Both are ambiguous, so both are looked at rather than swallowed.
+		if !isLimitExceeded(err) && !isEntityAlreadyExists(err) {
 			return "", fmt.Errorf("compute: add role %q to instance profile: %w", name, err)
 		}
 		if err := p.confirmProfileRole(ctx, name); err != nil {
@@ -613,14 +676,23 @@ func (p *awsProvisioner) confirmProfileRole(ctx context.Context, name string) er
 	if err != nil {
 		return fmt.Errorf("compute: read instance profile %q: %w", name, err)
 	}
-	if out.InstanceProfile != nil {
-		for _, r := range out.InstanceProfile.Roles {
-			if aws.ToString(r.RoleName) == name {
-				return nil
-			}
-		}
+	if out.InstanceProfile == nil {
+		return fmt.Errorf("compute: instance profile %q: IAM answered with no profile — cannot confirm it carries role %q", name, name)
 	}
-	return fmt.Errorf("compute: instance profile %q already carries a different role — refusing to reuse it", name)
+	var found []string
+	for _, r := range out.InstanceProfile.Roles {
+		roleName := aws.ToString(r.RoleName)
+		if roleName == name {
+			return nil
+		}
+		found = append(found, roleName)
+	}
+	// Naming what IS on the profile is the difference between an operator
+	// who can act on this and one who has to go read IAM by hand.
+	if len(found) == 0 {
+		return fmt.Errorf("compute: instance profile %q carries no role, and adding %q was refused — refusing to launch against it", name, name)
+	}
+	return fmt.Errorf("compute: instance profile %q already carries role(s) %v, not %q — refusing to reuse it", name, found, name)
 }
 
 // DeleteProfile removes the fleet's instance profile and role, walking the

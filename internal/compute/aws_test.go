@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -48,9 +49,8 @@ func TestEC2ClientForRegion(t *testing.T) {
 func TestEC2ForCachesPerRegion(t *testing.T) {
 	var built []string
 	p := &awsProvisioner{
-		region:     "eu-west-1",
-		ec2s:       map[string]ec2API{},
-		boxRegions: map[string]string{},
+		region: "eu-west-1",
+		ec2s:   map[string]ec2API{},
 		newEC2: func(_ context.Context, region string) (ec2API, error) {
 			built = append(built, region)
 			return &stubEC2{t: t}, nil
@@ -250,6 +250,7 @@ type stubIAM struct {
 	t *testing.T
 
 	createRole                func(*iam.CreateRoleInput) (*iam.CreateRoleOutput, error)
+	updateAssumeRolePolicy    func(*iam.UpdateAssumeRolePolicyInput) (*iam.UpdateAssumeRolePolicyOutput, error)
 	putRolePolicy             func(*iam.PutRolePolicyInput) (*iam.PutRolePolicyOutput, error)
 	createInstanceProfile     func(*iam.CreateInstanceProfileInput) (*iam.CreateInstanceProfileOutput, error)
 	addRoleToInstanceProfile  func(*iam.AddRoleToInstanceProfileInput) (*iam.AddRoleToInstanceProfileOutput, error)
@@ -265,6 +266,13 @@ func (s *stubIAM) CreateRole(_ context.Context, in *iam.CreateRoleInput, _ ...fu
 		s.t.Fatal("unexpected CreateRole call")
 	}
 	return s.createRole(in)
+}
+
+func (s *stubIAM) UpdateAssumeRolePolicy(_ context.Context, in *iam.UpdateAssumeRolePolicyInput, _ ...func(*iam.Options)) (*iam.UpdateAssumeRolePolicyOutput, error) {
+	if s.updateAssumeRolePolicy == nil {
+		s.t.Fatal("unexpected UpdateAssumeRolePolicy call")
+	}
+	return s.updateAssumeRolePolicy(in)
 }
 
 func (s *stubIAM) PutRolePolicy(_ context.Context, in *iam.PutRolePolicyInput, _ ...func(*iam.Options)) (*iam.PutRolePolicyOutput, error) {
@@ -327,13 +335,29 @@ func (s *stubIAM) DeleteRole(_ context.Context, in *iam.DeleteRoleInput, _ ...fu
 // every region resolving to the one EC2 stub.
 func testProvisioner(e *stubEC2, i *stubIAM) *awsProvisioner {
 	return &awsProvisioner{
-		region:     "eu-west-1",
-		iam:        i,
-		ec2s:       map[string]ec2API{},
-		boxRegions: map[string]string{},
+		region: "eu-west-1",
+		iam:    i,
+		ec2s:   map[string]ec2API{},
 		newEC2: func(context.Context, string) (ec2API, error) {
 			return e, nil
 		},
+	}
+}
+
+// taggedInstance is a running instance carrying the fleet tag — what
+// TerminateBox's identity pre-flight expects to find.
+func taggedInstance(id, fleet string) *awsec2.DescribeInstancesOutput {
+	return &awsec2.DescribeInstancesOutput{
+		Reservations: []ec2types.Reservation{{
+			Instances: []ec2types.Instance{{
+				InstanceId: aws.String(id),
+				State:      &ec2types.InstanceState{Name: ec2types.InstanceStateNameRunning},
+				Tags: []ec2types.Tag{
+					{Key: aws.String(tagFleet), Value: aws.String(fleet)},
+					{Key: aws.String(tagLabel), Value: aws.String("web-1")},
+				},
+			}},
+		}},
 	}
 }
 
@@ -490,13 +514,17 @@ func TestEnsureBoxLaunches(t *testing.T) {
 	}
 }
 
-// TestEnsureBoxRemembersLaunchRegion: DescribeBox/TerminateBox carry only a
-// cloud id, so the region a box was launched into is remembered here — this
-// is what keeps a same-process terminate addressed at the right region.
-func TestEnsureBoxRemembersLaunchRegion(t *testing.T) {
+// TestVerbsAddressTheCallersRegion: every verb reaches AWS through the region
+// it was HANDED, falling back to the ambient one only when handed none. A
+// verb that guessed would aim a terminate at the wrong estate, where an
+// absent id reads as success and leaves a live box billing.
+func TestVerbsAddressTheCallersRegion(t *testing.T) {
 	e := &stubEC2{
 		t: t,
-		describeInstances: func(*awsec2.DescribeInstancesInput) (*awsec2.DescribeInstancesOutput, error) {
+		describeInstances: func(in *awsec2.DescribeInstancesInput) (*awsec2.DescribeInstancesOutput, error) {
+			if len(in.InstanceIds) > 0 {
+				return taggedInstance("i-0far", "f1"), nil
+			}
 			return &awsec2.DescribeInstancesOutput{}, nil
 		},
 		describeImages: func(*awsec2.DescribeImagesInput) (*awsec2.DescribeImagesOutput, error) {
@@ -505,19 +533,35 @@ func TestEnsureBoxRemembersLaunchRegion(t *testing.T) {
 		runInstances: func(*awsec2.RunInstancesInput) (*awsec2.RunInstancesOutput, error) {
 			return &awsec2.RunInstancesOutput{Instances: []ec2types.Instance{{InstanceId: aws.String("i-0far")}}}, nil
 		},
+		terminateInstances: func(*awsec2.TerminateInstancesInput) (*awsec2.TerminateInstancesOutput, error) {
+			return &awsec2.TerminateInstancesOutput{}, nil
+		},
 	}
+	var asked []string
 	p := testProvisioner(e, &stubIAM{t: t})
-	if _, err := p.EnsureBox(context.Background(), BoxRequest{
+	p.newEC2 = func(_ context.Context, region string) (ec2API, error) {
+		asked = append(asked, region)
+		return e, nil
+	}
+	ctx := context.Background()
+	if _, err := p.EnsureBox(ctx, BoxRequest{
 		Fleet: "f1", Label: "web-1", Region: "us-east-1",
 		InstanceType: "t4g.small", AMI: "ami-1", RootGB: 30, Profile: "carlos-fleet-f1",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := p.regionFor("i-0far"); got != "us-east-1" {
-		t.Fatalf("regionFor = %q, want us-east-1 (the launch region), not the ambient one", got)
+	if _, err := p.DescribeBox(ctx, "ap-south-1", "i-0far"); err != nil {
+		t.Fatal(err)
 	}
-	if got := p.regionFor("i-unknown"); got != "eu-west-1" {
-		t.Fatalf("unknown id must fall back to the ambient region, got %q", got)
+	if err := p.TerminateBox(ctx, "f1", "eu-central-1", "i-0far"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.DescribeBox(ctx, "", "i-0far"); err != nil { // ambient fallback
+		t.Fatal(err)
+	}
+	want := []string{"us-east-1", "ap-south-1", "eu-central-1", "eu-west-1"}
+	if fmt.Sprint(asked) != fmt.Sprint(want) {
+		t.Fatalf("regions addressed = %v, want %v", asked, want)
 	}
 }
 
@@ -538,7 +582,10 @@ func TestEnsureBoxRefusesIncompleteRequest(t *testing.T) {
 		"root huge": func(r *BoxRequest) { // would truncate into a plausible size
 			r.RootGB = maxRootGB + 1
 		},
-		"profile":  func(r *BoxRequest) { r.Profile = "" },
+		"profile": func(r *BoxRequest) { r.Profile = "" },
+		"userdata too big": func(r *BoxRequest) { // EC2 refuses over 16KB
+			r.UserData = strings.Repeat("x", maxUserDataBytes+1)
+		},
 		"userdata": func(r *BoxRequest) { r.UserData = "x" }, // control: complete request
 	}
 	for name, mutate := range cases {
@@ -617,7 +664,7 @@ func TestDescribeBoxStates(t *testing.T) {
 				return c.out, c.err
 			}}
 			p := testProvisioner(e, &stubIAM{t: t})
-			got, err := p.DescribeBox(context.Background(), "i-1")
+			got, err := p.DescribeBox(context.Background(), "eu-west-1", "i-1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -633,7 +680,7 @@ func TestDescribeBoxPropagatesRealError(t *testing.T) {
 		return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "no"}
 	}}
 	p := testProvisioner(e, &stubIAM{t: t})
-	if _, err := p.DescribeBox(context.Background(), "i-1"); err == nil {
+	if _, err := p.DescribeBox(context.Background(), "eu-west-1", "i-1"); err == nil {
 		t.Fatal("an authorization failure must not be reported as a lifecycle state")
 	}
 }
@@ -646,29 +693,100 @@ func TestTerminateBoxIdempotentAnswers(t *testing.T) {
 	}
 	for name, apiErr := range cases {
 		t.Run(name, func(t *testing.T) {
-			e := &stubEC2{t: t, terminateInstances: func(in *awsec2.TerminateInstancesInput) (*awsec2.TerminateInstancesOutput, error) {
-				if len(in.InstanceIds) != 1 || in.InstanceIds[0] != "i-1" {
-					t.Fatalf("InstanceIds = %v", in.InstanceIds)
-				}
-				if apiErr != nil {
-					return nil, apiErr
-				}
-				return &awsec2.TerminateInstancesOutput{}, nil
-			}}
+			e := &stubEC2{
+				t: t,
+				describeInstances: func(*awsec2.DescribeInstancesInput) (*awsec2.DescribeInstancesOutput, error) {
+					return taggedInstance("i-1", "f1"), nil
+				},
+				terminateInstances: func(in *awsec2.TerminateInstancesInput) (*awsec2.TerminateInstancesOutput, error) {
+					if len(in.InstanceIds) != 1 || in.InstanceIds[0] != "i-1" {
+						t.Fatalf("InstanceIds = %v", in.InstanceIds)
+					}
+					if apiErr != nil {
+						return nil, apiErr
+					}
+					return &awsec2.TerminateInstancesOutput{}, nil
+				},
+			}
 			p := testProvisioner(e, &stubIAM{t: t})
-			if err := p.TerminateBox(context.Background(), "i-1"); err != nil {
+			if err := p.TerminateBox(context.Background(), "f1", "eu-west-1", "i-1"); err != nil {
 				t.Fatalf("%s must be success: %v", name, err)
 			}
 		})
 	}
 }
 
+// TestTerminateBoxAbsentIsSuccess: an id EC2 does not know is already gone —
+// and the pre-flight must not then issue a terminate for it.
+func TestTerminateBoxAbsentIsSuccess(t *testing.T) {
+	for name, out := range map[string]func() (*awsec2.DescribeInstancesOutput, error){
+		"not found": func() (*awsec2.DescribeInstancesOutput, error) {
+			return nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound", Message: "gone"}
+		},
+		"empty answer": func() (*awsec2.DescribeInstancesOutput, error) {
+			return &awsec2.DescribeInstancesOutput{}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := &stubEC2{t: t, describeInstances: func(*awsec2.DescribeInstancesInput) (*awsec2.DescribeInstancesOutput, error) {
+				return out()
+			}}
+			// terminateInstances is deliberately unset: calling it fails the test.
+			p := testProvisioner(e, &stubIAM{t: t})
+			if err := p.TerminateBox(context.Background(), "f1", "eu-west-1", "i-1"); err != nil {
+				t.Fatalf("absent must be success: %v", err)
+			}
+		})
+	}
+}
+
+// TestTerminateBoxRefusesForeignInstance is the identity contract on the
+// destructive verb: an instance that EXISTS but carries another fleet's tag
+// (or no tag at all — a BYO box, an unrelated instance, a stale record) is a
+// refusal. Neither a termination nor a quiet success.
+func TestTerminateBoxRefusesForeignInstance(t *testing.T) {
+	for name, tags := range map[string][]ec2types.Tag{
+		"another fleet": {{Key: aws.String(tagFleet), Value: aws.String("f2")}},
+		"untagged":      nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := &stubEC2{t: t, describeInstances: func(*awsec2.DescribeInstancesInput) (*awsec2.DescribeInstancesOutput, error) {
+				return &awsec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{
+					Instances: []ec2types.Instance{{
+						InstanceId: aws.String("i-1"),
+						State:      &ec2types.InstanceState{Name: ec2types.InstanceStateNameRunning},
+						Tags:       tags,
+					}},
+				}}}, nil
+			}}
+			// terminateInstances unset: reaching it fails the test.
+			p := testProvisioner(e, &stubIAM{t: t})
+			if err := p.TerminateBox(context.Background(), "f1", "eu-west-1", "i-1"); err == nil {
+				t.Fatal("terminating an instance this fleet does not own was accepted")
+			}
+		})
+	}
+}
+
+func TestTerminateBoxRefusesEmptyFleet(t *testing.T) {
+	p := testProvisioner(&stubEC2{t: t}, &stubIAM{t: t})
+	if err := p.TerminateBox(context.Background(), "", "eu-west-1", "i-1"); err == nil {
+		t.Fatal("terminate with no fleet was accepted — the identity check would be vacuous")
+	}
+}
+
 func TestTerminateBoxPropagatesRealError(t *testing.T) {
-	e := &stubEC2{t: t, terminateInstances: func(*awsec2.TerminateInstancesInput) (*awsec2.TerminateInstancesOutput, error) {
-		return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "no"}
-	}}
+	e := &stubEC2{
+		t: t,
+		describeInstances: func(*awsec2.DescribeInstancesInput) (*awsec2.DescribeInstancesOutput, error) {
+			return taggedInstance("i-1", "f1"), nil
+		},
+		terminateInstances: func(*awsec2.TerminateInstancesInput) (*awsec2.TerminateInstancesOutput, error) {
+			return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "no"}
+		},
+	}
 	p := testProvisioner(e, &stubIAM{t: t})
-	if err := p.TerminateBox(context.Background(), "i-1"); err == nil {
+	if err := p.TerminateBox(context.Background(), "f1", "eu-west-1", "i-1"); err == nil {
 		t.Fatal("a refused terminate must not report success — the instance is still billing")
 	}
 }
@@ -687,8 +805,12 @@ func TestEnsureProfileFreshWalk(t *testing.T) {
 			if aws.ToString(in.RoleName) != "carlos-fleet-f1" {
 				t.Fatalf("role name = %q", aws.ToString(in.RoleName))
 			}
-			trust = aws.ToString(in.AssumeRolePolicyDocument)
 			return &iam.CreateRoleOutput{}, nil
+		},
+		updateAssumeRolePolicy: func(in *iam.UpdateAssumeRolePolicyInput) (*iam.UpdateAssumeRolePolicyOutput, error) {
+			order = append(order, "updateAssumeRolePolicy")
+			trust = aws.ToString(in.PolicyDocument)
+			return &iam.UpdateAssumeRolePolicyOutput{}, nil
 		},
 		putRolePolicy: func(in *iam.PutRolePolicyInput) (*iam.PutRolePolicyOutput, error) {
 			order = append(order, "putRolePolicy")
@@ -721,7 +843,7 @@ func TestEnsureProfileFreshWalk(t *testing.T) {
 	if name != "carlos-fleet-f1" {
 		t.Fatalf("profile = %q", name)
 	}
-	want := []string{"createRole", "putRolePolicy", "createInstanceProfile", "addRole"}
+	want := []string{"createRole", "updateAssumeRolePolicy", "putRolePolicy", "createInstanceProfile", "addRole"}
 	if fmt.Sprint(order) != fmt.Sprint(want) {
 		t.Fatalf("walk order = %v, want %v", order, want)
 	}
@@ -740,10 +862,15 @@ func TestEnsureProfileFreshWalk(t *testing.T) {
 // inline policy rewritten unconditionally.
 func TestEnsureProfileRerunTolerant(t *testing.T) {
 	var putPolicy bool
+	var trust string
 	i := &stubIAM{
 		t: t,
 		createRole: func(*iam.CreateRoleInput) (*iam.CreateRoleOutput, error) {
 			return nil, &iamtypes.EntityAlreadyExistsException{}
+		},
+		updateAssumeRolePolicy: func(in *iam.UpdateAssumeRolePolicyInput) (*iam.UpdateAssumeRolePolicyOutput, error) {
+			trust = aws.ToString(in.PolicyDocument)
+			return &iam.UpdateAssumeRolePolicyOutput{}, nil
 		},
 		putRolePolicy: func(*iam.PutRolePolicyInput) (*iam.PutRolePolicyOutput, error) {
 			putPolicy = true
@@ -773,6 +900,12 @@ func TestEnsureProfileRerunTolerant(t *testing.T) {
 	if !putPolicy {
 		t.Fatal("PutRolePolicy must run unconditionally — it is the idempotent overwrite that repairs a drifted scope")
 	}
+	// Finding 2: CreateRole's document was DISCARDED on this path, so an
+	// out-of-band role would otherwise be adopted with whatever trust it
+	// carries and then handed this fleet's bucket policy.
+	if trust != trustPolicyJSON() {
+		t.Fatalf("trust document not repaired on the already-exists path: %q", trust)
+	}
 }
 
 // TestEnsureProfileRefusesForeignRole: a profile already carrying SOMEONE
@@ -783,6 +916,9 @@ func TestEnsureProfileRefusesForeignRole(t *testing.T) {
 		t: t,
 		createRole: func(*iam.CreateRoleInput) (*iam.CreateRoleOutput, error) {
 			return nil, &iamtypes.EntityAlreadyExistsException{}
+		},
+		updateAssumeRolePolicy: func(*iam.UpdateAssumeRolePolicyInput) (*iam.UpdateAssumeRolePolicyOutput, error) {
+			return &iam.UpdateAssumeRolePolicyOutput{}, nil
 		},
 		putRolePolicy: func(*iam.PutRolePolicyInput) (*iam.PutRolePolicyOutput, error) {
 			return &iam.PutRolePolicyOutput{}, nil
@@ -806,6 +942,78 @@ func TestEnsureProfileRefusesForeignRole(t *testing.T) {
 	}
 }
 
+// TestEnsureProfileAddRoleAlreadyExists: IAM answers the already-bound
+// pairing as EntityAlreadyExists in some shapes and LimitExceeded in others;
+// both must reach the same confirm-by-looking branch.
+func TestEnsureProfileAddRoleAlreadyExists(t *testing.T) {
+	var confirmed bool
+	i := &stubIAM{
+		t: t,
+		createRole: func(*iam.CreateRoleInput) (*iam.CreateRoleOutput, error) {
+			return &iam.CreateRoleOutput{}, nil
+		},
+		updateAssumeRolePolicy: func(*iam.UpdateAssumeRolePolicyInput) (*iam.UpdateAssumeRolePolicyOutput, error) {
+			return &iam.UpdateAssumeRolePolicyOutput{}, nil
+		},
+		putRolePolicy: func(*iam.PutRolePolicyInput) (*iam.PutRolePolicyOutput, error) {
+			return &iam.PutRolePolicyOutput{}, nil
+		},
+		createInstanceProfile: func(*iam.CreateInstanceProfileInput) (*iam.CreateInstanceProfileOutput, error) {
+			return &iam.CreateInstanceProfileOutput{}, nil
+		},
+		addRoleToInstanceProfile: func(*iam.AddRoleToInstanceProfileInput) (*iam.AddRoleToInstanceProfileOutput, error) {
+			return nil, &iamtypes.EntityAlreadyExistsException{}
+		},
+		getInstanceProfile: func(*iam.GetInstanceProfileInput) (*iam.GetInstanceProfileOutput, error) {
+			confirmed = true
+			return &iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{
+				Roles: []iamtypes.Role{{RoleName: aws.String("carlos-fleet-f1")}},
+			}}, nil
+		},
+	}
+	p := testProvisioner(&stubEC2{t: t}, i)
+	if _, err := p.EnsureProfile(context.Background(), "f1", "arn:aws:s3:::carlos-fleet-f1"); err != nil {
+		t.Fatalf("EntityAlreadyExists on add-role must be tolerated: %v", err)
+	}
+	if !confirmed {
+		t.Fatal("tolerated add-role must still confirm WHICH role is on the profile")
+	}
+}
+
+// TestEnsureProfileConfirmNamesWhatItFound: the refusal has to be actionable
+// — nil profile, no roles, and a foreign role are three different repairs.
+func TestEnsureProfileConfirmNamesWhatItFound(t *testing.T) {
+	cases := map[string]struct {
+		out  *iam.GetInstanceProfileOutput
+		want string
+	}{
+		"nil profile": {&iam.GetInstanceProfileOutput{}, "no profile"},
+		"no roles": {&iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{}},
+			"carries no role"},
+		"foreign role": {&iam.GetInstanceProfileOutput{InstanceProfile: &iamtypes.InstanceProfile{
+			Roles: []iamtypes.Role{{RoleName: aws.String("somebody-elses-role")}},
+		}}, "somebody-elses-role"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			i := &stubIAM{
+				t: t,
+				getInstanceProfile: func(*iam.GetInstanceProfileInput) (*iam.GetInstanceProfileOutput, error) {
+					return c.out, nil
+				},
+			}
+			p := testProvisioner(&stubEC2{t: t}, i)
+			err := p.confirmProfileRole(context.Background(), "carlos-fleet-f1")
+			if err == nil {
+				t.Fatal("want a refusal")
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %q does not name %q", err, c.want)
+			}
+		})
+	}
+}
+
 func TestEnsureProfileRefusesEmptyInputs(t *testing.T) {
 	p := testProvisioner(&stubEC2{t: t}, &stubIAM{t: t})
 	if _, err := p.EnsureProfile(context.Background(), "", "arn:aws:s3:::b1"); err == nil {
@@ -813,6 +1021,57 @@ func TestEnsureProfileRefusesEmptyInputs(t *testing.T) {
 	}
 	if _, err := p.EnsureProfile(context.Background(), "f1", ""); err == nil {
 		t.Fatal("empty bucket ARN was accepted — an unscoped role is the one thing this must never create")
+	}
+}
+
+// TestEnsureProfileBucketARNShapes: the ARN handed in becomes the tenant
+// boundary, so anything that would widen it past one concrete bucket is a
+// refusal before a single IAM call.
+func TestEnsureProfileBucketARNShapes(t *testing.T) {
+	cases := map[string]bool{
+		"arn:aws:s3:::carlos-fleet-f1":         true,
+		"arn:aws:s3:::carlos.fleet-f1":         true,
+		"arn:aws:s3:::*":                       false, // every bucket in the account
+		"arn:aws:s3:::carlos-fleet-*":          false,
+		"arn:aws:s3:::carlos-fleet-f1/*":       false, // object ARN, not a bucket
+		"carlos-fleet-f1":                      false, // bare name
+		"arn:aws:s3:::CARLOS":                  false, // not a legal bucket name
+		"arn:aws:s3:::b":                       false, // shorter than any bucket
+		"arn:aws-cn:s3:::carlos-fleet-f1":      false, // different partition
+		" arn:aws:s3:::carlos-fleet-f1":        false,
+		"arn:aws:s3:::carlos-fleet-f1\narn:*":  false, // newline-smuggled second line
+		"arn:aws:iam::123456789012:role/admin": false,
+	}
+	for arn, wantOK := range cases {
+		t.Run(arn, func(t *testing.T) {
+			i := &stubIAM{t: t}
+			if wantOK {
+				i.createRole = func(*iam.CreateRoleInput) (*iam.CreateRoleOutput, error) {
+					return &iam.CreateRoleOutput{}, nil
+				}
+				i.updateAssumeRolePolicy = func(*iam.UpdateAssumeRolePolicyInput) (*iam.UpdateAssumeRolePolicyOutput, error) {
+					return &iam.UpdateAssumeRolePolicyOutput{}, nil
+				}
+				i.putRolePolicy = func(*iam.PutRolePolicyInput) (*iam.PutRolePolicyOutput, error) {
+					return &iam.PutRolePolicyOutput{}, nil
+				}
+				i.createInstanceProfile = func(*iam.CreateInstanceProfileInput) (*iam.CreateInstanceProfileOutput, error) {
+					return &iam.CreateInstanceProfileOutput{}, nil
+				}
+				i.addRoleToInstanceProfile = func(*iam.AddRoleToInstanceProfileInput) (*iam.AddRoleToInstanceProfileOutput, error) {
+					return &iam.AddRoleToInstanceProfileOutput{}, nil
+				}
+			}
+			// Every hook is nil in the refusal cases: reaching IAM fails the test.
+			p := testProvisioner(&stubEC2{t: t}, i)
+			_, err := p.EnsureProfile(context.Background(), "f1", arn)
+			if wantOK && err != nil {
+				t.Fatalf("a concrete bucket ARN was refused: %v", err)
+			}
+			if !wantOK && err == nil {
+				t.Fatal("accepted an ARN that is not one concrete bucket")
+			}
+		})
 	}
 }
 

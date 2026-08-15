@@ -17,10 +17,16 @@ type Provisioner interface {
 	// after TerminateBox launches a replacement with a new id.
 	EnsureBox(ctx context.Context, req BoxRequest) (cloudID string, err error)
 	// DescribeBox answers lifecycle state ("pending"|"running"|
-	// "terminated"|"absent") for a cloud id.
-	DescribeBox(ctx context.Context, cloudID string) (state string, err error)
+	// "terminated"|"absent") for a cloud id in region. A cloud id is not
+	// routable on its own, so the caller carries the region it recorded
+	// when the box was provisioned.
+	DescribeBox(ctx context.Context, region, cloudID string) (state string, err error)
 	// TerminateBox is idempotent: absent and already-terminated succeed.
-	TerminateBox(ctx context.Context, cloudID string) error
+	// It is also identity-checked, exactly as EnsureBox is: an instance
+	// that EXISTS but does not carry the (fleet) tag is a refusal, not a
+	// success and never a termination — the destructive verb must be at
+	// least as sure of what it is addressing as the constructive one.
+	TerminateBox(ctx context.Context, fleet, region, cloudID string) error
 	// DeleteProfile removes the fleet's role + profile once its last box
 	// is gone. Absent succeeds.
 	DeleteProfile(ctx context.Context, fleet string) error

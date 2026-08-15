@@ -34,13 +34,13 @@ func TestMemProvisionerTerminateBoxTwiceSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.TerminateBox(ctx, id); err != nil {
+	if err := p.TerminateBox(ctx, "f1", "eu-west-1", id); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.TerminateBox(ctx, id); err != nil { // already-terminated == success
+	if err := p.TerminateBox(ctx, "f1", "eu-west-1", id); err != nil { // already-terminated == success
 		t.Fatal(err)
 	}
-	if err := p.TerminateBox(ctx, "i-fake-does-not-exist"); err != nil { // absent == success
+	if err := p.TerminateBox(ctx, "f1", "eu-west-1", "i-fake-does-not-exist"); err != nil { // absent == success
 		t.Fatal(err)
 	}
 }
@@ -48,7 +48,7 @@ func TestMemProvisionerTerminateBoxTwiceSucceeds(t *testing.T) {
 func TestMemProvisionerDescribeBoxUnknownIsAbsent(t *testing.T) {
 	ctx := context.Background()
 	p := NewMemProvisioner()
-	state, err := p.DescribeBox(ctx, "i-fake-999")
+	state, err := p.DescribeBox(ctx, "eu-west-1", "i-fake-999")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,13 +64,13 @@ func TestMemProvisionerDescribeBoxLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state, err := p.DescribeBox(ctx, id); err != nil || state != "running" {
+	if state, err := p.DescribeBox(ctx, "eu-west-1", id); err != nil || state != "running" {
 		t.Fatalf("after EnsureBox: %q %v", state, err)
 	}
-	if err := p.TerminateBox(ctx, id); err != nil {
+	if err := p.TerminateBox(ctx, "f1", "eu-west-1", id); err != nil {
 		t.Fatal(err)
 	}
-	if state, err := p.DescribeBox(ctx, id); err != nil || state != "terminated" {
+	if state, err := p.DescribeBox(ctx, "eu-west-1", id); err != nil || state != "terminated" {
 		t.Fatalf("after TerminateBox: %q %v", state, err)
 	}
 }
@@ -89,7 +89,7 @@ func TestMemProvisionerEnsureBoxRelaunchesAfterTerminate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.TerminateBox(ctx, id1); err != nil {
+	if err := p.TerminateBox(ctx, "f1", "eu-west-1", id1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -101,10 +101,10 @@ func TestMemProvisionerEnsureBoxRelaunchesAfterTerminate(t *testing.T) {
 	if id2 == id1 {
 		t.Fatalf("EnsureBox after TerminateBox reused the dead id %q", id1)
 	}
-	if state, err := p.DescribeBox(ctx, id2); err != nil || state != "running" {
+	if state, err := p.DescribeBox(ctx, "eu-west-1", id2); err != nil || state != "running" {
 		t.Fatalf("new box: %q %v", state, err)
 	}
-	if state, err := p.DescribeBox(ctx, id1); err != nil || state != "terminated" {
+	if state, err := p.DescribeBox(ctx, "eu-west-1", id1); err != nil || state != "terminated" {
 		t.Fatalf("old id should still describe as terminated: %q %v", state, err)
 	}
 	if box := p.Boxes["f1/web-1"]; box.CloudID != id2 || box.UserData != "second" {
@@ -128,6 +128,27 @@ func TestMemProvisionerUserDataRecorded(t *testing.T) {
 	}
 	if box.UserData != req.UserData {
 		t.Fatalf("UserData not recorded: got %q", box.UserData)
+	}
+}
+
+// TestMemProvisionerTerminateBoxChecksFleet pins the fake to the interface's
+// identity contract: an id this fake knows, but which belongs to another
+// fleet, is a refusal — never a termination, and never a quiet success.
+func TestMemProvisionerTerminateBoxChecksFleet(t *testing.T) {
+	ctx := context.Background()
+	p := NewMemProvisioner()
+	id, err := p.EnsureBox(ctx, BoxRequest{Fleet: "f1", Label: "web-1", Region: "eu-west-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.TerminateBox(ctx, "f2", "eu-west-1", id); err == nil {
+		t.Fatal("terminating another fleet's box was accepted")
+	}
+	if state, err := p.DescribeBox(ctx, "eu-west-1", id); err != nil || state != "running" {
+		t.Fatalf("refused terminate must leave the box alone: %q %v", state, err)
+	}
+	if box := p.Boxes["f1/web-1"]; box.Region != "eu-west-1" || box.Fleet != "f1" {
+		t.Fatalf("identity not recorded on the box: %+v", box)
 	}
 }
 
