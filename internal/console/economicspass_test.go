@@ -346,6 +346,65 @@ func TestStatementsPassGolden(t *testing.T) {
 	}
 }
 
+// TestSweepUsageDiscoversFleetPrefixedBoxes: a fleet box publishes under
+// fleets/<name>/… (CARLOS_STATUS_PREFIX) — the same metrics/boxes and
+// usage/edge day-rollup object shapes as a root-level box, just prefixed —
+// and sweepUsage must find it under a key namespaced "<fleet>/<label>", not
+// the bare label, so it can never collide with a root-level box of the same
+// name (that key feeds RateCard.Boxes lookups and the dashboard). Reuses
+// TestStatementsPassGolden's golden day-rollup bytes (same cpu/mem avgs, one
+// hour bucket) rather than inventing a second shape.
+func TestSweepUsageDiscoversFleetPrefixedBoxes(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	date := "2026-08-10"
+
+	cpu, mem := 0.5, 1e9
+	roll := metrics.DayRollup{V: 1, Box: "pi-1", Date: date, Hours: map[string]metrics.HourAgg{
+		"09": {Units: map[string]map[string]metrics.Agg{
+			"carlos-app@a.example.com.service": {
+				"cpu":       {Avg: cpu, N: 60},
+				"mem_bytes": {Avg: mem, N: 60},
+			},
+		}},
+	}}
+	// fleets/pi/metrics/boxes/pi-1/days/2026-08-10.json — a fleet's day
+	// rollup is the platform's own metrics.DayKey shape, just prefixed by
+	// its fleet's namespace.
+	putStoreJSON(t, fx.rel, "fleets/pi/"+metrics.DayKey("pi-1", date), roll)
+	// fleets/pi/usage/edge/pi-1/days/2026-08-10.json
+	putStoreJSON(t, fx.rel, "fleets/pi/"+usage.EdgeDayKey("pi-1", date), usage.EdgeDay{
+		V: 1, Box: "pi-1", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+		}},
+	})
+
+	from := time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC)
+	to := from
+	sweep, err := fx.srv.sweepUsage(ctx, from, to, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bl, ok := sweep.PerBox["pi/pi-1"]
+	if !ok {
+		t.Fatalf("PerBox missing %q: %+v", "pi/pi-1", sweep.PerBox)
+	}
+	if bl.Hours != 1 {
+		t.Fatalf("PerBox[%q].Hours = %v, want 1 (one hour bucket, %q, in the golden day)", "pi/pi-1", bl.Hours, "09")
+	}
+	if !sweep.EgressMetered["pi/pi-1"] {
+		t.Fatalf("EgressMetered[%q] = false, want true (fleets/pi/usage/edge/pi-1/ has a day)", "pi/pi-1")
+	}
+
+	// A root-level box sharing the bare label must never be shadowed by, or
+	// collide with, the fleet-scoped one.
+	if _, ok := sweep.PerBox["pi-1"]; ok {
+		t.Fatal(`PerBox contains bare "pi-1" — a fleet box must be namespaced "<fleet>/<label>", never bare`)
+	}
+}
+
 // TestStatementsPassZeroUsageAccountListed: an account with a live route but
 // no metrics/edge/storage data this month still gets a statement — the
 // accounts page must be able to list every account, not just ones with

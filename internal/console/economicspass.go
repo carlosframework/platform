@@ -272,22 +272,84 @@ type usageSweep struct {
 //
 // unitOwner attributes a sampled unit against routes, which — for both
 // current callers — is this CONSOLE's own box-local registry, while this
-// sweep iterates units published by every box under metrics/boxes/. On a
-// multi-box deployment a unit sampled on a box other than this console's own
-// can fail to match any route in this registry and silently fall to
-// release.OpsAccount, indistinguishable from the intended platform-overhead
-// fallback. Both production deployments are single-box today, so this is
-// currently inert; the structural fix is routes-as-bucket-records (PR #137,
-// unmerged), which would give every pass a registry view that spans boxes
-// instead of one box's local file.
-func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route) (*usageSweep, error) {
-	metricsBoxes, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
+// sweep iterates units published by every box under metrics/boxes/, root
+// and fleet-prefixed alike. On a multi-box deployment a unit sampled on a
+// box other than this console's own can fail to match any route in this
+// registry and silently fall to release.OpsAccount, indistinguishable from
+// the intended platform-overhead fallback. Multi-box attribution rides
+// route records: only once every pass reads a registry view spanning boxes,
+// instead of one box's local file, does this stop being inert on anything
+// but a single-box deployment.
+//
+// boxRef names one box's telemetry inside a scope (the platform root or one
+// fleet's namespace under fleets/<name>/, per CARLOS_STATUS_PREFIX): label
+// is the bare box name as published, the argument metrics.DayKey and
+// usage.EdgeDayKey expect; root is the key prefix ("" at the platform root,
+// "fleets/<name>/" under a fleet) placed in front of their output to reach
+// the actual object; display is the PerBox/EgressMetered/BoxDays key —
+// label unchanged at the root, "<fleet>/<label>" under a fleet, so a fleet
+// box can never collide with a root-level box of the same label (that key
+// also feeds RateCard.Boxes lookups and the dashboard).
+type boxRef struct {
+	display, label, root string
+}
+
+// sweepScopes returns the platform root plus one scope per fleet discovered
+// under fleets/ — s.cfg.Releases.ListDirs(ctx, "fleets/") errors are
+// swallowed here (a store with nothing under fleets/ yet is the common
+// case, not a failure) and a fleet whose OWN metrics/edge listing fails
+// logs and drops just that fleet, mirroring provision.Reconcile's removal-
+// phase idiom (reconcile.go): a transient read failure on one fleet must
+// never blank out telemetry for every other box.
+func (s *Server) sweepScopes(ctx context.Context) (metricsBoxes, edgeBoxes []boxRef, err error) {
+	rootMetrics, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
+		return nil, nil, fmt.Errorf("console: sweep usage: %w", err)
 	}
-	edgeBoxes, err := s.cfg.Releases.ListDirs(ctx, usage.EdgeBoxesPrefix)
+	rootEdge, err := s.cfg.Releases.ListDirs(ctx, usage.EdgeBoxesPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
+		return nil, nil, fmt.Errorf("console: sweep usage: %w", err)
+	}
+	for _, p := range rootMetrics {
+		label := strings.TrimSuffix(strings.TrimPrefix(p, metricsBoxesPrefix), "/")
+		metricsBoxes = append(metricsBoxes, boxRef{display: label, label: label})
+	}
+	for _, p := range rootEdge {
+		label := strings.TrimSuffix(strings.TrimPrefix(p, usage.EdgeBoxesPrefix), "/")
+		edgeBoxes = append(edgeBoxes, boxRef{display: label, label: label})
+	}
+
+	fleetDirs, _ := s.cfg.Releases.ListDirs(ctx, "fleets/")
+	for _, fd := range fleetDirs {
+		fleet := strings.TrimSuffix(strings.TrimPrefix(fd, "fleets/"), "/")
+		fMetricsPrefix := fd + metricsBoxesPrefix
+		fEdgePrefix := fd + usage.EdgeBoxesPrefix
+		fMetrics, ferr := s.cfg.Releases.ListDirs(ctx, fMetricsPrefix)
+		if ferr != nil {
+			log.Printf("console: sweep usage: fleet %s: list metrics boxes: %v", fleet, ferr)
+			continue
+		}
+		fEdge, ferr := s.cfg.Releases.ListDirs(ctx, fEdgePrefix)
+		if ferr != nil {
+			log.Printf("console: sweep usage: fleet %s: list edge boxes: %v", fleet, ferr)
+			continue
+		}
+		for _, p := range fMetrics {
+			label := strings.TrimSuffix(strings.TrimPrefix(p, fMetricsPrefix), "/")
+			metricsBoxes = append(metricsBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd})
+		}
+		for _, p := range fEdge {
+			label := strings.TrimSuffix(strings.TrimPrefix(p, fEdgePrefix), "/")
+			edgeBoxes = append(edgeBoxes, boxRef{display: fleet + "/" + label, label: label, root: fd})
+		}
+	}
+	return metricsBoxes, edgeBoxes, nil
+}
+
+func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route) (*usageSweep, error) {
+	metricsBoxes, edgeBoxes, err := s.sweepScopes(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	sweep := &usageSweep{
@@ -299,9 +361,8 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 	// A box is metered for egress the moment it has EVER written a day —
 	// independent of the swept period, matching the struct's "wrote any
 	// usage/edge day" contract.
-	for _, boxPrefix := range edgeBoxes {
-		box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
-		sweep.EgressMetered[box] = true
+	for _, b := range edgeBoxes {
+		sweep.EgressMetered[b.display] = true
 	}
 
 	touch := func(acct string) map[string]float64 {
@@ -326,15 +387,16 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 		date := usage.DayOf(d)
 		covered := false
 
-		for _, boxPrefix := range metricsBoxes {
-			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, metricsBoxesPrefix), "/")
-			raw, _, gerr := s.cfg.Releases.Get(ctx, metrics.DayKey(box, date))
+		for _, b := range metricsBoxes {
+			box := b.display
+			key := b.root + metrics.DayKey(b.label, date)
+			raw, _, gerr := s.cfg.Releases.Get(ctx, key)
 			if gerr != nil {
 				continue // missing = skip, uncovered by this box
 			}
 			var roll metrics.DayRollup
 			if jerr := json.Unmarshal(raw, &roll); jerr != nil {
-				log.Printf("console: sweep usage: parse %s: %v", metrics.DayKey(box, date), jerr)
+				log.Printf("console: sweep usage: parse %s: %v", key, jerr)
 				continue
 			}
 			covered = true
@@ -369,15 +431,15 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 			sweep.PerBox[box] = bl
 		}
 
-		for _, boxPrefix := range edgeBoxes {
-			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
-			raw, _, gerr := s.cfg.Releases.Get(ctx, usage.EdgeDayKey(box, date))
+		for _, b := range edgeBoxes {
+			key := b.root + usage.EdgeDayKey(b.label, date)
+			raw, _, gerr := s.cfg.Releases.Get(ctx, key)
 			if gerr != nil {
 				continue // missing = skip, uncovered by this box
 			}
 			var ed usage.EdgeDay
 			if jerr := json.Unmarshal(raw, &ed); jerr != nil {
-				log.Printf("console: sweep usage: parse %s: %v", usage.EdgeDayKey(box, date), jerr)
+				log.Printf("console: sweep usage: parse %s: %v", key, jerr)
 				continue
 			}
 			covered = true
