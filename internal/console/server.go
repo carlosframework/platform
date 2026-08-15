@@ -370,6 +370,14 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// (economics_accounts.html) — see econlistquery.go's doc comment on the
 	// func itself for why it preserves Q/Pos but drops Cursor.
 	"econPeriodURL": econPeriodURL,
+	// catalogRowsJSON marshals the instance catalog's rows for the edit
+	// form's textarea — scenarioJSON's twin for the door at
+	// /fleet/economics/catalog (handleEconomicsCatalogSave), which parses
+	// this same shape back.
+	"catalogRowsJSON": func(rows []release.CatalogRow) (string, error) {
+		raw, err := json.Marshal(rows)
+		return string(raw), err
+	},
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -659,6 +667,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// wrong-method request is byte-identical to an unknown route.
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
+	// The root-signed instance-type catalog (Task 6): same gate shape and
+	// same no-method-prefix reasoning as the two doors above.
+	s.mux.HandleFunc("/fleet/economics/catalog", s.handleEconomicsCatalogSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
@@ -901,6 +912,13 @@ type page struct {
 	// shared knob drawer recomputes this page's rows too.
 	EconAccounts econAccountsPage
 	EconQuery    econAccountQuery
+
+	// /fleet/economics: the root-signed instance-type catalog (Task 6),
+	// read alongside the rest of the page — nil means no catalog has been
+	// set yet (release.ReadCatalog's own "missing" contract) or the read
+	// itself degraded (handleEconomics logs and leaves this nil rather than
+	// failing the whole page, same posture as Hosts above).
+	Catalog *release.Catalog
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
@@ -1764,7 +1782,19 @@ func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
 		return
 	}
-	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view}
+	// The instance-type catalog (Task 6) is decoration on this page, same
+	// posture as Hosts on /fleet: a read failure logs and leaves the
+	// section empty rather than failing a page that already has its
+	// answer.
+	cat, err := release.ReadCatalog(r.Context(), s.cfg.Releases, s.cfg.ReleasePub)
+	if err != nil {
+		log.Printf("console: economics: catalog: %v", err)
+		cat = nil
+	}
+	// CanPromote doubles as "a signing key is configured on this host" here
+	// — the same condition handleEconomicsCatalogSave gates its write on,
+	// so the edit form only renders where the door would actually accept it.
+	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view, Catalog: cat, CanPromote: s.cfg.Key != nil}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "economics", p)
 }

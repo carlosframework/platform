@@ -311,7 +311,7 @@ func TestEconomicsWriteDoorsRejectNonPOST(t *testing.T) {
 	out := newBrowser(t)
 	ghostStatus, _, ghostBody := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
 
-	consolePaths := []string{"/fleet/economics/scenarios", "/fleet/economics/bill"}
+	consolePaths := []string{"/fleet/economics/scenarios", "/fleet/economics/bill", "/fleet/economics/catalog"}
 	for _, path := range consolePaths {
 		if status, _, body := get(t, out, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
 			t.Fatalf("signed-out GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)

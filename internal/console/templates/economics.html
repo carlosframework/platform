@@ -213,6 +213,50 @@
 {{template "econ_knob_drawer" .}}
 </div>
 
+{{/* Instance catalog (Task 6): the root-signed price list private-instance
+     provisioning reads to quote and rent a dedicated box. Read-only table
+     from .Catalog (nil when nothing has been set yet, or the read
+     degraded — handleEconomics's own doc comment) plus a raw-JSON save
+     form, the same "textarea of the whole shape" pattern as the manual
+     bill form above: no per-field inputs, since ONE JSON array round-trips
+     every row's seven fields at once and this table only needs to stay in
+     sync with whatever release.CatalogRow carries, not grow a knob per
+     field. 503 (no signing key on this host) renders no form at all — the
+     door would refuse it anyway. */}}
+<h2>Instance catalog</h2>
+{{if .Catalog}}
+<p class="small">Set {{fmtTime .Catalog.SetAt}}{{if .Catalog.Actor}} by {{.Catalog.Actor}}{{end}}</p>
+{{if .Catalog.Rows}}
+<div class="tablewrap">
+<table>
+  <tr><th>Provider</th><th>Region</th><th>Instance type</th><th>Arch</th><th>$/hour</th><th>AMI</th><th>Root GB</th></tr>
+  {{range .Catalog.Rows}}
+  <tr>
+    <td>{{.Provider}}</td>
+    <td>{{.Region}}</td>
+    <td>{{.InstanceType}}</td>
+    <td>{{.Arch}}</td>
+    <td>{{usd .HourlyUSD}}</td>
+    <td>{{.AMI}}</td>
+    <td>{{.RootGB}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No rows in the catalog.</p>{{end}}
+{{else}}<p class="small">No catalog has been set yet.</p>{{end}}
+{{if .CanPromote}}
+<details class="reveal">
+<summary>Edit catalog</summary>
+<p class="small">Paste the whole row set as JSON and save — this replaces the catalog wholesale, root-signed. Each row: provider, region, instance_type, arch, hourly_usd, ami, root_gb.</p>
+<form method="post" action="/fleet/economics/catalog">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <p><textarea name="rows" rows="8" cols="80" placeholder='[{"provider":"aws","region":"eu-west-1","instance_type":"m7g.large","arch":"arm64","hourly_usd":0.0816,"ami":"ami-0123456789abcdef0","root_gb":40}]'>{{if .Catalog}}{{catalogRowsJSON .Catalog.Rows}}{{end}}</textarea></p>
+  <button type="submit">Save catalog</button>
+</form>
+</details>
+{{else}}<p class="small">No signing key on this host — catalog editing is disabled.</p>{{end}}
+
 <script type="application/json" id="econ-data">{{.Economics.DataJSON}}</script>
 <script>
 (function () {

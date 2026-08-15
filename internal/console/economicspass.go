@@ -1156,6 +1156,80 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 	back("ok", "Saved the "+month+" bill.")
 }
 
+// handleEconomicsCatalogSave writes the root-signed instance-type catalog
+// (private-instances spec, Task 6) — same gate shape as
+// handleEconomicsScenarioSave/handleEconomicsBillSave above: method check
+// first (registered without a prefix, same "never leak the route via a 405"
+// reasoning), then session -> IsOperator -> a bare http.NotFound
+// byte-identical with an unknown route, BEFORE CSRF (role existence must
+// never be probeable).
+//
+// Unlike the scenario/bill objects, the catalog is ROOT-SIGNED — it takes
+// exactly the key handlePromote uses (s.cfg.Key), checked and refused the
+// same way (503, "running read-only") on a deployment with no signing key
+// configured. Rows are validated with release.ValidateCatalogRows BEFORE
+// SetCatalog is ever called, so a bad row reports its own 4xx here rather
+// than being indistinguishable from a genuine store failure inside
+// SetCatalog's own error — the same split handleEconomicsScenarioSave makes
+// by calling sc.Validate() ahead of putScenario.
+func (s *Server) handleEconomicsCatalogSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics catalog save: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.cfg.Key == nil {
+		s.renderMessage(w, r, http.StatusServiceUnavailable, "Catalog writes disabled",
+			"No signing key on this host — the console is running read-only.")
+		return
+	}
+
+	var rows []release.CatalogRow
+	if err := json.Unmarshal([]byte(r.FormValue("rows")), &rows); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid catalog", "Could not parse the rows JSON: "+err.Error())
+		return
+	}
+	if err := release.ValidateCatalogRows(rows); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid catalog", err.Error())
+		return
+	}
+
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/fleet/economics", http.StatusSeeOther)
+	}
+
+	cat := &release.Catalog{Schema: 1, Rows: rows}
+	if err := release.SetCatalog(r.Context(), s.cfg.Releases, s.cfg.Key, cat, addr); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			back("err", "Someone else saved the catalog — try again.")
+			return
+		}
+		log.Printf("console: economics catalog save: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not save the catalog. Please try again.")
+		return
+	}
+	back("ok", "Saved the instance catalog.")
+}
+
 // handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos
 // economics bill`, Task 15). Registered without a method prefix
 // (server.go); the method check comes first, same reasoning as
