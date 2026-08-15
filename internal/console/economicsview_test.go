@@ -343,10 +343,15 @@ func TestBuildEconomicsViewRentedBoxMarginAndBYOExclusion(t *testing.T) {
 		t.Fatalf("managed box RevenueUSD = %v, want %v (Hours × captured HourlyUSD)", managedRow.RevenueUSD, captured)
 	}
 	// Default-cost case (no operator rate-card override): the captured HourlyUSD
-	// is the platform's all-in per-hour rate, so cost must ≈ revenue (margin ≈
-	// 0) — NOT a loss from an inherited EBS line the split never sees (money
-	// review, Important 1). Within a cent.
-	if math.Abs(managedRow.CostUSD-managedRow.RevenueUSD) > 0.01 {
-		t.Fatalf("managed box CostUSD %v vs RevenueUSD %v: want ≈ equal (default-cost margin ≈ 0, no fabricated loss)", managedRow.CostUSD, managedRow.RevenueUSD)
+	// is the platform's all-in per-hour rate, so cost and revenue are the SAME
+	// multiplication (Hours × captured) via two code paths — equal to float
+	// precision, NOT merely close. Any inherited additive-cost field in the
+	// synthesized spec (e.g. EBSGB, which AllocateBox adds to the total but
+	// never to the split) would break this exact equality and invent a loss
+	// (money review, Important 1). Tolerance is 1e-9, matching the RevenueUSD
+	// assertion above — a cent-wide window would let the ~$0.0036/h EBS term
+	// slip through at this 1-hour fixture, guarding nothing.
+	if math.Abs(managedRow.CostUSD-managedRow.RevenueUSD) > 1e-9 {
+		t.Fatalf("managed box CostUSD %v vs RevenueUSD %v: want exactly equal (default-cost margin ≈ 0, no fabricated loss)", managedRow.CostUSD, managedRow.RevenueUSD)
 	}
 }
