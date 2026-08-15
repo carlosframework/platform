@@ -506,6 +506,73 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 	}
 }
 
+// TestEconomicsAccountsPageShowsAccountName (account-names batch): a row for
+// an account with a known console name renders the NAME as primary text
+// with the sqid muted+small beside it (class="small", the existing
+// secondary-text treatment — apps.html's StableAge span is the precedent;
+// there is no separate ".muted" CSS class, only the ".small" rule, which
+// already carries var(--muted)). A usage-only ghost row — real traffic under
+// a sqid with no accounts-table row at all, same shape as
+// TestEconomicsAccountsPageTierFormOnlyForConsoleRows — renders the bare
+// sqid alone, exactly as before this batch. Checked on BOTH pages: the
+// dashboard's own accounts table (economics.html, which has no econAccountRow
+// and must look Name up from EconomicsView.Names) and the searchable
+// accounts page (economics_accounts.html, whose econAccountRow now carries
+// its own Name field).
+func TestEconomicsAccountsPageShowsAccountName(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	const ghostAcct = "ghostacct"
+	date := usage.DayOf(time.Now())
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("boxghost", date), usage.EdgeDay{
+		V: 1, Box: "boxghost", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"ghost.example.com": {Account: ghostAcct, App: "ghostapp", Requests: 100, BytesOut: 1e6},
+		}},
+	})
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/fleet/economics", "/fleet/economics/accounts"} {
+		status, _, body := get(t, c, fx.ts.URL+path)
+		if status != 200 {
+			t.Fatalf("%s = %d, want 200:\n%s", path, status, body)
+		}
+
+		fixtureRowStart := strings.Index(body, fmt.Sprintf(`data-account="%s"`, fixtureAcct))
+		if fixtureRowStart < 0 {
+			t.Fatalf("%s missing a row for %q in:\n%s", path, fixtureAcct, body)
+		}
+		fixtureRowEnd := strings.Index(body[fixtureRowStart:], "</tr>")
+		if fixtureRowEnd < 0 {
+			t.Fatalf("%s unterminated row for %q in:\n%s", path, fixtureAcct, body)
+		}
+		fixtureRow := body[fixtureRowStart : fixtureRowStart+fixtureRowEnd]
+		if !strings.Contains(fixtureRow, "ops <span class=\"small\">"+fixtureAcct+"</span>") {
+			t.Fatalf("%s: known-name row missing NAME %q as primary text with the sqid muted+small beside it:\n%s", path, "ops", fixtureRow)
+		}
+
+		ghostRowStart := strings.Index(body, fmt.Sprintf(`data-account="%s"`, ghostAcct))
+		if ghostRowStart < 0 {
+			t.Fatalf("%s missing a row for %q in:\n%s", path, ghostAcct, body)
+		}
+		ghostRowEnd := strings.Index(body[ghostRowStart:], "</tr>")
+		if ghostRowEnd < 0 {
+			t.Fatalf("%s unterminated row for %q in:\n%s", path, ghostAcct, body)
+		}
+		ghostRow := body[ghostRowStart : ghostRowStart+ghostRowEnd]
+		if !strings.Contains(ghostRow, ">"+ghostAcct+"<") {
+			t.Fatalf("%s: ghost row missing the bare sqid %q:\n%s", path, ghostAcct, ghostRow)
+		}
+		if strings.Contains(ghostRow, `<span class="small">`) {
+			t.Fatalf("%s: ghost row (no console name) must not render a muted-sqid span:\n%s", path, ghostRow)
+		}
+	}
+}
+
 // ---- Task 6: pool tile, v2 knobs, tier chips -------------------------------
 
 // TestEconomicsPagePoolTile proves the dashboard renders id="tile-pool" with
