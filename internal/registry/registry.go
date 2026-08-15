@@ -867,6 +867,44 @@ func (r *Registry) SetDBPath(host, from, to string) error {
 	return nil
 }
 
+// SetSocket stamps a route's unix-socket upstream path narrowly, the same
+// CAS shape and reason as SetDBPath (they are the two path-derived columns a
+// mint sets together and a re-placement clears together): the provisioning
+// reconcile pass uses it to blank Socket on a row whose record has just
+// moved onto a fleet, so the row matches the dispatch shape it now
+// describes — the row still serves correctly without this write (fleet
+// placement outranks Socket in internal/edge's proxy selection), but a
+// stale local path left on a row nothing runs a process for is exactly the
+// kind of drift a converge pass exists to resolve, not accumulate.
+//
+// Compare-and-swap on the column's prior value: the caller decided to write
+// `to` BECAUSE it read `from`, so a concurrent write over the same column
+// (a re-`carlos add -socket` racing this pass, the same hazard SetDBPath
+// guards against) is refused rather than silently overwritten, and the next
+// pass re-decides against reality.
+func (r *Registry) SetSocket(host, from, to string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET socket = ? WHERE host = ? AND socket = ?`, to, host, from)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var cur string
+		serr := r.sql.QueryRow(`SELECT socket FROM routes WHERE host = ?`, host).Scan(&cur)
+		if serr == sql.ErrNoRows {
+			return fmt.Errorf("no route for host %q", host)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fmt.Errorf("socket for %q changed underneath this pass (now %q) — leaving it alone; the next pass decides against the new value", host, cur)
+	}
+	return nil
+}
+
 // SetBacking stamps who owns a route's process: "" (an exec child of the
 // agent) or BackingUnit (a carlos-app@<host> systemd unit). It is the door
 // the app-capabilities migration (design §5b, §5c) needs and did not have:

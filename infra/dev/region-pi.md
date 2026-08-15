@@ -67,7 +67,11 @@ box command: the Pi adopts a fleet-placed record into ITS OWN registry
 pass mints a socketless dispatch row for the same host (Region carried
 through, Socket/DBPath blank), so the edge forwards it through fleetProxy —
 both sides materialize from `apps place`/`apps create -place` stamping
-Region within the pass's own ~2s serial poll; no `carlos add` needed.
+Region within the pass's own ~2s serial poll; no `carlos add` needed. A host
+added by the OLD manual `carlos add` step from before this landed carries a
+derived Socket, fails the dispatch shape gate, and is never adopted onto the
+record — `carlos remove <hostname>` it once so the pass mints a fresh
+dispatch row in its place.
 
 Target: ≥5 resident + ≥50 parked.
 

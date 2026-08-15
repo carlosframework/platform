@@ -347,11 +347,11 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 // proceeds regardless.
 //
 // A record placed on a fleet (Region a registry.FleetPlacement value) is
-// also minted by every OTHER box that serves the record's pool, not only the
-// fleet's own — as a socketless, dbless DISPATCH row (wantRoute), so that
-// box's own edge can forward the host to the fleet through fleetProxy
-// instead of having no route at all for it. See the jurisdiction switch
-// below.
+// also minted by every other NON-FLEET box that serves the record's pool,
+// not only the fleet's own — as a socketless, dbless DISPATCH row
+// (wantRoute), so that box's own edge can forward the host to the fleet
+// through fleetProxy instead of having no route at all for it. See the
+// jurisdiction switch below.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -456,6 +456,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		_, recIsFleet := registry.FleetPlacement(rec.Region)
+		// dispatch is a LOCAL verdict for this one record — not yet written
+		// to dispatchOnly. Two records can name the same host (a real
+		// collision the dup check below exists to arbitrate), and if this
+		// record turns out to be the LOSER, its dispatch-or-not verdict must
+		// never reach dispatchOnly at all: writing it here, before the dup
+		// check, let a fleet-placed loser mark the WINNER's host
+		// dispatch-only — the winner then minted socketless despite being
+		// this box's own full-fat record, with nothing in the log but an
+		// ordinary duplicate-host line to explain why.
+		dispatch := false
 		switch {
 		case rec.Region == cfg.Region && poolServed(cfg.Pools, rec.Pool):
 			// This box's own scope, including a fleet box serving its own
@@ -466,7 +476,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// blanks Socket/DBPath) so this box's own edge can find the
 			// fleet through registry.FleetPlacement + fleetProxy instead of
 			// 404ing every request that lands here for the host.
-			dispatchOnly[rec.Host] = true
+			//
+			// A dispatch row is deliberately left release.Adoptable (Kind
+			// instance, App set, not Platform, Status ready) rather than
+			// filtered out of the three passes that key on it —
+			// host/agent.go's fastMembers 2s canary sweep stages releases
+			// for it, appconfig/sync.go decrypts and syncs its app config,
+			// and caps_pass.go advisory-lists it as an exec candidate — on
+			// PURPOSE: this box's own adopt pass is what stamps t.Version on
+			// the row, and edge.go's versionHeader (what `carlos deploy`
+			// polls) reads that stamp. Excluding dispatch rows from adoption
+			// would leave every platform box's edge answering with a blank
+			// or stale X-Carlos-Version for a fleet-placed host forever. The
+			// staging and decrypted-config cost this buys on a box the app
+			// never runs on is accepted: config exposure adds nothing while
+			// a deployment shares one secrets key across every box (#179).
+			dispatch = true
 		default:
 			continue // another agent's jurisdiction, not this pass's business
 		}
@@ -480,6 +505,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		recs[rec.Host] = rec
+		dispatchOnly[rec.Host] = dispatch
 	}
 
 	// --- manifest seed cache, per (acct, app), lazily -------------------------
@@ -630,10 +656,59 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// healthy row — the exact "undiagnosable refusal" this message was
 			// widened to prevent. What remains are the columns nothing
 			// converges in place: the route CLASS and the two filesystem paths
-			// derived from it.
-			if want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host]); want.Kind != existing.Kind ||
-				(rec.Unit != "" && want.Unit != existing.Unit) ||
-				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
+			// derived from it — except for the one path-only transition the
+			// switch below converges (fleet placement clearing them), because
+			// dispatchOnly proves the record's desired value for both is "".
+			want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
+			classDiffers := want.Kind != existing.Kind || (rec.Unit != "" && want.Unit != existing.Unit)
+			pathsDiffer := want.Socket != existing.Socket || want.DBPath != existing.DBPath
+			switch {
+			case !classDiffers && !pathsDiffer:
+				// Already converged; nothing to log or write.
+			case !classDiffers && dispatchOnly[rec.Host]:
+				// `carlos apps place` moving an already-provisioned LOCAL
+				// instance onto a fleet mid-lifecycle is this feature's most
+				// likely path, and it leaves exactly this row: the class and
+				// unit agree, only the two process-location columns differ,
+				// because the record now wants the dispatch shape (blank
+				// Socket/DBPath — wantRoute derives that from dispatchOnly)
+				// and the row still carries the local instance's real ones.
+				// That is convergeable, not a shape mismatch: dispatchOnly
+				// being true is what proves `want`'s Socket/DBPath are both
+				// "", so clearing the row's Socket/DBPath can never write a
+				// stray path somewhere this pass doesn't fully own the shape
+				// of.
+				//
+				// Narrow CAS setters, never Upsert — this branch's whole
+				// discipline (see convergeOwned's doc comment: a read-modify-
+				// write racing SetVersions/SetNextDue must not clobber them).
+				// Nothing here TOUCHES the parked database file on disk —
+				// only the row's pointer to it — and dropping the pointer is
+				// safe to do while still serving: internal/edge checks fleet
+				// placement before Socket, so this row already dispatches
+				// through fleetProxy regardless of what Socket says.
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would converge %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
+						rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
+					continue
+				}
+				if existing.Socket != want.Socket {
+					if err := reg.SetSocket(rec.Host, existing.Socket, want.Socket); err != nil {
+						log.Printf("provision: converge socket on %s: %v", rec.Host, err)
+					}
+				}
+				if existing.DBPath != want.DBPath {
+					if err := reg.SetDBPath(rec.Host, existing.DBPath, want.DBPath); err != nil {
+						log.Printf("provision: converge db path on %s: %v", rec.Host, err)
+					}
+				}
+				log.Printf("provision: converged %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
+					rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
+			default:
+				// Every OTHER shape disagreement — including the reverse
+				// migration (a dispatch row whose record has moved back to
+				// this box) — is left exactly as before: not converged in
+				// place, logged loudly, `carlos remove` the last resort.
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
 					"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
 					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+

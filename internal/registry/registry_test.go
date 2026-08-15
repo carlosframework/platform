@@ -1254,6 +1254,49 @@ func TestSetDBPathIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
 	}
 }
 
+// SetSocket mirrors SetDBPath exactly: same narrow-CAS shape, same
+// unknown-host and lost-race contracts — the provisioning reconcile pass
+// uses it (alongside SetDBPath) to blank a route's Socket when its record
+// moves onto a fleet.
+func TestSetSocketIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{
+		Host: "acme.example.com", Kind: "instance", App: "acme",
+		Socket: "/run/carlos/acme.example.com.sock", Channel: "stable", Status: "ready",
+	}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetDBPath("acme.example.com", "", "/data/acme.example.com.db"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSocket("acme.example.com", "/run/carlos/acme.example.com.sock", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("acme.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base
+	want.Socket = ""
+	want.DBPath = "/data/acme.example.com.db"
+	want.CreatedAt = got.CreatedAt
+	if *got != want {
+		t.Fatalf("SetSocket was not narrow:\n got  %+v\n want %+v", *got, want)
+	}
+	if err := reg.SetSocket("nope.example.com", "", "/x"); err == nil {
+		t.Fatal("SetSocket on an unknown host must error")
+	}
+	if err := reg.SetSocket("acme.example.com", "/run/carlos/stale.sock", "/run/carlos/other.sock"); err == nil {
+		t.Fatal("SetSocket with a stale prior value must refuse, not overwrite")
+	} else if !strings.Contains(err.Error(), "changed underneath") {
+		t.Fatalf("a lost race should name the condition and the current value, got: %v", err)
+	}
+}
+
 // SetBacking is the migration door (app-capabilities design §5b/§5c): it
 // moves a route between an exec child of the agent and a carlos-app@<host>
 // unit, in both directions, narrowly — every other column of the row is
