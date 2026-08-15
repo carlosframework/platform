@@ -193,6 +193,30 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return fmt.Sprintf("%.1f×", 1/(1-margin))
 	},
+	// marginCell renders MarginFrac as pctf normally, but an em-dash for a
+	// pooled row (FreeTierPos=="pooled") — Task 6's carried ruling: a
+	// pool/try/""-tier account's revenue is pooled, not individually priced
+	// (buildEconomicsView's tier override), so its MarginFrac is genuinely
+	// 0 — but "0%" reads as an account LOSING money, not one that simply
+	// isn't priced on its own. The JS twin (econ_maths_js's marginCell)
+	// mirrors this exactly.
+	"marginCell": func(frac float64, pos string) string {
+		if pos == "pooled" {
+			return "—"
+		}
+		return fmt.Sprintf("%.0f%%", frac*100)
+	},
+	// tierWord renders a fleet-pool tier (store.go's validAccountTiers) for
+	// display: "" (never assigned) reads "unassigned" rather than a blank
+	// chip label; every other value (try/pool/hosted/fleet/dedicated)
+	// passes through unchanged. Feeds both a tier chip's visible text and
+	// its "chip-tier-<word>" class (economics_accounts.html, Task 6).
+	"tierWord": func(tier string) string {
+		if tier == "" {
+			return "unassigned"
+		}
+		return tier
+	},
 	"add": func(vs ...float64) float64 {
 		var sum float64
 		for _, v := range vs {

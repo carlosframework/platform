@@ -139,6 +139,21 @@ type economicsPayload struct {
 	// way buildEconomicsView does (Task 6), rather than this struct
 	// shipping a second, potentially stale copy of the same numbers.
 	Tiers map[string]string `json:"tiers"`
+	// PoolTopupUnitAccrual is Σ 1/daysInMonth(d) over [from, to] — the same
+	// per-day sum poolTopupAccrual folds against Scenario.Pool.TopupUSD
+	// server-side, but with topupUSD fixed at 1 so it carries no dollar
+	// value of its own: poolTopupAccrual(from, to, x) == x *
+	// PoolTopupUnitAccrual for any x, by that function's own linearity (each
+	// day contributes topupUSD/daysInMonth(that day), so scaling topupUSD
+	// scales the whole sum). The JS twin (econ_maths_js's poolLedger)
+	// multiplies this dimensionless figure by whatever topup_usd the
+	// operator's live knob currently reads, reproducing poolTopupAccrual
+	// EXACTLY under any knob value with no client-side re-derivation of the
+	// per-day loop — the carried ruling (Task 6 review) this field exists to
+	// satisfy: the alternative (shipping the accrued DOLLAR figure for the
+	// knob's STARTING value and trying to rescale it) breaks at
+	// oldTopup==0, this doesn't. Additive key.
+	PoolTopupUnitAccrual float64 `json:"poolTopupUnitAccrual"`
 }
 
 // economicsCacheEntry is one period's cached sweep — the metricsCache
@@ -526,7 +541,12 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 			payingRevenue += row.RevenueUSD
 		}
 	}
-	poolUSD := sc.Pool.RevenueFrac*payingRevenue + poolTopupAccrual(from, to, sc.Pool.TopupUSD)
+	// poolTopupUnitAccrual: see economicsPayload.PoolTopupUnitAccrual's doc
+	// comment on the field this feeds — topupUSD fixed at 1 turns
+	// poolTopupAccrual into the dimensionless per-day sum the JS twin scales
+	// by the live topup knob.
+	poolTopupUnitAccrual := poolTopupAccrual(from, to, 1)
+	poolUSD := sc.Pool.RevenueFrac*payingRevenue + sc.Pool.TopupUSD*poolTopupUnitAccrual
 	pool := PoolLedger{
 		PoolUSD:          poolUSD,
 		DrawUSD:          poolDraw,
@@ -571,15 +591,16 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	}
 
 	payload := economicsPayload{
-		Scenario:    sc,
-		Meters:      meters,
-		BoxLoads:    sweep.PerBox,
-		BoxSpecs:    sc.RateCard.Boxes,
-		Bills:       bills,
-		CoveredDays: sweep.CoveredDays,
-		PeriodDays:  sweep.PeriodDays,
-		DaysInMonth: daysInMonth,
-		Tiers:       tiers,
+		Scenario:             sc,
+		Meters:               meters,
+		BoxLoads:             sweep.PerBox,
+		BoxSpecs:             sc.RateCard.Boxes,
+		Bills:                bills,
+		CoveredDays:          sweep.CoveredDays,
+		PeriodDays:           sweep.PeriodDays,
+		DaysInMonth:          daysInMonth,
+		Tiers:                tiers,
+		PoolTopupUnitAccrual: poolTopupUnitAccrual,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

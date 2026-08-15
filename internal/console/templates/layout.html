@@ -203,6 +203,20 @@
   .chip-freetier-partial { border: 1px solid var(--accent); color: var(--accent); }
   .chip-freetier-paying { border: 1px solid var(--good); color: var(--good); }
   .chip-freetier-pooled { border: 1px solid var(--rule); color: var(--muted); }
+  /* /fleet/economics/accounts (Task 6): fleet-pool TIER chips (store.go's
+     validAccountTiers) — the operator's ASSIGNMENT, distinct from the
+     freetier chips above (a PRICED POSITION). "unassigned" (never set) and
+     "try"/"pool" (both draw from the shared pool, same as an unassigned
+     account) share chip-freetier-pooled's muted, nothing-to-act-on tone.
+     "hosted"/"fleet"/"dedicated" are individually priced, each its own
+     bordered tone so the three read apart at a glance without implying a
+     ranking between them. */
+  .chip-tier-unassigned { border: 1px solid var(--rule); color: var(--muted); }
+  .chip-tier-try { border: 1px solid var(--rule); color: var(--muted); }
+  .chip-tier-pool { border: 1px solid var(--rule); color: var(--muted); }
+  .chip-tier-hosted { border: 1px solid var(--good); color: var(--good); }
+  .chip-tier-fleet { border: 1px solid var(--accent); color: var(--accent); }
+  .chip-tier-dedicated { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }

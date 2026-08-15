@@ -16,13 +16,22 @@
      see economics.html's header comment for why splicing econ_maths_js
      into THIS page's own <script> IIFE keeps one scope. This page's own
      recompute() (below) is deliberately smaller than economics.html's: no
-     tiles, no box table, no model-vs-bill — it only re-prices the account
-     rows currently in the DOM (this page's one table, one page of up to
+     tiles, no box table, no model-vs-bill, no pool-tile update (that lives
+     only on /fleet/economics) — it only re-prices the account rows
+     currently in the DOM (this page's one table, one page of up to
      50 accounts), via the same allocateBox/priceAccount over the FULL
      payload.boxLoads (a row's allocated cost depends on every box it
-     touched, not just the rows on screen). The meter columns (CPU-h, GB-h,
-     egress, storage) are raw readings, not knob-derived, so they never
-     change under recompute. */}}
+     touched, not just the rows on screen), plus the SAME tier-aware
+     view-layer override economics.html's recompute() applies (Task 5/
+     Task 6): payload.tiers is read, and a pool/try/""-tier row's revenue,
+     margin and free-tier chip are overridden to pooled AFTER priceAccount
+     runs, exactly matching buildEconomicsView's server-side override — a
+     knob tweak must never flip a pooled row back to priced. The meter
+     columns (CPU-h, GB-h, egress, storage) are raw readings, not
+     knob-derived, so they never change under recompute; neither does the
+     Tier column (Task 6) — an account's fleet-pool tier is an operator
+     assignment via the per-row form below, not something a scenario knob
+     can move. */}}
 {{define "economics_accounts"}}{{template "top" .}}
 <h1>Fleet economics: accounts</h1>
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
@@ -77,10 +86,16 @@
     <th scope="col">Storage GB-month</th>
     <th scope="col">Cost</th>
     <th scope="col">Would-be revenue</th>
-    <th scope="col">Margin</th>
+    <th scope="col" title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th>
     <th scope="col">Free tier</th>
+    {{/* Tier (Task 6): the operator's fleet-pool ASSIGNMENT for this
+         account (store.go's validAccountTiers), distinct from the Free
+         tier column's PRICED POSITION — "pooled" over there can come from
+         any of try/pool/"" here. */}}
+    <th scope="col">Tier</th>
   </tr>
   {{range .EconAccounts.Rows}}
+  {{$tier := index $.Economics.Tiers .Account}}
   <tr data-account="{{.Account}}">
     <td>{{.Account}}</td>
     <td>{{printf "%.2f" (index .Meters "app_months")}}</td>
@@ -91,8 +106,27 @@
     <td>{{printf "%.2f" (index .Meters "storage_gb_month")}}</td>
     <td class="js-acct-cost">{{usd .Econ.CostUSD}}</td>
     <td class="js-acct-revenue">{{usd .Econ.RevenueUSD}}</td>
-    <td class="js-acct-margin">{{pctf .Econ.MarginFrac}}</td>
+    <td class="js-acct-margin">{{marginCell .Econ.MarginFrac .Econ.FreeTierPos}}</td>
     <td class="js-acct-freetier"><span class="chip chip-freetier-{{.Econ.FreeTierPos}}">{{.Econ.FreeTierPos}}</span></td>
+    <td>
+      <span class="chip chip-tier-{{tierWord $tier}}">{{tierWord $tier}}</span>
+      {{/* Progressive: a plain <select> + submit button, no JS required —
+           the door (POST /fleet/economics/tier, handleEconomicsTierSave)
+           already exists (Task 4/5). */}}
+      <form method="post" action="/fleet/economics/tier">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="account" value="{{.Account}}">
+        <select name="tier">
+          <option value=""{{if eq $tier ""}} selected{{end}}>unassigned</option>
+          <option value="try"{{if eq $tier "try"}} selected{{end}}>try</option>
+          <option value="pool"{{if eq $tier "pool"}} selected{{end}}>pool</option>
+          <option value="hosted"{{if eq $tier "hosted"}} selected{{end}}>hosted</option>
+          <option value="fleet"{{if eq $tier "fleet"}} selected{{end}}>fleet</option>
+          <option value="dedicated"{{if eq $tier "dedicated"}} selected{{end}}>dedicated</option>
+        </select>
+        <button type="submit">Set</button>
+      </form>
+    </td>
   </tr>
   {{end}}
 </table>
@@ -145,12 +179,21 @@ allocated box cost, under the active scenario.</p>
       });
     });
 
+    var tiers = payload.tiers || {};
     document.querySelectorAll("[data-account]").forEach(function (row) {
       var acct = row.getAttribute("data-account");
       var a = priceAccount(sc, acct, payload.meters[acct] || {}, totalAllocated[acct] || 0);
+      // Tier-aware view-layer override (economics-v2 Task 5/Task 6), the
+      // SAME override economics.html's recompute() applies — see this
+      // page's header comment.
+      if (isPoolTier(tierOf(tiers, acct))) {
+        a.revenueUSD = 0;
+        a.marginFrac = 0;
+        a.freeTierPos = "pooled";
+      }
       setCellText(row, ".js-acct-cost", usd(a.costUSD));
       setCellText(row, ".js-acct-revenue", usd(a.revenueUSD));
-      setCellText(row, ".js-acct-margin", pctf(a.marginFrac));
+      setCellText(row, ".js-acct-margin", marginCell(a.marginFrac, a.freeTierPos));
       var chip = row.querySelector(".js-acct-freetier .chip");
       if (chip) {
         chip.textContent = a.freeTierPos;
