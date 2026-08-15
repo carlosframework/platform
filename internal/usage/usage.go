@@ -21,6 +21,10 @@ const (
 	MeterStorageGBMonth = "storage_gb_month"
 	MeterAppMonths      = "app_months"
 	MeterInstanceHours  = "instance_hours"
+	// MeterBoxHours — hours a rented dedicated box existed for the account —
+	// priced from the catalog rate captured on its box record, never from the
+	// rate sheet.
+	MeterBoxHours = "box_hours"
 )
 
 // DayOf is the UTC date label used in every usage key.
