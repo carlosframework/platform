@@ -347,13 +347,22 @@
       var load = payload.boxLoads[box];
       var alloc = boxResults[box];
       if (!load || !alloc) { return; }
-      var revenue = 0;
-      Object.keys(alloc.perAccount).forEach(function (acct) {
-        var total = totalAllocated[acct];
-        if (!total) { return; }
-        var share = alloc.perAccount[acct] / total;
-        revenue += (accounts[acct] ? accounts[acct].revenueUSD : 0) * share;
-      });
+      // A rented box earns its captured rental rate directly (server-computed
+      // Hours × HourlyUSD, invariant under a knob tweak); every other box is
+      // attributed its tenants' revenue by allocated share. Mirrors the Go
+      // boxRows loop (economicsview.go).
+      var revenue;
+      if (payload.rentedRevenue && payload.rentedRevenue[box] != null) {
+        revenue = payload.rentedRevenue[box];
+      } else {
+        revenue = 0;
+        Object.keys(alloc.perAccount).forEach(function (acct) {
+          var total = totalAllocated[acct];
+          if (!total) { return; }
+          var share = alloc.perAccount[acct] / total;
+          revenue += (accounts[acct] ? accounts[acct].revenueUSD : 0) * share;
+        });
+      }
       var util = alloc.totalUSD > 0 ? 1 - alloc.idleUSD / alloc.totalUSD : 0;
       setCellText(row, ".js-hours", load.hours.toFixed(2));
       setCellText(row, ".js-cost", usd(alloc.totalUSD));
