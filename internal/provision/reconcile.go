@@ -659,8 +659,27 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// derived from it — except for the one path-only transition the
 			// switch below converges (fleet placement clearing them), because
 			// dispatchOnly proves the record's desired value for both is "".
+			//
+			// Region is part of classDiffers, not a fourth "converges in
+			// place" column: the dispatch-clearing arm below is safe ONLY
+			// because a Region-converged row (existing.Region already
+			// "fleet/<name>") is what the edge's FleetPlacement dispatch
+			// case actually matches on. A row this pass has not (yet) seen
+			// Region converge on — existing.Region still "ie" while the
+			// record has moved to "fleet/pi", the state before
+			// console.SetPlacement or an earlier pass has reached this
+			// registry — must NOT have its Socket/DBPath blanked here: with
+			// Region still local, blanking them would leave a route neither
+			// the local Socket path nor the fleet dispatch path can serve,
+			// silently turning "warns, keeps serving the old socket" into
+			// "serves nothing." Falling through to the loud default arm
+			// below is correct in that state — it warns AND leaves the row
+			// exactly as it was, still serving locally until Region itself
+			// converges (by whatever process converges it: SetPlacement, or
+			// a fresh mint after removal) and this arm can safely run.
 			want := wantRoute(rec, cfg.DataDir, seed, dispatchOnly[rec.Host])
-			classDiffers := want.Kind != existing.Kind || (rec.Unit != "" && want.Unit != existing.Unit)
+			classDiffers := want.Kind != existing.Kind || want.Region != existing.Region ||
+				(rec.Unit != "" && want.Unit != existing.Unit)
 			pathsDiffer := want.Socket != existing.Socket || want.DBPath != existing.DBPath
 			switch {
 			case !classDiffers && !pathsDiffer:
@@ -683,37 +702,60 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// discipline (see convergeOwned's doc comment: a read-modify-
 				// write racing SetVersions/SetNextDue must not clobber them).
 				// Nothing here TOUCHES the parked database file on disk —
-				// only the row's pointer to it — and dropping the pointer is
-				// safe to do while still serving: internal/edge checks fleet
-				// placement before Socket, so this row already dispatches
-				// through fleetProxy regardless of what Socket says.
+				// only the row's pointer to it.
+				//
+				// classDiffers above already guarantees existing.Region is
+				// the fleet placement (a Region-diverged row takes the
+				// default arm instead, never this one) — dropping the
+				// pointer here does not change what a HUB edge serves: it
+				// dispatches through fleetProxy on Region alone
+				// (registry.FleetPlacement + e.tunnels != nil), checked
+				// before Socket, so the stale local Socket was already dead
+				// weight on that edge. A HUB-LESS edge (e.tunnels == nil)
+				// has no fleet case to fall into at all and degrades straight
+				// to Socket/Addr (internal/edge/edge.go) — for THAT edge,
+				// clearing Socket here removes its only remaining fallback
+				// and the host goes unserved. That is the accepted dark-fleet
+				// contract for a box with no hub, not a bug this convergence
+				// introduces: a hub-less edge was never going to reach the
+				// fleet-placed backend either way, tunnel or no tunnel.
 				if cfg.DryRun {
 					log.Printf("provision: dry-run: would converge %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
 						rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
 					continue
 				}
+				// The combined "converged" line below is the record of what
+				// actually landed — it must not print over a setter that
+				// refused, or the log would claim a shape the row does not
+				// carry. Each setter logs its own failure; the success line
+				// only follows when everything it claims is true.
+				ok := true
 				if existing.Socket != want.Socket {
 					if err := reg.SetSocket(rec.Host, existing.Socket, want.Socket); err != nil {
 						log.Printf("provision: converge socket on %s: %v", rec.Host, err)
+						ok = false
 					}
 				}
 				if existing.DBPath != want.DBPath {
 					if err := reg.SetDBPath(rec.Host, existing.DBPath, want.DBPath); err != nil {
 						log.Printf("provision: converge db path on %s: %v", rec.Host, err)
+						ok = false
 					}
 				}
-				log.Printf("provision: converged %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
-					rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
+				if ok {
+					log.Printf("provision: converged %s onto the fleet dispatch shape (socket %q -> %q, db %q -> %q)",
+						rec.Host, existing.Socket, want.Socket, existing.DBPath, want.DBPath)
+				}
 			default:
 				// Every OTHER shape disagreement — including the reverse
 				// migration (a dispatch row whose record has moved back to
 				// this box) — is left exactly as before: not converged in
 				// place, logged loudly, `carlos remove` the last resort.
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-					"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+					"(kind %q/%q unit %q/%q region %q/%q socket %q/%q db %q/%q) — not converged in place; "+
 					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
 					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
-					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
+					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit, want.Region, existing.Region,
 					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 			}
 		default:

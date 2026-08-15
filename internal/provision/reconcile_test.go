@@ -408,8 +408,8 @@ func TestReconcileMintDispatchRowRespectsPoolServed(t *testing.T) {
 	}
 }
 
-// TestReconcileDuplicateHostFleetLoserDoesNotStealWinnersShape pins Finding
-// 1: dispatchOnly is decided per WINNING record, written only after
+// TestReconcileDuplicateHostFleetLoserDoesNotStealWinnersShape pins that
+// dispatchOnly is decided per WINNING record, written only after
 // duplicate-host arbitration, never before it. Two records name the same
 // host — one full-fat (this box's own region), one fleet-placed — with the
 // full-fat record's key sorting first (asserted below, since s.List hands
@@ -447,13 +447,17 @@ func TestReconcileDuplicateHostFleetLoserDoesNotStealWinnersShape(t *testing.T) 
 	}
 }
 
-// TestReconcileConvergesLiveAppOntoFleetDispatchShape pins Finding 3: an
-// app already resident and Provisioned locally, re-placed onto a fleet
-// (console `apps place`, mid-lifecycle — this feature's most likely path),
-// converges its existing Socket/DBPath away instead of logging the
-// shape-drift warning forever. dispatchOnly being true for this record is
-// exactly what proves the target Socket/DBPath are both "" — the class and
-// unit still agree, so this is a converge, not a mismatch.
+// TestReconcileConvergesLiveAppOntoFleetDispatchShape pins that an app
+// already resident and Provisioned locally, re-placed onto a fleet (console
+// `apps place`, mid-lifecycle — this feature's most likely path), converges
+// its existing Socket/DBPath away instead of logging the shape-drift
+// warning forever — PROVIDED the row's own Region has already converged to
+// the fleet placement too (classDiffers requires want.Region ==
+// existing.Region before this arm may run at all; see
+// TestReconcileWithholdsDispatchConvergeUntilRegionAgrees for the row that
+// has NOT yet converged). dispatchOnly being true for this record is what
+// proves the target Socket/DBPath are both "" — the class, unit and now
+// region all agree, so this is a converge, not a mismatch.
 //
 // Both of placeAppTarget's writes (console/fleets.go) are reproduced: the
 // registry's own Region column (SetPlacement — synchronous, the door a
@@ -508,6 +512,57 @@ func TestReconcileConvergesLiveAppOntoFleetDispatchShape(t *testing.T) {
 	stable := mustGet(t, reg, "acme.go.tito.io")
 	if *stable != *after {
 		t.Errorf("second pass changed the converged row: before %+v after %+v", after, stable)
+	}
+}
+
+// TestReconcileWithholdsDispatchConvergeUntilRegionAgrees pins the other
+// half of the guard TestReconcileConvergesLiveAppOntoFleetDispatchShape
+// exercises: a row whose own Region has NOT yet converged to the record's
+// fleet placement — identical setup, but no reg.SetPlacement — must take
+// the loud default warning arm, not the dispatch-clearing one. Blanking
+// Socket/DBPath while existing.Region still says "ie" would leave a row
+// neither the local Socket path (Region says the process isn't here) nor
+// the edge's fleet-dispatch case (Region doesn't say "fleet/pi" yet)
+// can serve — silently turning "warns, keeps serving the old socket" into
+// "serves nothing." The row must be left exactly as it was: still carrying
+// its real Socket/DBPath, still serving locally, until Region itself
+// converges (by whatever process converges it) and the dispatch arm may
+// safely run.
+func TestReconcileWithholdsDispatchConvergeUntilRegionAgrees(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := mustGet(t, reg, "acme.go.tito.io")
+	if before.Socket == "" || before.DBPath == "" {
+		t.Fatalf("test setup: expected a full-fat local mint, got %+v", before)
+	}
+
+	// The record moves; the row's own Region does NOT (no SetPlacement) —
+	// the state a platform box whose registry the console's SetPlacement
+	// never reached is in the moment it next reads this record.
+	if err := SetRecordRegion(ctx, s, sqid, "tito", "acme.go.tito.io", "fleet/pi"); err != nil {
+		t.Fatal(err)
+	}
+	platformCfg := ReconcileConfig{Region: "", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, platformCfg); err != nil {
+		t.Fatal(err)
+	}
+	after := mustGet(t, reg, "acme.go.tito.io")
+	if after.Socket != before.Socket || after.DBPath != before.DBPath {
+		t.Fatalf("dispatch shape converged before Region did: socket %q -> %q, db %q -> %q",
+			before.Socket, after.Socket, before.DBPath, after.DBPath)
+	}
+	if after.Region != "ie" {
+		t.Errorf("Region = %q, want unchanged \"ie\" (only SetPlacement moves it)", after.Region)
+	}
+	if *after != *before {
+		t.Errorf("row changed even though nothing here may converge it: before %+v after %+v", before, after)
 	}
 }
 
