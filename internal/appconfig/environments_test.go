@@ -331,3 +331,118 @@ func TestUnsetEnvironmentReportsActualRemovals(t *testing.T) {
 		t.Fatalf("B = %+v, want it untouched", m.Vars["B"])
 	}
 }
+
+// --- issue #195: exec_delivery at environment scope ---
+
+func TestSetExecDeliveryAtEnvironmentRoundTrips(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	// A bundle must exist before a flag can be written into it, exactly as
+	// the default bundle must.
+	if err := SaveEnvironment(ctx, s, "bab", "titogo", "relay",
+		map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "relay", ExecDeliveryFile); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	m, err := LoadEnvironment(ctx, s, "bab", "titogo", "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ExecDelivery != ExecDeliveryFile {
+		t.Fatalf("environment bundle exec_delivery = %q, want %q", m.ExecDelivery, ExecDeliveryFile)
+	}
+	// The vars already in the bundle survive the flag write — read-modify-
+	// write, not replace.
+	if m.Vars["A"].Value != "1" {
+		t.Fatalf("A = %q, want it preserved at \"1\"", m.Vars["A"].Value)
+	}
+	// And the DEFAULT bundle is untouched: an environment-scoped write that
+	// leaked into config.json would opt the whole fleet in, which is the
+	// bug this closes.
+	def, found, err := getIfExists(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found && def.ExecDelivery != "" {
+		t.Fatalf("default bundle exec_delivery = %q, want it untouched", def.ExecDelivery)
+	}
+}
+
+func TestSetExecDeliveryAtEnvironmentClearsToInherit(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := SaveEnvironment(ctx, s, "bab", "titogo", "relay",
+		map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "relay", ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "relay", ""); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	m, err := LoadEnvironment(ctx, s, "bab", "titogo", "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ExecDelivery != "" {
+		t.Fatalf("exec_delivery = %q, want it cleared to inherit", m.ExecDelivery)
+	}
+}
+
+func TestSetExecDeliveryAtRefusesAbsentBundle(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "relay", "")
+	if err == nil {
+		t.Fatal("clearing the flag on a bundle that does not exist must be refused, not silently create one")
+	}
+	if !strings.Contains(err.Error(), "relay") {
+		t.Fatalf("refusal %q must name the bundle it could not find", err)
+	}
+}
+
+func TestSetExecDeliveryAtRefusesInvalidValue(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := SaveEnvironment(ctx, s, "bab", "titogo", "relay",
+		map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "relay", "socket"); err == nil {
+		t.Fatal("an unknown exec_delivery value must be refused before it reaches the bucket")
+	}
+}
+
+func TestSetExecDeliveryAtRefusesInvalidEnvironmentName(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "Relay", ExecDeliveryFile); err == nil {
+		t.Fatal("an invalid environment name must be refused before any bucket write")
+	}
+}
+
+func TestSetExecDeliveryAtBumpsGeneration(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := SaveEnvironment(ctx, s, "bab", "titogo", "relay",
+		map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := s.Get(ctx, GenKey("bab", "titogo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDeliveryAt(ctx, s, "bab", "titogo", "relay", ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
+	_, after, err := s.Get(ctx, GenKey("bab", "titogo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("an environment-scoped exec_delivery write must bump the generation object — the fast loop watches nothing else for it")
+	}
+}
