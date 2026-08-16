@@ -1,0 +1,100 @@
+package lease
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+// restoreForVerify is Restore behind a package var so the drill's three
+// outcomes (clean, damaged, never-replicated) are testable without S3.
+var restoreForVerify = Restore
+
+// ErrNoReplica reports that a prefix holds no backup at all — a brand-new
+// instance that has never replicated, not a damaged one. Verification callers
+// must keep the two apart: "nothing to restore yet" is not a failure, and
+// reporting it as one would train operators to ignore the alarm.
+var ErrNoReplica = errors.New("no replica in prefix")
+
+// CheckDB opens path read-only and proves it is a sane SQLite database:
+// integrity_check == ok and at least one table present. It is the one check a
+// disaster recovery leans on, so it lives here — beside Restore — where both
+// the wake path (internal/activator) and the verification pass (internal/ops)
+// can reach it without either importing the other.
+//
+// The schema check is not pedantry: a restore that yields a valid but empty
+// database passes integrity_check and would be useless in the recovery it was
+// meant for.
+func CheckDB(path string) error {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	// busy_timeout first, always (Global Constraints) — and on a garbage file
+	// this first statement is what fails loudly instead of a later query.
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		return fmt.Errorf("open: %v", err)
+	}
+	var res string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&res); err != nil {
+		return fmt.Errorf("integrity_check: %v", err)
+	}
+	if res != "ok" {
+		return fmt.Errorf("integrity_check: %s", res)
+	}
+	var tables int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil {
+		return fmt.Errorf("schema count: %v", err)
+	}
+	if tables == 0 {
+		return errors.New("restored database has no tables")
+	}
+	return nil
+}
+
+// VerifyReplica restores s3://bucket/prefix into a throwaway file under dir
+// and proves it opens clean, then deletes it. It returns ErrNoReplica when
+// the prefix has never been replicated to, and a describing error when the
+// restore or the check fails.
+//
+// IT DELIBERATELY DOES NOT TAKE THE LEASE, and that is safe in a way Restore
+// itself is not. Restore's contract requires the lease because it materializes
+// the LIVE database: an unleased restore there can resurrect a stale copy that
+// later replicates over the true holder's newer state. Here the output path is
+// a temp file that is never replicated from and is removed before return, so
+// there is nothing that could shadow anything. What the lease forbids is a
+// second WRITER; a reader costs the holder nothing — the box-wide
+// `carlos ops restore-verify` has always restored databases that its own
+// replicator was actively streaming, and litestream restores a committed
+// position rather than a live tail.
+func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) error {
+	out := filepath.Join(dir, "verify-"+filepath.Base(prefix)+".db")
+	// A retry must not trip over a previous attempt's file: litestream refuses
+	// to restore over an existing output path.
+	_ = os.Remove(out)
+	// Sweep on EVERY path, including a failed check. The sidecars are swept
+	// too: CheckDB's "mode=ro" does not stop the driver attaching a WAL, and a
+	// drill that left a copy of every tenant's database on the box would be
+	// both a disk bug and a data-exposure one.
+	defer func() {
+		_ = os.Remove(out)
+		_ = os.Remove(out + "-wal")
+		_ = os.Remove(out + "-shm")
+	}()
+
+	restored, err := restoreForVerify(ctx, out, bucket, prefix, region)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if !restored {
+		return ErrNoReplica
+	}
+	return CheckDB(out)
+}

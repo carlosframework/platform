@@ -13,6 +13,27 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/opt/carlos/carlos ops restore-verify -config /etc/litestream.yml
 EnvironmentFile=/data/litestream.env
+# Restore into a DISK-backed directory, not the PrivateTmp tmpfs. Both are
+# charged to this cgroup — page cache is accounted just like tmpfs, so the
+# reported peak barely moves (flagship: 485.6M on tmpfs, 494.4M on disk, for a
+# 412M tenant). What changes is what the ceiling DOES when the restore does not
+# fit, and that is the whole point:
+#
+#   tmpfs pages are unevictable  -> hitting MemoryMax KILLS the drill
+#   page cache is reclaimable    -> hitting MemoryMax THROTTLES it
+#
+# Measured on the flagship 2026-08-16, same 412M database, MemoryMax=128M:
+# on tmpfs, oom-killed after 8.3s; on disk, still running after 10 minutes
+# under reclaim (stopped by hand). So the restored file no longer has to FIT
+# in the cgroup's memory — a tenant outgrowing the ceiling degrades instead of
+# failing.
+#
+# It does NOT make size irrelevant: a badly undersized ceiling makes the drill
+# crawl. Keep MemoryMax comfortably above the largest tenant. systemd creates
+# and cleans %C/carlos-verify and binds it writable despite
+# ProtectSystem=strict.
+CacheDirectory=carlos-verify
+Environment=TMPDIR=%C/carlos-verify
 User=carlos
 Group=carlos
 CapabilityBoundingSet=
@@ -23,4 +44,15 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
-MemoryMax=256M
+# Sized to sit ABOVE the largest single database, not to bound the process:
+# restored bytes are charged here either way (see the TMPDIR note). Measured
+# after the move to disk: tito's 27 replicas 141.3M (was 194.9M on tmpfs), the
+# flagship's 412M tenant 494.4M. Two earlier lessons are load-bearing and kept:
+# tito was OOM-killed at a "256.2M memory peak" on 2026-08-15 when restored
+# copies ACCUMULATED (RestoreVerify now deletes each once checked — see its
+# comment), and tmpfs is why unfitting files were fatal rather than slow.
+#
+# WATCH: seapointish.bag.oncarlos.com.db was 412M against this 512M on
+# 2026-08-16. It will throttle, not fail, when it crosses — but raise this
+# then.
+MemoryMax=512M

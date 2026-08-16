@@ -4,10 +4,14 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+
+	_ "modernc.org/sqlite"
 )
 
 // TestConfigGenSkipsHibernatingRoutes pins Eleven's two-replicators lesson in
@@ -220,5 +224,166 @@ func TestCheckRestoredDBRejectsEmptySchema(t *testing.T) {
 	}
 	if err := CheckRestoredDB(junk); err == nil {
 		t.Fatal("CheckRestoredDB accepted a non-SQLite file")
+	}
+}
+
+// The console's own SQLite — accounts, ownership, sessions, the deployment's
+// Keymail credentials — lives one directory BELOW dataDir, where FleetDBs'
+// flat <data>/*.db glob cannot see it. Losing it loses who everyone is, so it
+// is included explicitly.
+func TestFleetDBsIncludesConsoleDB(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Absent console: nothing invented, and no error.
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range dbs {
+		if strings.Contains(p, "console") {
+			t.Fatalf("FleetDBs listed a console DB on a box that has none: %v", dbs)
+		}
+	}
+
+	consoleDB := filepath.Join(dir, "console", "console.db")
+	if err := os.MkdirAll(filepath.Dir(consoleDB), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(consoleDB, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err = FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, consoleDB) {
+		t.Fatalf("console DB missing from the replication set: %v", dbs)
+	}
+}
+
+// CONSOLE_DB is the console's own env var for its database; a box that moved
+// it must not silently drop out of replication.
+func TestFleetDBsHonoursConsoleDBEnv(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(t.TempDir(), "moved-console.db")
+	if err := os.WriteFile(elsewhere, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONSOLE_DB", elsewhere)
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, elsewhere) {
+		t.Fatalf("relocated console DB missing from the replication set: %v", dbs)
+	}
+}
+
+// The generated config must state the recovery window rather than inherit
+// litestream's 24h snapshot retention by silence. A day is the shortest
+// useful window there is: a bad migration noticed on Tuesday is unrecoverable
+// if it landed on Sunday.
+func TestConfigPinsSnapshotRetention(t *testing.T) {
+	cfg := LitestreamConfig([]string{"/data/registry.db"}, "b", "p", "eu-west-1")
+	if !strings.Contains(cfg, "snapshot:") {
+		t.Fatalf("generated config states no snapshot policy — it inherits a 24h window silently:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "retention: "+SnapshotRetention.String()) {
+		t.Fatalf("generated config does not pin retention to %s:\n%s", SnapshotRetention, cfg)
+	}
+	if SnapshotRetention <= 24*time.Hour {
+		t.Fatalf("SnapshotRetention = %s, which is no better than litestream's default", SnapshotRetention)
+	}
+	// And the round-trip the restore-verify verb depends on must survive it.
+	if got := ParseLitestreamDBs(cfg); len(got) != 1 || got[0] != "/data/registry.db" {
+		t.Fatalf("ParseLitestreamDBs broke on the retention stanza: %v", got)
+	}
+}
+
+// A config that STATES a snapshot policy the installed binary silently
+// ignores is worse than one that states nothing: it reads as a decision
+// someone made. litestream 0.3.13 (still on the flagship, verified 2026-08-15)
+// parses the stanza and drops it on the floor, and 0.5 accepts unknown keys
+// just as quietly — so parsing proves nothing and the VERSION is the only
+// signal there is.
+func TestSnapshotPolicySupported(t *testing.T) {
+	cases := []struct {
+		out  string
+		want bool
+	}{
+		{"v0.3.13", false}, // the flagship's binary, dated 2023
+		{"0.3.13", false},  // some builds print no leading v
+		{"v0.4.9", false},  // still pre-snapshot-policy
+		{"0.5.15", true},   // tito's binary, and the repo's pin
+		{"v0.5.14", true},  // the vendored library version
+		{"v1.0.0", true},   // a future major must not regress to "unsupported"
+		{"litestream v0.5.15\n", true},
+		{"", false}, // unknown is treated as unsupported: warn, never assume
+		{"not-a-version", false},
+	}
+	for _, c := range cases {
+		if got := SnapshotPolicySupported(c.out); got != c.want {
+			t.Errorf("SnapshotPolicySupported(%q) = %v, want %v", c.out, got, c.want)
+		}
+	}
+}
+
+// The drill must hold ONE restored database at a time, not all of them.
+//
+// This is not tidiness. carlos-restore-verify.service runs PrivateTmp=yes, so
+// its temp dir is a tmpfs whose pages are charged to the unit's own cgroup —
+// accumulating every restored copy there spends MemoryMax on files. Measured
+// on carlos-tito-ie 2026-08-15: 54 databases totalling 247M against
+// MemoryMax=256M, killed by the OOM killer at "256.2M memory peak" after ~40
+// clean restores. Deleting each copy once it has been checked bounds the peak
+// at the LARGEST SINGLE database instead of their sum.
+func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
+	dbs := []string{"/data/a.db", "/data/b.db", "/data/c.db"}
+	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig(dbs, "b", "p", "eu-west-1")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	maxSeen := 0
+	prev := restoreAndCheckFn
+	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
+		// Stand in for a restore: leave a file behind, like the real one does.
+		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), []byte("restored"), 0o600); err != nil {
+			return err
+		}
+		ents, err := os.ReadDir(tmpDir)
+		if err != nil {
+			return err
+		}
+		if len(ents) > maxSeen {
+			maxSeen = len(ents)
+		}
+		return nil
+	}
+	t.Cleanup(func() { restoreAndCheckFn = prev })
+
+	if err := RestoreVerify("litestream", cfgPath, tmp); err != nil {
+		t.Fatalf("RestoreVerify: %v", err)
+	}
+	if maxSeen > 1 {
+		t.Fatalf("as many as %d restored copies were held at once — the drill spends MemoryMax on tmpfs files", maxSeen)
+	}
+	left, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("RestoreVerify left %d file(s) behind", len(left))
 	}
 }

@@ -102,7 +102,16 @@ func ConfigFromEnv() (*Config, error) {
 // hibernatePrefix is the per-instance S3 key prefix: <Prefix>/<host>/ (the
 // lease's lock.json is colocated under it by the lease package).
 func (c Config) hibernatePrefix(host string) string {
-	return path.Join(c.Prefix, host)
+	return HibernatePrefix(c.Prefix, host)
+}
+
+// HibernatePrefix is that layout as a free function, exported for the
+// verification pass (internal/ops) that restore-drills these replicas. It is
+// a function rather than a comment because a drill that guessed the prefix
+// wrong would report "no replica" for a perfectly good backup — coverage
+// theatre of exactly the kind the drill exists to end.
+func HibernatePrefix(prefix, host string) string {
+	return path.Join(prefix, host)
 }
 
 // mesh seam: Eleven also derived meshPrefix() here — <Prefix>/mesh/members,

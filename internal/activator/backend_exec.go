@@ -32,6 +32,12 @@ import (
 // socket and answer. A var so tests can shrink the failure path.
 var spawnHealthTimeout = 30 * time.Second
 
+// quarantineSuffix names where a restore that failed its integrity check is
+// parked. It deliberately does NOT end in ".db": the box-wide litestream
+// generator globs <data>/*.db, and a quarantined corpse must never be picked
+// up for replication.
+const quarantineSuffix = ".corrupt"
+
 // ExecBackend is the production Backend: leases + restore via the lease
 // package's litestream primitives, processes via exec of the same versioned
 // binary a systemd unit would run — `<OptDir>/live/<host>` with the
@@ -194,6 +200,35 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 		return false, err
 	}
 	if restored {
+		// Prove the restored file before anything serves from it. A replica
+		// can come back damaged — a torn page, a truncated object, a lineage
+		// that never had a snapshot — and the alternatives to failing here are
+		// both worse than a down route: serving a corrupt database, or (if
+		// this returned fresh) running the route's seed over recoverable data.
+		if err := lease.CheckDB(dbPath); err != nil {
+			q := dbPath + quarantineSuffix
+			_ = os.Remove(q) // keep exactly one: the newest failure is the evidence
+			if mvErr := os.Rename(dbPath, q); mvErr != nil {
+				// Quarantine failed, so the live path may still hold the bad
+				// file — remove it rather than leave a warm cache that the
+				// next wake would boot with no check at all.
+				_ = os.Remove(dbPath)
+				log.Printf("activator: %s restored CORRUPT (%v) and could not be quarantined (%v) — removed", host, err, mvErr)
+			} else {
+				log.Printf("activator: %s restored CORRUPT from s3://%s/%s: %v — quarantined at %s, instance NOT started",
+					host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), err, q)
+			}
+			for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
+				_ = os.Remove(p)
+			}
+			// The next wake re-attempts the restore rather than refusing on
+			// sight of the quarantined file: a replaced or repaired replica
+			// must recover with no operator action. The price is a repeated
+			// restore for as long as the replica stays broken, which is the
+			// right way round — a permanently corrupt replica is an alarm
+			// someone is answering, not a steady state to optimise for.
+			return false, fmt.Errorf("restored replica for %s is corrupt: %w", host, err)
+		}
 		log.Printf("activator: restored %s from s3://%s/%s", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
 	} else {
 		// Never replicated: a brand-new instance boots fresh and creates its

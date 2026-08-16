@@ -11,6 +11,7 @@ package activator
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
+
+	_ "modernc.org/sqlite"
 )
 
 // --- fakes -------------------------------------------------------------------
@@ -2788,7 +2791,8 @@ func TestExecBackendRestoreWarmCacheIsNotFresh(t *testing.T) {
 // restore, not a first boot.
 func TestExecBackendRestoreFromReplicaIsNotFresh(t *testing.T) {
 	b := testExecBackend(t)
-	swapRestoreReplica(t, func(context.Context, string, string, string, string) (bool, error) {
+	swapRestoreReplica(t, func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+		writeUsableDB(t, dbPath)
 		return true, nil
 	})
 
@@ -2798,6 +2802,71 @@ func TestExecBackendRestoreFromReplicaIsNotFresh(t *testing.T) {
 	}
 	if fresh {
 		t.Fatal("a restored instance reported fresh — a seed here would overwrite recovered data")
+	}
+}
+
+// A replica that comes back DAMAGED must fail the wake, not boot. Two things
+// are on the line: `fresh` must stay false (a fresh verdict runs the route's
+// seed, writing an empty database over recoverable data), and the bad file
+// must not be left where the next wake's warm-cache branch will serve it
+// unchecked.
+func TestExecBackendRestoreCorruptReplicaFailsAndQuarantines(t *testing.T) {
+	b := testExecBackend(t)
+	host := "damaged.example.com"
+	dbPath := b.defaultDBPath(host)
+
+	swapRestoreReplica(t, func(_ context.Context, out, _, _, _ string) (bool, error) {
+		if err := os.WriteFile(out, []byte("this is not a sqlite database at all"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil
+	})
+
+	fresh, err := b.Restore(context.Background(), registry.Route{Host: host, Kind: "instance"})
+	if err == nil {
+		t.Fatal("Restore accepted a corrupt replica")
+	}
+	if fresh {
+		t.Fatal("a corrupt restore reported fresh — the seed would run over recoverable data")
+	}
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		t.Fatal("the corrupt file was left at the live path — the next wake would serve it as a warm cache")
+	}
+	if _, statErr := os.Stat(dbPath + quarantineSuffix); statErr != nil {
+		t.Fatalf("no quarantined copy for the operator to look at: %v", statErr)
+	}
+
+	// And the next wake must genuinely re-attempt the restore rather than
+	// short-circuit on leftover state.
+	called := false
+	swapRestoreReplica(t, func(_ context.Context, out, _, _, _ string) (bool, error) {
+		called = true
+		writeUsableDB(t, out)
+		return true, nil
+	})
+	fresh, err = b.Restore(context.Background(), registry.Route{Host: host, Kind: "instance"})
+	if err != nil {
+		t.Fatalf("second Restore: %v", err)
+	}
+	if !called {
+		t.Fatal("the second wake never consulted the bucket")
+	}
+	if fresh {
+		t.Fatal("the recovered instance reported fresh")
+	}
+}
+
+// writeUsableDB creates the kind of file a healthy restore produces: a real
+// SQLite database with a schema, which is what CheckDB demands.
+func writeUsableDB(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
 	}
 }
 

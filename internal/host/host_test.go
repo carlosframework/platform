@@ -32,6 +32,8 @@ var expectedUnits = []string{
 	"carlos-app@.socket",
 	"carlos-config-sync.service",
 	"carlos-edge.service",
+	"carlos-hibernate-verify.service",
+	"carlos-hibernate-verify.timer",
 	"carlos-litestream.service",
 	"carlos-restart.path",
 	"carlos-restart.service",
@@ -1342,5 +1344,33 @@ func shipVersion(t *testing.T, s release.Store, acct, app, version string) {
 	}
 	if err := release.Ship(context.Background(), s, acct, m, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
 		t.Fatalf("Ship %s/%s: %v", app, version, err)
+	}
+}
+
+// Both restore drills must write their restored copies to DISK, never to the
+// PrivateTmp tmpfs. On tmpfs the restored database is charged to the unit's
+// own cgroup as memory, so the drill's ceiling has to exceed the fleet's
+// largest tenant — and the drill starts failing on exactly the databases it
+// exists to vouch for. Measured on the flagship 2026-08-15: a 412M tenant
+// produced a 485.6M peak against MemoryMax=512M.
+//
+// This is a one-line property that would regress silently (the drill still
+// passes, right up until a tenant grows), so it is pinned here.
+func TestVerifyDrillsRestoreToDiskNotTmpfs(t *testing.T) {
+	for _, unit := range []string{"carlos-restore-verify.service", "carlos-hibernate-verify.service"} {
+		body, err := unitsFS.ReadFile("units/" + unit)
+		if err != nil {
+			t.Fatalf("%s: %v", unit, err)
+		}
+		s := string(body)
+		if !strings.Contains(s, "CacheDirectory=carlos-verify") {
+			t.Errorf("%s has no CacheDirectory — nothing creates the on-disk scratch dir", unit)
+		}
+		if !strings.Contains(s, "Environment=TMPDIR=%C/carlos-verify") {
+			t.Errorf("%s does not point TMPDIR at the on-disk dir; restores land on the tmpfs and count as memory", unit)
+		}
+		if !strings.Contains(s, "MemoryMax=") {
+			t.Errorf("%s has no MemoryMax — a runaway drill should hit its own ceiling, not the box's", unit)
+		}
 	}
 }
