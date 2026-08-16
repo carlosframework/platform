@@ -3,8 +3,10 @@ package lease
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -74,7 +76,7 @@ func CheckDB(path string) error {
 // `carlos ops restore-verify` has always restored databases that its own
 // replicator was actively streaming, and litestream restores a committed
 // position rather than a live tail.
-func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) error {
+func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) (uint32, error) {
 	out := filepath.Join(dir, "verify-"+filepath.Base(prefix)+".db")
 	// A retry must not trip over a previous attempt's file: litestream refuses
 	// to restore over an existing output path.
@@ -91,10 +93,47 @@ func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) erro
 
 	restored, err := restoreForVerify(ctx, out, bucket, prefix, region)
 	if err != nil {
-		return fmt.Errorf("restore: %w", err)
+		return 0, fmt.Errorf("restore: %w", err)
 	}
 	if !restored {
-		return ErrNoReplica
+		return 0, ErrNoReplica
 	}
-	return CheckDB(out)
+	if err := CheckDB(out); err != nil {
+		return 0, err
+	}
+	// The counter is read BEFORE the deferred sweep removes the copy: it is
+	// what lets the caller ask the second question, whether this replica is
+	// still tracking its source (see ops.replicaFreshness).
+	return ChangeCounter(out)
+}
+
+// ChangeCounter reads the SQLite file-change counter: bytes 24-27 of the
+// database header, big-endian. SQLite increments it on every write transaction
+// that modifies the main database file, which makes it the cheapest honest
+// answer to "is this replica still tracking its source?" — compare the number
+// on the live database with the number on a restored copy.
+//
+// It lives here, beside CheckDB and Restore, because both drills need it: the
+// box-wide one (internal/ops) and the hibernation one, which restores through
+// VerifyReplica.
+//
+// In WAL mode the counter in the main file only advances at a checkpoint, so a
+// source with a hot WAL reads LOWER than reality. That skew is deliberately
+// harmless: it can only make a stale replica look current (a missed alarm),
+// never a current replica look stale (a false one).
+func ChangeCounter(path string) (uint32, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	var header [28]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return 0, fmt.Errorf("read header: %w", err)
+	}
+	if string(header[:15]) != "SQLite format 3" {
+		return 0, fmt.Errorf("not a SQLite database")
+	}
+	return binary.BigEndian.Uint32(header[24:28]), nil
 }
