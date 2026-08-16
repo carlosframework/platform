@@ -668,3 +668,41 @@ func TestCoverageShortfall(t *testing.T) {
 		t.Fatalf("a fresh box reported a shortfall: %v", missing)
 	}
 }
+
+// Two databases with the same basename must not replicate to the same place.
+//
+// Every SQLite-backed tenant on the fleet names its database registry.db or
+// data.db; the box's own registry is /data/registry.db. Deriving the replica
+// URL from filepath.Base collapses all of them onto one S3 key, and two
+// litestream replicators writing one prefix interleave their WAL into a
+// replica that restores as neither database. Tree discovery makes the
+// collision the normal case rather than a curiosity: every tenant tree has a
+// registry.db in it.
+func TestReplicaURLsAreUniquePerPath(t *testing.T) {
+	cfg := LitestreamConfig([]string{
+		"/data/registry.db",
+		"/var/lib/carlos-app/home.kass.training/registry.db",
+		"/var/lib/carlos-app/other.example.com/registry.db",
+	}, "bucket-x", "fleet", "eu-west-1")
+
+	var urls []string
+	for _, line := range strings.Split(cfg, "\n") {
+		if u, ok := strings.CutPrefix(strings.TrimSpace(line), "- url: "); ok {
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) != 3 {
+		t.Fatalf("expected 3 replica urls, got %d:\n%s", len(urls), cfg)
+	}
+	seen := map[string]bool{}
+	for _, u := range urls {
+		if seen[u] {
+			t.Fatalf("two databases share the replica url %q — their WALs would interleave:\n%s", u, cfg)
+		}
+		seen[u] = true
+	}
+	// And the key should still be legible to whoever is doing the restore.
+	if !strings.Contains(cfg, "home.kass.training") {
+		t.Fatalf("replica keys lost the path that identifies them:\n%s", cfg)
+	}
+}
