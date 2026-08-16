@@ -578,10 +578,31 @@ func bounce(svc *activator.Service) func(string) error {
 // DirStore's is hex).
 const genAbsent = "\x00absent"
 
+// genCache is everything configGenLoop remembers between ticks: one
+// generation etag per config-carrying app, and the previous tick's
+// route-shape digests. One object rather than two parameters because the
+// two are remembered for exactly one reason — deciding what "changed"
+// means — and a caller holding one without the other would silently lose
+// half the loop's sensitivity.
+type genCache struct {
+	etags map[[2]string]string
+	// exec/unit are appconfig.ConfigRouteFingerprints' two digests as of
+	// the last pass that computed them; shapeSeen is false until the first
+	// such pass. The bool is not redundant with an empty string: a box with
+	// no config-carrying routes at all has a real, stable digest of the
+	// empty set, and treating that as "never seen" would make its first
+	// route look like a change on the tick after boot rather than on the
+	// tick it appeared.
+	exec, unit string
+	shapeSeen  bool
+}
+
+func newGenCache() *genCache { return &genCache{etags: map[[2]string]string{}} }
+
 // genPollPass is one tick of configGenLoop, split out for tests: read the
 // generation etag of every app the box can converge — exec-config apps and
-// unit-backed apps alike — and report which HALVES moved since the cache
-// was built.
+// unit-backed apps alike — plus the registry's own route shape, and report
+// which HALVES moved since the cache was built.
 //
 // Semantics, each of which is a deliberate choice:
 //
@@ -613,6 +634,20 @@ const genAbsent = "\x00absent"
 //     re-added app is a first sight again rather than a comparison against
 //     an etag remembered from before it left (a route being re-added gets
 //     fresh config from the spawn path anyway).
+//   - The ROUTE SHAPE is watched too, not just the bucket. A route's
+//     Environment binding lives in the box's own registry and moves no etag
+//     anywhere, so without this the loop cannot see a rebinding at all and
+//     delivery waits out configSyncLoop's hourly floor: issue #196, where a
+//     live route served the wrong merge for ten minutes and the only symptom
+//     was the app reporting a credential missing — which reads as a BAD
+//     credential rather than an undelivered one. First sight of the shape is
+//     silent for the same reason first sight of an app is. This covers BOTH
+//     doors onto the column: `carlos route -environment` on the box, and the
+//     provisioning reconciler converging Environment from an instance record
+//     — which is the sanctioned door for a Provisioned row, and which the
+//     issue's own suggested fix (bump the generation from `carlos route`)
+//     would have missed entirely. It costs no bucket read: see
+//     appconfig.ConfigRouteFingerprints.
 //   - A read error that isn't "not found" leaves that app's cache entry
 //     exactly as it was and keeps evaluating the rest: the errors come back
 //     for the caller to aggregate into ONE log line per pass, never one per
@@ -622,7 +657,17 @@ const genAbsent = "\x00absent"
 // The cache is mutated in place — it lives across ticks in the loop, which
 // is the whole point (there is nowhere else to remember what "changed"
 // means).
-func genPollPass(ctx context.Context, routes []registry.Route, store release.Store, cache map[[2]string]string) (execChanged, unitChanged bool, readErrs []error) {
+func genPollPass(ctx context.Context, routes []registry.Route, store release.Store, cache *genCache) (execChanged, unitChanged bool, readErrs []error) {
+	// The registry-side half (issue #196). Free — no bucket read at all —
+	// and evaluated first so a rebinding converges on the same tick a var
+	// change would, rather than one behind it.
+	execFP, unitFP := appconfig.ConfigRouteFingerprints(routes)
+	if cache.shapeSeen {
+		execChanged = execChanged || execFP != cache.exec
+		unitChanged = unitChanged || unitFP != cache.unit
+	}
+	cache.exec, cache.unit, cache.shapeSeen = execFP, unitFP, true
+
 	execApps := appconfig.ExecConfigApps(routes)
 	unitApps := appconfig.UnitConfigApps(routes)
 	// The poll set is the UNION, read once per app: the two sets overlap
@@ -654,16 +699,16 @@ func genPollPass(ctx context.Context, routes []registry.Route, store release.Sto
 			readErrs = append(readErrs, fmt.Errorf("%s/%s: %w", k[0], k[1], err))
 			continue // cache entry untouched: this app is unknown this tick, not changed
 		}
-		prev, seen := cache[k]
-		cache[k] = etag
+		prev, seen := cache.etags[k]
+		cache.etags[k] = etag
 		if seen && prev != etag {
 			execChanged = execChanged || inExec[k]
 			unitChanged = unitChanged || inUnit[k]
 		}
 	}
-	for k := range cache {
+	for k := range cache.etags {
 		if !live[k] {
-			delete(cache, k)
+			delete(cache.etags, k)
 		}
 	}
 	return execChanged, unitChanged, readErrs
@@ -808,7 +853,7 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 	}
 	// One cache for the life of the process: what "changed" means is
 	// exactly "differs from the last tick that could read it".
-	cache := map[[2]string]string{}
+	cache := newGenCache()
 	log.Printf("agent: config generation loop armed (3s + jitter, exec-config and unit-backed apps)")
 	for {
 		time.Sleep(3*time.Second + rand.N(time.Second))

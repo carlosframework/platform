@@ -53,6 +53,8 @@ func main() {
 		runRoute(args)
 	case "instances":
 		runInstances(args)
+	case "routes":
+		runRoutes(args)
 	case "domains":
 		runDomains(args)
 	case "ship":
@@ -158,6 +160,8 @@ Your apps — ship and run software on a CARLOS deployment
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
                    set-upstreams
+  routes          an app's routes and what each is bound to: upstream,
+                   channel, config environment, status
   domains         a customer's own hostname attached to an app's route:
                    attach | detach | list
   logs            an app's merged log timeline: its own output plus platform

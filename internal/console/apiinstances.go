@@ -265,13 +265,41 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 			unitByHost[rec.Host] = rt.Unit
 		}
 	}
+	for h, word := range s.healthByHost(ctx, routeFor) {
+		out[h] = word
+	}
+	return out
+}
+
+// healthByHost is the metrics half of a health answer, shared by
+// instanceHealth (records joined to routes) and handleAPIRoutes (routes
+// directly, issue #64) so the two — and the Running tab, which uses the
+// same healthWord — can never disagree about an instance's state.
+//
+// routeFor arrives ALREADY SCOPED to the caller's own account and app.
+// This function performs no tenant check of its own and must never be
+// handed an unfiltered registry listing: OwnerAppMetrics' allowlist is
+// exactly the hosts and stamped units it is given, so a foreign unit name
+// reaching unitByHost below would widen the metrics view past the caller's
+// own app. The scoping lives in each caller, beside the reason that
+// caller's rows are the caller's to see.
+func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.Route) map[string]string {
+	out := make(map[string]string, len(routeFor))
+	hosts := make([]string, 0, len(routeFor))
+	unitByHost := map[string]string{}
+	for h, rt := range routeFor {
+		hosts = append(hosts, h)
+		if rt.Unit != "" {
+			unitByHost[h] = rt.Unit
+		}
+	}
 	am, err := s.OwnerAppMetrics(ctx, hosts, unitByHost)
 	if err != nil {
 		// An unreadable sweep is not knowledge that these instances are
 		// down: every host reads as not-reporting below, which healthWord
 		// turns into "No readings" or "Not responding" per expectsReadings —
 		// the same answer the page gives when the sweep is unavailable.
-		log.Printf("console: api instances health: metrics: %v", err)
+		log.Printf("console: health by host: metrics: %v", err)
 		am = nil
 	}
 	rep := make(map[string]bool, len(am))
@@ -280,16 +308,12 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 			rep[m.Host] = true
 		}
 	}
-	for _, rec := range recs {
-		rt, ok := routeFor[rec.Host]
-		if !ok {
-			continue
-		}
+	for h, rt := range routeFor {
 		status := rt.Status
 		if status == "" {
 			status = "ready" // registry contract: empty status means ready
 		}
-		out[rec.Host] = healthWord(rt.Kind, status, rt.Hibernate, rep[rec.Host],
+		out[h] = healthWord(rt.Kind, status, rt.Hibernate, rep[h],
 			expectsReadings(rt.Provisioned, rt.Unit, rt.Backing))
 	}
 	return out

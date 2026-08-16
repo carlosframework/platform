@@ -24,7 +24,7 @@ commands:
   unset         -app <a> [-environment <name>] KEY [KEY2 ...]                remove config vars
   list          -app <a> [-environment <name>]                               list an app's config vars
   environments  -app <a>                                                     list an app's named environment bundles
-  exec-delivery -app <a> file|off                                           opt an app's TCP-addr exec routes into config delivery (issue #18)
+  exec-delivery -app <a> [-environment <name>] file|off|inherit             opt one bundle's TCP-addr exec routes into config delivery
   sync          -app <a>                                                    request immediate config convergence (issue #44)
 
 -environment names a bundle at apps/<acct>/<app>/environments/<name>.json,
@@ -32,14 +32,24 @@ layered on top of the default bundle (config.json) at materialization time —
 see LoadMerged. Omit -environment for the default bundle itself. The bundle
 is created implicitly on its first "set", same as config.json today.
 
-exec-delivery is APP-LEVEL ONLY (never -environment — see runEnvExecDelivery):
-it sets/clears "exec_delivery" in the default bundle alone. "file" makes
-SyncExec write /data/<host>.config.env for the app's TCP-addr exec routes
-(routes carlos proxies to but does not spawn — e.g. titogo's router fleet)
-exactly as it already does for socket-exec routes, but those routes are
-NEVER bounced: carlos does not own the process, so the app's own supervisor
-owns the restart. "off" clears the field; a plain "env list" mentions it
-when set.
+exec-delivery sets "exec_delivery" in ONE bundle. "file" makes SyncExec
+write /data/<host>.config.env for the TCP-addr exec routes that resolve
+through that bundle (routes carlos proxies to but does not spawn — e.g.
+titogo's router fleet) exactly as it already does for socket-exec routes,
+but those routes are NEVER bounced: carlos does not own the process, so the
+app's own supervisor owns the restart.
+
+Without -environment it is the app's default bundle, and "off" clears it.
+With -environment it is that bundle alone, and "inherit" clears it — a
+bundle that says nothing takes the app default's answer, so clearing there
+is NOT the same as turning delivery off. To deliver to one service only:
+turn the app default off, then set "file" on the bundle its route is bound
+to (carlos route -host <h> -environment <name> binds it).
+
+Turning the app default off does NOT delete files already written for
+routes that lose the opt-in: they hold decrypted secrets, and carlos cannot
+know when the app's own supervisor has stopped reading them. It names each
+one in its log every pass until you delete it by hand.
 
 sync touches apps/<acct>/<app>/config-gen.json — the agent's fast poll loop
 (host package) notices within ~3s and re-renders exec-backed instances;
@@ -329,17 +339,19 @@ func envVarsFromAPI(vars []apiConfigVar) map[string]string {
 }
 
 // printEnvList renders `env list`'s output — header line, an exec-delivery
-// line when set and only for the default bundle (app-level only — see
-// appconfig.Manifest.ExecDelivery), then a sorted KEY/VALUE tabwriter —
+// line when the listed bundle sets one (see appconfig.Manifest.ExecDelivery),
+// then a sorted KEY/VALUE tabwriter —
 // byte-identical between the direct and API branches of runEnvList, which
 // differ only in HOW they fetch execDelivery/vars.
 func printEnvList(app, environment, execDelivery string, vars map[string]string) {
 	fmt.Printf("%s\n", colorFor(os.Stdout).head(fmt.Sprintf("%s (%s):", app, bundleLabel(environment))))
-	// exec_delivery is app-level only and never printed for a named
-	// environment's listing, matching where it can ever actually be SET
-	// (runEnvExecDelivery refuses -environment before it reaches appconfig
-	// at all).
-	if environment == "" && execDelivery != "" {
+	// exec_delivery is printed for whichever bundle is being listed — since
+	// issue #195 it can be set in a named one, where it means "routes bound
+	// to this environment get files". A bundle SILENT on it prints nothing
+	// rather than the value it inherits: the listing shows what this bundle
+	// holds, and rendering an inherited value would make the bundle look
+	// like it states something it does not.
+	if execDelivery != "" {
 		fmt.Printf("exec-delivery: %s\n", execDelivery)
 	}
 	var keys []string
@@ -359,41 +371,56 @@ func printEnvList(app, environment, execDelivery string, vars map[string]string)
 // verb, deliberately NOT `env set -app <a> EXEC_DELIVERY=...`: the field
 // is not a config var (it's never rendered into an EnvironmentFile, never
 // listed alongside KEY/VALUE pairs), it's a manifest-level flag with its
-// own validation and its own restriction to the default bundle, so it
-// gets its own verb surface instead of overloading env set's KEY=value
-// parsing with a special-cased key name.
+// own validation and its own bundle, so it gets its own verb surface
+// instead of overloading env set's KEY=value parsing with a special-cased
+// key name.
+//
+// -environment (issue #195) writes the flag into that bundle instead of
+// the app default. The VOCABULARY changes with the scope, and that is the
+// point: at app scope the second word is "off", because clearing the
+// default bundle's field really does stop delivery; in a named bundle it
+// is "inherit", because clearing it there hands the question back to the
+// app default. Spelling the second case "off" would read as "stop
+// delivering" while doing the opposite whenever the app default is on —
+// exactly the kind of quiet lie this feature exists to avoid — so "off"
+// is refused there, by name, rather than accepted as a synonym.
 func runEnvExecDelivery(args []string) {
 	fs := flag.NewFlagSet("env exec-delivery", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	// -environment is accepted (matching every other env subcommand's
-	// flag set) purely so a mistaken attempt gets a clear, specific
-	// refusal here rather than a generic "unknown flag" — see the check
-	// below. There is no environment-scoped variant to route it to:
-	// appconfig.SetExecDelivery has no environment parameter at all.
-	environment := fs.String("environment", "", "refused: exec_delivery is app-level only (default bundle), never a named environment")
+	environment := fs.String("environment", "",
+		"named environment bundle to set the flag in (omit for the app's default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
-	usage := "usage: carlos env exec-delivery -app <a> [-console <origin>] file|off"
+	usage := "usage: carlos env exec-delivery -app <a> [-console <origin>] file|off\n" +
+		"   or: carlos env exec-delivery -app <a> -environment <name> [-console <origin>] file|inherit"
 	if fs.NArg() != 1 {
 		log.Fatal(usage)
 	}
-	if *environment != "" {
-		log.Fatal(`carlos env exec-delivery: -environment is refused — exec_delivery is APP-LEVEL ONLY, read from the ` +
-			"default bundle (config.json) alone. LoadMerged never carries this field from a named environment's " +
-			"manifest into anything the sync path reads — it builds its merged result from Vars alone — so it is not " +
-			"merely ignored there, it is structurally impossible for it to take effect there at all, per the issue #18 " +
-			"design comment's \"config-that-lies\" rationale: the reader is the app's own supervisor, one program per " +
-			"app, not per-environment. Omit -environment.")
-	}
-	var value string
-	switch fs.Arg(0) {
-	case appconfig.ExecDeliveryFile:
+	checkEnvironmentFlag(*environment)
+	// One stored value either way — "" clears the field. What differs is
+	// which SECOND WORD spells that clear, and which bundle it clears in.
+	// cleared carries the operator's own word through to the wire and to
+	// the confirmation line, so the two never paraphrase each other.
+	var value, cleared string
+	switch {
+	case fs.Arg(0) == appconfig.ExecDeliveryFile:
 		value = appconfig.ExecDeliveryFile
-	case "off":
-		value = ""
+	case *environment == "" && fs.Arg(0) == "off":
+		value, cleared = "", "off"
+	case *environment != "" && fs.Arg(0) == "inherit":
+		value, cleared = "", "inherit"
+	case *environment != "" && fs.Arg(0) == "off":
+		log.Fatalf(`carlos env exec-delivery: "off" is not a value for a named environment — say "inherit" instead. `+
+			`Clearing exec_delivery in a bundle does not turn delivery off, it hands the question back to the app's `+
+			`default bundle (config.json), so a route bound to %q keeps getting files whenever the app-level flag is `+
+			`on. To stop delivery for the whole app: carlos env exec-delivery -app %s off`, *environment, bundleAppName(*app))
 	default:
-		log.Fatalf("carlos env exec-delivery: %q is not a valid value — want %q or \"off\"", fs.Arg(0), appconfig.ExecDeliveryFile)
+		want := `"off"`
+		if *environment != "" {
+			want = `"inherit"`
+		}
+		log.Fatalf("carlos env exec-delivery: %q is not a valid value — want %q or %s", fs.Arg(0), appconfig.ExecDeliveryFile, want)
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -405,31 +432,44 @@ func runEnvExecDelivery(args []string) {
 		printUsing(os.Stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		appName = resolvedApp(sess, acct, *app, usage)
-		// The wire vocabulary is "file"/"off", never "" — value is "" for
-		// the local SetExecDelivery convention (clearing the field), but
-		// the console's PUT decodes ExecDelivery as a pointer where nil
-		// means "no change", so clearing it must still be spelled "off".
-		wire := "off"
+		// The wire vocabulary is a WORD, never "" — the console's PUT
+		// decodes ExecDelivery as a pointer where nil means "no change", so
+		// clearing must still be spelled. The word sent is the operator's
+		// own: the console refuses "off" for a named bundle exactly as this
+		// function does, so relaying it verbatim keeps the two refusals
+		// identical rather than letting one paraphrase the other.
+		wire := cleared
 		if value != "" {
 			wire = value
 		}
 		if _, err := sess.configApply(context.Background(), acct, appName,
-			apiConfigApply{ExecDelivery: &wire}); err != nil {
+			apiConfigApply{Environment: *environment, ExecDelivery: &wire}); err != nil {
 			log.Fatal(err)
 		}
 	} else {
 		if *app == "" {
 			log.Fatal(usage)
 		}
-		if err := appconfig.SetExecDelivery(context.Background(), openStore(), acctOf(), *app, value); err != nil {
+		if err := appconfig.SetExecDeliveryAt(context.Background(), openStore(), acctOf(), *app, *environment, value); err != nil {
 			log.Fatal(err)
 		}
 	}
+	word := value
 	if value == "" {
-		fmt.Printf("%s off for %s\n", colorFor(os.Stdout).ok("exec-delivery"), appName)
-	} else {
-		fmt.Printf("%s %s for %s\n", colorFor(os.Stdout).ok("exec-delivery"), value, appName)
+		word = cleared
 	}
+	fmt.Printf("%s %s for %s (%s)\n", colorFor(os.Stdout).ok("exec-delivery"), word, appName, bundleLabel(*environment))
+}
+
+// bundleAppName renders -app for a refusal printed BEFORE the app has been
+// resolved (the refusals above run at flag-parse time, ahead of
+// resolvedApp): an omitted -app must not turn the suggested command into
+// one with an empty argument.
+func bundleAppName(app string) string {
+	if app == "" {
+		return "<app>"
+	}
+	return app
 }
 
 func runEnvEnvironments(args []string) {

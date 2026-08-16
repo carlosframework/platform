@@ -33,20 +33,40 @@ type Manifest struct {
 	// does not own the process (see syncexec.go).
 	//
 	// Additive to schema 1 (schema is not bumped for this field), so any
-	// other value is refused at SET time (SetExecDelivery, ValidExecDelivery)
-	// and, since an older binary must still be able to parse a manifest a
-	// newer one wrote, ignored — loudly, once per pass — at SYNC time
-	// (see SyncExec's checkOptedIn) rather than causing a hard failure.
+	// other value is refused at SET time (SetExecDeliveryAt,
+	// ValidExecDelivery) and, since an older binary must still be able to
+	// parse a manifest a newer one wrote, ignored — loudly, once per pass —
+	// at SYNC time (see SyncExec's checkOptedIn) rather than causing a hard
+	// failure. An older binary reading a NAMED bundle this one wrote the
+	// field into ignores it entirely (it consults the default bundle
+	// alone), which is the pre-#195 behaviour, not a fault.
 	//
-	// APP-LEVEL ONLY: read from the default bundle (config.json) alone.
-	// SetExecDelivery has no environment-scoped variant, unlike apply's
-	// applyAt generalization — a named environment's manifest is never a
-	// valid place for this field, and LoadMerged's merged result never
-	// carries it forward. The reader is the app's own supervisor, one
-	// program per app, not per-route or per-environment: per-route or
-	// per-environment opt-in would let half a fleet read config the other
-	// half silently ignores, the "config-that-lies" failure mode (issue
-	// #18 design comment, 2026-08-03).
+	// BUNDLE-LEVEL, resolved as an overlay (issue #195, ruled 2026-08-16).
+	// SyncExec reads this field from the bundle a route's config actually
+	// comes from: a route bound to environment e takes e's value when e
+	// STATES one, and inherits the default bundle's when it does not. An
+	// unbound route reads the default bundle alone, exactly as before.
+	// LoadMerged still never carries this field into its merged result —
+	// the merged manifest is what gets rendered into a file, and a delivery
+	// flag has no business appearing there; checkOptedIn reads the two
+	// bundles' fields directly instead.
+	//
+	// The 2026-08-03 ruling this narrows said a named environment's
+	// manifest is never a valid place for the field, because "the reader is
+	// the app's own supervisor, one program per app". That premise is false
+	// in the deployment the feature was built for: the titogo app
+	// supervises its relay and its router fleet through different units, so
+	// the app-level flag thrown to deliver one sealed credential to the
+	// relay wrote a file for every router too.
+	//
+	// STILL NOT PER-ROUTE. A per-route flag would need a registry column
+	// and — since a Provisioned route's Channel and Environment belong to
+	// its instance record — a record field and reconcile convergence too:
+	// three doors onto one bit. The "config-that-lies" hazard the original
+	// ruling named is real at that granularity, where two routes resolving
+	// through the SAME bundle could disagree about whether it is delivered.
+	// The environment binding is one door onto a scope that already exists,
+	// and is the same axis the secrets themselves are scoped on.
 	ExecDelivery string `json:"exec_delivery,omitempty"`
 }
 

@@ -1988,10 +1988,11 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 	}
 }
 
-// TestExecDeliveryCLI exercises `carlos env exec-delivery` (issue #18):
-// the app-level opt-in that lets SyncExec materialize
-// /data/<host>.config.env for TCP-addr exec routes — round-trip, unknown
-// value refusal, and named-environment placement refusal, following
+// TestExecDeliveryCLI exercises `carlos env exec-delivery` (issues #18,
+// #195): the opt-in that lets SyncExec materialize /data/<host>.config.env
+// for TCP-addr exec routes — round-trip at app scope, round-trip at
+// environment scope, unknown-value refusal, and the two scope-specific
+// clearing words refusing each other's ("off" vs "inherit"), following
 // TestEnvCLI's build-a-real-binary pattern.
 func TestExecDeliveryCLI(t *testing.T) {
 	goBin, err := exec.LookPath("go")
@@ -2074,15 +2075,52 @@ func TestExecDeliveryCLI(t *testing.T) {
 		t.Fatalf("env exec-delivery on = %q, want a refusal naming the bad value", msg)
 	}
 
-	// Named-environment placement is refused before it ever reaches the
-	// store: -environment is app-level only for this verb.
-	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "file")
-	if !strings.Contains(strings.ToLower(msg), "app-level") {
-		t.Fatalf("env exec-delivery -environment demo file = %q, want a refusal explaining it's app-level only", msg)
-	}
 	store := release.NewDirStore(storeDir)
-	if _, _, err := store.Get(context.Background(), "apps/bab/titogo/environments/demo.json"); err == nil {
-		t.Fatal("env exec-delivery -environment demo wrote a named environment bundle despite the refusal")
+
+	// Named-environment placement (issue #195): the flag lands in THAT
+	// bundle, and a plain (default-bundle) listing does not mention it —
+	// the whole point being that opting one bundle in must not read as
+	// opting the app in.
+	out = run("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "file")
+	if !strings.Contains(out, "demo") || !strings.Contains(out, "file") {
+		t.Fatalf("env exec-delivery -environment demo file = %q, want a confirmation naming the bundle and the value", out)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "titogo", "-environment", "demo")
+	if !regexp.MustCompile(`(?m)^exec-delivery:\s*file$`).MatchString(out) {
+		t.Fatalf("env list -environment demo = %q, want an exec-delivery: file line", out)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "titogo")
+	if strings.Contains(out, "exec-delivery") {
+		t.Fatalf("default-bundle env list = %q, must not report a NAMED bundle's flag", out)
+	}
+
+	// "off" is refused for a named bundle, by name: clearing there means
+	// inherit, and a verb that spelled it "off" would read as "stop
+	// delivering" while doing the opposite.
+	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "off")
+	if !strings.Contains(msg, "inherit") {
+		t.Fatalf("env exec-delivery -environment demo off = %q, want a refusal naming \"inherit\"", msg)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "titogo", "-environment", "demo")
+	if !strings.Contains(out, "exec-delivery") {
+		t.Fatalf("the refused \"off\" cleared the bundle's flag anyway: %q", out)
+	}
+
+	// "inherit" clears it.
+	out = run("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "inherit")
+	if !strings.Contains(out, "inherit") {
+		t.Fatalf("env exec-delivery -environment demo inherit = %q, want a confirmation", out)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "titogo", "-environment", "demo")
+	if strings.Contains(out, "exec-delivery") {
+		t.Fatalf("env list -environment demo after inherit = %q, must no longer mention exec-delivery", out)
+	}
+
+	// And "inherit" is refused at APP scope, for the mirror-image reason:
+	// the default bundle has nothing above it to inherit from.
+	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "inherit")
+	if !strings.Contains(msg, "off") {
+		t.Fatalf("env exec-delivery inherit (no environment) = %q, want a refusal naming \"off\"", msg)
 	}
 
 	// Turning off against an app that was never configured at all is

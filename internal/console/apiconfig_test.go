@@ -496,8 +496,8 @@ func TestAPIConfigNamedEnvironment(t *testing.T) {
 	if envs, _ := out["environments"].([]any); len(envs) != 1 || envs[0] != "staging" {
 		t.Fatalf("environments on the default bundle = %v, want [staging]", out["environments"])
 	}
-	// The exec_delivery field is app-level: even asking for a named bundle,
-	// it is never reported from one.
+	// No exec_delivery anywhere: nothing set it, and the field is omitted
+	// when a bundle is silent on it rather than reported as empty.
 	if _, present := out["exec_delivery"]; present {
 		t.Fatalf("exec_delivery = %v, want absent", out["exec_delivery"])
 	}
@@ -585,10 +585,18 @@ func TestAPIConfigPutRefusals(t *testing.T) {
 			"set": map[string]any{"A": map[string]any{"kind": "secret", "envelope": envelope, "value": "hunter2"}},
 		}, http.StatusBadRequest, "value"},
 		{"bad exec_delivery value", map[string]any{"exec_delivery": "x"}, http.StatusBadRequest, "exec_delivery"},
-		{"exec_delivery with an environment", map[string]any{
+		// Issue #195: "file" IS accepted with an environment now (see
+		// TestAPIConfigExecDeliveryAtEnvironmentScope). What each scope
+		// refuses is the OTHER scope's clearing word, because the two mean
+		// different things: "off" stops delivery, "inherit" hands the
+		// question back to the app default.
+		{"exec_delivery off with an environment", map[string]any{
 			"environment":   "staging",
-			"exec_delivery": "file",
-		}, http.StatusBadRequest, "app-level"},
+			"exec_delivery": "off",
+		}, http.StatusBadRequest, "inherit"},
+		{"exec_delivery inherit without an environment", map[string]any{
+			"exec_delivery": "inherit",
+		}, http.StatusBadRequest, "needs an environment"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -900,5 +908,78 @@ func TestAPIConfigPutLargeEnvelope(t *testing.T) {
 		if _, ok := m.Vars["TOO_BIG"]; ok {
 			t.Fatal("over-cap PUT wrote to the bucket")
 		}
+	}
+}
+
+// TestAPIConfigExecDeliveryAtEnvironmentScope is issue #195 through the
+// door: the flag lands in the NAMED bundle, the default bundle stays
+// silent, and "inherit" clears it. The point of the whole change is that
+// opting one bundle in must be readable as exactly that — so a GET for the
+// default bundle must not report a named bundle's flag, and vice versa.
+func TestAPIConfigExecDeliveryAtEnvironmentScope(t *testing.T) {
+	fx, token := configFixture(t, "code-config-execdelivery-env")
+
+	status, out := putJSON(t, configURL(fx, "titogo"), map[string]any{
+		"environment":   "relay",
+		"set":           map[string]any{"WALLET": map[string]any{"kind": "env", "value": "sealed"}},
+		"exec_delivery": "file",
+	}, token)
+	if status != http.StatusOK {
+		t.Fatalf("PUT environment=relay exec_delivery=file = %d %v", status, out)
+	}
+
+	status, out = getJSON(t, configURL(fx, "titogo")+"?environment=relay", token)
+	if status != http.StatusOK {
+		t.Fatalf("GET relay = %d %v", status, out)
+	}
+	if str(t, out, "exec_delivery") != appconfig.ExecDeliveryFile {
+		t.Fatalf("relay exec_delivery = %v, want %q", out["exec_delivery"], appconfig.ExecDeliveryFile)
+	}
+
+	// The default bundle never learned about it — the fleet-wide switch
+	// issue #195 is about was exactly this leaking upward.
+	status, out = getJSON(t, configURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET default = %d %v", status, out)
+	}
+	if _, present := out["exec_delivery"]; present {
+		t.Fatalf("default bundle exec_delivery = %v, want absent — an environment-scoped opt-in must not read as an app-level one", out["exec_delivery"])
+	}
+
+	// "inherit" clears the named bundle's field without touching its vars.
+	status, out = putJSON(t, configURL(fx, "titogo"), map[string]any{
+		"environment":   "relay",
+		"exec_delivery": "inherit",
+	}, token)
+	if status != http.StatusOK {
+		t.Fatalf("PUT environment=relay exec_delivery=inherit = %d %v", status, out)
+	}
+	status, out = getJSON(t, configURL(fx, "titogo")+"?environment=relay", token)
+	if status != http.StatusOK {
+		t.Fatalf("GET relay = %d %v", status, out)
+	}
+	if _, present := out["exec_delivery"]; present {
+		t.Fatalf("relay exec_delivery = %v after inherit, want the field absent", out["exec_delivery"])
+	}
+	if v := varsByKey(t, out)["WALLET"]; str(t, v, "value") != "sealed" {
+		t.Fatalf("WALLET = %v after inherit, want it untouched", v)
+	}
+
+	// The audit trail records the caller's own word and the bundle it
+	// applied to: "off" and "inherit" both store "", so a row built from
+	// the stored value would lose which scope was acted on.
+	events, err := fx.st.Events(OpsAccountID, "titogo", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var joined string
+	for _, e := range events {
+		joined += e.Detail + "\n"
+	}
+	if !strings.Contains(joined, "exec-delivery file (relay)") {
+		t.Fatalf("audit trail = %q, want a row naming the value and the bundle", joined)
+	}
+	if !strings.Contains(joined, "exec-delivery inherit (relay)") {
+		t.Fatalf("audit trail = %q, want the clear recorded as \"inherit\", not as \"off\"", joined)
 	}
 }

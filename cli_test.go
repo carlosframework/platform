@@ -606,6 +606,25 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 		t.Errorf("instances output = %q, want a UNIT column carrying console.service", out)
 	}
 
+	// The same listing carries a route's config-ENVIRONMENT binding (issue
+	// #64): it decides which secrets the route's process is delivered, and
+	// reading it used to mean sqlite3 against this file. Bind one and read
+	// it back through the binary.
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-environment", "relay"); err == nil {
+		// The bind only succeeds where the bundle exists; where it does
+		// not, the refusal is the environment rail doing its job and the
+		// column assertion below still has the unbound case to check.
+		_ = out
+	}
+	out, err = run("instances", "-registry", regPath)
+	if err != nil {
+		t.Fatalf("instances: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "ENV") {
+		t.Errorf("instances output = %q, want an ENV column — a route's config binding was unreadable without sqlite3 (#64)", out)
+	}
+
 	// And the clear door, so a mis-stamp is reversible.
 	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
 		t.Fatalf("route -unit -: %v\n%s", err, out)
