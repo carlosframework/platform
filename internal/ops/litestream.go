@@ -321,9 +321,17 @@ func consoleDBPath(dataDir string) string {
 }
 
 func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
+	dbs, _, err := FleetDBsWithSkipped(reg, dataDir)
+	return dbs, err
+}
+
+// FleetDBsWithSkipped is FleetDBs, plus the files under dataDir it declined to
+// claim — see the "glob proposes, registry disposes" note inside. The verb
+// prints them; nothing here is dropped without being named.
+func FleetDBsWithSkipped(reg *registry.Registry, dataDir string) (dbs []string, skipped []string, err error) {
 	routes, err := reg.List()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hibernating := map[string]bool{}
 	unitPaths := map[string]bool{}
@@ -345,11 +353,44 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 
 	matches, err := filepath.Glob(filepath.Join(dataDir, "*.db"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	// THE GLOB PROPOSES, THE REGISTRY DISPOSES. A *.db under dataDir is
+	// replicated when a route claims it, or when it is the box's own registry
+	// or console. Anything else is somebody's leftover, and streaming leftovers
+	// off-box costs storage forever: the flagship has a 410M
+	// seapointish-purge-backup.db in /data, root-owned, matching this glob
+	// exactly, which today escapes replication only because that box's config
+	// is still hand-written.
+	//
+	// Skipped files are NAMED to the caller, never dropped in silence — a
+	// database that someone did want, quietly left out, is the precise failure
+	// this area keeps producing. The shrink guard (CoverageShortfall) is the
+	// second net: if a skipped file is one the live config replicates today,
+	// the write is refused outright.
+	claimed := map[string]bool{
+		filepath.Clean(filepath.Join(dataDir, "registry.db")): true,
+		filepath.Clean(consoleDBPath(dataDir)):                true,
+	}
+	for _, r := range routes {
+		if r.DBPath != "" {
+			claimed[filepath.Clean(r.DBPath)] = true
+		}
+	}
+	var globbed []string
+	for _, p := range matches {
+		if claimed[filepath.Clean(p)] {
+			globbed = append(globbed, p)
+			continue
+		}
+		skipped = append(skipped, filepath.Clean(p))
+	}
+	matches = globbed
+
 	// Unit-tenant DBPaths are added on top of the glob: they typically live
 	// entirely outside dataDir, at their StateDirectory path. A DBPath naming
-	// a DIRECTORY is a tree — see treeDBs.
+	// a DIRECTORY is a tree — see treeDBs. These are claimed by construction:
+	// a route named them.
 	for p := range unitPaths {
 		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
 			matches = append(matches, treeDBs(p)...)
@@ -367,7 +408,6 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 	matches = append(matches, consoleDBPath(dataDir))
 
 	seen := map[string]bool{}
-	var dbs []string
 	for _, p := range matches {
 		p = filepath.Clean(p)
 		if seen[p] {
@@ -383,7 +423,8 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 		seen[p] = true
 		dbs = append(dbs, p)
 	}
-	return dbs, nil
+	sort.Strings(skipped)
+	return dbs, skipped, nil
 }
 
 // restoreAndCheckFn is the per-database restore behind a package var, so the
