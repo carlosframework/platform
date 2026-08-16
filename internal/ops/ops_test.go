@@ -2,6 +2,7 @@ package ops
 
 import (
 	"database/sql"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -753,4 +754,72 @@ func TestFleetDBsSkipsUnclaimedFilesAndSaysSo(t *testing.T) {
 	if !slices.Contains(skipped, stray) {
 		t.Fatalf("the unclaimed file was dropped SILENTLY — skipped = %v", skipped)
 	}
+}
+
+// The summary must not claim currency it never established.
+//
+// The first live run of the freshness check printed "all 5 replicas restore
+// clean and are current" on a box where FOUR of the five had not been checked
+// at all: the drill runs as `carlos` and cannot read a DynamicUser tenant's
+// databases, so replicaFreshness returned "unknown" for each. Restorability
+// and currency are separate claims and the summary keeps them separate.
+func TestRestoreVerifySummaryDoesNotOverclaimCurrency(t *testing.T) {
+	srcDir, tmp := t.TempDir(), t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
+
+	readable := filepath.Join(srcDir, "readable.db")
+	writeCounterDB(t, readable, 3)
+	// Stand in for the unreadable tenant database: present in the config, but
+	// its header cannot be read, so currency is unknowable.
+	unreadable := filepath.Join(srcDir, "unreadable.db")
+	if err := os.WriteFile(unreadable, []byte("not a sqlite header"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig([]string{readable, unreadable}, "b", "p", "eu-west-1")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := restoreAndCheckFn
+	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
+		// Both restore fine; only the SOURCE of one is unreadable.
+		body, err := os.ReadFile(readable)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), body, 0o600)
+	}
+	t.Cleanup(func() { restoreAndCheckFn = prev })
+
+	out := captureStdout(t, func() {
+		if err := RestoreVerify("litestream", cfgPath, tmp); err != nil {
+			t.Fatalf("RestoreVerify: %v", err)
+		}
+	})
+	if strings.Contains(out, "and are current") {
+		t.Fatalf("summary claimed currency for a replica it could not check:\n%s", out)
+	}
+	if !strings.Contains(out, "1 proven current, 1 could not be checked") {
+		t.Fatalf("summary does not separate proven from unchecked:\n%s", out)
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected, returning what it printed.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stdout
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var b strings.Builder
+		_, _ = io.Copy(&b, r)
+		done <- b.String()
+	}()
+	fn()
+	w.Close()
+	os.Stdout = saved
+	return <-done
 }

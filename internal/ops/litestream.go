@@ -454,7 +454,7 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		return fmt.Errorf("restore-verify: no databases in %s — regenerate it: carlos ops litestream", cfgPath)
 	}
 
-	failures, stale := 0, 0
+	failures, stale, unknown := 0, 0, 0
 	for _, db := range dbs {
 		// Sweep this database's copy however the check ends — a failure must
 		// not leave the wreckage behind for the next restore to be charged for.
@@ -490,7 +490,9 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 			stale++
 			fmt.Printf("STALE %s: %s\n", db, freshDetail)
 		case freshnessUnknown:
-			// Never a pass and never an alarm — see the freshness doc.
+			// Never a pass and never an alarm — see the freshness doc. Counted,
+			// because the SUMMARY must not claim currency it did not establish.
+			unknown++
 			fmt.Printf("ok    %s (freshness unknown: %s)\n", db, freshDetail)
 		default:
 			fmt.Printf("ok    %s\n", db)
@@ -510,7 +512,19 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		return fmt.Errorf("restore-verify: %d of %d replicas restore clean but have STOPPED TRACKING their source — replication is broken for them",
 			stale, len(dbs))
 	}
-	fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
+	// Say exactly what was established. The first live run of this check
+	// printed "all 5 replicas restore clean and are current" on a box where
+	// FOUR of the five had not been checked at all — the drill runs as
+	// `carlos` and could not read a DynamicUser tenant's databases, so their
+	// currency was unknown. Restorability and currency are separate claims and
+	// the summary now keeps them separate.
+	switch unknown {
+	case 0:
+		fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
+	default:
+		fmt.Printf("restore-verify: all %d replicas restore clean; %d proven current, %d could not be checked for currency (see the lines above)\n",
+			len(dbs), len(dbs)-unknown, unknown)
+	}
 	return nil
 }
 
