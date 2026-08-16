@@ -298,6 +298,12 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
 	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
+	// The routes read (apiroutes.go, issue #64) — the member-only door onto
+	// this box's registry rows for one app, so a route's environment
+	// binding can be read back without a box shell. Deliberately NOT
+	// instanceGate: see that file's package comment for why an app token
+	// must not reach it.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/routes", s.handleAPIRoutes)
 	// The customer fleets API (fleets.go) — account-owned remote-box groups
 	// and where an app's routes/instances place onto them. `new` is a
 	// literal beside the {fleet} wildcard for the same reason apps/new is:
