@@ -349,8 +349,16 @@ func TestSnapshotPolicySupported(t *testing.T) {
 // at the LARGEST SINGLE database instead of their sum.
 func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
 	tmp := t.TempDir()
+	srcDir := t.TempDir()
 	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
-	dbs := []string{"/data/a.db", "/data/b.db", "/data/c.db"}
+	// Real source databases: the freshness check reads their headers, and a
+	// config naming files that do not exist is itself a finding now.
+	var dbs []string
+	for _, name := range []string{"a.db", "b.db", "c.db"} {
+		p := filepath.Join(srcDir, name)
+		writeCounterDB(t, p, 3)
+		dbs = append(dbs, p)
+	}
 	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig(dbs, "b", "p", "eu-west-1")), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +366,13 @@ func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
 	maxSeen := 0
 	prev := restoreAndCheckFn
 	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
-		// Stand in for a restore: leave a file behind, like the real one does.
-		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), []byte("restored"), 0o600); err != nil {
+		// Stand in for a restore of a CURRENT replica: a byte copy of the
+		// source, so its change counter matches and freshness passes.
+		body, err := os.ReadFile(dbPath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), body, 0o600); err != nil {
 			return err
 		}
 		ents, err := os.ReadDir(tmpDir)
@@ -385,5 +398,146 @@ func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Fatalf("RestoreVerify left %d file(s) behind", len(left))
+	}
+}
+
+// --- replica freshness ---------------------------------------------------
+//
+// The drill proves a replica RESTORES. It has never proved the replica is
+// CURRENT — and those come apart exactly when it matters. On 2026-08-11 the
+// flagship's litestream died with "permission denied" writing its shadow WAL
+// into a DynamicUser tenant's state dir; had nobody noticed by hand, the daily
+// drill would have gone on passing indefinitely, restoring a replica frozen at
+// the moment of death. A valid backup of last week is not a backup.
+
+func writeCounterDB(t *testing.T, path string, writes int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// DELETE journalling: the header change counter advances per commit
+	// without needing a checkpoint, which keeps the fixture honest about what
+	// it is testing.
+	if _, err := db.Exec("PRAGMA journal_mode=DELETE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < writes; i++ {
+		// A fresh rowid each call, so re-seeding an existing file adds
+		// transactions rather than colliding on the primary key.
+		if _, err := db.Exec("INSERT INTO t (id) VALUES (NULL)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestChangeCounterAdvancesWithWrites(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.db")
+	writeCounterDB(t, a, 1)
+	first, err := ChangeCounter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, a, 5)
+	second, err := ChangeCounter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second <= first {
+		t.Fatalf("change counter did not advance across writes: %d then %d", first, second)
+	}
+
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ChangeCounter(junk); err == nil {
+		t.Fatal("ChangeCounter accepted a file that is not a SQLite database")
+	}
+}
+
+func TestReplicaFreshness(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "local.db")
+	behind := filepath.Join(dir, "behind.db")
+	writeCounterDB(t, behind, 1) // the replica, frozen early
+	writeCounterDB(t, local, 9)  // the source, written since
+
+	long := time.Now().Add(-2 * time.Hour)
+	recent := time.Now()
+
+	// Quiet since well before the drill, replica still behind: the replicator
+	// has had every chance to catch up and has not. That is the alarm.
+	if v, detail := replicaFreshness(local, behind, long); v != freshnessStale {
+		t.Fatalf("a replica behind a long-quiet source = %v (%s), want stale", v, detail)
+	}
+	// Written moments ago: the replica being a transaction or two behind is
+	// ordinary lag, not a fault. Never cry wolf here — a drill that goes red
+	// on healthy churn is a drill people stop reading.
+	if v, _ := replicaFreshness(local, behind, recent); v != freshnessOK {
+		t.Fatalf("a replica behind a just-written source = %v, want ok (still catching up)", v)
+	}
+	// Caught up.
+	if v, _ := replicaFreshness(local, local, long); v != freshnessOK {
+		t.Fatalf("an up-to-date replica = %v, want ok", v)
+	}
+	// The source is gone: a config naming a database that no longer exists is
+	// its own finding — the replica can never advance again.
+	if v, _ := replicaFreshness(filepath.Join(dir, "absent.db"), behind, long); v != freshnessNoSource {
+		t.Fatalf("a missing source = %v, want no-source", v)
+	}
+	// Unreadable header: say nothing rather than invent a verdict.
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := replicaFreshness(junk, behind, long); v != freshnessUnknown {
+		t.Fatalf("an unreadable source = %v, want unknown", v)
+	}
+}
+
+// The whole point, end to end: a replica that restores perfectly but has
+// stopped tracking its source must FAIL the run. Before this, such a replica
+// was reported "ok" every night for as long as the replicator stayed dead.
+func TestRestoreVerifyFailsOnAStaleReplica(t *testing.T) {
+	srcDir, replicaDir := t.TempDir(), t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
+
+	live := filepath.Join(srcDir, "live.db")
+	writeCounterDB(t, live, 2)
+	// Snapshot the replica HERE — this stands for the moment the replicator
+	// died — then let the source move on without it.
+	frozen, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, live, 20)
+	// And make the source quiet for longer than the grace window, so this is
+	// unambiguously "replication stopped" rather than "still catching up".
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(live, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig([]string{live}, "b", "p", "eu-west-1")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := restoreAndCheckFn
+	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
+		return os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), frozen, 0o600)
+	}
+	t.Cleanup(func() { restoreAndCheckFn = prev })
+
+	err = RestoreVerify("litestream", cfgPath, replicaDir)
+	if err == nil {
+		t.Fatal("a replica frozen at the moment its replicator died passed the drill")
+	}
+	if !strings.Contains(err.Error(), "STOPPED TRACKING") {
+		t.Fatalf("error does not name the failure: %v", err)
 	}
 }

@@ -291,7 +291,7 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		return fmt.Errorf("restore-verify: no databases in %s — regenerate it: carlos ops litestream", cfgPath)
 	}
 
-	failures := 0
+	failures, stale := 0, 0
 	for _, db := range dbs {
 		// Sweep this database's copy however the check ends — a failure must
 		// not leave the wreckage behind for the next restore to be charged for.
@@ -304,18 +304,50 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 			time.Sleep(retryDelay)
 			err = restoreAndCheckFn(litestreamBin, cfgPath, db, tmpDir)
 		}
+		// Freshness is judged BEFORE the copy is swept, and only once the
+		// restore itself passed: "restores clean but stopped tracking its
+		// source" is a different finding from "does not restore", and
+		// conflating them would hide whichever came second.
+		var fresh freshness
+		var freshDetail string
+		if err == nil {
+			fresh, freshDetail = replicaFreshness(db, out, sourceModTime(db))
+		}
 		removeRestored(out) // every path, success included
 		if err != nil {
 			failures++
 			fmt.Printf("FAIL  %s: %v\n", db, err)
 			continue
 		}
-		fmt.Printf("ok    %s\n", db)
+		switch fresh {
+		case freshnessStale:
+			stale++
+			fmt.Printf("STALE %s: %s\n", db, freshDetail)
+		case freshnessNoSource:
+			stale++
+			fmt.Printf("STALE %s: %s\n", db, freshDetail)
+		case freshnessUnknown:
+			// Never a pass and never an alarm — see the freshness doc.
+			fmt.Printf("ok    %s (freshness unknown: %s)\n", db, freshDetail)
+		default:
+			fmt.Printf("ok    %s\n", db)
+		}
 	}
-	if failures > 0 {
+	switch {
+	case failures > 0 && stale > 0:
+		return fmt.Errorf("restore-verify: %d of %d replicas failed to restore clean, and %d more restore but have stopped tracking their source",
+			failures, len(dbs), stale)
+	case failures > 0:
 		return fmt.Errorf("restore-verify: %d of %d replicas failed to restore clean", failures, len(dbs))
+	case stale > 0:
+		// A stale replica restores perfectly and is still a durability
+		// failure: what comes back is the database as it was when replication
+		// stopped. It fails the run for the same reason an unrestorable one
+		// does.
+		return fmt.Errorf("restore-verify: %d of %d replicas restore clean but have STOPPED TRACKING their source — replication is broken for them",
+			stale, len(dbs))
 	}
-	fmt.Printf("restore-verify: all %d replicas restore clean\n", len(dbs))
+	fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
 	return nil
 }
 
