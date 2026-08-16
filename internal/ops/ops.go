@@ -267,7 +267,11 @@ func runHibernateVerify(args []string) {
 
 	now := time.Now()
 	results := VerifyHibernating(ctx, cfg, OldestFirst(hosts, prior), *max, now, tmp)
-	rec := dbverify.Merge(prior, boxLabel(), now, hosts, results)
+	fleet := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		fleet = append(fleet, h.Host)
+	}
+	rec := dbverify.Merge(prior, boxLabel(), now, fleet, results)
 
 	// Publication is best-effort and LOUD when it fails: the drill's value is
 	// that someone can read the result without a session on this box, so a

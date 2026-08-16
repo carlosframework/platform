@@ -25,11 +25,11 @@ package ops
 // process just read.
 
 import (
-	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
 	"time"
+
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // staleGrace is how long a source must have been QUIET before a replica that
@@ -74,47 +74,33 @@ func (f freshness) String() string {
 	}
 }
 
-// ChangeCounter reads the SQLite file-change counter: bytes 24-27 of the
-// database header, big-endian (see the SQLite file-format spec, "Database
-// Header"). SQLite increments it on every write transaction that modifies the
-// main database file.
-//
-// In WAL mode the counter in the main file only advances at a checkpoint, so
-// a source with a hot WAL reads LOWER than reality. That skew is deliberately
-// harmless here: it can only make a stale replica look current (a missed
-// alarm), never make a current replica look stale (a false one). Given a
-// choice, a durability check should under-claim.
-func ChangeCounter(path string) (uint32, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
-	var header [28]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil {
-		return 0, fmt.Errorf("read header: %w", err)
-	}
-	if string(header[:15]) != "SQLite format 3" {
-		return 0, fmt.Errorf("not a SQLite database")
-	}
-	return binary.BigEndian.Uint32(header[24:28]), nil
-}
+// ChangeCounter is lease.ChangeCounter — one definition of the freshness
+// signal, shared by both drills. Kept exported here because this package's
+// tests and callers are its documented door.
+func ChangeCounter(path string) (uint32, error) { return lease.ChangeCounter(path) }
 
 // replicaFreshness compares a restored replica against the live database it
 // mirrors. srcModTime is the source's last-modified time, passed in so the
 // caller stats once and tests can drive the grace window.
 func replicaFreshness(srcPath, restoredPath string, srcModTime time.Time) (freshness, string) {
+	restoredCounter, err := ChangeCounter(restoredPath)
+	if err != nil {
+		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", err)
+	}
+	return replicaFreshnessCounter(srcPath, restoredCounter, srcModTime)
+}
+
+// replicaFreshnessCounter is replicaFreshness for a caller that already holds
+// the restored copy's counter and no longer has the file — which is the
+// hibernation drill, where lease.VerifyReplica reads the counter and then
+// sweeps its throwaway copy in the same call.
+func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime time.Time) (freshness, string) {
 	srcCounter, err := ChangeCounter(srcPath)
 	if os.IsNotExist(err) {
 		return freshnessNoSource, "source database is not on disk — this replica can never advance again"
 	}
 	if err != nil {
 		return freshnessUnknown, fmt.Sprintf("source header unreadable: %v", err)
-	}
-	restoredCounter, err := ChangeCounter(restoredPath)
-	if err != nil {
-		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", err)
 	}
 	if restoredCounter >= srcCounter {
 		return freshnessOK, ""
