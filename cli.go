@@ -299,14 +299,24 @@ func runInstances(args []string) {
 	// cycled by that unit on adoption, whatever BACKING says (and BACKING is
 	// empty for every such route, which is the shape that made issue #110
 	// invisible from this listing).
-	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB\tBACKING\tUNIT")
+	//
+	// ENV is the named config bundle the route is bound to (issue #64). It
+	// decides which secrets this route's process is delivered, and reading
+	// it used to mean sqlite3 against the registry — the one step of
+	// titogo's secrets procedure that still needed box access. It sits
+	// beside CHANNEL because the two are the same kind of fact about a
+	// route and are set by the same verb (`carlos route`). Empty means the
+	// app's default bundle, which is a real answer, so it prints blank
+	// rather than being singled out. Off-box, `carlos routes` answers the
+	// same question through the console.
+	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tENV\tSTATUS\tVERSION\tHIB\tBACKING\tUNIT")
 	for _, t := range routes {
 		hib := ""
 		if t.Hibernate {
 			hib = "yes"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Host, t.App, t.Kind, t.Channel, t.Status, t.Version, hib, t.Backing, t.Unit)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Host, t.App, t.Kind, t.Channel, t.Environment, t.Status, t.Version, hib, t.Backing, t.Unit)
 	}
 	w.Flush()
 }
