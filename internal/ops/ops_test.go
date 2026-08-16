@@ -541,3 +541,168 @@ func TestRestoreVerifyFailsOnAStaleReplica(t *testing.T) {
 		t.Fatalf("error does not name the failure: %v", err)
 	}
 }
+
+// A unit tenant whose app manages its OWN sub-instances keeps a TREE of
+// databases, not one file: kass on the flagship has registry.db plus an
+// instances/ directory that grows as the tenant creates instances. Naming a
+// single -db path cannot express that, which is why the flagship's config is
+// still hand-maintained ("carlos ops litestream takes over once nested layouts
+// are supported") — and why it had already drifted, missing one instance
+// database that the tenant created after the list was written.
+//
+// So: a BackingUnit route whose -db names a DIRECTORY replicates every *.db
+// beneath it. Exec routes are untouched by this — the activator consumes their
+// DBPath verbatim (Restore, Seed, the --db flag), so a directory there would
+// be meaningless.
+func TestFleetDBsWalksAUnitTenantDirectory(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	nested := filepath.Join(state, "instances")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	top := filepath.Join(state, "registry.db")
+	inst1 := filepath.Join(nested, "5vepbveytb8y.db")
+	inst2 := filepath.Join(nested, "eafu5brhjs26.db")
+	for _, p := range []string{top, inst1, inst2} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Litestream's own shadow-WAL directory sits beside each database and is
+	// full of files that are not databases. Replicating a replicator's
+	// bookkeeping would be absurd, and dot-directories are its convention.
+	meta := filepath.Join(state, ".registry.db-litestream", "generations", "abc", "wal")
+	if err := os.MkdirAll(meta, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(meta, "00000000.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Sidecars and empty placeholders are not databases either.
+	for _, p := range []string{top + "-wal", top + "-shm", filepath.Join(state, "empty.db")} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := reg.Upsert(registry.Route{Host: "home.kass.training", Backing: registry.BackingUnit, DBPath: state}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{top, inst1, inst2} {
+		if !slices.Contains(dbs, want) {
+			t.Fatalf("tree database %s missing: %v", want, dbs)
+		}
+	}
+	for _, unwanted := range []string{meta, top + "-wal", top + "-shm", filepath.Join(state, "empty.db")} {
+		if slices.Contains(dbs, unwanted) {
+			t.Fatalf("FleetDBs swept up %s: %v", unwanted, dbs)
+		}
+	}
+	for _, got := range dbs {
+		if strings.Contains(got, "-litestream") {
+			t.Fatalf("FleetDBs descended into a litestream meta directory: %s", got)
+		}
+	}
+}
+
+// The tree rule must not leak to exec routes: their DBPath is consumed
+// verbatim by the activator, so a directory there is a mistake, not a tree.
+func TestFleetDBsDoesNotWalkExecRouteDBPath(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "inner.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "exec.example.com", DBPath: state}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(dbs, filepath.Join(state, "inner.db")) {
+		t.Fatalf("an exec route's directory DBPath was walked: %v", dbs)
+	}
+}
+
+// Cutting a box over from a hand-maintained config to a generated one is the
+// moment a database can silently stop being replicated: the new list is
+// derived from the registry, and anything the registry does not know about
+// simply is not in it. Nobody would notice — replication of a dropped database
+// just stops, and the drill only checks what the config names.
+//
+// So the generator refuses to shrink the set unless told to.
+func TestCoverageShortfall(t *testing.T) {
+	existing := LitestreamConfig([]string{"/data/a.db", "/data/b.db", "/data/registry.db"}, "b", "p", "eu-west-1")
+
+	// A superset is fine — that is the ordinary case (console.db arriving).
+	if missing := CoverageShortfall(existing, []string{"/data/a.db", "/data/b.db", "/data/registry.db", "/data/console/console.db"}); len(missing) != 0 {
+		t.Fatalf("a superset was reported as a shortfall: %v", missing)
+	}
+	// Identical is fine.
+	if missing := CoverageShortfall(existing, []string{"/data/registry.db", "/data/b.db", "/data/a.db"}); len(missing) != 0 {
+		t.Fatalf("an identical set was reported as a shortfall: %v", missing)
+	}
+	// Dropping one is the thing to catch, and the caller must be told WHICH.
+	missing := CoverageShortfall(existing, []string{"/data/a.db", "/data/registry.db"})
+	if len(missing) != 1 || missing[0] != "/data/b.db" {
+		t.Fatalf("CoverageShortfall = %v, want [/data/b.db]", missing)
+	}
+	// No existing config (a fresh box) can never be a shortfall.
+	if missing := CoverageShortfall("", []string{"/data/a.db"}); len(missing) != 0 {
+		t.Fatalf("a fresh box reported a shortfall: %v", missing)
+	}
+}
+
+// Two databases with the same basename must not replicate to the same place.
+//
+// Every SQLite-backed tenant on the fleet names its database registry.db or
+// data.db; the box's own registry is /data/registry.db. Deriving the replica
+// URL from filepath.Base collapses all of them onto one S3 key, and two
+// litestream replicators writing one prefix interleave their WAL into a
+// replica that restores as neither database. Tree discovery makes the
+// collision the normal case rather than a curiosity: every tenant tree has a
+// registry.db in it.
+func TestReplicaURLsAreUniquePerPath(t *testing.T) {
+	cfg := LitestreamConfig([]string{
+		"/data/registry.db",
+		"/var/lib/carlos-app/home.kass.training/registry.db",
+		"/var/lib/carlos-app/other.example.com/registry.db",
+	}, "bucket-x", "fleet", "eu-west-1")
+
+	var urls []string
+	for _, line := range strings.Split(cfg, "\n") {
+		if u, ok := strings.CutPrefix(strings.TrimSpace(line), "- url: "); ok {
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) != 3 {
+		t.Fatalf("expected 3 replica urls, got %d:\n%s", len(urls), cfg)
+	}
+	seen := map[string]bool{}
+	for _, u := range urls {
+		if seen[u] {
+			t.Fatalf("two databases share the replica url %q — their WALs would interleave:\n%s", u, cfg)
+		}
+		seen[u] = true
+	}
+	// And the key should still be legible to whoever is doing the restore.
+	if !strings.Contains(cfg, "home.kass.training") {
+		t.Fatalf("replica keys lost the path that identifies them:\n%s", cfg)
+	}
+}

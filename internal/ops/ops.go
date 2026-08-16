@@ -96,6 +96,7 @@ func runLitestream(args []string) {
 	region := fs.String("region", "", "S3 region for the replica stanza")
 	out := fs.String("out", defaultConfigPath, "config file to write")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary to check the snapshot policy against (pinned release "+litestreamVersion+")")
+	allowShrink := fs.Bool("allow-shrink", false, "permit a config that replicates FEWER databases than the one it replaces")
 	_ = fs.Parse(args)
 
 	if *bucket == "" || *prefix == "" {
@@ -116,6 +117,23 @@ func runLitestream(args []string) {
 	}
 	if len(dbs) == 0 {
 		log.Fatalf("litestream: no non-empty *.db files under %s — wrong box?", dir)
+	}
+
+	// Never quietly replicate less than the file being replaced — see
+	// CoverageShortfall. This is what makes a cutover from a hand-maintained
+	// config to a generated one safe to do unattended.
+	if prior, err := os.ReadFile(*out); err == nil {
+		if missing := CoverageShortfall(string(prior), dbs); len(missing) > 0 && !*allowShrink {
+			log.Fatalf(`litestream: REFUSING to write %s — it would stop replicating %d database(s) that %s names today:
+  %s
+Nothing has been changed. Either make the registry describe them (a route with
+-db, or a unit tenant's state directory), or pass -allow-shrink if they really
+should no longer be replicated.`,
+				*out, len(missing), *out, strings.Join(missing, "\n  "))
+		} else if len(missing) > 0 {
+			fmt.Fprintf(os.Stderr, "litestream: -allow-shrink: dropping %d database(s) from replication:\n  %s\n",
+				len(missing), strings.Join(missing, "\n  "))
+		}
 	}
 
 	cfg := LitestreamConfig(dbs, *bucket, *prefix, *region)
