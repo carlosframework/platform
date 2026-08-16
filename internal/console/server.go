@@ -109,6 +109,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// healthSlug: the Running tab's health-filter links and the hidden
 	// carried-filter field both need a health word's URL form (listquery.go).
 	"healthSlug": healthSlug,
+	// logLines: the Logs tab's window folded into the terminal pane's lines
+	// (logsview.go). The padding is computed across the whole window, so it
+	// has to be one call over all the records, not one per row.
+	"logLines": logLines,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
