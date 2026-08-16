@@ -111,12 +111,19 @@ func runLitestream(args []string) {
 	if err != nil {
 		log.Fatalf("litestream: open registry %s: %v", rp, err)
 	}
-	dbs, err := FleetDBs(reg, dir)
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir)
 	if err != nil {
 		log.Fatalf("litestream: %v", err)
 	}
 	if len(dbs) == 0 {
 		log.Fatalf("litestream: no non-empty *.db files under %s — wrong box?", dir)
+	}
+	if len(skipped) > 0 {
+		// Named, never silent: these are files under the data dir that no route
+		// claims. Usually leftovers (a purge backup, a restore scratch); if one
+		// is a database someone still wants, the fix is a route that says so.
+		fmt.Fprintf(os.Stderr, "litestream: %d file(s) under %s are claimed by no route and will NOT be replicated:\n  %s\n",
+			len(skipped), dir, strings.Join(skipped, "\n  "))
 	}
 
 	// Never quietly replicate less than the file being replaced — see

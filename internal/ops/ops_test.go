@@ -706,3 +706,51 @@ func TestReplicaURLsAreUniquePerPath(t *testing.T) {
 		t.Fatalf("replica keys lost the path that identifies them:\n%s", cfg)
 	}
 }
+
+// The dataDir glob takes every *.db it finds, which means the box-wide
+// replicator will happily stream anything that lands there — including things
+// that are not tenant databases at all. The flagship has a 410M
+// seapointish-purge-backup.db sitting in /data: a leftover from a purge, owned
+// by root, matching the glob exactly. Today it is not replicated only because
+// that box's config is hand-written; the moment the generator takes over it
+// would join the replication set and start costing storage forever.
+//
+// So the glob proposes and the REGISTRY disposes: a file under dataDir is
+// replicated when some route claims it (or it is the box's own registry or
+// console). Anything else is skipped and NAMED — never silently, because a
+// skipped database that someone did want is exactly the failure this whole
+// area keeps producing.
+func TestFleetDBsSkipsUnclaimedFilesAndSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := filepath.Join(dir, "app.example.com.db")
+	stray := filepath.Join(dir, "seapointish-purge-backup.db")
+	for _, p := range []string{claimed, stray} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{Host: "app.example.com", DBPath: claimed}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, claimed) {
+		t.Fatalf("a route's own database was skipped: %v", dbs)
+	}
+	if !slices.Contains(dbs, filepath.Join(dir, "registry.db")) {
+		t.Fatalf("the box registry was skipped: %v", dbs)
+	}
+	if slices.Contains(dbs, stray) {
+		t.Fatalf("an unclaimed file joined the replication set: %v", dbs)
+	}
+	if !slices.Contains(skipped, stray) {
+		t.Fatalf("the unclaimed file was dropped SILENTLY — skipped = %v", skipped)
+	}
+}
