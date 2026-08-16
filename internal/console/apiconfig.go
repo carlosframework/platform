@@ -232,11 +232,13 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 		"environments": envs,
 		"vars":         vars,
 	}
-	// exec_delivery is APP-LEVEL: it lives in the default bundle alone and
-	// LoadMerged never carries it out of a named one (Manifest.ExecDelivery's
-	// doc comment has the "config-that-lies" rationale). Reporting it while
-	// answering for a named bundle would suggest it could be set there.
-	if envName == "" && m.ExecDelivery != "" {
+	// exec_delivery is emitted for whichever bundle was asked for: since
+	// issue #195 it can be set in a named one, where it means "the TCP-addr
+	// exec routes bound to this environment get files". Omitted when the
+	// bundle is silent on it, rather than reported as the value it
+	// INHERITS — the answer describes this bundle, and an inherited value
+	// would read as a statement the bundle does not make.
+	if m.ExecDelivery != "" {
 		out["exec_delivery"] = m.ExecDelivery
 	}
 	// Public material by design — it only encrypts. Serving it is what makes
@@ -368,22 +370,44 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	// a harmless no-op into an error. Same division appconfig.applyAt makes.
 	execDelivery := ""
 	if req.ExecDelivery != nil {
+		// The wire's clearing word is the SCOPE's own, and the two are not
+		// interchangeable (issue #195): clearing the default bundle's flag
+		// stops delivery, while clearing a named bundle's hands the
+		// question back to the default. Accepting "off" for a named bundle
+		// would let a caller ask to stop delivery and get the opposite
+		// whenever the app default is on. Both refusals are worded here,
+		// once, so the CLI and any other client read the same sentence
+		// rather than a paraphrase of it.
 		switch *req.ExecDelivery {
 		case appconfig.ExecDeliveryFile:
 			execDelivery = appconfig.ExecDeliveryFile
 		case "off":
+			if envName != "" {
+				jsonError(w, http.StatusBadRequest,
+					"exec_delivery \"off\" is app-level — in a named environment, clearing the flag means \"inherit\" "+
+						"(routes bound to it fall back to the app's default bundle), which is not the same as turning "+
+						"delivery off. Send \"inherit\" for this bundle, or send \"off\" with no environment to turn "+
+						"the app's default off.")
+				return
+			}
 			// The wire's "off" is appconfig's "" — the vocabulary changes at
 			// this boundary and nowhere else.
 			execDelivery = ""
+		case "inherit":
+			if envName == "" {
+				jsonError(w, http.StatusBadRequest,
+					"exec_delivery \"inherit\" needs an environment — the default bundle has nothing above it to "+
+						"inherit from. Send \"off\" to clear it.")
+				return
+			}
+			execDelivery = ""
 		default:
+			want := `"off"`
+			if envName != "" {
+				want = `"inherit"`
+			}
 			jsonError(w, http.StatusBadRequest,
-				fmt.Sprintf("invalid exec_delivery %q — want %q or \"off\"", *req.ExecDelivery, appconfig.ExecDeliveryFile))
-			return
-		}
-		if envName != "" {
-			jsonError(w, http.StatusBadRequest,
-				"exec_delivery is app-level only — it lives in the default bundle (config.json) alone, "+
-					"never in a named environment, so send it without an environment")
+				fmt.Sprintf("invalid exec_delivery %q — want %q or %s", *req.ExecDelivery, appconfig.ExecDeliveryFile, want))
 			return
 		}
 	}
@@ -425,20 +449,20 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		s.bumpSerial(ctx)
 	}
 	if req.ExecDelivery != nil {
-		// A SECOND CAS write, and deliberately not folded into the one above:
-		// SetExecDelivery is app-level and has no environment-scoped variant
-		// at all (store.go). The two cannot be one transaction, so the audit
-		// row for the set/unset half is written above, before this runs — if
-		// this fails, the trail still says truthfully what landed.
-		if err := appconfig.SetExecDelivery(ctx, s.cfg.Releases, acct.Sqid, app, execDelivery); err != nil {
-			s.configStoreError(w, fmt.Sprintf("api config exec-delivery %s/%s", acct.Sqid, app), err)
+		// A SECOND CAS write, and deliberately not folded into the one
+		// above: it writes one FIELD of the bundle through a different
+		// setter, where the block above writes vars. The two cannot be one
+		// transaction, so the audit row for the set/unset half is written
+		// above, before this runs — if this fails, the trail still says
+		// truthfully what landed.
+		if err := appconfig.SetExecDeliveryAt(ctx, s.cfg.Releases, acct.Sqid, app, envName, execDelivery); err != nil {
+			s.configStoreError(w, fmt.Sprintf("api config exec-delivery %s/%s (%s)", acct.Sqid, app, bundle), err)
 			return
 		}
-		label := "off"
-		if execDelivery != "" {
-			label = execDelivery
-		}
-		s.audit(acct, app, addr, "exec-delivery", "exec-delivery "+label+" (cli)")
+		// The caller's own word, not one reconstructed from the stored
+		// value: "off" and "inherit" both store "", and a trail that
+		// recorded them identically would lose which scope was acted on.
+		s.audit(acct, app, addr, "exec-delivery", "exec-delivery "+*req.ExecDelivery+" ("+bundle+") (cli)")
 		s.bumpSerial(ctx)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"result": "ok", "removed": removed})
