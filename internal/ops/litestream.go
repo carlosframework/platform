@@ -158,6 +158,34 @@ func ParseLitestreamDBs(cfg string) []string {
 	return dbs
 }
 
+// CoverageShortfall names every database the EXISTING config replicates that
+// the proposed set does not — the databases a write would stop replicating.
+//
+// This is the guard for the one genuinely dangerous moment in this verb's
+// life: cutting a box over from a hand-maintained config to a generated one.
+// The generated list comes from the registry, so anything the registry does
+// not know about is simply absent from it — and nothing downstream would say
+// so. Replication of the dropped database stops, and the drill keeps passing
+// because the drill only checks what the config names. The failure is
+// invisible in both directions at once.
+//
+// Growing the set is always fine and needs no ceremony; shrinking it is a
+// decision someone has to make on purpose.
+func CoverageShortfall(existingConfig string, proposed []string) []string {
+	have := map[string]bool{}
+	for _, p := range proposed {
+		have[filepath.Clean(p)] = true
+	}
+	var missing []string
+	for _, p := range ParseLitestreamDBs(existingConfig) {
+		if !have[filepath.Clean(p)] {
+			missing = append(missing, p)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
 // FleetDBs lists the non-empty *.db files this box-wide replicator owns:
 // everything found by globbing dataDir (the agent's own exec-child
 // databases, plus the registry itself), PLUS — separately, not via the glob
@@ -190,6 +218,69 @@ func ParseLitestreamDBs(cfg string) []string {
 // carried verbatim.) That exclusion never applies to BackingUnit routes —
 // their replication has no other owner at all, so they are added here
 // rather than filtered.
+// treeDBWalkDepth bounds the descent. It is a loop guard, not a policy: os.Stat
+// follows symlinks (which it must — systemd's StateDirectory is a symlink into
+// /var/lib/private), and a symlink pointing at an ancestor would otherwise
+// recurse forever. No real tenant layout is anywhere near this deep.
+const treeDBWalkDepth = 8
+
+// treeDBs lists the *.db files beneath root.
+//
+// It exists because a unit tenant's "database" is sometimes a TREE. kass on
+// the flagship keeps registry.db plus an instances/ directory that grows as the
+// tenant creates instances; a single -db path cannot say that, which is why
+// that box's config was still hand-maintained — and why it had silently
+// drifted, missing an instance database created after the list was written.
+//
+// Two things are deliberately skipped:
+//
+//   - dot-prefixed directories, which is where litestream keeps its own shadow
+//     WAL (".<db>-litestream"). Replicating a replicator's bookkeeping would be
+//     absurd, and worse, some of those files are named *.db.
+//   - anything that is not a non-empty *.db. Sidecars (-wal, -shm) travel with
+//     their database and are not replicated separately; an empty file is a
+//     placeholder, not a database.
+//
+// Discovery requires the .db convention, unlike a single-file DBPath which is
+// taken verbatim: when the operator names one file we believe them, but when
+// we go looking we only claim what we can recognise.
+func treeDBs(root string) []string {
+	var out []string
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if depth > treeDBWalkDepth {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return // unreadable subtree: nothing to claim, and not this pass's business to fail
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			p := filepath.Join(dir, name)
+			// Stat, not e.Info(): entries may be symlinks and the target is
+			// what matters.
+			fi, err := os.Stat(p)
+			if err != nil {
+				continue
+			}
+			if fi.IsDir() {
+				walk(p, depth+1)
+				continue
+			}
+			if !strings.HasSuffix(name, ".db") || fi.Size() == 0 {
+				continue
+			}
+			out = append(out, p)
+		}
+	}
+	walk(root, 0)
+	return out
+}
+
 // consoleDBPath resolves where this box's console keeps its database:
 // CONSOLE_DB when set (the same env var cmd/console reads, so a relocated
 // console cannot silently drop out of replication), else the production
@@ -231,8 +322,13 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 		return nil, err
 	}
 	// Unit-tenant DBPaths are added on top of the glob: they typically live
-	// entirely outside dataDir, at their StateDirectory path.
+	// entirely outside dataDir, at their StateDirectory path. A DBPath naming
+	// a DIRECTORY is a tree — see treeDBs.
 	for p := range unitPaths {
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			matches = append(matches, treeDBs(p)...)
+			continue
+		}
 		matches = append(matches, p)
 	}
 	// And the console's own database, for the same reason in miniature: it
