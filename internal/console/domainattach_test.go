@@ -632,6 +632,25 @@ func TestAttachPlatformSpaceRefused(t *testing.T) {
 	}
 }
 
+// TestAttachRefusesReservedSidecarSuffix: the attach door must refuse a
+// custom domain under provision.SidecarSuffix — never a panic, the family's
+// ordinary 422 (the same status HostDenied's platform-space refusal above
+// uses), and no claim left behind either. Defence in depth behind Task 3's
+// structural refusal to SERVE a Kind=="sidecar" row: this stops the OTHER
+// direction, a member attaching an unrelated app under a reserved name.
+func TestAttachRefusesReservedSidecarSuffix(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+
+	host := "bot.eleven.bdm" + provision.SidecarSuffix
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 422 {
+		t.Fatalf("attach %q: refusal = %+v, want 422", host, ref)
+	}
+	claimAbsent(t, fx, host)
+}
+
 func TestDetachFirstRouteDeletesRecordThenClaim(t *testing.T) {
 	fx, acct := attachFixture(t)
 	shipVersion(t, fx, "story", "v1")

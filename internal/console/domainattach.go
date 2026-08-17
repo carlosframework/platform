@@ -93,6 +93,16 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"that hostname is platform-managed"}
 	}
+	// The reserved sidecar suffix, refused at the same policy stage and with
+	// the same status as the two checks above: this door must never mint a
+	// claim (let alone a route record) under a name provision.SidecarSuffix
+	// reserves. Defence in depth behind Task 3's structural refusal to SERVE
+	// a Kind=="sidecar" row (edge.go's Reload) — this closes the other
+	// direction, a member attaching an unrelated app's domain under it.
+	if strings.HasSuffix(host, provision.SidecarSuffix) {
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+			"that hostname is reserved for sidecar processes"}
+	}
 	route, selfChannel, err := s.readyRouteHost(acct.Sqid, app, host)
 	if err != nil {
 		log.Printf("console: attach %s: registry: %v", host, err)

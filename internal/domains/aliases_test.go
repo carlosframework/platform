@@ -472,3 +472,93 @@ func TestReconcileWildcardEmptyRouteClaim(t *testing.T) {
 		t.Fatalf("want *.story.example -> story.example, got %+v", aliases)
 	}
 }
+
+// --- Task 4: the reserved sidecar suffix, enforced at the alias door -----
+//
+// Task 3 already refuses to SERVE a Kind=="sidecar" row (edge.go's Reload).
+// ReconcileAliases must never mint a route_aliases row that names a
+// reserved-suffix host on EITHER end: as the primary (Host), which would
+// keep an unroutable sidecar name "alive" as somebody's alias target, and —
+// the direction the Task 3 review caught, and the one most likely to be
+// missed — as the alias's OWN name (Alias), which would insert a sidecar
+// hostname into the edge's routing map serving an ORDINARY route's upstream,
+// making Allowed() return true for it (an ACME order on a sidecar hostname).
+
+// TestReconcileAliasesRefusesReservedSuffixPrimary: the claim's Route names
+// a host under the reserved suffix. Even though such a route can exist in
+// the registry (a real provisioned sidecar's own row, Kind=="sidecar"),
+// ReconcileAliases must never let anything alias it.
+func TestReconcileAliasesRefusesReservedSuffixPrimary(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t, registry.Route{
+		Host: "bot.eleven.bdm.sidecar.internal", App: "eleven", Account: "bdm", Kind: "sidecar", Status: "ready",
+	})
+	putClaim(t, s, Claim{
+		Host: "tickets.example.com", Account: "bdm", App: "eleven", Route: "bot.eleven.bdm.sidecar.internal",
+	})
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliases) != 0 {
+		t.Fatalf("got %d aliases, want 0 (a reserved-suffix primary must never be aliased): %+v", len(aliases), aliases)
+	}
+}
+
+// TestReconcileAliasesRefusesReservedSuffixAliasName is the end the brief's
+// wording alone would miss: the PRIMARY is an ordinary route, but the
+// ALIAS's own name is under the reserved suffix. Nothing about tenancy or
+// route existence would refuse this — only a check on the alias name
+// itself does, and this is the exact row the Task 3 review named: inserted
+// into edge's routing map, it would serve the primary's upstream under a
+// sidecar hostname and make Allowed() true for it.
+func TestReconcileAliasesRefusesReservedSuffixAliasName(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t, registry.Route{
+		Host: "canary/live", App: "kass", Account: "bab", Kind: "instance", Status: "ready",
+	})
+	putClaim(t, s, Claim{
+		Host: "bot.eleven.bdm.sidecar.internal", Account: "bab", App: "kass", Route: "canary/live",
+	})
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliases) != 0 {
+		t.Fatalf("got %d aliases, want 0 (an alias name under the reserved suffix must never be minted): %+v", len(aliases), aliases)
+	}
+}
+
+// TestReconcileAliasesRefusesReservedSuffixCatchall: the same alias-name-end
+// danger, through the OTHER route_aliases writer (the catch-all "*.<host>"
+// derivation off a Wildcard+Catchall claim) — a second call site, so it
+// needs its own guard, not just the plain-alias one above.
+func TestReconcileAliasesRefusesReservedSuffixCatchall(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "app.bab.oncarlos.com", "bab", "app")
+	putClaim(t, s, Claim{
+		Host: "sub.eleven.bdm.sidecar.internal", Account: "bab", App: "app",
+		Route: "app.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
+		Wildcard: true, Catchall: true,
+	})
+	if err := ReconcileAliases(ctx, s, reg, aliasNow()); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range aliases {
+		if strings.HasPrefix(a.Alias, "*.") {
+			t.Fatalf("a catch-all alias under the reserved suffix must never be minted: %+v", a)
+		}
+	}
+}
