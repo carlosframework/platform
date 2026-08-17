@@ -164,6 +164,14 @@ type Backend interface {
 	// pure outbound client with no socket, so there's nothing to health-check —
 	// its own connect/backoff loop recovers from a slow start.
 	StartSidecar(ctx context.Context, rt registry.Route) (Proc, error)
+	// StartWorker spawns a child that binds NOTHING: no socket, no port. No
+	// health probe is possible or wanted — readiness is the caller's settle
+	// window, or the child's own call over the agent socket. rt.Args (a JSON
+	// argv array) names what to run; empty or unparseable is refused rather
+	// than exec'd bare. env is merged over the route's own env layers and
+	// wins conflicts — it carries the per-wake sidecar token, which the
+	// tenant's own env file must never be able to override.
+	StartWorker(ctx context.Context, rt registry.Route, env map[string]string) (Proc, string, error)
 }
 
 // DueStore persists the due-time index (Eleven's actDueStore) — the registry

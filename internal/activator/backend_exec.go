@@ -772,6 +772,53 @@ func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, 
 	return p, nil
 }
 
+// StartWorker execs the host's live symlink with the route's declared argv
+// (rt.Args, a JSON array — a sidecar's `["sidecar","run"]` today, any argv a
+// future worker kind declares tomorrow) under the instance's own env layers,
+// CARLOS_*-clean like every other child this backend spawns. Like
+// StartSidecar, deliberately NO health wait: a worker binds nothing by
+// definition — no socket, no port — so there is nothing waitHealthyCtx could
+// ever dial. Unlike StartSidecar, the caller supplies extra env (the
+// per-wake sidecar token) that must WIN over the tenant's own <host>.env —
+// applied last, after instanceEnv's own merge, for exactly that reason.
+func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra map[string]string) (Proc, string, error) {
+	var argv []string
+	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
+		return nil, "", fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
+	}
+	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
+		return nil, "", err
+	}
+	// Read immediately before the spawn, same reasoning as Start: the
+	// version this call returns must name the build actually exec'd.
+	spawnVer, _ := b.LiveVersion(rt.Host)
+
+	fileEnv, err := b.instanceEnv(rt.Host)
+	if err != nil {
+		return nil, "", err
+	}
+	for k, v := range extra {
+		fileEnv = withVar(fileEnv, k, v)
+	}
+
+	cmd, err := b.Cgroups.Start(rt.Host, func() *exec.Cmd {
+		cmd := exec.Command(b.liveLink(rt.Host), argv...)
+		cmd.Env = childEnv(fileEnv)
+		b.teeStd(cmd, rt)
+		return cmd
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	p := &childProc{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		p.err = cmd.Wait()
+		b.Cgroups.CleanupHost(rt.Host)
+		close(p.done)
+	}()
+	return p, spawnVer, nil
+}
+
 // socketClient returns an HTTP client that dials an instance's unix socket
 // (request URLs use the placeholder host http://carlos).
 func socketClient(socket string) *http.Client {

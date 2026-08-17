@@ -170,6 +170,14 @@ type fakeBackend struct {
 	sidecarErr    error
 	sidecarStarts int
 	sidecars      []*fakeProc
+	// Worker spawn (StartWorker) — mirrors the sidecar fields above for the
+	// same reason: workerStaged... no, a worker has no HasSidecar-style probe
+	// (Task 6's territory); workerErr injects spawn failures, workerEnvs
+	// records what env each call was handed so a caller-side test can assert
+	// the per-wake token actually reached the backend.
+	workerErr  error
+	workers    []*fakeProc
+	workerEnvs []map[string]string
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -286,6 +294,19 @@ func (b *fakeBackend) setSidecarErr(err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sidecarErr = err
+}
+
+func (b *fakeBackend) StartWorker(_ context.Context, _ registry.Route, env map[string]string) (Proc, string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.order = append(b.order, "start:worker")
+	b.workerEnvs = append(b.workerEnvs, env)
+	if b.workerErr != nil {
+		return nil, "", b.workerErr
+	}
+	p := &fakeProc{label: "worker", rec: b}
+	b.workers = append(b.workers, p)
+	return p, "", nil
 }
 
 func (b *fakeBackend) setDue(v int64) {
@@ -2329,6 +2350,88 @@ func TestExecBackendHasSidecar(t *testing.T) {
 	}
 	if !b.HasSidecar(testRoute("bots.example.com")) {
 		t.Fatal("HasSidecar false with the sidecar env file staged")
+	}
+}
+
+// StartWorker spawns a child that binds nothing — no socket, no port — so it
+// must return the moment the exec succeeds, never waiting on waitHealthyCtx
+// (which would dial unix://"" every 150ms for the full spawnHealthTimeout,
+// 30s by default in this test, and still fail). The assertion is on elapsed
+// wall time against a child that sleeps well past any reasonable spawn
+// latency, specifically so a regression that reintroduces a health wait
+// fails this test instead of merely running slow.
+func TestExecBackendStartWorkerSpawnsWithoutAnyHealthProbe(t *testing.T) {
+	b := testExecBackend(t)
+	host := "bot.x.internal"
+	stageSeedScript(t, b, host, "v1", "sleep 30\n")
+
+	rt := registry.Route{Host: host, Kind: "sidecar", Args: `["sidecar","run"]`,
+		DBPath: filepath.Join(b.DataDir, "bot.db")}
+
+	start := time.Now()
+	p, _, err := b.StartWorker(context.Background(), rt, map[string]string{"CARLOS_SIDECAR_NAME": "bot"})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer p.Stop(context.Background())
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("StartWorker took %v — it waited for a health probe that can never answer", d)
+	}
+	if p.Exited() {
+		t.Fatal("worker exited immediately")
+	}
+}
+
+// A route with no runnable argv has nothing to exec — refusing beats
+// spawning the bare binary with no arguments (which for most binaries is
+// either a no-op forever or an immediate usage-error crash loop).
+func TestExecBackendStartWorkerRefusesEmptyArgs(t *testing.T) {
+	b := testExecBackend(t)
+	if _, _, err := b.StartWorker(context.Background(), registry.Route{Host: "b.x.internal", Kind: "sidecar"}, nil); err == nil {
+		t.Fatal("a worker with no argv has nothing to run — refuse rather than exec the bare binary")
+	}
+}
+
+// Malformed (not valid JSON) argv is refused exactly like empty argv, not
+// silently coerced into "run nothing" or "run the bare binary".
+func TestExecBackendStartWorkerRefusesMalformedArgs(t *testing.T) {
+	b := testExecBackend(t)
+	if _, _, err := b.StartWorker(context.Background(), registry.Route{Host: "b.x.internal", Kind: "sidecar", Args: "not json"}, nil); err == nil {
+		t.Fatal("malformed args was silently accepted")
+	}
+}
+
+// The env argument is merged OVER the route's own env layers and wins every
+// conflict: it carries the per-wake sidecar token, which a tenant's own env
+// file must never be able to override.
+func TestExecBackendStartWorkerEnvWinsOverTenantFile(t *testing.T) {
+	b := testExecBackend(t)
+	host := "worker-env.x.internal"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	ownEnv := "CARLOS_SIDECAR_TOKEN=tenant-forged\nSHARED=instance\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".env"), []byte(ownEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{Host: host, Kind: "sidecar", Args: `["sidecar","run"]`}
+	p, _, err := b.StartWorker(context.Background(), rt, map[string]string{"CARLOS_SIDECAR_TOKEN": "agent-issued"})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer p.Stop(context.Background())
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_SIDECAR_TOKEN"]; got != "agent-issued" {
+		t.Fatalf("CARLOS_SIDECAR_TOKEN = %q, want %q — the agent-issued token must win over the tenant's own env file", got, "agent-issued")
+	}
+	if got := child["SHARED"]; got != "instance" {
+		t.Fatalf("SHARED = %q, want %q — the route's own env layers must still flow through", got, "instance")
 	}
 }
 
