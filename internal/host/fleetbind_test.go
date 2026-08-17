@@ -591,3 +591,43 @@ func TestFleetBindingHookTakesOverFromAnotherBox(t *testing.T) {
 		t.Fatalf("Box = %q, want new-box (OnWake's hook must take over)", got.Box)
 	}
 }
+
+// TestSidecarBindingIsNeverPublished: a fleet binding says "this box serves
+// this host". Nothing routes to a sidecar, so publishing one would be a lie
+// the platform-side reconciler then acts on — ReconcileFleetBindings stamps
+// SetFleetBox from it, and a fleet-placed route is exactly what the edge's
+// fleet dispatch arm binds. The filter therefore lives in the publisher's own
+// host selection, not in the reconciler that reads it back.
+func TestSidecarBindingIsNeverPublished(t *testing.T) {
+	got := residentBindingHosts([]registry.Route{
+		{Host: "app.example.com", Kind: "instance", Socket: "/run/carlos/a.sock"},
+		{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", Region: "fleet/eleven"},
+	})
+	if len(got) != 1 || got[0] != "app.example.com" {
+		t.Fatalf("published %v — a sidecar must never be advertised as served by a box", got)
+	}
+}
+
+// The end-to-end shape of the same refusal: the startup pass over a registry
+// holding both kinds must write a binding object for the instance and none
+// at all for the sidecar.
+func TestPublishResidentFleetBindingsSkipsSidecars(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := testRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "app.example.com", Kind: "instance"}); err != nil {
+		t.Fatalf("upsert instance: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", Region: "fleet/eleven"}); err != nil {
+		t.Fatalf("upsert sidecar: %v", err)
+	}
+
+	publishResidentFleetBindings(s, "eleven", "box1", reg)
+
+	if _, _, err := s.Get(ctx, fleetBindingKey("eleven", "app.example.com")); err != nil {
+		t.Fatalf("instance binding missing: %v", err)
+	}
+	if _, _, err := s.Get(ctx, fleetBindingKey("eleven", "bot.eleven.bdm.sidecar.internal")); err == nil {
+		t.Fatalf("a sidecar binding was published — a box must never advertise a sidecar as served")
+	}
+}

@@ -311,6 +311,23 @@ func (e *Edge) Reload() error {
 	// retires activator children for hosts absent from `managed`.
 	probeSpecs := make(map[string]probeSpec)
 	for _, t := range routes {
+		// A sidecar is a member that serves nothing: it binds no socket, and
+		// nothing — inside the box or outside it — may ever dial it. Refused
+		// here on KIND, as the first act of the loop and ahead of every other
+		// check, rather than left to fall through the dispatch switch for want
+		// of a Socket/Addr/Tunnel.
+		//
+		// That omission is not a guarantee. The fleet arm below binds on
+		// placement alone (`isFleetPlaced && e.tunnels != nil`, no kind, no
+		// backend column), and a provisioned Eleven sidecar IS fleet-placed
+		// (region "fleet/<name>") — so the row this feature creates reaches a
+		// working internet-facing proxy by shape. This refusal is the
+		// structural guarantee that survives a future arm, column or
+		// placement finding the row: no map entry, so no proxy; and no map
+		// entry means Allowed says no, so no ACME issuance either.
+		if t.Kind == "sidecar" {
+			continue
+		}
 		// Only serve ready routes: a 'creating'/'failed' entry has no working
 		// backend, so proxying it would just stall → 502 — AND, since Allowed
 		// is the autocert HostPolicy, serving it would burn an ACME issuance

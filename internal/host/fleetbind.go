@@ -289,8 +289,8 @@ func fleetBindingHook(store release.Store, fleet, box string) func(host string) 
 //   - an agent restart discards activator.Service's in-memory entries, but
 //     an already-running exec child (or a unit-backed tenant) keeps serving
 //     — its host would otherwise have no fresh binding until its NEXT idle
-//     wake, which may be a long time coming, or never for an always-awake
-//     sidecar host;
+//     wake, which may be a long time coming, or never for a host that is
+//     always awake;
 //   - a route that isn't activator-managed at all (Hibernate unset, or a
 //     unit-backed Backing) never goes through activator.wake in the first
 //     place, so it would never get a binding published any other way.
@@ -307,10 +307,32 @@ func publishResidentFleetBindings(store release.Store, fleet, box string, reg *r
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	now := time.Now().UnixMilli()
-	for _, rt := range routes {
-		b := FleetBinding{Host: rt.Host, Fleet: fleet, Box: box, BoundAt: now}
+	for _, host := range residentBindingHosts(routes) {
+		b := FleetBinding{Host: host, Fleet: fleet, Box: box, BoundAt: now}
 		if err := WriteFleetBinding(ctx, store, b, false); err != nil {
-			log.Printf("agent: fleet binding for %s: %v", rt.Host, err)
+			log.Printf("agent: fleet binding for %s: %v", host, err)
 		}
 	}
+}
+
+// residentBindingHosts is the set of hosts this box advertises as served —
+// the pure host-selection half of publishResidentFleetBindings, split out so
+// the refusal below is directly testable.
+//
+// Sidecar routes (Kind "sidecar") are excluded. Nothing routes to a sidecar,
+// so a binding claiming a box serves it is a lie the platform side then acts
+// on: ReconcileFleetBindings stamps SetFleetBox from it, and a fleet-placed
+// route is exactly what the edge's fleet dispatch arm turns into a live
+// internet-facing proxy. Filtered at the publisher rather than at the
+// reconciler because this is the only place that decides what a box CLAIMS —
+// the claim is what must never exist.
+func residentBindingHosts(routes []registry.Route) []string {
+	var out []string
+	for _, rt := range routes {
+		if rt.Host == "" || rt.Kind == "sidecar" {
+			continue
+		}
+		out = append(out, rt.Host)
+	}
+	return out
 }
