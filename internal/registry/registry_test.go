@@ -2467,3 +2467,59 @@ func TestRouteWrittenBeforeArgsStillParses(t *testing.T) {
 		t.Fatalf("row = %+v, want zero values for a pre-existing row", got)
 	}
 }
+
+// TestUpsertAppliesNewArgsAndLimits (fix round 1, 2026-08-17): a re-Upsert
+// carrying a NEW non-empty args/idle/max_run over an existing row must land
+// the new values — the sidecar reconcile pass re-Upserts on every pass when
+// the app's manifest changes, and omission from the ON CONFLICT clause
+// would silently ignore even a genuine new value, not merely preserve an
+// old one.
+func TestUpsertAppliesNewArgsAndLimits(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{
+		Host: "bot.y.internal", Kind: "sidecar",
+		Args: `["sidecar","run"]`, IdleSeconds: 300, MaxRunSeconds: 3600,
+	}); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	if err := r.Upsert(Route{
+		Host: "bot.y.internal", Kind: "sidecar",
+		Args: `["sidecar","run","-v"]`, IdleSeconds: 60, MaxRunSeconds: 120,
+	}); err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+	got, err := r.Get("bot.y.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != `["sidecar","run","-v"]` || got.IdleSeconds != 60 || got.MaxRunSeconds != 120 {
+		t.Fatalf("row = %+v, want the second Upsert's new args/limits to have landed", got)
+	}
+}
+
+// TestUpsertPreservesArgsAndLimitsWhenCallerKnowsNothingOfThem (fix round 1,
+// 2026-08-17): a re-Upsert carrying EMPTY args and ZERO ceilings — the
+// `carlos add` shape, which knows nothing about sidecars — over a row that
+// already has them must PRESERVE the existing values, not blank them. Same
+// preserve-if-empty precedent as `seed` in the same ON CONFLICT clause.
+func TestUpsertPreservesArgsAndLimitsWhenCallerKnowsNothingOfThem(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{
+		Host: "bot.z.internal", Kind: "sidecar",
+		Args: `["sidecar","run"]`, IdleSeconds: 300, MaxRunSeconds: 3600,
+	}); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	// The carlos-add shape: a full-row Upsert that names none of these
+	// three columns at all.
+	if err := r.Upsert(Route{Host: "bot.z.internal", Kind: "sidecar"}); err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+	got, err := r.Get("bot.z.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != `["sidecar","run"]` || got.IdleSeconds != 300 || got.MaxRunSeconds != 3600 {
+		t.Fatalf("row = %+v, want the original args/limits preserved, not blanked", got)
+	}
+}
