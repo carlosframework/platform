@@ -330,6 +330,11 @@ type actEntry struct {
 	// run that lasted sidecarHealthyRun.
 	workerBackoff time.Duration
 	workerRetryAt time.Time
+	// workerRespawning is set while convergeWorkerLocked's goroutine owns this
+	// entry's child: the sweeper skips the entry entirely so the moment
+	// between the old child's stop and the new one's spawn — when the proc
+	// reads as Exited — is not mistaken for a crash.
+	workerRespawning bool
 }
 
 // Sidecar restart pacing — Restart=always semantics without a supervisor: the
@@ -1173,6 +1178,77 @@ func (a *Service) restartWorkerLocked(e *actEntry, now time.Time) {
 	e.lastActive = now
 }
 
+// convergeWorkerLocked replaces an always-on worker's child with one exec'd
+// from the build live/<host> now points at, on the SAME entry — the caller
+// holds a.mu and has already established the drift persisted past
+// ConvergeGrace and that the per-sweep budget allows it.
+//
+// Stop THEN spawn, and both off the lock, on their own goroutine: the old
+// child's SIGTERM drain is bounded but not instant, and nothing may hold a.mu
+// across it — every request wake on the box queues behind that lock. Stopping
+// first (rather than spawning first and stopping after) is deliberate: a
+// sidecar is an outbound worker, so two live incarnations would double its
+// work — a bot posting twice — where a brief gap costs only latency.
+//
+// e.workerRespawning is the interlock. While it is set the sweeper skips the
+// entry entirely, so the mid-respawn moment when the old proc reads as Exited
+// is not mistaken for a crash (which would spawn a SECOND child). If the
+// entry is stopped or replaced while the respawn is in flight, the new child
+// is stopped instead of installed — a stop always wins.
+//
+// A failed spawn deliberately leaves the dead child in place: the next sweep
+// sees Exited and the crash-restart path takes over, with its backoff. The
+// convergence attempt degrades into supervision rather than into a hole.
+func (a *Service) convergeWorkerLocked(e *actEntry) {
+	e.workerRespawning = true
+	old, rt, host := e.proc, e.route, e.host
+	go func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
+		if err := old.Stop(stopCtx); err != nil {
+			log.Printf("activator: worker %s converge: stopping the old child: %v", host, err)
+		}
+		cancel()
+
+		var (
+			proc     Proc
+			spawnVer string
+		)
+		tok, err := newWorkerToken()
+		if err == nil {
+			proc, spawnVer, err = a.backend.StartWorker(context.Background(), rt, workerEnv(a.agentSocket(), host, tok))
+		}
+
+		a.mu.Lock()
+		e.workerRespawning = false
+		live := a.entries[host] == e && e.state == actAwake
+		if err != nil {
+			a.mu.Unlock()
+			log.Printf("activator: WORKER %s failed to respawn onto the new build: %v (the sweep's crash restart takes it from here)", host, err)
+			emitEvent(a.Logs, rt, "error", "sidecar could not restart onto the new build — retrying")
+			return
+		}
+		if !live {
+			// Stopped or replaced under us — a stop always wins. Shed the
+			// child we just made rather than installing it over the top.
+			a.mu.Unlock()
+			log.Printf("activator: worker %s stopped mid-converge — discarding the respawned child", host)
+			shedCtx, shedCancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
+			_ = proc.Stop(shedCtx)
+			shedCancel()
+			return
+		}
+		e.proc = proc
+		e.workerToken = tok
+		e.spawnVersion = spawnVer
+		e.staleSince = time.Time{} // fresh exec: it cannot be stale yet
+		e.spawnedAt = a.now()
+		e.lastActive = a.now()
+		a.mu.Unlock()
+		log.Printf("activator: worker %s respawned onto %s", host, spawnVer)
+		emitEvent(a.Logs, rt, "info", "sidecar restarted onto a new build")
+	}()
+}
+
 // NoteWorkerContact stamps last-activity from an agent-socket call. It is a
 // worker's only sign of life: nothing routes to a sidecar, so no request will
 // ever stamp one, and without contact the idle clock runs to its window and
@@ -1218,18 +1294,31 @@ func (a *Service) SetWorkerNextDue(host string, at int64) error {
 	return a.due.SetNextDue(host, at)
 }
 
-// SleepWorker stops an awake worker now — the /v1/idle call, "I have nothing
-// to do". It is a stop REQUESTED immediately rather than an idle timestamp
-// nudged backwards, so the ordinary stop path (park the DB, release the lease)
-// does the work. Anything other than an awake worker is a no-op: this must
-// never start something, and never touch an instance.
+// SleepWorker stops an awake HIBERNATING worker now — the /v1/idle call, "I
+// have nothing to do". It is a stop REQUESTED immediately rather than an idle
+// timestamp nudged backwards, so the ordinary stop path (park the DB, release
+// the lease) does the work. Anything other than an awake worker is a no-op:
+// this must never start something, and never touch an instance.
+//
+// An ALWAYS-ON worker's request is logged and REFUSED. Its contract is "the
+// record exists, so the process runs" — and obeying would strand it: the stop
+// deletes the entry, so not even the crash-restart sweep has anything left to
+// see, and it stays down until the agent restarts. A sidecar that genuinely
+// wants to stop exits its own process, which the sweeper then restarts (or
+// its operator deletes the record, which retires it for good).
 func (a *Service) SleepWorker(host string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if e := a.entries[host]; e != nil && e.worker && e.state == actAwake {
-		emitEvent(a.Logs, e.route, "info", "sidecar reported idle — stopping")
-		a.beginStopLocked(e)
+	e := a.entries[host]
+	if e == nil || !e.worker || e.state != actAwake {
+		return
 	}
+	if !e.route.Hibernate {
+		log.Printf("activator: worker %s reported idle but is always-on (hibernate:false) — ignoring", e.host)
+		return
+	}
+	emitEvent(a.Logs, e.route, "info", "sidecar reported idle — stopping")
+	a.beginStopLocked(e)
 }
 
 // WorkerToken reports the live per-wake token for host, or "" — the agent
@@ -1381,6 +1470,12 @@ func (a *Service) sweepOnce() {
 		if e.state != actAwake {
 			continue
 		}
+		// A converge respawn owns this entry's child until it finishes: its
+		// old proc is stopped and its new one not yet installed, which every
+		// check below would misread. One tick of patience, not a policy.
+		if e.workerRespawning {
+			continue
+		}
 		if err := e.rep.Err(); err != nil {
 			log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, err)
 			a.beginStopLocked(e)
@@ -1455,17 +1550,21 @@ func (a *Service) sweepOnce() {
 		cur, readErr := a.liveVer(e.host)
 		cycle, next := ConvergeDecision(cur, readErr, e.spawnVersion, e.staleSince, now, ConvergeGrace)
 		e.staleSince = next
-		// An always-on worker is NOT cycled here: the cycle's second half is
-		// "something wakes it back up", and for a worker with no request path
-		// and no schedule there is nothing to. It would convergence-cycle
-		// itself off the box. It converges instead at the agent's next restart
-		// or through `carlos restart` (Task 11) — a real gap, deliberately
-		// left visible rather than closed with a stop that strands a member's
-		// bot.
-		if cycle && e.worker && !e.route.Hibernate {
-			cycle = false
-		}
 		if cycle && cycled < maxConvergeCyclesPerSweep {
+			// An always-on worker converges as one MOVE, not as a cycle: the
+			// cycle's second half is "something wakes it back up", and a
+			// worker with no request path and no schedule has nothing that
+			// would. Stop-then-respawn on the same entry is that second half,
+			// performed here. Both existing guards still apply — this only
+			// runs once the drift has persisted past ConvergeGrace, and it
+			// consumes the same one-per-sweep budget, so a bad build cannot
+			// respawn the fleet at once.
+			if e.worker && !e.route.Hibernate {
+				log.Printf("activator: worker %s serving %s but live symlink is now %s — respawning onto the new build", e.host, e.spawnVersion, cur)
+				a.convergeWorkerLocked(e)
+				cycled++
+				continue
+			}
 			log.Printf("activator: %s serving %s but live symlink is now %s — cycling onto the new build", e.host, e.spawnVersion, cur)
 			a.beginStopLocked(e)
 			cycled++
