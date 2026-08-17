@@ -2378,3 +2378,92 @@ func TestWildcardDomains(t *testing.T) {
 		t.Fatalf("after delete: %+v", got)
 	}
 }
+
+// TestDueInstancesIncludesSidecars pins the reason this task exists: a
+// sidecar cannot be dialed, so its due-time wake is its ONLY schedule wake
+// source. Left filtering kind='instance', DueInstances would store a
+// sidecar's next_due and never once act on it.
+func TestDueInstancesIncludesSidecars(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{
+		Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar",
+		DBPath: "/tmp/bot.db", Hibernate: true, Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert sidecar: %v", err)
+	}
+	if err := r.SetNextDue("bot.eleven.bdm.sidecar.internal", 100); err != nil {
+		t.Fatalf("SetNextDue: %v", err)
+	}
+
+	due, err := r.DueInstances(200)
+	if err != nil {
+		t.Fatalf("DueInstances: %v", err)
+	}
+	if len(due) != 1 || due[0].Host != "bot.eleven.bdm.sidecar.internal" {
+		t.Fatalf("DueInstances = %+v, want the due sidecar — a sidecar's timer wake is its ONLY schedule wake source", due)
+	}
+}
+
+// TestArgsRoundTrips checks Args survives Upsert and can be repointed
+// narrowly by SetArgs, the door the sidecar reconcile pass uses when the
+// app's manifest argv changes.
+func TestArgsRoundTrips(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "bot.x.internal", Kind: "sidecar", Args: `["sidecar","run"]`}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, err := r.Get("bot.x.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != `["sidecar","run"]` {
+		t.Fatalf("Args = %q, want the argv back", got.Args)
+	}
+
+	if err := r.SetArgs("bot.x.internal", `["worker","run"]`); err != nil {
+		t.Fatalf("SetArgs: %v", err)
+	}
+	got, _ = r.Get("bot.x.internal")
+	if got.Args != `["worker","run"]` {
+		t.Fatalf("Args after SetArgs = %q", got.Args)
+	}
+}
+
+// TestWorkerLimitsRoundTrip checks IdleSeconds/MaxRunSeconds survive Upsert
+// and can be repointed narrowly by SetWorkerLimits — the sweeper reads these
+// two columns locally on every tick, so a bucket read must never be in that
+// hot path.
+func TestWorkerLimitsRoundTrip(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "bot.x.internal", Kind: "sidecar", IdleSeconds: 300, MaxRunSeconds: 3600}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, _ := r.Get("bot.x.internal")
+	if got.IdleSeconds != 300 || got.MaxRunSeconds != 3600 {
+		t.Fatalf("limits = %d/%d, want 300/3600 — the sweeper reads these locally on every tick", got.IdleSeconds, got.MaxRunSeconds)
+	}
+	if err := r.SetWorkerLimits("bot.x.internal", 60, 120); err != nil {
+		t.Fatalf("SetWorkerLimits: %v", err)
+	}
+	got, _ = r.Get("bot.x.internal")
+	if got.IdleSeconds != 60 || got.MaxRunSeconds != 120 {
+		t.Fatalf("limits after set = %d/%d", got.IdleSeconds, got.MaxRunSeconds)
+	}
+}
+
+// TestRouteWrittenBeforeArgsStillParses pins the additive rule: a row
+// written by code that predates this column has no args/idle/max-run value,
+// and must still read back as the zero value rather than fail to parse.
+func TestRouteWrittenBeforeArgsStillParses(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "old.example.com", Kind: "instance"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, err := r.Get("old.example.com")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != "" || got.IdleSeconds != 0 || got.MaxRunSeconds != 0 {
+		t.Fatalf("row = %+v, want zero values for a pre-existing row", got)
+	}
+}
