@@ -268,7 +268,7 @@ func RunAgent(args []string) {
 			// MUST be assigned before Start() below spawns the sweeper
 			// goroutine, which reads svc.OnWake on every successful wake from
 			// then on — setting it any later is a data race.
-			svc.OnWake = fleetBindingHook(fleetStore, identity.Fleet, identity.Label, reg)
+			svc.OnWake = fleetBindingHook(fleetStore, identity.Fleet, identity.Label)
 		}
 		if logSink != nil {
 			svc.Logs = logSink

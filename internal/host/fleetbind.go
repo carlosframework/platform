@@ -283,7 +283,8 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 // surviving box, which restamps — is exactly the fallback that covers a
 // dropped write here).
 //
-// reg is consulted for one thing only: a sidecar host must never have a
+// The hook takes the whole ROUTE, which is what the activator's wake path has
+// in hand anyway, and refuses on its Kind: a sidecar host must never have a
 // binding published for it, and this is the write path that carries TAKEOVER
 // semantics, so an errant one here does not merely appear — it claims the host
 // away from whoever legitimately held it. The filter lives here rather than
@@ -292,28 +293,22 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 // (the sidecar worker goes through the same wake() that fires OnWake). A guard
 // that depends on a caller's current behaviour is not a guard.
 //
-// A route the registry cannot answer for — read error, or no row at all — is
-// published, exactly as it was before this filter existed: only a POSITIVE
-// "this is a sidecar" refuses. That keeps every non-sidecar host's behaviour
-// byte-identical through a transient registry hiccup (a dropped binding is a
-// routing outage; the fallback that covers it is slow), and the case is
-// covered anyway — ReconcileFleetBindings refuses to stamp a sidecar on the
-// reading side, and the edge refuses to bind one at all.
-func fleetBindingHook(store release.Store, fleet, box string, reg *registry.Registry) func(host string) {
-	return func(host string) {
-		if reg != nil {
-			switch rt, err := reg.Get(host); {
-			case err != nil:
-				log.Printf("agent: fleet binding for %s: route lookup: %v (publishing anyway)", host, err)
-			case rt != nil && rt.Kind == "sidecar":
-				return
-			}
+// Taking the route also removes the registry read this refusal used to need.
+// That read could fail, and a security-relevant check whose input can fail
+// must then decide which way to fail: it published anyway (fail OPEN), because
+// a dropped binding is a routing outage and the fallback that covers it is
+// slow. The route the wake already holds is the same local truth the read was
+// fetching, so the refusal is now total and depends on no I/O at all.
+func fleetBindingHook(store release.Store, fleet, box string) func(rt registry.Route) {
+	return func(rt registry.Route) {
+		if rt.Kind == "sidecar" {
+			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		b := FleetBinding{Host: host, Fleet: fleet, Box: box, BoundAt: time.Now().UnixMilli()}
+		b := FleetBinding{Host: rt.Host, Fleet: fleet, Box: box, BoundAt: time.Now().UnixMilli()}
 		if err := WriteFleetBinding(ctx, store, b, true); err != nil {
-			log.Printf("agent: fleet binding for %s: %v", host, err)
+			log.Printf("agent: fleet binding for %s: %v", rt.Host, err)
 		}
 	}
 }

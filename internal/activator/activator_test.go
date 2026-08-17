@@ -154,6 +154,10 @@ type fakeBackend struct {
 	syncIntervals []time.Duration
 	dueVal        int64 // what the instance reports at the sleep-time next-due probe
 	dueErr        error // when non-nil, the probe fails (dead socket, missing token, …)
+	// dueProbeCount counts NextDue calls. A worker has no socket to answer on,
+	// so the assertion its sleep needs is "the probe never ran at all", not
+	// "the probe returned nothing".
+	dueProbeCount int
 
 	// execVerFn models the live/<host> target the child execs at spawn — Start()
 	// returns it as the spawnVersion, exactly as ExecBackend reads the symlink
@@ -175,9 +179,10 @@ type fakeBackend struct {
 	// (Task 6's territory); workerErr injects spawn failures, workerEnvs
 	// records what env each call was handed so a caller-side test can assert
 	// the per-wake token actually reached the backend.
-	workerErr  error
-	workers    []*fakeProc
-	workerEnvs []map[string]string
+	workerErr    error
+	workers      []*fakeProc
+	workerEnvs   []map[string]string
+	workerStartN int
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -252,6 +257,7 @@ func (b *fakeBackend) Start(_ context.Context, rt registry.Route) (Proc, string,
 func (b *fakeBackend) NextDue(context.Context, registry.Route) (int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.dueProbeCount++
 	b.order = append(b.order, "nextDue")
 	if b.dueErr != nil {
 		return 0, b.dueErr
@@ -296,10 +302,11 @@ func (b *fakeBackend) setSidecarErr(err error) {
 	b.sidecarErr = err
 }
 
-func (b *fakeBackend) StartWorker(_ context.Context, _ registry.Route, env map[string]string) (Proc, string, error) {
+func (b *fakeBackend) StartWorker(_ context.Context, rt registry.Route, env map[string]string) (Proc, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.order = append(b.order, "start:worker")
+	b.workerStartN++
+	b.order = append(b.order, "startWorker:"+rt.Host)
 	b.workerEnvs = append(b.workerEnvs, env)
 	if b.workerErr != nil {
 		return nil, "", b.workerErr
@@ -307,6 +314,36 @@ func (b *fakeBackend) StartWorker(_ context.Context, _ registry.Route, env map[s
 	p := &fakeProc{label: "worker", rec: b}
 	b.workers = append(b.workers, p)
 	return p, "", nil
+}
+
+// workerStarts counts StartWorker calls; startCount counts Start (the socket
+// path, with its health probe) calls. A worker must only ever appear in the
+// first.
+func (b *fakeBackend) workerStarts() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.workerStartN
+}
+
+func (b *fakeBackend) startCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.starts
+}
+
+func (b *fakeBackend) dueProbes() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dueProbeCount
+}
+
+func (b *fakeBackend) lastWorkerEnv() map[string]string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.workerEnvs) == 0 {
+		return nil
+	}
+	return b.workerEnvs[len(b.workerEnvs)-1]
 }
 
 func (b *fakeBackend) setDue(v int64) {
@@ -387,6 +424,17 @@ func testRoute(host string) registry.Route {
 	return registry.Route{Host: host, Kind: "instance", Socket: "/tmp/nope.sock",
 		DBPath: filepath.Join("/tmp", host+".db"), Hibernate: true}
 }
+
+// testWorkerRoute is a standalone sidecar's row: no socket (nothing can dial
+// it), an argv of its own, and the hibernate flag that makes the sweeper's
+// idle clock apply. Status "ready" mirrors the due-sweep's gate.
+func testWorkerRoute(host string) registry.Route {
+	return registry.Route{Host: host, Kind: "sidecar", Args: `["sidecar","run"]`,
+		DBPath: filepath.Join("/tmp", host+".db"), Hibernate: true, Status: "ready"}
+}
+
+// contains: membership in the backend's order log.
+func contains(events []string, ev string) bool { return slices.Contains(events, ev) }
 
 // newTestServiceAwake builds a Service against the fake backend and drives
 // host to actAwake via a real beginRequest/release round trip — the same
@@ -618,9 +666,9 @@ func TestActivatorWakeCallsOnWakeHookAsync(t *testing.T) {
 	a, _, _, _ := testActivator(t, time.Minute)
 	block := make(chan struct{})
 	hookHost := make(chan string, 1)
-	a.OnWake = func(host string) {
+	a.OnWake = func(rt registry.Route) {
 		<-block // would hang beginRequest forever if invoked synchronously
-		hookHost <- host
+		hookHost <- rt.Host
 	}
 
 	done := make(chan struct{})
@@ -2045,6 +2093,283 @@ func TestActivatorSidecarRequestsInvisibleToActivity(t *testing.T) {
 	}
 	if leaked.Load() {
 		t.Fatal("the sidecar marker leaked through the proxy to the backend")
+	}
+}
+
+// --- standalone sidecars (workers) -------------------------------------------
+//
+// A worker is a member of the same state machine with the request path removed:
+// nothing can dial it, so every wake arrives from the due-time sweep, an
+// operator command, or the agent's boot pass, and its only sign of life is
+// contact over the agent socket. These tests pin exactly the places where its
+// lifecycle DIVERGES from an instance's — the spawn call, the absent next-due
+// probe, the two ceilings — and the places where it must not (lease release,
+// DB parking, singleflight).
+
+func TestWorkerWakeUsesStartWorkerAndNoProbe(t *testing.T) {
+	a, b, _, _ := testActivator(t, 10*time.Second)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	if got := b.events(); !contains(got, "startWorker:bot.x.internal") {
+		t.Fatalf("events %v — a worker must spawn through StartWorker, never Start", got)
+	}
+	if b.startCount() != 0 {
+		t.Fatal("Start (the socket path, with its health probe) must never be called for a worker")
+	}
+}
+
+// The wake hands the child its agent-socket coordinates and the per-wake
+// token — the child's only way to reach back, and the activator's only way to
+// authorize it. WorkerToken must agree with what the child was told, or every
+// call the sidecar makes is a 401.
+func TestWorkerWakeThreadsTokenAndSocketEnv(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	tok := a.WorkerToken("bot.x.internal")
+	if tok == "" {
+		t.Fatal("WorkerToken is empty for an awake worker")
+	}
+	env := b.lastWorkerEnv()
+	if env["CARLOS_SIDECAR_TOKEN"] != tok {
+		t.Fatalf("child got token %q but WorkerToken reports %q — the socket would refuse its own child",
+			env["CARLOS_SIDECAR_TOKEN"], tok)
+	}
+	if env["CARLOS_SIDECAR_HOST"] != "bot.x.internal" || env["CARLOS_SIDECAR_NAME"] != "bot" {
+		t.Fatalf("child env = %v, want the host and its first label", env)
+	}
+	if env["CARLOS_AGENT_SOCKET"] == "" {
+		t.Fatalf("child env = %v, want the agent socket path (the child dials, never the platform)", env)
+	}
+	if a.WorkerToken("nobody.x.internal") != "" {
+		t.Fatal("WorkerToken must be empty for a host with no live worker")
+	}
+}
+
+func TestWorkerSleepsWhenIdleAndRecordsNextDue(t *testing.T) {
+	a, b, clk, reg := testActivator(t, 10*time.Second)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	if err := a.SetWorkerNextDue("bot.x.internal", 4242); err != nil {
+		t.Fatalf("SetWorkerNextDue: %v", err)
+	}
+
+	clk.advance(11 * time.Second)
+	a.sweepOnce()
+	waitFor(t, "worker hibernation", func() bool { return a.entryCount() == 0 })
+
+	got, err := reg.Get("bot.x.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.NextDue != 4242 {
+		t.Fatalf("next_due = %d, want 4242 — a worker's next-due arrives over the agent socket while it is ALIVE, not from a probe of a process we are about to kill", got.NextDue)
+	}
+	if b.dueProbes() != 0 {
+		t.Fatal("a worker must never be probed for next-due: it has no socket to answer on")
+	}
+	if !b.lastRep().isClosed() {
+		t.Fatal("the lease must be released and the DB parked on a worker sleep, exactly as for an instance")
+	}
+	if !b.workers[len(b.workers)-1].isStopped() {
+		t.Fatal("the worker child was not stopped")
+	}
+}
+
+func TestWorkerContactDefersSleep(t *testing.T) {
+	a, _, clk, _ := testActivator(t, 10*time.Second)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	clk.advance(9 * time.Second)
+	a.NoteWorkerContact("bot.x.internal")
+	clk.advance(9 * time.Second)
+	a.sweepOnce()
+	if a.entryCount() != 1 {
+		t.Fatal("agent-socket contact must defer the idle clock — it is a worker's only sign of life")
+	}
+}
+
+// The row's own idle window wins over the platform default: the ceilings ride
+// on the route (Task 1) precisely so the sweeper never needs a bucket read to
+// decide a worker has sat idle long enough.
+func TestWorkerRouteIdleWindowOverridesPlatformDefault(t *testing.T) {
+	a, _, clk, _ := testActivator(t, time.Hour) // the platform default would never fire
+	rt := testWorkerRoute("bot.x.internal")
+	rt.IdleSeconds = 30
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	clk.advance(20 * time.Second)
+	a.sweepOnce()
+	if a.entryCount() != 1 {
+		t.Fatal("worker slept before its own idle window elapsed")
+	}
+	clk.advance(11 * time.Second)
+	a.sweepOnce()
+	waitFor(t, "row-scoped idle sleep", func() bool { return a.entryCount() == 0 })
+}
+
+func TestWorkerMaxRunStopsALoopingWorker(t *testing.T) {
+	a, _, clk, _ := testActivator(t, time.Hour) // idle window never fires
+	rt := testWorkerRoute("bot.x.internal")
+	rt.MaxRunSeconds = 60
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	for i := 0; i < 10; i++ { // a worker that keeps talking but never idles
+		clk.advance(10 * time.Second)
+		a.NoteWorkerContact("bot.x.internal")
+	}
+	a.sweepOnce()
+	waitFor(t, "max_run stop", func() bool { return a.entryCount() == 0 })
+}
+
+// No ceiling declared (0) means no ceiling — an always-on worker must not be
+// stopped by a default nobody asked for.
+func TestWorkerWithoutMaxRunKeepsRunning(t *testing.T) {
+	a, _, clk, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		clk.advance(time.Hour)
+		a.NoteWorkerContact("bot.x.internal")
+		a.sweepOnce()
+	}
+	if a.entryCount() != 1 {
+		t.Fatal("a worker with max_run 0 was stopped by a ceiling it never declared")
+	}
+}
+
+func TestSleepWorkerIsImmediate(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	a.SleepWorker("bot.x.internal")
+	waitFor(t, "idle-requested stop", func() bool { return a.entryCount() == 0 })
+}
+
+func TestWakeWorkerIsIdempotent(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	rt := testWorkerRoute("bot.x.internal")
+	for i := 0; i < 3; i++ {
+		if err := a.WakeWorker(rt); err != nil {
+			t.Fatalf("WakeWorker #%d: %v", i, err)
+		}
+	}
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d, want 1 — a wake for an already-awake worker is a no-op, not a second child", n)
+	}
+}
+
+// Concurrent wakes coalesce on one entry, the same singleflight the request
+// path gets: three goroutines, one child, one lease.
+func TestWakeWorkerCoalescesConcurrentCallers(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	rt := testWorkerRoute("bot.x.internal")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.WakeWorker(rt); err != nil {
+				t.Errorf("WakeWorker: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d, want 1 — concurrent wakes must coalesce", n)
+	}
+	if acquires, _, _ := b.counts(); acquires != 1 {
+		t.Fatalf("lease acquires = %d, want 1", acquires)
+	}
+}
+
+// A failed worker wake releases the lease and leaves nothing behind, exactly
+// as a failed instance wake does — the error paths that must release a lease
+// are the reason a worker reuses doWake rather than reimplementing it.
+func TestWorkerWakeFailureReleasesLeaseAndClearsEntry(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.workerErr = errors.New("exec: no argv")
+
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err == nil {
+		t.Fatal("WakeWorker returned nil for a spawn that failed")
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("a failed worker wake left an entry behind")
+	}
+	if n := b.releaseCount(); n != 1 {
+		t.Fatalf("lease releases = %d, want exactly 1 on a failed worker wake", n)
+	}
+}
+
+// A worker is nobody's parent: the legacy co-spawn step must not run for one,
+// even on a box where the staging file happens to exist.
+func TestWorkerNeverCoSpawnsASidecar(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.sidecarStaged = true
+
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	a.sweepOnce() // the sweep's mid-flight adoption must not pick one up either
+	if n := b.sidecarStartCount(); n != 0 {
+		t.Fatalf("sidecar starts = %d for a worker, want 0 — a worker is nobody's parent", n)
+	}
+}
+
+// RetireExcept reconciles the EDGE's managed set — and edge.Reload refuses a
+// sidecar row on kind before it builds that set, so a worker's host can never
+// be in `keep`. Without an explicit exemption every edge reload (any route
+// change at all) would stop every running standalone sidecar.
+func TestRetireExceptLeavesWorkersAlone(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+	if err != nil {
+		t.Fatalf("beginRequest: %v", err)
+	}
+	release()
+
+	a.RetireExcept(map[string]bool{}) // an edge reload that manages nothing
+
+	waitFor(t, "the instance to retire", func() bool { return !a.Owns("one.example.com") })
+	if a.WorkerToken("bot.x.internal") == "" {
+		t.Fatal("an edge reload retired a running worker — its host can never appear in the edge's managed set")
+	}
+}
+
+// The due-time sweep is a sidecar's ONLY timer wake source (nothing can dial
+// one), so a due sidecar row must come up through the worker path — StartWorker
+// and no health probe — not the instance one.
+func TestDueSweepWakesASidecarAsAWorker(t *testing.T) {
+	a, b, clk, reg := testActivator(t, time.Hour)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := reg.SetNextDue(rt.Host, clk.now().Unix()-1); err != nil {
+		t.Fatalf("set next due: %v", err)
+	}
+
+	a.sweepOnce()
+	waitFor(t, "due worker wake", func() bool { return b.workerStarts() == 1 })
+	if b.startCount() != 0 {
+		t.Fatal("a due sidecar was woken through the instance path (Start + health probe)")
 	}
 }
 

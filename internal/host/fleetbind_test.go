@@ -49,8 +49,8 @@ func TestPublishedBindingBoxMatchesTunnelChannelName(t *testing.T) {
 
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
-	hook := fleetBindingHook(s, id.Fleet, id.Label, testRegistry(t))
-	hook("one.example.com")
+	hook := fleetBindingHook(s, id.Fleet, id.Label)
+	hook(registry.Route{Host: "one.example.com", Kind: "instance"})
 
 	body, _, err := s.Get(ctx, fleetBindingKey(id.Fleet, "one.example.com"))
 	if err != nil {
@@ -533,9 +533,9 @@ func TestFleetBindingHookLogsErrorWithoutPanicking(t *testing.T) {
 	defer log.SetOutput(prev)
 
 	store := errPutStore{Store: release.NewDirStore(t.TempDir())}
-	hook := fleetBindingHook(store, "pi", "amber-gliding", testRegistry(t))
+	hook := fleetBindingHook(store, "pi", "amber-gliding")
 
-	hook("one.example.com") // must not panic even though every Put fails
+	hook(registry.Route{Host: "one.example.com", Kind: "instance"}) // must not panic even though every Put fails
 
 	if !strings.Contains(buf.String(), "fleet binding") {
 		t.Fatalf("expected the Put failure to be logged, got: %q", buf.String())
@@ -545,9 +545,9 @@ func TestFleetBindingHookLogsErrorWithoutPanicking(t *testing.T) {
 func TestFleetBindingHookWritesBinding(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
-	hook := fleetBindingHook(s, "pi", "amber-gliding", testRegistry(t))
+	hook := fleetBindingHook(s, "pi", "amber-gliding")
 
-	hook("woken.example.com")
+	hook(registry.Route{Host: "woken.example.com", Kind: "instance"})
 
 	body, _, err := s.Get(ctx, fleetBindingKey("pi", "woken.example.com"))
 	if err != nil {
@@ -576,8 +576,8 @@ func TestFleetBindingHookTakesOverFromAnotherBox(t *testing.T) {
 		t.Fatalf("seed old-box's binding: %v", err)
 	}
 
-	hook := fleetBindingHook(s, "pi", "new-box", testRegistry(t))
-	hook("one.example.com")
+	hook := fleetBindingHook(s, "pi", "new-box")
+	hook(registry.Route{Host: "one.example.com", Kind: "instance"})
 
 	body, _, err := s.Get(ctx, fleetBindingKey("pi", "one.example.com"))
 	if err != nil {
@@ -644,20 +644,16 @@ func TestPublishResidentFleetBindingsSkipsSidecars(t *testing.T) {
 // true of the activator today and it is a fact a later task on this same
 // branch removes, at which point the hole would open silently. An ordinary
 // instance host must still be published, so this asserts both directions.
+//
+// The kind arrives on the route the wake already holds — no registry read, so
+// no I/O failure can make this refusal fail open.
 func TestFleetBindingHookNeverPublishesSidecar(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
-	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "app.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert instance: %v", err)
-	}
-	if err := reg.Upsert(registry.Route{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert sidecar: %v", err)
-	}
 
-	hook := fleetBindingHook(s, "pi", "box1", reg)
-	hook("app.example.com")
-	hook("bot.eleven.bdm.sidecar.internal")
+	hook := fleetBindingHook(s, "pi", "box1")
+	hook(registry.Route{Host: "app.example.com", Kind: "instance", Region: "fleet/pi"})
+	hook(registry.Route{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", Region: "fleet/pi"})
 
 	if _, _, err := s.Get(ctx, fleetBindingKey("pi", "app.example.com")); err != nil {
 		t.Fatalf("instance binding missing from the wake publish: %v", err)
