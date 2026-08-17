@@ -183,6 +183,10 @@ type fakeBackend struct {
 	workers      []*fakeProc
 	workerEnvs   []map[string]string
 	workerStartN int
+	// workerDeadOnStart hands back a child that is ALREADY dead — the sidecar
+	// that crashes on boot, which the settle window exists to catch.
+	workerDeadOnStart bool
+	workerSpawnVer    string // what StartWorker reports as the build it execed
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -311,9 +315,27 @@ func (b *fakeBackend) StartWorker(_ context.Context, rt registry.Route, env map[
 	if b.workerErr != nil {
 		return nil, "", b.workerErr
 	}
-	p := &fakeProc{label: "worker", rec: b}
+	p := &fakeProc{label: "worker", rec: b, dead: b.workerDeadOnStart}
 	b.workers = append(b.workers, p)
-	return p, "", nil
+	return p, b.workerSpawnVer, nil
+}
+
+// lastWorker is the most recently spawned worker child.
+func (b *fakeBackend) lastWorker() *fakeProc {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.workers) == 0 {
+		return nil
+	}
+	return b.workers[len(b.workers)-1]
+}
+
+// kill models the child dying on its own (a crash), which the sweep notices
+// through Exited().
+func (p *fakeProc) kill() {
+	p.mu.Lock()
+	p.dead = true
+	p.mu.Unlock()
 }
 
 // workerStarts counts StartWorker calls; startCount counts Start (the socket
@@ -2373,6 +2395,271 @@ func TestDueSweepWakesASidecarAsAWorker(t *testing.T) {
 	}
 }
 
+// --- the settle window --------------------------------------------------------
+
+// A worker binds nothing, so there is no socket to probe: readiness is the
+// settle window. A child that exits INSIDE it never became a working sidecar —
+// that is a failed wake, and it must give the lease back exactly as a failed
+// instance start does, not sit in the map holding one.
+func TestWorkerExitInSettleWindowFailsWakeAndReleasesLease(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.workerDeadOnStart = true
+
+	err := a.WakeWorker(testWorkerRoute("bot.x.internal"))
+	if err == nil {
+		t.Fatal("a worker that died inside its settle window reported a successful wake")
+	}
+	if !errors.Is(err, errWorkerExitedEarly) {
+		t.Fatalf("wake error = %v, want it to name the settle-window exit", err)
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("a failed settle left an entry behind")
+	}
+	if n := b.releaseCount(); n != 1 {
+		t.Fatalf("lease releases = %d, want exactly 1", n)
+	}
+	if !b.lastWorker().isStopped() {
+		t.Fatal("the half-started child was not stopped")
+	}
+}
+
+// A child that survives the window is up — no probe, no readiness call needed.
+func TestWorkerSurvivingSettleWindowIsAwake(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Hour)
+	old := sidecarSettle
+	sidecarSettle = 60 * time.Millisecond
+	defer func() { sidecarSettle = old }()
+
+	start := time.Now()
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("wake resolved in %s — a worker nobody vouched for must survive the whole settle window first", elapsed)
+	}
+	if a.WorkerToken("bot.x.internal") == "" {
+		t.Fatal("the worker is not awake after surviving its settle window")
+	}
+}
+
+// …and a child that reports ready ends the window early: a fast sidecar must
+// not pay ten seconds of dead time on every wake.
+func TestWorkerReadyEndsSettleWindowEarly(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Hour)
+	old := sidecarSettle
+	sidecarSettle = 5 * time.Second
+	defer func() { sidecarSettle = old }()
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) }()
+
+	waitFor(t, "the waking entry to appear", func() bool { return a.Owns("bot.x.internal") })
+	a.NoteWorkerReady("bot.x.internal", "v9")
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WakeWorker: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a ready report did not end the settle window — the wake waited it out")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("wake took %s despite a ready report", elapsed)
+	}
+}
+
+// --- always-on workers: supervision ------------------------------------------
+
+func alwaysOnWorkerRoute(host string) registry.Route {
+	rt := testWorkerRoute(host)
+	rt.Hibernate = false // the record exists ⇒ the process runs
+	return rt
+}
+
+// An always-on worker's exit is a CRASH, not a finished job: it is restarted
+// in place, keeping its lease and replication — and the backoff GROWS, so a
+// crash-looping bot paces itself instead of hot-looping the box.
+func TestAlwaysOnWorkerCrashRestartsWithGrowingBackoff(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+
+	// Crash 1: restarted at once, and the 2s delay is armed for the next.
+	b.lastWorker().kill()
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 2 {
+		t.Fatalf("workerStarts = %d after the first crash, want 2 (an always-on worker's exit is a crash)", n)
+	}
+	if a.entryCount() != 1 {
+		t.Fatal("the crashed worker's entry was torn down — an always-on worker restarts in place")
+	}
+	if n := b.releaseCount(); n != 0 {
+		t.Fatalf("lease releases = %d — an in-place restart must not churn the lease", n)
+	}
+
+	// Crash 2 inside the backoff: NOT restarted yet.
+	b.lastWorker().kill()
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 2 {
+		t.Fatalf("workerStarts = %d — a crash inside the backoff must wait, not hot-loop", n)
+	}
+	clk.advance(2 * time.Second)
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 3 {
+		t.Fatalf("workerStarts = %d after the backoff elapsed, want 3", n)
+	}
+
+	// Crash 3: the delay has DOUBLED — 2s is no longer enough.
+	b.lastWorker().kill()
+	clk.advance(2 * time.Second)
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 3 {
+		t.Fatalf("workerStarts = %d — the backoff must double after each crash, not stay at %s", n, sidecarRestartBase)
+	}
+	clk.advance(3 * time.Second)
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 4 {
+		t.Fatalf("workerStarts = %d once the doubled backoff elapsed, want 4", n)
+	}
+}
+
+// A run that lasted sidecarHealthyRun earns a fresh backoff — one crash a day
+// must never escalate to the cap (the co-spawn supervisor's rule).
+func TestAlwaysOnWorkerHealthyRunResetsBackoff(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.lastWorker().kill()
+	a.sweepOnce() // restart 1 — backoff now 2s
+
+	// The replacement runs healthily for well past the healthy-run mark, then
+	// dies: the next restart is immediate, not delayed.
+	clk.advance(sidecarHealthyRun + time.Minute)
+	b.lastWorker().kill()
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 3 {
+		t.Fatalf("workerStarts = %d — a crash after a healthy run must restart immediately on a reset backoff", n)
+	}
+}
+
+// A restart is a new incarnation: a fresh token, so the dead child's
+// credential can never speak for the live one.
+func TestAlwaysOnWorkerRestartMintsANewToken(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	first := a.WorkerToken("bot.x.internal")
+	b.lastWorker().kill()
+	a.sweepOnce()
+
+	second := a.WorkerToken("bot.x.internal")
+	if second == "" || second == first {
+		t.Fatalf("token after restart = %q (was %q) — every incarnation gets its own", second, first)
+	}
+	if env := b.lastWorkerEnv(); env["CARLOS_SIDECAR_TOKEN"] != second {
+		t.Fatalf("restarted child was handed %q but the socket expects %q", env["CARLOS_SIDECAR_TOKEN"], second)
+	}
+}
+
+// A HIBERNATING worker's exit means "I finished my work" — the existing
+// dead-child stand-down is exactly right, and must not become a restart loop.
+func TestHibernatingWorkerExitSleepsRatherThanRestarting(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil { // Hibernate: true
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.lastWorker().kill()
+	a.sweepOnce()
+
+	waitFor(t, "the finished worker to sleep", func() bool { return a.entryCount() == 0 })
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d — a hibernating worker that exited has FINISHED; it must not be restarted", n)
+	}
+	if !b.lastRep().isClosed() {
+		t.Fatal("the lease was not released when the finished worker stopped")
+	}
+}
+
+// An always-on worker has no idle clock and no run ceiling: a stopped one has
+// no wake source at all (no request can reach it, and it has no schedule), so
+// either would strand it until the agent restarted.
+func TestAlwaysOnWorkerIgnoresIdleClockAndMaxRun(t *testing.T) {
+	a, _, clk, _ := testActivator(t, 10*time.Second)
+	rt := alwaysOnWorkerRoute("bot.x.internal")
+	rt.IdleSeconds = 5
+	rt.MaxRunSeconds = 30
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+
+	clk.advance(time.Hour) // far past both the idle window and the ceiling
+	a.sweepOnce()
+	// entryAwake, not entryCount: beginStopLocked flips the state under the
+	// lock and stops on its own goroutine, so a count taken right after the
+	// sweep would still see the entry it just condemned.
+	if !a.entryAwake("bot.x.internal") {
+		t.Fatal("an always-on worker was stopped by an idle window or a run ceiling — nothing would ever wake it again")
+	}
+}
+
+// Convergence cycles a stale child by STOPPING it and letting the next wake
+// exec the new build. An always-on worker has no next wake, so cycling it
+// would take it off the box for good; it is left running instead (it converges
+// at the agent's next restart).
+func TestAlwaysOnWorkerIsNotConvergenceCycled(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Hour)
+	var ver atomic.Value
+	ver.Store("v1")
+	b.workerSpawnVer = "v1"
+	a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	ver.Store("v2") // a ship repoints the symlink under the running child
+	a.sweepOnce()   // first sighting: starts the grace clock, never cycles
+	clk.advance(ConvergeGrace + time.Minute)
+	a.sweepOnce() // the drift has now persisted past the grace
+
+	if !a.entryAwake("bot.x.internal") {
+		t.Fatal("an always-on worker was convergence-cycled — nothing would wake it onto the new build")
+	}
+}
+
+// --- token minting ------------------------------------------------------------
+
+// The agent supervises every route on the box. A wake that cannot mint a token
+// must fail THAT wake — lease released, error reported — never take the
+// process down with it.
+func TestWorkerTokenMintFailureFailsWakeAndReleasesLease(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	old := randRead
+	randRead = func([]byte) (int, error) { return 0, errors.New("entropy pool exhausted") }
+	defer func() { randRead = old }()
+
+	err := a.WakeWorker(testWorkerRoute("bot.x.internal"))
+	if err == nil {
+		t.Fatal("a wake with no token reported success")
+	}
+	if !strings.Contains(err.Error(), "mint worker token") {
+		t.Fatalf("wake error = %v, want it to name the mint failure", err)
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("the failed wake left an entry behind")
+	}
+	if n := b.releaseCount(); n != 1 {
+		t.Fatalf("lease releases = %d, want exactly 1 — a mint failure is a wake failure like any other", n)
+	}
+	if n := b.workerStarts(); n != 0 {
+		t.Fatalf("workerStarts = %d — nothing may be spawned without a token to authorize it", n)
+	}
+}
+
 func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("CARLOS_HIBERNATE_BUCKET", "")
 	if cfg, err := ConfigFromEnv(); err != nil || cfg != nil {
@@ -3671,6 +3958,11 @@ func TestMain(m *testing.M) {
 		fakeAppMain()
 		return
 	}
+	// A worker's wake waits out its settle window unless the child reports
+	// ready, and no fake child does. Shrink it once for the whole package —
+	// the tests that are ABOUT the window set their own value and restore it
+	// (spawnHealthTimeout's pattern in backend_unit_test.go).
+	sidecarSettle = 20 * time.Millisecond
 	os.Exit(m.Run())
 }
 
