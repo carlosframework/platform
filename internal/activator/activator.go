@@ -444,11 +444,17 @@ func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release 
 			// coalesce on e.ready rather than racing a second lease claim
 			// (singleflight). The wake runs detached so even its initiator is
 			// held to the same bounded wait as everyone queued behind it.
+			//
+			// FALL THROUGH to the switch holding the lock — the initiator
+			// waits on the entry IT created. The old shape unlocked and
+			// re-read the map, and a wake that FAILED inside that one-
+			// preemption window had already deleted its entry: the initiator
+			// found nothing and started a second wake — two lease acquires
+			// and two restore attempts per request (#184, seen only as a
+			// loaded-suite test flake because the window is that narrow).
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
 			a.entries[rt.Host] = e
-			a.mu.Unlock()
 			go a.wake(e)
-			continue
 		}
 
 		switch e.state {
