@@ -72,6 +72,33 @@ func TestCreateSidecarRecordIsCreateOnly(t *testing.T) {
 	}
 }
 
+func TestCreateSidecarRecordRoundTripsCreatedAt(t *testing.T) {
+	ctx := context.Background()
+	s := dirStore(t)
+	want := time.Date(2026, 8, 17, 23, 0, 0, 0, time.UTC)
+	rec := SidecarRecord{
+		Schema: 1, Name: "bot-acme", Host: SidecarHost("bot-acme", "eleven", "bdm"),
+		App: "eleven", Account: "bdm", Channel: "stable", CreatedAt: want,
+	}
+	if err := CreateSidecarRecord(ctx, s, rec); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got, err := GetSidecarRecord(ctx, s, "bdm", "eleven", "bot-acme")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	// .Equal, not ==: a struct comparison would fail on the monotonic-clock
+	// reading time.Now() carries and json round-trips never preserve, and
+	// .UTC() side-steps any location difference too — the store only owes
+	// us the same instant back, not the same in-memory representation of it.
+	if !got.CreatedAt.Equal(want) {
+		t.Fatalf("CreatedAt round-trip = %v, want %v", got.CreatedAt, want)
+	}
+	if got.CreatedAt.UTC().Format(time.RFC3339) != "2026-08-17T23:00:00Z" {
+		t.Fatalf("CreatedAt wire format = %v, want RFC3339 like the spec's example", got.CreatedAt.UTC().Format(time.RFC3339))
+	}
+}
+
 func TestGetSidecarRecordRefusesRecordThatLiesAboutItsPath(t *testing.T) {
 	ctx := context.Background()
 	s := dirStore(t)

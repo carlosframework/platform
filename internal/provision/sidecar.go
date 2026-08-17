@@ -67,18 +67,18 @@ type SidecarManifest struct {
 // identity is never guessed at, the same discipline GetRecord applies to
 // instances.
 type SidecarRecord struct {
-	Schema      int    `json:"schema"` // 1
-	Name        string `json:"name"`
-	Host        string `json:"host"`
-	App         string `json:"app"`
-	Account     string `json:"account"`
-	Pool        string `json:"pool,omitempty"`
-	Region      string `json:"region,omitempty"`
-	Channel     string `json:"channel"`
-	Placement   string `json:"placement,omitempty"`
-	Environment string `json:"environment,omitempty"`
-	CreatedAt   string `json:"created_at,omitempty"`
-	CreatedBy   string `json:"created_by,omitempty"`
+	Schema      int       `json:"schema"` // 1
+	Name        string    `json:"name"`
+	Host        string    `json:"host"`
+	App         string    `json:"app"`
+	Account     string    `json:"account"`
+	Pool        string    `json:"pool,omitempty"`
+	Region      string    `json:"region,omitempty"`
+	Channel     string    `json:"channel"`
+	Placement   string    `json:"placement,omitempty"`
+	Environment string    `json:"environment,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	CreatedBy   string    `json:"created_by,omitempty"`
 }
 
 // SidecarHost builds a sidecar's synthetic host. It is the registry key, the
