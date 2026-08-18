@@ -10,9 +10,15 @@
 package edge
 
 import (
+	"bufio"
+	"compress/gzip"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // acceptsGzip reports whether r's Accept-Encoding admits gzip. Parsed as the
@@ -146,4 +152,150 @@ func weakenETag(h http.Header) {
 	if et := h.Get("ETag"); strings.HasPrefix(et, `"`) {
 		h.Set("ETag", `W/`+et)
 	}
+}
+
+// gzipPool recycles compressors. We compress on every delivery, cache hits
+// included, so a fresh gzip.Writer per response would be a steady stream of
+// garbage on a busy edge for no reason.
+var gzipPool = sync.Pool{New: func() any {
+	w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+	return w
+}}
+
+// gzipWriter compresses an eligible response on its way to the client.
+//
+// It owns a PRIVATE header map. Every other ResponseWriter wrapper in this
+// package embeds the writer below, so Header() returns one shared map from the
+// handler all the way down to the connection — and maybeStore caches
+// rec.Header().Clone(). Were the compression headers set on that shared map,
+// the cache would store an identity body labelled Content-Encoding: gzip and
+// hand it to every later visitor. So callers above read and write hdr, and the
+// edits that describe the COMPRESSED representation go on the real writer's
+// map alone.
+//
+// Deliberately does NOT implement io.ReaderFrom: io.Copy (and so
+// http.ServeFile) falls back to Write, which is what compresses.
+type gzipWriter struct {
+	http.ResponseWriter
+	hdr      http.Header
+	gz       *gzip.Writer // nil unless this response is being compressed
+	wroteHdr bool
+}
+
+// newGzipWriter returns a wrapper for r, or nil when this request can never
+// produce a compressed response — no wrapper at all, so the writer stack is
+// exactly what it is today. The request-side questions are settled here, once:
+// everything after depends only on the response.
+//
+// HEAD is excluded rather than compressed-with-no-body: there is nothing to
+// compress, and a HEAD's truthful Content-Length is the entire value of the
+// response. The accepted cost is that a HEAD advertises the identity length
+// while a GET of the same URL returns gzip with no length at all.
+func newGzipWriter(w http.ResponseWriter, r *http.Request) *gzipWriter {
+	if r.Method == http.MethodHead || !acceptsGzip(r.Header) {
+		return nil
+	}
+	return &gzipWriter{ResponseWriter: w, hdr: http.Header{}}
+}
+
+// Header returns the PRIVATE map. See the type's doc comment: this is what
+// keeps the response cache storing identity bodies.
+func (g *gzipWriter) Header() http.Header { return g.hdr }
+
+// syncHeader replaces the real writer's header block with the private one.
+// Wholesale, not a merge: a handler that DELETED a header between blocks (the
+// shape the purge-on-103 test exercises) must see that deletion reach the
+// client, which a merge would silently undo.
+func (g *gzipWriter) syncHeader() {
+	down := g.ResponseWriter.Header()
+	for k := range down {
+		delete(down, k)
+	}
+	for k, v := range g.hdr {
+		down[k] = v
+	}
+}
+
+func (g *gzipWriter) WriteHeader(status int) {
+	// 1xx blocks (103 Early Hints, forwarded by httputil.ReverseProxy) precede
+	// the final status. Sync and forward without latching — the same shape
+	// recordingResponseWriter.WriteHeader uses, for the same reason: latching
+	// one would decide compression on a status that has no body.
+	if status < 200 {
+		g.syncHeader()
+		g.ResponseWriter.WriteHeader(status)
+		return
+	}
+	if g.wroteHdr {
+		g.ResponseWriter.WriteHeader(status) // superfluous; let the stdlib log it
+		return
+	}
+	g.wroteHdr = true
+	g.syncHeader()
+	if compressible(g.hdr, status) {
+		h := g.ResponseWriter.Header()
+		h.Set("Content-Encoding", "gzip")
+		h.Del("Content-Length") // it described the identity body
+		h.Add("Vary", "Accept-Encoding")
+		weakenETag(h)
+		g.gz = gzipPool.Get().(*gzip.Writer)
+		g.gz.Reset(g.ResponseWriter)
+	}
+	g.ResponseWriter.WriteHeader(status)
+}
+
+func (g *gzipWriter) Write(p []byte) (int, error) {
+	if !g.wroteHdr {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.gz != nil {
+		return g.gz.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+// finish closes the compressor and returns it to the pool. ServeHTTP defers
+// it, AFTER the usage meter's defer, so LIFO runs this one first and the
+// metered byte count includes gzip's trailer.
+//
+// The no-header case is not a no-op: a handler that returned without ever
+// writing set its headers on the private map, and nothing has copied them
+// down. Without this sync the stdlib emits a bare 200 with none of them.
+func (g *gzipWriter) finish() {
+	if !g.wroteHdr {
+		g.syncHeader()
+		return
+	}
+	if g.gz == nil {
+		return
+	}
+	g.gz.Close()
+	g.gz.Reset(io.Discard) // don't pin this request's writer inside the pool
+	gzipPool.Put(g.gz)
+	g.gz = nil
+}
+
+// Flush pushes the compressor's buffered bytes out and then flushes the writer
+// below — needed so a streamed response reaches the client incrementally
+// instead of buffering until the handler returns.
+func (g *gzipWriter) Flush() {
+	if g.gz != nil {
+		g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Hijack forwards to the writer below, when it supports it — the same
+// optional-interface pattern countingWriter and recordingResponseWriter use.
+// ServeHTTP returns on the upgrade path before this wrapper is constructed, so
+// this is not expected on the hot path; it exists so the wrapper is never
+// itself the reason a hijack fails.
+func (g *gzipWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := g.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("edge: underlying ResponseWriter does not support http.Hijacker")
+	}
+	return hj.Hijack()
 }
