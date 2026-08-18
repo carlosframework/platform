@@ -382,6 +382,26 @@ the delegation CNAME.)
 
 ## D5 — Post-cutover (spec §9 + the #77 ruling)
 
+**DECOMMISSION EXECUTED 2026-08-18 on Paul's rulings** (browser pass
+passed — "I seem to be able to do everything I need to on
+woodstar.app" — so the 30-day freeze was collapsed; devbox + backups
+bucket ruled replaceable by CARLOS's own dev workflow and backups):
+old prod box `i-09e55d1b6c9598dff` + devbox `i-0c388ec47cf98067a`
+TERMINATED (volumes auto-deleted); EIPs `52.30.232.124` +
+`34.253.20.182` released; `woodstar-backups-271376211898` bucket
+DELETED; `dev.woodstar.app` / `*.dev` / `_acme-challenge.dev` records
+removed; `woodstar-canary` IAM role + instance profile + inline
+policies (route53-dns01, s3-backups) deleted. Live site verified 200
+throughout. **Safety net**: the cutover-moment full snapshot lives at
+`s3://carlos-data-ie-271376211898/woodstar-cutover/` alongside the
+live litestream replication. **Still standing**: Route53 zone (in the
+keymail account — Paul: fine there; the account may become THE CARLOS
+account later) and `woodstar-tfstate-271376211898` (tofu state, now
+100% drift — delete together with the repo's `infra/` dir in the docs
+cleanup below). NEW D5 ITEM: stand up the CARLOS-native dev workflow
+(pipeline or `-dev` apps) that replaces the devbox — prerequisite for
+the PDS rollout's canary.
+
 - [ ] Promote the W0 sha to stable after the 72 h supply-chain bake.
 - [x] **PDS prod rollout — EXECUTED 2026-08-17 late evening** (the
   woodstar session): sha `3445d51` on all seven apps; woodstar PRs #80
