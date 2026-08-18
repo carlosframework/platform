@@ -63,17 +63,6 @@ func sidecarArgsJSON(m SidecarManifest) string {
 	return string(b)
 }
 
-// sidecarChannel resolves the channel a sidecar's row is pinned to: the
-// record's own if it states one, else the app manifest's. The record wins
-// because it is the per-sidecar authorization; the manifest is the app-wide
-// default a record may simply not repeat.
-func sidecarChannel(rec SidecarRecord, m SidecarManifest) string {
-	if rec.Channel != "" {
-		return rec.Channel
-	}
-	return m.Channel
-}
-
 // sidecarPlacement resolves the placement policy a record is placed under
 // (design §8). The record wins when it states one — it is the workload's own
 // requirement — and the manifest's PlacementOrDefault answers otherwise, so
@@ -84,6 +73,16 @@ func sidecarPlacement(rec SidecarRecord, m SidecarManifest) string {
 		return rec.Placement
 	}
 	return m.PlacementOrDefault()
+}
+
+// placeable reports whether this box satisfies a record's placement — the
+// BOX half of design §8's two independent halves. It reads as a SCOPE test,
+// beside region and pool, and is used as one: a record this box may not run
+// is not this box's business at all, so it never enters the record set and
+// the removal phase takes any row it left behind. That is how a placement
+// change takes effect — the same way a region change does.
+func placeable(rec SidecarRecord, m SidecarManifest, cfg ReconcileConfig) bool {
+	return sidecarPlacement(rec, m) != PlacementNoInbound || cfg.Inbound == InboundNone
 }
 
 // sidecarRouteFor is the one answer to "what route does this sidecar record
@@ -109,7 +108,12 @@ func sidecarRouteFor(rec SidecarRecord, m SidecarManifest, dataDir string) regis
 	return registry.Route{
 		Host: rec.Host, Slug: rec.Name, Kind: SidecarKind,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
-		Channel: sidecarChannel(rec, m), Environment: rec.Environment,
+		// The RECORD's channel, never the manifest's: a record that reached
+		// this pass without one was refused above (a route with no channel
+		// resolves no release, so it has no build to exec), so there is
+		// nothing here for a manifest-side fallback to rescue. The manifest's
+		// Channel is the console door's default at CREATE time.
+		Channel: rec.Channel, Environment: rec.Environment,
 		DBPath:        DefaultDBPath(dataDir, rec.Host),
 		Hibernate:     m.HibernateOrDefault(),
 		Args:          sidecarArgsJSON(m),
@@ -141,16 +145,24 @@ func coSpawnStaged(dataDir, host string) bool {
 // read failure must never mass-retire a tenant's fleet. Minting is additive
 // and always safe, so it proceeds regardless.
 //
-// Three states decline to MINT while leaving the record in the pass's record
-// set — so removal never fires for them either, because declining to create
-// is reversible and deleting a row is not (registry.Delete purges the route's
-// capability grants, and nothing else would put the row back):
+// SCOPE — region, pool and PLACEMENT (design §8) — decides what enters the
+// record set at all, and so decides removal: a record this box may not run is
+// not this box's business, and any row it left behind is retired by the
+// ordinary removal phase. That is how a placement change takes effect, exactly
+// as a region change does through the instance pass; a member who asks that a
+// bot only ever run where there is no inbound path must not find it still
+// running on an inbound box after flipping the manifest. Evacuation is
+// governed by the same fail-safe as every other removal: if any read failed
+// this pass, nothing is evacuated.
+//
+// Two states instead decline to MINT while leaving the record in the record
+// set — so removal never fires for them — because neither is a statement
+// about where the workload belongs:
 //
 //   - the app is in the trash (domains.Reconcile drops its routes on its own
 //     authority; minting here would re-raise them every tick),
 //   - the app's sidecars manifest is absent or unreadable (no argv to run,
-//     and no ceilings to stamp),
-//   - the record's placement is not one this box satisfies (design §8).
+//     and no ceilings to stamp).
 func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -159,6 +171,47 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 	known, readFailed, err := knownAccounts(ctx, s)
 	if err != nil {
 		return err
+	}
+
+	// --- manifest cache, per (acct, app), lazily ------------------------------
+	// known=false covers BOTH "no manifest" and "the read failed", and in both
+	// cases this pass declines to mint or converge: every manifest-owned
+	// column (argv, the ceilings, hibernation) would otherwise be stamped from
+	// a zero value — an empty argv over a working one, on a blip. This is
+	// seedFor's seedKnown discipline, applied to a family where the manifest
+	// carries the RUN instruction rather than a seed.
+	//
+	// Declared BEFORE the record scan because placement is a scope axis and
+	// placement can be stated app-wide: deciding whether a record is in scope
+	// needs the manifest in hand. An unknown manifest resolves placement from
+	// the record alone (sidecarPlacement over a zero manifest) — and a manifest
+	// whose read FAILED has already disabled the removal phase, so an
+	// unknowable placement can never evacuate anything.
+	manCache := map[acctApp]SidecarManifest{}
+	manKnown := map[acctApp]bool{}
+	manSeen := map[acctApp]bool{}
+	manifestFor := func(acct, app string) (SidecarManifest, bool) {
+		k := acctApp{acct, app}
+		if manSeen[k] {
+			return manCache[k], manKnown[k]
+		}
+		manSeen[k] = true
+		m, err := GetSidecarManifest(ctx, s, acct, app)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Absence IS the answer (design §3.1): sidecars are not
+				// enabled for this app. Not a read failure — removal stays
+				// armed for the pass — but the records themselves stay in
+				// recs, so nothing of theirs is retired on it.
+				log.Printf("provision: %s/%s has sidecar records but no sidecars manifest — not minting", acct, app)
+				return SidecarManifest{}, false
+			}
+			log.Printf("provision: sidecar manifest %s/%s: read failed: %v", acct, app, err)
+			readFailed = true
+			return SidecarManifest{}, false
+		}
+		manCache[k], manKnown[k] = *m, true
+		return manCache[k], manKnown[k]
 	}
 
 	// --- collect in-scope records --------------------------------------------
@@ -224,8 +277,34 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 			protect[host] = true
 			continue
 		}
+		// ValidateSidecarShape deliberately does not inspect Channel (it
+		// validates shape fields, and Channel is not one), but a channel-less
+		// record must not become — or converge — a route pinned to no channel:
+		// such a row resolves no release, so it has no build to exec, and the
+		// worker boot pass would try to run it against a symlink that does not
+		// exist. The console stamps a channel at create, so a record without
+		// one is malformed. Protected like a corrupted body: the record is
+		// there, it just cannot be used.
+		if rec.Channel == "" {
+			log.Printf("provision: skipping sidecar record %s: empty channel", key)
+			protect[host] = true
+			continue
+		}
 		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
 			continue // another agent's jurisdiction, not this pass's business
+		}
+		// Placement is the third scope axis (design §8), and it is applied
+		// HERE, beside region and pool, precisely so it behaves like them: a
+		// record this box may not run never enters recs, and the removal phase
+		// below therefore evacuates any row it left behind. "none" is a
+		// property of the BOX's network; "no-inbound" is a requirement of the
+		// WORKLOAD — the point of the two halves being independent is that a
+		// member gets a mechanical guarantee rather than an operator's promise,
+		// which a row left running on an inbound box would not be.
+		if m, _ := manifestFor(acct, app); !placeable(rec, m, cfg) {
+			log.Printf("provision: sidecar %s is not placeable here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
+				rec.Host, sidecarPlacement(rec, m), cfg.Inbound)
+			continue
 		}
 		// Two records claiming one host is a collision this pass cannot
 		// arbitrate silently: whichever this listing reaches FIRST wins, and
@@ -237,40 +316,6 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 			continue
 		}
 		recs[rec.Host] = rec
-	}
-
-	// --- manifest cache, per (acct, app), lazily ------------------------------
-	// known=false covers BOTH "no manifest" and "the read failed", and in both
-	// cases this pass declines to mint or converge: every manifest-owned
-	// column (argv, the ceilings, hibernation) would otherwise be stamped from
-	// a zero value — an empty argv over a working one, on a blip. This is
-	// seedFor's seedKnown discipline, applied to a family where the manifest
-	// carries the RUN instruction rather than a seed.
-	manCache := map[acctApp]SidecarManifest{}
-	manKnown := map[acctApp]bool{}
-	manSeen := map[acctApp]bool{}
-	manifestFor := func(acct, app string) (SidecarManifest, bool) {
-		k := acctApp{acct, app}
-		if manSeen[k] {
-			return manCache[k], manKnown[k]
-		}
-		manSeen[k] = true
-		m, err := GetSidecarManifest(ctx, s, acct, app)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				// Absence IS the answer (design §3.1): sidecars are not
-				// enabled for this app. Not a read failure — removal stays
-				// armed for the pass — but the records themselves stay in
-				// recs, so nothing of theirs is retired on it.
-				log.Printf("provision: %s/%s has sidecar records but no sidecars manifest — not minting", acct, app)
-				return SidecarManifest{}, false
-			}
-			log.Printf("provision: sidecar manifest %s/%s: read failed: %v", acct, app, err)
-			readFailed = true
-			return SidecarManifest{}, false
-		}
-		manCache[k], manKnown[k] = *m, true
-		return manCache[k], manKnown[k]
 	}
 
 	trashed := trashGate(ctx, s, "sidecar")
@@ -291,15 +336,6 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		}
 		m, mKnown := manifestFor(rec.Account, rec.App)
 		if !mKnown {
-			continue
-		}
-		// Placement (design §8). "none" is a property of the BOX's network;
-		// "no-inbound" is a requirement of the WORKLOAD, and the point of the
-		// two halves being independent is that a member gets a mechanical
-		// guarantee rather than an operator's promise.
-		if place := sidecarPlacement(rec, m); place == PlacementNoInbound && cfg.Inbound != InboundNone {
-			log.Printf("provision: not placing sidecar %s here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
-				rec.Host, place, cfg.Inbound)
 			continue
 		}
 		existing, ok := byHost[rec.Host]

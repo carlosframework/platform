@@ -205,7 +205,7 @@ func TestSidecarReconcileMints(t *testing.T) {
 func TestSidecarReconcileConvergesArgsFromTheManifest(t *testing.T) {
 	f := sidecarSetup(t)
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 	f.reconcile(t, ReconcileConfig{})
 
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"worker", "run"}})
@@ -221,7 +221,7 @@ func TestSidecarReconcileConvergesTheCeilings(t *testing.T) {
 	f := sidecarSetup(t)
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven",
 		Args: []string{"sidecar", "run"}, IdleSeconds: 300, MaxRunSeconds: 3600})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 	f.reconcile(t, ReconcileConfig{})
 
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven",
@@ -278,7 +278,7 @@ func TestSidecarReconcileConvergesChannelEnvironmentAndHibernate(t *testing.T) {
 func TestSidecarReconcileSkipsRemovalWhenAReadFailed(t *testing.T) {
 	f := sidecarSetup(t)
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 	keep := f.host("keep", "eleven")
 	f.mustUpsert(t, registry.Route{Host: keep, Kind: "sidecar", Slug: "keep",
 		App: "eleven", Account: f.sqid, Provisioned: true})
@@ -309,6 +309,35 @@ func TestSidecarReconcileProtectsAMalformedRecord(t *testing.T) {
 	hasRoute(t, f.reg, host, "a record that cannot be PARSED is not a record that was retired")
 }
 
+// TestSidecarReconcileProtectsAChannellessRecord: a route with no channel
+// resolves no release, so it has no build to exec — the worker boot pass
+// would try to run it against a symlink that does not exist. The console
+// stamps a channel at create, so a record without one is malformed, and
+// malformed is exactly what protect is for: not minted, and not read as "the
+// bucket retired it" either.
+func TestSidecarReconcileProtectsAChannellessRecord(t *testing.T) {
+	f := sidecarSetup(t)
+	host := f.host("bot", "eleven")
+	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven",
+		Args: []string{"sidecar", "run"}, Channel: "stable"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"}) // no channel, no row yet
+	// A channel-less record whose row already exists: protected, not retired.
+	held := f.host("held", "eleven")
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "held", App: "eleven"})
+	f.mustUpsert(t, registry.Route{Host: held, Kind: "sidecar", Slug: "held",
+		App: "eleven", Account: f.sqid, Channel: "stable", Provisioned: true})
+	// A row with no record at all, to prove the removal phase still ran.
+	old := f.host("old", "eleven")
+	f.mustUpsert(t, registry.Route{Host: old, Kind: "sidecar", Slug: "old",
+		App: "eleven", Account: f.sqid, Provisioned: true})
+
+	f.reconcile(t, ReconcileConfig{})
+
+	noRoute(t, f.reg, host, "a channel-less record must not mint a row that can never resolve a release — the manifest's channel is the console door's default at CREATE time, not a runtime rescue")
+	hasRoute(t, f.reg, held, "a record that cannot be USED is not a record that was retired")
+	noRoute(t, f.reg, old, "protect is narrow: an unusable record holds back ITS OWN host only, and the pass's removal phase still runs")
+}
+
 // --- placement -------------------------------------------------------------------
 
 // TestSidecarReconcilePlacementGate pins §8's second half: a no-inbound
@@ -317,11 +346,11 @@ func TestSidecarReconcileProtectsAMalformedRecord(t *testing.T) {
 func TestSidecarReconcilePlacementGate(t *testing.T) {
 	f := sidecarSetup(t)
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Placement: PlacementNoInbound})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable", Placement: PlacementNoInbound})
 	// A second app whose MANIFEST asks for the placement, record silent.
 	f.putManifest(t, "relay", SidecarManifest{Schema: 1, App: "relay",
 		Args: []string{"relay"}, Placement: PlacementNoInbound})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "hub", App: "relay"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "hub", App: "relay", Channel: "stable"})
 
 	f.reconcile(t, ReconcileConfig{}) // an ordinary box: accepts inbound work
 	noRoute(t, f.reg, f.host("bot", "eleven"), "a no-inbound workload must not land on a box that accepts inbound work")
@@ -332,24 +361,53 @@ func TestSidecarReconcilePlacementGate(t *testing.T) {
 	hasRoute(t, f.reg, f.host("hub", "relay"), "it must land on a box that declares CARLOS_INBOUND=none")
 }
 
-// TestSidecarReconcilePlacementMismatchDoesNotRemove: a record this box may
-// not RUN is still a record the bucket has not retired. Declining to mint is
-// the reversible direction; deleting the row is not (registry.Delete purges
-// the route's capability grants), and nothing else would put it back.
-func TestSidecarReconcilePlacementMismatchDoesNotRemove(t *testing.T) {
+// TestSidecarReconcilePlacementChangeEvacuatesTheRow: placement is a SCOPE
+// axis, beside region and pool, so flipping a manifest to no-inbound takes the
+// row off a box that accepts inbound work — the same way repointing a
+// record's region moves an instance. Decline-but-keep would break the only
+// guarantee the axis exists to give: a member who asks that a bot only ever
+// run where there is no inbound path would find it still running on an
+// inbound box.
+func TestSidecarReconcilePlacementChangeEvacuatesTheRow(t *testing.T) {
 	f := sidecarSetup(t)
 	host := f.host("bot", "eleven")
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Placement: PlacementNoInbound})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
+	f.reconcile(t, ReconcileConfig{})
+	hasRoute(t, f.reg, host, "an unplaced record mints here")
+
+	// The app's owner now requires no inbound path anywhere it runs.
+	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven",
+		Args: []string{"sidecar", "run"}, Placement: PlacementNoInbound})
+
+	f.reconcile(t, ReconcileConfig{}) // this box accepts inbound work
+	noRoute(t, f.reg, host, "flipping placement to no-inbound must EVACUATE the row from an inbound box, not leave the bot running there")
+
+	f.reconcile(t, ReconcileConfig{Inbound: InboundNone}) // and land where it belongs
+	hasRoute(t, f.reg, host, "the same record must mint on a box that declares CARLOS_INBOUND=none")
+}
+
+// TestSidecarReconcilePlacementEvacuationObeysTheFailSafe: evacuation is a
+// removal, so it is governed by the pass-wide fail-safe like every other
+// removal. A read that failed anywhere this pass means this box cannot tell a
+// placement change from a blip, and a transient blip must never evacuate a
+// tenant's fleet.
+func TestSidecarReconcilePlacementEvacuationObeysTheFailSafe(t *testing.T) {
+	f := sidecarSetup(t)
+	host := f.host("bot", "eleven")
+	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven",
+		Args: []string{"sidecar", "run"}, Placement: PlacementNoInbound})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 	f.mustUpsert(t, registry.Route{Host: host, Kind: "sidecar", Slug: "bot",
 		App: "eleven", Account: f.sqid, Provisioned: true})
+	// An UNRELATED app's records cannot be read this pass.
+	f.putManifest(t, "relay", SidecarManifest{Schema: 1, App: "relay", Args: []string{"relay"}})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "hub", App: "relay", Channel: "stable"})
+	f.store.failReadsFor(SidecarsPrefix(f.sqid, "relay"))
 
-	f.reconcile(t, ReconcileConfig{}) // ordinary box: placement does not match
+	f.reconcile(t, ReconcileConfig{}) // placement does not match, but a read failed
 
-	rt := hasRoute(t, f.reg, host, "a placement this box cannot satisfy means DON'T MINT — it is not the bucket retiring the sidecar")
-	if rt.Args != "" {
-		t.Fatalf("Args = %q — a record this box may not place is a record this box does not act on at all", rt.Args)
-	}
+	hasRoute(t, f.reg, host, "a pass that could not read everything must evacuate nothing — the fail-safe governs placement removals too")
 }
 
 // --- the co-spawn conflict ---------------------------------------------------------
@@ -364,7 +422,7 @@ func TestSidecarReconcileRefusesHostWithAStagedCoSpawnFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 
 	f.reconcile(t, ReconcileConfig{})
 
@@ -379,7 +437,7 @@ func TestSidecarReconcileRefusesHostWithAStagedCoSpawnFile(t *testing.T) {
 func TestSidecarReconcileSkipsAnotherBoxesScope(t *testing.T) {
 	f := sidecarSetup(t)
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Region: "ie", Pool: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable", Region: "ie", Pool: "eleven"})
 	// A foreign box's own provisioned sidecar row, visible in this registry.
 	foreign := f.host("far", "eleven")
 	f.mustUpsert(t, registry.Route{Host: foreign, Kind: "sidecar", Slug: "far", App: "eleven",
@@ -399,7 +457,7 @@ func TestSidecarReconcileSkipsAnotherBoxesScope(t *testing.T) {
 func TestSidecarReconcileDryRunWritesNothing(t *testing.T) {
 	f := sidecarSetup(t)
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 	gone := f.host("gone", "eleven")
 	f.mustUpsert(t, registry.Route{Host: gone, Kind: "sidecar", Slug: "gone",
 		App: "eleven", Account: f.sqid, Provisioned: true})
@@ -419,7 +477,7 @@ func TestSidecarReconcileLeavesAForeignRowAlone(t *testing.T) {
 	f := sidecarSetup(t)
 	host := f.host("bot", "eleven")
 	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
-	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven"})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
 	f.mustUpsert(t, registry.Route{Host: host, Kind: "sidecar", Slug: "bot",
 		App: "eleven", Account: f.sqid, Args: `["hand","written"]`})
 
