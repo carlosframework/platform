@@ -203,6 +203,7 @@ type fakeBackend struct {
 	// sweep INSIDE a converge respawn's window (old child stopped, new one not
 	// yet installed) rather than hoping to hit it.
 	workerStartDelay time.Duration
+	workerEnterN     int // StartWorker calls ENTERED (before the delay)
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -325,6 +326,7 @@ func (b *fakeBackend) setSidecarErr(err error) {
 func (b *fakeBackend) StartWorker(_ context.Context, rt registry.Route, env map[string]string) (Proc, string, error) {
 	b.mu.Lock()
 	delay := b.workerStartDelay
+	b.workerEnterN++ // counted BEFORE the delay: "the exec has begun"
 	b.mu.Unlock()
 	if delay > 0 {
 		time.Sleep(delay) // outside the fake's own lock: a slow exec, not a stuck fake
@@ -374,6 +376,14 @@ func (b *fakeBackend) workerStarts() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.workerStartN
+}
+
+// workerEnters counts spawns that have BEGUN — the only way to know a test is
+// inside a slow exec rather than merely near one.
+func (b *fakeBackend) workerEnters() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.workerEnterN
 }
 
 func (b *fakeBackend) startCount() int {
@@ -2265,7 +2275,9 @@ func TestWorkerContactDefersSleep(t *testing.T) {
 	a.NoteWorkerContact("bot.x.internal")
 	clk.advance(9 * time.Second)
 	a.sweepOnce()
-	if a.entryCount() != 1 {
+	// entryAwake, not entryCount: a condemned entry still counts until its
+	// stop goroutine finishes, so a count here passes either way.
+	if !a.entryAwake("bot.x.internal") {
 		t.Fatal("agent-socket contact must defer the idle clock — it is a worker's only sign of life")
 	}
 }
@@ -2282,7 +2294,7 @@ func TestWorkerRouteIdleWindowOverridesPlatformDefault(t *testing.T) {
 	}
 	clk.advance(20 * time.Second)
 	a.sweepOnce()
-	if a.entryCount() != 1 {
+	if !a.entryAwake("bot.x.internal") {
 		t.Fatal("worker slept before its own idle window elapsed")
 	}
 	clk.advance(11 * time.Second)
@@ -2341,6 +2353,32 @@ func TestWakeWorkerIsIdempotent(t *testing.T) {
 	}
 	if n := b.workerStarts(); n != 1 {
 		t.Fatalf("workerStarts = %d, want 1 — a wake for an already-awake worker is a no-op, not a second child", n)
+	}
+}
+
+// An already-awake worker whose lease is gone is BROKEN, not up. WakeWorker
+// must stand it down and wake it afresh — reporting success to a boot pass or
+// an operator for a worker that cannot write is the one answer that makes a
+// dead sidecar look healthy.
+func TestWakeWorkerStandsDownALostLeaseAndRewakes(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.lastRep().setErr(errors.New("lease renewal failed"))
+
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("second WakeWorker: %v", err)
+	}
+	if n := b.workerStarts(); n != 2 {
+		t.Fatalf("workerStarts = %d — a wake for a worker with a lost lease must recycle it, not report success", n)
+	}
+	if !a.entryAwake("bot.x.internal") {
+		t.Fatal("the re-wake did not leave the worker awake")
+	}
+	if acquires, _, _ := b.counts(); acquires != 2 {
+		t.Fatalf("lease acquires = %d, want 2 — the stand-down must re-claim the lease", acquires)
 	}
 }
 
@@ -2447,6 +2485,45 @@ func TestDueSweepWakesASidecarAsAWorker(t *testing.T) {
 
 // --- the settle window --------------------------------------------------------
 
+// noteReadyAsChild reports readiness the way the real child must: presenting
+// the token it was handed in its env, which the agent socket (Task 7) matches
+// against WorkerToken before accepting anything. Calling NoteWorkerReady
+// directly would walk around the authorization the feature actually depends
+// on — and hide a token that is not visible until the wake resolves, which
+// would make this whole early-ready path dead code in production.
+func noteReadyAsChild(t *testing.T, a *Service, b *fakeBackend, host, version string) {
+	t.Helper()
+	presented := b.lastWorkerEnv()["CARLOS_SIDECAR_TOKEN"]
+	live := a.WorkerToken(host)
+	if presented == "" || live == "" || presented != live {
+		t.Fatalf("the agent socket would REFUSE this child's ready call: it presents %q, WorkerToken says %q", presented, live)
+	}
+	a.NoteWorkerReady(host, version)
+}
+
+// The child's very first call arrives while its wake is still resolving — that
+// call is what ends the settle window — so its credential must be live then,
+// not only once the entry is awake.
+func TestWorkerTokenIsLiveDuringTheSettleWindow(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	old := sidecarSettle
+	sidecarSettle = 5 * time.Second
+	defer func() { sidecarSettle = old }()
+
+	done := make(chan error, 1)
+	go func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) }()
+	waitFor(t, "the waking entry to appear", func() bool { return a.Owns("bot.x.internal") })
+	waitFor(t, "the child to be spawned", func() bool { return b.workerStarts() == 1 })
+
+	if tok := a.WorkerToken("bot.x.internal"); tok == "" {
+		t.Fatal("no token during the settle window — the socket would refuse the /v1/ready call it is waiting for")
+	}
+	noteReadyAsChild(t, a, b, "bot.x.internal", "v9") // releases the wake
+	if err := <-done; err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+}
+
 // A worker binds nothing, so there is no socket to probe: readiness is the
 // settle window. A child that exits INSIDE it never became a working sidecar —
 // that is a failed wake, and it must give the lease back exactly as a failed
@@ -2470,6 +2547,12 @@ func TestWorkerExitInSettleWindowFailsWakeAndReleasesLease(t *testing.T) {
 	}
 	if !b.lastWorker().isStopped() {
 		t.Fatal("the half-started child was not stopped")
+	}
+	// The credential is published at mint time so the child can call
+	// /v1/ready during the window — a wake that FAILED must still take it
+	// away, which the entry's deletion does.
+	if tok := a.WorkerToken("bot.x.internal"); tok != "" {
+		t.Fatalf("WorkerToken = %q after a failed wake — a dead wake's credential must not stay live", tok)
 	}
 }
 
@@ -2495,7 +2578,7 @@ func TestWorkerSurvivingSettleWindowIsAwake(t *testing.T) {
 // …and a child that reports ready ends the window early: a fast sidecar must
 // not pay ten seconds of dead time on every wake.
 func TestWorkerReadyEndsSettleWindowEarly(t *testing.T) {
-	a, _, _, _ := testActivator(t, time.Hour)
+	a, b, _, _ := testActivator(t, time.Hour)
 	old := sidecarSettle
 	sidecarSettle = 5 * time.Second
 	defer func() { sidecarSettle = old }()
@@ -2505,7 +2588,7 @@ func TestWorkerReadyEndsSettleWindowEarly(t *testing.T) {
 	go func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) }()
 
 	waitFor(t, "the waking entry to appear", func() bool { return a.Owns("bot.x.internal") })
-	a.NoteWorkerReady("bot.x.internal", "v9")
+	noteReadyAsChild(t, a, b, "bot.x.internal", "v9")
 
 	select {
 	case err := <-done:
@@ -2538,11 +2621,11 @@ func TestAlwaysOnWorkerCrashRestartsWithGrowingBackoff(t *testing.T) {
 	}
 
 	// Crash 1: restarted at once, and the 2s delay is armed for the next.
+	// The spawn runs off a.mu (a bucket materialize must never be held across
+	// the global mutex), so the count is awaited, not read straight after.
 	b.lastWorker().kill()
 	a.sweepOnce()
-	if n := b.workerStarts(); n != 2 {
-		t.Fatalf("workerStarts = %d after the first crash, want 2 (an always-on worker's exit is a crash)", n)
-	}
+	waitForRestart(t, a, b, "bot.x.internal", 2)
 	if a.entryCount() != 1 {
 		t.Fatal("the crashed worker's entry was torn down — an always-on worker restarts in place")
 	}
@@ -2550,30 +2633,39 @@ func TestAlwaysOnWorkerCrashRestartsWithGrowingBackoff(t *testing.T) {
 		t.Fatalf("lease releases = %d — an in-place restart must not churn the lease", n)
 	}
 
-	// Crash 2 inside the backoff: NOT restarted yet.
+	// Crash 2 inside the backoff: NOT restarted yet. entryRespawning is set
+	// synchronously under the sweep's own lock, so its absence right after the
+	// sweep is a fact, not a race.
 	b.lastWorker().kill()
 	a.sweepOnce()
-	if n := b.workerStarts(); n != 2 {
-		t.Fatalf("workerStarts = %d — a crash inside the backoff must wait, not hot-loop", n)
+	if a.entryRespawning("bot.x.internal") || b.workerStarts() != 2 {
+		t.Fatalf("workerStarts = %d — a crash inside the backoff must wait, not hot-loop", b.workerStarts())
 	}
 	clk.advance(2 * time.Second)
 	a.sweepOnce()
-	if n := b.workerStarts(); n != 3 {
-		t.Fatalf("workerStarts = %d after the backoff elapsed, want 3", n)
-	}
+	waitForRestart(t, a, b, "bot.x.internal", 3)
 
 	// Crash 3: the delay has DOUBLED — 2s is no longer enough.
 	b.lastWorker().kill()
 	clk.advance(2 * time.Second)
 	a.sweepOnce()
-	if n := b.workerStarts(); n != 3 {
-		t.Fatalf("workerStarts = %d — the backoff must double after each crash, not stay at %s", n, sidecarRestartBase)
+	if a.entryRespawning("bot.x.internal") || b.workerStarts() != 3 {
+		t.Fatalf("workerStarts = %d — the backoff must double after each crash, not stay at %s", b.workerStarts(), sidecarRestartBase)
 	}
 	clk.advance(3 * time.Second)
 	a.sweepOnce()
-	if n := b.workerStarts(); n != 4 {
-		t.Fatalf("workerStarts = %d once the doubled backoff elapsed, want 4", n)
-	}
+	waitForRestart(t, a, b, "bot.x.internal", 4)
+}
+
+// waitForRestart waits until a supervised respawn has both spawned its child
+// and INSTALLED it — the install and the interlock clear happen in one
+// critical section, so waiting on the pair is what makes the next kill land on
+// the new child rather than the outgoing one.
+func waitForRestart(t *testing.T, a *Service, b *fakeBackend, host string, want int) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("restart #%d of %s", want, host), func() bool {
+		return b.workerStarts() == want && !a.entryRespawning(host)
+	})
 }
 
 // A run that lasted sidecarHealthyRun earns a fresh backoff — one crash a day
@@ -2585,15 +2677,14 @@ func TestAlwaysOnWorkerHealthyRunResetsBackoff(t *testing.T) {
 	}
 	b.lastWorker().kill()
 	a.sweepOnce() // restart 1 — backoff now 2s
+	waitForRestart(t, a, b, "bot.x.internal", 2)
 
 	// The replacement runs healthily for well past the healthy-run mark, then
 	// dies: the next restart is immediate, not delayed.
 	clk.advance(sidecarHealthyRun + time.Minute)
 	b.lastWorker().kill()
 	a.sweepOnce()
-	if n := b.workerStarts(); n != 3 {
-		t.Fatalf("workerStarts = %d — a crash after a healthy run must restart immediately on a reset backoff", n)
-	}
+	waitForRestart(t, a, b, "bot.x.internal", 3)
 }
 
 // A restart is a new incarnation: a fresh token, so the dead child's
@@ -2606,6 +2697,7 @@ func TestAlwaysOnWorkerRestartMintsANewToken(t *testing.T) {
 	first := a.WorkerToken("bot.x.internal")
 	b.lastWorker().kill()
 	a.sweepOnce()
+	waitForRestart(t, a, b, "bot.x.internal", 2)
 
 	second := a.WorkerToken("bot.x.internal")
 	if second == "" || second == first {
@@ -2654,6 +2746,126 @@ func TestAlwaysOnWorkerIgnoresIdleClockAndMaxRun(t *testing.T) {
 	// sweep would still see the entry it just condemned.
 	if !a.entryAwake("bot.x.internal") {
 		t.Fatal("an always-on worker was stopped by an idle window or a run ceiling — nothing would ever wake it again")
+	}
+}
+
+// A supervised restart must not exec while holding the activator's global
+// mutex: ExecBackend.StartWorker materializes the build from the bucket when
+// live/<host> is dangling, and a slow fetch held across a.mu stalls every
+// request wake, Owns and Shutdown on the box.
+func TestWorkerCrashRestartSpawnsOffTheActivatorLock(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.mu.Lock()
+	b.workerStartDelay = 400 * time.Millisecond // a slow exec: a bucket fetch
+	b.mu.Unlock()
+	b.lastWorker().kill()
+
+	start := time.Now()
+	a.sweepOnce()
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("sweepOnce took %s — the sweeper is doing the exec itself, under a.mu", elapsed)
+	}
+	waitFor(t, "the restart to be in flight", func() bool { return a.entryRespawning("bot.x.internal") })
+
+	// The lock must be free for everyone else while the spawn runs.
+	start = time.Now()
+	owns := a.Owns("bot.x.internal")
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("Owns blocked %s behind a respawn — the spawn is holding the global mutex", elapsed)
+	}
+	if !owns {
+		t.Fatal("Owns lost the entry mid-restart")
+	}
+	waitFor(t, "the restart to land", func() bool { return b.workerStarts() == 2 })
+}
+
+// A respawn must never spawn a child after the lease has gone. Shutdown
+// announces itself first, so a respawn still in flight abandons rather than
+// starting a process that would write the tenant's DB with no single-writer
+// claim behind it — and possibly outlive the agent as an orphan.
+func TestShutdownStopsARespawnFromOutlivingTheLease(t *testing.T) {
+	a, b, clk, ver := shippingActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.mu.Lock()
+	b.workerStartDelay = 500 * time.Millisecond
+	b.mu.Unlock()
+
+	ver.Store("v2")
+	a.sweepOnce()
+	clk.advance(ConvergeGrace + time.Minute)
+	a.sweepOnce() // starts the respawn
+	waitFor(t, "the respawn to be in flight", func() bool { return a.entryRespawning("bot.x.internal") })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.Shutdown(ctx)
+
+	if a.entryCount() != 0 {
+		t.Fatal("Shutdown returned with entries still live")
+	}
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d at shutdown-return — a child was spawned after the lease was released", n)
+	}
+	// …and none appears afterwards either: the goroutine must have abandoned,
+	// not merely been outrun.
+	time.Sleep(700 * time.Millisecond)
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d after shutdown — an orphan was spawned once the agent had gone", n)
+	}
+	for i, p := range b.workers {
+		if !p.isStopped() {
+			t.Fatalf("worker child %d was left running by Shutdown", i)
+		}
+	}
+}
+
+// A stop that lands AFTER a respawn has committed to spawning must not release
+// the lease under it: the child appearing moments later would write the
+// tenant's DB with no single-writer claim behind it. Bounce is the case
+// Shutdown's announcement does not cover.
+func TestStopWaitsOutAnInFlightRespawn(t *testing.T) {
+	a, b, clk, ver := shippingActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.mu.Lock()
+	b.workerStartDelay = 400 * time.Millisecond
+	b.mu.Unlock()
+
+	ver.Store("v2")
+	a.sweepOnce()
+	clk.advance(ConvergeGrace + time.Minute)
+	a.sweepOnce()
+	// Inside the exec, i.e. PAST the respawn's own pre-spawn check: from here
+	// a stop can only be raced, which is what the wait exists for.
+	waitFor(t, "the respawn's exec to begin", func() bool { return b.workerEnters() == 2 })
+
+	if !a.Bounce("bot.x.internal") {
+		t.Fatal("Bounce found no awake worker to stop")
+	}
+	// The lease must still be held for as long as the exec is running. Watched
+	// against the SPAWN's own progress (workerStarts rises only when
+	// StartWorker returns), not against the entry: a stop that ignored the
+	// respawn would delete the entry in the same breath as closing the lease,
+	// leaving nothing to ask.
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if b.lastRep().isClosed() && b.workerStarts() < 2 {
+			t.Fatal("the lease was released while a respawn's exec was still running — the child appearing behind it would have no single-writer claim")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	waitFor(t, "the stop to complete", func() bool { return a.entryCount() == 0 })
+	for i, p := range b.workers {
+		if !p.isStopped() {
+			t.Fatalf("worker child %d survived the stop", i)
+		}
 	}
 }
 
