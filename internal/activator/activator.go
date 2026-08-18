@@ -1320,9 +1320,12 @@ func workerEnv(socket, host, token string) map[string]string {
 	}
 }
 
-// restartWorkerLocked replaces an ALWAYS-ON worker's dead child — the caller
-// holds a.mu and has already established that e is an awake worker with
-// `hibernate: false` and an exited proc.
+// restartWorkerLocked replaces a worker's dead child — the caller holds a.mu
+// and has already established that e is an awake worker whose proc has
+// exited, and that the exit is one that must be restarted: ANY exit for an
+// always-on worker (`hibernate: false` — the record exists ⇒ the process
+// runs), or a non-zero exit for a hibernating one (a crash; a clean exit is
+// that bot finishing its work, and parks instead).
 //
 // Restart=always without a supervisor, the co-spawn path's rule applied to a
 // standalone member: doubling backoff from sidecarRestartBase to
@@ -1334,7 +1337,10 @@ func workerEnv(socket, host, token string) map[string]string {
 //
 // In place, not through a stop and re-wake: the lease and the replication are
 // still ours (only the child died), and design §7.2 says an always-on worker
-// runs with no lease churn.
+// runs with no lease churn. A hibernating worker restarted here keeps its
+// lease for the same reason — with the consequence, recorded at the sweep's
+// exited arm, that a crash LOOP holds that lease until an operator or the
+// record intervenes.
 func (a *Service) restartWorkerLocked(e *actEntry, now time.Time) {
 	if !e.spawnedAt.IsZero() && now.Sub(e.spawnedAt) >= sidecarHealthyRun {
 		e.workerBackoff = 0
@@ -1825,10 +1831,18 @@ func (a *Service) sweepOnce() {
 			//     finished.
 			//
 			// The restart carries the same doubling backoff, so a crash loop
-			// paces itself. It is checked BEFORE the idle arm on purpose: a
-			// crashing child is failing, not idle, and what bounds a
-			// permanent crash loop is max_run (below) — the ceiling declared
-			// for exactly that shape of misbehaviour.
+			// PACES itself — it is not terminated. Nothing below this arm ever
+			// runs for a crashing child: this branch continues unconditionally
+			// while the proc reads as exited, and a successful respawn resets
+			// both spawnedAt and lastActive, so neither max_run nor the idle
+			// clock can fire between crashes. A hibernating sidecar that
+			// crash-loops therefore keeps its entry and its lease at a 2s→1m
+			// cadence until an operator parks it (a wake stands a broken
+			// worker down and recycles it) or its record goes away. A
+			// crash-COUNT ceiling that parks after N failures is the right
+			// bound and is filed as a follow-up: it is a design decision about
+			// when the platform gives up on a member's bot, not a detail of
+			// this arm.
 			if e.worker && (!e.route.Hibernate || procCrashed(e.proc)) {
 				a.restartWorkerLocked(e, now)
 				continue

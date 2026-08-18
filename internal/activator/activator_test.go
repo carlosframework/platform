@@ -2630,6 +2630,50 @@ func TestWorkerSleepingBeforeItsDueTimeStillWakesForIt(t *testing.T) {
 	waitFor(t, "the scheduled wake", func() bool { return b.workerStarts() == 2 })
 }
 
+// A FAILED due-fired wake must consume NOTHING. The index is the retry — the
+// due sweep's own contract for a wake that could not complete — and consuming
+// on failure would convert harmless churn into the far worse bug: a sidecar
+// whose only way back up has been erased, silently, by a wake that never
+// happened.
+func TestFailedDueFiredWakeConsumesNothing(t *testing.T) {
+	a, b, clk, reg := testActivator(t, 10*time.Second)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	fired := clk.now().Unix() - 1
+	if err := reg.SetNextDue(rt.Host, fired); err != nil {
+		t.Fatalf("set next due: %v", err)
+	}
+	b.mu.Lock()
+	b.workerErr = errors.New("no build to exec") // the wake fails at the spawn
+	b.mu.Unlock()
+
+	a.sweepOnce()
+	waitFor(t, "the failed wake to clear its entry", func() bool { return a.entryCount() == 0 })
+	got, err := reg.Get(rt.Host)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.NextDue != fired {
+		t.Fatalf("next_due = %d after a FAILED due wake, want %d — the schedule is the retry, and a sidecar whose next_due is erased by a wake that never happened has no way back up at all", got.NextDue, fired)
+	}
+
+	// The next sweep retries it, exactly as the due sweep's own comment says.
+	a.sweepOnce()
+	waitFor(t, "the retry", func() bool { return b.workerStarts() == 2 })
+
+	// …and once a wake actually succeeds, THAT one consumes the schedule.
+	b.mu.Lock()
+	b.workerErr = nil
+	b.mu.Unlock()
+	a.sweepOnce()
+	waitFor(t, "the successful wake", func() bool { return a.entryAwake(rt.Host) })
+	if got, err := reg.Get(rt.Host); err != nil || got.NextDue != 0 {
+		t.Fatalf("next_due = %+v (%v) after the wake that SUCCEEDED, want 0", got, err)
+	}
+}
+
 // The consumption is conditional on the row still holding the value that
 // fired: the child spawned by this very wake may post its NEXT due time over
 // the agent socket during the settle window, and an unconditional clear would
