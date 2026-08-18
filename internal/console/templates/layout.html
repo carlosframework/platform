@@ -60,15 +60,21 @@
      width/height of their own, so they size to the text beside them and
      inherit its colour. */
   .icon { width: 1em; height: 1em; flex: none; vertical-align: -0.125em; }
+  /* flex-wrap on BOTH the header and its nav: without it the account
+     switcher and the five nav links sit on one unbreakable line, which at a
+     phone width is wider than the screen — and because it is the header, it
+     made EVERY page in this console scroll sideways, not just a wide one.
+     Found by the browser harness (logspane_ui_test.go) rather than by
+     anyone looking, which is the whole argument for having one. */
   header {
     max-width: 64rem; margin: 0 auto; padding: 1.4rem 0;
-    display: flex; align-items: baseline; gap: 1rem;
+    display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap;
     border-bottom: 1px solid var(--rule);
   }
   header .brand a { font-weight: 700; color: var(--ink); text-decoration: none; }
   header nav {
-    margin-left: auto; display: flex; align-items: baseline; gap: 1rem;
-    font-size: 0.9rem;
+    margin-left: auto; display: flex; align-items: baseline; gap: 0.6rem 1rem;
+    flex-wrap: wrap; font-size: 0.9rem;
   }
   header .addr { color: var(--muted); }
   /* The account switcher sits where the wordmark used to: a <details>

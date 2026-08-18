@@ -140,6 +140,37 @@ jobs:
           MINIO_DENIED_BUCKET: denied-bucket
         run: go test ./internal/objstore/ -run TestDeliveredContractMinio -count=1 -v
 
+  # Layout invariants that only exist once a browser has laid the page out:
+  # a monospaced pane's columns lining up, a page never scrolling sideways,
+  # muted ink staying legible on its ground in BOTH colour schemes. They
+  # cannot be asserted against a string of HTML, and before this job they
+  # were carried by somebody promising to look — which is how the console's
+  # header came to overflow every page at phone width, unnoticed, until the
+  # harness measured it on its first run.
+  #
+  # NOT part of the gate, deliberately: it is behind the `browser` build tag
+  # so `go test ./...` neither compiles nor runs it, and continue-on-error
+  # keeps a flaky headless Chrome from ever standing between a good change
+  # and main. It reports; it does not block.
+  #
+  # CARLOS_TEST_BROWSER_REQUIRED turns "no browser found" from a skip into a
+  # failure. Without it a runner image that quietly dropped Chrome would
+  # produce a green job that tested nothing, which is worse than a red one.
+  browser:
+    name: browser layout (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: browser layout tests
+        env:
+          CARLOS_TEST_BROWSER_REQUIRED: "1"
+        run: go test -tags browser ./internal/console/ -run 'TestLogsPane' -count=1 -v
+
   gofmt:
     name: gofmt (changed files)
     runs-on: ubuntu-latest
