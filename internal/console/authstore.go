@@ -489,49 +489,6 @@ VALUES (?, ?, ?, '', ?, 0, ?, ?, ?)`,
 	return raw, nil
 }
 
-// CLIAppToken resolves a bearer token to the account and app it is bound to;
-// ok is false for unknown, revoked and expired tokens — and for every USER
-// token, which is the containment property read from this side: the app gate
-// must not accept a person's credential just because it is valid.
-//
-// NO PRODUCTION CALLER since apiInstancePrincipal collapsed into the shared
-// principal path (spec 2026-08-18 §5): CLIPrincipal reads a kind='app' row
-// now, and reads it as a service principal holding role `instance`. This is
-// kept as the direct pin on the LEGACY read path — authstore_test.go
-// exercises expiry, the user-token refusal and the after-reopen read against
-// this function without an HTTP server in the way — so that the row shape
-// those tests describe stays described even as the gate above it moves.
-// Delete it when that coverage moves to CLIPrincipal, not before.
-func (s *Store) CLIAppToken(rawToken string, now time.Time) (int64, string, bool) {
-	if rawToken == "" {
-		return 0, "", false
-	}
-	hash := hashToken(rawToken)
-	var storedHash, kind, app string
-	var accountID, expires int64
-	err := s.db.QueryRow(`SELECT token_hash, kind, account_id, app, expires_at
-FROM cli_tokens WHERE token_hash = ?`, hash).
-		Scan(&storedHash, &kind, &accountID, &app, &expires)
-	if err != nil {
-		return 0, "", false
-	}
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
-		return 0, "", false
-	}
-	if kind != cliKindApp {
-		return 0, "", false
-	}
-	// 0 is "never" (see NewAppToken); any other value is still honoured, so a
-	// bounded app token remains expressible without a second code path.
-	if !(expires == 0 || now.Unix() <= expires) {
-		return 0, "", false
-	}
-	// Best-effort: "last used" is for the owner's benefit on the tokens page,
-	// and a failed write must not fail the request it is annotating.
-	s.db.Exec(`UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
-	return accountID, app, true
-}
-
 // CLITokenAddress resolves a bearer token to the address that approved it; ok
 // is false for unknown, revoked and expired tokens. This is the whole
 // authorization decision for every CLI-facing endpoint.

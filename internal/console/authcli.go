@@ -348,7 +348,18 @@ func (s *Server) registerCLIRoutes() {
 	// `instances-manifest` is the member-facing half of `carlos instances
 	// enable` (issue #66): a literal sibling of instances/, never under it,
 	// so a host named "instances-manifest" could still never reach it.
-	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceEnable)
+	//
+	// The zero Set, for the same escalation cut the mint door takes. This
+	// door writes the MANIFEST — standing policy about which domain, pool,
+	// regions and channel the app may ever be brought up on — and a
+	// credential the app itself holds must not be able to rewrite the
+	// bounds it runs inside. It takes no authority away: handleAPIInstanceEnable
+	// has always gated on apiAccountApp, which could not see a non-person at
+	// all, so no app token has ever reached it. The registration is where
+	// that is now said, because a registration reading "instance may pass"
+	// while the handler refuses is a registration that lies. As at the mint
+	// door, the ANSWER a credential gets here moves from 401 to 403.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Set{}, s.handleAPIInstanceEnable)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceList)
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.

@@ -245,18 +245,27 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 // the answer stays a constant function of the credential rather than telling
 // a service whether the path it named is its own.
 //
-// It is the inner of two walls at the doors whose subject is a human act:
+// It is the INNER of two walls at the doors whose subject is a human act:
 // minting a credential (a credential may never mint a credential) and
 // enabling instances (the manifest is standing policy about what may be
-// brought into existence). cliRoute is the outer wall at the mint doors,
-// which are registered with the zero Set and so are closed to every role.
-// The inner wall used to be a side effect of those handlers resolving their
-// caller through cliUser; folding that resolution into the shared
-// principal-aware path removed it, so it is stated here deliberately instead
-// of being inherited by accident.
+// brought into existence). Both are registered with the zero Set, so no role
+// reaches either — and THAT registration is the load-bearing wall. The role
+// table is the single source of truth for what a service credential may
+// reach, and a caller refused there never arrives here at all.
+//
+// This second wall is not redundancy. Before service principals, those
+// handlers refused a non-person IMPLICITLY: they resolved through
+// apiAccountApp, which resolved through cliUser, which answers for nobody but
+// a person. Collapsing that resolution into the principal-aware path removed
+// the refusal, and an invariant a handler relies on should not be left
+// depending solely on a line in another file staying right. So the
+// person-only semantics are stated where the handler is, not only where it
+// is registered.
 //
 // It reads the principal cliRoute already resolved, so it costs no second
-// lookup. Pinned by TestAPIInstanceEnableRefusals and TestEnableStaysAHumanAct.
+// lookup. Pinned directly by TestApiPersonIsTheInnerWall, because the closed
+// registrations mean no request can ever deliver a service principal to it
+// through the mux.
 func (s *Server) apiPerson(w http.ResponseWriter, r *http.Request) bool {
 	p, ok := principalFrom(r.Context())
 	if !ok || p.Kind != PrincipalUser {

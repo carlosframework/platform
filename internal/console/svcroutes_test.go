@@ -54,6 +54,13 @@ var closedDoors = []string{
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
+	// Enabling instances writes the MANIFEST — standing policy about which
+	// domain, pool, regions and channel the app may ever be brought up on.
+	// A credential the app itself holds must not rewrite the bounds it runs
+	// inside, and none ever has: handleAPIInstanceEnable gates on
+	// apiAccountApp, which could not see a non-person at all. Closing it at
+	// the registration says so where the role table can be read.
+	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
 	"POST /api/cli/fleets/{account}/new",
@@ -142,11 +149,20 @@ var exemptFromLegacyPin = map[string]bool{
 // CARLOS_INSTANCE_TOKEN. A tidy `instance` role meaning "the instance verbs"
 // would 403 that router on the next console deploy.
 //
+// PUT .../instances-manifest IS ABSENT ON PURPOSE, and its absence is a
+// correction rather than an oversight. The first draft of this list was built
+// from the route registrations filed under "instances" instead of from each
+// handler's actual gate, and it wrongly included the enable door.
+// handleAPIInstanceEnable has always gated on apiAccountApp, which refused a
+// non-person at cliUser with a 401 — no app token has ever reached it. So it
+// is not legacy reach, it is a door that is closed (svcrole.Set{}, see
+// closedDoors) and always was. Do not add it back without first making an app
+// token reach it on a pre-service-principals build.
+//
 // If this test fails because a door moved, that is the point: decide
 // deliberately, then update BOTH this list and the role table.
 func TestInstanceRoleMatchesTodaysAppTokenReach(t *testing.T) {
 	want := map[string]bool{
-		"PUT /api/cli/apps/{account}/{app}/instances-manifest":  true,
 		"GET /api/cli/apps/{account}/{app}/instances":           true,
 		"POST /api/cli/apps/{account}/{app}/instances":          true,
 		"GET /api/cli/apps/{account}/{app}/instances/{host}":    true,

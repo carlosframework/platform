@@ -12,8 +12,10 @@ package console
 // tell the machine from the human who minted its token.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"testing"
 	"time"
@@ -297,11 +299,9 @@ func TestServiceBoundToAVanishedAccountReachesNothing(t *testing.T) {
 
 // TestEnableStaysAHumanAct: enabling instances is policy — it writes the
 // manifest that says which domain, pool, regions and channel an app may ever
-// be brought up on. The role gate lets an `instance` credential as far as the
-// door (the legacy pin, TestInstanceRoleMatchesTodaysAppTokenReach), and the
-// handler's own person check is what refuses it, with the same 401 a
-// fabricated token meets. Collapsing apiInstancePrincipal removed the wall
-// that used to do this by accident; this pins the deliberate one.
+// be brought up on — so the door is registered with the zero Set and answers
+// every service credential, of either kind, with the closed-door 403. This
+// is the OUTER and load-bearing wall (ruling C25).
 func TestEnableStaysAHumanAct(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-scope-enable-human")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
@@ -314,9 +314,63 @@ func TestEnableStaysAHumanAct(t *testing.T) {
 		{"named service credential", named},
 		{"legacy app token", legacy},
 	} {
-		if status, _, body := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), c.tok, `{}`); status != http.StatusUnauthorized {
-			t.Errorf("%s enabling instances = %d %s, want 401", c.what, status, body)
+		status, _, body := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), c.tok, `{}`)
+		if status != http.StatusForbidden {
+			t.Errorf("%s enabling instances = %d %s, want 403", c.what, status, body)
 		}
+	}
+	// A member still enables, which is the point of the door.
+	member := cliToken(t, fx, "alice@keymail.dev", "code-scope-enable-member")
+	if status, _, body := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Errorf("member enabling instances = %d %s, want 200", status, body)
+	}
+}
+
+// TestApiPersonIsTheInnerWall tests apiPerson DIRECTLY, because the two doors
+// that use it are both registered with the zero Set and so can never deliver
+// a service principal to it through the mux.
+//
+// That is exactly why it is worth testing rather than deleting. The
+// registration is the load-bearing wall; this is the second one, and it
+// exists because a handler whose semantics are person-only should not depend
+// solely on a line in another file staying right. Before this branch the
+// refusal was implicit — apiAccountApp resolved through cliUser, which
+// answers for nobody but a person — and collapsing that resolution into the
+// principal-aware path destroyed the invariant. apiPerson restores it as
+// something stated rather than inherited.
+func TestApiPersonIsTheInnerWall(t *testing.T) {
+	fx := newConsoleFixture(t)
+	for _, c := range []struct {
+		what string
+		p    Principal
+		want bool
+	}{
+		{"a person", Principal{Kind: PrincipalUser, Address: "paul@keymail.dev"}, true},
+		{"a named service credential",
+			Principal{Kind: PrincipalService, Address: serviceMinter, AccountID: OpsAccountID,
+				Name: "hub", Role: svcrole.Admin}, false},
+		{"a legacy app token",
+			Principal{Kind: PrincipalService, Address: serviceMinter, AccountID: OpsAccountID,
+				App: "kass", Role: svcrole.Instance}, false},
+	} {
+		r := httptest.NewRequest(http.MethodPut, "/api/cli/apps/bab/kass/instances-manifest", nil)
+		r = r.WithContext(context.WithValue(r.Context(), cliRouteKey{}, c.p))
+		rec := httptest.NewRecorder()
+		if got := fx.srv.apiPerson(rec, r); got != c.want {
+			t.Errorf("apiPerson(%s) = %v, want %v", c.what, got, c.want)
+		}
+		if c.want {
+			continue
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("apiPerson(%s) wrote %d, want the 401 cliUser gives", c.what, rec.Code)
+		}
+	}
+	// A request that never went through cliRoute carries no principal, and
+	// must not read as a zero-valued user principal with no address.
+	rec := httptest.NewRecorder()
+	if fx.srv.apiPerson(rec, httptest.NewRequest(http.MethodPut, "/x", nil)) {
+		t.Error("apiPerson passed a request with no principal on it")
 	}
 }
 
@@ -329,7 +383,8 @@ func TestEnableStaysAHumanAct(t *testing.T) {
 // HasAppIn a person's request has always been held to — so the credential
 // now stops where the app does. That is the right answer (a trashed app is
 // not a thing to provision into) and it is a change, so it gets a test
-// rather than a discovery.
+// rather than a discovery. It is a NARROWING and it is meant: do not "fix"
+// it back by dropping the HasAppIn call for service principals.
 func TestServiceBindingDoesNotOutliveTheApp(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()

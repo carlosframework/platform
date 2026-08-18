@@ -840,12 +840,12 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 // Budgeted on the address-keyed write limiter for the same reason: the
 // principal a mint belongs to is a person.
 //
-// That 401 is the INNER of two walls. The outer is cliRoute: this door is
-// registered with the zero Set, so no role — admin included — reaches it at
-// all (TestNoRoleReachesAMintOrFleetDoor, TestAdminIsRefusedAtAClosedDoor).
-// Both are kept, because the inner one used to be a side effect of resolving
-// through cliUser and would otherwise have vanished the day that resolution
-// became principal-aware.
+// That 401 is the INNER of two walls, and it is the one nothing can reach:
+// the outer is cliRoute, where this door's zero Set refuses every role,
+// admin included (TestNoRoleReachesAMintOrFleetDoor,
+// TestAdminIsRefusedAtAClosedDoor). Both are kept, because the inner one
+// used to be a side effect of resolving through cliUser and would otherwise
+// have vanished the day that resolution became principal-aware.
 func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) {
 	if !s.apiPerson(w, r) {
 		return
@@ -916,16 +916,14 @@ const (
 // to rewrite the bounds it runs inside. Budgeted on the address-keyed write
 // limiter for the same reason.
 //
-// The role table DOES list this door under `instance` (spec §5, and
-// TestInstanceRoleMatchesTodaysAppTokenReach pins it), so the role gate
-// passes an app token through to here. That is not a contradiction: role is
-// the outer wall and person-only is the inner one, and this handler is the
-// only place the inner one can be stated, because it is a fact about the
-// SUBJECT of the door rather than about the caller's role. Before service
-// principals it was a side effect of resolving through cliUser; making the
-// resolution principal-aware turned it into something that has to be said
-// out loud. Pinned by TestAPIInstanceEnableRefusals and
-// TestEnableStaysAHumanAct.
+// The door is registered with the zero Set (authcli.go), so no role reaches
+// it and a service credential is refused out at cliRoute with the same 403
+// the mint door gives. That registration is the load-bearing wall; apiPerson
+// is the second one, stated here because the person-only rule is a fact
+// about the SUBJECT of this door rather than about any caller's role, and
+// because it used to hold only as a side effect of resolving through
+// cliUser. Pinned by TestAPIInstanceEnableRefusals, TestEnableStaysAHumanAct
+// and TestApiPersonIsTheInnerWall.
 func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request) {
 	if !s.apiPerson(w, r) {
 		return
