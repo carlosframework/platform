@@ -662,3 +662,52 @@ func TestRevokedServicePrincipalAbsentFromCLITokens(t *testing.T) {
 		}
 	}
 }
+
+// TestCLIPrincipalUserRowWithZeroExpiryIsExpired: expires_at = 0 means
+// "never" for an app or service row and "the epoch" — expired — for a
+// person's. That asymmetry is deliberate and it is the ONE place the two
+// resolvers could have drifted apart: CLITokenAddress has always read a
+// person's 0 as expired, and CLIPrincipal is on its way to replacing it.
+// NewCLIToken always stamps now+CLITokenTTL, so no such row exists today;
+// this is the guard against the day one does, because inheriting the
+// service kinds' "never" would make it an immortal credential.
+func TestCLIPrincipalUserRowWithZeroExpiryIsExpired(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	insert := func(raw string, expires int64) {
+		t.Helper()
+		if _, err := s.db.Exec(`INSERT INTO cli_tokens
+(token_hash, address, label, remote_addr, created_at, expires_at, kind, account_id, app)
+VALUES (?, 'paul@example.test', 'terminal', '', ?, ?, ?, 0, '')`,
+			hashToken(raw), now.Unix(), expires, cliKindUser); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The control: an ordinary, unexpired person's row resolves. Without
+	// this the assertion below could pass on a malformed insert.
+	live, err := randomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(live, now.Add(time.Hour).Unix())
+	p, ok := s.CLIPrincipal(live, now)
+	if !ok || p.Kind != PrincipalUser || p.Address != "paul@example.test" {
+		t.Fatalf("CLIPrincipal(live user row) = %+v,%v; want paul as a person", p, ok)
+	}
+
+	// The guard: the same row with expires_at = 0.
+	immortal, err := randomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(immortal, 0)
+	if p, ok := s.CLIPrincipal(immortal, now); ok {
+		t.Errorf("CLIPrincipal(user row, expires_at=0) = %+v, ok; want refused — 0 is never for a service, the epoch for a person", p)
+	}
+	// And the two resolvers agree, which is the property that has to survive
+	// cliUser being folded into this one.
+	if _, ok := s.CLITokenAddress(immortal, now); ok {
+		t.Error("CLITokenAddress(user row, expires_at=0) = ok; the two resolvers disagree")
+	}
+}

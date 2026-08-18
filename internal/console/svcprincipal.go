@@ -87,9 +87,27 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 	if revoked != 0 {
 		return Principal{}, false
 	}
-	// 0 is "never" (app and service tokens); any other value is still
-	// honoured.
-	if !(expires == 0 || now.Unix() <= expires) {
+	// Expiry, and it is NOT one rule for every kind.
+	//
+	// For an app or service row, expires_at = 0 means never: both minters
+	// write it deliberately (NewAppToken and NewServicePrincipal both
+	// document the trade — a production path that dies on day 91 is worse
+	// than a long-lived credential whose rotation is one command, and
+	// revocation is the control).
+	//
+	// For a PERSON's row, 0 means the Unix epoch, which is to say expired,
+	// exactly as CLITokenAddress has always read it. NewCLIToken always
+	// stamps now+CLITokenTTL so no such row exists today — but this
+	// function is on its way to becoming the ONLY resolver, cliUser
+	// included, and at that moment its reading of 0 becomes the person's
+	// expiry rule. A kind that never expires is a decision each minter
+	// makes; inheriting it by accident would turn any user row that ever
+	// carried 0 into an immortal credential.
+	if kind == cliKindUser {
+		if now.Unix() > expires {
+			return Principal{}, false
+		}
+	} else if !(expires == 0 || now.Unix() <= expires) {
 		return Principal{}, false
 	}
 	var p Principal

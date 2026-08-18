@@ -249,6 +249,17 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 			return
 		}
 		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
+			if allow.Empty() {
+				// A closed door has no role that would work, so naming the
+				// caller's role and an empty list ("needs one of []") would
+				// read as a bug and send whoever hit it looking for the role
+				// that opens it. There is none: this is the escalation cut.
+				// Constant for every role and every account segment, which
+				// keeps it as leak-free as the refusal below.
+				jsonError(w, http.StatusForbidden,
+					"this door is closed to service credentials — no role reaches it; it needs a person")
+				return
+			}
 			jsonError(w, http.StatusForbidden, fmt.Sprintf(
 				"this credential holds role %q; this door needs one of %v", p.Role, allow.Roles()))
 			return
