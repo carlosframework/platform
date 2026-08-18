@@ -197,6 +197,21 @@ func (s *Store) migrateCLIAuth() error {
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS cli_tokens_account_name ON cli_tokens (account_id, name);`); err != nil {
 		return err
 	}
+	// Name uniqueness among live service principals is enforced by
+	// NewServicePrincipal's own COUNT-then-INSERT inside a transaction, which
+	// is race-free only because SetMaxOpenConns(1) (store.go) gives that
+	// transaction the sole connection — a fact this file cannot see. This
+	// UNIQUE partial index makes the invariant structural rather than
+	// resting on a pool setting two files away: it is scoped to
+	// kind='service' AND revoked_at=0 so it composes with the soft revoke —
+	// a revoked `hub` does not block a fresh `hub` of the same name. The
+	// transaction stays too, belt and braces, and is what turns a would-be
+	// constraint violation into the friendly ErrServiceNameTaken.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS cli_tokens_service_name
+ON cli_tokens (account_id, name)
+WHERE kind = 'service' AND revoked_at = 0;`); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -537,16 +552,14 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 	return addr, true
 }
 
-// CLITokens lists one address's live CLI credentials, newest first — the
-// listing the tokens page renders so an owner can see, and kill, every
-// terminal that speaks as them.
-func (s *Store) CLITokens(address string) ([]CLIToken, error) {
-	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at
-FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address)
-	if err != nil {
-		return nil, err
-	}
+// scanCLITokenRows drains a `cli_tokens` listing query into CLIToken values.
+// CLITokens (by address) and ServicePrincipals (by account) select the same
+// thirteen columns in the same order and need the same legacy-row
+// normalization — a kind='app' row's `role` column is ” in the database but
+// IS the instance role (spec §5). This is the one place that normalization
+// happens, so neither caller, nor any reader downstream of them, has to
+// re-derive it.
+func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 	defer rows.Close()
 	var out []CLIToken
 	for rows.Next() {
@@ -570,6 +583,23 @@ FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// CLITokens lists one address's live CLI credentials, newest first — the
+// listing the tokens page renders so an owner can see, and kill, every
+// terminal that speaks as them. revoked_at = 0: a soft-revoked service
+// principal minted under this address (see RevokeServicePrincipal) must not
+// render here as an unbadged, still-live, still-revocable row — the comment
+// above already promised "live", and until this filter the query did not
+// keep that promise.
+func (s *Store) CLITokens(address string) ([]CLIToken, error) {
+	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
+role, name, created_at, expires_at, last_used, revoked_at
+FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, token_hash`, address)
+	if err != nil {
+		return nil, err
+	}
+	return scanCLITokenRows(rows)
 }
 
 // RevokeCLIToken kills one token by its listing id, scoped to its owner: an
