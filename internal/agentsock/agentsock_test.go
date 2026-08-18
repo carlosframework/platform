@@ -176,6 +176,29 @@ func TestAgentSockEmptyStoredTokenIsNotABypass(t *testing.T) {
 	f.assertNoEffects(t, "empty stored token")
 }
 
+// A caller that names no host is refused HERE, not by the accident that the
+// activator's map happens to hold no "" key. This fake holds one deliberately:
+// if the refusal were delegated to WorkerToken, an anonymous caller presenting
+// this token would be authorized — and then act on host "", whatever that
+// turns out to mean downstream.
+func TestAgentSockAnonymousCallerIsRefusedHere(t *testing.T) {
+	f := &fakeWorkers{tokens: map[string]string{"": "sekrit", "bot.x.internal": "good"}}
+	h := New(f).Handler()
+	for _, path := range allVerbs {
+		body := ""
+		switch path {
+		case "/v1/ready":
+			body = `{"version":"v1"}`
+		case "/v1/next-due":
+			body = `{"at":1756}`
+		}
+		if rec := post(h, path, "", "sekrit", body); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s with no host header: code = %d, want 401 — an unnamed caller has nothing to authorize", path, rec.Code)
+		}
+	}
+	f.assertNoEffects(t, "anonymous caller")
+}
+
 func TestAgentSockTokenIsScopedToOneHost(t *testing.T) {
 	// The security property: possession of A's token says nothing about B.
 	f := &fakeWorkers{tokens: map[string]string{"a.x.internal": "tok-a", "b.x.internal": "tok-b"}}
@@ -493,12 +516,6 @@ func TestAgentSockOverTheRealSocket(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	waitFor(t, "socket to appear", func() bool { _, err := os.Stat(path); return err == nil })
 
-	if fi, err := os.Stat(path); err != nil {
-		t.Fatal(err)
-	} else if perm := fi.Mode().Perm(); perm&0o007 != 0 {
-		t.Fatalf("socket mode %o is reachable by other — the token is the boundary, but the mode should not widen the audience", perm)
-	}
-
 	cl := &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -526,6 +543,18 @@ func TestAgentSockOverTheRealSocket(t *testing.T) {
 	}
 	if code := call("bad"); code != http.StatusUnauthorized {
 		t.Fatalf("live bad token: %d", code)
+	}
+
+	// The mode is checked only AFTER a request has been answered, and the
+	// ordering is the whole point: Serve chmods before it starts serving, so
+	// a completed response is proof the chmod has happened. Polling on the
+	// file merely EXISTING returns inside the listen→chmod window, where an
+	// unlucky read sees whatever the umask left (0755 under the common 022)
+	// and fails a correct implementation.
+	if fi, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if perm := fi.Mode().Perm(); perm&0o007 != 0 {
+		t.Fatalf("socket mode %o is reachable by other — the token is the boundary, but the mode should not widen the audience", perm)
 	}
 	contacts, _, _, _ := f.effects()
 	if contacts != 1 {
