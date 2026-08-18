@@ -20,6 +20,7 @@ type fakeStripe struct {
 
 	mu        sync.Mutex
 	forms     map[string][]url.Values   // path -> recorded POST forms
+	queries   map[string][]url.Values   // path -> recorded GET/DELETE query params
 	sessions  map[string]map[string]any // checkout session id -> JSON object
 	subs      []map[string]any          // list response, served in insertion order
 	pageSize  int                       // 0 = everything in one page
@@ -28,7 +29,7 @@ type fakeStripe struct {
 }
 
 func newFakeStripe(t *testing.T) *fakeStripe {
-	f := &fakeStripe{t: t, forms: map[string][]url.Values{}, sessions: map[string]map[string]any{}}
+	f := &fakeStripe{t: t, forms: map[string][]url.Values{}, queries: map[string][]url.Values{}, sessions: map[string]map[string]any{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/checkout/sessions", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
@@ -58,6 +59,7 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		writeStripeJSON(w, map[string]any{"url": f.srv.URL + "/portal"})
 	})
 	mux.HandleFunc("GET /v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		f.recordQuery(r)
 		if f.fail(w) {
 			return
 		}
@@ -85,6 +87,7 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		writeStripeJSON(w, map[string]any{"id": r.PathValue("id")})
 	})
 	mux.HandleFunc("DELETE /v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.recordQuery(r)
 		if f.fail(w) {
 			return
 		}
@@ -105,6 +108,11 @@ func (f *fakeStripe) record(r *http.Request) {
 	_ = r.ParseForm()
 	f.mu.Lock()
 	f.forms[r.URL.Path] = append(f.forms[r.URL.Path], r.PostForm)
+	f.mu.Unlock()
+}
+func (f *fakeStripe) recordQuery(r *http.Request) {
+	f.mu.Lock()
+	f.queries[r.URL.Path] = append(f.queries[r.URL.Path], r.URL.Query())
 	f.mu.Unlock()
 }
 func (f *fakeStripe) fail(w http.ResponseWriter) bool {
@@ -304,10 +312,16 @@ func TestStripeListSubscriptionsPaginates(t *testing.T) {
 	}
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	// GET requests aren't recorded in f.forms (only POSTs are); verify via
-	// request count instead is not directly available, so nothing further
-	// to assert here beyond pagination correctness already checked above.
+	queries := f.queries["/v1/subscriptions"]
+	f.mu.Unlock()
+	if len(queries) == 0 {
+		t.Fatal("no /v1/subscriptions requests recorded")
+	}
+	for i, q := range queries {
+		if got := q.Get("status"); got != "all" {
+			t.Errorf("query[%d][status] = %q, want all", i, got)
+		}
+	}
 }
 
 func TestStripeSetQuantityForm(t *testing.T) {
