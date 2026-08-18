@@ -50,7 +50,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/api/cli/services/"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest"}
+	policyDoors = []string{"/instances-manifest", "/{app}/routes"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -73,6 +73,7 @@ var closedDoors = []string{
 	// inside, and none ever has: handleAPIInstanceEnable gates on
 	// apiAccountApp, which could not see a non-person at all. Closing it at
 	// the registration says so where the role table can be read.
+	"GET /api/cli/apps/{account}/{app}/routes",
 	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
@@ -600,7 +601,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 12 {
+	if seen != len(closedDoors) || seen != 13 {
 		t.Errorf("walked %d closed doors, want all %d (and 12 today: instance-token, instances-manifest, six fleets, four services)",
 			seen, len(closedDoors))
 	}
