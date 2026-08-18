@@ -52,6 +52,20 @@ func jsonField(t *testing.T, body, key string) string {
 	return s
 }
 
+// jsonBool pulls one boolean field out of a raw JSON response body.
+func jsonBool(t *testing.T, body, key string) bool {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("decode %s: %v (body %s)", key, err, body)
+	}
+	v, ok := out[key].(bool)
+	if !ok {
+		t.Fatalf("%s is not a boolean in %s", key, body)
+	}
+	return v
+}
+
 // TestServiceMintIsOwnerOnly — minting is an authority grant that outlives
 // its minter, so it needs the owner gate, not the ordinary member write
 // door. The two refusals differ deliberately: a member who already proved
@@ -454,6 +468,9 @@ func TestRevokeIsIdempotent(t *testing.T) {
 	if first != http.StatusOK {
 		t.Fatalf("revoke = %d %s; want 200", first, firstBody)
 	}
+	if jsonField(t, firstBody, "result") != "revoked" || !jsonBool(t, firstBody, "matched") {
+		t.Errorf("revoking a live credential = %s; want result revoked and matched true", firstBody)
+	}
 	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", tok); status != http.StatusUnauthorized {
 		t.Errorf("a revoked credential still works: %d %s", status, out)
 	}
@@ -467,9 +484,17 @@ func TestRevokeIsIdempotent(t *testing.T) {
 		t.Errorf("re-revoke = %d, unknown revoke = %d, unmintable revoke = %d; want 200 from all three",
 			second, unknown, junk)
 	}
-	if secondBody != firstBody || unknownBody != firstBody || junkBody != firstBody {
-		t.Errorf("revoke answers differ:\nfirst:   %s\nsecond:  %s\nunknown: %s\njunk:    %s",
-			firstBody, secondBody, unknownBody, junkBody)
+	// Idempotence is the STATUS and the result: every one of these leaves
+	// the caller with the same fact, that nothing of that handle is live.
+	for what, body := range map[string]string{"second": secondBody, "unknown": unknownBody, "junk": junkBody} {
+		if jsonField(t, body, "result") != "revoked" {
+			t.Errorf("%s revoke = %s; want result revoked", what, body)
+		}
+		// ...and `matched` is the non-authoritative half that says which it
+		// was, so a typo'd name is not a false all-clear (C41).
+		if jsonBool(t, body, "matched") {
+			t.Errorf("%s revoke reports matched true, but nothing was live: %s", what, body)
+		}
 	}
 	// And the row leaves the listing rather than lingering as a tombstone
 	// somebody has to interpret.
@@ -534,12 +559,18 @@ func TestServiceDoorsAuditAgainstTheApp(t *testing.T) {
 
 // TestAccountScopedCredentialAuditsUnderItsName: with no app to file
 // against, the subject IS the credential, so it keeps the shape fleets uses.
+// It exercises all three verbs and checks the actor and the detail, the same
+// as its app-scoped sibling — rotate especially, because
+// serviceAuditKey(name, "") on the rotate path is pinned nowhere else.
 func TestAccountScopedCredentialAuditsUnderItsName(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-audit-acct")
 	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
 	if code, body := postRaw(t, base, mintBody("root", "admin", ""), owner); code != http.StatusCreated {
 		t.Fatalf("mint = %d %s", code, body)
+	}
+	if code, body := postRaw(t, base+"/root/rotate", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("rotate = %d %s", code, body)
 	}
 	if code, body := postRaw(t, base+"/root/revoke", map[string]string{}, owner); code != http.StatusOK {
 		t.Fatalf("revoke = %d %s", code, body)
@@ -548,12 +579,104 @@ func TestAccountScopedCredentialAuditsUnderItsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seen := map[string]bool{}
+	want := map[string]bool{"service-create": false, "service-rotate": false, "service-revoke": false}
 	for _, e := range events {
-		seen[e.Action] = true
+		if _, ok := want[e.Action]; !ok {
+			continue
+		}
+		want[e.Action] = true
+		if e.Address != "paul@keymail.dev" {
+			t.Errorf("%s audited as %q; want the human who pressed it", e.Action, e.Address)
+		}
+		if !strings.Contains(e.Detail, "root") {
+			t.Errorf("%s detail = %q; it must name the credential", e.Action, e.Detail)
+		}
 	}
-	if !seen["service-create"] || !seen["service-revoke"] {
-		t.Errorf("account-scoped credential's rows not filed under its name: %+v", events)
+	for action, seen := range want {
+		if !seen {
+			t.Errorf("no %s audit row under the credential's name", action)
+		}
+	}
+}
+
+// TestRevokeAcceptsAnUppercaseListingID (C40) is the one that fires when it
+// matters most. hashToken writes lowercase, but an owner racing a compromise
+// as often has the id from PowerShell's Get-FileHash, certutil or a pasted
+// audit extract — all uppercase. Case-strict, that paste matched neither arm
+// and the door answered exactly like a successful revoke, leaving a live
+// admin credential behind a false all-clear.
+func TestRevokeAcceptsAnUppercaseListingID(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-revoke-upper")
+	tok := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Admin)
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+
+	upper := strings.ToUpper(hashToken(tok))
+	code, body := postRaw(t, base+"/"+upper+"/revoke", map[string]string{}, owner)
+	if code != http.StatusOK {
+		t.Fatalf("revoke by uppercase id = %d %s; want 200", code, body)
+	}
+	if !jsonBool(t, body, "matched") {
+		t.Errorf("revoke by uppercase id = %s; want matched true — the credential was live", body)
+	}
+	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", tok); status != http.StatusUnauthorized {
+		t.Errorf("the credential still works after an uppercase-id revoke: %d %s", status, out)
+	}
+}
+
+// TestRevokeDoesNotFoldACredentialName is the other half of C40, and the
+// reason the folding lives in the id arm alone: a 64-character segment
+// cannot be a name, so folding there can misroute nothing — but folding a
+// NAME would make the segment HUB revoke the credential hub, which is a
+// different credential from the one the caller typed, killed silently.
+func TestRevokeDoesNotFoldACredentialName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-revoke-case")
+	tok := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+
+	code, body := postRaw(t, base+"/HUB/revoke", map[string]string{}, owner)
+	if code != http.StatusOK {
+		t.Fatalf("revoke HUB = %d %s; want 200", code, body)
+	}
+	if jsonBool(t, body, "matched") {
+		t.Errorf("revoke HUB reports matched true — it must not reach hub: %s", body)
+	}
+	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", tok); status != http.StatusOK {
+		t.Errorf("hub was revoked by a request naming HUB: %d %s", status, out)
+	}
+}
+
+// TestUnusableRevokeHandleIsAudited (C42): an attempted revoke that could
+// not have worked is exactly the event an operator goes looking for
+// afterwards. The early return used to leave no row at all, which
+// contradicted the principle stated at the other audit call in the same
+// handler. Filed under a subject that cannot be an app.
+func TestUnusableRevokeHandleIsAudited(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-revoke-audit")
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := postRaw(t, base+"/Not%20A%20Handle/revoke", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("revoke with an unusable handle = %d %s; want 200", code, body)
+	}
+	events, err := fx.st.Events(OpsAccountID, serviceAuditSubject, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("audit rows under %q = %d, want 1: %+v", serviceAuditSubject, len(events), events)
+	}
+	e := events[0]
+	if e.Action != "service-revoke" || e.Address != "paul@keymail.dev" {
+		t.Errorf("row = %+v; want a service-revoke by the human who pressed it", e)
+	}
+	if !strings.Contains(e.Detail, "neither a credential name nor a listing id") {
+		t.Errorf("detail = %q; it must say the handle was unusable", e.Detail)
+	}
+	// The handle itself is unbounded caller-controlled text and must not be
+	// echoed into the trail — the same reason it never reaches the store.
+	if strings.Contains(e.Detail, "Not A Handle") {
+		t.Errorf("detail echoes the caller's handle: %q", e.Detail)
 	}
 }
 
@@ -646,6 +769,12 @@ func TestRevokeIgnoresAnIdFromAnotherAccount(t *testing.T) {
 	if foreignBody != mineBody {
 		t.Errorf("a foreign id is distinguishable from an unknown name:\nunknown: %s\nforeign: %s",
 			mineBody, foreignBody)
+	}
+	// And it says so: a foreign id must never report a match, or the
+	// non-authoritative signal would be telling the caller they killed
+	// something in an account they do not hold.
+	if jsonBool(t, foreignBody, "matched") {
+		t.Errorf("a foreign id reports matched true: %s", foreignBody)
 	}
 	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps", theirs); status != http.StatusOK {
 		t.Errorf("the other account's credential was revoked through this door: %d %s", status, body)

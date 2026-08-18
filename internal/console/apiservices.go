@@ -71,6 +71,11 @@ type serviceView struct {
 	Rotated  string `json:"rotated"`
 	LastUsed string `json:"last_used"`
 	MintedBy string `json:"minted_by"`
+	// There is deliberately no `revoked` field, though the brief's field
+	// list names one. ServicePrincipals filters revoked_at = 0 (a revoked
+	// row is a tombstone, not history — see RevokeServicePrincipal), so
+	// every row reaching here is live and the field would be a constant
+	// false. Absent as derived, not forgotten.
 }
 
 // apiOwnerAccount is apiPrincipalAccount plus the owner check, for the doors
@@ -279,9 +284,26 @@ func serviceStamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// listingIDRe is the shape of a listing id: the lowercase hex sha256
-// hashToken writes, exactly 64 characters.
-var listingIDRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+// listingIDRe is the shape of a listing id: the hex sha256 hashToken writes,
+// exactly 64 characters. It accepts UPPERCASE hex as well as lower, and the
+// id arm below folds what it matches to lower.
+//
+// That is not politeness, it is the difference between a credential being
+// dead and an operator believing it is. hashToken writes lowercase, but the
+// person reaching for this door is racing a compromise and is as likely to
+// have the id from PowerShell's Get-FileHash, certutil, or a pasted audit
+// extract — all of which emit uppercase — as from the listing. Case-strict,
+// that paste matches neither arm, and the answer to an unaddressable handle
+// is a 200 indistinguishable from a successful revoke. The operator walks
+// away from a live admin credential believing they killed it.
+//
+// Folding is provably safe HERE and nowhere else. A 64-character segment can
+// never be a credential name (ValidTunnelName caps a name at 32), so nothing
+// this arm folds could have been meant as a name. The NAME arm stays
+// byte-exact for exactly the opposite reason: folding there would make the
+// segment HUB revoke the credential hub, which is a different credential
+// than the one the caller typed, and silently.
+var listingIDRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // serviceHandle is the {name} path segment resolved to how it addresses a
 // row: a NAME (create's grammar) or a listing ID (C36).
@@ -289,8 +311,10 @@ var listingIDRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // The two grammars are disjoint — a name is at most 32 characters of
 // [a-z0-9-] and a listing id is exactly 64 hex characters — so a segment can
 // never be read as both, and no flag or query parameter is needed to say
-// which one the caller meant. A segment that is neither addresses nothing:
-// no row this console ever wrote could match it.
+// which one the caller meant. That disjointness is also what makes the id
+// arm safe to case-fold while the name arm is not (see listingIDRe). A
+// segment that is neither addresses nothing: no row this console ever wrote
+// could match it.
 //
 // Refusing an unrecognisable segment here rather than passing it to the
 // store also keeps an arbitrary, arbitrarily long path segment out of the
@@ -314,7 +338,9 @@ func serviceHandleFrom(r *http.Request) serviceHandle {
 	case registry.ValidTunnelName(seg):
 		return serviceHandle{name: seg}
 	case listingIDRe.MatchString(seg):
-		return serviceHandle{id: seg}
+		// Folded to the case hashToken writes. See listingIDRe: safe on this
+		// arm alone, because a 64-character segment cannot be a name.
+		return serviceHandle{id: strings.ToLower(seg)}
 	}
 	return serviceHandle{}
 }
@@ -336,6 +362,15 @@ func serviceAuditKey(name, app string) string {
 	}
 	return name
 }
+
+// serviceAuditSubject is the app column an audit row is filed under when
+// there is no credential to name — an attempted revoke whose handle
+// addresses nothing (C42).
+//
+// The parentheses and the space are load-bearing: an app name is lowercase
+// letters, digits and dashes starting with a letter (handleAPICreateApp), so
+// this string cannot collide with a real app's activity feed.
+const serviceAuditSubject = "(service credentials)"
 
 // findServiceCredential looks one of this account's LIVE credentials up by
 // whichever handle addressed it.
@@ -432,19 +467,25 @@ func (s *Server) handleAPIServiceRotate(w http.ResponseWriter, r *http.Request) 
 // without it an owner could see such a credential in the listing and have no
 // way to kill it from here. serviceHandle tells the two apart by shape.
 //
-// REVOCATION IS IDEMPOTENT, and that is a deliberate refusal to be precise.
-// An unknown name, an unknown id, an already-revoked credential and a live
-// one all answer the same 200, because the person reaching for this door is
-// usually racing a compromise and must not have to work out whether their
-// first attempt landed. The one thing they need to know afterwards — that
-// the credential is dead — is true in every one of those cases.
+// REVOCATION IS IDEMPOTENT. An unknown name, an unknown id, an
+// already-revoked credential and a live one all answer 200
+// "result":"revoked", because the person reaching for this door is usually
+// racing a compromise and must not have to work out whether their first
+// attempt landed. What they need afterwards — that no credential of that
+// handle is live — is true in every one of those cases.
 //
-// It costs nothing in disclosure: the caller is the account's owner, so
-// "does a credential of this name exist here" is not a fact being kept from
-// them. It is available from the listing one door away. An id belonging to
-// ANOTHER account is a different matter, and it is refused by construction:
-// both store calls below are scoped to acct.ID, so a foreign id matches
-// nothing and gets the same 200 as a fabricated one, having changed
+// AND IT SAYS WHICH IT WAS, in a non-authoritative "matched" boolean (C41).
+// Idempotence demands only that a SECOND call on the same handle answer like
+// the first, and "matched": false on a second revoke is both true and
+// useful. The likely miss here is not a stolen id but a typo — `revoke hubb`
+// — and an opaque 200 turns that into a false all-clear at the one door used
+// in anger. It costs nothing in disclosure either: the caller is the
+// account's owner, so "is there a live credential of this handle" is not a
+// fact being kept from them; it is in the listing one door away.
+//
+// An id belonging to ANOTHER account is a different matter, and it is
+// refused by construction: both store calls below are scoped to acct.ID, so
+// a foreign id matches nothing, reports "matched": false, and has changed
 // nothing.
 func (s *Server) handleAPIServiceRevoke(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.apiOwnerAccount(w, r)
@@ -455,12 +496,27 @@ func (s *Server) handleAPIServiceRevoke(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
+	actor := auditActor(p, acct)
 	h := serviceHandleFrom(r)
 	if !h.addresses() {
 		// A segment that is neither a name nor a listing id matches no row
-		// this console ever wrote, so it gets the answer an unknown handle
-		// gets — which is the same answer every other case gets.
-		writeJSON(w, http.StatusOK, map[string]any{"result": "revoked"})
+		// this console ever wrote, so it reports the same "nothing matched"
+		// an unknown handle does.
+		//
+		// It is AUDITED, under a subject that is not an app (C42). An
+		// attempted revoke that could not have worked is exactly the event
+		// an operator goes looking for afterwards — "I definitely revoked
+		// that" — and the early return used to leave no trace of it at all,
+		// which contradicted the principle stated at the audit call below.
+		//
+		// The handle itself is not echoed into the row. By definition it is
+		// not something this console wrote, and it is an unbounded
+		// caller-controlled path segment; keeping it out of the trail is the
+		// same reason serviceHandle refuses to pass it to the store. Who,
+		// when, and "the handle was unusable" is what the operator needs.
+		s.audit(acct, serviceAuditSubject, actor, "service-revoke",
+			"revoke attempted with a handle that is neither a credential name nor a listing id (cli)")
+		writeJSON(w, http.StatusOK, map[string]any{"result": "revoked", "matched": false})
 		return
 	}
 	// Read before the write, for the audit only: a revoked row leaves the
@@ -505,15 +561,16 @@ func (s *Server) handleAPIServiceRevoke(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	actor := auditActor(p, acct)
 	detail := "revoked " + what + " (cli)"
 	if err != nil {
 		detail = "revoked " + what + " — nothing live matched (cli)"
 	}
 	s.audit(acct, serviceAuditKey(subject, row.App), actor, "service-revoke", detail)
-	// The body carries no name and nothing else request-derived: it is the
-	// same bytes for a live credential, an already-revoked one and a name
-	// that never existed, which is what makes the idempotence above visible
-	// from the outside rather than merely true inside.
-	writeJSON(w, http.StatusOK, map[string]any{"result": "revoked"})
+	// The body carries no name and nothing else request-derived, so two
+	// revokes of the same handle are the same bytes — which is what makes
+	// the idempotence above visible from the outside rather than merely true
+	// inside. `matched` is the one thing that varies, and it varies with
+	// what HAPPENED rather than with what was asked: false on the second
+	// call for the same credential the first call killed.
+	writeJSON(w, http.StatusOK, map[string]any{"result": "revoked", "matched": err == nil})
 }
