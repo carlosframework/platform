@@ -541,6 +541,21 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", svcrole.Set{}, s.handleAPIFleetRotateBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", svcrole.Set{}, s.handleAPIFleetDetachBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", svcrole.Set{}, s.handleAPIFleetTagBox)
+	// The service-credential API (apiservices.go, issue #220) — the
+	// principal that is not an address. Every door here takes the ZERO role
+	// set: a credential may never mint, rotate or revoke a credential,
+	// including itself, which is what keeps a publish credential from
+	// quietly becoming an admin one. Owner-gated inside, because minting is
+	// an authority grant that outlives its minter.
+	//
+	// {name} is a wildcard with rotate and revoke as literal segments
+	// beneath it — the mux prefers a literal regardless of registration
+	// order, the same property the fleets and store families already rely
+	// on, so a credential named "rotate" cannot shadow the verb.
+	s.cliRoute("POST /api/cli/services/{account}", svcrole.Set{}, s.handleAPIServiceCreate)
+	s.cliRoute("GET /api/cli/services/{account}", svcrole.Set{}, s.handleAPIServiceList)
+	s.cliRoute("POST /api/cli/services/{account}/{name}/rotate", svcrole.Set{}, s.handleAPIServiceRotate)
+	s.cliRoute("POST /api/cli/services/{account}/{name}/revoke", svcrole.Set{}, s.handleAPIServiceRevoke)
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/place", svcrole.Allow(svcrole.Admin), s.handleAPIPlace)

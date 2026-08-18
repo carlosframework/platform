@@ -32,13 +32,12 @@ import (
 
 // mintDoors, fleetDoors and policyDoors are the three families no role may
 // ever reach. Listed as substrings of the registered pattern, because that is
-// the shape the table is keyed on. /api/cli/services/ has no doors yet — the
-// services API is a later task — so that entry is a standing guard rather
-// than a live assertion: the day those doors appear, they appear closed or
-// this fails.
+// the shape the table is keyed on. /api/cli/services/ was a standing guard
+// before those doors existed; it is a live assertion now that they do, and it
+// covers all four of them (create, list, rotate, revoke) with one entry.
 //
 // These lists are the INTENT-level pin, and they exist because closedDoors
-// below is only bookkeeping. closedDoors says "these eight are registered
+// below is only bookkeeping. closedDoors says "these twelve are registered
 // with the zero Set"; a commit that reopened a door and edited that list in
 // the same breath would stay green. These say WHICH DOORS MAY NEVER OPEN,
 // whatever the registration currently says, so reopening one takes an edit
@@ -83,6 +82,14 @@ var closedDoors = []string{
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags",
+	// Minting, rotating and revoking a SERVICE credential is the same cut
+	// seen from the other side: these are the doors that hand out authority,
+	// so a credential must never reach them — not even the admin one, and
+	// not even to rotate itself. Owner-gated inside, for a person.
+	"POST /api/cli/services/{account}",
+	"GET /api/cli/services/{account}",
+	"POST /api/cli/services/{account}/{name}/rotate",
+	"POST /api/cli/services/{account}/{name}/revoke",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -575,6 +582,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{app}", "kass",
 			"{fleet}", "edge",
 			"{label}", "box1",
+			"{name}", "hub",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -592,8 +600,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 8 {
-		t.Errorf("walked %d closed doors, want all %d (and 8 today: instance-token, instances-manifest, six fleets)",
+	if seen != len(closedDoors) || seen != 12 {
+		t.Errorf("walked %d closed doors, want all %d (and 12 today: instance-token, instances-manifest, six fleets, four services)",
 			seen, len(closedDoors))
 	}
 }

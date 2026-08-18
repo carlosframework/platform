@@ -280,12 +280,12 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 // person-only semantics are stated where the handler is, not only where it
 // is registered.
 //
-// TWO DOORS AND NOT EIGHT, deliberately. The six fleets/* doors are just as
-// person-only and just as closed, and they do NOT call this: adding a second
-// wall to a door no request can reach is ceremony, and ceremony is what gets
-// pattern-matched into the next handler that should not have it. They rely
-// on the registration plus the end-to-end pin
-// (TestEveryClosedDoorRefusesAServiceCredential). These two get the extra
+// TWO DOORS AND NOT TWELVE, deliberately. The six fleets/* doors and the
+// four services/* doors are just as person-only and just as closed, and they
+// do NOT call this: adding a second wall to a door no request can reach is
+// ceremony, and ceremony is what gets pattern-matched into the next handler
+// that should not have it. They rely on the registration plus the end-to-end
+// pin (TestEveryClosedDoorRefusesAServiceCredential). These two get the extra
 // line because their handler semantics are person-only in a way a reader
 // editing them must not miss — one mints a credential, the other rewrites
 // the bounds an app runs inside. Recorded as a choice, not left as an

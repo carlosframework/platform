@@ -1,0 +1,530 @@
+package console
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/svcrole"
+)
+
+// mintBody is the create door's request body, spelled once so a test that
+// varies one field says which field it is varying.
+func mintBody(name, role, app string) map[string]string {
+	return map[string]string{"name": name, "role": role, "app": app}
+}
+
+// jsonStrings pulls a []string out of a raw JSON response body. The doors
+// list is the only array this file reads, and reading it through the raw
+// bytes (rather than a decoded map handed down from postJSON) keeps every
+// assertion in this file working from what actually went over the wire.
+func jsonStrings(t *testing.T, body, key string) []string {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("decode %s: %v (body %s)", key, err, body)
+	}
+	raw, ok := out[key].([]any)
+	if !ok {
+		t.Fatalf("%s is not an array in %s", key, body)
+	}
+	got := make([]string, 0, len(raw))
+	for _, v := range raw {
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("%s carries a non-string element in %s", key, body)
+		}
+		got = append(got, s)
+	}
+	return got
+}
+
+// jsonField pulls one string field out of a raw JSON response body.
+func jsonField(t *testing.T, body, key string) string {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("decode %s: %v (body %s)", key, err, body)
+	}
+	s, _ := out[key].(string)
+	return s
+}
+
+// TestServiceMintIsOwnerOnly — minting is an authority grant that outlives
+// its minter, so it needs the owner gate, not the ordinary member write
+// door. The two refusals differ deliberately: a member who already proved
+// they hold the account gets 403 (there is nothing left to conceal, and a
+// 404 would send them hunting for a typo in a sqid they typed correctly),
+// while a non-member gets the family's byte-identical 404, because a
+// distinct answer would confirm the account exists.
+func TestServiceMintIsOwnerOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-mint-owner")
+	member := cliToken(t, fx, "alice@keymail.dev", "code-svc-mint-member")
+	stranger := cliToken(t, fx, "eve@keymail.dev", "code-svc-mint-stranger")
+
+	u := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := postRaw(t, u, mintBody("hub", "publish", ""), owner); code != http.StatusCreated {
+		t.Errorf("owner mint = %d %s; want 201", code, body)
+	}
+	if code, body := postRaw(t, u, mintBody("other", "publish", ""), member); code != http.StatusForbidden {
+		t.Errorf("member mint = %d %s; want 403", code, body)
+	}
+	strangerCode, strangerBody := postRaw(t, u, mintBody("x", "publish", ""), stranger)
+	if strangerCode != http.StatusNotFound {
+		t.Errorf("non-member mint = %d %s; want 404", strangerCode, strangerBody)
+	}
+	// The same bytes an account that does not exist at all answers with.
+	unknownCode, unknownBody := postRaw(t, fx.ts.URL+"/api/cli/services/zzzz", mintBody("x", "publish", ""), owner)
+	if unknownCode != http.StatusNotFound || unknownBody != strangerBody {
+		t.Errorf("unknown-account mint = %d %q, non-member = %d %q — the 404 is not byte-identical",
+			unknownCode, unknownBody, strangerCode, strangerBody)
+	}
+}
+
+// TestServiceListRotateRevokeAreOwnerOnly: the owner gate belongs on all
+// four doors, not only on the one that hands out a secret. A member who
+// could revoke could take a production path down; a member who could list
+// learns the whole credential inventory.
+func TestServiceListRotateRevokeAreOwnerOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	member := cliToken(t, fx, "alice@keymail.dev", "code-svc-doors-member")
+	stranger := cliToken(t, fx, "eve@keymail.dev", "code-svc-doors-stranger")
+
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := getRaw(t, base, member); code != http.StatusForbidden {
+		t.Errorf("member list = %d %s; want 403", code, body)
+	}
+	if code, body := getRaw(t, base, stranger); code != http.StatusNotFound {
+		t.Errorf("non-member list = %d %s; want 404", code, body)
+	}
+	for _, verb := range []string{"rotate", "revoke"} {
+		if code, body := postRaw(t, base+"/hub/"+verb, map[string]string{}, member); code != http.StatusForbidden {
+			t.Errorf("member %s = %d %s; want 403", verb, code, body)
+		}
+		if code, body := postRaw(t, base+"/hub/"+verb, map[string]string{}, stranger); code != http.StatusNotFound {
+			t.Errorf("non-member %s = %d %s; want 404", verb, code, body)
+		}
+	}
+	// And the member's refusal must be the same at every door — a 403 that
+	// varied by verb would tell a member which of the four they are nearest
+	// to reaching.
+	_, one := postRaw(t, base+"/hub/rotate", map[string]string{}, member)
+	_, two := postRaw(t, base+"/hub/revoke", map[string]string{}, member)
+	if one != two {
+		t.Errorf("member refusal varies by door:\nrotate: %s\nrevoke: %s", one, two)
+	}
+}
+
+// TestAServiceCannotMintAService is the escalation cut, tested from the wire
+// rather than from the role table: a publish credential and an ADMIN one must
+// both meet the 403 the role gate gives a zero Set.
+func TestAServiceCannotMintAService(t *testing.T) {
+	fx := newConsoleFixture(t)
+	for _, role := range []svcrole.Role{svcrole.Publish, svcrole.Admin} {
+		tok := serviceToken(t, fx.st, OpsAccountID, "svc-"+string(role), "", role)
+		for _, path := range []string{
+			"/api/cli/services/" + fx.sqid,
+			"/api/cli/services/" + fx.sqid + "/other/rotate",
+			"/api/cli/services/" + fx.sqid + "/other/revoke",
+			"/api/cli/apps/" + fx.sqid + "/kass/instance-token",
+		} {
+			code, _, body := rawReq(t, http.MethodPost, fx.ts.URL+path, tok, `{}`)
+			if code != http.StatusForbidden {
+				t.Errorf("role %q at POST %s = %d %s; want 403", role, path, code, body)
+			}
+		}
+		// The listing is a door too: an inventory of every credential in
+		// the account is exactly what a compromised one must not enumerate.
+		if code, body := getRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid, tok); code != http.StatusForbidden {
+			t.Errorf("role %q at GET services = %d %s; want 403", role, code, body)
+		}
+	}
+}
+
+// TestMintReturnsTheSecretExactlyOnce — only the hash is stored, so there is
+// no second copy to hand out. The listing must never carry a secret.
+func TestMintReturnsTheSecretExactlyOnce(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-once")
+	u := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	code, body := postRaw(t, u, mintBody("hub", "publish", ""), owner)
+	if code != http.StatusCreated {
+		t.Fatalf("mint = %d %s; want 201", code, body)
+	}
+	secret := jsonField(t, body, "token")
+	if secret == "" {
+		t.Fatal("mint returned no token")
+	}
+	// The secret works, which is what makes its absence from the listing
+	// meaningful rather than merely a string not appearing.
+	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", secret); status != http.StatusOK {
+		t.Fatalf("minted credential at GET apps = %d %s; want 200", status, out)
+	}
+	_, list := getRaw(t, u, owner)
+	if strings.Contains(list, secret) {
+		t.Error("the listing carries the secret")
+	}
+	if strings.Contains(list, hashToken(secret)) {
+		t.Error("the listing carries the stored hash")
+	}
+}
+
+// TestMintRefusesAnUnknownRole keeps the catalogue closed at the door, not
+// just in the type.
+func TestMintRefusesAnUnknownRole(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-role")
+	u := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	for _, bad := range []string{"", "root", "owner", "Publish", "*"} {
+		if code, body := postRaw(t, u, mintBody("hub", bad, ""), owner); code != http.StatusBadRequest {
+			t.Errorf("role %q = %d %s; want 400", bad, code, body)
+		}
+	}
+}
+
+// TestMintRefusesAnUnusableName: the name is the handle rotate and revoke
+// address the credential by and the string an operator types on a command
+// line, so it takes the same grammar a fleet label does. A name with a path
+// separator or a leading hyphen in it is refused here rather than becoming a
+// row nobody can address cleanly later.
+func TestMintRefusesAnUnusableName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-name")
+	u := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	for _, bad := range []string{"", "  ", "Hub", "a/b", "a b", "a.b", strings.Repeat("a", 33)} {
+		if code, body := postRaw(t, u, mintBody(bad, "publish", ""), owner); code != http.StatusBadRequest {
+			t.Errorf("name %q = %d %s; want 400", bad, code, body)
+		}
+	}
+	// A name is trimmed before it is judged, the same as a fleet's.
+	if code, body := postRaw(t, u, mintBody("  hub  ", "publish", ""), owner); code != http.StatusCreated {
+		t.Errorf("padded name = %d %s; want 201", code, body)
+	}
+}
+
+// TestMintRefusesAnAppThatIsNotThere: an app-scoped credential minted
+// against a name that is not in the account is authority pointed at
+// nothing — and if that app is later created by someone else in the
+// account, authority pointed at something its minter never chose.
+func TestMintRefusesAnAppThatIsNotThere(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-app")
+	u := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := postRaw(t, u, mintBody("router", "instance", "no-such-app"), owner); code != http.StatusNotFound {
+		t.Errorf("mint against a missing app = %d %s; want 404", code, body)
+	}
+	if code, body := postRaw(t, u, mintBody("router", "instance", "kass"), owner); code != http.StatusCreated {
+		t.Errorf("mint against a real app = %d %s; want 201", code, body)
+	}
+}
+
+// TestMintRefusesADuplicateName: within an account a name is the handle, so
+// two live credentials cannot share one. The 409 must come from the
+// sentinel, not from a string match on a driver error, which is what tells
+// it apart from a store that is simply broken.
+func TestMintRefusesADuplicateName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-dup")
+	u := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := postRaw(t, u, mintBody("hub", "publish", ""), owner); code != http.StatusCreated {
+		t.Fatalf("first mint = %d %s; want 201", code, body)
+	}
+	if code, body := postRaw(t, u, mintBody("hub", "operate", ""), owner); code != http.StatusConflict {
+		t.Errorf("duplicate mint = %d %s; want 409", code, body)
+	}
+}
+
+// TestCreateAnswersWithTheDoorsItGranted — an operator must be able to see
+// what they gave away without reading a spec (CLAUDE.md's no-infra rule
+// applied to comprehension, not just access). The list is derived from the
+// same map the gate reads, so it cannot drift from what the gate allows.
+func TestCreateAnswersWithTheDoorsItGranted(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-doors")
+	_, body := postRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid, mintBody("hub", "publish", ""), owner)
+	doors := jsonStrings(t, body, "doors")
+	if len(doors) == 0 {
+		t.Fatal("create returned no door list")
+	}
+	for _, d := range doors {
+		if strings.Contains(d, "instance-token") || strings.Contains(d, "/fleets/") || strings.Contains(d, "/api/cli/services/") {
+			t.Errorf("door list names a closed door: %s", d)
+		}
+	}
+	// It is the gate's own answer, not a hand-written list: every pattern it
+	// names must be a door this server actually admits `publish` to, and
+	// every such door must be named.
+	want := map[string]bool{}
+	for pattern, set := range fx.srv.cliRoles {
+		if set.Permits(svcrole.Publish) {
+			want[pattern] = true
+		}
+	}
+	if len(doors) != len(want) {
+		t.Errorf("door list has %d entries, the gate admits publish to %d", len(doors), len(want))
+	}
+	for _, d := range doors {
+		if !want[d] {
+			t.Errorf("door list names %s, which the gate does not admit publish to", d)
+		}
+	}
+	if !sortedStrings(doors) {
+		t.Errorf("door list is not sorted: %v", doors)
+	}
+}
+
+// sortedStrings reports whether a slice is in ascending order — the door
+// list is sorted so two mints of the same role answer identically, rather
+// than in whatever order a map range happened to produce.
+func sortedStrings(s []string) bool {
+	for i := 1; i < len(s); i++ {
+		if s[i-1] > s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestLegacyAppTokensAppearInTheAccountListing — absorbing them must not hide
+// them. A credential nobody can see is one nobody rotates.
+func TestLegacyAppTokensAppearInTheAccountListing(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-legacy")
+	if _, err := fx.st.NewAppToken(OpsAccountID, "titogo", "paul@keymail.dev", "router", time.Now()); err != nil {
+		t.Fatalf("NewAppToken: %v", err)
+	}
+	code, body := getRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid, owner)
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s; want 200", code, body)
+	}
+	if !strings.Contains(body, `"instance"`) || !strings.Contains(body, "titogo") {
+		t.Errorf("legacy app token missing from the account listing: %s", body)
+	}
+}
+
+// TestServiceListRendersTheRotationFacts: the listing exists so an owner can
+// decide what to rotate and what to kill, which takes the scope, the age of
+// the grant, the age of the current secret, when it was last used and who
+// minted it. Asserted as a shape rather than as bytes so the wire may gain
+// fields without this failing.
+func TestServiceListRendersTheRotationFacts(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-list-shape")
+	serviceToken(t, fx.st, OpsAccountID, "hub", "kass", svcrole.Operate)
+	code, body := getRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid, owner)
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s; want 200", code, body)
+	}
+	var out struct {
+		Services []struct {
+			Name     string `json:"name"`
+			Role     string `json:"role"`
+			App      string `json:"app"`
+			Created  string `json:"created"`
+			Rotated  string `json:"rotated"`
+			LastUsed string `json:"last_used"`
+			MintedBy string `json:"minted_by"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("decode listing: %v (%s)", err, body)
+	}
+	if len(out.Services) != 1 {
+		t.Fatalf("listing = %d rows, want 1: %s", len(out.Services), body)
+	}
+	got := out.Services[0]
+	if got.Name != "hub" || got.Role != "operate" || got.App != "kass" {
+		t.Errorf("row = %+v; want hub/operate/kass", got)
+	}
+	if got.Created == "" || got.Rotated == "" {
+		t.Errorf("row = %+v; created and rotated must both be rendered", got)
+	}
+	if got.MintedBy != "paul@example.test" {
+		t.Errorf("minted_by = %q; want the minter serviceToken recorded", got.MintedBy)
+	}
+	// Never used yet, and an empty string says so rather than the epoch
+	// reading as a real timestamp from 1970.
+	if got.LastUsed != "" {
+		t.Errorf("last_used = %q; want empty for a credential never used", got.LastUsed)
+	}
+}
+
+// TestRotateReplacesTheSecret: rotation is not revocation of the identity —
+// same name, same role, same scope — but the OLD secret must stop working
+// the moment the new one is handed out, or a rotation done because a secret
+// leaked would have changed nothing.
+func TestRotateReplacesTheSecret(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-rotate")
+	old := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps", old); status != http.StatusOK {
+		t.Fatalf("the credential does not work before rotation: %d %s", status, body)
+	}
+	code, body := postRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid+"/hub/rotate", map[string]string{}, owner)
+	if code != http.StatusOK {
+		t.Fatalf("rotate = %d %s; want 200", code, body)
+	}
+	fresh := jsonField(t, body, "token")
+	if fresh == "" || fresh == old {
+		t.Fatalf("rotate returned %q; want a secret that is not the old one", fresh)
+	}
+	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", old); status != http.StatusUnauthorized {
+		t.Errorf("the OLD secret still works after rotation: %d %s", status, out)
+	}
+	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", fresh); status != http.StatusOK {
+		t.Errorf("the fresh secret does not work: %d %s", status, out)
+	}
+	// The identity survives: one row, same name and role.
+	_, list := getRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid, owner)
+	if !strings.Contains(list, `"hub"`) || !strings.Contains(list, `"publish"`) {
+		t.Errorf("after rotation the listing = %s; want the same name and role", list)
+	}
+}
+
+// TestRotateAnUnknownNameIs404: within an account the caller already owns, an
+// unknown name is an ordinary not-found — not a cross-tenant probe, exactly
+// as findFleetBox reasons about a bad box label inside an owned fleet.
+func TestRotateAnUnknownNameIs404(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-rotate-404")
+	if code, body := postRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid+"/nope/rotate",
+		map[string]string{}, owner); code != http.StatusNotFound {
+		t.Errorf("rotate an unknown name = %d %s; want 404", code, body)
+	}
+	// A legacy app token has no name, so an empty-ish name must not reach
+	// it: rotating "the nameless row" would hand out one secret while
+	// invalidating several credentials.
+	if _, err := fx.st.NewAppToken(OpsAccountID, "titogo", "paul@keymail.dev", "router", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := postRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid+"/%20/rotate",
+		map[string]string{}, owner); code != http.StatusNotFound {
+		t.Errorf("rotate a blank name = %d %s; want 404", code, body)
+	}
+}
+
+// TestRevokeIsIdempotent: revocation must answer the same 200 whether it
+// landed the first time, the second time, or against a name that never
+// existed. The person reaching for it is racing a compromise and must not
+// have to work out whether their first attempt took.
+func TestRevokeIsIdempotent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-revoke")
+	tok := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+
+	first, firstBody := postRaw(t, base+"/hub/revoke", map[string]string{}, owner)
+	if first != http.StatusOK {
+		t.Fatalf("revoke = %d %s; want 200", first, firstBody)
+	}
+	if status, out := getRaw(t, fx.ts.URL+"/api/cli/apps", tok); status != http.StatusUnauthorized {
+		t.Errorf("a revoked credential still works: %d %s", status, out)
+	}
+	second, secondBody := postRaw(t, base+"/hub/revoke", map[string]string{}, owner)
+	unknown, unknownBody := postRaw(t, base+"/never-existed/revoke", map[string]string{}, owner)
+	// A name that could never have been minted is the same answer again —
+	// refused before it can reach the audit trail, and indistinguishable
+	// from every other revoke from outside.
+	junk, junkBody := postRaw(t, base+"/A%20Name%20Nobody%20Minted/revoke", map[string]string{}, owner)
+	if second != http.StatusOK || unknown != http.StatusOK || junk != http.StatusOK {
+		t.Errorf("re-revoke = %d, unknown revoke = %d, unmintable revoke = %d; want 200 from all three",
+			second, unknown, junk)
+	}
+	if secondBody != firstBody || unknownBody != firstBody || junkBody != firstBody {
+		t.Errorf("revoke answers differ:\nfirst:   %s\nsecond:  %s\nunknown: %s\njunk:    %s",
+			firstBody, secondBody, unknownBody, junkBody)
+	}
+	// And the row leaves the listing rather than lingering as a tombstone
+	// somebody has to interpret.
+	_, list := getRaw(t, base, owner)
+	if strings.Contains(list, `"hub"`) {
+		t.Errorf("a revoked credential is still listed: %s", list)
+	}
+}
+
+// TestServiceDoorsAudit: every one of the three mutations writes an audit
+// row naming the human who did it, because the credential outlives the
+// session that created it and "who granted this" is the first question asked
+// of a credential nobody recognises.
+func TestServiceDoorsAudit(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-audit")
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := postRaw(t, base, mintBody("hub", "publish", "kass"), owner); code != http.StatusCreated {
+		t.Fatalf("mint = %d %s", code, body)
+	}
+	if code, body := postRaw(t, base+"/hub/rotate", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("rotate = %d %s", code, body)
+	}
+	if code, body := postRaw(t, base+"/hub/revoke", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("revoke = %d %s", code, body)
+	}
+	// Keyed on the credential's own name, the way a fleet's rows are keyed
+	// on the fleet's — the subject of the action, not the app it happens to
+	// be scoped to.
+	events, err := fx.st.Events(OpsAccountID, "hub", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"service-create": false, "service-rotate": false, "service-revoke": false}
+	for _, e := range events {
+		if _, ok := want[e.Action]; !ok {
+			continue
+		}
+		want[e.Action] = true
+		if e.Address != "paul@keymail.dev" {
+			t.Errorf("%s audited as %q; want the human who pressed it", e.Action, e.Address)
+		}
+		if !strings.Contains(e.Detail, "hub") {
+			t.Errorf("%s detail = %q; it must name the credential", e.Action, e.Detail)
+		}
+	}
+	for action, seen := range want {
+		if !seen {
+			t.Errorf("no %s audit row", action)
+		}
+	}
+}
+
+// TestDoorsForReadsTheGate: doorsFor is derived from cliRoles, so the answer
+// an operator is given is the answer the gate will give. A closed door
+// appears for no role, and admin sees strictly more than publish.
+func TestDoorsForReadsTheGate(t *testing.T) {
+	s := newConsoleFixture(t).srv
+	publish := s.doorsFor(svcrole.Publish)
+	admin := s.doorsFor(svcrole.Admin)
+	if len(publish) == 0 || len(admin) == 0 {
+		t.Fatalf("doorsFor: publish=%d admin=%d, want both non-empty", len(publish), len(admin))
+	}
+	if len(admin) <= len(publish) {
+		t.Errorf("admin reaches %d doors, publish %d; admin is the union of the catalogue", len(admin), len(publish))
+	}
+	inAdmin := map[string]bool{}
+	for _, d := range admin {
+		inAdmin[d] = true
+	}
+	for _, d := range publish {
+		if !inAdmin[d] {
+			t.Errorf("%s is open to publish but not to admin", d)
+		}
+	}
+	for _, closed := range closedDoors {
+		for _, r := range svcrole.All() {
+			for _, d := range s.doorsFor(r) {
+				if d == closed {
+					t.Errorf("doorsFor(%q) names the closed door %s", r, closed)
+				}
+			}
+		}
+	}
+}
