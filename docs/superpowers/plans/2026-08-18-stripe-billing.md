@@ -697,6 +697,10 @@ func (s *Server) promoteHosted(acctID int64, sqid string, tiers map[string]strin
 
 ### Task 5: Resync + true-up pass, deletion cancel, spec truth-up
 
+*[Superseded during implementation: metadata-less live subscriptions are
+LOGGED, never auto-cancelled — see the spec's Metadata-less strays rule and
+commit bc3bd8a. The code below predates that ruling.]*
+
 **Files:**
 - Create: `internal/console/stripepass.go`
 - Test: `internal/console/stripepass_test.go`

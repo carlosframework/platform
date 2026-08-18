@@ -102,19 +102,47 @@ func (c *stripeClient) CreateCheckoutSession(ctx context.Context, p checkoutPara
 }
 
 // stripeCheckoutSession is the subset of a Checkout Session the console
-// acts on. Status "complete" is the only state sync-on-return acts on.
+// acts on. Status "complete" is the only session state sync-on-return acts
+// on, and SubscriptionStatus is why the session alone is not enough: a
+// Checkout session stays "complete" in Stripe forever, so the subscription
+// it created is the only thing that can say whether it is still LIVE.
 type stripeCheckoutSession struct {
-	ID                string `json:"id"`
-	Status            string `json:"status"`
-	ClientReferenceID string `json:"client_reference_id"`
-	Customer          string `json:"customer"`
-	Subscription      string `json:"subscription"`
+	ID                 string
+	Status             string
+	ClientReferenceID  string
+	Customer           string
+	Subscription       string // the session's subscription id, "" if none
+	SubscriptionStatus string // that subscription's status, "" if none
 }
 
+// GetCheckoutSession fetches one Checkout Session with its subscription
+// EXPANDED — Stripe sends `subscription` as a bare id string unexpanded and
+// as a full object when expanded, and this call always expands, so the
+// decode below is written for the object shape only. A future caller that
+// drops the expand would get a decode error, not a silent empty status.
 func (c *stripeClient) GetCheckoutSession(ctx context.Context, id string) (stripeCheckoutSession, error) {
-	var sess stripeCheckoutSession
-	err := c.do(ctx, http.MethodGet, "/v1/checkout/sessions/"+url.PathEscape(id), nil, &sess)
-	return sess, err
+	q := url.Values{"expand[]": {"subscription"}}
+	var wire struct {
+		ID                string `json:"id"`
+		Status            string `json:"status"`
+		ClientReferenceID string `json:"client_reference_id"`
+		Customer          string `json:"customer"`
+		Subscription      struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"subscription"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/v1/checkout/sessions/"+url.PathEscape(id)+"?"+q.Encode(), nil, &wire); err != nil {
+		return stripeCheckoutSession{}, err
+	}
+	return stripeCheckoutSession{
+		ID:                 wire.ID,
+		Status:             wire.Status,
+		ClientReferenceID:  wire.ClientReferenceID,
+		Customer:           wire.Customer,
+		Subscription:       wire.Subscription.ID,
+		SubscriptionStatus: wire.Subscription.Status,
+	}, nil
 }
 
 func (c *stripeClient) CreatePortalSession(ctx context.Context, customer, returnURL string) (redirectURL string, err error) {

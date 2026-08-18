@@ -39,6 +39,7 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		writeStripeJSON(w, map[string]any{"id": "cs_1", "url": f.srv.URL + "/pay/cs_1"})
 	})
 	mux.HandleFunc("GET /v1/checkout/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.recordQuery(r)
 		if f.fail(w) {
 			return
 		}
@@ -135,6 +136,20 @@ func writeJSONBody(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// fakeSession builds a Checkout Session in Stripe's wire shape with the
+// subscription EXPANDED — an object, not a bare id — because
+// GetCheckoutSession always asks for expand[]=subscription. Pass subID ""
+// for a session that created no subscription.
+func fakeSession(id, sqid, customer, subID, subStatus string) map[string]any {
+	m := map[string]any{
+		"id": id, "status": "complete", "client_reference_id": sqid, "customer": customer,
+	}
+	if subID != "" {
+		m["subscription"] = map[string]any{"id": subID, "status": subStatus}
+	}
+	return m
+}
+
 // fakeSub builds a list entry in Stripe's wire shape.
 func fakeSub(id, status, customer, sqid, itemID string, qty, created int64) map[string]any {
 	m := map[string]any{
@@ -227,13 +242,8 @@ func TestStripeCheckoutSessionForm(t *testing.T) {
 
 func TestStripeGetCheckoutSession(t *testing.T) {
 	f := newFakeStripe(t)
-	f.sessions["cs_9"] = map[string]any{
-		"id":                  "cs_9",
-		"status":              "complete",
-		"client_reference_id": "bab",
-		"customer":            "cus_9",
-		"subscription":        "sub_9",
-	}
+	f.sessions["cs_9"] = fakeSession("cs_9", "bab", "cus_9", "sub_9", "active")
+	f.sessions["cs_free"] = fakeSession("cs_free", "bab", "cus_9", "", "")
 	c := newStripeClient("sk_test_123", f.srv.URL)
 
 	sess, err := c.GetCheckoutSession(context.Background(), "cs_9")
@@ -241,14 +251,33 @@ func TestStripeGetCheckoutSession(t *testing.T) {
 		t.Fatalf("GetCheckoutSession: %v", err)
 	}
 	want := stripeCheckoutSession{
-		ID:                "cs_9",
-		Status:            "complete",
-		ClientReferenceID: "bab",
-		Customer:          "cus_9",
-		Subscription:      "sub_9",
+		ID:                 "cs_9",
+		Status:             "complete",
+		ClientReferenceID:  "bab",
+		Customer:           "cus_9",
+		Subscription:       "sub_9",
+		SubscriptionStatus: "active",
 	}
 	if sess != want {
 		t.Errorf("session = %+v, want %+v", sess, want)
+	}
+	// The subscription must be ASKED for as an object: without expand[],
+	// Stripe answers with a bare id string and the status — the thing the
+	// liveness guard turns on — would never arrive.
+	f.mu.Lock()
+	queries := f.queries["/v1/checkout/sessions/cs_9"]
+	f.mu.Unlock()
+	if len(queries) != 1 {
+		t.Fatalf("recorded %d session fetches, want 1", len(queries))
+	}
+	if got := queries[0]["expand[]"]; len(got) != 1 || got[0] != "subscription" {
+		t.Errorf("expand[] = %v, want [subscription]", got)
+	}
+
+	// A session that created no subscription decodes to empty, not an error.
+	if sess, err := c.GetCheckoutSession(context.Background(), "cs_free"); err != nil ||
+		sess.Subscription != "" || sess.SubscriptionStatus != "" {
+		t.Errorf("subscription-less session = %+v/%v, want empty subscription fields and no error", sess, err)
 	}
 
 	_, err = c.GetCheckoutSession(context.Background(), "cs_missing")

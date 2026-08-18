@@ -116,7 +116,8 @@ No `stripe-go` dependency. A thin form-encoded HTTP client covering the
 run against an `httptest` fake:
 
 - `POST /v1/checkout/sessions` (create Checkout session)
-- `GET /v1/checkout/sessions/:id` (sync-on-return fetch)
+- `GET /v1/checkout/sessions/:id?expand[]=subscription` (sync-on-return
+  fetch; the expand is what carries the subscription's live status)
 - `POST /v1/billing_portal/sessions` (portal redirect)
 - `GET /v1/subscriptions?status=all` (resync listing, paginated)
 - `POST /v1/subscription_items/:id` (quantity true-up)
@@ -166,11 +167,25 @@ and 303-redirects the member to Stripe.
 ### Sync-on-return
 
 Landing back on the billing page with `session_id`, the console fetches
-the session server-side, **verifies `client_reference_id` matches the
-signed-in account's sqid** (mismatch: ignore, render normally), then
-records `stripe_customer_id` + `stripe_subscription_id` and sets tier
-`hosted` through the same validated setter the tier door uses.
-Idempotent: replaying the URL re-verifies and re-writes the same state.
+the session server-side (with `expand[]=subscription`, so the
+subscription's live status arrives with it), **verifies
+`client_reference_id` matches the signed-in account's sqid** (mismatch:
+ignore, render normally), **verifies the session's subscription is LIVE
+right now** (`active`/`trialing`/`past_due`), then records
+`stripe_customer_id` + `stripe_subscription_id` and sets tier `hosted`
+through the same validated setter the tier door uses.
+
+Not idempotent-by-rewrite — **converge once, then refuse**. The first
+return for a session converges. A replay is refused two ways: the stored
+subscription id already matching the session's, and (the case identity
+alone cannot catch, since Checkout sessions stay `complete` forever and
+demotion leaves ids on file) the session's subscription no longer being
+live — which is what stops an owner alternating two historical
+`success_url`s to re-promote themselves between resync demotions. A
+refusal is a log line: no state change, no flash, still a clean redirect
+to the bare billing URL. If a mid-flow failure leaves partial state, the
+resync pass heals it within a tick — it, not this path, is the
+authority.
 
 ### Manage (portal)
 
@@ -287,12 +302,17 @@ cycle. Generous, consistent with launch scope.
   cancellation, duplicate retention.
 - True-up: quantity set only on change; `max(1, …)` floor; proration
   flag present.
-- Sync-on-return: idempotency; wrong-account rejection; missing/expired
-  session tolerated.
+- Sync-on-return: converge once; replay refused (stored id) and dead
+  session refused (cancelled subscription, including the two-historical-
+  sessions flip-flop) with no flash either way; wrong-account rejection;
+  missing/incomplete session tolerated.
 - Gating: unset env → no billing section, doors 404 byte-identically;
-  set env → owner-only rendering, fresh-auth enforced.
+  set env → owner-only rendering, fresh-auth enforced, and the doors
+  still 404 byte-identically for a non-owner member and a non-member,
+  by either verb.
 - Ghost-404 and gate-order posture covered by existing console tests —
-  new doors added to those suites, not exempted.
+  both doors are enumerated in the step-up suites (`stepup_test.go`:
+  not-an-oracle, CSRF-outranks-step-up, unskippable), not exempted.
 - Before live keys: a full manual pass in **Stripe test mode** against
   the flagship console (subscribe with a test card, fail a renewal with
   a decline card, cancel via portal, watch resync converge each state).

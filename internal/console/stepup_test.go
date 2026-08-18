@@ -123,6 +123,40 @@ func TestStepUpIsUnskippable(t *testing.T) {
 	if role, _ := fx.st.Role(OpsAccountID, "kim@keymail.dev"); role != "" {
 		t.Fatalf("second removal did not take (role %q)", role)
 	}
+
+	// The billing doors are behind the same server-side gate, and they leave
+	// the console for Stripe — so the proof they need is that a good CSRF
+	// token buys nothing: the POST parks and asks for a passkey, and no
+	// Checkout or portal session is created on the way. A fresh fixture,
+	// because presence proved above would (correctly) satisfy the gate.
+	fxb, cb, csrfb := memberFixture(t)
+	f := enableBilling(t, fxb)
+	for _, path := range []string{"/billing/upgrade", "/billing/portal"} {
+		status, loc, body := postForm(t, cb, fxb.u(path), url.Values{"csrf": {csrfb}})
+		if status != http.StatusSeeOther || !strings.HasPrefix(loc, fxb.fk.srv.URL) {
+			t.Fatalf("un-stepped-up %s = %d -> %q, want a redirect into Keymail:\n%s", path, status, loc, body)
+		}
+	}
+	f.mu.Lock()
+	calls := len(f.forms["/v1/checkout/sessions"]) + len(f.forms["/v1/billing_portal/sessions"])
+	f.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("%d stripe calls made before the passkey confirmation, want 0", calls)
+	}
+	var billingStashed int
+	fxb.st.db.QueryRow(`SELECT COUNT(*) FROM pending_actions`).Scan(&billingStashed)
+	if billingStashed != 2 {
+		t.Fatalf("%d pending actions parked by the two billing doors, want 2", billingStashed)
+	}
+	// And the held upgrade resumes into Stripe once presence is proved.
+	status, loc, _ = postForm(t, cb, fxb.u("/billing/upgrade"), url.Values{"csrf": {csrfb}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("billing gate = %d, want 303", status)
+	}
+	status, loc, body = completeStepUp(t, fxb, cb, loc)
+	if status != http.StatusSeeOther || loc != f.srv.URL+"/pay/cs_1" {
+		t.Fatalf("resumed upgrade = %d -> %q, want 303 to the checkout URL:\n%s", status, loc, body)
+	}
 }
 
 // TestStepUpFailsClosed covers every way the identity provider can decline to
@@ -275,6 +309,7 @@ func TestPendingActionIsNotACapability(t *testing.T) {
 // which would confirm the account is real.
 func TestStepUpIsNotAnOracle(t *testing.T) {
 	fx, _, _ := memberFixture(t)
+	enableBilling(t, fx) // the billing doors are only doors at all once configured
 	stranger := newBrowser(t)
 	fx.setUser("stranger@keymail.dev")
 	signUp(t, fx, stranger, "code-stranger")
@@ -283,7 +318,8 @@ func TestStepUpIsNotAnOracle(t *testing.T) {
 	_, _, missing := postForm(t, stranger, fx.ts.URL+"/a/zzzzz/members/remove",
 		url.Values{"csrf": {csrf}, "address": {"kim@keymail.dev"}})
 
-	for _, path := range []string{"/members/remove", "/members/transfer", "/delete"} {
+	ownerOnly := []string{"/members/remove", "/members/transfer", "/delete", "/billing/upgrade", "/billing/portal"}
+	for _, path := range ownerOnly {
 		status, loc, body := postForm(t, stranger, fx.u(path),
 			url.Values{"csrf": {csrf}, "address": {"kim@keymail.dev"}, "confirm": {"ops"}})
 		if status != http.StatusNotFound {
@@ -299,10 +335,12 @@ func TestStepUpIsNotAnOracle(t *testing.T) {
 	fx.setUser("kim@keymail.dev")
 	signUp(t, fx, member, "code-kim")
 	mcsrf := sessionToken(t, fx, member)
-	status, _, body := postForm(t, member, fx.u("/members/remove"),
-		url.Values{"csrf": {mcsrf}, "address": {"paul@keymail.dev"}})
-	if status != http.StatusNotFound || body != missing {
-		t.Fatalf("a member probing an owner action = %d, body %q", status, body)
+	for _, path := range ownerOnly {
+		status, _, body := postForm(t, member, fx.u(path),
+			url.Values{"csrf": {mcsrf}, "address": {"paul@keymail.dev"}, "confirm": {"ops"}})
+		if status != http.StatusNotFound || body != missing {
+			t.Fatalf("a member probing %s = %d, body %q", path, status, body)
+		}
 	}
 	// And no pending action was parked for any of them: the gate never ran.
 	var stashed int
@@ -317,7 +355,8 @@ func TestStepUpIsNotAnOracle(t *testing.T) {
 // pending action for the victim to unknowingly confirm.
 func TestCSRFStillOutranksStepUp(t *testing.T) {
 	fx, c, _ := memberFixture(t)
-	for _, path := range []string{"/members/remove", "/members/transfer", "/delete"} {
+	f := enableBilling(t, fx)
+	for _, path := range []string{"/members/remove", "/members/transfer", "/delete", "/billing/upgrade", "/billing/portal"} {
 		status, _, _ := postForm(t, c, fx.u(path),
 			url.Values{"csrf": {"wrong"}, "address": {"kim@keymail.dev"}, "confirm": {"ops"}})
 		if status != http.StatusForbidden {
@@ -328,6 +367,12 @@ func TestCSRFStillOutranksStepUp(t *testing.T) {
 	fx.st.db.QueryRow(`SELECT COUNT(*) FROM pending_actions`).Scan(&stashed)
 	if stashed != 0 {
 		t.Fatal("a cross-site POST parked a pending action")
+	}
+	f.mu.Lock()
+	n := len(f.forms["/v1/checkout/sessions"]) + len(f.forms["/v1/billing_portal/sessions"])
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatal("a cross-site POST reached Stripe")
 	}
 }
 

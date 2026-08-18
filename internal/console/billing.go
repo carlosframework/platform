@@ -210,8 +210,11 @@ func (s *Server) handleBillingPortal(w http.ResponseWriter, r *http.Request) {
 
 // billingSyncReturn is the instant half of the no-webhook design: the
 // member just came back from Checkout, so ask Stripe about that one
-// session and converge. Every failure is a log line and a no-op — the
-// resync pass will catch anything missed here.
+// session and converge. It converges ONCE per session and then refuses —
+// the liveness and identity guards below — rather than re-writing state on
+// every replay. Every failure and every refusal is a log line and a no-op:
+// the resync pass, not this path, is the authority on what the account
+// should be.
 func (s *Server) billingSyncReturn(w http.ResponseWriter, r *http.Request, acct *Account, sessionID string) {
 	sess, err := s.stripe.GetCheckoutSession(r.Context(), sessionID)
 	if err != nil {
@@ -221,10 +224,23 @@ func (s *Server) billingSyncReturn(w http.ResponseWriter, r *http.Request, acct 
 	if sess.ClientReferenceID != acct.Sqid || sess.Status != "complete" || sess.Subscription == "" {
 		return
 	}
-	// Replay guard: a Checkout session stays "complete" in Stripe forever, so
-	// a bookmarked or history-replayed success_url can return long after the
-	// fact — including after a portal cancellation + resync demotion. The
-	// first return for a session finds "" stored -> proceeds; any replay of
+	// Liveness guard, the load-bearing one: a Checkout session stays
+	// "complete" in Stripe forever, so the session's own status proves only
+	// that money once changed hands. Acting requires the subscription it
+	// created to be LIVE right now (stripeLive: active/trialing/past_due).
+	// Without this, an owner holding two historical success_urls could
+	// alternate them — each one's subscription id differs from the other's,
+	// so the identity guard below never fires — and re-promote themselves
+	// indefinitely between resync demotions. Refusing here also stops the
+	// "Welcome to Hosted" flash on a dead-session replay.
+	if !stripeLive(sess.SubscriptionStatus) {
+		log.Printf("console: billing return %s: session %s subscription %s is %q, not live — ignored",
+			acct.Sqid, sess.ID, sess.Subscription, sess.SubscriptionStatus)
+		return
+	}
+	// Replay guard: a bookmarked or history-replayed success_url for a still
+	// live subscription can return long after the fact. The first return for
+	// a session finds "" (or another id) stored -> proceeds; any replay of
 	// the same session finds its own subscription id already stored -> no-op
 	// (no re-store, no re-promote, no flash); a genuine re-subscribe arrives
 	// with a NEW session/subscription id and proceeds normally. The resync
@@ -235,6 +251,7 @@ func (s *Server) billingSyncReturn(w http.ResponseWriter, r *http.Request, acct 
 		return
 	}
 	if storedSub == sess.Subscription {
+		log.Printf("console: billing return %s: session %s already applied — ignored", acct.Sqid, sess.ID)
 		return
 	}
 	if err := s.store.SetAccountStripeIDs(acct.ID, sess.Customer, sess.Subscription); err != nil {

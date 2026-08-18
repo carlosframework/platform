@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestAccountStripeIDs: the two Stripe columns round-trip; an unknown id
@@ -256,6 +257,53 @@ func TestBillingDoorsCSRF(t *testing.T) {
 	}
 }
 
+// TestBillingDoorsInvisibleToNonOwners: with billing CONFIGURED, the doors
+// are still nothing at all to anyone but an owner. A signed-in member of the
+// account and a signed-in stranger each get a 404 byte-identical to an
+// unknown path, by either verb — GET stops at the method check, POST at the
+// owner gate, and neither answer distinguishes "no such door" from "not
+// yours". Same byte comparison TestBillingHiddenWhenUnconfigured makes for
+// the unconfigured case.
+func TestBillingDoorsInvisibleToNonOwners(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	signInPaul(t, fx) // the ops account is real and owned by somebody else
+
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	member := newBrowser(t)
+	fx.setUser("kim@keymail.dev")
+	signUp(t, fx, member, "code-kim-billing")
+	stranger := newBrowser(t)
+	fx.setUser("stranger@keymail.dev")
+	signUp(t, fx, stranger, "code-stranger-billing")
+
+	for _, actor := range []struct {
+		who string
+		c   *http.Client
+	}{{"a non-owner member", member}, {"a non-member", stranger}} {
+		csrf := sessionToken(t, fx, actor.c)
+		ghostStatus, _, ghostBody := get(t, actor.c, fx.u("/no-such-path"))
+		for _, path := range []string{"/billing/upgrade", "/billing/portal"} {
+			if status, _, body := get(t, actor.c, fx.u(path)); status != ghostStatus || body != ghostBody {
+				t.Fatalf("GET %s as %s = %d %q, want the same 404 as an unknown route (%d %q)",
+					path, actor.who, status, body, ghostStatus, ghostBody)
+			}
+			if status, _, body := postForm(t, actor.c, fx.u(path), url.Values{"csrf": {csrf}}); status != ghostStatus || body != ghostBody {
+				t.Fatalf("POST %s as %s = %d %q, want the same 404 as an unknown route (%d %q)",
+					path, actor.who, status, body, ghostStatus, ghostBody)
+			}
+		}
+	}
+	f.mu.Lock()
+	n := len(f.forms["/v1/checkout/sessions"]) + len(f.forms["/v1/billing_portal/sessions"])
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d stripe calls made by requests that never passed the owner gate, want 0", n)
+	}
+}
+
 // ---- sync-on-return: the instant half of the no-webhook design -------------
 
 // TestBillingSyncReturn: the owner returns from Checkout with ?session_id=…
@@ -268,10 +316,7 @@ func TestBillingSyncReturn(t *testing.T) {
 	f := enableBilling(t, fx)
 	c := signInPaul(t, fx)
 
-	f.sessions["cs_ok"] = map[string]any{
-		"id": "cs_ok", "status": "complete", "client_reference_id": fx.sqid,
-		"customer": "cus_9", "subscription": "sub_9",
-	}
+	f.sessions["cs_ok"] = fakeSession("cs_ok", fx.sqid, "cus_9", "sub_9", "active")
 
 	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_ok"))
 	if status != http.StatusSeeOther || loc != fx.path("/settings") {
@@ -335,10 +380,7 @@ func TestBillingSyncReturnReplayAfterDemotion(t *testing.T) {
 	f := enableBilling(t, fx)
 	c := signInPaul(t, fx)
 
-	f.sessions["cs_ok"] = map[string]any{
-		"id": "cs_ok", "status": "complete", "client_reference_id": fx.sqid,
-		"customer": "cus_9", "subscription": "sub_9",
-	}
+	f.sessions["cs_ok"] = fakeSession("cs_ok", fx.sqid, "cus_9", "sub_9", "active")
 	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_ok"))
 	if status != http.StatusSeeOther || loc != fx.path("/settings") {
 		t.Fatalf("sync-on-return = %d -> %q, want 303 -> settings", status, loc)
@@ -374,6 +416,77 @@ func TestBillingSyncReturnReplayAfterDemotion(t *testing.T) {
 	}
 }
 
+// TestBillingSyncReturnRefusesDeadSubscription is the flip-flop the identity
+// guard alone cannot stop. An owner who has subscribed twice over the life of
+// an account holds TWO historical success_urls, each naming a different
+// subscription — so replaying the older one always looks "new" to the
+// stored-id check. Both sessions stay "complete" in Stripe forever, so the
+// only thing that can refuse the replay is the subscription's own status:
+// alternating the two URLs must not let an owner re-promote themselves
+// indefinitely between resync demotions (and must not flash a welcome).
+func TestBillingSyncReturnRefusesDeadSubscription(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	// cs_old is last year's checkout; its subscription was cancelled long
+	// ago. cs_new is the current one.
+	f.sessions["cs_old"] = fakeSession("cs_old", fx.sqid, "cus_9", "sub_old", "canceled")
+	f.sessions["cs_new"] = fakeSession("cs_new", fx.sqid, "cus_9", "sub_new", "active")
+
+	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_new"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return (live session) = %d -> %q, want 303 -> settings", status, loc)
+	}
+	if tiers, err := fx.st.AccountTiers(); err != nil || tiers[fx.sqid] != "hosted" {
+		t.Fatalf("tier after a live sync-on-return = %v/%q, want hosted", err, tiers[fx.sqid])
+	}
+	get(t, c, fx.ts.URL+loc) // consume the welcome flash
+
+	// The resync pass demotes (cancellation through the portal), leaving the
+	// ids on file, exactly as TestBillingSyncReturnReplayAfterDemotion does.
+	if err := fx.st.SetAccountTier(OpsAccountID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now the flip-flop: the OLD success_url. Its subscription id (sub_old)
+	// differs from the stored one (sub_new), so the identity guard sees a
+	// brand-new session — only liveness can refuse it.
+	status, loc, _ = get(t, c, fx.u("/settings?session_id=cs_old"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("replayed dead session = %d -> %q, want 303 -> settings", status, loc)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers[fx.sqid]; got != "" {
+		t.Fatalf("tier after replaying a CANCELLED session = %q, want still \"\" (no re-promotion)", got)
+	}
+	cust, sub, err := fx.st.AccountStripeIDs(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cust != "cus_9" || sub != "sub_new" {
+		t.Fatalf("stripe ids after replaying a cancelled session = %q/%q, want cus_9/sub_new (untouched)", cust, sub)
+	}
+	_, _, body := get(t, c, fx.ts.URL+loc)
+	if strings.Contains(body, "Welcome to Hosted") {
+		t.Fatalf("a dead-session replay flashed a welcome:\n%s", body)
+	}
+
+	// And the live one still behaves as the other tests pin it: already
+	// applied, so the identity guard refuses it too — no oscillation from
+	// either URL.
+	status, loc, _ = get(t, c, fx.u("/settings?session_id=cs_new"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("replayed live session = %d -> %q, want 303 -> settings", status, loc)
+	}
+	if tiers, err := fx.st.AccountTiers(); err != nil || tiers[fx.sqid] != "" {
+		t.Fatalf("tier after replaying the applied session = %v/%q, want still \"\"", err, tiers[fx.sqid])
+	}
+}
+
 // TestBillingSyncReturnWrongAccount: a session whose client_reference_id
 // names a different account never converges this one — sync-on-return
 // redirects cleanly but leaves tier and stripe ids untouched.
@@ -382,10 +495,7 @@ func TestBillingSyncReturnWrongAccount(t *testing.T) {
 	f := enableBilling(t, fx)
 	c := signInPaul(t, fx)
 
-	f.sessions["cs_wrong"] = map[string]any{
-		"id": "cs_wrong", "status": "complete", "client_reference_id": "zzz",
-		"customer": "cus_9", "subscription": "sub_9",
-	}
+	f.sessions["cs_wrong"] = fakeSession("cs_wrong", "zzz", "cus_9", "sub_9", "active")
 
 	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_wrong"))
 	if status != http.StatusSeeOther || loc != fx.path("/settings") {
@@ -416,10 +526,8 @@ func TestBillingSyncReturnIncomplete(t *testing.T) {
 	f := enableBilling(t, fx)
 	c := signInPaul(t, fx)
 
-	f.sessions["cs_open"] = map[string]any{
-		"id": "cs_open", "status": "open", "client_reference_id": fx.sqid,
-		"customer": "cus_9", "subscription": "sub_9",
-	}
+	f.sessions["cs_open"] = fakeSession("cs_open", fx.sqid, "cus_9", "sub_9", "active")
+	f.sessions["cs_open"]["status"] = "open" // paid nothing yet, whatever the subscription says
 	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_open"))
 	if status != http.StatusSeeOther || loc != fx.path("/settings") {
 		t.Fatalf("sync-on-return (open) = %d -> %q, want 303 -> settings", status, loc)
@@ -458,10 +566,7 @@ func TestBillingSyncReturnKeepsManualTier(t *testing.T) {
 	if err := fx.st.SetAccountTier(OpsAccountID, "fleet"); err != nil {
 		t.Fatal(err)
 	}
-	f.sessions["cs_fleet"] = map[string]any{
-		"id": "cs_fleet", "status": "complete", "client_reference_id": fx.sqid,
-		"customer": "cus_9", "subscription": "sub_9",
-	}
+	f.sessions["cs_fleet"] = fakeSession("cs_fleet", fx.sqid, "cus_9", "sub_9", "active")
 
 	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_fleet"))
 	if status != http.StatusSeeOther || loc != fx.path("/settings") {
