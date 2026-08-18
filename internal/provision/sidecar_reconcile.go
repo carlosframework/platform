@@ -20,6 +20,17 @@ package provision
 // removal authority is therefore scoped to its OWN Kind, asserted from both
 // sides (TestInstanceReconcileNeverRemovesSidecarRows,
 // TestSidecarReconcileRemovesOnlyItsOwnKind).
+//
+// ONE EXCEPTION, and it is deliberate: domains.Reconcile drops EVERY route of
+// a trashed app (internal/domains/reconcile.go, the trashed-apps loop) with no
+// Kind filter at all, sidecar rows included. So removal authority over a
+// sidecar row is held by TWO passes, not one. That is not a leak — it is the
+// only path by which a trashed app's sidecars stop running, it carries its own
+// production-flag guard, and it is precisely what makes THIS pass's
+// decline-but-keep response to a trashed app correct rather than a way for
+// rows to outlive their app. Anyone tightening the rule stated above should
+// know where its exception lives before assuming a sidecar row can only be
+// deleted here.
 
 import (
 	"context"
@@ -345,6 +356,16 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 			// file-staged co-spawn must not ALSO get a native sidecar row, or
 			// the same workload runs twice under two owners that know nothing
 			// of each other.
+			//
+			// This is a MINT-TIME check and nothing more. A -sidecar.env
+			// staged AFTER this row exists is not detected, and that host then
+			// carries both mechanisms with no complaint from this pass. It is
+			// left that way deliberately: the reverse — a converge-time
+			// refusal — would mean a file dropped by hand could stop an
+			// already-provisioned sidecar converging, which hands anything
+			// that can write the data dir a way to freeze a member's row. The
+			// direction that matters is the one guarded: the file came first,
+			// so the file keeps the host.
 			if coSpawnStaged(cfg.DataDir, rec.Host) {
 				log.Printf("provision: REFUSING to mint sidecar %s: %s%s is staged on this box — "+
 					"the legacy file co-spawn and a native sidecar row are two mechanisms for one host; "+
