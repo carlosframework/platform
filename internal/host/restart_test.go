@@ -813,16 +813,31 @@ func TestCycleWorkersReturnsBeforeASlowWakeCompletes(t *testing.T) {
 	bounce := func(h string) bool { return true }
 	wake := func(rt registry.Route) error { <-slow; return nil }
 
-	start := time.Now()
-	n := cycleWorkers(routes, moved, bounce, wake)
-	elapsed := time.Since(start)
-	close(slow) // release the parked wake goroutine so the test can exit cleanly
+	// Run under a deadline rather than measuring elapsed time on the test's
+	// own goroutine (fix round 3): under a REGRESSION cycleWorkers itself
+	// never returns, so a synchronous call plus an elapsed-time check never
+	// fails at all — it hangs until Go's 10-minute default test timeout,
+	// which is exactly what forced fix round 2's mutation check to run
+	// under an external `timeout` to see anything fail. Wrapping the call
+	// in its own goroutine and racing it against time.After (the same
+	// shape TestDispatchSidecarWakesBoundsConcurrency already uses) makes a
+	// regression here fail cleanly and promptly, in this test alone.
+	var n int
+	done := make(chan struct{})
+	go func() {
+		n = cycleWorkers(routes, moved, bounce, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+		close(slow) // release the parked wake goroutine so the test can exit cleanly
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatal("cycleWorkers did not return within 1s with a wake blocked indefinitely — the wake must be dispatched asynchronously, not awaited")
+	}
 
 	if n != 1 {
 		t.Fatalf("cycleWorkers = %d, want 1 (the bounce itself is synchronous)", n)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("cycleWorkers took %s to return with a wake blocked indefinitely — the wake must be dispatched asynchronously, not awaited", elapsed)
 	}
 }
 
@@ -968,14 +983,25 @@ func TestCycleWorkersReturnsPromptlyWithManySlowWakesQueued(t *testing.T) {
 		return nil
 	}
 
-	start := time.Now()
-	got := cycleWorkers(routes, moved, bounce, wake)
-	elapsed := time.Since(start)
+	// Same deadline-vs-elapsed-time correction as
+	// TestCycleWorkersReturnsBeforeASlowWakeCompletes (fix round 3): a
+	// synchronous call on the test's own goroutine never fails under a
+	// regression, it hangs — this is the test fix round 2's own mutation
+	// check needed an external `timeout` to see fail at all.
+	var got int
+	done := make(chan struct{})
+	go func() {
+		got = cycleWorkers(routes, moved, bounce, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatalf("cycleWorkers did not return within 1s with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine, not just each individual wake", n, workerBootConcurrency)
+	}
 	if got != n {
 		t.Fatalf("cycleWorkers = %d, want %d (every route bounced)", got, n)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("cycleWorkers took %s to return with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine, not just each individual wake", elapsed, n, workerBootConcurrency)
 	}
 
 	close(slow)

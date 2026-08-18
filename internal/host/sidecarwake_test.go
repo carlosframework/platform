@@ -205,13 +205,24 @@ func TestDispatchSidecarWakesReturnsBeforeASlowWakeCompletes(t *testing.T) {
 	slow := make(chan struct{})
 	wake := func(rt registry.Route) error { <-slow; return nil }
 
-	start := time.Now()
-	dispatchSidecarWakes(moved, wake)
-	elapsed := time.Since(start)
-	close(slow) // release the parked wake goroutine so the test can exit cleanly
-
-	if elapsed > time.Second {
-		t.Fatalf("dispatchSidecarWakes took %s to return with a wake blocked indefinitely — wakes must be dispatched asynchronously, not awaited", elapsed)
+	// Run under a deadline rather than measuring elapsed time on the test's
+	// own goroutine (fix round 3): under a REGRESSION dispatchSidecarWakes
+	// itself never returns, so a synchronous call plus an elapsed-time
+	// check never fails — it hangs until Go's 10-minute default test
+	// timeout. Racing a goroutine against time.After (the same shape
+	// TestDispatchSidecarWakesBoundsConcurrency already uses) makes a
+	// regression here fail cleanly and promptly, in this test alone.
+	done := make(chan struct{})
+	go func() {
+		dispatchSidecarWakes(moved, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+		close(slow) // release the parked wake goroutine so the test can exit cleanly
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatal("dispatchSidecarWakes did not return within 1s with a wake blocked indefinitely — wakes must be dispatched asynchronously, not awaited")
 	}
 }
 
@@ -370,16 +381,26 @@ func TestSidecarWakeLegReturnsBeforeASlowWakeCompletes(t *testing.T) {
 	slow := make(chan struct{})
 	wake := func(rt registry.Route) error { <-slow; return nil }
 
-	start := time.Now()
-	moved, _ := sidecarWakeLeg(ctx, routes, s, cache, wake)
-	elapsed := time.Since(start)
-	close(slow)
+	// Deadline-vs-elapsed-time correction, same as
+	// TestDispatchSidecarWakesReturnsBeforeASlowWakeCompletes (fix round 3):
+	// a synchronous call on the test's own goroutine never fails under a
+	// regression, it hangs.
+	var moved []registry.Route
+	done := make(chan struct{})
+	go func() {
+		moved, _ = sidecarWakeLeg(ctx, routes, s, cache, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+		close(slow)
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatal("sidecarWakeLeg did not return within 1s with a wake blocked indefinitely — the wake must be dispatched asynchronously")
+	}
 
 	if len(moved) != 1 {
 		t.Fatalf("moved = %v, want exactly one (detection is synchronous)", moved)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("sidecarWakeLeg took %s to return with a wake blocked indefinitely — the wake must be dispatched asynchronously", elapsed)
 	}
 }
 
@@ -457,11 +478,18 @@ func TestDispatchSidecarWakesReturnsPromptlyWithManySlowWakesQueued(t *testing.T
 		return nil
 	}
 
-	start := time.Now()
-	dispatchSidecarWakes(moved, wake)
-	elapsed := time.Since(start)
-	if elapsed > time.Second {
-		t.Fatalf("dispatchSidecarWakes took %s to return with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine", elapsed, n, workerBootConcurrency)
+	// Same deadline-vs-elapsed-time correction as
+	// TestDispatchSidecarWakesReturnsBeforeASlowWakeCompletes (fix round 3).
+	done := make(chan struct{})
+	go func() {
+		dispatchSidecarWakes(moved, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatalf("dispatchSidecarWakes did not return within 1s with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine", n, workerBootConcurrency)
 	}
 
 	close(slow)
