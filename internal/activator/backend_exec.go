@@ -732,6 +732,16 @@ func (b *ExecBackend) sidecarEnvPath(host string) string {
 // HasSidecar: a host has a sidecar iff its sidecar EnvironmentFile exists.
 // Derived from the filesystem on purpose, the way systemd units would do it:
 // no registry column to drift from what's actually staged.
+//
+// This is the LEGACY file-staged co-spawn — Eleven runs on it today, so it
+// is not going anywhere yet. The NATIVE path is a route with
+// registry.Route.IsSidecar true: its own registry row, spawned by
+// StartWorker instead of StartSidecar, with no parent instance and no file
+// on disk. A host may carry one mechanism or the other but never both — the
+// provisioning reconciler's mint-time check (sidecar_reconcile.go) refuses
+// to mint a native row for a host this method already reports true for.
+// Retiring this file path is a follow-up gated on Eleven's own migration to
+// native sidecar records.
 func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 	_, err := os.Stat(b.sidecarEnvPath(rt.Host))
 	return err == nil
@@ -743,6 +753,9 @@ func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 // probe; its own connect/backoff loop absorbs a slow instance. The live
 // symlink exists by now: the instance spawn checked it. The ctx is unused (an
 // exec doesn't block); it's here for the backend seam's symmetry.
+//
+// LEGACY co-spawn spawn path (see HasSidecar) — StartWorker is the native
+// spawn path for a standalone registry.Route.IsSidecar row.
 func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, error) {
 	fileEnv, err := readEnvFile(b.sidecarEnvPath(rt.Host))
 	if err != nil {

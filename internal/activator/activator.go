@@ -14,14 +14,26 @@
 // back in. Membership of one: hash picks self, leases are uncontested except
 // against a previous incarnation of ourselves.
 //
-// Sidecar co-spawn: a host with a sidecar staged (/data/<host>-sidecar.env)
-// gets its `sidecar run` child spawned right after the instance turns
-// healthy, and SIGTERMed first at sleep — the sidecar exists exactly while
-// its instance is awake, so its lifecycle solves itself. Its own connections
-// flow back through the edge (the box pins its hosted names to loopback), so
-// the sidecar marks them (SidecarHeader) and the activator excludes them from
-// the idle clock — otherwise the pair could never sleep, and an orphaned
-// sidecar's reconnect loop would wake the instance right back (see ServeHTTP).
+// Sidecar co-spawn (LEGACY, but LIVE — Eleven runs on it today): a host with
+// a sidecar staged (/data/<host>-sidecar.env) gets its `sidecar run` child
+// spawned right after the instance turns healthy, and SIGTERMed first at
+// sleep — the sidecar exists exactly while its instance is awake, so its
+// lifecycle solves itself. Its own connections flow back through the edge
+// (the box pins its hosted names to loopback), so the sidecar marks them
+// (SidecarHeader) and the activator excludes them from the idle clock —
+// otherwise the pair could never sleep, and an orphaned sidecar's reconnect
+// loop would wake the instance right back (see ServeHTTP).
+//
+// Standalone sidecar members (NATIVE): a route with registry.Route.IsSidecar
+// true is its own record, its own registry row, with no parent instance to
+// hang its lifecycle from — WakeWorker is its request-less entry point, and
+// ExecBackend.StartWorker (not StartSidecar) is what spawns it. This is the
+// package's other sidecar mechanism, not a replacement for the co-spawn
+// above: a host may carry one or the other but never both (the provisioning
+// reconciler's mint-time check in internal/provision/sidecar_reconcile.go
+// refuses to mint a native row for a host that already has a co-spawn env
+// file staged). Retiring the co-spawn path is a follow-up, gated on Eleven's
+// own migration onto native sidecar records.
 //
 // Opt-in is PER HOST (routes.hibernate): with the bucket env set, only
 // flagged instances are activator-managed; the rest stay on their systemd
