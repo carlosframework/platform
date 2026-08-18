@@ -462,6 +462,12 @@ type Service struct {
 	// codepath was touched at all. Single-box v1 drops the field; it re-enters
 	// with the mesh port.
 
+	// lifeCtx is cancelled by Shutdown: the seam that lets an in-flight worker
+	// spawn be TORN DOWN rather than waited out. See Shutdown for why waiting
+	// is the wrong trade there.
+	lifeCtx  context.Context
+	lifeStop context.CancelFunc
+
 	mu      sync.Mutex
 	entries map[string]*actEntry
 	// shuttingDown is set by Shutdown before it stops anything, and read by
@@ -503,6 +509,13 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		now:     time.Now,
 		entries: make(map[string]*actEntry),
 	}
+	// The service lifetime, cancelled by Shutdown. Only work that a shutdown
+	// should ABANDON hangs off it — today that is exactly the supervised
+	// worker respawn's exec. Everything a shutdown must still FINISH (the
+	// final checkpoint, the lease release, the SIGTERM drain) keeps its own
+	// Background context with its own timeout, so a shutdown can never cancel
+	// the durability it exists to guarantee.
+	a.lifeCtx, a.lifeStop = context.WithCancel(context.Background())
 	// The convergence sweep's live/<host> reader. The exec backend knows the
 	// symlink layout (OptDir is its field, not a package global — Eleven used a
 	// global here); any other backend — the unit tests' fakes — leaves
@@ -1258,7 +1271,10 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 		a.mu.Unlock()
 
 		if wanted {
-			ctx, cancel := context.WithTimeout(context.Background(), workerSpawnTimeout)
+			// Off the service lifetime, so Shutdown cancels this exec instead
+			// of blocking on it. The timeout is the slow-materialize bound;
+			// the parent is the "are we still here at all" one.
+			ctx, cancel := context.WithTimeout(a.lifeCtx, workerSpawnTimeout)
 			if tok, err = newWorkerToken(); err == nil {
 				proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok))
 			}
@@ -1822,6 +1838,19 @@ func (a *Service) Shutdown(ctx context.Context) {
 	a.mu.Lock()
 	a.shuttingDown = true
 	a.mu.Unlock()
+	// …and cancel the service lifetime, which TEARS DOWN any worker spawn
+	// already past that check rather than letting the stop below wait it out.
+	// The wait is right for a Bounce or an idle sleep — no deadline, and
+	// letting the exec finish is tidier — but a shutdown has a deadline it
+	// does not control: systemd's TimeoutStopSec is 90s by default, and
+	// workerSpawnTimeout alone is 2 minutes. An agent that blocks on one
+	// host's bucket materialize gets SIGKILLed mid-shutdown, which strands
+	// leases and sockets for EVERY host on the box — far worse than
+	// abandoning one respawn. The cancelled respawn aborts and closes its
+	// respawnDone, so stop()'s wait falls through immediately.
+	if a.lifeStop != nil {
+		a.lifeStop()
+	}
 	if a.sweepStop != nil {
 		close(a.sweepStop)
 		<-a.sweepDone
