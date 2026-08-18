@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // TestAcceptsGzip pins the q-value rules. The two that matter in production
@@ -354,5 +356,194 @@ func TestGzipWriterForwardsHijack(t *testing.T) {
 	}
 	if !rec.hijacked {
 		t.Fatal("Hijack did not reach the writer below")
+	}
+}
+
+// edgeWithBackend builds an Edge with one proxied route, "app.test", pointed
+// at h. Driven with httptest.NewRecorder + httptest.NewRequest rather than a
+// real client: http.Transport adds its own Accept-Encoding and transparently
+// decompresses what comes back, which would hide exactly what these tests are
+// checking.
+func edgeWithBackend(t *testing.T, h http.Handler) *Edge {
+	t.Helper()
+	backend := httptest.NewServer(h)
+	t.Cleanup(backend.Close)
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "app.test", Kind: "service", Status: "ready",
+		Addr: backend.Listener.Addr().String(),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return e
+}
+
+// cssBackend answers every request with a cacheable stylesheet of n bytes.
+func cssBackend(n int) http.Handler {
+	body := strings.Repeat("a{color:red}\n", n/13+1)[:n]
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css")
+		w.Header().Set("Cache-Control", "max-age=600")
+		io.WriteString(w, body)
+	})
+}
+
+// TestEdgeCompressesProxiedAssets is the payoff: an app ships identity bytes
+// and the edge puts them on the wire compressed.
+func TestEdgeCompressesProxiedAssets(t *testing.T) {
+	e := edgeWithBackend(t, cssBackend(4096))
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, gzipReq("GET", "http://app.test/tokens.css"))
+
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+	if got := rec.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+		t.Errorf("Vary = %q, want it to name Accept-Encoding", got)
+	}
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("body is not gzip: %v", err)
+	}
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	if len(got) != 4096 {
+		t.Fatalf("decompressed %d bytes, want 4096", len(got))
+	}
+}
+
+// TestEdgeCacheStoresIdentityBodies is the invariant the whole writer ordering
+// exists to hold. The recorder sits ABOVE the compressor, so what lands in the
+// cache is the identity body with the app's own headers — one variant, not one
+// per encoding — and a client that cannot decode gzip is still served correctly
+// from that same entry.
+func TestEdgeCacheStoresIdentityBodies(t *testing.T) {
+	e := edgeWithBackend(t, cssBackend(4096))
+	e.EnableCache(NewCache(10, 1<<20))
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, gzipReq("GET", "http://app.test/tokens.css")) // miss
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("miss: Content-Encoding = %q, want gzip", got)
+	}
+
+	stored, ok := e.cache.get(CacheKey{Host: "app.test", Method: "GET", Path: "/tokens.css"})
+	if !ok {
+		t.Fatal("the response was not cached — this test cannot say anything about what was stored")
+	}
+	if ce := stored.Header.Get("Content-Encoding"); ce != "" {
+		t.Errorf("cached entry carries Content-Encoding %q: an identity body labelled gzip, served to every later visitor as an undecodable response", ce)
+	}
+	if v := stored.Header.Get("Vary"); strings.Contains(v, "Accept-Encoding") {
+		t.Errorf("cached entry carries Vary %q: the edge's own Vary belongs below the recorder, not in the cache key", v)
+	}
+	if len(stored.Body) != 4096 {
+		t.Errorf("cached body is %d bytes, want the 4096-byte identity body", len(stored.Body))
+	}
+
+	hit := httptest.NewRecorder()
+	e.ServeHTTP(hit, gzipReq("GET", "http://app.test/tokens.css"))
+	if got := hit.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("cache hit: Content-Encoding = %q, want gzip — a hit is a delivery like any other", got)
+	}
+	zr, err := gzip.NewReader(hit.Body)
+	if err != nil {
+		t.Fatalf("cache hit body is not gzip: %v", err)
+	}
+	if b, err := io.ReadAll(zr); err != nil || len(b) != 4096 {
+		t.Fatalf("cache hit decompressed to %d bytes (err %v), want 4096", len(b), err)
+	}
+
+	plain := httptest.NewRecorder()
+	e.ServeHTTP(plain, httptest.NewRequest("GET", "http://app.test/tokens.css", nil))
+	if got := plain.Header().Get("Content-Encoding"); got != "" {
+		t.Errorf("identity client got Content-Encoding %q from the shared entry", got)
+	}
+	if plain.Body.Len() != 4096 {
+		t.Errorf("identity client got %d bytes, want the 4096-byte identity body", plain.Body.Len())
+	}
+}
+
+// TestEdgeMetersCompressedBytes: a tenant is billed for what crossed the wire.
+// The counter sits BELOW the compressor and finish() runs before Record — the
+// equality below is what pins that defer order, since gzip buffers until Close
+// and a reversed order would meter a fraction of the bytes.
+func TestEdgeMetersCompressedBytes(t *testing.T) {
+	e := edgeWithBackend(t, cssBackend(8192))
+	m := NewUsageMeter()
+	e.EnableUsage(m)
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, gzipReq("GET", "http://app.test/tokens.css"))
+
+	row, ok := m.Drain()["app.test"]
+	if !ok {
+		t.Fatal("no usage row for app.test")
+	}
+	if row.BytesOut != int64(rec.Body.Len()) {
+		t.Fatalf("metered %d bytes, client received %d — finish() must run before Record (defer order) or the trailer is missed", row.BytesOut, rec.Body.Len())
+	}
+	if row.BytesOut >= 8192 {
+		t.Fatalf("metered %d bytes for an 8192-byte identity body — the meter is counting bytes the edge did not send", row.BytesOut)
+	}
+}
+
+// TestEdgeGzipKillSwitch: CARLOS_EDGE_GZIP=off is the rollback that needs no
+// redeploy, so it must produce today's bytes exactly.
+func TestEdgeGzipKillSwitch(t *testing.T) {
+	t.Setenv("CARLOS_EDGE_GZIP", "off")
+	e := edgeWithBackend(t, cssBackend(4096))
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, gzipReq("GET", "http://app.test/tokens.css"))
+
+	if got := rec.Header().Get("Content-Encoding"); got != "" {
+		t.Errorf("Content-Encoding = %q with the kill switch off, want empty", got)
+	}
+	if got := rec.Header().Get("Vary"); strings.Contains(got, "Accept-Encoding") {
+		t.Errorf("Vary = %q with the kill switch off — nothing may hint at a variant that is never produced", got)
+	}
+	if rec.Body.Len() != 4096 {
+		t.Errorf("body = %d bytes, want the 4096-byte identity body", rec.Body.Len())
+	}
+}
+
+// TestGzipWriterForwardsTrailers: net/http moves a header set AFTER
+// WriteHeader into the trailer block when it was announced in Trailer. Every
+// such Set lands on the private map, where syncHeader has already been and
+// gone — without a late sync the wrapper silently eats trailers, and
+// purge_header.go's contract names them as a channel apps may use.
+func TestGzipWriterForwardsTrailers(t *testing.T) {
+	rec := httptest.NewRecorder()
+	g := newGzipWriter(rec, gzipReq("GET", "http://app.test/"))
+	g.Header().Set("Trailer", "Carlos-Purge")
+	g.Header().Set("Content-Type", "text/html")
+	g.Header().Set("ETag", `"strong"`)
+	g.WriteHeader(http.StatusOK)
+	io.WriteString(g, strings.Repeat("<p>hi</p>", 200))
+	g.Header().Set("Carlos-Purge", "/trailed") // after the body: a trailer
+	g.finish()
+
+	if got := rec.Header().Get("Carlos-Purge"); got != "/trailed" {
+		t.Fatalf("trailer Carlos-Purge = %q, want /trailed — the private map swallowed it", got)
+	}
+	// The late sync must not undo the compression edits by copying the
+	// identity representation's fields back down.
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q after the trailer sync, want gzip", got)
+	}
+	if got := rec.Header().Get("ETag"); got != `W/"strong"` {
+		t.Errorf("ETag = %q after the trailer sync, want the weakened form", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Errorf("Content-Length = %q after the trailer sync, want it still dropped", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+		t.Errorf("Vary = %q after the trailer sync, want Accept-Encoding", got)
 	}
 }

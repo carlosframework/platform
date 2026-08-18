@@ -16,6 +16,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -266,6 +268,7 @@ func (g *gzipWriter) finish() {
 		g.syncHeader()
 		return
 	}
+	g.syncTrailers()
 	if g.gz == nil {
 		return
 	}
@@ -273,6 +276,41 @@ func (g *gzipWriter) finish() {
 	g.gz.Reset(io.Discard) // don't pin this request's writer inside the pool
 	gzipPool.Put(g.gz)
 	g.gz = nil
+}
+
+// syncTrailers copies LATE additions to the private map down to the real
+// writer. net/http moves a header set after WriteHeader into the trailer block
+// when it was announced in Trailer (or carries http.TrailerPrefix) — and every
+// such Set landed on the private map, where syncHeader has already been and
+// gone. Without this the wrapper silently eats trailers, which
+// purge_header.go's contract names as a channel apps may legitimately use.
+//
+// The fields the compression edits own are skipped while compressing: the
+// private map holds the IDENTITY representation's versions of them, and
+// copying those down would undo the Content-Encoding, restore a Content-Length
+// that describes the wrong bytes, drop our Vary, and re-strengthen the ETag.
+func (g *gzipWriter) syncTrailers() {
+	down := g.ResponseWriter.Header()
+	for k, v := range g.hdr {
+		if g.gz != nil && compressionOwned(k) {
+			continue
+		}
+		down[k] = v
+	}
+}
+
+// compressionOwned reports whether a header name is one the compression edits
+// control on the real writer's map. It is called with RAW map keys, which are
+// canonical — and canonical for ETag is "Etag". Spelling it "ETag" here (the
+// form the RFC and Header.Get use, since Get canonicalizes its argument)
+// matched nothing, and the identity ETag was copied back over the weakened
+// one. TestGzipWriterForwardsTrailers is what holds this.
+func compressionOwned(name string) bool {
+	switch textproto.CanonicalMIMEHeaderKey(name) {
+	case "Content-Encoding", "Content-Length", "Vary", "Etag":
+		return true
+	}
+	return false
 }
 
 // Flush pushes the compressor's buffered bytes out and then flushes the writer
@@ -298,4 +336,16 @@ func (g *gzipWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, fmt.Errorf("edge: underlying ResponseWriter does not support http.Hijacker")
 	}
 	return hj.Hijack()
+}
+
+// gzipEnabled reads the CARLOS_EDGE_GZIP kill switch. Compression is ON unless
+// the variable names a false value — the rollback path is an env change and a
+// restart, not a platform binary roll. Matches the CARLOS_* env idiom in
+// certcache.go and dns.go.
+func gzipEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_EDGE_GZIP"))) {
+	case "off", "false", "0", "no":
+		return false
+	}
+	return true
 }
