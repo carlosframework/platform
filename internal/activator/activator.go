@@ -1448,11 +1448,22 @@ func (a *Service) stop(e *actEntry) {
 	// this wait short (it aborts as soon as it sees this state flip); the
 	// bound is insurance against a wedged exec, and instances never wait at
 	// all (respawnDone is nil for them).
+	//
+	// Gated on the CHANNEL alone, deliberately, and never on
+	// e.workerRespawning: that flag is cleared in the respawn's final critical
+	// section, BEFORE it sheds a child it raced into existence, so a stop
+	// goroutine scheduled after that section would read false and skip the
+	// wait entirely — with up to sidecarStopTimeout of draining child left to
+	// go. beginStopLocked flips the state under a.mu and then launches this
+	// goroutine, so the two genuinely race for the lock with nothing ordering
+	// them. The channel does not have that gap: it is created before the
+	// respawn starts and closed only when the respawn is finished with every
+	// child it made. A respawn that ended long ago costs a receive on an
+	// already-closed channel.
 	a.mu.Lock()
 	waitRespawn := e.respawnDone
-	respawning := e.workerRespawning
 	a.mu.Unlock()
-	if respawning && waitRespawn != nil {
+	if waitRespawn != nil {
 		// The bound covers the respawn goroutine's OWN worst case end to end —
 		// retiring the old child, the exec, and shedding a raced one — so this
 		// wait can never give up on a respawn that is still making progress.
