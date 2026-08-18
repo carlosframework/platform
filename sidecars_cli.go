@@ -416,8 +416,16 @@ func runSidecarsList(args []string) {
 			sidecarVersionCell(r.RunningVersion), r.CreatedAt, r.CreatedBy)
 	}
 	w.Flush()
+	// The console caps one answer at sidecarListMax (500, apisidecars.go)
+	// and says so honestly via `truncated` — this line is the same honesty
+	// rule as VERSION's "unknown": a list that quietly stops at a prefix
+	// and says nothing is exactly the overclaim the rest of this branch
+	// refuses to make, and it is not hypothetical for the motivating
+	// customer (Eleven: a bot per enrolled member, so exceeding 500 is
+	// growth, not misuse). No pagination here — a cursor is a product
+	// decision, not this fix's job — just the fact that more exist.
 	if truncated {
-		mutedf(stdout, "(truncated at 500 records)")
+		mutedf(stdout, "(showing the first %d sidecars — more exist)", len(recs))
 	}
 }
 
