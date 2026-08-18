@@ -16,7 +16,10 @@
 // Spec: docs/superpowers/specs/2026-08-18-service-principals-design.md §3.
 package svcrole
 
-import "sort"
+import (
+	"sort"
+	"strconv"
+)
 
 // Role is one name from the closed catalogue. A person's cli_tokens row
 // carries the empty string, which is deliberately NOT a Role: authority for a
@@ -76,6 +79,14 @@ type Set struct {
 // that Admin is the union — so ~50 registrations cannot disagree with the
 // catalogue about what Admin is. A door reachable ONLY by an administrator
 // says Allow(Admin) explicitly and gets exactly that.
+//
+// Allow called with no arguments returns an empty, closed Set — a legitimate
+// form distinct from a typo. Calling Allow with an unparseable role panics.
+// A dropped role would be a door silently narrowed: Allow(Publish, Role("oprate"))
+// would return a plausible {admin, publish} with the typo gone and nothing to
+// catch it. Registration runs once at server start, in NewServer and CI, so a
+// panic is the cheapest place for a typo to surface. Reaching this at all requires
+// an explicit Role("...") conversion — a mistyped CONSTANT is a compile error.
 func Allow(roles ...Role) Set {
 	if len(roles) == 0 {
 		return Set{}
@@ -83,15 +94,17 @@ func Allow(roles ...Role) Set {
 	s := Set{roles: make(map[Role]bool, len(roles)+1)}
 	for _, r := range roles {
 		if _, ok := Parse(string(r)); !ok {
-			// A typo'd constant is a programming error, and the safe
-			// direction is to drop it: the door ends up MORE closed, not
-			// silently open to a name nothing can hold anyway.
-			continue
+			// Panic, not skip. A dropped role is a door silently narrowed:
+			// Allow(Publish, Role("oprate")) would return a perfectly
+			// valid-looking {admin, publish} with the typo gone and nothing
+			// to catch it. Registration runs once, in NewServer, so this
+			// fires at server start and in CI rather than as a 403 someone
+			// debugs in production weeks later. Reaching it at all takes an
+			// explicit Role("...") conversion — a mistyped CONSTANT is a
+			// compile error, which is why this costs nothing in practice.
+			panic("svcrole: Allow called with an unknown role " + strconv.Quote(string(r)))
 		}
 		s.roles[r] = true
-	}
-	if len(s.roles) == 0 {
-		return Set{}
 	}
 	s.roles[Admin] = true
 	return s

@@ -80,3 +80,36 @@ func TestRolesIsSortedAndDeduplicated(t *testing.T) {
 		t.Errorf("Roles() = %v; want %v", got, want)
 	}
 }
+
+func TestAllowPanicsOnAnUnknownRole(t *testing.T) {
+	// A dropped role would be a door silently narrowed — see Allow's comment.
+	// Registration runs once at server start, so this is the cheapest place
+	// for a typo to surface.
+	for _, bad := range []Role{"", "oprate", "Publish", "root"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Allow(%q) did not panic", bad)
+				}
+			}()
+			Allow(bad)
+		}()
+	}
+	// A typo MIXED WITH valid roles is the dangerous case: it would otherwise
+	// produce a plausible Set with the mistyped door quietly missing.
+	defer func() {
+		if recover() == nil {
+			t.Error("Allow(Publish, invalid) did not panic")
+		}
+	}()
+	Allow(Publish, Role("oprate"))
+}
+
+func TestEmptyDistinguishesTheTwoForms(t *testing.T) {
+	if s := Allow(); !s.Empty() {
+		t.Error("Allow() should be the empty Set — the deliberate closed-door form")
+	}
+	if s := Allow(Publish); s.Empty() {
+		t.Error("Allow(Publish).Empty() = true; Empty must not be unconditionally true")
+	}
+}
