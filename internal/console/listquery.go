@@ -18,8 +18,10 @@ const instancePageSize = 50
 
 // healthWords is every word healthWord can emit, in the order the header
 // lists them. A new word joins healthWord, this list, and nothing else —
-// slugs, filters and links all derive from here.
-var healthWords = []string{"Running", "Serving", "Setting up", "Asleep", "No readings", "Not responding", "Failed"}
+// slugs, filters and links all derive from here. Waking/Crashed/Never
+// started are sidecarHealthWord's own vocabulary (overview.go); Running and
+// Asleep are shared with the instance family, not duplicated here.
+var healthWords = []string{"Running", "Serving", "Setting up", "Asleep", "No readings", "Not responding", "Failed", "Waking", "Crashed", "Never started"}
 
 // instanceQuery is one request's list controls. Zero value = everything,
 // first page.

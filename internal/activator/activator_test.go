@@ -3888,6 +3888,38 @@ func TestExecBackendStartWorkerEnvWinsOverTenantFile(t *testing.T) {
 	}
 }
 
+// TestExecBackendStartWorkerEmitsExitEvent pins the fix for a gap Task 5's
+// review carried into Task 15: Start's exit goroutine tells the member
+// "instance exited" (warn on a crash, info on exit 0), but StartWorker's
+// mirrored StartSidecar's silence instead. That mattered once sidecars got
+// their own health words a member reads on the Instances tab (Crashed among
+// them) — a crash with no event is a status word with no explanation. A
+// nonzero exit must land a warn-level event naming the worker's host.
+func TestExecBackendStartWorkerEmitsExitEvent(t *testing.T) {
+	b := testExecBackend(t)
+	sink := &fakeSink{}
+	b.Logs = sink
+	host := "worker-exit.x.internal"
+	stageSeedScript(t, b, host, "v1", "exit 7\n")
+
+	rt := registry.Route{Host: host, Kind: "sidecar", App: "eleven", Args: `["sidecar","run"]`}
+	p, _, err := b.StartWorker(context.Background(), rt, nil)
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	waitFor(t, "worker exit", p.Exited)
+
+	var found bool
+	for _, e := range sink.events {
+		if e.host == host && e.level == "warn" && strings.Contains(e.msg, "exited") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no member-facing exit event for a crashed worker: %+v", sink.events)
+	}
+}
+
 // stageRecordingLive stages host's live binary as a shell script that dumps
 // its argv and its CARLOS_CONTROL_SOCKET to two files and exits — the only way
 // to see what the child was ACTUALLY handed, argv and environment both.

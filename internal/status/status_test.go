@@ -87,6 +87,63 @@ func TestCollectBoxSkipsPlatformMintedRoutes(t *testing.T) {
 	}
 }
 
+// TestCollectBoxSidecarNotResident: a sidecar (Kind "sidecar") is not the
+// public fleet page's business — its existence is account-visible, not
+// public. Before an explicit branch, it fell into "default: Resident++",
+// silently inflating the public resident-app-instance count. It must land
+// in neither Resident, Static nor Hibernating (even when it happens to be
+// hibernating — a sidecar's Hibernate comes from the app manifest, so it may
+// legitimately be either), and Awake/Asleep must not count it — its Socket
+// is empty by construction, so probing it would be meaningless.
+func TestCollectBoxSidecarNotResident(t *testing.T) {
+	listening := func(string) *bool { v := true; return &v }
+	routes := []registry.Route{
+		{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", Status: "ready"},
+		{Host: "bot2.eleven.bdm.sidecar.internal", Kind: "sidecar", Status: "ready", Hibernate: true},
+		{Host: "real.custom", Kind: "instance", Status: "ready"},
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Listening: listening}, time.Now())
+	if b.Routes.Resident != 1 {
+		t.Errorf("Resident = %d, want 1 — a sidecar must not be counted as a public resident app instance", b.Routes.Resident)
+	}
+	if b.Routes.Hibernating != 0 {
+		t.Errorf("Hibernating = %d, want 0 — a hibernating sidecar still belongs in its own bucket, not this one", b.Routes.Hibernating)
+	}
+	if b.Sidecars != 2 {
+		t.Errorf("Sidecars = %d, want 2 — both sidecars, hibernating or not", b.Sidecars)
+	}
+}
+
+// TestSidecarsNeverReachFleetJSON is the dryrun.go pattern applied to this
+// one field: BuildFleet's per-box copy names Box's public fields one at a
+// time (fleet.go), and Sidecars must never be one of them — a sidecar's
+// existence is account-visible, not public. Proven by round-tripping through
+// the real writer/merger, not just by the FleetBox struct's shape, so a
+// future field added to FleetBox that DOES copy it would be caught here too.
+func TestSidecarsNeverReachFleetJSON(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	routes := []registry.Route{{Host: "bot.x.sidecar.internal", Kind: "sidecar", Status: "ready"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "leaky"}, now)
+	if b.Sidecars != 1 {
+		t.Fatalf("Sidecars = %d, want 1 in the private snapshot itself", b.Sidecars)
+	}
+	if err := status.WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(j)), "sidecar") {
+		t.Errorf("fleet.json mentions sidecars: %s", j)
+	}
+}
+
 func TestLabelStableAndOpaque(t *testing.T) {
 	a, b := status.Label("machine-1"), status.Label("machine-1")
 	if a != b || a == "" || strings.Contains(a, "machine") {

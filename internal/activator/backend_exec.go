@@ -813,6 +813,19 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 	p := &childProc{cmd: cmd, done: make(chan struct{})}
 	go func() {
 		p.err = cmd.Wait()
+		// Mirrors Start's exit record (#5 review, closed here): a worker's
+		// crash is a sidecar's health word ("Crashed") the moment it lands,
+		// so the member needs the SAME explanation an instance crash gets,
+		// not silence. This fires once per actual exit, and the caller's
+		// own doubling-backoff restart (2s up to a minute, activator.go)
+		// already bounds how often an exit can happen at all — a
+		// crash-looping worker cannot make this any noisier than the
+		// restart log line it already earns internally.
+		if p.err != nil {
+			emitEvent(b.Logs, rt, "warn", "worker exited: "+redactPaths(p.err.Error()))
+		} else {
+			emitEvent(b.Logs, rt, "info", "worker exited (exit 0)")
+		}
 		b.Cgroups.CleanupHost(rt.Host)
 		close(p.done)
 	}()

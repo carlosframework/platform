@@ -42,6 +42,19 @@ type OverviewStats struct {
 	// minus the unknowable. Templates render facts, never compute them.
 	InstanceCounted int
 
+	// SidecarTotal is how many of this account's routes are standalone
+	// workers (Kind "sidecar") — counted apart from InstanceTotal on
+	// purpose. A sidecar never serves a request and is never static either
+	// (registry.Route.IsSidecar's doc), so folding it into InstanceTotal
+	// would make an app with only sidecars read as "static — nothing to
+	// run" once InstanceExpected (instance-kind only) stays 0, and would
+	// make a mixed app's tile count a worker as if it were a copy of the
+	// app process. It has no health rollup here, mirroring InstanceTotal's
+	// role before InstanceExpected existed — the Instances tab's per-row
+	// healthWord is where a sidecar's own state (Running/Asleep/Waking/
+	// Crashed/Never started) is read.
+	SidecarTotal int
+
 	// MetricsUnavailable: the sweep itself failed (nil metrics), which is
 	// "readings unavailable", not "zero instances reporting".
 	MetricsUnavailable bool
@@ -128,6 +141,10 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 	}
 	for _, rt := range view.Routes {
 		if rt.Account != acct {
+			continue
+		}
+		if rt.Kind == "sidecar" {
+			st.SidecarTotal++
 			continue
 		}
 		st.InstanceTotal++
@@ -284,6 +301,9 @@ func expectsReadings(provisioned bool, unit, backing string) bool {
 // ("Not responding") or honest ignorance about a route the sweep was never
 // told how to sample ("No readings") — see expectsReadings.
 func healthWord(kind, status string, hibernate, reporting, expectReadings bool) string {
+	if kind == "sidecar" {
+		return sidecarHealthWord(status, hibernate, reporting, expectReadings)
+	}
 	switch status {
 	case "pending", "creating", "starting", "issuing":
 		return "Setting up"
@@ -302,5 +322,38 @@ func healthWord(kind, status string, hibernate, reporting, expectReadings bool) 
 		return "Not responding"
 	default:
 		return "No readings"
+	}
+}
+
+// sidecarHealthWord is healthWord's vocabulary for Kind=="sidecar" rows,
+// split out because "Serving" — the word every other non-instance kind gets
+// — is simply false for a sidecar: it is a standalone worker that never
+// binds a socket or answers a request (registry.Route.IsSidecar's doc), so
+// nothing it does is ever "serving". Its five words: Running (reporting a
+// version over the agent socket), Asleep (hibernating, the app manifest's
+// choice), Waking (mid-provisioning, mirrors "Setting up"), Crashed (the
+// platform runs its process and it has gone silent — mirrors "failed" and
+// the instance family's "Not responding", but a sidecar's silence reads as
+// a crash rather than a request timing out, since nothing dials it) and
+// Never started (nobody has ever run it: not reporting, not hibernating,
+// and not yet provisioned to run at all). Every word here is also in
+// healthWords (listquery.go), which is what makes it filterable on the
+// Running tab.
+func sidecarHealthWord(status string, hibernate, reporting, expectReadings bool) string {
+	switch status {
+	case "pending", "creating", "starting", "issuing":
+		return "Waking"
+	case "failed":
+		return "Crashed"
+	}
+	switch {
+	case reporting:
+		return "Running"
+	case hibernate:
+		return "Asleep"
+	case expectReadings:
+		return "Crashed"
+	default:
+		return "Never started"
 	}
 }
