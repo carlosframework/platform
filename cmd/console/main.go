@@ -280,6 +280,10 @@ func serve() {
 	// Same placement rule as the alert watcher: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
 	go srv.StartEconomicsPass(context.Background())
+	// The Stripe resync pass converges tiers and cached ids against Stripe's
+	// subscription listing (internal/console/stripepass.go) — a no-op when
+	// billing is unconfigured (s.stripe == nil).
+	go srv.StartStripePass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	log.Printf("console: %s listening on %s", origin, addr)
 	log.Fatal(http.ListenAndServe(addr, srv))

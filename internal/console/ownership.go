@@ -147,6 +147,17 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
+	// The bucket tombstone committed — this deletion is happening. Best
+	// effort from here: a failed cancel here is not fatal, because the
+	// resync pass's ghost rule (stripepass.go) cancels any subscription
+	// left paying for an account that no longer exists.
+	if s.stripe != nil {
+		if _, subID, err := s.store.AccountStripeIDs(acct.ID); err == nil && subID != "" {
+			if err := s.stripe.CancelSubscription(r.Context(), subID); err != nil {
+				log.Printf("console: account delete %s: cancel subscription %s: %v", acct.Sqid, subID, err)
+			}
+		}
+	}
 	if err := s.store.DeleteAccount(acct.ID, time.Now()); err != nil {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))

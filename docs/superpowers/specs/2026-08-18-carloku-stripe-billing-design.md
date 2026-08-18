@@ -211,15 +211,19 @@ Additional duties:
   keep the oldest, log the duplicate for an operator. Never
   auto-cancel a paid subscription that might be the customer's intent.
 
-### True-up pass (daily)
+### True-up (rides the resync pass)
 
-For each account with an active subscription: set the subscription
-item's quantity to `max(1, live app count)` with
-`proration_behavior=none`, only when it differs. The app count comes
-from the console's own app index for the account — the same source the
-dashboard renders. Because Hosted bills in advance, the quantity
-standing at renewal prices the next month; apps added mid-month ride
-free until the next cycle. Generous, consistent with launch scope.
+There is no separate true-up schedule: for each account with a live
+subscription, the resync pass sets the subscription item's quantity to
+`max(1, live app count)` with `proration_behavior=none`, only when it
+differs — and only then, no extra API call. The resync listing already
+carries each subscription's item id and current quantity, so this is
+strictly tighter than a daily job: quantity converges every resync
+tick (≤15 min), not once a day. The app count comes from the console's
+own app index for the account — the same source the dashboard renders.
+Because Hosted bills in advance, the quantity standing at renewal
+prices the next month; apps added mid-cycle ride free until the next
+cycle. Generous, consistent with launch scope.
 
 ## Grace semantics (payment failure)
 
@@ -249,6 +253,10 @@ free until the next cycle. Generous, consistent with launch scope.
 - **Console DB rebuild**: `stripe_*` columns and tiers restore from
   Stripe metadata on the next resync — this is the answer to the
   tier-durability question billing would otherwise sharpen.
+- **Abandoned success-redirect**: the console learns of the
+  subscription only at the next resync tick (≤15 min); an upgrade
+  clicked inside that window can create a duplicate, which resync
+  flags for an operator (kept-oldest, never auto-cancelled).
 
 ## Security posture
 
