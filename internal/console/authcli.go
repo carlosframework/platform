@@ -109,27 +109,58 @@ const (
 	cliCreateBurst = 10
 
 	// Service-principal budgets (Task 5, issue #220 consequence 1). A hub is
-	// not a person, and the numbers above are calibrated for one. These are
-	// a judgement, not a derivation: 100 repos enabling Pages in a day, and
-	// a push every 30 seconds sustained.
+	// not a person, and each number below is its own judgement calibrated
+	// for what a legitimate AUTOMATED caller does — not a derivation from
+	// the person numbers above, and not one shared story: read each
+	// comment on its own rather than assuming the others generalize it.
 	//
-	// They are keyed on the principal NAME (principalKey), not the token
-	// hash: rotating a credential must not hand it a fresh budget, or a
-	// rotation mid-flood would be the limit doing nothing.
-	svcCreateBurst = 100 // per day, the cliCreateWindow
-	svcWriteBurst  = 120 // per minute, the cliRateWindow
-	svcShipBurst   = 60  // per hour, the cliShipWindow
+	// All three are keyed on the principal NAME (principalKey), not the
+	// token hash: rotating a credential must not hand it a fresh budget, or
+	// a rotation mid-flood would be the limit doing nothing.
 
-	// wildFailBurst bounds FAILED wildcard enables per principal per minute.
-	// The successful path is exempt (spec §4a): with wildcard DNS a Pages
-	// hub makes no per-repo hostname call at all, and an enable is
-	// genuinely once-per-domain. But the enabling gate does a LIVE,
-	// SEQUENTIAL DNS round trip on the request path, and a caller whose
-	// _acme-challenge CNAME is not there yet can retry forever — so the
-	// failures are bounded even though the successes are not. Roomy enough
-	// for a resolver blip, closed enough that an exempt door is not a way to
-	// make the console do unbounded outbound DNS.
+	// svcCreateBurst: 100 repos enabling Pages (or otherwise claiming an
+	// app) in one day — ten times cliCreateBurst's per-person ceiling,
+	// because one hub credential legitimately claims on behalf of many
+	// repos where one person claims only for themselves.
+	svcCreateBurst = 100 // per day, the cliCreateWindow
+	// svcWriteBurst: a mutation roughly every half second sustained for a
+	// full minute — four times cliWriteBurst's per-person ceiling, roomy
+	// for a CI fleet's shared credential running many promotes, rollbacks
+	// and restarts back to back.
+	svcWriteBurst = 120 // per minute, the cliRateWindow
+	// svcShipBurst: one ship roughly every minute sustained for a full
+	// hour — six times cliShipBurst's per-token ceiling, for a busy CI
+	// fleet cutting many releases in a burst rather than one human's
+	// occasional deploy.
+	svcShipBurst = 60 // per hour, the cliShipWindow
+
+	// wildFailBurst bounds FAILED wildcard enables per principal per
+	// minute — PEEKED before the DNS round trip and CONSUMED only after it
+	// fails (rateLimiter.tripped / .allow, C33 review), so a caller whose
+	// CNAME is correct never accumulates a failure and never meets it,
+	// while a retrying caller stops costing the console a live outbound
+	// DNS lookup once it has tripped. The successful path is exempt
+	// entirely (spec §4a): with wildcard DNS a Pages hub makes no per-repo
+	// hostname call at all, and an enable is genuinely once-per-domain.
+	// Roomy enough for a resolver blip, closed enough that an exempt door
+	// is not a way to make the console do unbounded outbound DNS.
 	wildFailBurst = 20
+
+	// domainsCeilingBurst is NOT a workload budget — attach/detach are
+	// exempt from the write/instance budgets by design (spec §4a: a
+	// wildcard hub makes near-zero per-repo calls, so there is no
+	// legitimate workload to bound). It is a CONVERGENCE-RATE governor
+	// instead: every EFFECTIVE attach or detach audits and bumps
+	// control/serial, and boxes poll that serial at 2s and run a full pass
+	// on every move, so an unlimited exempt door would let one
+	// authenticated credential drive fleet-wide convergence at request
+	// rate — an alternating attach/detach loop on one host, for instance.
+	// 120/min is svcWriteBurst's own scale and 2x
+	// TestWildcardEnableIsNotRateLimited's per-minute volume, so it stays
+	// "not rate limited" in every sense a real caller experiences; it
+	// exists purely to cap how fast one credential can make every box look
+	// at the world again, not to throttle the exempt workload.
+	domainsCeilingBurst = 120 // per minute, the cliRateWindow, keyed on the principal
 )
 
 // rateLimiter is a fixed-window counter, keyed by whatever the caller thinks
@@ -191,6 +222,37 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 	return w.n <= l.max
 }
 
+// tripped is allow's READ-ONLY half: it reports whether key is ALREADY over
+// budget, in the current window, without recording a hit. It exists for a
+// caller that wants to skip an expensive operation ENTIRELY once the budget
+// is spent, rather than pay for the operation and only then be refused
+// (Task 5 review, C33) — a live outbound DNS round trip is the case that
+// motivated it, but the shape is general.
+//
+// Same sweep, same reason as allow: an expired window must read as fresh
+// here too, or a peek and the allow that follows it a moment later could
+// disagree about whether the caller is still bounded. It does NOT create an
+// entry for a key it has never seen and does NOT run allow's over-the-hard-
+// bound wholesale drop — a peek must never be the thing that evicts every
+// OTHER key's count, which a bare read has no business doing.
+func (l *rateLimiter) tripped(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.lastSweep) >= l.window {
+		for k, w := range l.hits {
+			if now.Sub(w.start) > l.window {
+				delete(l.hits, k)
+			}
+		}
+		l.lastSweep = now
+	}
+	w := l.hits[key]
+	if w == nil || now.Sub(w.start) > l.window {
+		return false
+	}
+	return w.n >= l.max
+}
+
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
@@ -206,6 +268,12 @@ type cliLimits struct {
 	// wildFailBurst. The domains doors are otherwise exempt from write/
 	// instances entirely (spec §4a).
 	wildFail *rateLimiter
+	// domainsCeiling is the convergence-rate governor attach/detach keep
+	// even though they are exempt from write/instances — see
+	// domainsCeilingBurst. One limiter, one key shape (principalKey),
+	// regardless of person or service: the exemption never depended on
+	// which kind of caller it was, so neither does this ceiling.
+	domainsCeiling *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
@@ -236,6 +304,8 @@ func newCLILimits() *cliLimits {
 		svcWrite:  newRateLimiter(svcWriteBurst, cliRateWindow),
 		svcShip:   newRateLimiter(svcShipBurst, cliShipWindow),
 		wildFail:  newRateLimiter(wildFailBurst, cliRateWindow),
+
+		domainsCeiling: newRateLimiter(domainsCeilingBurst, cliRateWindow),
 	}
 }
 

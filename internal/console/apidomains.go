@@ -136,22 +136,37 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 }
 
 // domainsGate is instanceGate's principal, binding and readiness checks with
-// the instance-verb BUDGET step removed (spec §4a). Wildcard DNS changes the
-// budget question: a Pages hub with wildcard DNS makes NO per-repo hostname
-// call at all — one claim on the hub host with both flags, and every repo's
-// subdomain serves off the catchall — so gating attach and detach on the
-// instance family's per-minute request budget would uplift a call that
-// makes no per-repo call at all. The one thing on this path that IS bounded
-// is the FAILING half of a wildcard enable, and it is bounded separately,
-// inside setDomainCapabilities (wildFailBurst) — a live, sequential DNS
-// round trip on the request path is a hazard whether or not the ordinary
-// write budget would have caught it.
+// the instance-verb WORKLOAD budget step replaced by a CONVERGENCE-RATE
+// ceiling (spec §4a, sharpened by Task 5 review C34). Wildcard DNS changes
+// the WORKLOAD question: a Pages hub with wildcard DNS makes NO per-repo
+// hostname call at all — one claim on the hub host with both flags, and
+// every repo's subdomain serves off the catchall — so gating attach and
+// detach on the instance family's per-minute request budget would uplift a
+// call that makes no per-repo call at all. That is the whole of what the
+// exemption establishes: the legitimate workload does not NEED a budget. It
+// does not establish that no budget is safe — every EFFECTIVE attach or
+// detach audits and bumps control/serial, which every box polls at 2s and
+// reacts to with a full pass, so an unlimited exempt door would let one
+// authenticated credential drive fleet-wide convergence at request rate.
+// allowDomains (domainsCeilingBurst, svcprincipal.go) is that ceiling: high
+// enough that no real caller — including the exempt wildcard workload
+// itself — ever notices it, low enough that it still caps how fast one
+// credential can make every box look at the world again.
+//
+// The other thing bounded on this path is the FAILING half of a wildcard
+// enable, bounded separately, inside setDomainCapabilities (wildFailBurst)
+// — a live, sequential DNS round trip on the request path is a hazard
+// whether or not this ceiling would eventually have caught it too.
 func (s *Server) domainsGate(w http.ResponseWriter, r *http.Request) (Principal, *Account, string, bool) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return Principal{}, nil, "", false
 	}
 	p, _ := principalFrom(r.Context())
+	if !s.allowDomains(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return Principal{}, nil, "", false
+	}
 	// A console with no deployment bucket configured can answer none of
 	// these — instanceGate's own check, kept here since this gate stops
 	// short of calling it.
@@ -304,6 +319,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
 }
 
+// wildFailMsg is the ONE 429 body both the peek (wildFailTripped) and the
+// consume (allowWildFail) refusals in setDomainCapabilities answer with — a
+// caller must not be able to tell which of the two turned it away, since
+// both mean exactly the same thing to them: stop retrying for a minute.
+const wildFailMsg = "too many wildcard attempts with no _acme-challenge CNAME in place — wait a minute and retry"
+
 // setDomainCapabilities applies an attach body's optional wildcard/catchall
 // flip AFTER the underlying claim attach above has already succeeded and
 // established ownership. ok=false means a response has already been
@@ -354,16 +375,27 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 			jsonError(w, http.StatusUnprocessableEntity, "deployment has no delegation zone configured")
 			return false
 		}
+		// PEEKED before the DNS round trip (C33 review): once a principal
+		// has already tripped wildFail, running the lookup again buys the
+		// caller nothing but costs the console another live, sequential
+		// outbound DNS call. A caller who has never failed never trips
+		// this — wildFailTripped only ever reads TRUE from a count that
+		// CONSUMED (below) put there — so this can never turn away a
+		// legitimate, exempt caller.
+		if s.wildFailTripped(p, time.Now()) {
+			jsonError(w, http.StatusTooManyRequests, wildFailMsg)
+			return false
+		}
 		if !s.delegationCNAMEDelegated(ctx, host) {
-			// Bounded ONLY on the failing path (spec §4a). A succeeding
-			// enable is once-per-domain and exempt (domainsGate skips the
-			// write budget entirely); a failure is a live, sequential DNS
-			// round trip a caller can repeat forever. Counted AFTER the
-			// lookup, so the bound is on FAILURES rather than on attempts —
-			// a caller whose CNAME is correct never meets it at all.
-			if !s.cli.wildFail.allow(principalKey(p), time.Now()) {
-				jsonError(w, http.StatusTooManyRequests,
-					"too many wildcard attempts with no _acme-challenge CNAME in place — wait a minute and retry")
+			// CONSUMED only here, on an ACTUAL failure (spec §4a). A
+			// succeeding enable is once-per-domain and exempt (domainsGate
+			// carries only the convergence ceiling, not a workload budget);
+			// a failure is what the peek above exists to eventually stop
+			// paying for. Counted AFTER the lookup, so the bound is on
+			// FAILURES rather than on attempts — a caller whose CNAME is
+			// correct never meets it at all.
+			if !s.allowWildFail(p, time.Now()) {
+				jsonError(w, http.StatusTooManyRequests, wildFailMsg)
 				return false
 			}
 			jsonError(w, http.StatusUnprocessableEntity,

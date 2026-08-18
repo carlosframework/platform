@@ -331,10 +331,21 @@ WHERE token_hash = ? AND account_id = ? AND revoked_at = 0`, now.Unix(), id, acc
 // principalKey is what a rate limiter counts against.
 //
 // A person keys on their ADDRESS, byte for byte as before — no human's
-// limits move in this change. A service keys on its NAME, not on its token
-// hash, so that rotating a credential does not hand it a fresh budget: the
-// name is stable across a secret change precisely so budgets and audit rows
-// stay continuous.
+// limits move in this change. A NAMED service keys on its NAME, not on its
+// token hash, so that rotating a credential does not hand it a fresh
+// budget: the name is stable across a secret change precisely so budgets
+// and audit rows stay continuous.
+//
+// A legacy kind='app' row carries no name (Name == ""), and mirrors
+// auditActor's own branch for exactly the same row: without this branch,
+// EVERY app token in an account — whichever app it is bound to — would
+// collapse onto the single key "service:<id>/", sharing one budget between
+// credentials that have nothing to do with each other. Concretely: titogo's
+// routers each hold their own app token, several bound to different apps in
+// the same account; a mistyped CNAME on one router's wildFail budget must
+// not 429 every other router's wildcard enable. Keying on App instead of
+// Name gives each of them back its own bucket, the same scope App already
+// carries for authorization.
 //
 // The account id rather than the sqid because this string is never shown to
 // anyone — it is a map key, and the id is what the resolver already has on
@@ -342,6 +353,9 @@ WHERE token_hash = ? AND account_id = ? AND revoked_at = 0`, now.Unix(), id, acc
 func principalKey(p Principal) string {
 	if p.Kind == PrincipalUser {
 		return p.Address
+	}
+	if p.Name == "" {
+		return "app:" + strconv.FormatInt(p.AccountID, 10) + "/" + p.App
 	}
 	return "service:" + strconv.FormatInt(p.AccountID, 10) + "/" + p.Name
 }
@@ -376,4 +390,34 @@ func (s *Server) allowShip(p Principal, r *http.Request, now time.Time) bool {
 		return s.cli.ship.allow(hashToken(bearer(r)), now)
 	}
 	return s.cli.svcShip.allow(principalKey(p), now)
+}
+
+// allowWildFail and wildFailTripped are wildFail's own picker pair — the
+// task's premise is that no call site reaches into s.cli by hand to choose
+// a limiter, and wildFail is no exception even though it is a single
+// counter shared by every principal kind rather than a person/service pair
+// like the three above.
+//
+// wildFail's caller needs BOTH a peek and a consume (C33 review): a live,
+// sequential DNS round trip on the request path must not run at all once a
+// principal has already tripped the bound, but only a FAILED lookup may
+// ever add to the count — a caller whose CNAME is correct must never
+// accumulate toward it no matter how many times it (harmlessly) succeeds.
+func (s *Server) allowWildFail(p Principal, now time.Time) bool {
+	return s.cli.wildFail.allow(principalKey(p), now)
+}
+
+func (s *Server) wildFailTripped(p Principal, now time.Time) bool {
+	return s.cli.wildFail.tripped(principalKey(p), now)
+}
+
+// allowDomains is the attach/detach convergence-rate ceiling
+// (domainsCeilingBurst) — not a workload budget (domains doors are exempt
+// from write/instances, spec §4a), a cap on how fast one credential can
+// make every box look at control/serial again. One limiter for every
+// principal kind, the same shape as allowWildFail and for the same reason:
+// the exemption this ceiling sits behind never depended on person vs.
+// service, so the ceiling behind it does not either.
+func (s *Server) allowDomains(p Principal, now time.Time) bool {
+	return s.cli.domainsCeiling.allow(principalKey(p), now)
 }

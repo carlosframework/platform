@@ -570,6 +570,17 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// ok discarded here, and at every other write/create/ship/domains call
+	// site in this package that reads a principal back off the context:
+	// apiAccountApp/apiAccount/apiFleet above already called
+	// apiPrincipalAccount, principalFrom's only writer, so ok is already
+	// true by the time this line runs — cliRoute stashed the principal on
+	// the context before the handler ever started (Task 5 review, Risk A).
+	// If that ordering were ever broken, the zero Principal reads as
+	// PrincipalUser with Address "", which keys the PERSON limiter on the
+	// empty string for every caller alike — turning, say, the create
+	// door's 10-a-day-per-address budget into ONE shared bucket of 10
+	// creates a day for the entire deployment, not a per-caller refusal.
 	p, _ := principalFrom(r.Context())
 	// allowWrite picks the person or the service write budget from the
 	// principal (svcprincipal.go). A person is keyed on the ADDRESS, not the

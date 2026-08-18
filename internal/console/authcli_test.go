@@ -625,6 +625,33 @@ func TestPersonBudgetsAreUnchanged(t *testing.T) {
 	}
 }
 
+// TestTwoNamedServicesHaveSeparateBudgets is Minor 5 (Task 5 review): two
+// DIFFERENT named services in one account must not share a budget just
+// because they share an account — closing this alongside C32's empty-name
+// collapse, since a naive fix for one (keying on account id alone) could
+// still fail the other. Exhausting "hub-a"'s create budget must leave
+// "hub-b"'s untouched.
+func TestTwoNamedServicesHaveSeparateBudgets(t *testing.T) {
+	fx := newConsoleFixture(t)
+	svcA := serviceToken(t, fx.st, OpsAccountID, "hub-a", "", svcrole.Publish)
+	svcB := serviceToken(t, fx.st, OpsAccountID, "hub-b", "", svcrole.Publish)
+	for i := 0; i < svcCreateBurst; i++ {
+		name := fmt.Sprintf("hub-a-%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": name}, svcA); status != http.StatusOK {
+			t.Fatalf("hub-a create %d = %d %v", i, status, out)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "hub-a-over"}, svcA)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("hub-a over budget = %d %v, want 429", status, out)
+	}
+	// hub-b, a DIFFERENT named service in the SAME account, is untouched.
+	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "hub-b-fresh"}, svcB)
+	if status != http.StatusOK {
+		t.Fatalf("hub-b create after hub-a exhausted its own budget = %d %v, want 200", status, out)
+	}
+}
+
 // TestServiceWriteBudgetIsOwnAndSeparateFromHuman: the write budget's own
 // service picker (svcWriteBurst), exercised through a real write door
 // (restart) rather than the picker in isolation — the call site is the part
