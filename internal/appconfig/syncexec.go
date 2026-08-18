@@ -561,6 +561,18 @@ func execSidecarCandidate(rt registry.Route) bool {
 // small read per tick, and the SyncExec pass a change triggers applies the
 // opt-in properly before writing anything.
 //
+// execSidecarCandidate is included alongside execSyncable and
+// execAddrCandidate (Task 11 fix round 1): left out, a sidecar-only app's
+// config — delivered by a direct-bucket write that never bumps
+// control/serial, exactly what the pinfra scripts do — would fall back to
+// the hourly floor while an instance next to it converges on this loop's
+// fast cadence. Not an error, just work happening late; the same
+// half-migrated-consumer shape this branch has repeatedly found. Costs
+// nothing extra to include unconditionally: a sidecar's process is spawned
+// and owned by carlos exactly like a socket-exec instance's (see
+// execSidecarCandidate's own doc comment), so there is no opt-in question
+// to defer here the way there is for the addr shape.
+//
 // Exported from THIS file, beside the predicates it composes, so the loop's
 // notion of eligibility can never drift from SyncExec's own — an app the
 // loop watched but SyncExec skipped would burn reads forever, and an app it
@@ -569,7 +581,7 @@ func ExecConfigApps(routes []registry.Route) [][2]string {
 	seen := map[[2]string]bool{}
 	var out [][2]string
 	for _, rt := range routes {
-		if !execSyncable(rt) && !execAddrCandidate(rt) {
+		if !execSyncable(rt) && !execAddrCandidate(rt) && !execSidecarCandidate(rt) {
 			continue
 		}
 		k := [2]string{release.RouteAccount(rt), rt.App}

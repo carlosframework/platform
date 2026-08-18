@@ -1944,3 +1944,38 @@ func TestSyncExecSidecarRouteIsNeverBounced(t *testing.T) {
 		t.Fatalf("config env = %q, want BOT_TOKEN=two — the changed content, no header — the write path must still run", got)
 	}
 }
+
+// TestExecConfigAppsIncludesSidecars (fix round 1, coordinator ruling): a
+// sidecar route must be in scope for the fast generation-poll loop exactly
+// as an instance is. Left unwidened, a sidecar-only app's config delivered
+// by a direct-bucket write — never bumping control/serial, exactly what the
+// pinfra scripts do — would fall back to the hourly floor while an instance
+// next to it converges within the fast loop's cadence: a predicate widened
+// in SyncExec's inScope and not in this sibling, where the symptom is not
+// an error but work happening late.
+func TestExecConfigAppsIncludesSidecars(t *testing.T) {
+	routes := []registry.Route{
+		// In, and the whole point of this test: a SIDECAR-ONLY app — no
+		// socket, no addr route at all — must still be polled. An earlier
+		// version of this test paired the sidecar with an ordinary instance
+		// of the same app, which made the assertion pass whether or not
+		// ExecConfigApps actually looked at the sidecar route at all.
+		{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm", Status: "ready"},
+		// In BOTH via one dedup: a second app with a sidecar AND a
+		// socket-exec instance must still report as ONE (account, app) pair.
+		{Host: "bot.mixed.bdm.sidecar.internal", Kind: "sidecar", App: "mixed", Account: "bdm", Status: "ready"},
+		{Host: "inst.mixed.example.com", Kind: "instance", App: "mixed", Account: "bdm",
+			Status: "ready", Socket: "/run/carlos/inst.sock"},
+		// Out, same exclusions execRouteBase already gives an instance:
+		// Platform and a non-ready Status.
+		{Host: "plat.bot.sidecar.internal", Kind: "sidecar", App: "platapp", Account: "bdm",
+			Status: "ready", Platform: true},
+		{Host: "creating.bot.sidecar.internal", Kind: "sidecar", App: "creatingapp", Account: "bdm",
+			Status: "creating"},
+	}
+	got := ExecConfigApps(routes)
+	want := [][2]string{{"bdm", "eleven"}, {"bdm", "mixed"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExecConfigApps = %v, want %v — a sidecar-only app must be polled by the fast loop too, and a mixed-shape app must dedupe to one entry", got, want)
+	}
+}
