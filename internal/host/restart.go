@@ -242,6 +242,24 @@ func bounceExecRoutes(routes []registry.Route, moved [][2]string, bounce func(ho
 // activator.Service.Bounce's own doc comment, which states the same
 // contract from the activator's side.
 //
+// The BOUNCE half is synchronous, in-process and effectively instant — it
+// is counted in the return value, exactly like bounceExecRoutes' own bounce
+// call. The WAKE half is NOT: WakeWorker can block up to wakeWaitBound
+// (30s, activator.go) per sidecar waiting out the settle window, and this
+// function's only caller (restartRequestLeg) runs synchronously on the
+// box's single per-tick convergence goroutine (fastTick) — waiting here
+// would delay every other app's serial-driven convergence, and the
+// root-restart marker touch that relays unit-backed apps' own restarts,
+// sequentially, by up to that bound PER SIDECAR (fix round 2 review
+// finding). Wakes are therefore dispatched off this call's return path,
+// bounded by the same workerBootConcurrency Task 8's worker boot pass uses
+// (internal/host/agent.go) — one idiom for "wake several workers without
+// blocking a caller", not a second one. Safe because WakeWorker is
+// idempotent and `carlos restart`'s contract is "cycle the processes", not
+// "return once they are up" — a sidecar that comes up a moment after this
+// tick has still been restarted. A wake that errors is logged and does not
+// stop, delay, or fail the others.
+//
 // wake is called ONLY for a host bounce actually stopped (true): a sidecar
 // that was already asleep is left asleep, the same "never wake a sleeper"
 // rule bounceExecRoutes' own HIBERNATE handling already gives an instance.
@@ -254,6 +272,7 @@ func cycleWorkers(routes []registry.Route, moved [][2]string, bounce func(host s
 	for _, k := range moved {
 		want[k] = true
 	}
+	sem := make(chan struct{}, workerBootConcurrency)
 	n := 0
 	for _, rt := range routes {
 		if !rt.IsSidecar() || !want[[2]string{release.RouteAccount(rt), rt.App}] {
@@ -264,9 +283,14 @@ func cycleWorkers(routes []registry.Route, moved [][2]string, bounce func(host s
 		}
 		n++
 		log.Printf("agent: restart requested: bounced sidecar %s", rt.Host)
-		if err := wake(rt); err != nil {
-			log.Printf("agent: restart requested: re-wake sidecar %s: %v", rt.Host, err)
-		}
+		rt := rt
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem }()
+			if err := wake(rt); err != nil {
+				log.Printf("agent: restart requested: re-wake sidecar %s: %v", rt.Host, err)
+			}
+		}()
 	}
 	return n
 }
@@ -665,12 +689,20 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 //
 // The bounce goes first, and not only for tidiness: it is in-process and
 // instant, while the marker write can block on a busy /data, and the children
-// bounced here are the ones cycled here or nowhere.
+// bounced here are the ones cycled here or nowhere. That "instant" holds for
+// EVERY bounce call this leg makes (bounceExecRoutes' and cycleWorkers'
+// alike) — cycleWorkers' own wake calls are the one thing on this path that
+// are not instant (WakeWorker can block up to 30s per sidecar), which is
+// exactly why cycleWorkers dispatches them off its own return path rather
+// than this leg waiting on them: this whole function still returns promptly
+// after the bounces, this leg's synchronous work (the marker touch) is
+// never delayed by a sidecar's wake, and neither is the next app's turn on
+// this box's single per-tick convergence goroutine (fastTick).
 //
 // wake is svc.WakeWorker in production (wakeFn), nil-safe like bounce: it is
 // cycleWorkers' other half, called only for the sidecars this leg actually
 // stops (see cycleWorkers' doc comment for why a sidecar needs both calls,
-// where an instance needs only bounce).
+// where an instance needs only bounce, and for why the wake is async).
 func restartRequestLeg(ctx context.Context, routes []registry.Route, store release.Store, dd string,
 	bounce func(host string) bool, wake func(rt registry.Route) error, cache map[[2]string]string) bool {
 	moved, readErrs := restartGenPass(ctx, routes, store, cache)
