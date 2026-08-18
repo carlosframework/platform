@@ -1353,8 +1353,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	// same reason: one silent read per served sidecar at arming so the
 	// FIRST wake request after a boot is acted on rather than swallowed as
 	// the baseline (sidecarWakeSeed's own doc comment).
-	sidecarWakeCache := map[[3]string]string{}
-	sidecarWakeSeed(ctx, reg, store, sidecarWakeCache)
+	sidecarWakeMem := newSidecarWakeMemory()
+	sidecarWakeSeed(ctx, reg, store, sidecarWakeMem)
 	sidecarWake := wakeFn(svc)
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
@@ -1401,7 +1401,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 				log.Printf("agent: sidecar wake check: list routes: %v", err)
 				return
 			}
-			sidecarWakeLeg(ctx, routes, store, sidecarWakeCache, sidecarWake)
+			sidecarWakeLeg(ctx, routes, store, sidecarWakeMem, sidecarWake)
 		},
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
