@@ -1829,3 +1829,118 @@ func TestSyncExecEnvBundleFetchErrorLeavesFileAlone(t *testing.T) {
 		t.Fatalf("a fetch blip against the bound bundle must say so loudly and name the environment; got %q", out)
 	}
 }
+
+// ---- Task 11: sidecar config delivery -----------------------------------
+
+// TestSidecarGetsItsConfigEnvFile: execRouteBase is the shape predicate both
+// exec eligibility cases narrow. A sidecar row (no Socket, no Addr) must
+// pass it — this is the direct replacement for the hand-staged
+// <host>-sidecar.env, and the whole reason the file path existed.
+func TestSidecarGetsItsConfigEnvFile(t *testing.T) {
+	rt := registry.Route{Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar",
+		App: "eleven", Status: "ready"}
+	if !execRouteBase(rt) {
+		t.Fatal("a sidecar must receive config delivery — this is the direct replacement for the hand-staged <host>-sidecar.env, and the whole reason the file path existed")
+	}
+}
+
+// TestSidecarConfigStillExcludesPlatformAndUnitRoutes: widening the Kind
+// test must not loosen any of execRouteBase's other clauses.
+func TestSidecarConfigStillExcludesPlatformAndUnitRoutes(t *testing.T) {
+	base := registry.Route{Host: "bot.x.sidecar.internal", Kind: "sidecar", App: "eleven", Status: "ready"}
+	plat := base
+	plat.Platform = true
+	if execRouteBase(plat) {
+		t.Fatal("a Platform alias is still excluded")
+	}
+	unit := base
+	unit.Backing = registry.BackingUnit
+	if execRouteBase(unit) {
+		t.Fatal("unit-backed routes are still excluded")
+	}
+}
+
+// TestSyncExecWritesConfigFileForASidecarRoute is the end-to-end proof that
+// execRouteBase's widening actually reaches the file: a sidecar route
+// carries neither Socket nor Addr (sidecarRouteFor's contract — nothing
+// dials a sidecar), so execRouteBase alone is not sufficient to bring it
+// into SyncExec's resolution loop; inScope must recognize the shape too.
+// StartWorker (backend_exec.go's instanceEnv) reads exactly this file at
+// spawn, so a sidecar that never gets it here never gets its env at all.
+func TestSyncExecWritesConfigFileForASidecarRoute(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bdm", "eleven", map[string]string{"BOT_TOKEN": "shh"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm",
+		Status: "ready",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "bot.eleven.bdm.sidecar.internal.config.env"))
+	if err != nil {
+		t.Fatalf("sidecar never got a config.env file: %v", err)
+	}
+	if string(got) != "BOT_TOKEN=shh\n" {
+		t.Fatalf("config env = %q, want BOT_TOKEN=shh", got)
+	}
+}
+
+// TestSyncExecSidecarRouteIsNeverBounced pins the safety decision behind
+// sidecarShape in inScope: Bounce alone cannot stand in for a sidecar's
+// wake (nothing dials a worker the way a request dials an instance — see
+// inScope's doc comment), so an automatic bounce on every ordinary
+// config-sync pass would risk stranding an always-on sidecar or leaving a
+// hibernating one silent until its schedule next comes due. The bounce
+// callback must never be invoked for a sidecar route, on either the
+// initial write or a changed-content pass — restarting one on purpose is
+// `carlos restart -app X` (host/restart.go), which pairs the stop with an
+// explicit wake.
+func TestSyncExecSidecarRouteIsNeverBounced(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bdm", "eleven", map[string]string{"BOT_TOKEN": "one"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm",
+		Status: "ready",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (initial write): %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — Bounce alone cannot wake a worker back up", bounced)
+	}
+	if err := SetEnv(ctx, s, "bdm", "eleven", map[string]string{"BOT_TOKEN": "two"}); err != nil {
+		t.Fatalf("SetEnv (change): %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (changed content): %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v after a content change, want none", bounced)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "bot.eleven.bdm.sidecar.internal.config.env"))
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	if string(got) != "BOT_TOKEN=two\n" {
+		t.Fatalf("config env = %q, want BOT_TOKEN=two — the changed content, no header — the write path must still run", got)
+	}
+}
