@@ -292,11 +292,13 @@ func TestBillingSyncReturn(t *testing.T) {
 		t.Fatalf("stripe ids after sync-on-return = %q/%q, want cus_9/sub_9", cust, sub)
 	}
 	_, _, body := get(t, c, fx.ts.URL+loc)
-	if !strings.Contains(body, "Hosted") {
-		t.Fatalf("settings after sync-on-return has no flash mentioning Hosted:\n%s", body)
+	if !strings.Contains(body, "Welcome to Hosted") {
+		t.Fatalf("settings after sync-on-return has no flash saying Welcome to Hosted:\n%s", body)
 	}
 
-	// Replay: same URL again is idempotent — still a clean 303, state unchanged.
+	// Replay: same URL again is idempotent — still a clean 303, state
+	// unchanged, and (the replay guard) NO flash fires this time: the
+	// subscription id it would store already matches what's on file.
 	status, loc2, _ := get(t, c, fx.u("/settings?session_id=cs_ok"))
 	if status != http.StatusSeeOther || loc2 != fx.path("/settings") {
 		t.Fatalf("replayed sync-on-return = %d -> %q, want 303 -> settings", status, loc2)
@@ -314,6 +316,61 @@ func TestBillingSyncReturn(t *testing.T) {
 	}
 	if cust != "cus_9" || sub != "sub_9" {
 		t.Fatalf("stripe ids after replay = %q/%q, want unchanged", cust, sub)
+	}
+	_, _, body = get(t, c, fx.ts.URL+loc2)
+	if strings.Contains(body, "Welcome to Hosted") {
+		t.Fatalf("settings after a replayed sync-on-return re-fired the welcome flash:\n%s", body)
+	}
+}
+
+// TestBillingSyncReturnReplayAfterDemotion: the sharp edge the replay guard
+// exists for. A Checkout session stays "complete" in Stripe forever, so an
+// owner reopening an old success_url from browser history — after a portal
+// cancellation demoted the account back to "" (resync pass, not modeled
+// here; simulated directly) — must not re-store the dead subscription id or
+// re-promote the account. The stored subscription id already matches the
+// session's, so the replay guard fires before any write.
+func TestBillingSyncReturnReplayAfterDemotion(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	f.sessions["cs_ok"] = map[string]any{
+		"id": "cs_ok", "status": "complete", "client_reference_id": fx.sqid,
+		"customer": "cus_9", "subscription": "sub_9",
+	}
+	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_ok"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return = %d -> %q, want 303 -> settings", status, loc)
+	}
+	if tiers, err := fx.st.AccountTiers(); err != nil || tiers[fx.sqid] != "hosted" {
+		t.Fatalf("tier after sync-on-return = %v/%q, want hosted", err, tiers[fx.sqid])
+	}
+	// Consume the first success's flash so the later assertion can't be
+	// satisfied by a stale cookie instead of proving no new flash fired.
+	get(t, c, fx.ts.URL+loc)
+
+	// Simulate the resync pass demoting a cancelled subscription: tier back
+	// to "", ids left on file (as the resync pass does — see its own tests).
+	if err := fx.st.SetAccountTier(OpsAccountID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// The owner revisits the old success_url from history.
+	status, loc, _ = get(t, c, fx.u("/settings?session_id=cs_ok"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("replayed sync-on-return after demotion = %d -> %q, want 303 -> settings", status, loc)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers[fx.sqid]; got != "" {
+		t.Fatalf("tier after replaying an old session post-demotion = %q, want still \"\" (no re-promotion)", got)
+	}
+	_, _, body := get(t, c, fx.ts.URL+loc)
+	if strings.Contains(body, "Welcome to Hosted") {
+		t.Fatalf("settings after a post-demotion replay re-fired the welcome flash:\n%s", body)
 	}
 }
 

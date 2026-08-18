@@ -221,6 +221,22 @@ func (s *Server) billingSyncReturn(w http.ResponseWriter, r *http.Request, acct 
 	if sess.ClientReferenceID != acct.Sqid || sess.Status != "complete" || sess.Subscription == "" {
 		return
 	}
+	// Replay guard: a Checkout session stays "complete" in Stripe forever, so
+	// a bookmarked or history-replayed success_url can return long after the
+	// fact — including after a portal cancellation + resync demotion. The
+	// first return for a session finds "" stored -> proceeds; any replay of
+	// the same session finds its own subscription id already stored -> no-op
+	// (no re-store, no re-promote, no flash); a genuine re-subscribe arrives
+	// with a NEW session/subscription id and proceeds normally. The resync
+	// pass stays authoritative for whatever happened to the account since.
+	_, storedSub, err := s.store.AccountStripeIDs(acct.ID)
+	if err != nil {
+		log.Printf("console: billing return %s: read ids: %v", acct.Sqid, err)
+		return
+	}
+	if storedSub == sess.Subscription {
+		return
+	}
 	if err := s.store.SetAccountStripeIDs(acct.ID, sess.Customer, sess.Subscription); err != nil {
 		log.Printf("console: billing return %s: store ids: %v", acct.Sqid, err)
 		return
