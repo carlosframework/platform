@@ -207,3 +207,44 @@ func (s *Server) handleBillingPortal(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Redirect(w, r, dest, http.StatusSeeOther)
 }
+
+// billingSyncReturn is the instant half of the no-webhook design: the
+// member just came back from Checkout, so ask Stripe about that one
+// session and converge. Every failure is a log line and a no-op — the
+// resync pass will catch anything missed here.
+func (s *Server) billingSyncReturn(w http.ResponseWriter, r *http.Request, acct *Account, sessionID string) {
+	sess, err := s.stripe.GetCheckoutSession(r.Context(), sessionID)
+	if err != nil {
+		log.Printf("console: billing return %s: %v", acct.Sqid, err)
+		return
+	}
+	if sess.ClientReferenceID != acct.Sqid || sess.Status != "complete" || sess.Subscription == "" {
+		return
+	}
+	if err := s.store.SetAccountStripeIDs(acct.ID, sess.Customer, sess.Subscription); err != nil {
+		log.Printf("console: billing return %s: store ids: %v", acct.Sqid, err)
+		return
+	}
+	tiers, err := s.store.AccountTiers()
+	if err != nil {
+		log.Printf("console: billing return %s: tiers: %v", acct.Sqid, err)
+		return
+	}
+	if err := s.promoteHosted(acct.ID, acct.Sqid, tiers); err != nil {
+		log.Printf("console: billing return %s: promote: %v", acct.Sqid, err)
+		return
+	}
+	s.setFlash(w, "ok", "Welcome to Hosted — this account's apps are now on the paid plan.")
+}
+
+// promoteHosted applies the one promotion rule both the return path and
+// the resync pass share: hosted is only ever set over ""/pool/try. A
+// hand-set fleet or dedicated tier out-ranks a subscription and is never
+// overwritten here (the resync pass logs that mismatch).
+func (s *Server) promoteHosted(acctID int64, sqid string, tiers map[string]string) error {
+	switch tiers[sqid] {
+	case "", "pool", "try":
+		return s.store.SetAccountTier(acctID, "hosted")
+	}
+	return nil
+}

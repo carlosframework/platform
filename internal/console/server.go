@@ -1961,6 +1961,15 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if sid := r.URL.Query().Get("session_id"); sid != "" {
+		if s.stripe != nil && role == RoleOwner {
+			s.billingSyncReturn(w, r, acct, sid)
+		}
+		// Always strip the parameter: the bare URL is the bookmarkable page,
+		// and a replayed link re-verifies rather than re-renders stale state.
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/settings", http.StatusSeeOther)
+		return
+	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Account settings"
 	p.ActiveNav = "settings"

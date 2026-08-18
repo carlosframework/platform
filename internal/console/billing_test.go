@@ -255,3 +255,173 @@ func TestBillingDoorsCSRF(t *testing.T) {
 		t.Fatalf("a stripe form was recorded despite a bad csrf")
 	}
 }
+
+// ---- sync-on-return: the instant half of the no-webhook design -------------
+
+// TestBillingSyncReturn: the owner returns from Checkout with ?session_id=…
+// on the settings URL. The console asks Stripe about that one session,
+// converges (stripe ids stored, tier promoted to hosted) and always redirects
+// to the bare settings URL with session_id stripped — a replayed GET of the
+// same URL is a no-op that still redirects cleanly (idempotent).
+func TestBillingSyncReturn(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	f.sessions["cs_ok"] = map[string]any{
+		"id": "cs_ok", "status": "complete", "client_reference_id": fx.sqid,
+		"customer": "cus_9", "subscription": "sub_9",
+	}
+
+	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_ok"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return = %d -> %q, want 303 -> settings with session_id stripped", status, loc)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tiers[fx.sqid] != "hosted" {
+		t.Fatalf("tier after sync-on-return = %q, want hosted", tiers[fx.sqid])
+	}
+	cust, sub, err := fx.st.AccountStripeIDs(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cust != "cus_9" || sub != "sub_9" {
+		t.Fatalf("stripe ids after sync-on-return = %q/%q, want cus_9/sub_9", cust, sub)
+	}
+	_, _, body := get(t, c, fx.ts.URL+loc)
+	if !strings.Contains(body, "Hosted") {
+		t.Fatalf("settings after sync-on-return has no flash mentioning Hosted:\n%s", body)
+	}
+
+	// Replay: same URL again is idempotent — still a clean 303, state unchanged.
+	status, loc2, _ := get(t, c, fx.u("/settings?session_id=cs_ok"))
+	if status != http.StatusSeeOther || loc2 != fx.path("/settings") {
+		t.Fatalf("replayed sync-on-return = %d -> %q, want 303 -> settings", status, loc2)
+	}
+	tiers, err = fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tiers[fx.sqid] != "hosted" {
+		t.Fatalf("tier after replay = %q, want still hosted", tiers[fx.sqid])
+	}
+	cust, sub, err = fx.st.AccountStripeIDs(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cust != "cus_9" || sub != "sub_9" {
+		t.Fatalf("stripe ids after replay = %q/%q, want unchanged", cust, sub)
+	}
+}
+
+// TestBillingSyncReturnWrongAccount: a session whose client_reference_id
+// names a different account never converges this one — sync-on-return
+// redirects cleanly but leaves tier and stripe ids untouched.
+func TestBillingSyncReturnWrongAccount(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	f.sessions["cs_wrong"] = map[string]any{
+		"id": "cs_wrong", "status": "complete", "client_reference_id": "zzz",
+		"customer": "cus_9", "subscription": "sub_9",
+	}
+
+	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_wrong"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return (wrong account) = %d -> %q, want 303 -> settings", status, loc)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers[fx.sqid]; got != "" {
+		t.Fatalf("tier after mismatched client_reference_id = %q, want unchanged (empty)", got)
+	}
+	cust, sub, err := fx.st.AccountStripeIDs(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cust != "" || sub != "" {
+		t.Fatalf("stripe ids after mismatched client_reference_id = %q/%q, want unchanged (empty)", cust, sub)
+	}
+}
+
+// TestBillingSyncReturnIncomplete: a session that is not yet "complete", and
+// a session id the fake has never heard of (Stripe 404), both leave state
+// untouched and both still redirect cleanly — every failure here is a log
+// line, never a rendered error.
+func TestBillingSyncReturnIncomplete(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	f.sessions["cs_open"] = map[string]any{
+		"id": "cs_open", "status": "open", "client_reference_id": fx.sqid,
+		"customer": "cus_9", "subscription": "sub_9",
+	}
+	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_open"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return (open) = %d -> %q, want 303 -> settings", status, loc)
+	}
+
+	status, loc, _ = get(t, c, fx.u("/settings?session_id=cs_missing"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return (unknown session) = %d -> %q, want 303 -> settings", status, loc)
+	}
+
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers[fx.sqid]; got != "" {
+		t.Fatalf("tier after incomplete/unknown sessions = %q, want unchanged (empty)", got)
+	}
+	cust, sub, err := fx.st.AccountStripeIDs(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cust != "" || sub != "" {
+		t.Fatalf("stripe ids after incomplete/unknown sessions = %q/%q, want unchanged (empty)", cust, sub)
+	}
+}
+
+// TestBillingSyncReturnKeepsManualTier: a hand-set tier (fleet/dedicated)
+// out-ranks a completed Checkout session — sync-on-return still stores the
+// stripe ids (so the resync pass and the Manage-billing door work), but
+// promoteHosted's rule refuses to move a tier that isn't ""/pool/try.
+func TestBillingSyncReturnKeepsManualTier(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	if err := fx.st.SetAccountTier(OpsAccountID, "fleet"); err != nil {
+		t.Fatal(err)
+	}
+	f.sessions["cs_fleet"] = map[string]any{
+		"id": "cs_fleet", "status": "complete", "client_reference_id": fx.sqid,
+		"customer": "cus_9", "subscription": "sub_9",
+	}
+
+	status, loc, _ := get(t, c, fx.u("/settings?session_id=cs_fleet"))
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("sync-on-return (manual tier) = %d -> %q, want 303 -> settings", status, loc)
+	}
+	tiers, err := fx.st.AccountTiers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tiers[fx.sqid] != "fleet" {
+		t.Fatalf("tier after sync-on-return over a manual tier = %q, want still fleet", tiers[fx.sqid])
+	}
+	cust, sub, err := fx.st.AccountStripeIDs(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cust != "cus_9" || sub != "sub_9" {
+		t.Fatalf("stripe ids after sync-on-return over a manual tier = %q/%q, want cus_9/sub_9 (still stored)", cust, sub)
+	}
+}
