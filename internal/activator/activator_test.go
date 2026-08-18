@@ -2456,6 +2456,27 @@ func TestWakeWorkerCoalescesConcurrentCallers(t *testing.T) {
 	}
 }
 
+// Shutdown announces itself BEFORE it snapshots the entry map, so a wake
+// dispatched after that point would insert an entry nothing is left to stop:
+// an orphan child holding the tenant's lease past the agent's exit. A wake
+// arriving mid-drain is refused outright.
+func TestWakeWorkerRefusesOnceShutdownHasBegun(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.Shutdown(ctx)
+
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err == nil {
+		t.Fatal("WakeWorker succeeded during shutdown — its child would outlive the agent, holding the lease")
+	}
+	if n := b.workerStarts(); n != 0 {
+		t.Fatalf("workerStarts = %d during shutdown, want 0", n)
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("a wake during shutdown left an entry behind")
+	}
+}
+
 // A failed worker wake releases the lease and leaves nothing behind, exactly
 // as a failed instance wake does — the error paths that must release a lease
 // are the reason a worker reuses doWake rather than reimplementing it.

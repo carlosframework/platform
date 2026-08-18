@@ -1216,6 +1216,17 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 	defer deadline.Stop()
 	for {
 		a.mu.Lock()
+		// Refused once a shutdown has announced itself. Shutdown sets the flag
+		// BEFORE it snapshots the entry map, so a wake dispatched after that
+		// point — a sidecar-wake leg tick, a boot pass, an operator command
+		// landing mid-drain — would insert a fresh entry that snapshot never
+		// sees: a child holding the tenant's lease past the agent's own exit,
+		// with nothing left to stop it. The respawn path checks the same flag
+		// for the same reason.
+		if a.shuttingDown {
+			a.mu.Unlock()
+			return fmt.Errorf("wake worker %s: the agent is shutting down", rt.Host)
+		}
 		e := a.entries[rt.Host]
 		if e == nil {
 			// Asleep → kick off ONE wake and FALL THROUGH to the switch still
