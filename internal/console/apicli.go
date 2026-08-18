@@ -139,9 +139,12 @@ func (s *Server) serviceBinding(p Principal) (*Account, bool) {
 // It is the SHARED BODY, not a convenience for some future constituency.
 // Three callers today: apiAccountAppBy and handleAPICreateApp, which both
 // need the typed principal to check an app binding, and apiAccount, which
-// renders the audit actor for everyone else. Spec §4's principalKey moves
-// the rate limiters onto it in a later task; that is a consequence of this
-// shape, not the reason for it.
+// renders the audit actor for everyone else. Task 5's rate limiters
+// (allowCreate/allowWrite/allowShip, svcprincipal.go's principalKey) are the
+// budget-key constituency this shape was built for — they read the
+// principal back via principalFrom on the request context instead of
+// calling this a fourth time, the same principal cliRoute already resolved,
+// cheaper than resolving the account segment all over again.
 //
 // A SERVICE's scope is a BINDING, not a membership set, so the segment is
 // matched as a sqid ONLY. It holds no memberships, so there is no set within
@@ -344,9 +347,11 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	addr := auditActor(p, acct)
-	// Keyed on the ADDRESS, like every write budget here: a token-keyed
-	// counter is one the holder of several tokens resets at will.
-	if !s.cli.create.allow(addr, time.Now()) {
+	// allowCreate picks the person or the service create budget from the
+	// principal (svcprincipal.go) — a person keyed on the ADDRESS as before
+	// (a token-keyed counter is one the holder of several tokens resets at
+	// will), a service on its NAME, own budget from the operator's.
+	if !s.allowCreate(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests,
 			"app creation limit reached for today — use the console's New app form")
 		return
@@ -565,13 +570,15 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Keyed on the ADDRESS, not the token: the principal a write budget
-	// belongs to is the PERSON, not the terminal they happen to be typing on
-	// — the same key handleCLINewAccount already uses on this limiter.
-	// Keying by token instead would give someone with several live tokens an
-	// independent budget per token, which is the limit doing less than it
-	// should, not more.
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	// allowWrite picks the person or the service write budget from the
+	// principal (svcprincipal.go). A person is keyed on the ADDRESS, not the
+	// token — the same key handleCLINewAccount already uses on this
+	// limiter: keying by token instead would give someone with several live
+	// tokens an independent budget per token, which is the limit doing less
+	// than it should, not more. A service is keyed on its NAME, its own
+	// budget separate from the operator who minted it (issue #220).
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -688,13 +695,15 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Keyed on the ADDRESS, not the token: the principal a write budget
-	// belongs to is the PERSON, not the terminal they happen to be typing on
-	// — the same key handleCLINewAccount already uses on this limiter.
-	// Keying by token instead would give someone with several live tokens an
-	// independent budget per token, which is the limit doing less than it
-	// should, not more.
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	// allowWrite picks the person or the service write budget from the
+	// principal (svcprincipal.go). A person is keyed on the ADDRESS, not the
+	// token — the same key handleCLINewAccount already uses on this
+	// limiter: keying by token instead would give someone with several live
+	// tokens an independent budget per token, which is the limit doing less
+	// than it should, not more. A service is keyed on its NAME, its own
+	// budget separate from the operator who minted it (issue #220).
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -797,7 +806,8 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -872,7 +882,8 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -982,7 +993,8 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -1198,13 +1210,16 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Keyed on the TOKEN, not the address: ships are rare and heavy — bytes
-	// on the wire, an object written per artifact — so a token is the
-	// natural principal for an upload, unlike a write budget. Keying by
-	// address instead would make a laptop and a CI runner sharing one
-	// human's identity share one shipping budget between them, which is the
-	// limit doing less than it should, not more.
-	if !s.cli.ship.allow(hashToken(bearer(r)), time.Now()) {
+	p, _ := principalFrom(r.Context())
+	// allowShip picks the budget: a person stays keyed on the TOKEN, not the
+	// address — ships are rare and heavy (bytes on the wire, an object
+	// written per artifact), so a token is the natural principal for an
+	// upload, unlike a write budget. Keying by address instead would make a
+	// laptop and a CI runner sharing one human's identity share one
+	// shipping budget between them, which is the limit doing less than it
+	// should, not more. A service gets its own budget, keyed on its NAME
+	// (svcprincipal.go), separate from the operator who minted it.
+	if !s.allowShip(p, r, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many uploads — wait a while and try again")
 		return
 	}

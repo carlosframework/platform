@@ -107,6 +107,29 @@ const (
 	// would trip the wholesale map drop and reset every budget. Orders of
 	// magnitude beyond this fleet; recorded, not defended.
 	cliCreateBurst = 10
+
+	// Service-principal budgets (Task 5, issue #220 consequence 1). A hub is
+	// not a person, and the numbers above are calibrated for one. These are
+	// a judgement, not a derivation: 100 repos enabling Pages in a day, and
+	// a push every 30 seconds sustained.
+	//
+	// They are keyed on the principal NAME (principalKey), not the token
+	// hash: rotating a credential must not hand it a fresh budget, or a
+	// rotation mid-flood would be the limit doing nothing.
+	svcCreateBurst = 100 // per day, the cliCreateWindow
+	svcWriteBurst  = 120 // per minute, the cliRateWindow
+	svcShipBurst   = 60  // per hour, the cliShipWindow
+
+	// wildFailBurst bounds FAILED wildcard enables per principal per minute.
+	// The successful path is exempt (spec §4a): with wildcard DNS a Pages
+	// hub makes no per-repo hostname call at all, and an enable is
+	// genuinely once-per-domain. But the enabling gate does a LIVE,
+	// SEQUENTIAL DNS round trip on the request path, and a caller whose
+	// _acme-challenge CNAME is not there yet can retry forever — so the
+	// failures are bounded even though the successes are not. Roomy enough
+	// for a resolver blip, closed enough that an exempt door is not a way to
+	// make the console do unbounded outbound DNS.
+	wildFailBurst = 20
 )
 
 // rateLimiter is a fixed-window counter, keyed by whatever the caller thinks
@@ -172,6 +195,17 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
 	start, poll, pollIP, guessAddr, guessIP, write, ship, instances, create *rateLimiter
+	// svcCreate, svcWrite and svcShip are the SERVICE side of create/write/
+	// ship — separate counters, separate keys (principalKey's NAME, not the
+	// person's ADDRESS or the ship-person's token hash), so a credential's
+	// budget is never the operator's to spend (issue #220 consequence 1).
+	// allowCreate/allowWrite/allowShip (svcprincipal.go) pick between the
+	// person and the service limiter so no call site has to.
+	svcCreate, svcWrite, svcShip *rateLimiter
+	// wildFail bounds only FAILED wildcard-enable attempts — see
+	// wildFailBurst. The domains doors are otherwise exempt from write/
+	// instances entirely (spec §4a).
+	wildFail *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
@@ -197,6 +231,11 @@ func newCLILimits() *cliLimits {
 		// Create gets its own budget on its own (day-long) window, keyed by
 		// address — the stolen-token ceiling handleAPICreateApp explains.
 		create: newRateLimiter(cliCreateBurst, cliCreateWindow),
+
+		svcCreate: newRateLimiter(svcCreateBurst, cliCreateWindow),
+		svcWrite:  newRateLimiter(svcWriteBurst, cliRateWindow),
+		svcShip:   newRateLimiter(svcShipBurst, cliShipWindow),
+		wildFail:  newRateLimiter(wildFailBurst, cliRateWindow),
 	}
 }
 

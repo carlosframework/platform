@@ -3,12 +3,15 @@ package console
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 // postJSON is how the CLI talks to the console: a JSON body, an optional
@@ -550,5 +553,165 @@ func TestCLITokensPageRendersAppTokenHonestly(t *testing.T) {
 	// The user token's own expiry is untouched by the branch.
 	if !strings.Contains(html, now.Add(CLITokenTTL).UTC().Format("2006-01-02")) {
 		t.Errorf("the user token's expiry no longer renders:\n%s", html)
+	}
+}
+
+// ---- rate limits keyed on the principal (Task 5, issue #220 consequence 1) -
+
+// TestServiceBudgetIsNotItsOperatorsBudget is the fix for consequence 1: a
+// server holding a credential must not draw down the budget of the human who
+// minted it. The service exhausts its OWN create budget (svcCreateBurst);
+// its minter's own budget is untouched.
+func TestServiceBudgetIsNotItsOperatorsBudget(t *testing.T) {
+	fx := newConsoleFixture(t)
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+
+	for i := 0; i < svcCreateBurst; i++ {
+		name := fmt.Sprintf("svc-a%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": name}, svc); status != http.StatusOK {
+			t.Fatalf("service create %d = %d %v", i, status, out)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "svc-over"}, svc)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("service create over budget = %d %v, want 429", status, out)
+	}
+	// The human who minted it has spent nothing.
+	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "mine"}, cliToken(t, fx, "paul@keymail.dev", "code-svc-budget-human"))
+	if status != http.StatusOK {
+		t.Fatalf("human create after service exhausted its own budget = %d %v, want 200", status, out)
+	}
+}
+
+// TestRotationDoesNotResetTheBudget: the create budget is keyed on the
+// service's NAME (principalKey), not its token hash — rotating mid-flood
+// must buy the caller nothing.
+func TestRotationDoesNotResetTheBudget(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tok := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	for i := 0; i < svcCreateBurst; i++ {
+		name := fmt.Sprintf("rot-a%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": name}, tok); status != http.StatusOK {
+			t.Fatalf("create %d = %d %v", i, status, out)
+		}
+	}
+	fresh, err := fx.st.RotateServicePrincipal(OpsAccountID, "hub", time.Now())
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "after-rotate"}, fresh)
+	if status != http.StatusTooManyRequests {
+		t.Errorf("create after rotate = %d %v, want 429 — rotation must not reset the budget", status, out)
+	}
+}
+
+// TestPersonBudgetsAreUnchanged pins that no human's create limit moved: the
+// same cliCreateBurst as before this change, keyed on the same address.
+func TestPersonBudgetsAreUnchanged(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tok := cliToken(t, fx, "alice@keymail.dev", "code-person-budget")
+	for i := 0; i < cliCreateBurst; i++ {
+		name := fmt.Sprintf("person-a%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": name}, tok); status != http.StatusOK {
+			t.Fatalf("create %d = %d %v", i, status, out)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "person-over"}, tok)
+	if status != http.StatusTooManyRequests {
+		t.Errorf("create %d+1 = %d %v, want 429 at the unchanged human limit", cliCreateBurst, status, out)
+	}
+}
+
+// TestServiceWriteBudgetIsOwnAndSeparateFromHuman: the write budget's own
+// service picker (svcWriteBurst), exercised through a real write door
+// (restart) rather than the picker in isolation — the call site is the part
+// that can get the wrong limiter, not the picker itself.
+func TestServiceWriteBudgetIsOwnAndSeparateFromHuman(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	svc := serviceToken(t, fx.st, OpsAccountID, "operator", "titogo", svcrole.Operate)
+	for i := 0; i < svcWriteBurst; i++ {
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/restart", map[string]string{}, svc); status != http.StatusOK {
+			t.Fatalf("service restart %d = %d %v", i, status, out)
+		}
+	}
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/restart", map[string]string{}, svc); status != http.StatusTooManyRequests {
+		t.Fatalf("service restart over budget = %d %v, want 429", status, out)
+	}
+	human := cliToken(t, fx, "paul@keymail.dev", "code-write-budget-human")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/restart", map[string]string{}, human); status != http.StatusOK {
+		t.Fatalf("human restart after service exhausted its own budget = %d %v, want 200", status, out)
+	}
+}
+
+// TestServiceShipBudgetIsOwnAndKeyedByName: ship's service branch gets its
+// own budget (svcShipBurst) keyed the same way every other service limiter
+// is (principalKey — the NAME), unlike the person branch below.
+func TestServiceShipBudgetIsOwnAndKeyedByName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	svc := serviceToken(t, fx.st, OpsAccountID, "shipper", "titogo", svcrole.Publish)
+	for i := 0; i < svcShipBurst; i++ {
+		v := fmt.Sprintf("v%03d", i)
+		status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", svc,
+			[]shipPart{metaPart(t, v, "binary"), {name: "linux-arm64", body: []byte("x")}})
+		if status != http.StatusCreated {
+			t.Fatalf("service ship %d = %d %v", i, status, out)
+		}
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", svc,
+		[]shipPart{metaPart(t, "over-budget", "binary"), {name: "linux-arm64", body: []byte("x")}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("service ship over budget = %d %v, want 429", status, out)
+	}
+	fresh, err := fx.st.RotateServicePrincipal(OpsAccountID, "shipper", time.Now())
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", fresh,
+		[]shipPart{metaPart(t, "after-rotate", "binary"), {name: "linux-arm64", body: []byte("x")}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("service ship after rotate = %d %v, want 429 — rotation must not reset the budget", status, out)
+	}
+}
+
+// TestPersonShipBudgetStaysKeyedByToken pins the one branch the brief says
+// must NOT move: a person's ship budget stays keyed on the TOKEN HASH, not
+// the address (handleAPIShip's own comment) — a second token for the same
+// address gets a FRESH ship budget, unlike every other write door here.
+func TestPersonShipBudgetStaysKeyedByToken(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	tok1 := cliToken(t, fx, "paul@keymail.dev", "code-ship-key-1")
+	for i := 0; i < cliShipBurst; i++ {
+		v := fmt.Sprintf("p%03d", i)
+		status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", tok1,
+			[]shipPart{metaPart(t, v, "binary"), {name: "linux-arm64", body: []byte("x")}})
+		if status != http.StatusCreated {
+			t.Fatalf("ship %d = %d %v", i, status, out)
+		}
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", tok1,
+		[]shipPart{metaPart(t, "over", "binary"), {name: "linux-arm64", body: []byte("x")}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("ship over budget = %d %v, want 429", status, out)
+	}
+	tok2 := cliToken(t, fx, "paul@keymail.dev", "code-ship-key-2")
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", tok2,
+		[]shipPart{metaPart(t, "fresh-token", "binary"), {name: "linux-arm64", body: []byte("x")}})
+	if status != http.StatusCreated {
+		t.Fatalf("second token same address = %d %v, want 201 (ship stays token-keyed)", status, out)
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 func domainsURL(fx *consoleFixture, acct, app string) string {
@@ -1087,5 +1088,95 @@ func TestDelegationZoneInvalidAtConstruction(t *testing.T) {
 	}
 	if !strings.Contains(out, "no delegation zone") {
 		t.Fatalf("422 body = %s, want it to mention no delegation zone", out)
+	}
+}
+
+// ---- wildcard exemption from the write/instance budgets (Task 5, spec §4a)
+
+// TestWildcardEnableIsNotRateLimited: a Pages hub with wildcard DNS makes no
+// per-repo hostname call at all — one claim on the hub host with both flags,
+// every repo's subdomain serves off the catchall. So the domains doors are
+// EXEMPT from the write budget rather than uplifted: far more than
+// svcWriteBurst SUCCEEDING wildcard enables in the window must never 429.
+func TestWildcardEnableIsNotRateLimited(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-exempt")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone, nil
+	}
+	for i := 0; i < svcWriteBurst*3; i++ {
+		host := fmt.Sprintf("r%d.pages.example", i)
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+		if code == http.StatusTooManyRequests {
+			t.Fatalf("attach %d = 429: %s", i, out)
+		}
+		if code != http.StatusOK {
+			t.Fatalf("attach %d = %d: %s", i, code, out)
+		}
+	}
+}
+
+// TestFailedWildcardEnableIsBounded is the hazard the exemption has to
+// survive: the CNAME check is a live, sequential DNS round trip on the
+// request path, and a caller whose CNAME is not there yet can retry
+// forever. A SUCCEEDING enable is once-per-domain and exempt (the test
+// above); a FAILING one is bounded at wildFailBurst per principal per
+// minute.
+func TestFailedWildcardEnableIsBounded(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-bounded")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("not found") // no _acme-challenge CNAME anywhere
+	}
+	var saw429 bool
+	for i := 0; i < wildFailBurst+5; i++ {
+		code, _, _ := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"retry.pages.example","route":"hub.pages.example","wildcard":true}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("failing attach %d = %d, want 422 (until the bound trips)", i, code)
+		}
+	}
+	if !saw429 {
+		t.Error("unbounded failing wildcard enables; want a 429 after wildFailBurst")
+	}
+}
+
+// TestIdempotentReattachTouchesNeitherBudget: titogo's router re-attaches
+// every hostname with its capability flags on every reload pass. `enabling`
+// is a false->true transition, so a re-send of wildcard:true on an
+// already-wildcard claim skips the DNS lookup entirely — it must skip the
+// failure bound with it, even once the resolver goes dark.
+func TestIdempotentReattachTouchesNeitherBudget(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-idempotent")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Instance)
+	fx.srv.delegationZone = zone
+	const host = "one.pages.example"
+	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone, nil
+	}
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+		`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("first attach = %d: %s", code, out)
+	}
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("resolver is dark") // a re-attach must not care
+	}
+	for i := 0; i < wildFailBurst*2; i++ {
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+		if code != http.StatusOK {
+			t.Fatalf("re-attach %d = %d: %s", i, code, out)
+		}
 	}
 }

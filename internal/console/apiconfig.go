@@ -55,18 +55,21 @@ const configStoreTimeout = 15 * time.Second
 // (256MiB) is where real bytes belong.
 const configPutMaxBytes = 256 << 10
 
-// configWriteAllowed is the write budget both MUTATING doors pass, in the
-// same shape and with the same key as promote/rollback/new-account/ledgers.
+// configWriteAllowed is the write budget both MUTATING doors pass, via
+// allowWrite (svcprincipal.go), the same picker every other write door here
+// uses.
 //
-// Keyed on the ADDRESS, not the token: the principal a write budget belongs
-// to is the PERSON, not the terminal they happen to be typing on. Keying by
-// token instead would give someone with several live tokens an independent
-// budget per token, which is the limit doing less than it should, not more.
+// A person is keyed on the ADDRESS, not the token: the principal a write
+// budget belongs to is the PERSON, not the terminal they happen to be
+// typing on. Keying by token instead would give someone with several live
+// tokens an independent budget per token, which is the limit doing less
+// than it should, not more. A service is keyed on its NAME, its own budget
+// separate from the operator who minted it (issue #220).
 //
 // The GET door is deliberately unlimited, matching its read-only siblings:
 // an exhausted write budget must not blind a CLI to what it already wrote.
-func (s *Server) configWriteAllowed(w http.ResponseWriter, addr string) bool {
-	if !s.cli.write.allow(addr, time.Now()) {
+func (s *Server) configWriteAllowed(w http.ResponseWriter, p Principal) bool {
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return false
 	}
@@ -278,7 +281,8 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.configWriteAllowed(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.configWriteAllowed(w, p) {
 		return
 	}
 	// No s.cfg.Key check, unlike promote/rollback: config manifests are not
@@ -489,7 +493,8 @@ func (s *Server) handleAPIConfigSync(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.configWriteAllowed(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.configWriteAllowed(w, p) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)

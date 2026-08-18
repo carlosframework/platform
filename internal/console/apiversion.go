@@ -66,10 +66,11 @@ func (s *Server) handleAPIVersionTargetSet(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	// Keyed on the ADDRESS, not the token: the principal a write budget
-	// belongs to is the PERSON, not the terminal they happen to be typing on
-	// — the same key handleAPIPromote's budget uses.
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	// allowWrite picks the person or the service write budget from the
+	// principal (svcprincipal.go) — the same key handleAPIPromote's budget
+	// uses.
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}

@@ -22,6 +22,8 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/carlosframework/platform/internal/svcrole"
@@ -322,4 +324,56 @@ WHERE token_hash = ? AND account_id = ? AND revoked_at = 0`, now.Unix(), id, acc
 		return ErrNoServicePrincipal
 	}
 	return nil
+}
+
+// ---- rate limits keyed on the principal (Task 5, issue #220 consequence 1)
+
+// principalKey is what a rate limiter counts against.
+//
+// A person keys on their ADDRESS, byte for byte as before — no human's
+// limits move in this change. A service keys on its NAME, not on its token
+// hash, so that rotating a credential does not hand it a fresh budget: the
+// name is stable across a secret change precisely so budgets and audit rows
+// stay continuous.
+//
+// The account id rather than the sqid because this string is never shown to
+// anyone — it is a map key, and the id is what the resolver already has on
+// the Principal without a further lookup.
+func principalKey(p Principal) string {
+	if p.Kind == PrincipalUser {
+		return p.Address
+	}
+	return "service:" + strconv.FormatInt(p.AccountID, 10) + "/" + p.Name
+}
+
+// allowCreate, allowWrite and allowShip pick the person or the service
+// limiter from the principal, so that no call site has to remember which
+// one it is talking to — a call site that got it wrong would be a server
+// drawing down an operator's budget, which is the bug this whole change is
+// about.
+func (s *Server) allowCreate(p Principal, now time.Time) bool {
+	if p.Kind == PrincipalUser {
+		return s.cli.create.allow(principalKey(p), now)
+	}
+	return s.cli.svcCreate.allow(principalKey(p), now)
+}
+
+func (s *Server) allowWrite(p Principal, now time.Time) bool {
+	if p.Kind == PrincipalUser {
+		return s.cli.write.allow(principalKey(p), now)
+	}
+	return s.cli.svcWrite.allow(principalKey(p), now)
+}
+
+// allowShip is the one picker that does NOT key a person on principalKey:
+// the person branch keeps handleAPIShip's existing key, the TOKEN HASH, not
+// the address — a laptop and a CI runner sharing one human's identity share
+// one shipping budget between them otherwise, which is the limit doing less
+// than it should. That reasoning is unchanged by this task; only the
+// service branch is new.
+func (s *Server) allowShip(p Principal, r *http.Request, now time.Time) bool {
+	if p.Kind == PrincipalUser {
+		return s.cli.ship.allow(hashToken(bearer(r)), now)
+	}
+	return s.cli.svcShip.allow(principalKey(p), now)
 }
