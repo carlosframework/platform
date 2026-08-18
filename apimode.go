@@ -2421,3 +2421,142 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 	}
 	return nil
 }
+
+// ---- service credentials (services.go's `carlos services` verbs) ---------
+
+// servicePath builds one /api/cli/services/{account}... path — the service
+// credential family's account-scoped door (internal/console/apiservices.go),
+// the same sibling-of-apiPath shape fleetPath already established: identity
+// here is account + (name or listing id), never account + app. tail is a
+// bare path (any name/id segment the caller needs already
+// url.PathEscape'd into it) with no query string of its own — exactly
+// fleetPath's own contract, for the same reason: -account-id's exact=sqid
+// switch is appended by plain concatenation below.
+func servicePath(a apiAcct, tail string) string {
+	p := "/api/cli/services/" + url.PathEscape(a.Seg) + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
+}
+
+// apiServiceView is one listed credential's wire shape — deliberately the
+// same field set as serviceView (internal/console/apiservices.go): the
+// listing id (a sha256 hex, never a secret), name, role, app/label scope,
+// the created/rotated/last-used timestamps, and who minted it. There is
+// deliberately no "revoked" field — the door only ever lists live rows.
+type apiServiceView struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Role     string `json:"role"`
+	Label    string `json:"label"`
+	App      string `json:"app"`
+	Created  string `json:"created"`
+	Rotated  string `json:"rotated"`
+	LastUsed string `json:"last_used"`
+	MintedBy string `json:"minted_by"`
+}
+
+// createService mints one account-owned service credential, optionally
+// scoped to a single app — `carlos services create`. The plaintext secret is
+// in the return value exactly once; RunServices prints it exactly once and
+// it must never be logged or retried into a second print (only its hash is
+// stored server-side, so there is no second copy to hand out later). doors
+// is the sorted list of /api/cli/ patterns the granted role reaches
+// (handleAPIServiceCreate's doorsFor) — read at print time, not
+// hand-maintained here, so this client cannot drift from what the
+// credential will actually be admitted to.
+func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string) (token string, doors []string, err error) {
+	in := struct {
+		Name string `json:"name"`
+		Role string `json:"role"`
+		App  string `json:"app"`
+	}{name, role, app}
+	status, body, err := s.postJSON(ctx, servicePath(a, ""), in)
+	if err != nil {
+		return "", nil, err
+	}
+	if status != http.StatusCreated {
+		return "", nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Token string   `json:"token"`
+		Doors []string `json:"doors"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", nil, fmt.Errorf("services create: unreadable response: %w", err)
+	}
+	return res.Token, res.Doors, nil
+}
+
+// listServices asks the console for every LIVE credential the caller's
+// account owns — `carlos services ls`. Never a secret and never a hash;
+// apiServiceView carries only what serviceView puts on the wire.
+func (s *apiSession) listServices(ctx context.Context, a apiAcct) ([]apiServiceView, error) {
+	status, body, err := s.getJSON(ctx, servicePath(a, ""))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Services []apiServiceView `json:"services"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("services ls: unreadable response: %w", err)
+	}
+	return res.Services, nil
+}
+
+// rotateService mints a fresh secret for a credential that already exists,
+// addressed by NAME only (handleAPIServiceRotate takes no listing-id form) —
+// `carlos services rotate`. This refuses the credential's NEXT call with the
+// OLD secret but does not stop anything already in flight; a credential that
+// may be compromised needs revokeService, not this. RunServices repeats that
+// distinction in its own output, the way printFleetToken does for fleets.
+func (s *apiSession) rotateService(ctx context.Context, a apiAcct, name string) (token string, err error) {
+	status, body, err := s.postJSON(ctx, servicePath(a, "/"+url.PathEscape(name)+"/rotate"), struct{}{})
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("services rotate: unreadable response: %w", err)
+	}
+	return res.Token, nil
+}
+
+// revokeService is the hard stop rotation is not: the credential's next call
+// fails, whatever secret it holds — `carlos services revoke`, addressed by
+// name or by listing id (serviceHandle, internal/console/apiservices.go).
+//
+// Idempotent server-side: an unknown name, an unknown id, an
+// already-revoked credential and a live one all answer 200. matched is the
+// field that says which it was (C41) — false means nothing was actually
+// revoked, most often a typo'd name, and RunServices must never render that
+// as plain success. This method's own signature deliberately deviates from
+// the task brief's guessed `error`-only shape: the brief predates knowing
+// the wire carries "matched" at all, and dropping that bit here would leave
+// no way for the verb above to tell a real revoke from a no-op one.
+func (s *apiSession) revokeService(ctx context.Context, a apiAcct, name string) (matched bool, err error) {
+	status, body, err := s.postJSON(ctx, servicePath(a, "/"+url.PathEscape(name)+"/revoke"), struct{}{})
+	if err != nil {
+		return false, err
+	}
+	if status != http.StatusOK {
+		return false, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Matched bool `json:"matched"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return false, fmt.Errorf("services revoke: unreadable response: %w", err)
+	}
+	return res.Matched, nil
+}
