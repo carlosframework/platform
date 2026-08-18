@@ -863,6 +863,21 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// full window. Publishing early gives nothing away: a wake that fails
 		// deletes its entry, so the token still dies with it.
 		a.setWorkerToken(e, token)
+		// Clear any version this row carries from a previous incarnation
+		// BEFORE spawning: this wake is a new incarnation, and until it
+		// reports for itself over the agent socket, §9.2's honesty rule says
+		// the row must read unknown — never the outgoing (or, on a fresh
+		// boot, simply stale) incarnation's claim. Ordered before StartWorker
+		// deliberately: NoteWorkerReady runs on a completely different
+		// goroutine (the agent socket's HTTP handler), which can observe the
+		// spawn and report moments after it starts — clearing AFTER the spawn
+		// could land behind a fast child's own report and erase it. prev
+		// mirrors NoteWorkerReady's own convention (e.route.Version, not a
+		// fresh registry read) so the two writers agree on what "previous"
+		// means.
+		if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
+			log.Printf("activator: clear worker version for %s: %v", host, cerr)
+		}
 		proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, token))
 	} else {
 		proc, spawnVer, err = a.backend.Start(ctx, rt)
@@ -1294,6 +1309,19 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 			// of blocking on it. The timeout is the slow-materialize bound;
 			// the parent is the "are we still here at all" one.
 			ctx, cancel := context.WithTimeout(a.lifeCtx, workerSpawnTimeout)
+			// Clear the persisted running version BEFORE spawning: a respawn
+			// (crash restart or build convergence) is a new incarnation on
+			// the SAME entry, and the outgoing child's version must not go
+			// on claiming to be current once its process is gone. Ordered
+			// before StartWorker for the same race NoteWorkerReady is on the
+			// other side of — a fast /v1/ready from the freshly spawned
+			// child must land AFTER this clear, never be overwritten by it.
+			// Placed inside `wanted` deliberately: an abandoned respawn (the
+			// entry was stopped or replaced before we got here) must not
+			// clear a row that isn't this attempt's to touch.
+			if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
+				log.Printf("activator: clear worker version for %s: %v", host, cerr)
+			}
 			if tok, err = newWorkerToken(); err == nil {
 				proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok))
 			}

@@ -377,9 +377,16 @@ func RunAgent(args []string) {
 		svc.Shutdown(ctx)
 		// The agent socket's own defer (above, at its construction) stops it
 		// once this function returns — after Shutdown, per the LIFO ordering
-		// explained there. Service is single-use once Shutdown has run (its
-		// lifeCtx is cancelled), so there is nothing left to authorize a call
-		// against by the time the socket actually stops either way.
+		// explained there. That gap is real, not zero-width: svc.Shutdown
+		// returning here and agentSockCancel actually firing are two
+		// different points in the stack unwind, so the socket is technically
+		// still accepting connections for the width of that unwind. It is
+		// harmless: Shutdown has already stopped every entry and set
+		// shuttingDown, so a call landing in the gap finds no live entry —
+		// WorkerToken returns "" (authorize's unmatchable() then refuses it),
+		// and NoteWorkerContact/NoteWorkerReady/SleepWorker are all no-ops on
+		// a nil entry lookup. Nothing in the gap can reactivate a stopped
+		// worker or authorize against a dead token.
 	}
 }
 
