@@ -61,3 +61,89 @@ func qValue(params string) float64 {
 	}
 	return 1
 }
+
+// minCompressSize is the Content-Length below which compressing is not worth
+// the CPU: gzip's own header and trailer are 18 bytes, and a sub-kilobyte
+// response often lands in one packet either way. A response whose length is
+// UNKNOWN (streamed, chunked) is compressed regardless — refusing those would
+// exempt most proxied HTML, which is the bulk of what there is to save.
+const minCompressSize = 1024
+
+// compressible reports whether a response with these headers and this status
+// should be gzipped. The request-side questions — does the client accept
+// gzip, is this a HEAD — are settled once at wrapper construction
+// (newGzipWriter), so this reads the response alone.
+//
+// Every false below is a response that would be WRONG or pointless to
+// compress, not merely unprofitable:
+//
+//   - 204/205 have no body; 304 has none and must keep the validators of the
+//     representation it refers to; 206 is a byte range of a larger body, and
+//     compressing a range makes the offsets it names meaningless.
+//   - An existing Content-Encoding means the origin already encoded it.
+//     Compressing again produces a body no client can decode without knowing
+//     we did it.
+//   - Cache-Control: no-transform is the origin forbidding exactly this
+//     (RFC 9110 §5.5).
+//
+// A MISSING Content-Type is refused rather than sniffed. Sniffing is the
+// stdlib's job and it runs on the bytes we would have already compressed —
+// it would read gzip's magic number and label the response application/x-gzip.
+func compressible(h http.Header, status int) bool {
+	switch status {
+	case http.StatusNoContent, http.StatusResetContent,
+		http.StatusPartialContent, http.StatusNotModified:
+		return false
+	}
+	if h.Get("Content-Range") != "" {
+		return false
+	}
+	if h.Get("Content-Encoding") != "" {
+		return false
+	}
+	if hasCCDirective(joinHeader(h, "Cache-Control"), "no-transform") {
+		return false
+	}
+	if n, err := strconv.Atoi(h.Get("Content-Length")); err == nil && n < minCompressSize {
+		return false
+	}
+	return compressibleType(h.Get("Content-Type"))
+}
+
+// compressibleType reports whether a media type is text underneath. text/* is
+// the bulk of it; the structured suffixes (+json, +xml) catch types nobody has
+// enumerated yet, which is why they are here rather than a longer switch.
+//
+// text/event-stream is the one text type excluded: it is an open stream a
+// client consumes event by event, and buffering it inside a compressor is a
+// hang, not a saving.
+func compressibleType(ct string) bool {
+	mt, _, _ := strings.Cut(ct, ";")
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if mt == "" || mt == "text/event-stream" {
+		return false
+	}
+	if strings.HasPrefix(mt, "text/") ||
+		strings.HasSuffix(mt, "+json") || strings.HasSuffix(mt, "+xml") {
+		return true
+	}
+	switch mt {
+	case "application/json", "application/javascript", "application/x-javascript",
+		"application/xml", "application/wasm":
+		return true
+	}
+	return false
+}
+
+// weakenETag downgrades a strong validator to a weak one, in place. A gzipped
+// body is a different representation of the same resource, so an ETag that
+// claims byte-for-byte equality with the identity body is a lie — and the one
+// thing that lie breaks is a Range request served against the wrong bytes.
+// Conditional requests keep working: If-None-Match compares weakly for GET,
+// so a client returning W/"abc" still matches the origin's "abc" and gets its
+// 304.
+func weakenETag(h http.Header) {
+	if et := h.Get("ETag"); strings.HasPrefix(et, `"`) {
+		h.Set("ETag", `W/`+et)
+	}
+}
