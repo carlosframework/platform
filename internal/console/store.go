@@ -223,6 +223,12 @@ func (s *Store) migrate() error {
 		// identical to "unassigned" under the old tier-less reading. See
 		// SetAccountTier for the fixed set of non-empty values.
 		`ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL DEFAULT '';`,
+		// Stripe billing (2026-08-18 spec): cached ids of the account's Stripe
+		// customer and subscription. Stripe metadata (account_sqid) is the
+		// durable mapping — these columns are a cache the resync pass rebuilds,
+		// so "" simply means "no Stripe contact yet or cache not yet rebuilt".
+		`ALTER TABLE accounts ADD COLUMN stripe_customer_id TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE accounts ADD COLUMN stripe_subscription_id TEXT NOT NULL DEFAULT '';`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -832,6 +838,31 @@ func (s *Store) AccountTiers() (map[string]string, error) {
 		out[sqid] = tier
 	}
 	return out, rows.Err()
+}
+
+// SetAccountStripeIDs records the Stripe customer and subscription IDs cached
+// for an account (billing spec, 2026-08-18). An accountID matching no row is
+// a silent no-op (the UPDATE simply touches zero rows) — this store's existing
+// convention for a keyed UPDATE with no distinguishable "not found" case.
+func (s *Store) SetAccountStripeIDs(accountID int64, customerID, subscriptionID string) error {
+	_, err := s.db.Exec(`UPDATE accounts SET stripe_customer_id = ?, stripe_subscription_id = ? WHERE id = ?`, customerID, subscriptionID, accountID)
+	return err
+}
+
+// AccountStripeIDs returns the cached Stripe customer and subscription IDs for
+// an account. An unknown accountID returns ("", "", nil) — soft not-found, the
+// same convention as AccountBySqid — billing code treats "no mapping" as ordinary
+// state, not error.
+func (s *Store) AccountStripeIDs(accountID int64) (customerID, subscriptionID string, err error) {
+	err = s.db.QueryRow(`SELECT stripe_customer_id, stripe_subscription_id FROM accounts WHERE id = ?`, accountID).
+		Scan(&customerID, &subscriptionID)
+	if err == sql.ErrNoRows {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return customerID, subscriptionID, nil
 }
 
 // Role is address's role in the account, "" when they are not a member. It is
