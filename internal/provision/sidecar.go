@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -219,8 +220,23 @@ func ValidateSidecarShape(rec SidecarRecord) error {
 	default:
 		return fmt.Errorf("placement %q: want %q or %q (empty means %q)", rec.Placement, PlacementAny, PlacementNoInbound, PlacementAny)
 	}
+	// A region is either a region CODE or a fleet placement target — the two
+	// grammars Route.Region carries, exactly as an instance record's does.
+	// registry.FleetPlacement is the one parser for the second, never a
+	// prefix test written out again here.
+	//
+	// This rail is not where user input is policed: the console's create door
+	// validates a REQUESTED region against ValidRegion and the manifest's
+	// allow-list, and a fleet-placed app never reaches that path at all
+	// because its region is the app's placement rather than anything the
+	// caller sent (apisidecars.go). What this rail is for is the other
+	// direction — the reconcile pass PROTECTS a record whose shape it cannot
+	// trust, so refusing the placement grammar here would make every
+	// fleet-placed sidecar permanently unmintable with no error anywhere.
 	if rec.Region != "" && !ValidRegion(rec.Region) {
-		return fmt.Errorf("region %q: want [a-z0-9-]{0,16}", rec.Region)
+		if _, ok := registry.FleetPlacement(rec.Region); !ok {
+			return fmt.Errorf("region %q: want [a-z0-9-]{0,16} or a fleet placement target (fleet/<name>)", rec.Region)
+		}
 	}
 	if rec.Pool != "" && !ValidPool(rec.Pool) {
 		return fmt.Errorf("pool %q: want [a-z0-9-]{0,16}", rec.Pool)

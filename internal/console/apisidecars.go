@@ -135,7 +135,7 @@ type sidecarListRecord struct {
 // name-sorted, capped and honest about the cap, each carrying its
 // best-effort running version.
 func (s *Server) handleAPISidecarList(w http.ResponseWriter, r *http.Request) {
-	_, acct, app, ok := s.instanceGate(w, r)
+	_, acct, app, ok := s.instanceGateFor(w, r, "sidecar")
 	if !ok {
 		return
 	}
@@ -159,7 +159,7 @@ func (s *Server) handleAPISidecarList(w http.ResponseWriter, r *http.Request) {
 // byte-identical 404 — a sidecar's existence is not a thing to probe for
 // either, and this way "no such sidecar" and "no such app" read alike.
 func (s *Server) handleAPISidecarGet(w http.ResponseWriter, r *http.Request) {
-	_, acct, app, ok := s.instanceGate(w, r)
+	_, acct, app, ok := s.instanceGateFor(w, r, "sidecar")
 	if !ok {
 		return
 	}
@@ -205,7 +205,7 @@ func (s *Server) handleAPISidecarGet(w http.ResponseWriter, r *http.Request) {
 // stating "any" on a record under a no-inbound manifest would place a bot on
 // boxes the operator meant to keep it off.
 func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, ok := s.instanceGate(w, r)
+	principal, acct, app, ok := s.instanceGateFor(w, r, "sidecar")
 	if !ok {
 		return
 	}
@@ -233,14 +233,30 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 			"invalid name — a sidecar name is a single DNS label (lowercase a-z, 0-9, hyphen, 1-63 chars)")
 		return
 	}
+	// A fleet-placed app governs every one of its records' Region uniformly —
+	// handleAPIInstanceCreate's rule, mirrored here because Eleven, the
+	// customer this whole family exists for, places its app onto a fleet. When
+	// a placement exists it OVERRIDES whatever the request body sent, and the
+	// ordinary region/allow-list validation below never runs at all: a
+	// "fleet/<name>" value would fail provision.ValidRegion's shape anyway,
+	// which is exactly why this has to be a check made BEFORE that validation
+	// rather than alongside it. A placed app's region is not user input.
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: api sidecars create %s/%s: open registry: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
+	placed, err := s.appPlacement(reg, acct, app)
+	if err != nil {
+		log.Printf("console: api sidecars create %s/%s: check placement: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
 	region := strings.TrimSpace(req.Region)
-	// No fleet-placement override here, unlike handleAPIInstanceCreate.
-	// appPlacement answers "fleet/<name>", which provision.ValidateSidecarShape
-	// refuses as a region (ValidRegion has no "/" in its charset) — so
-	// inheriting it would write a record that fails its own shape check at
-	// the next door. Where a sidecar runs is the sidecar family's own scope
-	// axes: the manifest's regions/pool, and placement.
-	if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
+	if placed != "" {
+		region = placed
+	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
 		if len(m.Regions) > 0 {
 			msg = "region " + region + " is not one this app's sidecars run in — allowed: " + strings.Join(m.Regions, ", ")
@@ -308,7 +324,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 // bot is not destroying that member's data. Idempotent: the caller's goal is
 // "not there", and a second delete has reached it.
 func (s *Server) handleAPISidecarDelete(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, ok := s.instanceGate(w, r)
+	principal, acct, app, ok := s.instanceGateFor(w, r, "sidecar")
 	if !ok {
 		return
 	}
@@ -369,7 +385,7 @@ func (s *Server) handleAPISidecarDelete(w http.ResponseWriter, r *http.Request) 
 // what stands between an app token and an unbounded write: without it, any
 // name at all would mint a wake object for a sidecar that does not exist.
 func (s *Server) handleAPISidecarWake(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, ok := s.instanceGate(w, r)
+	principal, acct, app, ok := s.instanceGateFor(w, r, "sidecar")
 	if !ok {
 		return
 	}

@@ -102,6 +102,16 @@ func (s *Server) apiInstancePrincipal(w http.ResponseWriter, r *http.Request) (s
 // belongs, and "this path is rate limited" is itself the answer that an app
 // exists here.
 func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.instanceGateFor(w, r, "instance")
+}
+
+// instanceGateFor is instanceGate with the noun its 429 uses. The BUDGET is
+// deliberately shared across every family that gates here — one credential
+// doing one kind of work, and one place for the ordering to live — but a
+// member creating sidecars should not be told they made too many "instance
+// requests" when they hit it. Only the sentence varies; nothing about the
+// order, the key or the limiter does.
+func (s *Server) instanceGateFor(w http.ResponseWriter, r *http.Request, noun string) (string, *Account, string, bool) {
 	principal, acct, app, ok := s.apiInstancePrincipal(w, r)
 	if !ok {
 		return "", nil, "", false
@@ -110,7 +120,7 @@ func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *
 	// principal here is frequently an app, which has no address of its own,
 	// and a signup burst is the workload rather than the abuse.
 	if !s.cli.instances.allow(hashToken(bearer(r)), time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many instance requests — wait a minute and try again")
+		jsonError(w, http.StatusTooManyRequests, "too many "+noun+" requests — wait a minute and try again")
 		return "", nil, "", false
 	}
 	// A console with no deployment bucket configured can answer none of

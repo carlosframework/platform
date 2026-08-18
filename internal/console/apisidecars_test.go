@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -852,5 +854,143 @@ func TestAPISidecarRateLimit(t *testing.T) {
 	if status, _, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, "bab", "titogo"),
 		token, `{"channel":"stable"}`); status != http.StatusOK {
 		t.Fatalf("enable after spending the record budget = %d %s, want 200", status, out)
+	}
+}
+
+// TestAPISidecarCreateInheritsFleetPlacement: a fleet-placed app's sidecars
+// inherit the app's placement, exactly as its instances do — the request
+// body's region is ignored entirely, and even a region the manifest's
+// allow-list would otherwise refuse succeeds, because that validation is
+// never consulted once the app is placed. This is not a nicety: Eleven, the
+// customer this whole family exists for, places its app onto a fleet, and
+// "fleet/<name>" can never pass provision.ValidRegion — so without the
+// override there is no such thing as a usable Eleven sidecar record.
+//
+// A route is seeded first for appPlacement's route-derived fallback path,
+// the realistic shape of an app already running before it was placed (see
+// TestAPIInstanceCreateInheritsFleetPlacement's own doc comment).
+func TestAPISidecarCreateInheritsFleetPlacement(t *testing.T) {
+	fx, token := instanceFixture(t, "code-side-placed")
+	enableSidecars(t, fx, "titogo", titoSidecarManifest()) // Regions: []string{"ie"}
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "www.go.tito.io", Kind: "instance", App: "titogo", Account: "bab"}); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/fleets/bab/new",
+		map[string]string{"name": "eleven", "bucket": "eleven-fleet-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v, want 200", status, body)
+	}
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/place",
+		map[string]string{"target": "fleet/eleven"}, token); status != http.StatusOK {
+		t.Fatalf("place = %d %v, want 200", status, body)
+	}
+
+	// "us" is outside titoSidecarManifest's ["ie"] allow-list — refused on an
+	// unplaced app (TestAPISidecarCreateUnplacedHonorsBodyRegion below), but
+	// accepted and overridden here, which is the whole point of the ordering.
+	status, _, out := rawReq(t, http.MethodPost, sidecarsURL(fx, "bab", "titogo"), token,
+		`{"name":"bot","region":"us"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create on a placed app = %d %s, want 201", status, out)
+	}
+	var rec provision.SidecarRecord
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Region != "fleet/eleven" {
+		t.Fatalf("record Region = %q, want the inherited fleet/eleven (body region ignored)", rec.Region)
+	}
+	// The stored record agrees, and — the half that would otherwise make this
+	// inert — it passes the shape rail the reconcile pass re-checks it at, so
+	// a fleet-placed sidecar is mintable rather than permanently protected.
+	stored, err := provision.GetSidecarRecord(context.Background(), fx.rel, "bab", "titogo", "bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Region != "fleet/eleven" {
+		t.Fatalf("stored record Region = %q, want fleet/eleven", stored.Region)
+	}
+	if err := provision.ValidateSidecarShape(*stored); err != nil {
+		t.Fatalf("the record this door wrote fails its own shape rail: %v", err)
+	}
+}
+
+// TestAPISidecarCreateUnplacedHonorsBodyRegion is the regression guard for
+// the inheritance above: with no placement, the ordinary contract is
+// unchanged — the body's region is shape-checked and matched against the
+// manifest's allow-list exactly as before.
+func TestAPISidecarCreateUnplacedHonorsBodyRegion(t *testing.T) {
+	fx, token := instanceFixture(t, "code-side-unplaced")
+	enableSidecars(t, fx, "titogo", titoSidecarManifest())
+	u := sidecarsURL(fx, "bab", "titogo")
+
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"name":"bot","region":"ie"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201", status, out)
+	}
+	var rec provision.SidecarRecord
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Region != "ie" {
+		t.Fatalf("Region = %q, want the body's ie (no placement in play)", rec.Region)
+	}
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"name":"beta","region":"us"}`); status != http.StatusBadRequest {
+		t.Fatalf("create outside the allow-list on an unplaced app = %d %s, want 400", status, out)
+	}
+	// And a fleet target is NOT a way to smuggle one past the allow-list: an
+	// unplaced app's region is user input, and user input takes ValidRegion.
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"name":"beta","region":"fleet/eleven"}`); status != http.StatusBadRequest {
+		t.Fatalf("create naming a fleet region on an UNPLACED app = %d %s, want 400", status, out)
+	}
+}
+
+// TestAPISidecarCreatePlacementLookupFailure: a registry the console cannot
+// open is the instance door's error shape — 502 "could not check this app's
+// placement" — and never a record written against an unknown placement.
+func TestAPISidecarCreatePlacementLookupFailure(t *testing.T) {
+	fx, token := instanceFixture(t, "code-side-placefail")
+	enableSidecars(t, fx, "titogo", titoSidecarManifest())
+	fx.srv.cfg.Registry = filepath.Join(t.TempDir(), "no-such-dir", "registry.db")
+
+	status, _, out := rawReq(t, http.MethodPost, sidecarsURL(fx, "bab", "titogo"), token,
+		`{"name":"bot","region":"ie"}`)
+	if status != http.StatusBadGateway {
+		t.Fatalf("create with an unopenable registry = %d %s, want 502", status, out)
+	}
+	if !strings.Contains(out, "placement") {
+		t.Fatalf("refusal = %s, want it to name the check that failed", out)
+	}
+	if _, _, err := fx.rel.Get(context.Background(),
+		provision.SidecarRecordKey("bab", "titogo", "bot")); err == nil {
+		t.Fatalf("a record was written despite an unknown placement")
+	}
+}
+
+// TestAPISidecarRateLimitNamesTheVerbFamily: the budget is shared with the
+// instance verbs deliberately (one credential, one kind of work), but a
+// member who spends it creating sidecars is told about sidecars.
+func TestAPISidecarRateLimitNamesTheVerbFamily(t *testing.T) {
+	fx, token := instanceFixture(t, "code-side-429text")
+	enableSidecars(t, fx, "titogo", titoSidecarManifest())
+	u := sidecarsURL(fx, "bab", "titogo")
+	for i := 0; i < cliInstanceBurst; i++ {
+		if status, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"name":"bot%d","region":"ie"}`, i)); status != http.StatusCreated {
+			t.Fatalf("create %d = %d %s", i, status, out)
+		}
+	}
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"name":"over","region":"ie"}`)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("create past the budget = %d %s, want 429", status, out)
+	}
+	if !strings.Contains(out, "sidecar requests") {
+		t.Fatalf("429 body = %s, want it to name the verb family the caller was using", out)
 	}
 }
