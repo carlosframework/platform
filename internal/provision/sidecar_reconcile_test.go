@@ -415,6 +415,39 @@ func TestSidecarReconcilePlacementGate(t *testing.T) {
 	hasRoute(t, f.reg, f.host("hub", "relay"), "it must land on a box that declares CARLOS_INBOUND=none")
 }
 
+// TestSidecarReconcilePlacementIsMostRestrictive: a record may NARROW the
+// app's placement but never widen it. "any" on a record under a no-inbound
+// manifest is the widening direction — the console door refuses to write it
+// at all, and this pass must refuse to honour one that reached the bucket by
+// any other route, or app-wide policy is only a suggestion.
+func TestSidecarReconcilePlacementIsMostRestrictive(t *testing.T) {
+	f := sidecarSetup(t)
+	// App-wide: everything this app runs sits somewhere with no inbound path.
+	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven",
+		Args: []string{"sidecar", "run"}, Placement: PlacementNoInbound})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable", Placement: PlacementAny})
+
+	f.reconcile(t, ReconcileConfig{}) // an ordinary box: accepts inbound work
+	noRoute(t, f.reg, f.host("bot", "eleven"),
+		`a record's "any" must not override the app's no-inbound placement — that is the widening direction the console door already refuses`)
+
+	f.reconcile(t, ReconcileConfig{Inbound: InboundNone})
+	hasRoute(t, f.reg, f.host("bot", "eleven"), "it still lands where the app's own policy says it may")
+}
+
+// The narrowing direction is untouched: one bot that must run with no inbound
+// path, under an app that states nothing, is honoured.
+func TestSidecarReconcileRecordMayNarrowAnUnplacedApp(t *testing.T) {
+	f := sidecarSetup(t)
+	f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}})
+	f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable", Placement: PlacementNoInbound})
+
+	f.reconcile(t, ReconcileConfig{})
+	noRoute(t, f.reg, f.host("bot", "eleven"), "a record asking for no-inbound must not land on an inbound box")
+	f.reconcile(t, ReconcileConfig{Inbound: InboundNone})
+	hasRoute(t, f.reg, f.host("bot", "eleven"), "a record may narrow an app that states no placement of its own")
+}
+
 // TestSidecarReconcilePlacementChangeEvacuatesTheRow: placement is a SCOPE
 // axis, beside region and pool, so flipping a manifest to no-inbound takes the
 // row off a box that accepts inbound work — the same way repointing a

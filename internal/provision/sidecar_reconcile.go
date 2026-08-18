@@ -75,11 +75,24 @@ func sidecarArgsJSON(m SidecarManifest) string {
 }
 
 // sidecarPlacement resolves the placement policy a record is placed under
-// (design §8). The record wins when it states one — it is the workload's own
-// requirement — and the manifest's PlacementOrDefault answers otherwise, so
-// an app-wide "everything I run must sit somewhere with no inbound path"
-// holds for records that never mention placement.
+// (design §8): MOST RESTRICTIVE WINS. Either voice asking for no-inbound gets
+// no-inbound, and only when both are silent (or both say "any") does the
+// workload place anywhere.
+//
+// The record can therefore still NARROW an app-wide "any" — one bot that must
+// sit somewhere with no inbound path, under an app with no such rule — which
+// is the direction that reads as a requirement. What it can no longer do is
+// WIDEN: a record stating "any" under a no-inbound manifest used to place that
+// bot on inbound boxes, turning app-wide policy into a suggestion. The console
+// door already refuses to write such a record (it never accepts a placement
+// field at all, exactly so the manifest stays authoritative); a direct bucket
+// write, an older writer, or anything else holding the prefix's keys does not
+// go through that door, and both doors hold the invariant rather than trusting
+// each other.
 func sidecarPlacement(rec SidecarRecord, m SidecarManifest) string {
+	if rec.Placement == PlacementNoInbound || m.PlacementOrDefault() == PlacementNoInbound {
+		return PlacementNoInbound
+	}
 	if rec.Placement != "" {
 		return rec.Placement
 	}
