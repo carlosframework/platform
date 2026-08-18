@@ -493,6 +493,15 @@ VALUES (?, ?, ?, '', ?, 0, ?, ?, ?)`,
 // ok is false for unknown, revoked and expired tokens — and for every USER
 // token, which is the containment property read from this side: the app gate
 // must not accept a person's credential just because it is valid.
+//
+// NO PRODUCTION CALLER since apiInstancePrincipal collapsed into the shared
+// principal path (spec 2026-08-18 §5): CLIPrincipal reads a kind='app' row
+// now, and reads it as a service principal holding role `instance`. This is
+// kept as the direct pin on the LEGACY read path — authstore_test.go
+// exercises expiry, the user-token refusal and the after-reopen read against
+// this function without an HTTP server in the way — so that the row shape
+// those tests describe stays described even as the gate above it moves.
+// Delete it when that coverage moves to CLIPrincipal, not before.
 func (s *Store) CLIAppToken(rawToken string, now time.Time) (int64, string, bool) {
 	if rawToken == "" {
 		return 0, "", false

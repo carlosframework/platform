@@ -128,9 +128,10 @@ func TestNoRoleReachesAMintOrFleetDoor(t *testing.T) {
 //
 // GET /api/cli/apps is the only one. It is scope-scoped rather than
 // role-gated (spec §3a-i): its answer is the caller's OWN binding, nothing
-// else, so every role may ask it. An app token cannot reach it today — the
-// handler goes through cliUser and answers 401 — so listing it in `want`
-// below would make that map lie about what legacy reach is.
+// else, so every role may ask it. Listing it in `want` below would make that
+// map lie about what LEGACY reach is — an app token could not reach this
+// door before service principals existed, so it is new access granted
+// deliberately, not compatibility being preserved.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps": true,
 }
@@ -489,17 +490,21 @@ func TestRoleRefusalIsConstantAcrossAccounts(t *testing.T) {
 	}
 }
 
-// TestServiceRoleReachesTheDoorItNames: the gate lets a credential through
-// when its role is on the door. It is asserted as "not 403" rather than as a
-// success code on purpose — at this task the handlers still resolve their
-// caller through cliUser, so a service principal that passes the gate then
-// meets the handler's own 401. Wiring the principal into the handlers is the
-// next task; the gate's job here is only to not refuse.
+// TestServiceRoleReachesTheDoorItNames: a credential whose role is on the
+// door gets the ANSWER, not merely a non-403. Both halves of the gate have
+// to work for that — the role gate here, and the scope resolution that finds
+// the credential's own account and app without a membership in sight — so
+// this is the one test that says the two compose into a working caller
+// rather than into two refusals that happen to agree.
 func TestServiceRoleReachesTheDoorItNames(t *testing.T) {
 	fx := newConsoleFixture(t)
 	tok := serviceToken(t, fx.st, OpsAccountID, "runner", "kass", svcrole.Operate)
-	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/kass/config", tok); status == http.StatusForbidden {
-		t.Fatalf("operate credential on the config door = 403 %s, want the gate to pass it", body)
+	status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/kass/config", tok)
+	if status != http.StatusOK {
+		t.Fatalf("operate credential on the config door = %d %s, want 200", status, body)
+	}
+	if !strings.Contains(body, `"bundle"`) {
+		t.Errorf("config body = %s, want the door's own answer", body)
 	}
 }
 

@@ -5,15 +5,22 @@
 // reconcile pass (internal/provision) is what turns it into a route, on its
 // own box only.
 //
-// This is the ONE console family a non-human principal may speak to, which
-// is what makes the gate below the security boundary of the feature. Two
-// shapes of bearer reach it: a person's token, resolved through exactly the
-// same membership-proving lookup every other CLI verb uses (apiAccountApp),
-// or an APP token, which is bound to one account and one app at mint time
-// and must match the path it is used on EXACTLY. Every refusal before that
-// proof is the family's byte-identical 404 — an unknown account, someone
-// else's account, an unclaimed app and an app token probing a foreign path
-// are all one answer, so probing teaches nothing.
+// This was the FIRST console family a non-human principal could speak to,
+// and for a while it carried its own resolver (apiInstancePrincipal) to do
+// it. That resolver is gone: service principals are a platform-wide idea now
+// (svcprincipal.go, spec 2026-08-18), and its rules — the sqid-only match,
+// the exact app binding, the `app:<sqid>/<app>` audit actor — live in the
+// shared path (apiAccountApp) where every family gets them. What is left
+// here is the same gate with the instance BUDGET bound to it.
+//
+// Two shapes of bearer reach it: a person's token, resolved through exactly
+// the same membership-proving lookup every other CLI verb uses, or a service
+// credential bound to one account and — for the legacy app tokens this
+// family minted — one app, which must match the path it is used on EXACTLY.
+// Every refusal before that proof is the family's byte-identical 404 — an
+// unknown account, someone else's account, an unclaimed app and a service
+// credential probing a foreign path are all one answer, so probing teaches
+// nothing.
 //
 // Spec: docs/superpowers/specs/2026-08-04-instance-provisioning-design.md
 // §7 (the verbs), §8 (the credential), §10 (the DNS seam), §11 (security).
@@ -48,61 +55,20 @@ const instanceStoreTimeout = 15 * time.Second
 // serving a prefix.
 const instanceListMax = 500
 
-// apiInstancePrincipal authorizes one instance-verb request and returns the
-// principal to audit it under.
-//
-// The app token is tried FIRST, and deliberately: it is one indexed lookup,
-// a user token comes back !ok from it (CLIAppToken answers only kind='app'),
-// and trying it first means an app token never touches apiAccountApp's
-// membership machinery — which it has no memberships to satisfy anyway.
-//
-// An app token's path check is SQID-ONLY. apiAccountApp resolves the
-// account segment as a sqid or a name against the caller's own memberships;
-// an app token holds no memberships, so there is no set to resolve a name
-// within, and inventing one (resolve globally, then compare) would be a
-// name-collision oracle for a credential that never needed names. The
-// binding is exact or it is a 404.
-//
-// The returned principal is the audit actor: the user's address, or
-// "app:<sqid>/<app>" — deliberately not a bare address, so a row written by
-// an app is never read as a row written by the human who minted its token.
-func (s *Server) apiInstancePrincipal(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
-	if acctID, boundApp, ok := s.store.CLIAppToken(bearer(r), time.Now()); ok {
-		acct, err := s.store.AccountByID(acctID)
-		if err != nil {
-			log.Printf("console: api instances account %d: %v", acctID, err)
-		}
-		// Every one of these is the same 404. A binding whose account has
-		// since been deleted (acct nil), a binding with no app in it, and a
-		// path that simply names something else all refuse identically —
-		// and nothing here treats an absent account id or an empty app as
-		// a wildcard, which is the failure mode a "bound to nothing means
-		// bound to everything" bug would take.
-		if err != nil || acct == nil || boundApp == "" ||
-			r.PathValue("account") != acct.Sqid || r.PathValue("app") != boundApp {
-			http.NotFound(w, r)
-			return "", nil, "", false
-		}
-		return "app:" + acct.Sqid + "/" + boundApp, acct, boundApp, true
-	}
-	// Not an app token: the ordinary CLI gate, which 401s an unknown bearer
-	// and 404s an account or app this identity cannot see — including an
-	// app token presented here, since CLITokenAddress refuses those too.
-	addr, acct, app, ok := s.apiAccountApp(w, r)
-	if !ok {
-		return "", nil, "", false
-	}
-	return addr, acct, app, true
-}
-
 // instanceGate is the preamble every instance verb shares, in the order the
 // family fixed (handleAPIPromote): principal FIRST, budget second, then the
 // deployment's own readiness. The order is load-bearing — a rate limit
 // answered before the principal is proven would be a 429 where a 404
 // belongs, and "this path is rate limited" is itself the answer that an app
 // exists here.
+//
+// The principal proof is apiAccountApp's, which is to say the general one:
+// this family no longer resolves its own callers. The string it returns is
+// the audit actor either way — an address for a person, app:<sqid>/<app> for
+// a legacy app token exactly as before, service:<sqid>/<name> for a named
+// service credential.
 func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
-	principal, acct, app, ok := s.apiInstancePrincipal(w, r)
+	principal, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
@@ -867,12 +833,23 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 }
 
 // handleAPIInstanceToken mints the app-held credential (spec §8). Gated by
-// apiAccountApp DIRECTLY, not by the instance gate: minting is a human act,
-// and an app token cannot mint another — it meets cliUser's 401 here, the
-// same one a fabricated token meets, because CLITokenAddress does not
-// answer for app tokens at all. Budgeted on the address-keyed write
-// limiter for the same reason: the principal a mint belongs to is a person.
+// apiPerson and then apiAccountApp DIRECTLY, not by the instance gate:
+// minting is a human act, and a credential may never mint a credential —
+// including itself. A service principal meets the 401 a fabricated token
+// meets, the same one it met when this door's only resolver was cliUser.
+// Budgeted on the address-keyed write limiter for the same reason: the
+// principal a mint belongs to is a person.
+//
+// That 401 is the INNER of two walls. The outer is cliRoute: this door is
+// registered with the zero Set, so no role — admin included — reaches it at
+// all (TestNoRoleReachesAMintOrFleetDoor, TestAdminIsRefusedAtAClosedDoor).
+// Both are kept, because the inner one used to be a side effect of resolving
+// through cliUser and would otherwise have vanished the day that resolution
+// became principal-aware.
 func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) {
+	if !s.apiPerson(w, r) {
+		return
+	}
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
@@ -931,11 +908,28 @@ const (
 // under any other domain is refused with a 409, never overwritten: this door
 // can hand an account keys only to hostnames that were already hers.
 //
-// Gated by apiAccountApp DIRECTLY, not the instance gate: enabling is
-// policy, a human act — an app token meets cliUser's 401 here, exactly as it
-// does at the token mint. Budgeted on the address-keyed write limiter for
-// the same reason.
+// Gated by apiPerson and then apiAccountApp DIRECTLY, not the instance gate:
+// enabling is policy, a human act — a service credential meets the 401 here
+// that it meets at the token mint, and for the same reason. The manifest
+// this door writes is standing policy about what may ever be BROUGHT INTO
+// existence for the app; a credential the app itself holds must not be able
+// to rewrite the bounds it runs inside. Budgeted on the address-keyed write
+// limiter for the same reason.
+//
+// The role table DOES list this door under `instance` (spec §5, and
+// TestInstanceRoleMatchesTodaysAppTokenReach pins it), so the role gate
+// passes an app token through to here. That is not a contradiction: role is
+// the outer wall and person-only is the inner one, and this handler is the
+// only place the inner one can be stated, because it is a fact about the
+// SUBJECT of the door rather than about the caller's role. Before service
+// principals it was a side effect of resolving through cliUser; making the
+// resolution principal-aware turned it into something that has to be said
+// out loud. Pinned by TestAPIInstanceEnableRefusals and
+// TestEnableStaysAHumanAct.
 func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request) {
+	if !s.apiPerson(w, r) {
+		return
+	}
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
