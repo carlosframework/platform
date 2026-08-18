@@ -1307,6 +1307,34 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 		log.Fatalf("route: %s: Platform+Canary route — the domains reconciler rebuilds this row from values it derives itself, "+
 			"and a hibernation flip here is reverted on the next reconcile pass. This verb does not own this row", rt.Host)
 	}
+	if rt.IsSidecar() && rt.Provisioned {
+		// Task 11 item 5 (carried from Task 9's review), the same lesson
+		// this verb has already paid for on the Channel and Environment
+		// axes (recordOwnedRow) — one column later. Unlike an ORDINARY
+		// provisioned instance route, where Hibernate is the instance
+		// record's OPTIONAL, tri-state column (absent means this verb is
+		// still free to set it — internal/provision/reconcile.go's
+		// convergeSidecar-adjacent instance path), a sidecar row's
+		// Hibernate is unconditional: convergeSidecar
+		// (internal/provision/sidecar_reconcile.go) re-stamps it from
+		// SidecarManifest.HibernateOrDefault EVERY pass, with no "the
+		// record is silent, this column is free" escape. A flip here lands
+		// and is reverted within seconds of the next serial bump, with
+		// nothing said anywhere.
+		//
+		// Defence in depth, not the only door: every genuine sidecar host
+		// is minted under provision.SidecarSuffix, so suffixRail already
+		// refuses this axis (and every other) before this function is ever
+		// reached in practice. This check is what fires for a row that
+		// reaches this far anyway — a Kind=="sidecar" row outside the
+		// reserved suffix, which suffixRail's host-string check alone
+		// cannot see — and it is what gives an operator who does meet it
+		// the actual reason, not just "reserved suffix".
+		log.Fatalf("route: %s: provisioned sidecar row — its hibernation is owned by the app's sidecars manifest at\n%s, "+
+			"which the sidecar reconcile pass converges onto this row on every pass; a flip here is reverted within\n"+
+			"seconds of the next serial bump. This verb does not own this column",
+			rt.Host, provision.SidecarManifestKey(release.RouteAccount(rt), rt.App))
+	}
 	if on {
 		store, pub := deploymentReadSeam()
 		daemon, note, proven := routeDaemonCheck(context.Background(), store, pub, release.RouteAccount(rt), rt)
