@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 // Rate limits. Deliberately generous for humans and tight for scripts: the
@@ -199,7 +200,73 @@ func newCLILimits() *cliLimits {
 	}
 }
 
+// cliRouteKey is the context key cliRoute stashes the resolved principal
+// under. Unexported, and of an unexported type, so nothing outside this
+// package can forge one onto a request.
+type cliRouteKey struct{}
+
+// principalFrom reads the principal cliRoute resolved. ok is false only for a
+// request that did not come through cliRoute — which, for anything under
+// /api/cli/, TestEveryCLIDoorNamesItsRoles says cannot happen.
+func principalFrom(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(cliRouteKey{}).(Principal)
+	return p, ok
+}
+
+// cliRoute registers one CLI API door and is the ONLY way to register one.
+// It resolves the bearer once, applies the role gate, and passes the
+// principal down on the request context so the handler's own resolver does
+// not repeat the lookup.
+//
+// THE ROLE GATE RUNS BEFORE THE HANDLER, AND THEREFORE BEFORE THE SCOPE
+// CHECK — spec §3b. A role refusal reads neither the account segment nor the
+// database: it is a constant function of the door and the caller's own role,
+// identical whether the named account exists, belongs to someone else, or
+// belongs to the caller. There is nothing in it to leak. Checking scope first
+// would instead make the pair of answers a membership oracle — 404 for an
+// account you do not hold, 403 for one you do. Role-first is also the only
+// order that can be enforced structurally, out here, rather than asked of
+// every handler.
+//
+// A PERSON never meets the gate. Their authority is their membership set,
+// evaluated per request by the handler, and no role name resolves to it.
+//
+// allow is never optional and the zero Set permits nothing — not even admin —
+// so a door added without naming its roles is unreachable by every service
+// principal rather than open to all of them.
+func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc) {
+	if s.cliRoles == nil {
+		s.cliRoles = map[string]svcrole.Set{}
+	}
+	s.cliRoles[pattern] = allow
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.store.CLIPrincipal(bearer(r), time.Now())
+		if !ok {
+			// The same 401, with the same body, cliUser has always given:
+			// an expired token, a revoked one and a fabricated one are not
+			// distinguishable from outside.
+			s.cliNotSignedIn(w)
+			return
+		}
+		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
+			jsonError(w, http.StatusForbidden, fmt.Sprintf(
+				"this credential holds role %q; this door needs one of %v", p.Role, allow.Roles()))
+			return
+		}
+		h(w, r.WithContext(context.WithValue(r.Context(), cliRouteKey{}, p)))
+	})
+}
+
 // registerCLIRoutes wires the CLI-identity surface. Called from NewServer.
+//
+// The /auth/cli/ family and GET /settings below stay on plain
+// mux.HandleFunc, deliberately: they are the OTHER half of default-deny.
+// Every one of them that reads a bearer at all gates on cliUser, which
+// answers only for a person, so a service credential meets there exactly the
+// 401 a fabricated token meets. Pinned by TestAuthCLIFamilyResolvesOnlyPersons.
+//
+// Every /api/cli/ door goes through cliRoute and names its roles. Pinned by
+// TestEveryCLIDoorNamesItsRoles.
 func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /auth/cli/start", s.handleCLIStart)
 	s.mux.HandleFunc("POST /auth/cli/poll", s.handleCLIPoll)
@@ -216,50 +283,50 @@ func (s *Server) registerCLIRoutes() {
 	// The CLI's read-only API (apicli.go) — deliberately a different prefix
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
-	s.mux.HandleFunc("GET /api/cli/apps", s.handleAPIApps)
+	s.cliRoute("GET /api/cli/apps", svcrole.Allow(svcrole.Publish, svcrole.Instance, svcrole.Operate), s.handleAPIApps)
 	// The literal `new` mirrors the browser door (/a/{sqid}/apps/new); no
 	// bare POST .../{app} route exists to collide with, and the mux prefers
 	// the literal if one ever does.
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/new", s.handleAPICreateApp)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/channels", s.handleAPIChannels)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
+	s.cliRoute("POST /api/cli/apps/{account}/new", svcrole.Allow(svcrole.Publish), s.handleAPICreateApp)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/channels", svcrole.Allow(svcrole.Publish), s.handleAPIChannels)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/promote", svcrole.Allow(svcrole.Publish), s.handleAPIPromote)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/rollback", svcrole.Allow(svcrole.Publish), s.handleAPIRollback)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/releases", svcrole.Allow(svcrole.Publish), s.handleAPIShip)
 	// `carlos restart` (issue #113): a member's "cycle this app's processes"
 	// with no version and no config to push — the same write-door class as
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restart", s.handleAPIRestart)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
 	// `carlos releases retention` (issue #136): a member's ambient-prune
 	// policy — read, set, clear, preview. Same identity gates as every
 	// door here; the safety list in release.PruneEligible is what keeps a
 	// policy from ever deleting anything promoted, tagged, or recent.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/retention", s.handleAPIRetentionGet)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/retention", s.handleAPIRetentionSet)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/retention", svcrole.Allow(svcrole.Publish), s.handleAPIRetentionGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/retention", svcrole.Allow(svcrole.Publish), s.handleAPIRetentionSet)
 	// The version-target, tags and releases-list API (apiversion.go,
 	// release versioning spec 2026-08-08). GET .../releases coexists with
 	// the POST above on the SAME path — a distinct method route, not a
 	// collision — for `carlos releases` to read what `carlos ship` writes.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/version-target", s.handleAPIVersionTargetGet)
-	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/version-target", s.handleAPIVersionTargetSet)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/tags", s.handleAPITagsList)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/tags/{version}", s.handleAPITagGet)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/releases", s.handleAPIReleasesList)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/version-target", svcrole.Allow(svcrole.Publish), s.handleAPIVersionTargetGet)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/version-target", svcrole.Allow(svcrole.Publish), s.handleAPIVersionTargetSet)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/tags", svcrole.Allow(svcrole.Publish), s.handleAPITagsList)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/tags/{version}", svcrole.Allow(svcrole.Publish), s.handleAPITagGet)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/releases", svcrole.Allow(svcrole.Publish), s.handleAPIReleasesList)
 	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
 	// door and restore through the trashed-apps one, so each verb answers
 	// only for an app in the state it can act on — and both give a stranger
 	// the same 404.
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/delete", s.handleAPITrashApp)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restore", s.handleAPIRestoreApp)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/delete", svcrole.Allow(svcrole.Publish), s.handleAPITrashApp)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/restore", svcrole.Allow(svcrole.Publish), s.handleAPIRestoreApp)
 	// The ledger API (apiledger.go) — the only write path to ledgers/ from
 	// outside a box. The literal `publish` segment is kept adjacent to the
 	// {ledger} wildcards for readability; the mux prefers it regardless of
 	// registration order.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers", s.handleAPILedgerList)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/publish", s.handleAPILedgerPublish)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head", s.handleAPILedgerHead)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", s.handleAPILedgerAppend)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", s.handleAPILedgerBlob)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/ledgers", svcrole.Allow(svcrole.Admin), s.handleAPILedgerList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/ledgers/publish", svcrole.Allow(svcrole.Admin), s.handleAPILedgerPublish)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head", svcrole.Allow(svcrole.Admin), s.handleAPILedgerHead)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", svcrole.Allow(svcrole.Admin), s.handleAPILedgerAppend)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", svcrole.Allow(svcrole.Admin), s.handleAPILedgerBlob)
 	// The instance provisioning API (apiinstances.go) — the only door onto
 	// instances/ and domains/ from outside a box, and the only family an
 	// APP's own token may speak to. `instance-token` is a literal segment beside the
@@ -270,54 +337,81 @@ func (s *Server) registerCLIRoutes() {
 	// `instances-manifest` is the member-facing half of `carlos instances
 	// enable` (issue #66): a literal sibling of instances/, never under it,
 	// so a host named "instances-manifest" could still never reach it.
-	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/instances-manifest", s.handleAPIInstanceEnable)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceList)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceEnable)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceList)
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/logs", s.handleAPILogs)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceCreate)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceGet)
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
 	// record — its addr set and its probe — that change while the instance
 	// keeps serving. Same {host} wildcard, same gate, same byte-identical
 	// 404 as its GET and DELETE siblings.
-	s.mux.HandleFunc("PATCH /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceUpdate)
-	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instance-token", s.handleAPIInstanceToken)
+	s.cliRoute("PATCH /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceUpdate)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
+	// The zero Set, deliberately: a credential may never mint a credential,
+	// including itself. This is the escalation cut (spec §3). It takes no
+	// authority away — handleAPIInstanceToken gates on apiAccountApp, which
+	// has never been able to see a non-person at all — it moves the refusal
+	// out to the wrapper, where it is structural, and changes the ANSWER a
+	// credential gets here from 401 to 403. Pinned by
+	// TestNoRoleReachesAMintOrFleetDoor and TestAdminIsRefusedAtAClosedDoor.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instance-token", svcrole.Set{}, s.handleAPIInstanceToken)
 	// The extra-hostname API (apidomains.go, issue #151) — the only door onto
 	// domains/ from outside a box, sharing the instance family's gate exactly
 	// (instanceGate), so titogo's router attaches its customers' hostnames
 	// with the CARLOS_INSTANCE_TOKEN it already holds.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/domains", s.handleAPIDomainList)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/domains", s.handleAPIDomainAttach)
-	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/domains/{host}", s.handleAPIDomainDetach)
+	//
+	// Domains carries `Instance` for COMPATIBILITY, not because it belongs
+	// there: that router re-attaches every hostname on every reload pass with
+	// its CARLOS_INSTANCE_TOKEN, which is a kind='app' row and so holds role
+	// instance. Dropping it here 403s that router on the next console deploy.
+	// Same for logs, above. Pinned by
+	// TestInstanceRoleMatchesTodaysAppTokenReach; spec §5.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
 	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
 	// through the same gate as ship/promote, so deploy access no longer
 	// means bucket credentials (issue #43). Secrets arrive already sealed;
 	// the console relays an opaque envelope and holds no key to open it.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
-	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/config", svcrole.Allow(svcrole.Operate), s.handleAPIConfigGet)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/config", svcrole.Allow(svcrole.Operate), s.handleAPIConfigPut)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/config/sync", svcrole.Allow(svcrole.Operate), s.handleAPIConfigSync)
 	// The routes read (apiroutes.go, issue #64) — the member-only door onto
 	// this box's registry rows for one app, so a route's environment
-	// binding can be read back without a box shell. Deliberately NOT
-	// instanceGate: see that file's package comment for why an app token
-	// must not reach it.
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/routes", s.handleAPIRoutes)
+	// binding can be read back without a box shell.
+	//
+	// The ZERO Set, and the reasoning is that file's own: "An app token is
+	// a machine credential minted for one instance to register itself; this
+	// answer describes every route of the app, with upstream addresses,
+	// owning units and environment bindings, which is an operator's view
+	// rather than a workload's." A service credential is the same kind of
+	// caller an app token is, so the door that refuses one refuses all of
+	// them. It joins policyDoors for that reason — person-only by intent,
+	// not merely by bookkeeping.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/routes", svcrole.Set{}, s.handleAPIRoutes)
 	// The customer fleets API (fleets.go) — account-owned remote-box groups
 	// and where an app's routes/instances place onto them. `new` is a
 	// literal beside the {fleet} wildcard for the same reason apps/new is:
 	// the mux prefers a literal regardless of registration order, so there
 	// is no ambiguity with a fleet that happened to be named "new".
-	s.mux.HandleFunc("POST /api/cli/fleets/{account}/new", s.handleAPIFleetNew)
-	s.mux.HandleFunc("GET /api/cli/fleets/{account}", s.handleAPIFleetList)
-	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes", s.handleAPIFleetAddBox)
-	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", s.handleAPIFleetRotateBox)
-	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", s.handleAPIFleetDetachBox)
-	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", s.handleAPIFleetTagBox)
+	//
+	// Every one of them is the zero Set, deliberately: enrolling a box into a
+	// fleet, and rotating or detaching one, hands out a MACHINE's credentials
+	// and changes where a whole account's apps can be placed. That is a human
+	// act, and no service role reaches it — the same escalation cut as the
+	// mint door above. Pinned by TestNoRoleReachesAMintOrFleetDoor.
+	s.cliRoute("POST /api/cli/fleets/{account}/new", svcrole.Set{}, s.handleAPIFleetNew)
+	s.cliRoute("GET /api/cli/fleets/{account}", svcrole.Set{}, s.handleAPIFleetList)
+	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes", svcrole.Set{}, s.handleAPIFleetAddBox)
+	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", svcrole.Set{}, s.handleAPIFleetRotateBox)
+	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", svcrole.Set{}, s.handleAPIFleetDetachBox)
+	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", svcrole.Set{}, s.handleAPIFleetTagBox)
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/place", s.handleAPIPlace)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/place", svcrole.Allow(svcrole.Admin), s.handleAPIPlace)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,
@@ -328,11 +422,11 @@ func (s *Server) registerCLIRoutes() {
 	// and finish are MEMBER verbs (spec §8) — they cycle a credential inside an
 	// estate a grant already paid for. All three are literal segments under
 	// .../store, never {wildcards}, so no app or host name can reach them.
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store", s.handleAPIStoreCreate)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/store", s.handleAPIStoreGet)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/grant", s.handleAPIStoreGrant)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/rotate", s.handleAPIStoreRotate)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/rotate/finish", s.handleAPIStoreRotateFinish)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store", svcrole.Allow(svcrole.Admin), s.handleAPIStoreCreate)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/store", svcrole.Allow(svcrole.Admin), s.handleAPIStoreGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/grant", svcrole.Allow(svcrole.Admin), s.handleAPIStoreGrant)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIStoreRotate)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/rotate/finish", svcrole.Allow(svcrole.Admin), s.handleAPIStoreRotateFinish)
 }
 
 // clientIP is who the rate limiter counts against.
@@ -443,13 +537,24 @@ func bearer(r *http.Request) string {
 	return strings.TrimSpace(h[7:])
 }
 
-// cliUser authenticates a CLI request. Every failure is the same 401 with the
-// same body: an expired token, a revoked one and a fabricated one are not
-// distinguishable from outside.
+// cliNotSignedIn is the ONE 401 the CLI surface gives, written once so the
+// two authenticators cannot drift. cliUser answers it for a person's door and
+// cliRoute for an API door, and the bodies must be byte-identical: a
+// differently-phrased 401 over here would make "this bearer is a service
+// credential at a person's door" distinguishable from "this bearer does not
+// exist", which is the whole property the person-only doors hold.
+// Pinned by TestCLIRouteUnauthorizedMatchesCLIUser.
+func (s *Server) cliNotSignedIn(w http.ResponseWriter) {
+	jsonError(w, http.StatusUnauthorized, "not signed in — run: carlos auth login -console "+s.cfg.Origin)
+}
+
+// cliUser authenticates a CLI request AS A PERSON. Every failure is the same
+// 401 with the same body: an expired token, a revoked one, a fabricated one
+// and a service credential are not distinguishable from outside.
 func (s *Server) cliUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	addr, ok := s.store.CLITokenAddress(bearer(r), time.Now())
 	if !ok {
-		jsonError(w, http.StatusUnauthorized, "not signed in — run: carlos auth login -console "+s.cfg.Origin)
+		s.cliNotSignedIn(w)
 		return "", false
 	}
 	return addr, true

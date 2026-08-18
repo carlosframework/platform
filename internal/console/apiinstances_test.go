@@ -225,19 +225,28 @@ func TestAPIInstanceAppTokenContainment(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Promote: an app token is unknown to CLITokenAddress, so it meets the
-	// same 401 a fabricated token does — never a 403 or a 404 that would
-	// tell it the door exists for someone.
+	// Promote: the containment is unchanged, the ANSWER moved from 401 to
+	// 403 when the role gate landed (service-principals spec §3b, §8). An
+	// app token is a service principal holding role `instance`, and promote
+	// names `publish` — so cliRoute refuses it out at the wrapper, before
+	// the handler and before the account segment is read. 403 discloses
+	// nothing the holder does not already know: its own role, and the roles
+	// this door wants. It is the same constant answer for every account
+	// segment, which is what keeps it from being a membership oracle
+	// (TestRoleRefusalIsConstantAcrossAccounts).
 	if status, _, out := rawReq(t, http.MethodPost,
 		fx.ts.URL+"/api/cli/apps/bab/titogo/promote", appTok,
-		`{"version":"1.0.0","channel":"canary/a"}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token on promote = %d %s, want 401", status, out)
+		`{"version":"1.0.0","channel":"canary/a"}`); status != http.StatusForbidden {
+		t.Fatalf("app token on promote = %d %s, want 403", status, out)
 	}
-	// Minting is a human act: the mint door is apiAccountApp's, and
-	// apiAccountApp can never see an app token at all.
+	// Minting is a human act: the mint door is registered with the zero
+	// Set, so no role reaches it and admin is no escape hatch either
+	// (TestNoRoleReachesAMintOrFleetDoor). Behind it, apiAccountApp still
+	// cannot see an app token at all — the gate is the outer of two walls,
+	// not a replacement for the inner one.
 	if status, _, out := rawReq(t, http.MethodPost,
-		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token minting a token = %d %s, want 401", status, out)
+		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusForbidden {
+		t.Fatalf("app token minting a token = %d %s, want 403", status, out)
 	}
 	// Its own app's verbs work.
 	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), appTok,

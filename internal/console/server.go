@@ -35,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/usage"
 )
 
@@ -530,6 +531,15 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// cliRoles is pattern -> allowed roles, recorded by cliRoute as it
+	// registers each /api/cli/ door (authcli.go). Written once, during
+	// registerCLIRoutes, before the server serves anything, and only read
+	// afterwards. It exists for two readers: the coverage tests, which
+	// assert that every door names its roles and that the closed ones stay
+	// closed, and the services API, which hands an operator the door list
+	// for the role they just granted so they can see what they gave away
+	// without reading a spec.
+	cliRoles map[string]svcrole.Set
 	// redirects is cfg.RedirectHosts, normalized (lowercase, no port) into a
 	// lookup set — ServeHTTP checks it before the mux sees the request.
 	redirects map[string]bool
