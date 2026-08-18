@@ -284,6 +284,27 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("PATCH /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceUpdate)
 	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instance-token", s.handleAPIInstanceToken)
+	// The sidecar API (apisidecars.go) — the only door onto sidecars/ from
+	// outside a box, sharing the instance family's gate exactly
+	// (instanceGate), so an app process provisions a sidecar per enrolled
+	// member with the CARLOS_INSTANCE_TOKEN it already holds.
+	//
+	// `sidecars-manifest` is the member-facing half of `carlos sidecars
+	// enable`: a literal sibling of sidecars/, never under it, so a sidecar
+	// named "sidecars-manifest" could still never reach it — and it is
+	// gated by apiAccountApp directly, because enabling is a human act.
+	// `wake` is a literal segment UNDER {name}; the mux prefers a literal
+	// regardless of registration order, and provision.ValidSidecarName is
+	// one DNS label, so no sidecar name can ever be "wake"'s path either.
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/sidecars-manifest", s.handleAPISidecarEnable)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/sidecars", s.handleAPISidecarList)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/sidecars", s.handleAPISidecarCreate)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/sidecars/{name}", s.handleAPISidecarGet)
+	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/sidecars/{name}", s.handleAPISidecarDelete)
+	// No PATCH: a sidecar has no upstream set to repoint, which is the one
+	// thing an instance record's update verb exists for. The family is
+	// create-only plus delete.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake", s.handleAPISidecarWake)
 	// The extra-hostname API (apidomains.go, issue #151) — the only door onto
 	// domains/ from outside a box, sharing the instance family's gate exactly
 	// (instanceGate), so titogo's router attaches its customers' hostnames
