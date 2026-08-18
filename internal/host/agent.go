@@ -1549,11 +1549,16 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	// CARLOS_INBOUND is the same apps-domain-style inert gate as
 	// CARLOS_REGION/CARLOS_POOLS above: unset (or "any") is today's
 	// behaviour exactly, a legal "no constraint" state, never a "feature not
-	// configured" one. Read verbatim, not trimmed against a closed
-	// vocabulary here — provision.Reconcile/ReconcileSidecars are what
-	// compare it against InboundNone, so this stays a pure passthrough like
-	// Region above it.
-	inbound := strings.TrimSpace(getenv("CARLOS_INBOUND"))
+	// configured" one. Unlike Region above it, this IS folded and validated
+	// here (provision.NormalizeInbound) rather than left a pure passthrough:
+	// review fix, Task 10 finding — an un-folded "None"/"NONE" or a typo'd
+	// value compared exact-equal against InboundNone false, so a box meant
+	// to be no-inbound would silently mint routed instances it cannot serve.
+	// NormalizeInbound folds case/whitespace and maps any unrecognised value
+	// to the restrictive reading (with its own log line), so
+	// provision.Reconcile/ReconcileSidecars downstream see only the closed
+	// vocabulary and their exact-equality comparisons stay correct.
+	inbound := provision.NormalizeInbound(getenv("CARLOS_INBOUND"))
 	return provision.ReconcileConfig{
 		Region:  region,
 		Pools:   pools,

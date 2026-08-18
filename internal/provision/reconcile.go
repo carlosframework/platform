@@ -48,6 +48,11 @@ type ReconcileConfig struct {
 	// "no-inbound" placement request against this box) AND by Reconcile's
 	// mint gate below (refuses ALL routed instance minting outright — an
 	// ordinary instance record carries no placement vocabulary to match).
+	//
+	// Callers building this from a raw env reading MUST pass it through
+	// NormalizeInbound first (host/agent.go's provisionTickConfig does) —
+	// both gates below compare this field with exact string equality
+	// against InboundNone, so an un-folded value would defeat them silently.
 	Inbound string
 	// DryRun reports what the pass would do and writes nothing — not to the
 	// registry, not anywhere. The backfill mitigation (design §4.3): a
@@ -66,6 +71,40 @@ const (
 	InboundAny  = "any"
 	InboundNone = "none"
 )
+
+// NormalizeInbound folds a raw CARLOS_INBOUND reading (whitespace and case)
+// and maps it onto the closed vocabulary above. Review fix (Task 10
+// finding): the box-side comparisons this feeds are exact string equality
+// against InboundNone, so an un-folded "None"/"NONE"/"off" fell through as
+// if the variable were unset — a box meant to be no-inbound would silently
+// get handed traffic it structurally cannot serve, the same silent outage
+// this task exists to prevent, just triggered from the other direction.
+//
+// An UNRECOGNISED value (anything other than "", "any" or "none" once
+// folded) is treated as InboundNone — restrictive, not inert — and logged
+// loudly, naming the offending value. The only way to produce an
+// unrecognised value is to have typed one: CARLOS_INBOUND is never set by
+// anything but an operator's own hand, and an operator only sets this
+// variable at all when they mean to restrict. So the restrictive reading
+// matches intent in the overwhelmingly likely case, and it is this repo's
+// house style for an unparseable declaration already (a provision manifest
+// with schema > 1 is refused outright, never guessed at). The failure mode
+// of guessing wrong here is loud and bounded — new mints are refused with a
+// log line naming host and reason, nothing already running is evacuated —
+// where the opposite default's failure mode is a box quietly accepting
+// traffic it cannot serve.
+func NormalizeInbound(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", InboundAny, InboundNone:
+		return v
+	default:
+		log.Printf("provision: CARLOS_INBOUND=%q is not a recognised value (want \"\", %q or %q); "+
+			"treating this box as CARLOS_INBOUND=%s (no-inbound, restrictive) rather than guessing it means unrestricted",
+			raw, InboundAny, InboundNone, InboundNone)
+		return InboundNone
+	}
+}
 
 // acctApp identifies one app within one account — the unit both the record
 // scan and the manifest/seed cache below key on, since app names are unique

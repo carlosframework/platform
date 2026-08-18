@@ -805,6 +805,20 @@ func TestProvisionTickConfigReadsInbound(t *testing.T) {
 	if got.Inbound != "" {
 		t.Fatal("an unset CARLOS_INBOUND must be an inert default — today's behaviour exactly")
 	}
+
+	// Review fix (Task 10 finding): provisionTickConfig must fold case and
+	// whitespace, and must read an unrecognised value as restrictive rather
+	// than letting it silently fall through as "any". These pin the actual
+	// production reading path (getenv -> provision.NormalizeInbound), not
+	// just the pure function in the provision package.
+	got = provisionTickConfig(env(map[string]string{"CARLOS_INBOUND": "  NONE  "}))
+	if got.Inbound != "none" {
+		t.Errorf("Inbound = %q, want none (case/whitespace folded)", got.Inbound)
+	}
+	got = provisionTickConfig(env(map[string]string{"CARLOS_INBOUND": "off"}))
+	if got.Inbound != "none" {
+		t.Errorf("Inbound = %q, want none (unrecognised value reads restrictive)", got.Inbound)
+	}
 }
 
 func TestBootstrapIdempotent(t *testing.T) {
