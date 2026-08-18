@@ -842,7 +842,7 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 //
 // That 401 is the INNER of two walls, and it is the one nothing can reach:
 // the outer is cliRoute, where this door's zero Set refuses every role,
-// admin included (TestNoRoleReachesAMintOrFleetDoor,
+// admin included (TestNoRoleReachesAMintFleetOrPolicyDoor,
 // TestAdminIsRefusedAtAClosedDoor). Both are kept, because the inner one
 // used to be a side effect of resolving through cliUser and would otherwise
 // have vanished the day that resolution became principal-aware.

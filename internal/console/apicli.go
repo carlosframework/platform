@@ -132,10 +132,16 @@ func (s *Server) serviceBinding(p Principal) (*Account, bool) {
 	return acct, true
 }
 
-// apiPrincipalAccount is the account half of apiAccountAppBy, in its typed
-// form: the principal cliRoute already resolved, and the account the
-// {account} segment names for THAT principal. Callers that need only the
-// audit actor use apiAccount below.
+// apiPrincipalAccount is the account half of apiAccountAppBy: the principal
+// cliRoute already resolved, and the account the {account} segment names for
+// THAT principal.
+//
+// It is the SHARED BODY, not a convenience for some future constituency.
+// Three callers today: apiAccountAppBy and handleAPICreateApp, which both
+// need the typed principal to check an app binding, and apiAccount, which
+// renders the audit actor for everyone else. Spec §4's principalKey moves
+// the rate limiters onto it in a later task; that is a consequence of this
+// shape, not the reason for it.
 //
 // A SERVICE's scope is a BINDING, not a membership set, so the segment is
 // matched as a sqid ONLY. It holds no memberships, so there is no set within
@@ -177,16 +183,25 @@ func (s *Server) apiPrincipalAccount(w http.ResponseWriter, r *http.Request) (Pr
 	}
 	seg := r.PathValue("account")
 
-	if p.Kind == PrincipalService {
+	// Dispatched as a closed switch rather than an if/else, so a kind added
+	// later fails shut. An `else` here would send any third kind down the
+	// person path, where it would read as a member with an empty address —
+	// the one shape of bug this package's whole thesis is against.
+	var addr string
+	switch p.Kind {
+	case PrincipalService:
 		acct, ok := s.serviceBinding(p)
 		if !ok || seg != acct.Sqid {
 			http.NotFound(w, r)
 			return Principal{}, nil, false
 		}
 		return p, acct, true
+	case PrincipalUser:
+		addr = p.Address
+	default:
+		http.NotFound(w, r)
+		return Principal{}, nil, false
 	}
-
-	addr := p.Address
 	accts, err := s.store.AccountsFor(addr)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "could not load accounts")
@@ -262,6 +277,17 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 // person-only semantics are stated where the handler is, not only where it
 // is registered.
 //
+// TWO DOORS AND NOT EIGHT, deliberately. The six fleets/* doors are just as
+// person-only and just as closed, and they do NOT call this: adding a second
+// wall to a door no request can reach is ceremony, and ceremony is what gets
+// pattern-matched into the next handler that should not have it. They rely
+// on the registration plus the end-to-end pin
+// (TestEveryClosedDoorRefusesAServiceCredential). These two get the extra
+// line because their handler semantics are person-only in a way a reader
+// editing them must not miss — one mints a credential, the other rewrites
+// the bounds an app runs inside. Recorded as a choice, not left as an
+// asymmetry to be read as an oversight.
+//
 // It reads the principal cliRoute already resolved, so it costs no second
 // lookup. Pinned directly by TestApiPersonIsTheInnerWall, because the closed
 // registrations mean no request can ever deliver a service principal to it
@@ -299,10 +325,25 @@ func (s *Server) apiPerson(w http.ResponseWriter, r *http.Request) bool {
 // invalid place must not be a weaker gate than `carlos apps place` run
 // straight after create — this is what keeps the two equal.
 func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
-	addr, acct, ok := s.apiAccount(w, r)
+	p, acct, ok := s.apiPrincipalAccount(w, r)
 	if !ok {
 		return
 	}
+	// An app-scoped credential's subject is its app. Claiming a NEW one is
+	// ACCOUNT authority it was deliberately not given — name-squatting
+	// inside the account, quota and billing surface, and a row the operator
+	// never authorised. This door has no {app} segment, so apiAccountAppBy's
+	// binding check never runs for it and the guard has to be here.
+	//
+	// The byte-identical 404, not a 403: this is a scope refusal like every
+	// other binding mismatch, not a role refusal. The door is Allow(publish)
+	// and stays that way — it is designed for an ACCOUNT-scoped hub (amadan
+	// Pages), which is exactly the credential it still serves.
+	if p.Kind == PrincipalService && p.App != "" {
+		http.NotFound(w, r)
+		return
+	}
+	addr := auditActor(p, acct)
 	// Keyed on the ADDRESS, like every write budget here: a token-keyed
 	// counter is one the holder of several tokens resets at will.
 	if !s.cli.create.allow(addr, time.Now()) {
@@ -404,8 +445,12 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// A closed switch, for apiPrincipalAccount's reason: a kind added later
+	// must not fall through to AccountsFor and enumerate a person's whole
+	// membership set on behalf of something nobody has classified yet.
 	var accts []Account
-	if p.Kind == PrincipalService {
+	switch p.Kind {
+	case PrincipalService:
 		// A binding this console cannot honour enumerates NOTHING. It is not
 		// an error — the credential's scope is simply empty — and above all
 		// it is not a fall-through to every account, which is the failure
@@ -413,7 +458,7 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 		if acct, ok := s.serviceBinding(p); ok {
 			accts = []Account{*acct}
 		}
-	} else {
+	case PrincipalUser:
 		var err error
 		accts, err = s.store.AccountsFor(p.Address)
 		if err != nil {
@@ -421,6 +466,9 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "could not load accounts")
 			return
 		}
+	default:
+		http.NotFound(w, r)
+		return
 	}
 	out := make([]map[string]any, 0, len(accts))
 	for _, a := range accts {

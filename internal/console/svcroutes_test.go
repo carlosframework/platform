@@ -30,14 +30,28 @@ import (
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
-// mintDoors and fleetDoors are the two families no role may ever reach.
-// Listed as substrings of the registered pattern, because that is the shape
-// the table is keyed on. /api/cli/services/ has no doors yet — the services
-// API is a later task — so that entry is a standing guard rather than a live
-// assertion: the day those doors appear, they appear closed or this fails.
+// mintDoors, fleetDoors and policyDoors are the three families no role may
+// ever reach. Listed as substrings of the registered pattern, because that is
+// the shape the table is keyed on. /api/cli/services/ has no doors yet — the
+// services API is a later task — so that entry is a standing guard rather
+// than a live assertion: the day those doors appear, they appear closed or
+// this fails.
+//
+// These lists are the INTENT-level pin, and they exist because closedDoors
+// below is only bookkeeping. closedDoors says "these eight are registered
+// with the zero Set"; a commit that reopened a door and edited that list in
+// the same breath would stay green. These say WHICH DOORS MAY NEVER OPEN,
+// whatever the registration currently says, so reopening one takes an edit
+// that has to argue with the words next to it.
+//
+// policyDoors is instances-manifest: enabling writes the manifest that bounds
+// which domain, pool, regions and channel an app may ever be brought up on.
+// A credential the app itself holds must not rewrite the bounds it runs
+// inside, which is a fact about the door's subject and not about any role.
 var (
-	mintDoors  = []string{"/instance-token", "/api/cli/services/"}
-	fleetDoors = []string{"/api/cli/fleets/"}
+	mintDoors   = []string{"/instance-token", "/api/cli/services/"}
+	fleetDoors  = []string{"/api/cli/fleets/"}
+	policyDoors = []string{"/instances-manifest"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -110,19 +124,24 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 	}
 }
 
-// TestNoRoleReachesAMintOrFleetDoor is the escalation cut: a credential must
-// never be able to mint or rotate a credential — including itself — and must
-// never enrol a box.
-func TestNoRoleReachesAMintOrFleetDoor(t *testing.T) {
+// TestNoRoleReachesAMintFleetOrPolicyDoor is the escalation cut: a credential
+// must never be able to mint or rotate a credential — including itself —
+// must never enrol a box, and must never rewrite the policy that bounds what
+// its own app may be brought up as.
+func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 	s := newConsoleFixture(t).srv
+	var families []string
+	families = append(families, mintDoors...)
+	families = append(families, fleetDoors...)
+	families = append(families, policyDoors...)
 	for pattern, set := range s.cliRoles {
-		for _, closed := range append(append([]string{}, mintDoors...), fleetDoors...) {
+		for _, closed := range families {
 			if !strings.Contains(pattern, closed) {
 				continue
 			}
 			for _, r := range svcrole.All() {
 				if set.Permits(r) {
-					t.Errorf("%s is reachable by role %q; mint and fleet doors must be closed to every role", pattern, r)
+					t.Errorf("%s is reachable by role %q; mint, fleet and policy doors must be closed to every role", pattern, r)
 				}
 			}
 		}
@@ -521,6 +540,61 @@ func TestServiceRoleReachesTheDoorItNames(t *testing.T) {
 	}
 	if !strings.Contains(body, `"bundle"`) {
 		t.Errorf("config body = %s, want the door's own answer", body)
+	}
+}
+
+// TestEveryClosedDoorRefusesAServiceCredential walks the closedDoors list
+// itself and dials every pattern on it with a real service credential over
+// HTTP. Driven off the list rather than off a hand-written set of URLs, so a
+// ninth closed door added later is covered the moment it is registered — and
+// so the list cannot become a claim nobody checks.
+//
+// This is what turns closedDoors from bookkeeping into a property. On its own
+// the list only says "these are registered with the zero Set"; a door that
+// was reopened while the list was edited to match would still be green
+// against it. Here the answer comes from the running server.
+//
+// The credential holds ADMIN, the role most likely to slip through, and it is
+// account-scoped so no app binding can be doing the refusing instead of the
+// role gate. Every answer must be the closed-door 403, whose body is the same
+// bytes at every door (TestClosedDoorRefusalIsItsOwnMessage).
+func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tok := serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin)
+	seen := 0
+	for _, pattern := range closedDoors {
+		method, path, found := strings.Cut(pattern, " ")
+		if !found {
+			t.Fatalf("closedDoors entry %q is not \"METHOD /path\"", pattern)
+		}
+		// Fill the wildcards with things that EXIST where they can, so a 403
+		// is the role gate refusing and not a 404 arriving first. Order is
+		// role before scope, so this is belt and braces.
+		u := strings.NewReplacer(
+			"{account}", fx.sqid,
+			"{app}", "kass",
+			"{fleet}", "edge",
+			"{label}", "box1",
+		).Replace(path)
+		if strings.Contains(u, "{") {
+			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
+		}
+		body := ""
+		if method == http.MethodPost || method == http.MethodPut {
+			body = `{}`
+		}
+		status, _, out := rawReq(t, method, fx.ts.URL+u, tok, body)
+		if status != http.StatusForbidden {
+			t.Errorf("%s = %d %s, want the closed-door 403", pattern, status, out)
+		}
+		if !strings.Contains(out, "closed to service credentials") {
+			t.Errorf("%s body = %s, want the closed-door refusal", pattern, out)
+		}
+		seen++
+	}
+	if seen != len(closedDoors) || seen != 8 {
+		t.Errorf("walked %d closed doors, want all %d (and 8 today: instance-token, instances-manifest, six fleets)",
+			seen, len(closedDoors))
 	}
 }
 

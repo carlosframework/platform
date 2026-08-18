@@ -77,13 +77,20 @@ func apiApps(t *testing.T, fx *consoleFixture, bearer string) []string {
 	return pairs
 }
 
+// sameStrings compares two sets regardless of order. It sorts COPIES of both
+// sides: sorting only `want` happened to work while every caller fed it
+// apiApps's pre-sorted output, and would have quietly compared an unsorted
+// `got` the first time someone passed a raw list.
 func sameStrings(got, want []string) bool {
 	if len(got) != len(want) {
 		return false
 	}
-	sort.Strings(want)
-	for i := range got {
-		if got[i] != want[i] {
+	a := append([]string(nil), got...)
+	b := append([]string(nil), want...)
+	sort.Strings(a)
+	sort.Strings(b)
+	for i := range a {
+		if a[i] != b[i] {
 			return false
 		}
 	}
@@ -402,4 +409,62 @@ func TestServiceBindingDoesNotOutliveTheApp(t *testing.T) {
 	want := canonicalNotFound(t)
 	status, h, body := rawReq(t, http.MethodGet, u, tok, "")
 	assertNotFound(t, "bound app after it was trashed", want, status, h, body)
+}
+
+// TestAppScopedServiceCannotClaimANewApp is C29. The app-binding check lives
+// in apiAccountAppBy and fires on the {app} segment — and POST
+// /api/cli/apps/{account}/new has none, while being Allow(publish). Without
+// a guard at the door itself, a credential minted for ONE app and handed to
+// that app's CI could claim any other name in the account: squatting, quota
+// and billing surface, and a row the operator never authorised. Pre-branch
+// this was impossible, because no app token reached the door at all.
+//
+// The refusal is the byte-identical 404 every other binding mismatch gives —
+// it is a scope refusal, not a role refusal, and the door stays Allow(publish)
+// because an ACCOUNT-scoped credential is exactly what it is for.
+func TestAppScopedServiceCannotClaimANewApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "one", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	u := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/new"
+	want := canonicalNotFound(t)
+
+	appTok := serviceToken(t, fx.st, OpsAccountID, "just-one", "one", svcrole.Publish)
+	status, h, body := rawReq(t, http.MethodPost, u, appTok, `{"name":"two"}`)
+	assertNotFound(t, "app-scoped credential claiming a new app", want, status, h, body)
+
+	// And it really did not create anything.
+	apps, err := fx.st.AppsIn(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range apps {
+		if a == "two" {
+			t.Fatal("an app-scoped credential claimed a second app")
+		}
+	}
+	// A legacy app token never even reaches the guard: it holds role
+	// `instance` and this door needs `publish`, so role-before-scope refuses
+	// it out at cliRoute with the constant 403. Asserted here so the two
+	// walls are not confused for one — if the role table ever put `instance`
+	// on this door, THIS is the assertion that would move, and the guard
+	// above is what would then be doing the work.
+	legacy, err := fx.st.NewAppToken(OpsAccountID, "one", serviceMinter, "router", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := rawReq(t, http.MethodPost, u, legacy, `{"name":"three"}`); status != http.StatusForbidden {
+		t.Errorf("legacy app token claiming a new app = %d %s, want the role gate's 403", status, body)
+	}
+
+	// The ACCOUNT-scoped credential this door is designed for still works:
+	// the guard is a binding check, not a narrowing of the role.
+	hub := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	if status, _, body := rawReq(t, http.MethodPost, u, hub, `{"name":"four"}`); status != http.StatusOK {
+		t.Fatalf("account-scoped credential creating an app = %d %s, want 200", status, body)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "four"); err != nil || !has {
+		t.Fatalf("HasAppIn(four) = %v %v, want the hub's app claimed", has, err)
+	}
 }

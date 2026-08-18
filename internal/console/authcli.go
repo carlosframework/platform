@@ -339,8 +339,9 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", svcrole.Allow(svcrole.Admin), s.handleAPILedgerAppend)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", svcrole.Allow(svcrole.Admin), s.handleAPILedgerBlob)
 	// The instance provisioning API (apiinstances.go) — the only door onto
-	// instances/ and domains/ from outside a box, and the only family an
-	// APP's own token may speak to. `instance-token` is a literal segment beside the
+	// instances/ and domains/ from outside a box. It was once the only
+	// family a non-person could speak to; since the role gate landed that is
+	// a property of each door's Allow set, not of this block. `instance-token` is a literal segment beside the
 	// {host} wildcards; the mux prefers a literal regardless of
 	// registration order, and it deliberately sits under a DIFFERENT
 	// prefix from instances/{host} so a host can never be mistaken for the
@@ -378,7 +379,7 @@ func (s *Server) registerCLIRoutes() {
 	// has never been able to see a non-person at all — it moves the refusal
 	// out to the wrapper, where it is structural, and changes the ANSWER a
 	// credential gets here from 401 to 403. Pinned by
-	// TestNoRoleReachesAMintOrFleetDoor and TestAdminIsRefusedAtAClosedDoor.
+	// TestNoRoleReachesAMintFleetOrPolicyDoor and TestAdminIsRefusedAtAClosedDoor.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instance-token", svcrole.Set{}, s.handleAPIInstanceToken)
 	// The extra-hostname API (apidomains.go, issue #151) — the only door onto
 	// domains/ from outside a box, sharing the instance family's gate exactly
@@ -424,7 +425,7 @@ func (s *Server) registerCLIRoutes() {
 	// fleet, and rotating or detaching one, hands out a MACHINE's credentials
 	// and changes where a whole account's apps can be placed. That is a human
 	// act, and no service role reaches it — the same escalation cut as the
-	// mint door above. Pinned by TestNoRoleReachesAMintOrFleetDoor.
+	// mint door above. Pinned by TestNoRoleReachesAMintFleetOrPolicyDoor.
 	s.cliRoute("POST /api/cli/fleets/{account}/new", svcrole.Set{}, s.handleAPIFleetNew)
 	s.cliRoute("GET /api/cli/fleets/{account}", svcrole.Set{}, s.handleAPIFleetList)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes", svcrole.Set{}, s.handleAPIFleetAddBox)

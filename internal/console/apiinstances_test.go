@@ -241,9 +241,11 @@ func TestAPIInstanceAppTokenContainment(t *testing.T) {
 	}
 	// Minting is a human act: the mint door is registered with the zero
 	// Set, so no role reaches it and admin is no escape hatch either
-	// (TestNoRoleReachesAMintOrFleetDoor). Behind it, apiAccountApp still
-	// cannot see an app token at all — the gate is the outer of two walls,
-	// not a replacement for the inner one.
+	// (TestNoRoleReachesAMintFleetOrPolicyDoor). Behind it, apiPerson still
+	// refuses a non-person outright — the gate is the outer of two walls,
+	// not a replacement for the inner one. (apiAccountApp used to be that
+	// inner wall by accident, because it resolved through cliUser; since it
+	// became principal-aware the refusal is stated rather than inherited.)
 	if status, _, out := rawReq(t, http.MethodPost,
 		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusForbidden {
 		t.Fatalf("app token minting a token = %d %s, want 403", status, out)
