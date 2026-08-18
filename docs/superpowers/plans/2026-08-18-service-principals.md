@@ -1869,7 +1869,7 @@ it may:
   POST   /api/cli/apps/{account}/{app}/releases
   …
 
-deliver it:  carlos env set -app <app> -secret CARLOS_SERVICE_TOKEN=<secret>
+deliver it:  carlos secrets set -app <app> CARLOS_SERVICE_TOKEN=<secret>
 revoke it:   carlos services revoke -account bdm amadan-hub
 ```
 

@@ -882,7 +882,7 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 	// Shown exactly once: only the hash is stored, so there is no second
 	// copy to hand out and no way to recover this one. Delivery to the app
 	// is the config-env layer, like any other app secret —
-	// `carlos env set -app <app> -secret CARLOS_INSTANCE_TOKEN=...`.
+	// `carlos secrets set -app <app> CARLOS_INSTANCE_TOKEN=...`.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token": raw, "account": acct.Sqid, "app": app,
 	})

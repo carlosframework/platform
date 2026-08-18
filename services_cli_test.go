@@ -237,6 +237,33 @@ func TestAPISessionServiceDoorsSurfaceServerErrors(t *testing.T) {
 	}
 }
 
+// TestAPISessionServiceCreateUnreadableBodyTellsOperatorToRecover: a 201
+// whose body createService cannot parse still means the mint happened
+// server-side — the credential exists and its only plaintext copy was in
+// that unreadable body. Silence here would leave an operator not knowing a
+// credential now exists with a secret nobody can ever see; the error must
+// point at the recovery (review, minor).
+func TestAPISessionServiceCreateUnreadableBodyTellsOperatorToRecover(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte("not json"))
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	_, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "")
+	if err == nil {
+		t.Fatal("createService with an unreadable 201 body must error")
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "carlos services ls") {
+		t.Fatalf("error missing the recovery pointer to `carlos services ls`: %v", err)
+	}
+	if !strings.Contains(msg, "rotate") {
+		t.Fatalf("error missing the recovery pointer to rotate: %v", err)
+	}
+}
+
 // ---- RunServices-level: full verb, good args, real printing ---------------
 
 // fakeServicesConsole answers the four CLI endpoints RunServices reaches,
@@ -368,6 +395,12 @@ func TestServicesCreateAppScopedSaysSoNextToTheDoors(t *testing.T) {
 	if strings.Contains(out, "account-wide") {
 		t.Fatalf("stdout claims account-wide for an -app-scoped credential:\n%s", out)
 	}
+	// Review finding (minor 1): the deliver line itself should interpolate
+	// the real app rather than leave the generic "<app>" placeholder when
+	// it is already known — only the secret stays a placeholder.
+	if got := deliverLineFromOutput(t, out); !strings.Contains(got, "-app titogo") {
+		t.Fatalf("deliver line = %q, want it to name the real app (-app titogo)", got)
+	}
 }
 
 // TestServicesCreateRefusesABadNameBeforeCalling — a shape the server is
@@ -391,7 +424,13 @@ func TestServicesCreateRefusesABadNameBeforeCalling(t *testing.T) {
 	scratch := t.TempDir()
 
 	cmd := exec.Command(bin, "services", "create", "-role", "publish", "-account", "bab", "Bad Name")
-	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds)
+	// CARLOS_DEPLOYMENT_BUCKET/DIR masked explicitly too (review, minor):
+	// carlosTestEnv does not clear them on its own, and deploy_test.go's own
+	// subprocess helpers always pin both alongside CARLOS_CREDENTIALS for
+	// exactly this reason — not a live hazard here (nothing in this
+	// process's own env sets them), but this is the constraint where "not a
+	// hazard today" is not the bar.
+	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=")
 	cmd.Dir = scratch
 	out, err := cmd.CombinedOutput()
 	if err == nil {
@@ -448,6 +487,102 @@ func TestServicesRotateSaysWhatRotationIsNot(t *testing.T) {
 	if !strings.Contains(out, "revoke") {
 		t.Fatalf("stdout missing the pointer to revoke for a COMPROMISED credential:\n%s", out)
 	}
+	// Review finding (minor 2): the revoke hint must name the REAL account
+	// this session resolved, not a generic "<sqid|name>" placeholder —
+	// create already did; rotate has acct in hand too.
+	if !strings.Contains(out, "carlos services revoke -account bab amadan-hub") {
+		t.Fatalf("stdout revoke hint does not name the real account (bab):\n%s", out)
+	}
+	// C45 (review): rotation is the moment a RUNNING service's secret stops
+	// working, so this output must also say how to deliver the fresh one —
+	// a credential nobody can deliver is not finished, the same principle
+	// create's own output states. deliverLineFromOutput itself fails the
+	// test if the line is missing.
+	deliverLineFromOutput(t, out)
+}
+
+// deliverLineFromOutput pulls the "deliver it:" line out of printed
+// RunServices output — the shared parsing TestServicesDeliverLineIsARealCommand
+// uses to check what create's and rotate's output actually tells an
+// operator to type.
+func deliverLineFromOutput(t *testing.T, out string) string {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "deliver it:") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "deliver it:"))
+		}
+	}
+	t.Fatalf("no \"deliver it:\" line in output:\n%s", out)
+	return ""
+}
+
+// parseDeliverCommand splits a printed command line ("carlos secrets set
+// -app titogo CARLOS_SERVICE_TOKEN=<secret>") into the verb tokens that
+// precede its first flag ("secrets", "set") and the flag tokens themselves
+// ("-app") — everything needed to ask the real binary's own -h output
+// whether the command it just told an operator to run actually exists.
+func parseDeliverCommand(t *testing.T, line string) (verb, flags []string) {
+	t.Helper()
+	line = strings.TrimPrefix(strings.TrimSpace(line), "carlos ")
+	for _, f := range strings.Fields(line) {
+		if strings.HasPrefix(f, "-") {
+			flags = append(flags, f)
+			continue
+		}
+		if len(flags) == 0 {
+			verb = append(verb, f)
+		}
+	}
+	if len(verb) == 0 {
+		t.Fatalf("deliver command %q named no verb", line)
+	}
+	return verb, flags
+}
+
+// TestServicesDeliverLineIsARealCommand — C44 (review), the systemic fix
+// for C43: a printed "deliver it" command whose flag did not exist
+// (`carlos env set ... -secret`, env set has no such flag) sent an operator
+// who copied it verbatim to a `flag provided but not defined` refusal while
+// holding a plaintext secret that could never be shown again. Counting
+// token occurrences (this file's other create/rotate tests) never asked
+// whether the printed line RUNS — this test does, for both create's and
+// rotate's deliver line: it extracts the verb and flag names the line
+// names and asks the real, subprocess-built binary's own `-h` output for
+// that verb whether each flag actually exists. This is a test about the
+// COMMAND, so the check that runs it is itself a subprocess, built through
+// carlosTestEnv and run from a scratch cmd.Dir — the constraint this whole
+// suite is written around.
+func TestServicesDeliverLineIsARealCommand(t *testing.T) {
+	bin := buildCarlos(t)
+	scratch := t.TempDir()
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=")
+
+	checkDeliverLine := func(t *testing.T, out string) {
+		t.Helper()
+		line := deliverLineFromOutput(t, out)
+		verb, flags := parseDeliverCommand(t, line)
+		cmd := exec.Command(bin, append(append([]string{}, verb...), "-h")...)
+		cmd.Env = env
+		cmd.Dir = scratch
+		helpOut, _ := cmd.CombinedOutput() // -h exits 0 for a real verb; output is what matters either way
+		for _, f := range flags {
+			if !strings.Contains(string(helpOut), f) {
+				t.Fatalf("deliver line %q names flag %q, which `carlos %s -h` does not list:\n%s",
+					line, f, strings.Join(verb, " "), helpOut)
+			}
+		}
+	}
+
+	servicesCLIFixture(t)
+
+	createBuf := captureStdout(t)
+	RunServices([]string{"create", "-role", "publish", "-app", "titogo", "-account", "bab", "amadan-hub"})
+	checkDeliverLine(t, createBuf.String())
+
+	rotateBuf := captureStdout(t)
+	RunServices([]string{"rotate", "-account", "bab", "amadan-hub"})
+	checkDeliverLine(t, rotateBuf.String())
 }
 
 // TestRunServicesRevokeMatchedTrue: an ordinary revoke of a live credential
@@ -490,6 +625,13 @@ func TestRunServicesRevokeMatchedFalseDoesNotPrintSuccess(t *testing.T) {
 	if !strings.Contains(lower, "nothing to revoke") && !strings.Contains(lower, "no live credential") {
 		t.Fatalf("stdout missing the matched=false wording:\n%s", out)
 	}
+	// Review finding (minor): the substring "revoked" must not appear
+	// anywhere in a matched=false line — not even inside a word like
+	// "already revoked" — because a script checking `| grep -q revoked`
+	// would read a typo as success just as a human skimming "revoked" would.
+	if strings.Contains(lower, "revoked") {
+		t.Fatalf("stdout contains the substring \"revoked\" for matched=false, which a naive grep would misread as success:\n%s", out)
+	}
 }
 
 // ---- subprocess: the usage-error / bad-argument paths ---------------------
@@ -507,7 +649,10 @@ func TestRunServicesRevokeMatchedFalseDoesNotPrintSuccess(t *testing.T) {
 func TestServicesCLIUsageErrors(t *testing.T) {
 	bin := buildCarlos(t)
 	scratch := t.TempDir()
-	env := carlosTestEnv(t)
+	// CARLOS_DEPLOYMENT_BUCKET/DIR masked explicitly too (review, minor) —
+	// see TestServicesCreateRefusesABadNameBeforeCalling's comment on the
+	// same fix.
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=")
 
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(bin, args...)

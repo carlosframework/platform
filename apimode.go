@@ -2484,7 +2484,14 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 		Doors []string `json:"doors"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return "", nil, fmt.Errorf("services create: unreadable response: %w", err)
+		// The 201 already happened: the credential exists server-side and
+		// its ONLY plaintext copy — never stored anywhere, only its hash is
+		// — was in this unreadable body. Silence here would leave the
+		// operator not knowing the mint even landed. Point at the one way
+		// to recover a working secret for it.
+		return "", nil, fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
+			"the credential exists and its only plaintext copy is lost; check `carlos services ls` "+
+			"and rotate it", name, err)
 	}
 	return res.Token, res.Doors, nil
 }

@@ -198,18 +198,40 @@ func roleNames() []string {
 	return out
 }
 
+// deliverLine composes the ONE command this file ever tells an operator to
+// run to get a minted secret into a running app — shared by create and
+// rotate so the two cannot drift apart on it again. C43 (review): the
+// original text here was `carlos env set -app <app> -secret
+// CARLOS_SERVICE_TOKEN=<secret>` — env set has no -secret flag at all, so
+// an operator who copied it verbatim got "flag provided but not defined"
+// while holding a secret that had just been printed and could never be
+// shown again. The fix is not to drop -secret and keep env set: that turns
+// it into a VALID command that writes UNSEALED plaintext config
+// (appconfig.Var{Kind:"env"}). The sealing verb is `carlos secrets set`
+// (Kind:"secret", Envelope) — the only correct destination for a
+// credential.
+//
+// appHint is the real app name when the caller already has it (create,
+// straight from -app) and "" when it does not (rotate: handleAPIServiceRotate's
+// response carries name/account/token only, no app) — in which case a
+// generic "<app>" placeholder is printed instead, exactly like the secret
+// itself. Never the token: only ever the literal "<secret>" placeholder,
+// so the secret appears exactly once in the surrounding print, on its own
+// CARLOS_SERVICE_TOKEN= line, not a second time inside a copy-paste command.
+func deliverLine(appHint string) string {
+	app := "<app>"
+	if appHint != "" {
+		app = appHint
+	}
+	return "carlos secrets set -app " + app + " CARLOS_SERVICE_TOKEN=<secret>"
+}
+
 // printServiceCreated is the ONE place a service credential's secret
 // reaches stdout on create — printed exactly once, immediately, with the
 // scope it was minted into stated in words (requirement: an app-scoped
 // credential's door list must not read as "any app"; the {app} wildcard in
 // every releases/promote/etc. pattern below is only ever true for THIS app),
 // the doors it reaches, how to deliver it, and how to revoke it.
-//
-// The deliver line shows a literal "<secret>" placeholder rather than the
-// token itself: the secret appears exactly once in this output, on the
-// CARLOS_SERVICE_TOKEN= line above, not a second time inside a copy-paste
-// command. There is only one plaintext copy of this credential ever
-// (only its hash is stored), and this print is it.
 func printServiceCreated(acctSeg, name, role, app, token string, doors []string) {
 	scope := "account-wide"
 	if app != "" {
@@ -233,7 +255,7 @@ func printServiceCreated(acctSeg, name, role, app, token string, doors []string)
 		fmt.Fprintf(stdout, "  %-6s %s\n", method, path)
 	}
 	fmt.Fprintln(stdout)
-	fmt.Fprintln(stdout, "deliver it:  carlos env set -app <app> -secret CARLOS_SERVICE_TOKEN=<secret>")
+	fmt.Fprintln(stdout, "deliver it:  "+deliverLine(app))
 	fmt.Fprintf(stdout, "revoke it:   carlos services revoke -account %s %s\n", acctSeg, name)
 }
 
@@ -306,7 +328,7 @@ func runServicesRotate(args []string) {
 	if err != nil {
 		log.Fatalf("services rotate: %v", err)
 	}
-	printServiceRotated(name, token)
+	printServiceRotated(acct.Seg, name, token)
 }
 
 // printServiceRotated is the ONE place a rotated secret reaches stdout —
@@ -314,15 +336,22 @@ func runServicesRotate(args []string) {
 // printFleetToken carries for fleets, in this family's own words: rotation
 // refuses the credential's NEXT call with the old secret, but does not stop
 // anything already in flight, and it is not what a compromised credential
-// needs — that is revoke.
-func printServiceRotated(name, token string) {
+// needs — that is revoke. C45 (review): a credential nobody can deliver is
+// not finished, and rotation is exactly the moment a RUNNING service's
+// secret stops working — this now carries the same deliver-it line create's
+// output does, using deliverLine's own generic "<app>" placeholder: unlike
+// create, this verb never learns which app the credential is scoped to
+// (handleAPIServiceRotate's response carries name/account/token only).
+func printServiceRotated(acctSeg, name, token string) {
 	fmt.Fprintf(stdout, "rotated %s\n\n", name)
 	fmt.Fprintf(stdout, "  CARLOS_SERVICE_TOKEN=%s\n\n", token)
 	fmt.Fprintln(stdout, "  ^ shown once. Only its hash is stored — a lost secret means rotate again, not a re-run.")
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "ROTATION IS NOT REVOCATION: this refuses the credential's NEXT call with the OLD")
 	fmt.Fprintln(stdout, "secret, but does not stop work already in flight — a credential that may be")
-	fmt.Fprintf(stdout, "COMPROMISED needs `carlos services revoke -account <sqid|name> %s`, not another rotate.\n", name)
+	fmt.Fprintf(stdout, "COMPROMISED needs `carlos services revoke -account %s %s`, not another rotate.\n", acctSeg, name)
+	fmt.Fprintln(stdout)
+	fmt.Fprintln(stdout, "deliver it:  "+deliverLine(""))
 }
 
 func runServicesRevoke(args []string) {
@@ -359,5 +388,11 @@ func runServicesRevoke(args []string) {
 		fmt.Fprintf(stdout, "revoked %s — its next call fails, whatever secret it holds\n", handle)
 		return
 	}
-	fmt.Fprintf(stdout, "no live credential of %q — nothing to revoke (already revoked, or never existed)\n", handle)
+	// "already revoked" would work for a human reader but leaves the
+	// substring "revoked" in a matched=false line — a diluted version of
+	// the exact failure `matched` exists to prevent, this time against a
+	// script doing `carlos services revoke $n | grep -q revoked` rather
+	// than a person reading the line. "gone" says the same thing without
+	// it (review finding, minor).
+	fmt.Fprintf(stdout, "no live credential of %q — nothing to revoke (already gone, or never existed)\n", handle)
 }
