@@ -348,6 +348,21 @@ func TestTheFreshSecretAppearsOnceAndOnlyInItsOwnResponse(t *testing.T) {
 	if !strings.Contains(body, "Reloading this page rotates again") {
 		t.Fatalf("the rotate response does not warn that a reload retires this secret:\n%s", body)
 	}
+	// Minor 4: an operator re-arming a credential is shown WHAT they are
+	// re-arming. The facts come from findServiceCredential's read-back, so
+	// rendering them is also what makes a degraded read visible rather than
+	// silently absent.
+	//
+	// Asserted against the SECRET BLOCK, not the whole page: the listing and
+	// the mint form both mention every role and the words "the whole
+	// account", so a page-wide Contains would pass without the block saying
+	// anything at all.
+	block := paneSecretBlock(t, body)
+	for _, want := range []string{"publish", "the whole account"} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("the rotate block does not name the credential's %q:\n%s", want, block)
+		}
+	}
 	if _, ok := fx.st.CLIPrincipal(secret, time.Now()); ok {
 		t.Fatal("the pre-rotation secret still resolves")
 	}
@@ -375,6 +390,23 @@ func paneSecret(t *testing.T, body string) string {
 		t.Fatalf("empty secret in:\n%s", body)
 	}
 	return secret
+}
+
+// paneSecretBlock slices out the banner the fresh secret is rendered in, so a
+// claim about what the OPERATOR IS TOLD at the moment of minting is not
+// satisfied by the listing or the mint form further down the same page.
+func paneSecretBlock(t *testing.T, body string) string {
+	t.Helper()
+	i := strings.Index(body, "CARLOS_SERVICE_TOKEN=")
+	if i < 0 {
+		t.Fatalf("no secret in the response:\n%s", body)
+	}
+	start := strings.LastIndex(body[:i], `<div class="banner">`)
+	end := strings.Index(body[i:], "</div>")
+	if start < 0 || end < 0 {
+		t.Fatalf("the secret is not inside a banner block:\n%s", body)
+	}
+	return body[start : i+end]
 }
 
 // paneCacheControl mints one more credential purely to read the response
@@ -465,6 +497,59 @@ func TestPersonalSettingsStillRevokesALegacyAppToken(t *testing.T) {
 	_, _, body := get(t, c, fx.ts.URL+"/settings")
 	if !strings.Contains(body, `action="/auth/cli/tokens/revoke"`) {
 		t.Fatalf("/settings no longer offers to revoke an app token:\n%s", body)
+	}
+}
+
+// TestPersonalSettingsCannotHandPostAServiceRevoke (C49) — the mirror is
+// read-only in FACT, not only in presentation.
+//
+// Withholding the button from the template is not a control: POST
+// /auth/cli/tokens/revoke accepts any listing id whose row carries the
+// viewer's address, and a service credential's address column IS its minter.
+// Worse than the pane's own revoke in three ways at once — RevokeCLIToken is
+// a hard DELETE rather than the revoked_at tombstone, it writes no account
+// audit row, and it survives the minter losing ownership. An owner who minted
+// a credential and was later transferred out could still hand-post its id,
+// stop a production service, and leave the account's activity feed silent.
+//
+// It is refused BEFORE the passkey: no gesture could make this the right
+// door, so asking for one would waste it.
+func TestPersonalSettingsCannotHandPostAServiceRevoke(t *testing.T) {
+	fx := newConsoleFixture(t)
+	secret, err := fx.st.NewServicePrincipal(OpsAccountID, "hub", "", svcrole.Publish,
+		"paul@keymail.dev", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks, err := fx.st.CLITokens("paul@keymail.dev")
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("CLITokens = %d rows %v, want the service row", len(toks), err)
+	}
+	id := toks[0].ID
+
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	// postForm, not postGated: a hop into Keymail here would itself be the
+	// bug — the refusal must cost nothing.
+	status, loc, body := postForm(t, c, fx.ts.URL+"/auth/cli/tokens/revoke",
+		url.Values{"csrf": {csrf}, "id": {id}})
+	if strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("the refusal cost a passkey trip (-> %q)", loc)
+	}
+	if status != http.StatusSeeOther || loc != "/settings" {
+		t.Fatalf("hand-posted service revoke = %d -> %q, want 303 back to /settings:\n%s", status, loc, body)
+	}
+	if _, ok := fx.st.CLIPrincipal(secret, time.Now()); !ok {
+		t.Fatal("a hand-posted /settings revoke killed a service credential")
+	}
+	// And the row is still THERE — RevokeCLIToken is a hard DELETE, so a
+	// credential that went through it would be gone rather than tombstoned.
+	if rows, err := fx.st.ServicePrincipals(OpsAccountID); err != nil || len(rows) != 1 {
+		t.Fatalf("ServicePrincipals = %d rows %v, want the credential untouched", len(rows), err)
+	}
+	_, _, page := get(t, c, fx.ts.URL+"/settings")
+	if !strings.Contains(page, "is a service credential") {
+		t.Fatalf("/settings does not say why the revoke was refused:\n%s", page)
 	}
 }
 

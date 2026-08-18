@@ -18,25 +18,45 @@
 <p class="small">Credentials a SERVER holds — a CI runner, a router, a job — not a person. Each one
   is bound to this account, carries exactly one role, and never expires: revoking is the control,
   and it works from here.</p>
+{{/* The once-only secret block. The two "Reloading this page" sentences below
+     are a CONTROL, not decoration (C47): this response is a 200 rather than a
+     redirect, because a redirect would have to carry the plaintext somewhere
+     the next request could read it — and the price of that choice is that a
+     reload re-posts. Saying so, next to the secret, is what makes the trade
+     honest. Both sentences are pinned by
+     TestTheFreshSecretAppearsOnceAndOnlyInItsOwnResponse in svcpage_test.go;
+     if you are deleting one as redundant copy, read svcpage.go's package
+     comment first. */}}
 {{with .ServiceSecret}}
 <div class="banner">
   {{if .Rotated}}
+  {{if .ScopeKnown}}
+  <p><strong>New secret for {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>
+  {{else}}
   <p><strong>New secret for {{.Name}}:</strong></p>
+  {{end}}
   {{else}}
   <p><strong>Minted {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>
   {{end}}
   <p><code>CARLOS_SERVICE_TOKEN={{.Token}}</code></p>
   <p class="small">Shown once. Only its hash is stored — a lost secret means rotate, not another
     look at this page.</p>
+  {{if and .Rotated (not .ScopeKnown)}}
+  <p class="small">This credential's role and scope could not be read back just now, so they are
+    not shown. Only the secret changed — the credential is otherwise exactly what it was.</p>
+  {{end}}
   {{if .Rotated}}
   <p class="small"><strong>Reloading this page rotates again</strong> and retires the secret
     above. Copy it before you reload — if you lose it, rotate once more and redistribute; nothing
     is destroyed, but this secret will not come back.</p>
   {{else}}
   <p class="small"><strong>Reloading this page</strong> tries to mint {{.Name}} a second time and
-    is refused, because the name is taken. The secret above stays valid — but it is still shown
-    only here, so copy it before you leave.</p>
+    is refused, because the name is taken. The credential above keeps working — but this screen is
+    the only place its secret is ever shown, and a reload loses it.</p>
   {{end}}
+  <p class="small">If you were just asked for your passkey, this page's address is the
+    confirmation step rather than the form: reloading it re-runs a confirmation that has already
+    been used, so it reports that the action has expired and changes nothing either way.</p>
   <p class="small">Deliver it: <code>{{.DeliverCommand}}</code></p>
   {{if .Rotated}}
   <p class="small">ROTATION IS NOT REVOCATION: this refuses the credential's NEXT call with the

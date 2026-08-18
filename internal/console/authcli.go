@@ -1070,6 +1070,32 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 	s.renderCLI(w, http.StatusOK, "settings", p)
 }
 
+// serviceRowOf finds a live SERVICE credential of this address's by listing
+// id, for handleCLITokenRevoke's refusal below. It answers three ways —
+// found, not-a-service, and COULD NOT TELL — because the third is not the
+// second.
+//
+// ok=false with err!=nil means the read failed, and the caller FAILS CLOSED
+// on it. That is the asymmetry of the two mistakes: refusing a person's own
+// terminal revoke for as long as a database hiccup lasts is annoying and
+// retryable, while letting an unreadable row through routes a service
+// credential into RevokeCLIToken's hard DELETE, which is neither.
+func (s *Server) serviceRowOf(addr, id string) (tok CLIToken, isService bool, err error) {
+	if id == "" {
+		return CLIToken{}, false, nil
+	}
+	toks, err := s.store.CLITokens(addr)
+	if err != nil {
+		return CLIToken{}, false, err
+	}
+	for _, t := range toks {
+		if t.ID == id {
+			return t, t.IsService(), nil
+		}
+	}
+	return CLIToken{}, false, nil
+}
+
 func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
@@ -1078,6 +1104,50 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// C49: a SERVICE credential is not revocable here, and withholding the
+	// button from the template was never the control — this door accepts any
+	// listing id whose row carries the viewer's address, and a service
+	// credential's `address` column IS its minter.
+	//
+	// Three things make that the wrong door rather than merely a second one.
+	// RevokeCLIToken is a hard DELETE where the account pane writes the
+	// revoked_at TOMBSTONE the store's design depends on (CLIPrincipal goes
+	// on refusing the exact secret; a later mint of the same name gets a NEW
+	// row rather than resurrecting this one's identity). It writes no ACCOUNT
+	// audit row, so the feed an owner reads would say nothing — which would
+	// hollow out the very assurance the pane's missing revoke-confirmation
+	// leans on (see handleServiceRevokePage, C48). And it is scoped to the
+	// MINTER, so it outlives ownership: mint a credential, be transferred out
+	// of the account, and this door would still let you stop a production
+	// service you no longer have any authority over.
+	//
+	// Refused BEFORE requireFreshAuth: no gesture could make this the right
+	// door, so asking for one would waste it.
+	//
+	// SCOPED TO SERVICE ROWS ONLY. A legacy kind='app' row keeps working here
+	// exactly as it always has (TestPersonalSettingsStillRevokesALegacyAppToken
+	// pins it) — its minter is not necessarily an account owner, so this may
+	// be the only door they have. The same hard-DELETE-and-no-audit
+	// inconsistency is true of it and predates this branch; widening the
+	// refusal would take away a working control to fix nothing here.
+	svc, isService, err := s.serviceRowOf(addr, r.FormValue("id"))
+	switch {
+	case err != nil:
+		log.Printf("console: cli token revoke: classify %s: %v", addr, err)
+		s.setFlash(w, "err", "Could not check what that credential is, so nothing was revoked. Try again.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	case isService:
+		where := "its account's settings page"
+		if acct, err := s.store.AccountByID(svc.AccountID); err == nil && acct != nil {
+			where = "/a/" + acct.Sqid + "/settings"
+		}
+		s.setFlash(w, "err", "“"+svc.Name+"” is a service credential, not a terminal of yours — it "+
+			"belongs to its account, and is revoked from "+where+", where the revocation is "+
+			"recorded in that account's activity. Nothing was revoked.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
 		return
 	}
 	// Step-up (spec §7a): killing a terminal is a security action, and the

@@ -60,6 +60,13 @@
 // secret the operator has just copied. The same trade
 // handleFleetRotateBoxPage already makes. Do not "fix" it with a flash.
 //
+// The re-post hazard is REAL ONLY WHEN STEP-UP WAS ALREADY FRESH. When the
+// passkey was demanded, what the address bar holds is the step-up CALLBACK,
+// not this form, and reloading that re-runs a pending action TakePendingAction
+// has already burned — so it neither mints nor rotates, it reports that the
+// action expired. The page over-warns on that path, which is the safe
+// direction, and says which path the reader is on.
+//
 // The trade is ACCEPTED, and the honest half of accepting it is that the
 // PAGE SAYS SO, next to the secret and differently for each verb (C47,
 // account_settings.html). The browser's own "confirm form resubmission"
@@ -110,6 +117,16 @@ type ServiceSecretView struct {
 	// App is the app the credential is bound to, "" for account-scoped, so
 	// the deliver-it line can name it rather than printing a placeholder.
 	App string
+	// ScopeKnown says Role and Scope are FACTS rather than defaults.
+	//
+	// Create fills them from the form it just validated, so they are always
+	// known there. Rotate reads them back with findServiceCredential, which
+	// is best-effort by design — and a failed read leaves App "", which
+	// serviceScopeWords renders as "the whole account". That would be a LIE
+	// about an app-scoped credential, on the screen an operator is using to
+	// check what they just re-armed. False beats absent here, so the flag
+	// exists and the template withholds both fields rather than guessing.
+	ScopeKnown bool
 }
 
 // DeliverCommand is the ONE command the pane tells an operator to run to get
@@ -301,7 +318,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		"minted service credential "+name+" with role "+string(role)+" over "+scope+" (console)")
 	s.renderServiceSecret(w, r, addr, raw, acct, &ServiceSecretView{
 		Name: name, Role: string(role), Scope: scope, App: app,
-		Token: secret, Doors: s.doorsFor(role),
+		Token: secret, Doors: s.doorsFor(role), ScopeKnown: true,
 	})
 }
 
@@ -346,12 +363,16 @@ func (s *Server) handleServiceRotatePage(w http.ResponseWriter, r *http.Request)
 	// Read back for the audit's filing only (serviceAuditKey), the same
 	// best-effort lookup handleAPIServiceRotate makes: a failed read files
 	// the row under the credential's own name and costs nothing else.
-	row, _ := s.findServiceCredential(acct.ID, serviceHandle{name: name})
+	row, found := s.findServiceCredential(acct.ID, serviceHandle{name: name})
 	s.audit(acct, serviceAuditKey(name, row.App), addr, "service-rotate",
 		"rotated the secret of service credential "+name+" (console)")
+	// found carries through to ScopeKnown (Minor 4): an operator re-arming a
+	// credential is shown WHAT they re-armed, and a read-back that failed
+	// says so rather than defaulting to "the whole account" — which would be
+	// wrong about exactly the credentials it matters most to be right about.
 	s.renderServiceSecret(w, r, addr, raw, acct, &ServiceSecretView{
 		Name: name, Role: row.Role, Scope: serviceScopeWords(row.App), App: row.App,
-		Token: secret, Rotated: true,
+		Token: secret, Rotated: true, ScopeKnown: found,
 	})
 }
 
@@ -447,28 +468,6 @@ func (s *Server) handleServiceRevokePage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	back("ok", "Revoked "+what+" — its next call fails, whatever secret it holds.")
-}
-
-// serviceWhat names the credential a revoke acted on, for the audit trail and
-// for the flash. A nameless legacy row is described by what it IS — its label
-// and its app — because its id says nothing to whoever reads either a year
-// later. Shared shape with handleAPIServiceRevoke's own naming.
-func serviceWhat(h serviceHandle, row CLIToken, found bool) (subject, what string) {
-	subject, what = h.name, "service credential "+h.name
-	if subject == "" {
-		subject, what = h.id, "credential "+h.id
-	}
-	if !found {
-		return subject, what
-	}
-	if row.Name != "" {
-		return row.Name, "service credential " + row.Name
-	}
-	what = "app credential for " + row.App
-	if row.Label != "" {
-		what = "app credential " + row.Label + " for " + row.App
-	}
-	return row.App, what
 }
 
 // serviceHandleWords is the handle as the flash says it back. It is the

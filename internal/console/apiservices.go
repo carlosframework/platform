@@ -371,6 +371,38 @@ func serviceAuditKey(name, app string) string {
 	return name
 }
 
+// serviceWhat names the credential a revoke acted on: the SUBJECT an audit
+// row is filed under and the WORDS both doors use to describe what happened.
+//
+// Shared by handleAPIServiceRevoke and handleServiceRevokePage (svcpage.go),
+// which is the whole point of it being a function — the two doors write into
+// the same activity feed about the same event, and a phrasing improvement
+// made in one of them would otherwise leave the account's trail disagreeing
+// with itself depending on whether an operator used the browser or the CLI.
+// Same reason serviceHandleOf is shared rather than re-derived.
+//
+// A nameless legacy row is described by what it IS — its label and its app —
+// because its id says nothing to whoever reads the trail a year later. The
+// handle is the fallback for a row that could not be read back: not-found is
+// never "there was nothing to revoke", only "we could not name it".
+func serviceWhat(h serviceHandle, row CLIToken, found bool) (subject, what string) {
+	subject, what = h.name, "service credential "+h.name
+	if subject == "" {
+		subject, what = h.id, "credential "+h.id
+	}
+	if !found {
+		return subject, what
+	}
+	if row.Name != "" {
+		return row.Name, "service credential " + row.Name
+	}
+	what = "app credential for " + row.App
+	if row.Label != "" {
+		what = "app credential " + row.Label + " for " + row.App
+	}
+	return row.App, what
+}
+
 // serviceAuditSubject is the app column an audit row is filed under when
 // there is no credential to name — an attempted revoke whose handle
 // addresses nothing (C42).
@@ -552,23 +584,7 @@ func (s *Server) handleAPIServiceRevoke(w http.ResponseWriter, r *http.Request) 
 	// Audited even when nothing matched: "someone tried to revoke X" is
 	// worth having in the trail of an account whose credentials are being
 	// argued about, and the detail says which it was.
-	subject, what := h.name, "service credential "+h.name
-	if subject == "" {
-		subject, what = h.id, "credential "+h.id
-	}
-	if found {
-		if row.Name != "" {
-			subject, what = row.Name, "service credential "+row.Name
-		} else {
-			// A nameless legacy row is described by what it IS — its label
-			// and its app — because its id says nothing to whoever reads
-			// the trail a year later.
-			subject, what = row.App, "app credential for "+row.App
-			if row.Label != "" {
-				what = "app credential " + row.Label + " for " + row.App
-			}
-		}
-	}
+	subject, what := serviceWhat(h, row, found)
 	detail := "revoked " + what + " (cli)"
 	if err != nil {
 		detail = "revoked " + what + " — nothing live matched (cli)"
