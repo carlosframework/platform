@@ -976,10 +976,12 @@ func (a *Service) Bounce(host string) bool {
 // socket. beginRequest, BeginSidecarRequest and ServeHTTP are untouched.
 
 // newWorkerEntry builds the waking entry for a standalone sidecar: the route's
-// own ceilings (0 = platform default / no ceiling) and a freshly minted
-// per-wake token. Every field it sets is written BEFORE the entry is published
-// to a.entries and the wake goroutine starts, so the wake path may read them
-// without a.mu; nothing rewrites them afterwards.
+// own ceilings (0 = platform default / no ceiling) and the channel its settle
+// window waits on. The wake's token is NOT minted here — it is minted inside
+// doWake, under the lease and immediately before the spawn, and published onto
+// the entry there. Every field this does set is written BEFORE the entry is
+// published to a.entries and the wake goroutine starts, so the wake path may
+// read them without a.mu; nothing rewrites them afterwards.
 func (a *Service) newWorkerEntry(rt registry.Route) *actEntry {
 	return &actEntry{
 		host:         rt.Host,
@@ -1250,6 +1252,15 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 	e.respawnDone = make(chan struct{})
 	done, rt, host := e.respawnDone, e.route, e.host
 	go func() {
+		// respawnDone closes LAST, once this goroutine is finished with every
+		// child it created — including one it had to SHED. That ordering is
+		// the invariant stop() leans on: when respawnDone is observed closed,
+		// no child spawned by this respawn is still running, so the final
+		// checkpoint and lease release below it cannot land while a live
+		// process is still pointed at the same database. Closing it before the
+		// shed (as this first did) only narrowed that race; it did not close
+		// it.
+		defer close(done)
 		var (
 			proc     Proc
 			spawnVer string
@@ -1283,7 +1294,6 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 
 		a.mu.Lock()
 		e.workerRespawning = false
-		close(done)
 		live := a.entries[host] == e && e.state == actAwake && !a.shuttingDown
 		switch {
 		case !wanted || !live:
@@ -1443,11 +1453,16 @@ func (a *Service) stop(e *actEntry) {
 	respawning := e.workerRespawning
 	a.mu.Unlock()
 	if respawning && waitRespawn != nil {
+		// The bound covers the respawn goroutine's OWN worst case end to end —
+		// retiring the old child, the exec, and shedding a raced one — so this
+		// wait can never give up on a respawn that is still making progress.
+		bound := time.NewTimer(actStopTimeout + workerSpawnTimeout + sidecarStopTimeout)
 		select {
 		case <-waitRespawn:
-		case <-time.After(workerSpawnTimeout + actStopTimeout):
+		case <-bound.C:
 			log.Printf("activator: %s respawn did not finish before its stop — proceeding without it", e.host)
 		}
+		bound.Stop() // the common case closes in milliseconds; don't leave a 2m timer standing
 	}
 
 	// Co-stop, sidecar FIRST — before the next-due probe and the instance's
