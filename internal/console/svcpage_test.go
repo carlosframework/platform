@@ -307,6 +307,14 @@ func TestTheFreshSecretAppearsOnceAndOnlyInItsOwnResponse(t *testing.T) {
 	if _, ok := fx.st.CLIPrincipal(secret, time.Now()); !ok {
 		t.Fatal("the secret the page showed does not resolve — it is not the credential's own")
 	}
+	// C47: the page answers 200 rather than redirecting, because a redirect
+	// would have to carry the plaintext somewhere the next request could read
+	// it. That trade is accepted — and the honest half of accepting it is
+	// saying, next to the secret, what a reload does. Create's reload is
+	// refused by the name's uniqueness, so the secret above survives it.
+	if !strings.Contains(body, "Reloading this page") {
+		t.Fatalf("the mint response does not say what a reload does:\n%s", body)
+	}
 	if strings.Count(body, secret) != 1 {
 		t.Fatalf("the fresh secret appears %d times in its own response, want exactly 1", strings.Count(body, secret))
 	}
@@ -333,6 +341,12 @@ func TestTheFreshSecretAppearsOnceAndOnlyInItsOwnResponse(t *testing.T) {
 	fresh := paneSecret(t, body)
 	if fresh == secret {
 		t.Fatal("rotate showed the same secret again")
+	}
+	// C47, the sharp end: a reload here rotates AGAIN and retires the secret
+	// the operator has just pasted into a config. An operator must not
+	// discover that by losing it.
+	if !strings.Contains(body, "Reloading this page rotates again") {
+		t.Fatalf("the rotate response does not warn that a reload retires this secret:\n%s", body)
 	}
 	if _, ok := fx.st.CLIPrincipal(secret, time.Now()); ok {
 		t.Fatal("the pre-rotation secret still resolves")

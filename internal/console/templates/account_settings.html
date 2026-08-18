@@ -28,6 +28,15 @@
   <p><code>CARLOS_SERVICE_TOKEN={{.Token}}</code></p>
   <p class="small">Shown once. Only its hash is stored — a lost secret means rotate, not another
     look at this page.</p>
+  {{if .Rotated}}
+  <p class="small"><strong>Reloading this page rotates again</strong> and retires the secret
+    above. Copy it before you reload — if you lose it, rotate once more and redistribute; nothing
+    is destroyed, but this secret will not come back.</p>
+  {{else}}
+  <p class="small"><strong>Reloading this page</strong> tries to mint {{.Name}} a second time and
+    is refused, because the name is taken. The secret above stays valid — but it is still shown
+    only here, so copy it before you leave.</p>
+  {{end}}
   <p class="small">Deliver it: <code>{{.DeliverCommand}}</code></p>
   {{if .Rotated}}
   <p class="small">ROTATION IS NOT REVOCATION: this refuses the credential's NEXT call with the

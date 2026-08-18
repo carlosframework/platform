@@ -57,9 +57,17 @@
 // worse than the thing they would fix. The cost is that a browser RELOAD
 // re-posts. On create that is refused by the name's uniqueness
 // (ErrServiceNameTaken); on ROTATE it rotates again, which retires the
-// secret the operator has just copied. The browser's own "confirm form
-// resubmission" prompt is the guard, and it is the same trade
+// secret the operator has just copied. The same trade
 // handleFleetRotateBoxPage already makes. Do not "fix" it with a flash.
+//
+// The trade is ACCEPTED, and the honest half of accepting it is that the
+// PAGE SAYS SO, next to the secret and differently for each verb (C47,
+// account_settings.html). The browser's own "confirm form resubmission"
+// prompt is not a guard anyone reads, and an operator who has just pasted a
+// credential into a config must not discover this by losing it. A single-use
+// form nonce would remove the hazard and is real machinery on a page used a
+// handful of times a year; the sentence is the proportionate answer. If that
+// line is ever edited away, this trade stops being one.
 package console
 
 import (
@@ -365,6 +373,17 @@ func (s *Server) handleServiceRotatePage(w http.ResponseWriter, r *http.Request)
 // miss is a typo rather than a race. The two outcomes therefore get visibly
 // different words, the same distinction `carlos services revoke` draws
 // between "revoked" and "nothing to revoke".
+//
+// THERE IS DELIBERATELY NO TYPED CONFIRMATION HERE (C48), though this repo
+// has the idiom and uses it for app and account deletion. Every gate in front
+// of the emergency control is friction at exactly the wrong moment, and a
+// confirm while the passkey has been REMOVED would be incoherent besides: it
+// would say the act is grave enough to interrupt but not grave enough to
+// re-authenticate. The cost is real — a mis-click kills a live credential —
+// and it is the most recoverable destructive act on this surface: mint a
+// replacement and redistribute. App deletion, which the typed confirmation
+// guards, is not recoverable that way, which is why the idiom belongs there
+// and not here. The audit row names who pressed it.
 //
 // Gate order: session → CSRF → owner 404 → act. No requireFreshAuth — see
 // this file's doc comment.
