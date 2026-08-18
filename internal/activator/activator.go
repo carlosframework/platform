@@ -249,6 +249,33 @@ type Proc interface {
 	Exited() bool
 }
 
+// procCrasher is the OPTIONAL half of Proc: a child that can say how it
+// exited. A hibernating worker's exit is ambiguous without it — design §7.2
+// says a crash restarts, unqualified, while a clean exit from a bot that has
+// finished its work is exactly what parking is for — and exit status is the
+// one fact that tells them apart.
+//
+// Optional rather than a widening of Proc because it is only ever consulted
+// for a worker, and ExecBackend (the only backend that spawns one;
+// UnitBackend refuses StartWorker outright) is the only implementation that
+// can answer. Kept additive so no other Proc — production or test — has to
+// grow a method it cannot answer honestly.
+type procCrasher interface {
+	// Crashed reports a DEFINITELY non-zero exit. Only ever true for a child
+	// that has actually exited.
+	Crashed() bool
+}
+
+// procCrashed asks a Proc whether it crashed, defaulting to NO for a child
+// that cannot say. That default is the safe direction: a crash misread as a
+// finish parks a worker its schedule or an operator can still wake, while a
+// finish misread as a crash restarts a bot that had nothing left to do —
+// forever.
+func procCrashed(p Proc) bool {
+	c, ok := p.(procCrasher)
+	return ok && c.Crashed()
+}
+
 // Replication classes — the registry's routes.replication vocabulary
 // ("" | stream | batched | daily), mapped to litestream sync intervals by
 // replicationSyncInterval.
@@ -1770,18 +1797,36 @@ func (a *Service) sweepOnce() {
 			continue
 		}
 		if e.proc.Exited() {
-			// An ALWAYS-ON worker's exit is a crash: `hibernate: false` means
-			// the record exists ⇒ the process runs, so it is restarted in
-			// place — same supervision as the co-spawn path, and no lease
-			// churn, because only the child died (the lease and replication
-			// are still ours). A HIBERNATING worker's exit means "I finished
-			// my work", and the stand-down below is exactly right for it —
-			// as it is for an instance.
-			if e.worker && !e.route.Hibernate {
+			// A worker's exit is read by STATUS, which is the only thing that
+			// can tell "my work is done" from "I fell over":
+			//
+			//   - always-on (`hibernate: false`): the record exists ⇒ the
+			//     process runs, so ANY exit is restarted in place — same
+			//     supervision as the co-spawn path, and no lease churn,
+			//     because only the child died (the lease and replication are
+			//     still ours).
+			//   - hibernating, clean exit (status 0): the bot finished. Park
+			//     it — the stand-down below, exactly as for an instance.
+			//   - hibernating, NON-ZERO exit: a crash, and design §7.2 says a
+			//     crash restarts, unqualified. Without this arm a hibernating
+			//     worker that fell over before setting a next-due slept
+			//     forever, and the log called it "exited" as though it had
+			//     finished.
+			//
+			// The restart carries the same doubling backoff, so a crash loop
+			// paces itself. It is checked BEFORE the idle arm on purpose: a
+			// crashing child is failing, not idle, and what bounds a
+			// permanent crash loop is max_run (below) — the ceiling declared
+			// for exactly that shape of misbehaviour.
+			if e.worker && (!e.route.Hibernate || procCrashed(e.proc)) {
 				a.restartWorkerLocked(e, now)
 				continue
 			}
-			log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
+			if e.worker {
+				log.Printf("activator: sidecar %s exited cleanly — its work is done; parking it", e.host)
+			} else {
+				log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
+			}
 			a.beginStopLocked(e)
 			continue
 		}
@@ -1796,11 +1841,13 @@ func (a *Service) sweepOnce() {
 		// both.
 		//
 		// An ALWAYS-ON worker has no idle clock at all (design §7.2:
-		// "hibernate: false … no idle clock, no lease churn"), and no run
-		// ceiling either. Both would strand it: a stopped always-on worker has
-		// no wake source — no request can reach it, and it has no schedule —
-		// so it would stay down until the agent restarted. An instance is
-		// never in this arm: unflagged instances don't enter the activator.
+		// "hibernate: false … no idle clock, no lease churn"): idleness is
+		// not a reason to stop something whose record says it must be
+		// running. It does still have a run CEILING, but that ceiling
+		// recycles its child rather than stopping the entry (see max_run
+		// below) — a stopped always-on worker has no wake source of its own.
+		// An instance is never in this arm: unflagged instances don't enter
+		// the activator.
 		hibernates := !e.worker || e.route.Hibernate
 		idleWindow := a.cfg.Idle
 		if e.workerIdle > 0 {
@@ -1815,7 +1862,20 @@ func (a *Service) sweepOnce() {
 		// reconnect loop must not hold a lease and a box forever. Zero means
 		// no ceiling — a sidecar that declared none is a legitimate shape, so
 		// this must never invent one nobody asked for.
-		if e.worker && hibernates && e.workerMaxRun > 0 && now.Sub(e.spawnedAt) >= e.workerMaxRun {
+		//
+		// It applies to an ALWAYS-ON worker too — the wedged reconnect loop
+		// this guard exists for is exactly the shape a long-lived worker gets
+		// into — but it is spent differently there: the child is RECYCLED on
+		// the same entry, keeping the lease and replication, because stopping
+		// an always-on worker leaves nothing to start it again. That is the
+		// same move build convergence makes for one (convergeWorkerLocked),
+		// and for the same reason.
+		if e.worker && e.workerMaxRun > 0 && now.Sub(e.spawnedAt) >= e.workerMaxRun {
+			if !e.route.Hibernate {
+				log.Printf("activator: always-on sidecar %s hit its max_run of %s — recycling its child", e.host, e.workerMaxRun)
+				a.respawnWorkerLocked(e, e.proc, "hit its max_run")
+				continue
+			}
 			log.Printf("activator: %s hit its max_run of %s — stopping", e.host, e.workerMaxRun)
 			a.beginStopLocked(e)
 			continue

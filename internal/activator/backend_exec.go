@@ -935,6 +935,21 @@ func (p *childProc) Exited() bool {
 	}
 }
 
+// Crashed answers the activator's procCrasher seam: a DEFINITELY non-zero
+// exit status. Read from ProcessState rather than from p.err because a clean
+// exit whose pipes outlive it comes back as exec.ErrWaitDelay (cmd.WaitDelay
+// is set on every child here) — an error that says nothing about the exit
+// status, and reading it as a crash would restart a worker that finished.
+// Anything this cannot establish reads as NOT a crash, which is procCrashed's
+// own default and for its reasons.
+func (p *childProc) Crashed() bool {
+	if !p.Exited() {
+		return false
+	}
+	st := p.cmd.ProcessState // safe: written before done closed, read after
+	return st != nil && !st.Success()
+}
+
 func (p *childProc) Stop(ctx context.Context) error {
 	if p.purge != nil {
 		p.purge.Close()

@@ -80,6 +80,9 @@ type fakeProc struct {
 	// stopGate, when non-nil, blocks Stop() until closed — holds an entry in
 	// the stopping state so a test can poke at it.
 	stopGate chan struct{}
+	// crashed marks a NON-ZERO exit — the fact that tells a hibernating
+	// worker's crash from its completion.
+	crashed bool
 	// label + rec feed the backend's order log ("instance" / "sidecar"), so
 	// the co-spawn/co-stop tests can assert interleavings.
 	label string
@@ -117,6 +120,23 @@ func (p *fakeProc) Exited() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.dead
+}
+
+// Crashed models the exec child's own answer (backend_exec.go's childProc):
+// only a definitely non-zero exit is a crash. kill() therefore models a CLEAN
+// exit — a bot that finished its work — and crash() models a child that fell
+// over.
+func (p *fakeProc) Crashed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.dead && p.crashed
+}
+
+// crash models the child dying with a NON-ZERO status.
+func (p *fakeProc) crash() {
+	p.mu.Lock()
+	p.dead, p.crashed = true, true
+	p.mu.Unlock()
 }
 func (p *fakeProc) isStopped() bool {
 	p.mu.Lock()
@@ -3009,7 +3029,7 @@ func TestHibernatingWorkerExitSleepsRatherThanRestarting(t *testing.T) {
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil { // Hibernate: true
 		t.Fatalf("WakeWorker: %v", err)
 	}
-	b.lastWorker().kill()
+	b.lastWorker().kill() // a CLEAN exit: "my work is done"
 	a.sweepOnce()
 
 	waitFor(t, "the finished worker to sleep", func() bool { return a.entryCount() == 0 })
@@ -3021,25 +3041,79 @@ func TestHibernatingWorkerExitSleepsRatherThanRestarting(t *testing.T) {
 	}
 }
 
-// An always-on worker has no idle clock and no run ceiling: a stopped one has
-// no wake source at all (no request can reach it, and it has no schedule), so
-// either would strand it until the agent restarted.
-func TestAlwaysOnWorkerIgnoresIdleClockAndMaxRun(t *testing.T) {
-	a, _, clk, _ := testActivator(t, 10*time.Second)
+// An always-on worker has no idle clock: idleness is no reason to stop
+// something whose record says it must be running, and a stopped one has no
+// wake source at all (no request can reach it, and it has no schedule).
+func TestAlwaysOnWorkerIgnoresTheIdleClock(t *testing.T) {
+	a, b, clk, _ := testActivator(t, 10*time.Second)
 	rt := alwaysOnWorkerRoute("bot.x.internal")
 	rt.IdleSeconds = 5
-	rt.MaxRunSeconds = 30
 	if err := a.WakeWorker(rt); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
 	}
 
-	clk.advance(time.Hour) // far past both the idle window and the ceiling
+	clk.advance(time.Hour) // far past the idle window
 	a.sweepOnce()
 	// entryAwake, not entryCount: beginStopLocked flips the state under the
 	// lock and stops on its own goroutine, so a count taken right after the
 	// sweep would still see the entry it just condemned.
 	if !a.entryAwake("bot.x.internal") {
-		t.Fatal("an always-on worker was stopped by an idle window or a run ceiling — nothing would ever wake it again")
+		t.Fatal("an always-on worker was stopped by an idle window — nothing would ever wake it again")
+	}
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d, want 1 — nothing should have recycled a worker with no declared ceiling", n)
+	}
+}
+
+// A HIBERNATING worker that exits NON-ZERO has crashed, and design §7.2 says
+// a crash restarts, unqualified. Read as a finish, it would sleep forever:
+// it fell over before it could set a next-due, and nothing can dial one.
+func TestHibernatingWorkerCrashRestartsInsteadOfSleeping(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil { // Hibernate: true
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	b.lastWorker().crash() // fell over, non-zero
+	a.sweepOnce()
+
+	waitForRestart(t, a, b, "bot.x.internal", 2)
+	if !a.entryAwake("bot.x.internal") {
+		t.Fatal("a crashed hibernating worker was parked — it never set a next-due, so nothing would wake it again")
+	}
+	if b.lastRep().isClosed() {
+		t.Fatal("the lease was released on a crash restart — only the child died")
+	}
+}
+
+// max_run is the wedged-reconnect-loop guard, and an always-on worker is
+// exactly the shape that gets wedged. It is spent as a RECYCLE there, not a
+// stop: stopping one leaves nothing to start it again.
+func TestAlwaysOnWorkerMaxRunRecyclesItsChild(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Hour)
+	rt := alwaysOnWorkerRoute("bot.x.internal")
+	rt.MaxRunSeconds = 30
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	first := b.lastWorker()
+
+	clk.advance(31 * time.Second)
+	a.sweepOnce()
+	waitForRestart(t, a, b, "bot.x.internal", 2)
+	if !a.entryAwake("bot.x.internal") {
+		t.Fatal("an always-on worker was STOPPED by its ceiling — nothing would ever start it again")
+	}
+	if !first.isStopped() {
+		t.Fatal("the wedged child was left running beside its replacement")
+	}
+	if b.lastRep().isClosed() {
+		t.Fatal("the lease was released by a max_run recycle — the entry keeps its lease and replication")
+	}
+
+	// And the ceiling re-arms on the new child rather than firing every sweep.
+	a.sweepOnce()
+	if n := b.workerStarts(); n != 2 {
+		t.Fatalf("workerStarts = %d, want 2 — the fresh child's own max_run clock starts at its spawn", n)
 	}
 }
 
