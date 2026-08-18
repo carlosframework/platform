@@ -602,7 +602,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		seen++
 	}
 	if seen != len(closedDoors) || seen != 13 {
-		t.Errorf("walked %d closed doors, want all %d (and 12 today: instance-token, instances-manifest, six fleets, four services)",
+		t.Errorf("walked %d closed doors, want all %d (and 13 today: instance-token, the routes door, instances-manifest, six fleets, four services)",
 			seen, len(closedDoors))
 	}
 }

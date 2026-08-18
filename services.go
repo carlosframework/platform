@@ -246,6 +246,7 @@ func printServiceCreated(acctSeg, name, role, app, token string, doors []string)
 	} else {
 		fmt.Fprintln(stdout, "it may:")
 	}
+	sawStoreGrant := false
 	for _, d := range doors {
 		method, path, ok := strings.Cut(d, " ")
 		if !ok {
@@ -253,6 +254,14 @@ func printServiceCreated(acctSeg, name, role, app, token string, doors []string)
 			continue
 		}
 		fmt.Fprintf(stdout, "  %-6s %s\n", method, path)
+		if strings.HasSuffix(path, "/store/grant") {
+			sawStoreGrant = true
+		}
+	}
+	if sawStoreGrant {
+		fmt.Fprintln(stdout)
+		fmt.Fprintln(stdout, "  (store grant also needs this principal listed on the console's")
+		fmt.Fprintln(stdout, "  CARLOS_STORE_OPERATORS — being able to dial the door isn't enough)")
 	}
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "deliver it:  "+deliverLine(app))

@@ -572,10 +572,12 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	}
 	// ok discarded here, and at every other write/create/ship/domains call
 	// site in this package that reads a principal back off the context:
-	// apiAccountApp/apiAccount/apiFleet above already called
-	// apiPrincipalAccount, principalFrom's only writer, so ok is already
-	// true by the time this line runs — cliRoute stashed the principal on
-	// the context before the handler ever started (Task 5 review, Risk A).
+	// apiAccountApp/apiAccount/apiFleet above already ran, and cliRoute —
+	// the ONLY writer of the context key — stashed the principal on the
+	// context before the handler ever started, so ok is already true by
+	// the time this line runs (Task 5 review, Risk A). apiPrincipalAccount
+	// is a reader, not the writer: it 404s if the key is ever absent,
+	// which cannot happen for a door that went through cliRoute.
 	// If that ordering were ever broken, the zero Principal reads as
 	// PrincipalUser with Address "", which keys the PERSON limiter on the
 	// empty string for every caller alike — turning, say, the create

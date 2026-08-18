@@ -1098,20 +1098,29 @@ func TestDelegationZoneInvalidAtConstruction(t *testing.T) {
 // every repo's subdomain serves off the catchall. So the domains doors are
 // EXEMPT from the write/instance WORKLOAD budgets rather than uplifted.
 //
-// attempts is deliberately ABOVE cliInstanceBurst (the workload budget this
-// door must be exempt from) and BELOW domainsCeilingBurst (the convergence-
-// rate ceiling that still applies, see TestDomainsCeilingBoundsConvergence
-// below): a pass here means the instance budget is genuinely gone, not that
-// the loop merely stayed under it. Derived from both constants, not a
-// literal, so the claim cannot quietly stop being true if either one moves
-// — the assertion just below catches that instead of the test silently
-// starting to prove nothing (Task 5 review, round 3).
+// attempts is deliberately ABOVE both cliInstanceBurst (the instance workload
+// budget this door must be exempt from) and svcWriteBurst (the write budget
+// it must equally be exempt from) and BELOW domainsCeilingBurst (the
+// convergence-rate ceiling that still applies, see
+// TestDomainsCeilingBoundsConvergenceRate below): a pass here means BOTH
+// workload budgets are genuinely gone, not that the loop merely stayed under
+// one of them. domainsCeilingBurst is kept deliberately clear of
+// svcWriteBurst (see its comment, authcli.go) so that a volume satisfying
+// this inequality can exist at all — when the two constants were equal, no
+// attempts count could sit strictly between them, and a regression that put
+// the write budget back onto this door would have refused at the same
+// threshold this ceiling does, so this test would have kept passing anyway.
+// Derived from all three constants, not a literal, so the claim cannot
+// quietly stop being true if any of them moves — the assertion just below
+// catches that instead of the test silently starting to prove nothing
+// (Task 5 review, round 3; sharpened in the fix wave).
 func TestWildcardEnableIsNotRateLimited(t *testing.T) {
 	const zone = "acme.example"
-	const attempts = (cliInstanceBurst + domainsCeilingBurst) / 2
-	if !(cliInstanceBurst < attempts && attempts < domainsCeilingBurst) {
-		t.Fatalf("attempts (%d) must sit strictly between cliInstanceBurst (%d) and domainsCeilingBurst (%d) — as written, this test would no longer prove the exemption it is named for",
-			attempts, cliInstanceBurst, domainsCeilingBurst)
+	const floor = max(cliInstanceBurst, svcWriteBurst)
+	const attempts = (floor + domainsCeilingBurst) / 2
+	if !(cliInstanceBurst < attempts && svcWriteBurst < attempts && attempts < domainsCeilingBurst) {
+		t.Fatalf("attempts (%d) must sit strictly above cliInstanceBurst (%d) and svcWriteBurst (%d) and strictly below domainsCeilingBurst (%d) — as written, this test would no longer prove the exemption it is named for",
+			attempts, cliInstanceBurst, svcWriteBurst, domainsCeilingBurst)
 	}
 	fx, _ := instanceFixture(t, "code-wc-exempt")
 	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)

@@ -72,11 +72,17 @@ what every existing row already means — the idiom the `kind` columns used:
 ALTER TABLE cli_tokens ADD COLUMN role       TEXT    NOT NULL DEFAULT '';
 ALTER TABLE cli_tokens ADD COLUMN name       TEXT    NOT NULL DEFAULT '';
 ALTER TABLE cli_tokens ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE cli_tokens ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0;
 ```
 
 `name` is the stable handle in `service:<sqid>/<name>`; it survives rotation,
 which is what makes rate-limit keys and audit rows continuous across a secret
 change. `revoked_at` lets rotate keep the name while retiring the secret.
+`rotated_at` landed later than the other three, once rotate needed to answer
+"how stale is the LIVE secret" separately from "how old is this credential":
+`created_at` keeps meaning when the credential was first granted, and
+`rotated_at` means when its current secret began (stamped equal to
+`created_at` at mint, advanced on every later rotation).
 
 Three kinds, one resolver:
 
@@ -94,15 +100,18 @@ A new `Store.CLIPrincipal(raw, now)` returns a typed value:
 
 ```go
 type Principal struct {
-    Kind        PrincipalKind // user | service
-    Address     string        // person: the caller. service: minted_by, a fact only
-    AccountID   int64
-    AccountSqid string
-    App         string        // "" for account-scoped
-    Role        string        // "" for a person
-    Name        string        // "" for a person
+    Kind      PrincipalKind // user | service
+    Address   string        // person: the caller. service: minted_by, a fact only
+    AccountID int64
+    App       string        // "" for account-scoped
+    Role      string        // "" for a person
+    Name      string        // "" for a person
 }
 ```
+
+No `AccountSqid` field: `principalKey` (§4) keys on the numeric account id
+directly rather than resolving it to the sqid first — the string form is
+never shown to anyone, so there was nothing for a field to buy.
 
 `CLIAppToken` becomes a thin wrapper over `CLIPrincipal` for the transition and
 is then deleted.
@@ -267,7 +276,10 @@ func principalKey(p Principal) string {
     if p.Kind == PrincipalUser {
         return p.Address // unchanged for people, byte for byte
     }
-    return "service:" + p.AccountSqid + "/" + p.Name
+    if p.Name == "" {
+        return "app:" + strconv.FormatInt(p.AccountID, 10) + "/" + p.App
+    }
+    return "service:" + strconv.FormatInt(p.AccountID, 10) + "/" + p.Name
 }
 ```
 
@@ -281,7 +293,14 @@ limits move.
 | write | 30 / min | 120 / min |
 | ship | 10 / hour (per token) | 60 / hour |
 | instance | 60 / min | 60 / min (unchanged) |
-| domains attach/detach | instance budget | exempt (§4a) |
+| domains attach/detach | exempt (§4a) | exempt (§4a) |
+
+The domains row is exempt for every principal, person and service alike:
+`domainsGate` drops the instance budget and applies the convergence ceiling
+(§4a) keyed on `principalKey` without ever branching on kind. The exemption
+never depended on person-vs-service — the argument was always about the
+door (a hostname attach is not the per-repo call the instance budget was
+sized for) rather than about who was calling it.
 
 The service numbers are a judgement calibrated on "100 repos enabling Pages in
 a day" and "a push every 30 seconds sustained", not a derivation.
@@ -331,10 +350,20 @@ call sites rather than the name shows an app token today reaches more than the
 instance verbs:
 
 ```
-instances   manifest · list · create · get · update · delete   apiinstances.go
-domains     list · attach · detach            apidomains.go:154, 391, 473
-logs        read                              apilogs.go:48
+instances   list · create · get · update · delete   apiinstances.go
+domains     list · attach · detach                  apidomains.go:154, 391, 473
+logs        read                                     apilogs.go:48
 ```
+
+Nine doors, not ten: `PUT .../instances-manifest` is NOT in the legacy reach.
+The first draft of this list was built from the route registrations filed
+under "instances" rather than from each handler's actual gate, and it
+wrongly included the enable door on that basis. `handleAPIInstanceEnable`
+has always gated on `apiAccountApp` directly, which refuses a non-person at
+`cliUser` with a 401 — no app token has ever reached it. It is registered
+`svcrole.Set{}` and stays closed; reopening it to match a binding-spec table
+that once (wrongly) listed it would hand every app token a door to rewrite
+its own app's manifest.
 
 titogo's router uses its `CARLOS_INSTANCE_TOKEN` for the domains half — it
 re-attaches every hostname on every reload pass. A tidy `instance` role meaning

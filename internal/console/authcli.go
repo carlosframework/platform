@@ -155,12 +155,16 @@ const (
 	// on every move, so an unlimited exempt door would let one
 	// authenticated credential drive fleet-wide convergence at request
 	// rate — an alternating attach/detach loop on one host, for instance.
-	// 120/min is svcWriteBurst's own scale and 2x
-	// TestWildcardEnableIsNotRateLimited's per-minute volume, so it stays
-	// "not rate limited" in every sense a real caller experiences; it
-	// exists purely to cap how fast one credential can make every box look
-	// at the world again, not to throttle the exempt workload.
-	domainsCeilingBurst = 120 // per minute, the cliRateWindow, keyed on the principal
+	// 180/min is deliberately clear of svcWriteBurst (120) rather than
+	// merely above it: the two used to sit at the same number, which meant
+	// no test volume could land strictly between them, so a regression that
+	// put the write budget back onto this door (re-adding allowWrite to
+	// domainsGate) would refuse at the SAME threshold this ceiling does —
+	// nothing would fail. A real gap between the two numbers is what makes
+	// TestWildcardEnableIsNotRateLimited able to pick a volume that proves
+	// the write-budget exemption specifically, not just "some limiter or
+	// other let this through."
+	domainsCeilingBurst = 180 // per minute, the cliRateWindow, keyed on the principal
 )
 
 // rateLimiter is a fixed-window counter, keyed by whatever the caller thinks

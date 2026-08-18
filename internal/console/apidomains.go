@@ -5,14 +5,22 @@
 // the whole authorization; the agent's domains pass turns it into an alias
 // row, on the box that actually owns the route.
 //
-// The gate is the instance family's, verbatim (instanceGate, apiinstances.go):
-// the SAME two bearer shapes reach it — a member's user token, or an APP
-// token bound to one account and one app at mint time — and every refusal
-// before that proof is the same byte-identical 404. That reuse is deliberate:
-// titogo's router calls this door with its CARLOS_INSTANCE_TOKEN, the very
-// credential it already holds for instances, and a second hand-rolled gate
-// here would be a second place for the ordering (principal, budget,
-// readiness) to drift.
+// Attach and detach go through domainsGate, below — the instance family's
+// principal, binding and readiness checks, but with the instance-verb
+// WORKLOAD budget swapped for a CONVERGENCE-RATE ceiling (domainsCeilingBurst,
+// spec §4a): a Pages hub with wildcard DNS makes no per-repo hostname call at
+// all, so gating attach/detach on the per-minute instance budget would uplift
+// a call that isn't the workload that budget was sized for. The exemption
+// applies to every principal, person and service alike — it was never about
+// who is calling, only about what the door is. A debugging session chasing a
+// 429 here wants domainsCeilingBurst, not cliInstanceBurst.
+//
+// The rest of the gate IS the instance family's, verbatim: the same bearer
+// shapes reach it, and every refusal before the ceiling is the same
+// byte-identical 404. That reuse is deliberate: titogo's router calls this
+// door with its CARLOS_INSTANCE_TOKEN, the very credential it already holds
+// for instances, and a second hand-rolled gate here would be a second place
+// for the ordering (principal, budget, readiness) to drift.
 //
 // Two neutralities this file exists to keep:
 //   - a hostname another account holds answers 409 "hostname unavailable" and
