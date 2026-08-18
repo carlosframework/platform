@@ -694,14 +694,30 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 // no Reconcile and is not this mutex's problem.
 var reconcileMu sync.Mutex
 
-// reconcileSerialized is the one way any agent loop runs provision.Reconcile
-// — the mutex lives in a shared wrapper, not at the call sites, so a future
-// third caller cannot forget it. Pinned by
+// reconcileSerialized is the one way any agent loop runs the record-family
+// reconcile passes — the mutex lives in a shared wrapper, not at the call
+// sites, so a future third caller cannot forget it. Pinned by
 // TestReconcileSerializedHoldsTheMutex.
+//
+// BOTH families run here, under ONE hold of the mutex: the instance pass and
+// the sidecar pass. Each pass's removal phase is scoped to its own route Kind
+// (provision.ReconcileSidecars' doc comment), so they cannot delete each
+// other's rows — but they read and write the same registry, and the
+// overlapping-pass hazard the mutex exists for (a route minted by a newer
+// pass looking exactly like a retired record to an older one) applies within
+// each family just as much. Running them as one serialized unit also means a
+// caller cannot converge instances while leaving sidecars a tick behind.
+//
+// Errors are JOINED rather than short-circuited: a sidecar-side failure must
+// not hide an instance-side one, and neither must stop the other running —
+// each pass is independently safe to run and independently valuable.
 func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
-	return provision.Reconcile(ctx, s, reg, cfg)
+	return errors.Join(
+		provision.Reconcile(ctx, s, reg, cfg),
+		provision.ReconcileSidecars(ctx, s, reg, cfg),
+	)
 }
 
 // bounce builds the restart callback SyncExec calls for a route whose

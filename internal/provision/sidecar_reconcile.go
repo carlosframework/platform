@@ -1,0 +1,462 @@
+package provision
+
+// ReconcileSidecars turns bucket SIDECAR records into registry routes, for
+// THIS agent's own region, pool set and inbound posture. Spec:
+// docs/superpowers/specs/2026-08-17-sidecar-members-design.md §4, §8.
+//
+// It is Reconcile's twin, one record family over, and it is deliberately a
+// separate pass rather than a widening of that one: the two families answer
+// different questions about a box (can it SERVE vs may it RUN), and a single
+// loop would have had to carry a Kind branch through every phase — including
+// the removal phase, where a missed branch deletes production rows.
+//
+// Which makes the collision this file exists to close worth stating plainly.
+// Reconcile's removal phase is scoped by Provisioned, region, pool and
+// absence-from-records. A sidecar row is Provisioned too (that flag is what
+// grants a pass removal authority over a row), and it can never appear in the
+// INSTANCE record set — so, unguarded, that pass deletes every sidecar row on
+// every tick: minted by this pass, destroyed by that one, forever, with no
+// error anywhere and nothing in the logs that reads as a failure. Each pass's
+// removal authority is therefore scoped to its OWN Kind, asserted from both
+// sides (TestInstanceReconcileNeverRemovesSidecarRows,
+// TestSidecarReconcileRemovesOnlyItsOwnKind).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// SidecarKind is the route Kind every sidecar row carries — the whole basis
+// of each pass's removal authority, and the value the edge refuses outright.
+// A literal in two passes' removal conditions is a typo away from a fleet
+// deletion, so both read this constant.
+const SidecarKind = "sidecar"
+
+// sidecarCoSpawnSuffix names the LEGACY, file-staged co-spawn: a sidecar
+// attached to a host by dropping <DataDir>/<host>-sidecar.env
+// (internal/activator/backend_exec.go). It is legacy but LIVE — Eleven runs
+// on it today — so a host that already has one is refused a native sidecar
+// row. One host, one mechanism.
+const sidecarCoSpawnSuffix = "-sidecar.env"
+
+// sidecarArgsJSON renders a manifest's argv as the wire text registry.Route's
+// Args column carries: "" for nil/empty (no argv), else the JSON array. Same
+// shape and same reason as seedJSON — json.Marshal of a nil slice is "null",
+// which is neither empty nor a usable argv.
+func sidecarArgsJSON(m SidecarManifest) string {
+	if len(m.Args) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(m.Args) // []string always marshals; err is unreachable
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// sidecarChannel resolves the channel a sidecar's row is pinned to: the
+// record's own if it states one, else the app manifest's. The record wins
+// because it is the per-sidecar authorization; the manifest is the app-wide
+// default a record may simply not repeat.
+func sidecarChannel(rec SidecarRecord, m SidecarManifest) string {
+	if rec.Channel != "" {
+		return rec.Channel
+	}
+	return m.Channel
+}
+
+// sidecarPlacement resolves the placement policy a record is placed under
+// (design §8). The record wins when it states one — it is the workload's own
+// requirement — and the manifest's PlacementOrDefault answers otherwise, so
+// an app-wide "everything I run must sit somewhere with no inbound path"
+// holds for records that never mention placement.
+func sidecarPlacement(rec SidecarRecord, m SidecarManifest) string {
+	if rec.Placement != "" {
+		return rec.Placement
+	}
+	return m.PlacementOrDefault()
+}
+
+// sidecarRouteFor is the one answer to "what route does this sidecar record
+// describe" — the mint builds from it and the converge branch compares
+// against it, so a shape this pass would mint and a shape it calls converged
+// can never drift apart (routeFor's rule, same reason).
+//
+// Socket and Addr are deliberately left EMPTY, and that is the whole
+// reachability story: a sidecar binds nothing and nothing dials it. The edge
+// refuses Kind == "sidecar" outright (design §6.2) rather than relying on
+// this omission, but the row must not carry an address for any future arm to
+// find either.
+//
+// DBPath, by contrast, IS derived: a sidecar gets a database like any other
+// tenant, and a hibernating route whose row carried no path would be swept up
+// by ops.FleetDBs' dataDir glob and replicated box-wide as if it never slept
+// (routeFor's comment records what that costs).
+//
+// The ceilings are materialized onto the row from the manifest precisely so
+// the activator's sweeper never needs a bucket read to decide a worker has
+// outrun its limits.
+func sidecarRouteFor(rec SidecarRecord, m SidecarManifest, dataDir string) registry.Route {
+	return registry.Route{
+		Host: rec.Host, Slug: rec.Name, Kind: SidecarKind,
+		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
+		Channel: sidecarChannel(rec, m), Environment: rec.Environment,
+		DBPath:        DefaultDBPath(dataDir, rec.Host),
+		Hibernate:     m.HibernateOrDefault(),
+		Args:          sidecarArgsJSON(m),
+		IdleSeconds:   int(m.IdleOrDefault() / time.Second),
+		MaxRunSeconds: int(m.MaxRunOrDefault() / time.Second),
+		Provisioned:   true,
+		Status:        "ready",
+	}
+}
+
+// coSpawnStaged reports whether host already has a legacy file-staged
+// co-spawn in dataDir. A read error other than "not there" answers TRUE: not
+// minting is the reversible direction, and a host whose staging state cannot
+// be established is exactly the host a second mechanism must not be attached
+// to.
+func coSpawnStaged(dataDir, host string) bool {
+	_, err := os.Stat(filepath.Join(dataDir, host+sidecarCoSpawnSuffix))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
+}
+
+// ReconcileSidecars materializes bucket sidecar records into registry routes
+// for this box's region, pools and inbound posture: mint on appearance,
+// converge the manifest-owned columns, remove on record deletion — removal
+// only for Kind "sidecar" routes this pass (or an earlier one running the
+// same scope) minted, marked by Provisioned.
+//
+// Per-item failures log and skip. A failed account-manifest or record read
+// additionally disables the removal phase for the WHOLE pass: a transient
+// read failure must never mass-retire a tenant's fleet. Minting is additive
+// and always safe, so it proceeds regardless.
+//
+// Three states decline to MINT while leaving the record in the pass's record
+// set — so removal never fires for them either, because declining to create
+// is reversible and deleting a row is not (registry.Delete purges the route's
+// capability grants, and nothing else would put the row back):
+//
+//   - the app is in the trash (domains.Reconcile drops its routes on its own
+//     authority; minting here would re-raise them every tick),
+//   - the app's sidecars manifest is absent or unreadable (no argv to run,
+//     and no ceilings to stamp),
+//   - the record's placement is not one this box satisfies (design §8).
+func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+
+	known, readFailed, err := knownAccounts(ctx, s)
+	if err != nil {
+		return err
+	}
+
+	// --- collect in-scope records --------------------------------------------
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return fmt.Errorf("provision: list apps: %w", err)
+	}
+	recs := map[string]SidecarRecord{} // host -> record, in-scope only
+	// protect holds hosts whose record KEY parsed but whose body could not be
+	// trusted — unparseable JSON, a body disagreeing with its own path, or a
+	// shape this binary refuses. Such a host must NEVER read as "the bucket
+	// retired it": a non-additive record encoding change reaching an older
+	// binary would make EVERY record fail exactly this way, and one tick would
+	// then delete every sidecar in scope. Narrower than readFailed (which
+	// vetoes removal for the whole pass): only the unusable host is held back.
+	protect := map[string]bool{}
+	for _, key := range keys {
+		acct, app, name, ok := ParseSidecarKey(key, known)
+		if !ok {
+			continue
+		}
+		// Derived from the KEY, never from the body: the body is what is
+		// under suspicion in every branch below.
+		host := SidecarHost(name, app, acct)
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("provision: skipping sidecar record %s: read failed: %v", key, err)
+			// Its absence from recs below must not read as "the bucket retired
+			// it" — a transient Get failure disables removal for the whole
+			// pass, same as an unreadable account manifest.
+			readFailed = true
+			continue
+		}
+		var rec SidecarRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			log.Printf("provision: skipping sidecar record %s: malformed: %v", key, err)
+			protect[host] = true
+			continue
+		}
+		if rec.Name != name || rec.Account != acct || rec.App != app {
+			log.Printf("provision: skipping sidecar record %s: disagrees with its own path (name=%q account=%q app=%q)",
+				key, rec.Name, rec.Account, rec.App)
+			protect[host] = true
+			continue
+		}
+		// ValidateSidecarShape is the console create door's policy check — but
+		// a door is not a guarantee about what is already in the bucket:
+		// anything with bucket write access, and any record written by a
+		// different (older, or future) writer, arrives here unexamined. Both
+		// doors hold the invariant, neither trusts the other. Protected like a
+		// corrupted body, and for the same reason: a record that cannot be
+		// used is not a record that was retired.
+		if err := ValidateSidecarShape(rec); err != nil {
+			log.Printf("provision: skipping sidecar record %s: invalid shape: %v", key, err)
+			protect[host] = true
+			continue
+		}
+		// The host is DERIVED from the identity, never taken on trust: it
+		// becomes a database path and a registry primary key, and a record
+		// free to state its own host could name any row on the box.
+		if rec.Host != host {
+			log.Printf("provision: skipping sidecar record %s: host %q is not %q", key, rec.Host, host)
+			protect[host] = true
+			continue
+		}
+		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+			continue // another agent's jurisdiction, not this pass's business
+		}
+		// Two records claiming one host is a collision this pass cannot
+		// arbitrate silently: whichever this listing reaches FIRST wins, and
+		// the loser is skipped loudly rather than overwriting the winner in
+		// the map with no trace of the conflict.
+		if prev, dup := recs[rec.Host]; dup {
+			log.Printf("provision: duplicate sidecar host %s: keeping %s, skipping %s", rec.Host,
+				SidecarRecordKey(prev.Account, prev.App, prev.Name), key)
+			continue
+		}
+		recs[rec.Host] = rec
+	}
+
+	// --- manifest cache, per (acct, app), lazily ------------------------------
+	// known=false covers BOTH "no manifest" and "the read failed", and in both
+	// cases this pass declines to mint or converge: every manifest-owned
+	// column (argv, the ceilings, hibernation) would otherwise be stamped from
+	// a zero value — an empty argv over a working one, on a blip. This is
+	// seedFor's seedKnown discipline, applied to a family where the manifest
+	// carries the RUN instruction rather than a seed.
+	manCache := map[acctApp]SidecarManifest{}
+	manKnown := map[acctApp]bool{}
+	manSeen := map[acctApp]bool{}
+	manifestFor := func(acct, app string) (SidecarManifest, bool) {
+		k := acctApp{acct, app}
+		if manSeen[k] {
+			return manCache[k], manKnown[k]
+		}
+		manSeen[k] = true
+		m, err := GetSidecarManifest(ctx, s, acct, app)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Absence IS the answer (design §3.1): sidecars are not
+				// enabled for this app. Not a read failure — removal stays
+				// armed for the pass — but the records themselves stay in
+				// recs, so nothing of theirs is retired on it.
+				log.Printf("provision: %s/%s has sidecar records but no sidecars manifest — not minting", acct, app)
+				return SidecarManifest{}, false
+			}
+			log.Printf("provision: sidecar manifest %s/%s: read failed: %v", acct, app, err)
+			readFailed = true
+			return SidecarManifest{}, false
+		}
+		manCache[k], manKnown[k] = *m, true
+		return manCache[k], manKnown[k]
+	}
+
+	trashed := trashGate(ctx, s, "sidecar")
+
+	// --- mint / converge -------------------------------------------------------
+	routes, err := reg.List()
+	if err != nil {
+		return fmt.Errorf("provision: list routes: %w", err)
+	}
+	byHost := map[string]registry.Route{}
+	for _, rt := range routes {
+		byHost[rt.Host] = rt
+	}
+
+	for _, rec := range recs {
+		if trashed(rec.Account, rec.App) {
+			continue
+		}
+		m, mKnown := manifestFor(rec.Account, rec.App)
+		if !mKnown {
+			continue
+		}
+		// Placement (design §8). "none" is a property of the BOX's network;
+		// "no-inbound" is a requirement of the WORKLOAD, and the point of the
+		// two halves being independent is that a member gets a mechanical
+		// guarantee rather than an operator's promise.
+		if place := sidecarPlacement(rec, m); place == PlacementNoInbound && cfg.Inbound != InboundNone {
+			log.Printf("provision: not placing sidecar %s here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
+				rec.Host, place, cfg.Inbound)
+			continue
+		}
+		existing, ok := byHost[rec.Host]
+		switch {
+		case !ok:
+			// One host, one mechanism: a host already carrying the legacy
+			// file-staged co-spawn must not ALSO get a native sidecar row, or
+			// the same workload runs twice under two owners that know nothing
+			// of each other.
+			if coSpawnStaged(cfg.DataDir, rec.Host) {
+				log.Printf("provision: REFUSING to mint sidecar %s: %s%s is staged on this box — "+
+					"the legacy file co-spawn and a native sidecar row are two mechanisms for one host; "+
+					"remove the file to migrate this host onto sidecar records",
+					rec.Host, rec.Host, sidecarCoSpawnSuffix)
+				continue
+			}
+			nr := sidecarRouteFor(rec, m, cfg.DataDir)
+			if cfg.DryRun {
+				log.Printf("provision: dry-run: would mint sidecar route %s (app %q acct %q channel %q args %s)",
+					rec.Host, rec.App, rec.Account, nr.Channel, nr.Args)
+				continue
+			}
+			if err := reg.Upsert(nr); err != nil {
+				log.Printf("provision: mint sidecar %s: %v", rec.Host, err)
+				continue
+			}
+			log.Printf("provision: minted sidecar route %s (app %q acct %q args %s)", rec.Host, rec.App, rec.Account, nr.Args)
+		case existing.Kind == SidecarKind && existing.Provisioned &&
+			existing.App == rec.App && existing.Account == rec.Account:
+			convergeSidecar(reg, existing, rec, m, cfg)
+		default:
+			// A row exists at this host that this pass does not own. There is
+			// deliberately NO adoption path here, unlike the instance pass:
+			// the .sidecar.internal suffix is reserved and refused at every
+			// door a name could enter through, so no hand-added row to
+			// backfill can legitimately exist — and adoption is an authority
+			// TRANSFER (it is what grants the removal phase power over a row),
+			// never a shape coincidence.
+			log.Printf("provision: %s exists but is not a sidecar row this pass owns (kind %q provisioned %v app %q acct %q) — leaving it alone",
+				rec.Host, existing.Kind, existing.Provisioned, existing.App, existing.Account)
+		}
+	}
+
+	// --- removal, only when nothing failed to read this pass --------------------
+	// Four conditions, each load-bearing: this pass's OWN Kind (the guard at
+	// the top of this file — the instance pass carries its mirror), Provisioned
+	// (the flag, not the app and not the channel, is what grants removal
+	// authority; a hand-added row never has it), scope (this box's own
+	// region/pool jurisdiction), and absence from the record set this pass just
+	// read (the bucket's own decision to retire the sidecar, not a guess).
+	if !readFailed {
+		for _, rt := range routes {
+			if rt.Kind != SidecarKind || !rt.Provisioned {
+				continue
+			}
+			if rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
+				continue
+			}
+			if _, ok := recs[rt.Host]; ok {
+				continue
+			}
+			if protect[rt.Host] {
+				log.Printf("provision: not removing sidecar %s: its record exists but could not be read cleanly this pass", rt.Host)
+				continue
+			}
+			if cfg.DryRun {
+				log.Printf("provision: dry-run: would remove retired sidecar route %s (record gone)", rt.Host)
+				continue
+			}
+			if err := reg.Delete(rt.Host); err != nil {
+				log.Printf("provision: remove retired sidecar route %s: %v", rt.Host, err)
+				continue
+			}
+			log.Printf("provision: removed retired sidecar route %s (record gone)", rt.Host)
+		}
+	}
+	return nil
+}
+
+// convergeSidecar applies the columns the record and the manifest are
+// authoritative for onto a row this pass owns. Narrow UPDATEs throughout,
+// never a re-Upsert: a read-modify-write racing the activator's own writes
+// (a worker's reported version, its next-due stamp) would clobber them.
+//
+// The split of authority is the same one the design states: the RECORD owns
+// channel and environment (what this sidecar runs and which config it gets —
+// the #130 discipline), the MANIFEST owns argv, the ceilings and hibernation
+// (app-wide policy). Both are re-stamped every pass, exactly as an instance's
+// seed is, because truth lives in the bucket and a box-local edit to one of
+// these columns is drift, not a decision.
+//
+// Every write logs on success as well as on failure: these are the writes
+// that REVERT an operator's own `carlos route` edit, and a row that moved with
+// nothing saying so is the failure class behind #130 seen from the outside.
+func convergeSidecar(reg *registry.Registry, existing registry.Route, rec SidecarRecord, m SidecarManifest, cfg ReconcileConfig) {
+	want := sidecarRouteFor(rec, m, cfg.DataDir)
+
+	if want.Channel != "" && existing.Channel != want.Channel {
+		if cfg.DryRun {
+			log.Printf("provision: dry-run: would converge sidecar %s channel %s -> %s", rec.Host, existing.Channel, want.Channel)
+		} else if err := reg.SetChannel(rec.Host, want.Channel); err != nil {
+			log.Printf("provision: converge channel on sidecar %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged sidecar %s channel %s -> %s", rec.Host, existing.Channel, want.Channel)
+		}
+	}
+	if existing.Environment != want.Environment {
+		if cfg.DryRun {
+			log.Printf("provision: dry-run: would converge sidecar %s environment %q -> %q", rec.Host, existing.Environment, want.Environment)
+		} else if err := reg.SetEnvironment(rec.Host, want.Environment); err != nil {
+			log.Printf("provision: converge environment on sidecar %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged sidecar %s environment %q -> %q", rec.Host, existing.Environment, want.Environment)
+		}
+	}
+	if existing.Hibernate != want.Hibernate {
+		if cfg.DryRun {
+			log.Printf("provision: dry-run: would converge sidecar %s hibernate %v -> %v", rec.Host, existing.Hibernate, want.Hibernate)
+		} else if err := reg.SetHibernate(rec.Host, want.Hibernate); err != nil {
+			log.Printf("provision: converge hibernate on sidecar %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged sidecar %s hibernate %v -> %v", rec.Host, existing.Hibernate, want.Hibernate)
+		}
+	}
+	if existing.Args != want.Args {
+		if cfg.DryRun {
+			log.Printf("provision: dry-run: would converge sidecar %s args %s -> %s", rec.Host, existing.Args, want.Args)
+		} else if err := reg.SetArgs(rec.Host, want.Args); err != nil {
+			log.Printf("provision: converge args on sidecar %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged sidecar %s args %s -> %s", rec.Host, existing.Args, want.Args)
+		}
+	}
+	// One UPDATE for both ceilings, because they are one policy: the idle
+	// window and the run ceiling together decide when the sweeper stops a
+	// worker, and a row carrying the new idle under the old maximum (or the
+	// reverse) is a combination the manifest never stated.
+	if existing.IdleSeconds != want.IdleSeconds || existing.MaxRunSeconds != want.MaxRunSeconds {
+		if cfg.DryRun {
+			log.Printf("provision: dry-run: would converge sidecar %s ceilings %d/%d -> %d/%d", rec.Host,
+				existing.IdleSeconds, existing.MaxRunSeconds, want.IdleSeconds, want.MaxRunSeconds)
+		} else if err := reg.SetWorkerLimits(rec.Host, want.IdleSeconds, want.MaxRunSeconds); err != nil {
+			log.Printf("provision: converge ceilings on sidecar %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged sidecar %s ceilings %d/%d -> %d/%d", rec.Host,
+				existing.IdleSeconds, existing.MaxRunSeconds, want.IdleSeconds, want.MaxRunSeconds)
+		}
+	}
+	// The columns nothing converges in place: the database path (moving it
+	// under a running process would point it at a second copy of its own
+	// data) and the two reachability columns a sidecar row must never carry.
+	// Reported, never rewritten — `carlos remove` purges a route's capability
+	// grants, so it is a last resort, not a routine fix.
+	if existing.DBPath != want.DBPath || existing.Socket != "" || existing.Addr != "" {
+		log.Printf("provision: sidecar %s: row disagrees with the shape this record describes "+
+			"(db %q/%q socket %q addr %q) — not converged in place; a sidecar binds nothing, "+
+			"so a socket or addr on this row is a row that was not minted by this pass",
+			rec.Host, existing.DBPath, want.DBPath, existing.Socket, existing.Addr)
+	}
+}

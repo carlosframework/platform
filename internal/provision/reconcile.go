@@ -39,6 +39,13 @@ type ReconcileConfig struct {
 	DataDir string
 	// Now is the clock seam; nil = time.Now.
 	Now func() time.Time
+	// Inbound is this box's inbound-work declaration (CARLOS_INBOUND, design
+	// §8). "" and InboundAny are today's behaviour exactly — an inert
+	// default, the apps-domain-style gate this repo already uses — and
+	// InboundNone means the box serves sidecar work only: no certs, no
+	// inbound ports, possibly a private subnet with egress-only networking.
+	// Read by ReconcileSidecars' placement gate.
+	Inbound string
 	// DryRun reports what the pass would do and writes nothing — not to the
 	// registry, not anywhere. The backfill mitigation (design §4.3): a
 	// production route is adopted only after someone has read what adopting
@@ -46,6 +53,16 @@ type ReconcileConfig struct {
 	// authority over that row.
 	DryRun bool
 }
+
+// InboundAny and InboundNone are the closed vocabulary ReconcileConfig.Inbound
+// is read against — the BOX's half of design §8's two independent halves (the
+// record's half is PlacementAny/PlacementNoInbound). "" reads as InboundAny:
+// a box that has not been told is a box that serves, which is every box that
+// exists today.
+const (
+	InboundAny  = "any"
+	InboundNone = "none"
+)
 
 // acctApp identifies one app within one account — the unit both the record
 // scan and the manifest/seed cache below key on, since app names are unique
@@ -478,25 +495,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// minting is the reversible direction, and a bucket writer who could
 	// plant a marker to stall minting can already retire the instance
 	// outright by deleting its record.
-	trashCache := map[acctApp]bool{}
-	trashSeen := map[acctApp]bool{}
-	trashedFor := func(acct, app string) bool {
-		k := acctApp{acct, app}
-		if trashSeen[k] {
-			return trashCache[k]
-		}
-		trashSeen[k] = true
-		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
-		switch {
-		case err != nil:
-			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
-			trashCache[k] = true
-		case tomb != nil:
-			log.Printf("provision: %s/%s is in the trash — not minting instance routes for it", acct, app)
-			trashCache[k] = true
-		}
-		return trashCache[k]
-	}
+	trashedFor := trashGate(ctx, s, "instance")
 
 	// --- mint / converge / conflict -------------------------------------------
 	routes, err := reg.List()
@@ -650,6 +649,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// the adoption guard is not mistaken for a standing guarantee.
 	if !readFailed {
 		for _, rt := range routes {
+			// Removal authority is scoped to this pass's OWN kind. A sidecar
+			// row is Provisioned too — that flag is what grants a pass removal
+			// authority — and it can never appear in the INSTANCE record set,
+			// so without this guard the two passes would delete each other's
+			// rows on every tick, forever, with no error anywhere and nothing
+			// in the logs that reads as a failure. ReconcileSidecars carries
+			// the mirror of this guard; both directions are asserted
+			// (TestInstanceReconcileNeverRemovesSidecarRows).
+			if rt.Kind == SidecarKind {
+				continue
+			}
 			if !rt.Provisioned || rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
 				continue
 			}
@@ -720,6 +730,38 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 		known[sqid] = true
 	}
 	return known, readFailed, nil
+}
+
+// trashGate builds the per-(acct, app) "is this app in the trash" predicate
+// both record passes gate MINTING on, caching each answer for the pass. what
+// names the route family in the log line ("instance", "sidecar") and is the
+// only thing that differs between the two callers — one implementation, so
+// the two families cannot come to disagree about what a trash marker means.
+//
+// The predicate answers TRUE for an unreadable or malformed marker as well as
+// a valid one: not minting is the reversible direction, and a bucket writer
+// who could plant a marker to stall minting can already retire the record
+// outright.
+func trashGate(ctx context.Context, s release.Store, what string) func(acct, app string) bool {
+	cache := map[acctApp]bool{}
+	seen := map[acctApp]bool{}
+	return func(acct, app string) bool {
+		k := acctApp{acct, app}
+		if seen[k] {
+			return cache[k]
+		}
+		seen[k] = true
+		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		switch {
+		case err != nil:
+			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
+			cache[k] = true
+		case tomb != nil:
+			log.Printf("provision: %s/%s is in the trash — not minting %s routes for it", acct, app, what)
+			cache[k] = true
+		}
+		return cache[k]
+	}
 }
 
 // poolServed reports whether pool is one this box serves. An empty

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1051,6 +1052,43 @@ func TestReconcileSerializedHoldsTheMutex(t *testing.T) {
 	}
 	if hits == 0 {
 		t.Fatal("the probe store was never consulted — this test pinned nothing")
+	}
+}
+
+// TestReconcileSerializedRunsBothRecordFamilies pins the wiring: the sidecar
+// pass runs from the SAME serialized entry point as the instance pass, under
+// the same mutex hold. Wired anywhere else it would either race the instance
+// pass over one registry, or (worse) be forgotten by one of the two loops and
+// converge only every five minutes — or never.
+func TestReconcileSerializedRunsBothRecordFamilies(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	sqid := domains.Sqid(2)
+	manifest := []byte(`{"id":2,"sqid":"` + sqid + `","name":"Eleven","created_at":"2026-08-02T09:00:00Z"}`)
+	if _, err := s.Put(ctx, "accounts/"+sqid+"/account.json", manifest, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := provision.PutSidecarManifest(ctx, s, sqid, "eleven", provision.SidecarManifest{
+		Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}, Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	host := provision.SidecarHost("bot", "eleven", sqid)
+	if err := provision.CreateSidecarRecord(ctx, s, provision.SidecarRecord{
+		Schema: 1, Name: "bot", Host: host, App: "eleven", Account: sqid, Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := restartTestRegistry(t)
+	if err := reconcileSerialized(ctx, s, reg, provision.ReconcileConfig{DataDir: t.TempDir()}); err != nil {
+		t.Fatalf("reconcileSerialized: %v", err)
+	}
+
+	rt, err := reg.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt == nil {
+		t.Fatal("no sidecar route minted — the sidecar pass must run from reconcileSerialized, beside the instance pass and inside its mutex")
 	}
 }
 
