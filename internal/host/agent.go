@@ -143,6 +143,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/agentsock"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
@@ -276,6 +277,43 @@ func RunAgent(args []string) {
 		svc.Start()
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
+
+		// The agent socket: the one channel a sidecar dials back over
+		// (internal/agentsock, Task 7). Constructed only in this branch —
+		// the same condition that constructs the activator — because with
+		// hibernation off there are no workers on the box at all, and
+		// nothing would ever call in. cfg.AgentSocket is never empty here:
+		// activator.ConfigFromEnv defaults it to DefaultAgentSocket.
+		//
+		// The cancel is deferred right here, not called explicitly at the
+		// shutdown site below: RunAgent's defers run LIFO at return, so this
+		// one (registered first) fires AFTER the shutdown block's own
+		// `defer cancel()` for svc.Shutdown's context — i.e. once the
+		// children are already down — while staying the one place this
+		// context's lifetime is decided, which is what satisfies go vet's
+		// lostcancel check.
+		agentSockCtx, agentSockCancel := context.WithCancel(context.Background())
+		defer agentSockCancel()
+		agentSrv := agentsock.New(svc)
+		go serveAgentSocket(agentSockCtx, cfg.AgentSocket, agentSrv.Serve)
+		log.Printf("agent: agent socket armed at %s", cfg.AgentSocket)
+
+		// The boot pass (Task 8): a sidecar that does not hibernate must be
+		// running whenever the agent is — an agent restart otherwise leaves
+		// it down until a request or its due time happens to arrive, and an
+		// always-on worker has no request path at all to wake it. Run off
+		// the startup path (its own goroutine, not blocking RunAgent) since
+		// WakeWorker can block for the settle window per host and this must
+		// never delay the edge coming up; runWorkerBootPass itself wakes
+		// its candidates concurrently, bounded, rather than serially.
+		go func() {
+			routes, err := reg.List()
+			if err != nil {
+				log.Printf("agent: worker boot pass: list routes: %v", err)
+				return
+			}
+			runWorkerBootPass(routes, svc.WakeWorker)
+		}()
 	}
 
 	// Fleet box binding publish, startup half (customer-fleets plan, Task 6):
@@ -337,6 +375,118 @@ func RunAgent(args []string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		svc.Shutdown(ctx)
+		// The agent socket's own defer (above, at its construction) stops it
+		// once this function returns — after Shutdown, per the LIFO ordering
+		// explained there. Service is single-use once Shutdown has run (its
+		// lifeCtx is cancelled), so there is nothing left to authorize a call
+		// against by the time the socket actually stops either way.
+	}
+}
+
+// --- Task 8: the agent socket's retry/backoff, and the worker boot pass ----
+
+// workersToStart is the boot pass's selection: a sidecar that does not
+// hibernate must be running whenever the agent is. A hibernating sidecar is
+// deliberately NOT started here — it waits for its due time, an operator
+// command, or (later) a delivery signal, which is the whole point of the
+// class. Status is checked the same way the due-time sweep checks it
+// (activator.go's sweepOnce): only "ready" (or the legacy "" some pre-status
+// rows carry) is eligible — a row still provisioning, or draining, must not
+// be spawned.
+func workersToStart(routes []registry.Route) []registry.Route {
+	var out []registry.Route
+	for _, rt := range routes {
+		if rt.Kind == "sidecar" && !rt.Hibernate && (rt.Status == "" || rt.Status == "ready") {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// workerBootConcurrency bounds how many sidecars the boot pass wakes at
+// once. WakeWorker blocks for the settle window (activator's sidecarSettle,
+// 10s in production) whenever a child never calls /v1/ready — a slow or
+// silent sidecar, or simply one that only survives the window rather than
+// reporting early — so an unbounded fan-out could still spawn every child on
+// the box in the same instant (a thundering herd against S3 leases and
+// restore reads), while a serial pass would cost up to 10 seconds PER
+// sidecar of agent startup. This bound trades both off: bounded fan-out, not
+// one-at-a-time.
+const workerBootConcurrency = 8
+
+// runWorkerBootPass wakes every route workersToStart selects out of routes,
+// concurrently (bounded by workerBootConcurrency) rather than one at a time
+// — see workerBootConcurrency's doc comment for why serial is too slow and
+// unbounded is too bursty. wake is svc.WakeWorker in production; a seam here
+// so the concurrency shape is testable without a real activator.Service. A
+// wake that errors is logged and does not stop the rest — one sidecar that
+// can't come up must not strand every other one on the box at boot.
+func runWorkerBootPass(routes []registry.Route, wake func(registry.Route) error) {
+	toStart := workersToStart(routes)
+	if len(toStart) == 0 {
+		return
+	}
+	sem := make(chan struct{}, workerBootConcurrency)
+	var wg sync.WaitGroup
+	for _, rt := range toStart {
+		rt := rt
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := wake(rt); err != nil {
+				log.Printf("agent: worker boot pass: wake %s: %v", rt.Host, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// agentSocketRetryBase/Cap bound the agent socket's rebind backoff — vars,
+// not consts, so a test can shrink them (sidecarSettle's precedent in
+// internal/activator).
+var (
+	agentSocketRetryBase = time.Second
+	agentSocketRetryCap  = 30 * time.Second
+)
+
+// serveAgentSocket runs serve (agentsock.Server.Serve in production) in a
+// retry loop with doubling backoff, forever, until ctx is cancelled. serve
+// is a seam so the retry/backoff shape is testable without a real unix
+// socket.
+//
+// A failed bind must NEVER be fatal to the agent: agentsock.Serve
+// deliberately REFUSES a socket another listener already owns (rather than
+// unlinking it) to prevent two agents both believing they own the box's
+// workers, and on an agent restart the old process's listener can take a
+// few seconds to release — that refusal is expected and transient. An agent
+// that exited because a socket was briefly busy would take down every route
+// on the box, so this loop only ever logs and retries; it has no path that
+// calls log.Fatal or returns an error to a caller who might.
+//
+// A clean return from serve (nil, once ctx is cancelled — agentsock.Serve's
+// own contract) ends the loop immediately with no retry: that is a normal
+// shutdown, not a failure.
+func serveAgentSocket(ctx context.Context, path string, serve func(context.Context, string) error) {
+	backoff := agentSocketRetryBase
+	for {
+		err := serve(ctx, path)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Printf("agent: agent socket %s: %v — retrying in %s", path, err, backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		backoff *= 2
+		if backoff > agentSocketRetryCap {
+			backoff = agentSocketRetryCap
+		}
 	}
 }
 

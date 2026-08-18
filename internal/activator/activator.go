@@ -189,9 +189,17 @@ type Backend interface {
 // in production (routes.next_due), so a sleeping host's timer survives agent
 // restarts instead of dying with the process. *registry.Registry satisfies it
 // directly.
+//
+// SetVersions rides along here rather than on a separate interface (Task 8):
+// the registry handle Service already holds for the due-time index is the
+// same one that owns routes.version/prev_version, and in every deployment
+// (production and every test in this package) the two are the same
+// *registry.Registry — a second interface would only name a distinction
+// that doesn't exist anywhere it's used. NoteWorkerReady is its one caller.
 type DueStore interface {
 	SetNextDue(host string, due int64) error
 	DueInstances(now int64) ([]registry.Route, error)
+	SetVersions(host, ver, prev string) error
 }
 
 // Lease is a held-but-not-yet-replicating lease (wake in progress; Eleven's
@@ -1339,25 +1347,50 @@ func (a *Service) NoteWorkerContact(host string) {
 // NoteWorkerReady records a worker's own "I am up" — last-activity, the build
 // it reports running, and the end of its settle window. Deliberately the
 // child's claim, not ours: §9.2's honesty rule is that a sidecar which never
-// reports shows unknown, never "current". (Task 8 additionally persists the
-// version through the registry's version setter; this is the in-memory half
-// the agent socket needs today.)
+// reports shows unknown, never "current".
 //
 // It acts on a WAKING entry as well as an awake one — that is the whole point
 // of the settle window: a child that boots fast says so and its wake resolves
 // immediately instead of waiting out sidecarSettle.
+//
+// The registry write (Task 8) is the durable half of the same claim — the
+// in-memory e.workerVersion above is what the agent itself remembers between
+// restarts of nothing; the row is what `carlos sidecars ls` and everything
+// else off-process reads. It happens OUTSIDE a.mu: SetVersions is a SQL
+// write, and nothing under the entry lock should wait on disk.
+//
+// An EMPTY version is never written. §9.2's rule is that a sidecar which
+// never reports shows unknown — and the registry's own default for an
+// unset version IS the empty string (SetVersions is never called for a
+// fresh row), so "unknown" is represented by an ABSENT write, not by a
+// stamped "". Calling SetVersions with "" here would be a stamp: it would
+// overwrite whatever version the row already carried (from an earlier
+// report, or an adopt pass) with a value that reads as "verified empty"
+// rather than "this child said nothing this time" — the overclaim the rule
+// exists to forbid. So an empty report still ends the settle window and
+// stamps last-activity (the child IS up; it just isn't naming a build) and
+// simply skips the write.
 func (a *Service) NoteWorkerReady(host, version string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	e := a.entries[host]
 	if e == nil || !e.worker {
+		a.mu.Unlock()
 		return
 	}
 	e.lastActive = a.now()
 	e.workerVersion = version
+	prev := e.route.Version
 	if !e.readyNoted {
 		e.readyNoted = true
 		close(e.readyc)
+	}
+	a.mu.Unlock()
+
+	if version == "" {
+		return
+	}
+	if err := a.due.SetVersions(host, version, prev); err != nil {
+		log.Printf("activator: record worker version for %s: %v", host, err)
 	}
 }
 

@@ -2623,6 +2623,63 @@ func TestWorkerReadyEndsSettleWindowEarly(t *testing.T) {
 	}
 }
 
+// TestNoteWorkerReadyPersistsVersionToRegistry pins Task 8's registry half:
+// a worker's own claim over the agent socket must land on the row through
+// the registry's existing version setter, so `carlos sidecars ls` (and
+// anything else reading routes.version) can see it — not just the in-memory
+// entry the agent socket itself consults.
+func TestNoteWorkerReadyPersistsVersionToRegistry(t *testing.T) {
+	a, b, _, reg := testActivator(t, time.Hour)
+	host := "bot.x.internal"
+	if err := reg.Upsert(testWorkerRoute(host)); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := a.WakeWorker(testWorkerRoute(host)); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	noteReadyAsChild(t, a, b, host, "v9")
+
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version != "v9" {
+		t.Fatalf("registry Version = %q, want %q", rt.Version, "v9")
+	}
+}
+
+// TestNoteWorkerReadyEmptyVersionNeverStampsUnknown pins §9.2's honesty rule:
+// a child that reports ready with no version claim must leave the registry
+// column exactly as it was (its default "" — displayed as unknown) rather
+// than write an empty string over whatever was there. Recording "" IS a
+// version stamp, and an empty stamp reads as "verified empty" rather than
+// "never reported" — the wrong claim.
+func TestNoteWorkerReadyEmptyVersionNeverStampsUnknown(t *testing.T) {
+	a, b, _, reg := testActivator(t, time.Hour)
+	host := "bot.x.internal"
+	// Seed a version on the row BEFORE the wake, the way a prior adopt pass
+	// would have — an empty report must not clobber it either.
+	if err := reg.Upsert(testWorkerRoute(host)); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := reg.SetVersions(host, "v8", ""); err != nil {
+		t.Fatalf("seed version: %v", err)
+	}
+
+	if err := a.WakeWorker(testWorkerRoute(host)); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	noteReadyAsChild(t, a, b, host, "")
+
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version != "v8" {
+		t.Fatalf("registry Version = %q after an empty ready report, want the seeded %q untouched", rt.Version, "v8")
+	}
+}
+
 // --- always-on workers: supervision ------------------------------------------
 
 func alwaysOnWorkerRoute(host string) registry.Route {
