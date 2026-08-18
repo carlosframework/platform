@@ -174,8 +174,12 @@ func TestMintReturnsTheSecretExactlyOnce(t *testing.T) {
 	if strings.Contains(list, secret) {
 		t.Error("the listing carries the secret")
 	}
-	if strings.Contains(list, hashToken(secret)) {
-		t.Error("the listing carries the stored hash")
+	// The listing DOES carry the sha256, as the listing id (C36). That is
+	// not the secret and cannot be turned back into it: only the preimage
+	// authenticates. It is here because it is the handle revoke accepts, and
+	// the only handle a nameless legacy row has.
+	if !strings.Contains(list, hashToken(secret)) {
+		t.Errorf("the listing does not carry the credential's listing id: %s", list)
 	}
 }
 
@@ -310,6 +314,19 @@ func TestLegacyAppTokensAppearInTheAccountListing(t *testing.T) {
 	if !strings.Contains(body, `"instance"`) || !strings.Contains(body, "titogo") {
 		t.Errorf("legacy app token missing from the account listing: %s", body)
 	}
+	// The label is the ONLY thing telling two nameless credentials bound to
+	// the same app apart, so an owner deciding which to revoke needs it
+	// (C39) — and the listing id is the only handle either of them has.
+	if !strings.Contains(body, `"router"`) {
+		t.Errorf("legacy app token listed without its label: %s", body)
+	}
+	rows, err := fx.st.ServicePrincipals(OpsAccountID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ServicePrincipals = %d rows, %v", len(rows), err)
+	}
+	if !strings.Contains(body, rows[0].ID) {
+		t.Errorf("legacy app token listed without its listing id: %s", body)
+	}
 }
 
 // TestServiceListRendersTheRotationFacts: the listing exists so an owner can
@@ -320,14 +337,16 @@ func TestLegacyAppTokensAppearInTheAccountListing(t *testing.T) {
 func TestServiceListRendersTheRotationFacts(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-list-shape")
-	serviceToken(t, fx.st, OpsAccountID, "hub", "kass", svcrole.Operate)
+	tok := serviceToken(t, fx.st, OpsAccountID, "hub", "kass", svcrole.Operate)
 	code, body := getRaw(t, fx.ts.URL+"/api/cli/services/"+fx.sqid, owner)
 	if code != http.StatusOK {
 		t.Fatalf("list = %d %s; want 200", code, body)
 	}
 	var out struct {
 		Services []struct {
+			ID       string `json:"id"`
 			Name     string `json:"name"`
+			Label    string `json:"label"`
 			Role     string `json:"role"`
 			App      string `json:"app"`
 			Created  string `json:"created"`
@@ -345,6 +364,14 @@ func TestServiceListRendersTheRotationFacts(t *testing.T) {
 	got := out.Services[0]
 	if got.Name != "hub" || got.Role != "operate" || got.App != "kass" {
 		t.Errorf("row = %+v; want hub/operate/kass", got)
+	}
+	// The listing id is the credential's sha256 — the handle revoke takes,
+	// and the only one a nameless row will ever have (C36).
+	if got.ID != hashToken(tok) {
+		t.Errorf("id = %q; want the credential's sha256 %q", got.ID, hashToken(tok))
+	}
+	if got.Label != "" {
+		t.Errorf("label = %q; a named credential has a name to be known by", got.Label)
 	}
 	if got.Created == "" || got.Rotated == "" {
 		t.Errorf("row = %+v; created and rotated must both be rendered", got)
@@ -452,11 +479,14 @@ func TestRevokeIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestServiceDoorsAudit: every one of the three mutations writes an audit
-// row naming the human who did it, because the credential outlives the
-// session that created it and "who granted this" is the first question asked
-// of a credential nobody recognises.
-func TestServiceDoorsAudit(t *testing.T) {
+// TestServiceDoorsAuditAgainstTheApp: every mutation writes an audit row
+// naming the human who did it — the credential outlives the session that
+// created it, and "who granted this" is the first question asked of a
+// credential nobody recognises. An APP-SCOPED credential's rows are filed
+// against that app, because the app's activity feed is the one place its
+// owner looks; filing them under the credential's name would hide authority
+// handed out over someone's app from that app's own page (C38).
+func TestServiceDoorsAuditAgainstTheApp(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-audit")
 	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
@@ -469,10 +499,7 @@ func TestServiceDoorsAudit(t *testing.T) {
 	if code, body := postRaw(t, base+"/hub/revoke", map[string]string{}, owner); code != http.StatusOK {
 		t.Fatalf("revoke = %d %s", code, body)
 	}
-	// Keyed on the credential's own name, the way a fleet's rows are keyed
-	// on the fleet's — the subject of the action, not the app it happens to
-	// be scoped to.
-	events, err := fx.st.Events(OpsAccountID, "hub", 50)
+	events, err := fx.st.Events(OpsAccountID, "kass", 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,8 +518,137 @@ func TestServiceDoorsAudit(t *testing.T) {
 	}
 	for action, seen := range want {
 		if !seen {
-			t.Errorf("no %s audit row", action)
+			t.Errorf("no %s audit row in the app's activity", action)
 		}
+	}
+	// And nowhere else: a row filed under the credential's name would be
+	// invisible on the page that matters.
+	stray, err := fx.st.Events(OpsAccountID, "hub", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stray) != 0 {
+		t.Errorf("app-scoped credential filed %d rows under its own name: %+v", len(stray), stray)
+	}
+}
+
+// TestAccountScopedCredentialAuditsUnderItsName: with no app to file
+// against, the subject IS the credential, so it keeps the shape fleets uses.
+func TestAccountScopedCredentialAuditsUnderItsName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-audit-acct")
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	if code, body := postRaw(t, base, mintBody("root", "admin", ""), owner); code != http.StatusCreated {
+		t.Fatalf("mint = %d %s", code, body)
+	}
+	if code, body := postRaw(t, base+"/root/revoke", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("revoke = %d %s", code, body)
+	}
+	events, err := fx.st.Events(OpsAccountID, "root", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, e := range events {
+		seen[e.Action] = true
+	}
+	if !seen["service-create"] || !seen["service-revoke"] {
+		t.Errorf("account-scoped credential's rows not filed under its name: %+v", events)
+	}
+}
+
+// TestRevokeAddressesARowByItsListingID (C36): a legacy kind='app' row
+// carries no name — every one of them carries the empty string — so the
+// listing id is the only handle it will ever have. An owner who can see a
+// credential in the listing must be able to kill it from the same door.
+func TestRevokeAddressesARowByItsListingID(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-revoke-id")
+	legacy, err := fx.st.NewAppToken(OpsAccountID, "titogo", "paul@keymail.dev", "router", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := serviceToken(t, fx.st, OpsAccountID, "hub", "", svcrole.Publish)
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+
+	// The id comes off the listing, which is the whole point of carrying it
+	// there: no caller has to compute a hash to use this door.
+	_, list := getRaw(t, base, owner)
+	var out struct {
+		Services []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			App  string `json:"app"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(list), &out); err != nil {
+		t.Fatalf("decode listing: %v (%s)", err, list)
+	}
+	ids := map[string]string{}
+	for _, r := range out.Services {
+		key := r.Name
+		if key == "" {
+			key = r.App
+		}
+		ids[key] = r.ID
+	}
+	if ids["titogo"] == "" || ids["hub"] == "" {
+		t.Fatalf("listing did not carry both ids: %s", list)
+	}
+
+	if code, body := postRaw(t, base+"/"+ids["titogo"]+"/revoke", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("revoke a legacy row by id = %d %s; want 200", code, body)
+	}
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps", legacy); status != http.StatusUnauthorized {
+		t.Errorf("the legacy credential still works after a revoke by id: %d %s", status, body)
+	}
+	// A NAMED row is addressable both ways, so the ergonomic handle and the
+	// universal one cannot disagree about what they reach.
+	if code, body := postRaw(t, base+"/"+ids["hub"]+"/revoke", map[string]string{}, owner); code != http.StatusOK {
+		t.Fatalf("revoke a named row by id = %d %s; want 200", code, body)
+	}
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps", named); status != http.StatusUnauthorized {
+		t.Errorf("the named credential still works after a revoke by id: %d %s", status, body)
+	}
+	if _, after := getRaw(t, base, owner); strings.Contains(after, "titogo") || strings.Contains(after, `"hub"`) {
+		t.Errorf("revoked credentials still listed: %s", after)
+	}
+	// The revoke-by-id answer is the same bytes as every other revoke.
+	_, byID := postRaw(t, base+"/"+ids["hub"]+"/revoke", map[string]string{}, owner)
+	_, byName := postRaw(t, base+"/hub/revoke", map[string]string{}, owner)
+	if byID != byName {
+		t.Errorf("revoke answers differ by handle:\nid:   %s\nname: %s", byID, byName)
+	}
+}
+
+// TestRevokeIgnoresAnIdFromAnotherAccount: the listing id is a handle, not
+// an authority. Both store calls are account-scoped, so an id belonging to
+// somebody else's account matches nothing here — and, being idempotent, says
+// nothing about whether it exists.
+func TestRevokeIgnoresAnIdFromAnotherAccount(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-svc-revoke-foreign")
+	if err := fx.st.CreateAccount(2, "bac", "widgets", "bob@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	theirs := serviceToken(t, fx.st, 2, "theirs", "", svcrole.Publish)
+	rows, err := fx.st.ServicePrincipals(2)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ServicePrincipals(2) = %d rows, %v", len(rows), err)
+	}
+
+	base := fx.ts.URL + "/api/cli/services/" + fx.sqid
+	mine, mineBody := postRaw(t, base+"/never-existed/revoke", map[string]string{}, owner)
+	foreign, foreignBody := postRaw(t, base+"/"+rows[0].ID+"/revoke", map[string]string{}, owner)
+	if mine != http.StatusOK || foreign != http.StatusOK {
+		t.Fatalf("unknown = %d, foreign id = %d; want 200 from both", mine, foreign)
+	}
+	if foreignBody != mineBody {
+		t.Errorf("a foreign id is distinguishable from an unknown name:\nunknown: %s\nforeign: %s",
+			mineBody, foreignBody)
+	}
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps", theirs); status != http.StatusOK {
+		t.Errorf("the other account's credential was revoked through this door: %d %s", status, body)
 	}
 }
 
