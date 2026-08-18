@@ -13,6 +13,29 @@
   <tr><td>{{.Account.Name}}</td><td><code>{{.Account.Sqid}}</code></td><td>{{.Role}}</td></tr>
 </table>
 </div>
+{{if and .IsOwner .Billing}}
+<h2>Billing</h2>
+<div class="tablewrap">
+<table>
+  <tr><th>Plan</th><th>Apps</th><th>Monthly</th></tr>
+  <tr><td>{{.Billing.TierWord}}</td><td>{{.Billing.Apps}}</td><td>{{.Billing.Monthly}}</td></tr>
+</table>
+</div>
+<p class="small">Hosted is $1 per app per month, billed monthly in advance.
+  The $0.004 per instance-hour part of the price is not charged yet.</p>
+{{if .Billing.CanUpgrade}}
+<form class="signin" method="post" action="{{.Base}}/billing/upgrade">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit">Upgrade to Hosted</button>
+</form>
+{{end}}
+{{if .Billing.HasCustomer}}
+<form class="signin" method="post" action="{{.Base}}/billing/portal">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit">Manage billing</button>
+</form>
+{{end}}
+{{end}}
 {{if .IsOwner}}
 <h2>Delete this account</h2>
 {{if .HasApps}}

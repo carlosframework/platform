@@ -1,6 +1,9 @@
 package console
 
 import (
+	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -22,5 +25,233 @@ func TestAccountStripeIDs(t *testing.T) {
 	}
 	if c, sub, err := fx.st.AccountStripeIDs(999999); err != nil || c != "" || sub != "" {
 		t.Fatalf("unknown id = %q/%q/%v, want empty/nil", c, sub, err)
+	}
+}
+
+// ---- the settings page's Billing section and its two doors -----------------
+//
+// enableBilling turns billing on for a fixture the way real config does:
+// a stripe client plus the hosted price. fx.srv.stripe and fx.srv.cfg are
+// directly settable because this test file is in-package.
+func enableBilling(t *testing.T, fx *consoleFixture) *fakeStripe {
+	f := newFakeStripe(t)
+	fx.srv.stripe = newStripeClient("sk_test_123", f.srv.URL)
+	fx.srv.cfg.StripePriceHosted = "price_hosted"
+	return f
+}
+
+// TestBillingHiddenWhenUnconfigured: the default fixture has no stripe
+// client. The settings page never mentions Billing, and both doors are
+// byte-identical to an unknown route — the unconfigured gate fires before
+// anything else, including the method check and the owner gate.
+func TestBillingHiddenWhenUnconfigured(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings = %d:\n%s", status, body)
+	}
+	if strings.Contains(body, "Billing") {
+		t.Fatalf("settings page mentions Billing with no stripe configured:\n%s", body)
+	}
+
+	ghostStatus, _, ghostBody := get(t, c, fx.u("/no-such-path"))
+
+	for _, path := range []string{"/billing/upgrade", "/billing/portal"} {
+		if status, _, body := get(t, c, fx.u(path)); status != ghostStatus || body != ghostBody {
+			t.Fatalf("GET %s = %d %q, want the same 404 as an unknown route (%d %q)", path, status, body, ghostStatus, ghostBody)
+		}
+		if status, _, body := postForm(t, c, fx.u(path), url.Values{}); status != ghostStatus || body != ghostBody {
+			t.Fatalf("POST %s = %d %q, want the same 404 as an unknown route (%d %q)", path, status, body, ghostStatus, ghostBody)
+		}
+	}
+}
+
+// TestBillingSectionRenders covers both states of the Billing section: the
+// free-pool owner sees the Upgrade form and no Manage button; after a
+// simulated upgrade (customer id stored, tier flipped to hosted) it's the
+// other way around, and Monthly reflects the app count.
+func TestBillingSectionRenders(t *testing.T) {
+	fx := newConsoleFixture(t)
+	enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings = %d:\n%s", status, body)
+	}
+	if !strings.Contains(body, "<tr><td>Free pool</td><td>1</td><td>$0</td></tr>") {
+		t.Fatalf("settings missing the free-pool billing row:\n%s", body)
+	}
+	upgradeForm := `<form class="signin" method="post" action="` + fx.path("") + `/billing/upgrade">`
+	if !strings.Contains(body, upgradeForm) {
+		t.Fatalf("settings missing the Upgrade form %q in:\n%s", upgradeForm, body)
+	}
+	if strings.Contains(body, "Manage billing") {
+		t.Fatalf("settings shows Manage billing with no customer id on file:\n%s", body)
+	}
+
+	if err := fx.st.SetAccountStripeIDs(OpsAccountID, "cus_1", "sub_1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/settings"))
+	if !strings.Contains(body, "<tr><td>Hosted</td><td>1</td><td>$1</td></tr>") {
+		t.Fatalf("settings missing the hosted billing row:\n%s", body)
+	}
+	manageForm := `<form class="signin" method="post" action="` + fx.path("") + `/billing/portal">`
+	if !strings.Contains(body, manageForm) {
+		t.Fatalf("settings missing the Manage billing form %q in:\n%s", manageForm, body)
+	}
+	if strings.Contains(body, "Upgrade to Hosted") {
+		t.Fatalf("settings still shows Upgrade to Hosted once the account is covered:\n%s", body)
+	}
+}
+
+// TestBillingUpgradeDoor: the happy path — an owner posts to
+// /billing/upgrade and lands, via a 303, on the fake's checkout URL. The
+// recorded form carries the quantity/price/reference/tax/email/success_url
+// the brief pins.
+func TestBillingUpgradeDoor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/billing/upgrade"), url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || loc != f.srv.URL+"/pay/cs_1" {
+		t.Fatalf("upgrade = %d -> %q, want 303 -> %s/pay/cs_1:\n%s", status, loc, f.srv.URL, body)
+	}
+
+	f.mu.Lock()
+	forms := f.forms["/v1/checkout/sessions"]
+	f.mu.Unlock()
+	if len(forms) != 1 {
+		t.Fatalf("recorded %d checkout forms, want 1", len(forms))
+	}
+	form := forms[0]
+	want := map[string]string{
+		"line_items[0][quantity]": "1",
+		"line_items[0][price]":    "price_hosted",
+		"client_reference_id":     fx.sqid,
+		"automatic_tax[enabled]":  "true",
+		"customer_email":          "paul@keymail.dev",
+	}
+	for k, v := range want {
+		if got := form.Get(k); got != v {
+			t.Errorf("form[%q] = %q, want %q", k, got, v)
+		}
+	}
+	if got := form.Get("success_url"); !strings.HasSuffix(got, "/settings?session_id={CHECKOUT_SESSION_ID}") {
+		t.Errorf("success_url = %q, want it to end in /settings?session_id={CHECKOUT_SESSION_ID}", got)
+	}
+}
+
+// TestBillingUpgradeRefusedWhenCovered: an account already on hosted or
+// fleet gets sent straight back to settings — no checkout session is ever
+// created for a plan that already covers the account's apps.
+func TestBillingUpgradeRefusedWhenCovered(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	for _, tier := range []string{"hosted", "fleet"} {
+		if err := fx.st.SetAccountTier(OpsAccountID, tier); err != nil {
+			t.Fatal(err)
+		}
+		status, loc, body := postGated(t, fx, c, fx.u("/billing/upgrade"), url.Values{"csrf": {csrf}})
+		if status != http.StatusSeeOther || loc != fx.path("/settings") {
+			t.Fatalf("tier %s: upgrade = %d -> %q, want 303 -> settings:\n%s", tier, status, loc, body)
+		}
+	}
+	f.mu.Lock()
+	n := len(f.forms["/v1/checkout/sessions"])
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a checkout form was recorded for an already-covered account, want none")
+	}
+}
+
+// TestBillingUpgradeStripeDown: a failing Stripe call lands the member back
+// on settings with a flash — never a 5xx page.
+func TestBillingUpgradeStripeDown(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	f.failWith = 500
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/billing/upgrade"), url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("upgrade with stripe down = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
+	}
+	_, _, page := get(t, c, fx.ts.URL+loc)
+	if !strings.Contains(page, "Stripe is unreachable") {
+		t.Fatalf("settings after a failed upgrade has no flash explaining why:\n%s", page)
+	}
+}
+
+// TestBillingPortalDoor: refused with nothing recorded when the account has
+// no cached customer id, then the happy path once one is stored.
+func TestBillingPortalDoor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/billing/portal"), url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("portal with no customer on file = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
+	}
+	f.mu.Lock()
+	n := len(f.forms["/v1/billing_portal/sessions"])
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a portal form was recorded with no customer id on file, want none")
+	}
+
+	if err := fx.st.SetAccountStripeIDs(OpsAccountID, "cus_1", "sub_1"); err != nil {
+		t.Fatal(err)
+	}
+	status, loc, body = postGated(t, fx, c, fx.u("/billing/portal"), url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || loc != f.srv.URL+"/portal" {
+		t.Fatalf("portal = %d -> %q, want 303 -> %s/portal:\n%s", status, loc, f.srv.URL, body)
+	}
+	f.mu.Lock()
+	forms := f.forms["/v1/billing_portal/sessions"]
+	f.mu.Unlock()
+	if len(forms) != 1 {
+		t.Fatalf("recorded %d portal forms, want 1", len(forms))
+	}
+	if got := forms[0].Get("customer"); got != "cus_1" {
+		t.Errorf("form[customer] = %q, want cus_1", got)
+	}
+	if got := forms[0].Get("return_url"); got != fx.u("/settings") {
+		t.Errorf("form[return_url] = %q, want %q", got, fx.u("/settings"))
+	}
+}
+
+// TestBillingDoorsCSRF: a signed-in owner with the wrong csrf token is
+// refused on both doors, before either ever reaches Stripe.
+func TestBillingDoorsCSRF(t *testing.T) {
+	fx := newConsoleFixture(t)
+	f := enableBilling(t, fx)
+	c := signInPaul(t, fx)
+
+	for _, path := range []string{"/billing/upgrade", "/billing/portal"} {
+		status, _, body := postForm(t, c, fx.u(path), url.Values{"csrf": {"wrong"}})
+		if status != http.StatusForbidden {
+			t.Fatalf("%s with a bad csrf = %d, want 403:\n%s", path, status, body)
+		}
+	}
+	f.mu.Lock()
+	n := len(f.forms["/v1/checkout/sessions"]) + len(f.forms["/v1/billing_portal/sessions"])
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a stripe form was recorded despite a bad csrf")
 	}
 }

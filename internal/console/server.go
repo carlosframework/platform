@@ -519,6 +519,12 @@ type Config struct {
 	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
 	// construction, same as RedirectHosts is normalized into `redirects`.
 	DelegationZone string
+	// StripeKey and StripePriceHosted switch billing on together —
+	// STRIPE_SECRET_KEY / STRIPE_PRICE_HOSTED. Both empty is a legal
+	// deployment (tito, self-hosted): no billing UI, no passes, billing
+	// doors 404 byte-identically.
+	StripeKey         string
+	StripePriceHosted string
 }
 
 // Server is the console's http.Handler.
@@ -596,6 +602,10 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// stripe is nil unless cfg.StripeKey and cfg.StripePriceHosted are both
+	// set — the single switch billing.go's doors and the settings page's
+	// Billing section gate on (billing spec, 2026-08-18).
+	stripe *stripeClient
 }
 
 // normalizeDelegationZone lowercases, trims, and shape-validates raw (from
@@ -674,6 +684,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
 	}
+	if cfg.StripeKey != "" && cfg.StripePriceHosted != "" {
+		s.stripe = newStripeClient(cfg.StripeKey, "https://api.stripe.com")
+	}
 	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
 	// test that constructs a Server gets a Server and nothing else.
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
@@ -706,6 +719,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
 	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
+	// Billing (billing.go): the settings page's Checkout and portal doors.
+	// Bare/method-first for the same reason as the three routes above — each
+	// handler checks s.stripe == nil and r.Method itself, before anything
+	// else, so an unconfigured deployment or a wrong-method request is
+	// byte-identical to an unknown route.
+	s.mux.HandleFunc("/a/{sqid}/billing/upgrade", s.handleBillingUpgrade)
+	s.mux.HandleFunc("/a/{sqid}/billing/portal", s.handleBillingPortal)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
@@ -904,6 +924,11 @@ type page struct {
 	Members  []Account // team page: memberships (Name carries the address)
 	Invites  []Invite  // team page, owners only: pending invitations
 	HasApps  bool      // account settings: an account with apps cannot be deleted
+
+	// Billing (billing.go): account settings' owner-only Billing section —
+	// nil when s.stripe is nil (unconfigured deployment), so the template's
+	// `{{if and .IsOwner .Billing}}` renders nothing at all.
+	Billing *billingView
 
 	// The Trash (ownership.go): the account's deleted-but-restorable apps on
 	// /a/{sqid}/trash, and the count the account home links with. Zero hides
@@ -1945,6 +1970,13 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.HasApps = n > 0
+	if s.stripe != nil {
+		p.Billing, err = s.billingInfo(acct)
+		if err != nil {
+			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
+			return
+		}
+	}
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 

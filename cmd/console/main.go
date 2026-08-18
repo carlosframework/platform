@@ -234,6 +234,13 @@ func serve() {
 	} else {
 		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
 	}
+	stripeKey, stripePrice := os.Getenv("STRIPE_SECRET_KEY"), os.Getenv("STRIPE_PRICE_HOSTED")
+	if (stripeKey == "") != (stripePrice == "") {
+		log.Fatal("console: STRIPE_SECRET_KEY and STRIPE_PRICE_HOSTED must be set together")
+	}
+	if stripeKey == "" {
+		log.Print("console: STRIPE_SECRET_KEY unset — billing disabled")
+	}
 	st := openConsoleDB()
 	storeProvisioner, storeDeployment := storeBackend()
 	srv, err := console.NewServer(console.Config{
@@ -256,7 +263,9 @@ func serve() {
 		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
 		// Deliberately independent of PLATFORM_APPS_DOMAIN (#167's blind
 		// spot), so it is read raw here rather than folded into appsDomain().
-		DelegationZone: os.Getenv("CARLOS_ACME_DELEGATION_ZONE"),
+		DelegationZone:    os.Getenv("CARLOS_ACME_DELEGATION_ZONE"),
+		StripeKey:         stripeKey,
+		StripePriceHosted: stripePrice,
 	}, st)
 	if err != nil {
 		log.Fatal(err)
