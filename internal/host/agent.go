@@ -1340,6 +1340,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restartCache := map[[2]string]string{}
 	restartSeed(ctx, reg, store, dd, restartCache)
 	restartBounce := bounceFn(svc)
+	restartWake := wakeFn(svc)
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
@@ -1372,7 +1373,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 				log.Printf("agent: restart check: list routes: %v", err)
 				return
 			}
-			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
+			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartWake, restartCache)
 		},
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
@@ -2319,6 +2320,17 @@ func bounceFn(svc *activator.Service) func(host string) bool {
 		return nil
 	}
 	return svc.Bounce
+}
+
+// wakeFn adapts an activator to cycleWorkers' wake parameter, nil-safe like
+// bounceFn: a box with no activator armed gets a nil callback, which
+// cycleWorkers reads as "nothing to wake" rather than panicking on a nil
+// activator.
+func wakeFn(svc *activator.Service) func(registry.Route) error {
+	if svc == nil {
+		return nil
+	}
+	return svc.WakeWorker
 }
 
 // openDeployStore opens the release store the box adopts from:

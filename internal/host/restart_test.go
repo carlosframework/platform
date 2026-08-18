@@ -264,7 +264,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 
 	// Baseline (what restartSeed does at arming): silent, no marker.
 	askRestart(t, ctx, s, "bab", "eleven")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, cache); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, cache); asked {
 		t.Fatal("the baselining leg asked for a root pass — first sight must be silent")
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -272,7 +272,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 	}
 
 	askRestart(t, ctx, s, "bab", "eleven")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, cache); !asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, cache); !asked {
 		t.Fatal("a moved restart generation must ask for a root pass")
 	}
 	if !slices.Equal(bounced, []string{"exec.example.com"}) {
@@ -284,7 +284,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 
 	// And a leg with nothing moved neither bounces nor re-asks.
 	bounced = nil
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, cache); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, cache); asked {
 		t.Fatal("an unmoved generation asked for a root pass")
 	}
 	if len(bounced) != 0 {
@@ -702,5 +702,129 @@ func TestSeededBaselineIsWhatTheRootPassTrusts(t *testing.T) {
 	restartPass(ctx, routes, s, restartMarksPath(dd), rec.fn)
 	if !slices.Equal(rec.hosts, []string{"a.example.com"}) {
 		t.Fatalf("the first root pass cycled %v, want the requested route", rec.hosts)
+	}
+}
+
+// ---- Task 11: sidecars in the restart pass -------------------------------
+
+// TestRestartPassCyclesSidecars: release.Adoptable requires Kind ==
+// "instance" and deliberately stays that way (adopt membership, capability
+// convergence, socket/backing advisories, status pages all correctly
+// exclude a sidecar) — restartCandidates is the widened, NAMED opt-in
+// `carlos restart -app X` needs instead.
+func TestRestartPassCyclesSidecars(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "bot.x.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm", Status: "ready"},
+	}
+	if len(restartCandidates(routes)) != 1 {
+		t.Fatal("carlos restart -app X must cycle that app's sidecars too")
+	}
+}
+
+// TestRestartCandidatesStillExcludesNonAdoptableNonSidecarRoutes: the
+// widening is additive — everything release.Adoptable already excluded for
+// a non-sidecar route (a Platform alias, a mid-provision route) stays
+// excluded.
+func TestRestartCandidatesStillExcludesNonAdoptableNonSidecarRoutes(t *testing.T) {
+	alias := execRoute("alias.oncarlos.com", "bab", "eleven")
+	alias.Platform = true
+	pending := execRoute("new.example.com", "bab", "titogo")
+	pending.Status = "creating"
+	if got := restartCandidates([]registry.Route{alias, pending}); len(got) != 0 {
+		t.Fatalf("restartCandidates = %v, want none", got)
+	}
+}
+
+// TestRestartAppsIncludesASidecarOnlyApp: an app whose only route on this
+// box is a sidecar must still be tracked — restartApps (via
+// restartCandidates) is what both restartGenPass and restartPass use to
+// decide which apps' restart generation to read at all. Without this, a
+// sidecar-only app's `carlos restart` request is never even noticed.
+func TestRestartAppsIncludesASidecarOnlyApp(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "bot.x.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm", Status: "ready"},
+	}
+	apps := restartApps(routes)
+	if len(apps) != 1 || apps[0] != [2]string{"bdm", "eleven"} {
+		t.Fatalf("restartApps = %v, want [[bdm eleven]]", apps)
+	}
+}
+
+// ---- Task 11: cycling a sidecar's own child ------------------------------
+
+// alwaysOnSidecarRoute and hibernatingSidecarRoute are cycleWorkers'
+// fixtures — Hibernate governs nothing in cycleWorkers itself (bounce's own
+// awake check does the filtering), but the two shapes exist because
+// activator.Service.Bounce's stop half behaves identically for both and
+// cycleWorkers must too.
+func sidecarRoute(host, acct, app string) registry.Route {
+	return registry.Route{Host: host, Kind: "sidecar", App: app, Account: acct, Status: "ready"}
+}
+
+// TestCycleWorkersBouncesAndWakesARunningSidecar: nothing dials a worker
+// the way a request dials an instance, so Bounce's stop half — reused
+// verbatim from bounceExecRoutes' own bounce callback — must be paired
+// with an explicit wake here, or the sidecar stays down (see
+// activator.Service.Bounce's doc comment). Only a HOST BOUNCE ACTUALLY
+// STOPPED gets woken.
+func TestCycleWorkersBouncesAndWakesARunningSidecar(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var bounced, woken []string
+	bounce := func(h string) bool { bounced = append(bounced, h); return true }
+	wake := func(rt registry.Route) error { woken = append(woken, rt.Host); return nil }
+	n := cycleWorkers(routes, moved, bounce, wake)
+	if n != 1 || !slices.Equal(bounced, []string{"bot.x.sidecar.internal"}) {
+		t.Fatalf("bounced %v (n=%d), want exactly the sidecar", bounced, n)
+	}
+	if !slices.Equal(woken, []string{"bot.x.sidecar.internal"}) {
+		t.Fatalf("woken %v, want the bounced sidecar re-woken", woken)
+	}
+}
+
+// TestCycleWorkersLeavesASleepingSidecarAsleep: Bounce is a no-op on
+// anything not awake, and cycleWorkers must never wake a sleeper just
+// because a restart was requested — the same "restarting a process that is
+// not running is meaningless" rule restartPass applies to a hibernating
+// instance.
+func TestCycleWorkersLeavesASleepingSidecarAsleep(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var woken []string
+	bounce := func(h string) bool { return false } // asleep: Bounce's own contract
+	wake := func(rt registry.Route) error { woken = append(woken, rt.Host); return nil }
+	if n := cycleWorkers(routes, moved, bounce, wake); n != 0 {
+		t.Fatalf("cycleWorkers = %d, want 0 — nothing was running", n)
+	}
+	if len(woken) != 0 {
+		t.Fatalf("woken %v, want none — a sleeping sidecar must stay asleep", woken)
+	}
+}
+
+// TestCycleWorkersOnlyTouchesMovedAppsAndSidecarRoutes: the same
+// app-scoping bounceExecRoutes gives an instance, and never an ordinary
+// instance route even for a moved app (that is bounceExecRoutes' job, not
+// this one's).
+func TestCycleWorkersOnlyTouchesMovedAppsAndSidecarRoutes(t *testing.T) {
+	routes := []registry.Route{
+		sidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven"),
+		sidecarRoute("bot.titogo.sidecar.internal", "bdm", "titogo"), // different app
+		execRoute("inst.example.com", "bdm", "eleven"),               // not a sidecar
+	}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var bounced []string
+	bounce := func(h string) bool { bounced = append(bounced, h); return true }
+	wake := func(rt registry.Route) error { return nil }
+	if n := cycleWorkers(routes, moved, bounce, wake); n != 1 || !slices.Equal(bounced, []string{"bot.eleven.sidecar.internal"}) {
+		t.Fatalf("bounced %v (n=%d), want only the moved app's sidecar", bounced, n)
+	}
+}
+
+// TestCycleWorkersWithoutAnActivatorOrWakeIsANoop: a box with no activator
+// armed gets nil for both callbacks — a working no-op, not a panic.
+func TestCycleWorkersWithoutAnActivatorOrWakeIsANoop(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	if n := cycleWorkers(routes, [][2]string{{"bdm", "eleven"}}, nil, nil); n != 0 {
+		t.Fatalf("cycleWorkers = %d with no activator armed, want 0 and no panic", n)
 	}
 }

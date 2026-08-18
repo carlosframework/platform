@@ -977,6 +977,27 @@ func (a *Service) Owns(host string) bool {
 // caveat that in-flight requests are not waited for. It never starts
 // anything: not-awake (waking, stopping, asleep, unknown) is a no-op,
 // and the instance picks the new config up at its natural next wake.
+//
+// NOT kind-gated (Task 11 item 4, carried from Task 6's review) — e's
+// entry has no branch on e.worker, so this stops an awake WORKER exactly
+// as it stops an instance, and stop() itself is worker-aware (it skips
+// the socket-only next-due probe, co-stops any attached sidecar first,
+// etc.), so nothing here needs a kind check to behave correctly. The
+// EXPLICIT decision this makes is what it deliberately does NOT do: start
+// anything back up. For an instance that is exactly right — the next
+// HTTP request is the wake half of the cycle, and Bounce owns only the
+// stop half. A worker has no such request path; nothing dials one. A
+// caller that wants a WORKER actually cycled — not just stopped — must
+// pair this call with its own WakeWorker once Bounce returns true (see
+// host/restart.go's cycleWorkers, the one caller that does): an
+// always-on (Hibernate: false) worker left unpaired is stranded until the
+// agent restarts (the boot pass that starts one runs once, at arming,
+// never again), and a hibernating one stays silent until its schedule
+// next comes due — neither of which "carlos restart" asked for. This is
+// why SyncExec (appconfig/syncexec.go) never calls Bounce for a sidecar
+// route at all: an automatic, unpaired bounce on every ordinary
+// config-sync pass would carry exactly that risk with no operator command
+// behind it.
 func (a *Service) Bounce(host string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -984,7 +1005,11 @@ func (a *Service) Bounce(host string) bool {
 	if e == nil || e.state != actAwake {
 		return false
 	}
-	emitEvent(a.Logs, e.route, "info", "instance restarting (carlos restart)")
+	msg := "instance restarting (carlos restart)"
+	if e.worker {
+		msg = "sidecar restarting (carlos restart)"
+	}
+	emitEvent(a.Logs, e.route, "info", msg)
 	a.beginStopLocked(e)
 	return true
 }
