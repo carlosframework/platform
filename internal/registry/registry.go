@@ -1303,6 +1303,30 @@ func (r *Registry) SetNextDue(host string, due int64) error {
 	return err
 }
 
+// ClearNextDueIf CONSUMES a fired due time: it clears routes.next_due for
+// host, but only while the row still holds due — the exact value that fired.
+//
+// A fired timer is one-shot, and this is what makes it so. The instance path
+// gets that for free: an instance re-records next_due from its own probe on
+// every stop, so a passed due time is overwritten the moment the host sleeps
+// again. A WORKER's stop deliberately writes nothing (it has no socket to
+// probe, and a failed probe records 0 — erasing the schedule that is a
+// sleeping sidecar's only way back up), so without this the row keeps its
+// passed value and DueInstances returns it on EVERY sweep: wake, restore,
+// idle, park, re-wake, forever, with nothing in the logs that reads as a
+// failure.
+//
+// Conditional, not a bare clear, because the child that this wake just
+// spawned may already have posted its NEXT due time over the agent socket
+// (SetWorkerNextDue) before the wake resolved. Clearing unconditionally would
+// erase a schedule that was set after the one being consumed; the WHERE
+// next_due = ? is what keeps consumption from eating it. A row that moved
+// under us is simply left alone.
+func (r *Registry) ClearNextDueIf(host string, due int64) error {
+	_, err := r.sql.Exec(`UPDATE routes SET next_due = 0 WHERE host = ? AND next_due = ?`, host, due)
+	return err
+}
+
 // SetSeed stamps a route's first-boot init argv as a narrow UPDATE — same
 // rationale as SetAccount (a read-modify-write Upsert racing a deploy's
 // SetVersions or the activator's SetNextDue would clobber it). Unlike

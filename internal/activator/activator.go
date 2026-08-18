@@ -210,6 +210,10 @@ type Backend interface {
 // that doesn't exist anywhere it's used. NoteWorkerReady is its one caller.
 type DueStore interface {
 	SetNextDue(host string, due int64) error
+	// ClearNextDueIf consumes a FIRED due time — see the registry's own doc
+	// comment. Conditional on the row still holding the value that fired, so
+	// a child that posted its next due time during this very wake keeps it.
+	ClearNextDueIf(host string, due int64) error
 	DueInstances(now int64) ([]registry.Route, error)
 	SetVersions(host, ver, prev string) error
 }
@@ -340,6 +344,14 @@ type actEntry struct {
 	workerMaxRun time.Duration // 0 = no ceiling
 	readyc       chan struct{} // closed when the child reports ready (ends the settle window)
 	readyNoted   bool          // guards readyc's one close
+
+	// dueFired is the next_due value that TRIGGERED this wake, and only for a
+	// worker woken by the due-time sweep (0 everywhere else). A fired timer is
+	// one-shot: the wake consumes the schedule it acted on (consumeDueTime),
+	// which is what stops a hibernating sidecar waking, idling, parking and
+	// re-waking on every sweep forever. Set before the wake goroutine starts
+	// and never written again, like the other construction-time worker fields.
+	dueFired int64
 
 	workerToken   string    // the per-wake agent-socket token
 	spawnedAt     time.Time // when this child spawned — the max_run and healthy-run clock
@@ -718,6 +730,27 @@ func (a *Service) releaseFunc(e *actEntry) func() {
 	}
 }
 
+// consumeDueTime clears the due time that fired THIS wake, so a fired timer
+// wakes its worker exactly once. A no-op for every other wake — an operator
+// command, the boot pass, an instance's request wake — which is what leaves a
+// schedule that has not yet come due completely untouched.
+//
+// Conditional on the row still holding the fired value (ClearNextDueIf): the
+// child spawned by this very wake may already have called /v1/next-due during
+// its settle window, and that newer schedule must survive the consumption of
+// the older one.
+func (a *Service) consumeDueTime(e *actEntry) {
+	if !e.worker || e.dueFired <= 0 {
+		return
+	}
+	if err := a.due.ClearNextDueIf(e.host, e.dueFired); err != nil {
+		// Loud, but not a failed wake: the child is up and doing its work. The
+		// cost of the miss is one extra wake on a later sweep, which is
+		// idempotent — the opposite trade to failing a wake that succeeded.
+		log.Printf("activator: consume fired due time for %s: %v — it may wake once more", e.host, err)
+	}
+}
+
 // wake drives asleep→awake: lease, restore-if-missing, spawn, replicate,
 // co-spawn the sidecar. It runs on the first requester's goroutine but under
 // its own generous timeout, detached from that request's context — queued
@@ -727,6 +760,19 @@ func (a *Service) wake(e *actEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	w, err := a.doWake(ctx, e)
+
+	// A due-fired wake CONSUMES the schedule it acted on — here, on success,
+	// and never at stop. The distinction is the whole fix: a worker that goes
+	// to sleep BEFORE its timer fires must keep its schedule (that row is its
+	// only way back up), while one whose timer has already fired must not be
+	// handed the same fired time again on the next sweep. Ordered before the
+	// awake transition below so nothing can observe this entry awake with the
+	// spent schedule still standing. A FAILED wake deliberately consumes
+	// nothing: the index is then the retry, exactly as the due sweep's own
+	// comment describes.
+	if err == nil {
+		a.consumeDueTime(e)
+	}
 
 	// The member-facing record of this wake (spec §5): composed here, where
 	// the route and the whole error are in hand — the journal line below the
@@ -1879,6 +1925,11 @@ func (a *Service) sweepOnce() {
 		var e *actEntry
 		if rt.IsSidecar() {
 			e = a.newWorkerEntry(rt)
+			// The value that fired, carried into the wake so a SUCCESSFUL one
+			// can consume exactly it (consumeDueTime) — a worker's stop writes
+			// no next_due at all, so without this the row keeps its passed
+			// value and this same sweep re-wakes it every tick.
+			e.dueFired = rt.NextDue
 		} else {
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
 		}

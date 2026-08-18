@@ -2404,6 +2404,34 @@ func TestDueInstancesIncludesSidecars(t *testing.T) {
 	}
 }
 
+// TestClearNextDueIfConsumesOnlyTheValueThatFired pins both halves of the
+// one-shot rule a sidecar's timer depends on: the fired value is consumed,
+// and a value written since (the child's own /v1/next-due, landing while its
+// wake was still resolving) is left standing.
+func TestClearNextDueIfConsumesOnlyTheValueThatFired(t *testing.T) {
+	r := openTestRegistry(t)
+	host := "bot.eleven.bdm.sidecar.internal"
+	if err := r.Upsert(Route{Host: host, Kind: "sidecar", DBPath: "/tmp/bot.db", Hibernate: true, Status: "ready"}); err != nil {
+		t.Fatalf("upsert sidecar: %v", err)
+	}
+	if err := r.SetNextDue(host, 100); err != nil {
+		t.Fatalf("SetNextDue: %v", err)
+	}
+	// A different value: not the one that fired, so it must survive.
+	if err := r.ClearNextDueIf(host, 99); err != nil {
+		t.Fatalf("ClearNextDueIf: %v", err)
+	}
+	if rt, err := r.Get(host); err != nil || rt.NextDue != 100 {
+		t.Fatalf("next_due = %+v (%v), want 100 — a row that moved since the wake fired must be left alone", rt, err)
+	}
+	if err := r.ClearNextDueIf(host, 100); err != nil {
+		t.Fatalf("ClearNextDueIf: %v", err)
+	}
+	if rt, err := r.Get(host); err != nil || rt.NextDue != 0 {
+		t.Fatalf("next_due = %+v (%v), want 0 — a fired due time must be consumed by the wake it caused", rt, err)
+	}
+}
+
 // TestArgsRoundTrips checks Args survives Upsert and can be repointed
 // narrowly by SetArgs, the door the sidecar reconcile pass uses when the
 // app's manifest argv changes.

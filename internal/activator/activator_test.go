@@ -216,6 +216,11 @@ type fakeBackend struct {
 	// from then on: its Stop blocks until the gate closes, so a test can hold
 	// a child mid-drain and watch what happens around it.
 	workerStopGate chan struct{}
+	// workerStartHook, when set, runs INSIDE StartWorker (off b.mu), so a test
+	// can model what the child itself does while its wake is still resolving —
+	// notably posting its next due time over the agent socket during the
+	// settle window.
+	workerStartHook func(rt registry.Route)
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -337,6 +342,7 @@ func (b *fakeBackend) setSidecarErr(err error) {
 
 func (b *fakeBackend) StartWorker(ctx context.Context, rt registry.Route, env map[string]string) (Proc, string, error) {
 	b.mu.Lock()
+	hook := b.workerStartHook
 	delay := b.workerStartDelay
 	b.workerEnterN++ // counted BEFORE the delay: "the exec has begun"
 	b.mu.Unlock()
@@ -350,6 +356,9 @@ func (b *fakeBackend) StartWorker(ctx context.Context, rt registry.Route, env ma
 		case <-ctx.Done():
 			return nil, "", ctx.Err()
 		}
+	}
+	if hook != nil {
+		hook(rt) // the child, acting while its wake is still in flight
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -2501,6 +2510,129 @@ func TestDueSweepWakesASidecarAsAWorker(t *testing.T) {
 	if b.startCount() != 0 {
 		t.Fatal("a due sidecar was woken through the instance path (Start + health probe)")
 	}
+}
+
+// A FIRED timer is one-shot. The row's next_due is not rewritten by a
+// worker's stop (it has no socket to probe), so unless the wake itself
+// consumes the value that fired, DueInstances hands the same row back on
+// EVERY sweep: wake, restore, idle, park, re-wake, forever — one lease
+// acquire and one S3 restore/park per cycle, and nothing in the logs that
+// reads as a failure.
+func TestDueFiredWorkerWakeHappensExactlyOnce(t *testing.T) {
+	a, b, clk, reg := testActivator(t, 10*time.Second)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := reg.SetNextDue(rt.Host, clk.now().Unix()-1); err != nil {
+		t.Fatalf("set next due: %v", err)
+	}
+
+	a.sweepOnce()
+	waitFor(t, "the due-fired wake", func() bool { return a.entryAwake(rt.Host) })
+	got, err := reg.Get(rt.Host)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.NextDue != 0 {
+		t.Fatalf("next_due = %d after the wake it fired, want 0 — a fired timer must be consumed by the wake it caused", got.NextDue)
+	}
+
+	// It idles out, parks, and STAYS parked: several more sweeps, no second
+	// wake, no churn.
+	clk.advance(11 * time.Second)
+	a.sweepOnce()
+	waitFor(t, "the worker to park", func() bool { return a.entryCount() == 0 })
+	for i := 0; i < 5; i++ {
+		clk.advance(11 * time.Second)
+		a.sweepOnce()
+	}
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d, want 1 — one due time woke the sidecar more than once (wake/park churn, every sweep, forever)", n)
+	}
+	if n := b.releaseCount(); n > 1 {
+		t.Fatalf("leases released %d times for one due time — the sidecar is churning", n)
+	}
+}
+
+// The other half of the same distinction: a sidecar that goes to sleep BEFORE
+// its timer fires must keep its schedule. Consuming at STOP (rather than on
+// the wake the timer caused) would delete the feature — a sleeping sidecar's
+// next_due is its only way back up, since nothing can dial one.
+func TestWorkerSleepingBeforeItsDueTimeStillWakesForIt(t *testing.T) {
+	a, b, clk, reg := testActivator(t, 10*time.Second)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := a.WakeWorker(rt); err != nil { // an operator wake, not a due-fired one
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	due := clk.now().Add(time.Minute).Unix()
+	if err := a.SetWorkerNextDue(rt.Host, due); err != nil { // "wake me in a minute"
+		t.Fatalf("SetWorkerNextDue: %v", err)
+	}
+
+	clk.advance(11 * time.Second) // idles out well before the due time
+	a.sweepOnce()
+	waitFor(t, "the worker to park", func() bool { return a.entryCount() == 0 })
+	got, err := reg.Get(rt.Host)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.NextDue != due {
+		t.Fatalf("next_due = %d after a sleep BEFORE the due time, want %d — a schedule that has not fired must survive the sleep", got.NextDue, due)
+	}
+
+	clk.advance(time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the scheduled wake", func() bool { return b.workerStarts() == 2 })
+}
+
+// The consumption is conditional on the row still holding the value that
+// fired: the child spawned by this very wake may post its NEXT due time over
+// the agent socket during the settle window, and an unconditional clear would
+// eat it — a bot that ran once and never again.
+func TestDueFiredWakeKeepsANewNextDuePostedByTheChild(t *testing.T) {
+	a, b, clk, reg := testActivator(t, 10*time.Second)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := reg.SetNextDue(rt.Host, clk.now().Unix()-1); err != nil {
+		t.Fatalf("set next due: %v", err)
+	}
+	next := clk.now().Add(time.Minute).Unix()
+	b.mu.Lock()
+	b.workerStartHook = func(r registry.Route) {
+		// The child's own /v1/next-due, landing while the wake is still in
+		// flight — before anything could consume the time that fired.
+		if err := a.SetWorkerNextDue(r.Host, next); err != nil {
+			t.Errorf("SetWorkerNextDue: %v", err)
+		}
+	}
+	b.mu.Unlock()
+
+	a.sweepOnce()
+	waitFor(t, "the due-fired wake", func() bool { return a.entryAwake(rt.Host) })
+	got, err := reg.Get(rt.Host)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.NextDue != next {
+		t.Fatalf("next_due = %d, want %d — consuming the FIRED time must not eat the one the child posted during its wake", got.NextDue, next)
+	}
+
+	// And that schedule is honoured: park, then wake again when it arrives.
+	b.mu.Lock()
+	b.workerStartHook = nil
+	b.mu.Unlock()
+	clk.advance(11 * time.Second)
+	a.sweepOnce()
+	waitFor(t, "the worker to park", func() bool { return a.entryCount() == 0 })
+	clk.advance(time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the child's own scheduled wake", func() bool { return b.workerStarts() == 2 })
 }
 
 // --- the settle window --------------------------------------------------------
