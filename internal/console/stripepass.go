@@ -77,12 +77,13 @@ func (s *Server) stripePass(ctx context.Context, now time.Time) error {
 		}
 		if sub.AccountSqid == "" {
 			if stripeLive(sub.Status) {
-				// A live subscription we cannot attribute is money taken
-				// for nothing we can deliver — cancel it, loudly.
-				log.Printf("console: stripe pass: cancelling stray subscription %s (no account_sqid)", sub.ID)
-				if err := s.stripe.CancelSubscription(ctx, sub.ID); err != nil {
-					log.Printf("console: stripe pass: cancel stray %s: %v", sub.ID, err)
-				}
+				// A live subscription we cannot attribute might still be
+				// the customer's intent — an operator can hand-create a
+				// comp subscription in the Stripe dashboard with no
+				// account_sqid metadata. "Never auto-cancel a paid
+				// subscription that might be intent" governs here just as
+				// it does for duplicates: log for an operator, don't act.
+				log.Printf("console: stripe pass: subscription %s has no account_sqid — cannot attribute, operator attention (not cancelled)", sub.ID)
 			}
 			continue
 		}

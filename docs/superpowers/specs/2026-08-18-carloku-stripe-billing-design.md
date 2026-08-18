@@ -177,20 +177,20 @@ Idempotent: replaying the URL re-verifies and re-writes the same state.
 The manage door creates a billing-portal session for the account's
 `stripe_customer_id` and redirects. Portal configuration (dashboard-side)
 allows card update, invoice history, and cancellation (at period end);
-it does not allow quantity edits — quantity belongs to the true-up pass.
+it does not allow quantity edits — quantity belongs to the resync pass's
+true-up step.
 
 ## Passes
 
-Both passes follow the established console-pass shape (like the CE bill
-pull): run on their cadence, skip cleanly when billing is not configured,
-log what they converged, and degrade by skipping — never by blocking
-another pass.
+The resync pass follows the established console-pass shape (like the CE
+bill pull): runs on its cadence, skips cleanly when billing is not
+configured, logs what it converged, and degrades by skipping — never by
+blocking anything else.
 
 ### Resync pass (~15 min)
 
 Lists all subscriptions (paginated, `status=all`), maps each to an
-account via `metadata.account_sqid` (falling back to the stored
-subscription id), then converges:
+account via `metadata.account_sqid`, then converges:
 
 | Subscription status | Current tier | Action |
 |---|---|---|
@@ -203,10 +203,18 @@ subscription id), then converges:
 
 Additional duties:
 
-- **Ghost subscriptions**: an `active` subscription whose
-  `account_sqid` resolves to no live account (deleted account, or a
-  metadata-less stray) is cancelled — we never charge a ghost. The
-  cancellation is logged.
+- **Ghost subscriptions**: a live subscription whose `account_sqid`
+  metadata resolves to no live account (deleted account, or an
+  account_sqid that never existed) is cancelled — we never charge a
+  ghost. The cancellation is logged. This is unambiguous because only
+  Checkout-created subscriptions carry `account_sqid` metadata
+  automatically, so a present-but-dangling value can only mean the
+  account it named is gone.
+- **Metadata-less strays**: a live subscription with NO `account_sqid`
+  metadata at all is a different case — it may be an operator's
+  hand-created comp subscription in the Stripe dashboard, which is not
+  ours to cancel on a guess. It is never auto-cancelled, only logged
+  for operator attention.
 - **Duplicates**: two active subscriptions mapping to one account —
   keep the oldest, log the duplicate for an operator. Never
   auto-cancel a paid subscription that might be the customer's intent.

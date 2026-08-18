@@ -201,10 +201,14 @@ func TestStripePassNeverStompsFleet(t *testing.T) {
 	}
 }
 
-// TestStripePassGhostCancelled: a live subscription with no account_sqid
-// metadata, and a live subscription whose sqid names no account, are both
-// cancelled. A canceled (lapsed) stray with no attributable account is
-// left alone — cancellation is only ever for LIVE statuses.
+// TestStripePassGhostCancelled: a live subscription whose account_sqid
+// metadata names no live account (deleted account, or never existed) is
+// cancelled — unambiguous, we never charge a ghost. A live subscription
+// with NO account_sqid metadata at all is a different case — it might be
+// an operator's hand-created comp subscription — and is never
+// auto-cancelled, only logged for operator attention. A canceled (lapsed)
+// ghost with no attributable account is left alone either way —
+// cancellation is only ever for LIVE statuses.
 func TestStripePassGhostCancelled(t *testing.T) {
 	fx := newConsoleFixture(t)
 	f := enableBilling(t, fx)
@@ -221,18 +225,13 @@ func TestStripePassGhostCancelled(t *testing.T) {
 	f.mu.Lock()
 	cancelled := append([]string(nil), f.cancelled...)
 	f.mu.Unlock()
-	if len(cancelled) != 2 {
-		t.Fatalf("cancelled = %v, want exactly 2 (the live strays)", cancelled)
+	if len(cancelled) != 1 || cancelled[0] != "sub_ghost" {
+		t.Fatalf("cancelled = %v, want exactly [sub_ghost] (the attributable ghost only)", cancelled)
 	}
-	want := map[string]bool{"sub_nometa": true, "sub_ghost": true}
 	for _, id := range cancelled {
-		if !want[id] {
-			t.Errorf("cancelled unexpected id %q", id)
+		if id == "sub_nometa" {
+			t.Errorf("cancelled the metadata-less stray %q — it might be an operator's intentional comp subscription, must not be auto-cancelled", id)
 		}
-		delete(want, id)
-	}
-	if len(want) != 0 {
-		t.Errorf("not cancelled: %v", want)
 	}
 }
 
