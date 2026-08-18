@@ -325,7 +325,7 @@ func (e *Edge) Reload() error {
 		// structural guarantee that survives a future arm, column or
 		// placement finding the row: no map entry, so no proxy; and no map
 		// entry means Allowed says no, so no ACME issuance either.
-		if t.Kind == "sidecar" {
+		if t.IsSidecar() {
 			continue
 		}
 		// Only serve ready routes: a 'creating'/'failed' entry has no working

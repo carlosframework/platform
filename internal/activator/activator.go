@@ -1840,7 +1840,7 @@ func (a *Service) sweepOnce() {
 		// it would spawn via Start and spend the whole health-probe timeout
 		// dialling a socket it never binds.
 		var e *actEntry
-		if rt.Kind == "sidecar" {
+		if rt.IsSidecar() {
 			e = a.newWorkerEntry(rt)
 		} else {
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}

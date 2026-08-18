@@ -403,7 +403,7 @@ func RunAgent(args []string) {
 func workersToStart(routes []registry.Route) []registry.Route {
 	var out []registry.Route
 	for _, rt := range routes {
-		if rt.Kind == "sidecar" && !rt.Hibernate && (rt.Status == "" || rt.Status == "ready") {
+		if rt.IsSidecar() && !rt.Hibernate && (rt.Status == "" || rt.Status == "ready") {
 			out = append(out, rt)
 		}
 	}

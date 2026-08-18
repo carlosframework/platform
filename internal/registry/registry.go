@@ -237,6 +237,14 @@ func (t Route) AddrList() []string {
 	return nil
 }
 
+// IsSidecar reports whether t is a standalone worker (Kind "sidecar") — a
+// process that serves no requests and that nothing can dial. A method
+// rather than a bare `Kind == "sidecar"` literal at each call site because
+// most of those sites are security EXCLUSIONS (the edge's dispatch, a
+// fleet's advertised set): a typo in a literal does not fail loudly, it
+// routes to or serves a sidecar. A method is typo-proof by construction.
+func (t Route) IsSidecar() bool { return t.Kind == "sidecar" }
+
 // BackingUnit marks a route whose process is a carlos-app@<host> systemd unit
 // rather than an exec child of the agent. The empty string stays the exec
 // default so pre-existing rows keep today's behavior byte-identical.

@@ -249,7 +249,7 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 			// of a mixed-version roll, and this platform box is what reads
 			// them. A binding is an untrusted claim written by another host;
 			// the route row is local truth.
-			if rt.Kind == "sidecar" {
+			if rt.IsSidecar() {
 				continue
 			}
 			if fleet, ok := registry.FleetPlacement(rt.Region); !ok || fleet != b.Fleet {
@@ -301,7 +301,7 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 // fetching, so the refusal is now total and depends on no I/O at all.
 func fleetBindingHook(store release.Store, fleet, box string) func(rt registry.Route) {
 	return func(rt registry.Route) {
-		if rt.Kind == "sidecar" {
+		if rt.IsSidecar() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -364,7 +364,7 @@ func publishResidentFleetBindings(store release.Store, fleet, box string, reg *r
 func residentBindingHosts(routes []registry.Route) []string {
 	var out []string
 	for _, rt := range routes {
-		if rt.Host == "" || rt.Kind == "sidecar" {
+		if rt.Host == "" || rt.IsSidecar() {
 			continue
 		}
 		out = append(out, rt.Host)
