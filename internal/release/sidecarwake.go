@@ -18,6 +18,16 @@
 // exactly as strict as it reads.
 package release
 
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"time"
+)
+
 // SidecarWake is the object a wake request touches. Change detection is by
 // ETAG, never by Generation: a monotonic counter that resets — a bucket
 // restored from backup, an object rewritten by a script that does not know
@@ -42,4 +52,75 @@ type SidecarWake struct {
 // from AppPrefix like every other per-app key.
 func SidecarWakeKey(acct, app, name string) string {
 	return AppPrefix(acct, app) + "sidecar-wake/" + name + ".json"
+}
+
+// sidecarWakeNameRe pins a sidecar's name to one DNS label — the same
+// pattern provision.ValidSidecarName (labelRe) checks, mirrored locally
+// rather than imported: provision already imports release for the bucket
+// key conventions, so release importing provision back would be a cycle.
+// The name becomes a bucket key segment here exactly as it does there, so
+// the same discipline applies: this is what keeps a hostile name an opaque,
+// safe path component rather than a traversal.
+var sidecarWakeNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func validSidecarWakeName(name string) bool { return sidecarWakeNameRe.MatchString(name) }
+
+// TouchSidecarWake bumps name's wake generation within app — the request
+// every box serving that sidecar converges on within seconds. by and reason
+// are carried verbatim onto the object for a human reading it during an
+// incident; neither is validated, because neither is ever parsed back into
+// a decision (see SidecarWake's own doc comment on carrying no authority).
+//
+// A CAS conflict is SUCCESS, not an error, for exactly TouchRestartGen's
+// reason: it means another writer touched the object between our read and
+// our write, so the signal this function exists to fire has already fired.
+// Retrying would only ask a sidecar that is already waking to wake again.
+//
+// os.ErrNotExist on the read means first touch (Generation starts at 1),
+// which is what makes the conflict carve-out safe here too: two first
+// touches race, one wins, both callers are correct — both asked for a wake,
+// and exactly one wake is what the box will do (WakeWorker is idempotent
+// regardless).
+func TouchSidecarWake(ctx context.Context, s Store, acct, app, name, by, reason string) error {
+	if !ValidAccount(acct) {
+		return fmt.Errorf("sidecar wake: invalid account %q", acct)
+	}
+	if !ValidApp(app) {
+		return fmt.Errorf("sidecar wake: invalid app %q", app)
+	}
+	if !validSidecarWakeName(name) {
+		return fmt.Errorf("sidecar wake: invalid sidecar name %q", name)
+	}
+	key := SidecarWakeKey(acct, app, name)
+	raw, etag, err := s.Get(ctx, key)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		etag = ""
+	case err != nil:
+		return err
+	}
+	gen := 0
+	if err == nil {
+		var prev SidecarWake
+		if uerr := json.Unmarshal(raw, &prev); uerr == nil {
+			gen = prev.Generation
+		}
+	}
+	body, err := json.Marshal(SidecarWake{
+		Schema:     1,
+		Generation: gen + 1,
+		At:         time.Now().UTC().Format(time.RFC3339),
+		By:         by,
+		Reason:     reason,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := s.Put(ctx, key, body, etag); err != nil {
+		if errors.Is(err, ErrCASConflict) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

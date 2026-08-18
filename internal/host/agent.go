@@ -1092,6 +1092,7 @@ type fastDeps struct {
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
+	wakeLeg      func(ctx context.Context) // the sidecar wake check (design: sidecar members), or a test hook
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1234,7 +1235,11 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     the old ones. It is a separate call rather than a fourth leg inside
 //     fullPass because it is not release convergence — it restarts what is
 //     already correct — and because it must still run on a box with no
-//     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
+//     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips. The
+//     sidecar wake leg (design: sidecar members) rides the same move
+//     immediately after, for the identical reason: a bump can carry a
+//     provisioning change and a wake request together, and it must run on
+//     a box with no CARLOS_SECRETS_KEY too.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -1264,6 +1269,9 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			d.fullPass(ctx)
 			if d.restartLeg != nil {
 				d.restartLeg(ctx)
+			}
+			if d.wakeLeg != nil {
+				d.wakeLeg(ctx)
 			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
@@ -1341,6 +1349,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restartSeed(ctx, reg, store, dd, restartCache)
 	restartBounce := bounceFn(svc)
 	restartWake := wakeFn(svc)
+	// The sidecar wake leg's own memory, seeded the same way and for the
+	// same reason: one silent read per served sidecar at arming so the
+	// FIRST wake request after a boot is acted on rather than swallowed as
+	// the baseline (sidecarWakeSeed's own doc comment).
+	sidecarWakeCache := map[[3]string]string{}
+	sidecarWakeSeed(ctx, reg, store, sidecarWakeCache)
+	sidecarWake := wakeFn(svc)
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
@@ -1374,6 +1389,19 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 				return
 			}
 			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartWake, restartCache)
+		},
+		// The sidecar wake leg: apps/<acct>/<app>/sidecar-wake/<name>.json
+		// (release.SidecarWakeKey) compared and dispatched here, riding the
+		// same serial move as the restart leg immediately above it — see
+		// fastTick's comment for why both must run after fullPass and on a
+		// box with no CARLOS_SECRETS_KEY.
+		wakeLeg: func(ctx context.Context) {
+			routes, err := reg.List()
+			if err != nil {
+				log.Printf("agent: sidecar wake check: list routes: %v", err)
+				return
+			}
+			sidecarWakeLeg(ctx, routes, store, sidecarWakeCache, sidecarWake)
 		},
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
