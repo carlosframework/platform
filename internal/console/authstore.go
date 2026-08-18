@@ -113,6 +113,15 @@ type CLIToken struct {
 	ExpiresAt time.Time
 	LastUsed  time.Time
 	RevokedAt time.Time // zero unless the credential has been revoked
+	// RotatedAt is when this credential's CURRENT secret began: stamped at
+	// mint and again at every RotateServicePrincipal, left alone by
+	// everything else. CreatedAt is when the credential was granted and
+	// never changes; RotatedAt is how a rotation policy answers "how old is
+	// the secret in use right now" without that question destroying the
+	// answer to "how long has this credential existed". Zero for every row
+	// minted before this column existed, including every legacy kind='app'
+	// row NewAppToken mints — those never rotate through this path.
+	RotatedAt time.Time
 }
 
 // NeverExpires reports whether this credential has no expiry — true only
@@ -184,6 +193,7 @@ func (s *Store) migrateCLIAuth() error {
 		`ALTER TABLE cli_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cli_tokens ADD COLUMN name TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cli_tokens ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cli_tokens ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -554,8 +564,8 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 
 // scanCLITokenRows drains a `cli_tokens` listing query into CLIToken values.
 // CLITokens (by address) and ServicePrincipals (by account) select the same
-// thirteen columns in the same order and need the same legacy-row
-// normalization — a kind='app' row's `role` column is ” in the database but
+// fourteen columns in the same order and need the same legacy-row
+// normalization — a kind='app' row's `role` column is empty in the database but
 // IS the instance role (spec §5). This is the one place that normalization
 // happens, so neither caller, nor any reader downstream of them, has to
 // re-derive it.
@@ -564,9 +574,9 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 	var out []CLIToken
 	for rows.Next() {
 		var t CLIToken
-		var created, expires, used, revoked int64
+		var created, expires, used, revoked, rotated int64
 		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &t.Kind, &t.AccountID, &t.App,
-			&t.Role, &t.Name, &created, &expires, &used, &revoked); err != nil {
+			&t.Role, &t.Name, &created, &expires, &used, &revoked, &rotated); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0).UTC()
@@ -576,6 +586,9 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 		}
 		if revoked != 0 {
 			t.RevokedAt = time.Unix(revoked, 0).UTC()
+		}
+		if rotated != 0 {
+			t.RotatedAt = time.Unix(rotated, 0).UTC()
 		}
 		if t.Kind == cliKindApp {
 			t.Role = string(svcrole.Instance)
@@ -594,7 +607,7 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 // keep that promise.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at
 FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, token_hash`, address)
 	if err != nil {
 		return nil, err

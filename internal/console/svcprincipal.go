@@ -61,7 +61,7 @@ var ErrServiceNameTaken = errors.New("console: a service credential of that name
 // zero rows affected, not a database failure. A door needs to tell the two
 // apart (404 vs 500) without string-matching an error, which an anonymous
 // errors.New at each call site would force it to do.
-var ErrNoServicePrincipal = errors.New("console: no such service credential")
+var ErrNoServicePrincipal = errors.New("console: no such credential")
 
 // CLIPrincipal resolves a bearer token to whichever kind of caller minted it.
 // ok is false for unknown, revoked, expired tokens, and — for a kind='service'
@@ -124,11 +124,11 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 // reason — the credential speaks for a service, but a human stays
 // answerable for it.
 //
-// name must be non-empty. ” is not a name a caller chose — it is the value
+// name must be non-empty. An empty name is not one a caller chose — it is the value
 // every legacy kind='app' row already carries by default, and both
 // RotateServicePrincipal and RevokeServicePrincipal refuse to match it for
 // exactly that reason (a call with an empty name must never reach a legacy
-// row it did not name). Minting a kind='service' row with name=” would
+// row it did not name). Minting a kind='service' row with an empty name would
 // create a credential neither of those doors could ever address again except
 // by RevokeAccountToken's raw id, so the store refuses it at the door
 // instead of producing an unaddressable row later. Grammar validation for
@@ -139,6 +139,10 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 // NewAppToken documents: a production path that silently dies on day 91 is a
 // worse failure than a long-lived credential whose rotation is one command.
 // Revocation is the control.
+//
+// rotated_at is stamped equal to created_at at mint: the current secret
+// began exactly when the credential did. RotateServicePrincipal advances it
+// on every later rotation without touching created_at.
 func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (string, error) {
 	if name == "" {
 		return "", errors.New("console: a service credential needs a name")
@@ -164,9 +168,9 @@ func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcr
 		return "", err
 	}
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
-(token_hash, address, label, remote_addr, created_at, expires_at, kind, account_id, app, role, name)
-VALUES (?, ?, '', '', ?, 0, ?, ?, ?, ?, ?)`,
-		hashToken(raw), mintedBy, now.Unix(), cliKindService, accountID, app, string(role), name); err != nil {
+(token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name)
+VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?)`,
+		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -186,7 +190,7 @@ VALUES (?, ?, '', '', ?, 0, ?, ?, ?, ?, ?)`,
 // stays out of CLITokens.
 func (s *Store) ServicePrincipals(accountID int64) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at
 FROM cli_tokens WHERE account_id = ? AND kind IN (?, ?) AND revoked_at = 0
 ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 	if err != nil {
@@ -197,15 +201,19 @@ ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 
 // RotateServicePrincipal mints a fresh secret for a live, NAMED credential
 // and retires the old one in the same statement: same row, same name, same
-// role, same age — only the secret moves and last_used resets, because a
-// fresh secret has not been used yet. created_at is deliberately left alone:
-// overwriting it would make a credential granted a year ago read as newly
-// minted on the very page an owner uses to decide what is stale. Zero rows
+// role — only the secret moves, rotated_at advances to now, and last_used
+// resets, because a fresh secret has not been used yet. created_at is
+// deliberately left alone: overwriting it would make a credential granted a
+// year ago read as newly minted on the very page an owner uses to decide
+// what is stale. rotated_at is the answer to that question instead — "how
+// old is the secret in use right now" — which is why now is taken as a
+// parameter here rather than read from the clock inline: this write, like
+// every other Store method's, is testable without sleeping. Zero rows
 // affected — including a call with name="" — is ErrNoServicePrincipal, which
 // the door renders as 404.
 //
-// name != ” guards against a legacy kind='app' row, whose name column is
-// always ”: without it, RotateServicePrincipal(acctID, "") would match that
+// The name != "" guard excludes a legacy kind='app' row, whose name column
+// is always empty: without it, RotateServicePrincipal(acctID, "") would match that
 // row (or, if the account somehow held more than one, all of them) and
 // rotate a credential the caller never named.
 func (s *Store) RotateServicePrincipal(accountID int64, name string, now time.Time) (string, error) {
@@ -213,9 +221,9 @@ func (s *Store) RotateServicePrincipal(accountID int64, name string, now time.Ti
 	if err != nil {
 		return "", err
 	}
-	res, err := s.db.Exec(`UPDATE cli_tokens SET token_hash = ?, last_used = 0
+	res, err := s.db.Exec(`UPDATE cli_tokens SET token_hash = ?, rotated_at = ?, last_used = 0
 WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0`,
-		hashToken(raw), cliKindService, accountID, name)
+		hashToken(raw), now.Unix(), cliKindService, accountID, name)
 	if err != nil {
 		return "", err
 	}
@@ -237,7 +245,7 @@ WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0
 // resolving it again, and so a later NewServicePrincipal minting the same
 // name creates a NEW row rather than resurrecting this one's identity —
 // the unique index (cli_tokens_service_name) is scoped to live rows for
-// exactly that reason. name != ” guards against a legacy kind='app' row for
+// exactly that reason. The same name != "" guard applies here, for
 // the same reason RotateServicePrincipal needs it.
 func (s *Store) RevokeServicePrincipal(accountID int64, name string, now time.Time) error {
 	res, err := s.db.Exec(`UPDATE cli_tokens SET revoked_at = ?
@@ -270,8 +278,19 @@ WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0
 // The broad query (no kind filter) is not a hazard: a person's cli_tokens
 // row always carries account_id = 0 (see CLIToken), so an account-scoped
 // revoke can never reach a human's terminal token — there is no account id
-// for it to match.
+// for it to match. That is also exactly why accountID == 0 is refused below
+// rather than merely producing a query that happens to match nothing: the
+// same fact that makes the broad query SAFE for every real caller makes a
+// zero-value accountID CATASTROPHIC rather than harmless — a caller that
+// reached this door with an unset or mis-looked-up account id, holding any
+// person's own token_hash as `id` (a listing id, not a secret — see
+// RevokeCLIToken), would revoke that PERSON's terminal token instead of a
+// credential the account actually owns. Refusing it here makes that
+// precondition structural, not a caller obligation.
 func (s *Store) RevokeAccountToken(accountID int64, id string, now time.Time) error {
+	if accountID == 0 {
+		return ErrNoServicePrincipal
+	}
 	res, err := s.db.Exec(`UPDATE cli_tokens SET revoked_at = ?
 WHERE token_hash = ? AND account_id = ? AND revoked_at = 0`, now.Unix(), id, accountID)
 	if err != nil {

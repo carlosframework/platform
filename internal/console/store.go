@@ -1373,6 +1373,33 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 	if staleTokens > 0 {
 		return fmt.Errorf("console: the destination account still has app credentials for %q from a previous app — revoke them first", app)
 	}
+	// A second, narrower collision the guard above cannot see:
+	// cli_tokens_service_name only requires a live kind='service' row's NAME
+	// to be unique ACCOUNT-WIDE — it does not care whether the row is bound
+	// to this app or to none at all (NewServicePrincipal's own uniqueness
+	// check is the same shape). So a service principal travelling with `app`
+	// can collide with an ACCOUNT-SCOPED credential already sitting at the
+	// destination under the same name, and the guard above cannot catch that
+	// — it only counts rows still bound to `app` there, and the colliding
+	// row is not one of them. Left uncaught, the UPDATE below would trip the
+	// unique index inside this transaction — safe (it rolls back) but with
+	// SQLite's raw constraint-violation text rather than a sentence in this
+	// guard's own voice — and a generic name like "hub" or "ci" makes it
+	// reachable in practice.
+	var collidingName string
+	err = tx.QueryRow(`SELECT dst.name FROM cli_tokens dst
+WHERE dst.kind = ? AND dst.account_id = ? AND dst.revoked_at = 0
+AND dst.name IN (
+	SELECT src.name FROM cli_tokens src
+	WHERE src.kind = ? AND src.account_id = ? AND src.app = ? AND src.revoked_at = 0
+)
+LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil {
+		return fmt.Errorf("console: the destination account already holds a live service credential named %q — rename or revoke it first", collidingName)
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
 		return err
