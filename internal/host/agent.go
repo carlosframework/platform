@@ -1530,7 +1530,10 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 // hasn't been told its region/pools still serves only ""-scoped records,
 // never someone else's residency promise. So this always returns a
 // populated Config, and CARLOS_DATA_DIR is honored (default "/data")
-// regardless of whether region/pools are set.
+// regardless of whether region/pools are set. CARLOS_INBOUND (design §8) is
+// the same shape again: unset/"any" is today's behaviour exactly, and it is
+// a declaration about what work THIS BOX will accept, independent of a
+// record's own "no-inbound" placement request — see ReconcileConfig.Inbound.
 func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	region := strings.TrimSpace(getenv("CARLOS_REGION"))
 	var pools []string
@@ -1543,11 +1546,20 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	if dd == "" {
 		dd = "/data"
 	}
+	// CARLOS_INBOUND is the same apps-domain-style inert gate as
+	// CARLOS_REGION/CARLOS_POOLS above: unset (or "any") is today's
+	// behaviour exactly, a legal "no constraint" state, never a "feature not
+	// configured" one. Read verbatim, not trimmed against a closed
+	// vocabulary here — provision.Reconcile/ReconcileSidecars are what
+	// compare it against InboundNone, so this stays a pure passthrough like
+	// Region above it.
+	inbound := strings.TrimSpace(getenv("CARLOS_INBOUND"))
 	return provision.ReconcileConfig{
 		Region:  region,
 		Pools:   pools,
 		DataDir: dd,
 		Now:     time.Now,
+		Inbound: inbound,
 	}
 }
 

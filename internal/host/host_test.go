@@ -784,6 +784,29 @@ func TestProvisionTickConfig(t *testing.T) {
 	}
 }
 
+// TestProvisionTickConfigReadsInbound pins CARLOS_INBOUND's contract: an
+// unset var is the SAME apps-domain-style inert gate CARLOS_REGION/
+// CARLOS_POOLS already use — a legal "no constraint" state, never a
+// "feature not configured" one — so it must read back as "" (today's
+// behaviour, byte for byte), and only an explicit "none" changes Config.
+func TestProvisionTickConfigReadsInbound(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	got := provisionTickConfig(env(map[string]string{
+		"CARLOS_REGION": "ie", "CARLOS_POOLS": "eleven", "CARLOS_INBOUND": "none",
+	}))
+	if got.Inbound != "none" {
+		t.Errorf("Inbound = %q, want none", got.Inbound)
+	}
+
+	got = provisionTickConfig(env(map[string]string{}))
+	if got.Inbound != "" {
+		t.Fatal("an unset CARLOS_INBOUND must be an inert default — today's behaviour exactly")
+	}
+}
+
 func TestBootstrapIdempotent(t *testing.T) {
 	root := t.TempDir()
 	if err := bootstrap(root, nil); err != nil {

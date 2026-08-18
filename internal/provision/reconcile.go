@@ -44,7 +44,10 @@ type ReconcileConfig struct {
 	// default, the apps-domain-style gate this repo already uses — and
 	// InboundNone means the box serves sidecar work only: no certs, no
 	// inbound ports, possibly a private subnet with egress-only networking.
-	// Read by ReconcileSidecars' placement gate.
+	// Read by ReconcileSidecars' placement gate (matches a record's own
+	// "no-inbound" placement request against this box) AND by Reconcile's
+	// mint gate below (refuses ALL routed instance minting outright — an
+	// ordinary instance record carries no placement vocabulary to match).
 	Inbound string
 	// DryRun reports what the pass would do and writes nothing — not to the
 	// registry, not anywhere. The backfill mitigation (design §4.3): a
@@ -519,6 +522,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		existing, ok := byHost[rec.Host]
 		switch {
 		case !ok:
+			// A box that declared CARLOS_INBOUND=none (design §8) has told
+			// this pass what work it will ACCEPT, not made a claim about its
+			// network — fleet boxes are already outbound-only dial in this
+			// estate. Ordinary instance records carry no placement
+			// vocabulary of their own (that is ReconcileSidecars' gate,
+			// Task 9, over SidecarRecord.Placement); every routed instance
+			// this pass mints needs inbound service, so a no-inbound box
+			// must refuse ALL of them outright, loudly, rather than mint
+			// something it can never serve — a misfiled record becomes a
+			// log line here, never a silent outage.
+			if cfg.Inbound == InboundNone {
+				log.Printf("provision: refusing to mint route %s (app %q acct %q): this box declares "+
+					"CARLOS_INBOUND=none (no-inbound) and cannot serve routed instance traffic", rec.Host, rec.App, rec.Account)
+				continue
+			}
 			// The route's whole shape now comes from the record (routeFor):
 			// Kind, Addr, Unit, Environment, StatusNamed, Hibernate and the
 			// path derivation. A record carrying none of them still mints the
