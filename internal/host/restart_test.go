@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -932,4 +933,55 @@ func TestCycleWorkersWithoutAnActivatorOrWakeIsANoop(t *testing.T) {
 	if n := cycleWorkers(routes, [][2]string{{"bdm", "eleven"}}, nil, nil); n != 0 {
 		t.Fatalf("cycleWorkers = %d with no activator armed, want 0 and no panic", n)
 	}
+}
+
+// TestCycleWorkersReturnsPromptlyWithManySlowWakesQueued is review round
+// 2's own regression pin: a NARROW earlier version of the fan-out
+// (fix round 1) acquired the workerBootConcurrency semaphore in cycleWorkers'
+// OWN loop, one route at a time — so once workerBootConcurrency (8) wakes
+// were already in flight, the (workerBootConcurrency+1)th route's
+// acquisition blocked cycleWorkers itself, and therefore restartRequestLeg
+// and fastTick's single per-box convergence goroutine, for up to
+// wakeWaitBound (30s) per sidecar past the 8th — a narrow reintroduction of
+// exactly the bug TestCycleWorkersReturnsBeforeASlowWakeCompletes already
+// pins for a SINGLE sidecar. This drives strictly more than
+// workerBootConcurrency sidecars, every wake deliberately parked, and
+// asserts cycleWorkers still returns immediately: the shape an app like
+// Eleven's (a sidecar per enrolled member) hits routinely, not on rare
+// unlucky timing.
+func TestCycleWorkersReturnsPromptlyWithManySlowWakesQueued(t *testing.T) {
+	n := workerBootConcurrency + 5 // strictly more than the bound
+	routes := make([]registry.Route, n)
+	for i := range routes {
+		routes[i] = sidecarRoute(fmt.Sprintf("s%d.x.sidecar.internal", i), "bdm", "eleven")
+	}
+	moved := [][2]string{{"bdm", "eleven"}}
+	bounce := func(h string) bool { return true }
+	slow := make(chan struct{})
+	var mu sync.Mutex
+	woken := map[string]bool{}
+	wake := func(rt registry.Route) error {
+		<-slow
+		mu.Lock()
+		woken[rt.Host] = true
+		mu.Unlock()
+		return nil
+	}
+
+	start := time.Now()
+	got := cycleWorkers(routes, moved, bounce, wake)
+	elapsed := time.Since(start)
+	if got != n {
+		t.Fatalf("cycleWorkers = %d, want %d (every route bounced)", got, n)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("cycleWorkers took %s to return with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine, not just each individual wake", elapsed, n, workerBootConcurrency)
+	}
+
+	close(slow)
+	waitForCond(t, "every queued sidecar to be woken eventually", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(woken) == n
+	})
 }

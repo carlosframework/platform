@@ -11,14 +11,17 @@
 //
 // Split into the same two shapes restart.go uses for exactly the same
 // reason: sidecarWakeChanges is the cheap, synchronous etag comparison
-// (restartGenPass's counterpart), while dispatchSidecarWakes is the
-// WakeWorker fan-out — which can block up to wakeWaitBound (30s,
-// activator.go) per sidecar waiting out the settle window — dispatched off
-// the caller's return path, bounded by workerBootConcurrency (agent.go),
-// the SAME idiom Task 8's boot pass and cycleWorkers both use. sidecarWakeLeg
-// is the two glued together and wired into fastConvergeLoop beside the
-// restart leg (agent.go's fastDeps.wakeLeg), so it rides the same 2s
-// serial-driven convergence `carlos restart` already gets.
+// (restartGenPass's counterpart), while dispatchSidecarWakes hands the
+// WakeWorker fan-out to restart.go's shared dispatchBoundedWakes — which
+// can block up to wakeWaitBound (30s, activator.go) per sidecar waiting
+// out the settle window, and runs the WHOLE bounded fan-out inside one
+// goroutine it launches itself, so the caller returns immediately
+// regardless of how many sidecars are queued (review round 2: an app
+// shaped like Eleven's, a sidecar per enrolled member, is routinely more
+// than workerBootConcurrency). sidecarWakeLeg is the two glued together and
+// wired into fastConvergeLoop beside the restart leg (agent.go's
+// fastDeps.wakeLeg), so it rides the same 2s serial-driven convergence
+// `carlos restart` already gets.
 package host
 
 import (
@@ -113,36 +116,31 @@ func sidecarWakeChanges(ctx context.Context, routes []registry.Route, store rele
 	return moved, readErrs
 }
 
-// dispatchSidecarWakes wakes every route in moved, concurrently, bounded by
-// workerBootConcurrency — the SAME idiom Task 8's runWorkerBootPass and
-// cycleWorkers' own wake half use, deliberately not a third shape.
-// WakeWorker can block up to wakeWaitBound (30s) per sidecar waiting out
-// the settle window, and this function's only caller (sidecarWakeLeg) runs
-// synchronously on the box's single per-tick convergence goroutine
-// (fastTick) — waiting here would delay every other app's serial-driven
-// convergence behind it. Safe because WakeWorker is idempotent and a wake
-// request's contract is "wake the process", not "return once it's up" — a
-// sidecar that comes up a moment after this tick has still been woken. A
-// wake that errors is logged and does not stop, delay, or fail the others.
+// dispatchSidecarWakes wakes every route in moved through the shared
+// dispatchBoundedWakes helper (restart.go) — the SAME idiom Task 8's
+// runWorkerBootPass and cycleWorkers' own wake half use, deliberately not a
+// third shape. WakeWorker can block up to wakeWaitBound (30s) per sidecar
+// waiting out the settle window, and this function's only caller
+// (sidecarWakeLeg) runs synchronously on the box's single per-tick
+// convergence goroutine (fastTick) — dispatchBoundedWakes' own doc comment
+// covers why the WHOLE bounded fan-out, not just each individual wake,
+// must be off that goroutine (review round 2: an app shaped like Eleven's,
+// a sidecar per enrolled member, routinely queues more than
+// workerBootConcurrency sidecars behind one wake burst). Safe because
+// WakeWorker is idempotent and a wake request's contract is "wake the
+// process", not "return once it's up" — a sidecar that comes up a moment
+// after this tick has still been woken. A wake that errors is logged and
+// does not stop, delay, or fail the others.
 //
 // wake may be nil (no activator armed on this box): a working no-op.
 func dispatchSidecarWakes(moved []registry.Route, wake func(rt registry.Route) error) {
-	if wake == nil || len(moved) == 0 {
-		return
-	}
-	sem := make(chan struct{}, workerBootConcurrency)
-	for _, rt := range moved {
-		rt := rt
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem }()
-			if err := wake(rt); err != nil {
-				log.Printf("agent: sidecar wake requested: wake %s: %v", rt.Host, err)
-				return
-			}
-			log.Printf("agent: sidecar wake requested: woke %s", rt.Host)
-		}()
-	}
+	dispatchBoundedWakes(moved, wake, func(rt registry.Route, err error) {
+		if err != nil {
+			log.Printf("agent: sidecar wake requested: wake %s: %v", rt.Host, err)
+			return
+		}
+		log.Printf("agent: sidecar wake requested: woke %s", rt.Host)
+	})
 }
 
 // sidecarWakeLeg is sidecarWakeChanges and dispatchSidecarWakes glued

@@ -228,6 +228,57 @@ func bounceExecRoutes(routes []registry.Route, moved [][2]string, bounce func(ho
 	return n
 }
 
+// dispatchBoundedWakes wakes every route in toWake, bounded by
+// workerBootConcurrency wakes running at once, entirely inside ONE
+// goroutine this function launches — so dispatchBoundedWakes ITSELF
+// returns to its caller immediately, no matter how many routes are queued
+// behind it.
+//
+// This is fix round 2's own correction of round 1's own fix (sidecar-
+// members Task 13): the round-1 shape acquired the semaphore in the
+// CALLER's loop, one route at a time — which dispatches each wake off the
+// blocking path individually, but still leaves the loop ITSELF, and
+// therefore the caller, blocked on the sem acquisition once
+// workerBootConcurrency wakes are already in flight and a
+// (workerBootConcurrency+1)th route needs dispatching. For an app shaped
+// like Eleven's — a sidecar PER ENROLLED MEMBER, so routinely more than 8
+// sidecars for one app on one box — that reintroduces exactly the bug this
+// idiom exists to fix: a restart or wake burst on such an app would stall
+// the box's single per-tick convergence goroutine for up to wakeWaitBound
+// (30s) per sidecar past the 8th. Moving the WHOLE bounded fan-out inside
+// one dispatched goroutine fixes it: the bound still governs how many
+// wakes run concurrently, and now ONLY that — never when the caller gets
+// to continue.
+//
+// Shared by cycleWorkers (this file) and sidecarwake.go's
+// dispatchSidecarWakes, the two callers of `carlos restart` and the
+// sidecar wake feature respectively that both need "wake N sidecars
+// without blocking the caller, bounded" — one idiom, not two copies that
+// would each need this fix applied separately.
+//
+// wake is called once per route in toWake; report, if non-nil, is called
+// once per wake with its result (nil error on success) so each caller can
+// log in its own voice. A nil wake or an empty toWake is a working no-op.
+func dispatchBoundedWakes(toWake []registry.Route, wake func(rt registry.Route) error, report func(rt registry.Route, err error)) {
+	if wake == nil || len(toWake) == 0 {
+		return
+	}
+	go func() {
+		sem := make(chan struct{}, workerBootConcurrency)
+		for _, rt := range toWake {
+			rt := rt
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem }()
+				err := wake(rt)
+				if report != nil {
+					report(rt, err)
+				}
+			}()
+		}
+	}()
+}
+
 // cycleWorkers is bounceExecRoutes' sidecar counterpart, and deliberately a
 // separate function rather than a widened bounceExecRoutes: a sidecar is
 // activator-managed exactly like a socket-exec instance, but Bounce alone
@@ -244,17 +295,18 @@ func bounceExecRoutes(routes []registry.Route, moved [][2]string, bounce func(ho
 //
 // The BOUNCE half is synchronous, in-process and effectively instant — it
 // is counted in the return value, exactly like bounceExecRoutes' own bounce
-// call. The WAKE half is NOT: WakeWorker can block up to wakeWaitBound
-// (30s, activator.go) per sidecar waiting out the settle window, and this
-// function's only caller (restartRequestLeg) runs synchronously on the
-// box's single per-tick convergence goroutine (fastTick) — waiting here
-// would delay every other app's serial-driven convergence, and the
-// root-restart marker touch that relays unit-backed apps' own restarts,
-// sequentially, by up to that bound PER SIDECAR (fix round 2 review
-// finding). Wakes are therefore dispatched off this call's return path,
-// bounded by the same workerBootConcurrency Task 8's worker boot pass uses
-// (internal/host/agent.go) — one idiom for "wake several workers without
-// blocking a caller", not a second one. Safe because WakeWorker is
+// call, and it stays in THIS function's own loop: only the eligible,
+// actually-stopped routes are collected into toWake. The WAKE half is NOT
+// instant: WakeWorker can block up to wakeWaitBound (30s, activator.go) per
+// sidecar waiting out the settle window, and this function's only caller
+// (restartRequestLeg) runs synchronously on the box's single per-tick
+// convergence goroutine (fastTick) — waiting on it, even indirectly via a
+// per-route semaphore acquisition in this function's own loop, would delay
+// every other app's serial-driven convergence behind it (see
+// dispatchBoundedWakes' own doc comment for the exact shape of that bug,
+// caught and fixed in review round 2). The whole bounded fan-out is
+// therefore handed to dispatchBoundedWakes, which returns immediately
+// regardless of how many routes it was given. Safe because WakeWorker is
 // idempotent and `carlos restart`'s contract is "cycle the processes", not
 // "return once they are up" — a sidecar that comes up a moment after this
 // tick has still been restarted. A wake that errors is logged and does not
@@ -272,8 +324,8 @@ func cycleWorkers(routes []registry.Route, moved [][2]string, bounce func(host s
 	for _, k := range moved {
 		want[k] = true
 	}
-	sem := make(chan struct{}, workerBootConcurrency)
 	n := 0
+	var toWake []registry.Route
 	for _, rt := range routes {
 		if !rt.IsSidecar() || !want[[2]string{release.RouteAccount(rt), rt.App}] {
 			continue
@@ -283,15 +335,13 @@ func cycleWorkers(routes []registry.Route, moved [][2]string, bounce func(host s
 		}
 		n++
 		log.Printf("agent: restart requested: bounced sidecar %s", rt.Host)
-		rt := rt
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem }()
-			if err := wake(rt); err != nil {
-				log.Printf("agent: restart requested: re-wake sidecar %s: %v", rt.Host, err)
-			}
-		}()
+		toWake = append(toWake, rt)
 	}
+	dispatchBoundedWakes(toWake, wake, func(rt registry.Route, err error) {
+		if err != nil {
+			log.Printf("agent: restart requested: re-wake sidecar %s: %v", rt.Host, err)
+		}
+	})
 	return n
 }
 

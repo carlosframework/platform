@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -429,4 +430,44 @@ func TestFastTickToleratesANilWakeLeg(t *testing.T) {
 		t.Fatalf("BumpSerial: %v", err)
 	}
 	fastTick(context.Background(), d, now) // must not panic
+}
+
+// TestDispatchSidecarWakesReturnsPromptlyWithManySlowWakesQueued is
+// dispatchSidecarWakes' half of review round 2's regression pin (see
+// restart_test.go's TestCycleWorkersReturnsPromptlyWithManySlowWakesQueued
+// for the full shape of the bug this catches): strictly more than
+// workerBootConcurrency sidecars, every wake deliberately parked, must
+// still return this function immediately — the whole bounded fan-out runs
+// inside dispatchBoundedWakes' own goroutine now, not just each individual
+// wake dispatched from a loop that can itself stall once the bound fills.
+func TestDispatchSidecarWakesReturnsPromptlyWithManySlowWakesQueued(t *testing.T) {
+	n := workerBootConcurrency + 5
+	moved := make([]registry.Route, n)
+	for i := range moved {
+		moved[i] = wakeSidecarRoute(fmt.Sprintf("s%d.x.sidecar.internal", i), "bdm", "eleven", fmt.Sprintf("s%d", i))
+	}
+	slow := make(chan struct{})
+	var mu sync.Mutex
+	woken := map[string]bool{}
+	wake := func(rt registry.Route) error {
+		<-slow
+		mu.Lock()
+		woken[rt.Host] = true
+		mu.Unlock()
+		return nil
+	}
+
+	start := time.Now()
+	dispatchSidecarWakes(moved, wake)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("dispatchSidecarWakes took %s to return with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine", elapsed, n, workerBootConcurrency)
+	}
+
+	close(slow)
+	waitForCond(t, "every queued sidecar to be woken eventually", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(woken) == n
+	})
 }
