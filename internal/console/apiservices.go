@@ -333,7 +333,15 @@ func serviceHandleFrom(r *http.Request) serviceHandle {
 	// No TrimSpace: create stores the trimmed name, so the stored value
 	// always satisfies ValidTunnelName exactly, and a padded segment would
 	// not match a row in any case.
-	seg := r.PathValue("name")
+	return serviceHandleOf(r.PathValue("name"))
+}
+
+// serviceHandleOf is serviceHandleFrom's grammar, taken as a plain string so
+// the console PAGE's revoke form (svcpage.go) reads a handle exactly the way
+// the API door reads a path segment. One grammar, one place: a browser form
+// that decided for itself what a name looked like would drift from the door
+// its own buttons are meant to mirror.
+func serviceHandleOf(seg string) serviceHandle {
 	switch {
 	case registry.ValidTunnelName(seg):
 		return serviceHandle{name: seg}

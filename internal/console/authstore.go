@@ -141,6 +141,26 @@ func (t CLIToken) IsApp() bool { return t.Kind == cliKindApp }
 // reason IsApp exists: a template cannot see cliKindService.
 func (t CLIToken) IsService() bool { return t.Kind == cliKindService }
 
+// Handle is how this credential is ADDRESSED by the account pane's rotate
+// and revoke forms and by `carlos services revoke`: the NAME its owner chose
+// when it has one, and its listing id otherwise.
+//
+// A legacy kind='app' row has no name — every one of them carries the empty
+// string — so the id is the only handle it will ever have, and an owner who
+// could see such a row without being able to address it could not kill it.
+// The two grammars are disjoint by length (a name is at most 32 characters,
+// a listing id is exactly 64 hex), which is what lets serviceHandleOf read
+// either from one field without a second one saying which it is.
+//
+// It lives here rather than in the template so the addressing rule is
+// written down once, next to IsApp and IsService and for the same reason.
+func (t CLIToken) Handle() string {
+	if t.Name != "" {
+		return t.Name
+	}
+	return t.ID
+}
+
 // migrateCLIAuth creates the CLI-identity tables. Additive and idempotent,
 // called from Store.migrate.
 func (s *Store) migrateCLIAuth() error {

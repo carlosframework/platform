@@ -14,6 +14,95 @@
 </table>
 </div>
 {{if .IsOwner}}
+<h2>Service credentials</h2>
+<p class="small">Credentials a SERVER holds — a CI runner, a router, a job — not a person. Each one
+  is bound to this account, carries exactly one role, and never expires: revoking is the control,
+  and it works from here.</p>
+{{with .ServiceSecret}}
+<div class="banner">
+  {{if .Rotated}}
+  <p><strong>New secret for {{.Name}}:</strong></p>
+  {{else}}
+  <p><strong>Minted {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>
+  {{end}}
+  <p><code>CARLOS_SERVICE_TOKEN={{.Token}}</code></p>
+  <p class="small">Shown once. Only its hash is stored — a lost secret means rotate, not another
+    look at this page.</p>
+  <p class="small">Deliver it: <code>{{.DeliverCommand}}</code></p>
+  {{if .Rotated}}
+  <p class="small">ROTATION IS NOT REVOCATION: this refuses the credential's NEXT call with the
+    OLD secret, but does not stop work already in flight — a credential that may be COMPROMISED
+    needs Revoke, not another rotate.</p>
+  {{end}}
+  {{if .Doors}}
+  <p class="small">{{if .App}}It may (bound to app {{.App}} ONLY, despite the wildcards below):{{else}}It may:{{end}}</p>
+  <ul class="small">
+    {{range .Doors}}<li><code>{{.}}</code></li>{{end}}
+  </ul>
+  {{end}}
+</div>
+{{end}}
+{{if .ServicesUnknown}}
+<p class="small">This account's credentials could not be read just now, so none are listed. That is
+  not the same as there being none — reload before concluding anything.</p>
+{{else if .Services}}
+<div class="tablewrap">
+<table>
+  <tr>
+    <th>Name</th><th>Role</th><th>Scope</th><th>Label</th>
+    <th>Secret since</th><th>Last used</th><th>Minted by</th><th></th>
+  </tr>
+  {{range .Services}}
+  <tr>
+    <td>{{if .Name}}{{.Name}}{{else}}<span class="small">(unnamed)</span>{{end}}</td>
+    <td>{{.Role}}</td>
+    <td>{{if .App}}app {{.App}}{{else}}account-wide{{end}}</td>
+    <td>{{emptyOrDash .Label}}</td>
+    <td>{{if .RotatedAt.IsZero}}—{{else}}{{fmtTime .RotatedAt}}{{end}}</td>
+    <td>{{if .LastUsed.IsZero}}—{{else}}{{fmtTime .LastUsed}}{{end}}</td>
+    <td>{{emptyOrDash .Address}}</td>
+    <td>
+      {{if .Name}}
+      <form method="post" action="{{$.Base}}/services/rotate">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="name" value="{{.Name}}">
+        <button class="linkish" type="submit">Rotate</button>
+      </form>
+      {{end}}
+      <form method="post" action="{{$.Base}}/services/revoke">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="handle" value="{{.Handle}}">
+        <button class="linkish danger" type="submit">Revoke</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Revoking is immediate and needs nothing but this page: the credential's next call
+  fails, whatever secret it holds. Rotating replaces the secret and keeps everything else — the
+  name, the role, the scope, the history — so a credential that may be compromised needs Revoke,
+  not Rotate. A row with no name is an older app token; its listing id is its handle, and its
+  label is what it was minted as.</p>
+{{else}}
+<p class="small">No service credentials in this account.</p>
+{{end}}
+<h3>Mint a credential</h3>
+<form class="signin" method="post" action="{{.Base}}/services/new">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="name" placeholder="name, e.g. ci-runner">
+  <select name="role">
+    {{range .ServiceRoles}}<option value="{{.}}">{{.}}</option>{{end}}
+  </select>
+  <select name="app">
+    <option value="">the whole account</option>
+    {{range .ServiceApps}}<option value="{{.}}">app {{.}}</option>{{end}}
+  </select>
+  <button type="submit">Mint credential</button>
+</form>
+<p class="small">The secret is shown once, on the next screen, and is never recoverable from here.
+  Minting and rotating both ask for your passkey; revoking does not, so it stays one step in an
+  emergency.</p>
 <h2>Delete this account</h2>
 {{if .HasApps}}
 <p class="small">This account has apps, so it can't be deleted. Delete or move the apps first;

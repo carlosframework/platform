@@ -871,6 +871,14 @@ type cliPage struct {
 	Request  *CLIAuthRequest
 	Tokens   []CLIToken
 	Days     int
+	// ServiceAccounts maps a service credential's account id to that
+	// account's sqid, so the read-only mirror can say WHERE a row is managed
+	// and link there. Built here rather than hung on CLIToken because the
+	// sqid is page chrome, not part of the stored row — and a row whose
+	// account this console cannot resolve is simply absent from the map,
+	// which the template renders as "managed on its own account" rather than
+	// as a broken link.
+	ServiceAccounts map[int64]string
 }
 
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
@@ -1005,10 +1013,44 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// serviceAccountSqids resolves the accounts the viewer's SERVICE credentials
+// are bound to, for the read-only mirror's "lives on account <sqid> — manage
+// there" link.
+//
+// Service rows only: an app token keeps its own Revoke button on this page
+// (it always has had one, and its minter is not necessarily an account
+// owner), so it needs no pointer elsewhere. A lookup that fails is left out
+// of the map rather than filled with a guess — a link to /a//settings is
+// worse than plain words.
+func (s *Server) serviceAccountSqids(toks []CLIToken) map[int64]string {
+	out := map[int64]string{}
+	for _, t := range toks {
+		if !t.IsService() || t.AccountID == 0 {
+			continue
+		}
+		if _, done := out[t.AccountID]; done {
+			continue
+		}
+		acct, err := s.store.AccountByID(t.AccountID)
+		if err != nil || acct == nil {
+			log.Printf("console: settings mirror: account %d: %v", t.AccountID, err)
+			continue
+		}
+		out[t.AccountID] = acct.Sqid
+	}
+	return out
+}
+
 // handleCLITokens lists the signed-in user's own CLI credentials. Per USER,
 // not per account: a token is an identity, and it carries whatever accounts
 // that identity belongs to — so the person who can kill it is the person it
 // speaks as.
+//
+// SERVICE credentials the viewer minted stay listed here, READ-ONLY. They are
+// managed on their account's own pane (svcpage.go), where the owner gate and
+// the audit trail live — but absorbing them into that listing must not make
+// them vanish from a page people already know, so the row stays and points
+// there instead of carrying a button.
 func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
@@ -1022,7 +1064,8 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: raw},
-		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour))}
+		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour)),
+		ServiceAccounts: s.serviceAccountSqids(toks)}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.renderCLI(w, http.StatusOK, "settings", p)
 }
