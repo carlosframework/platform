@@ -215,6 +215,10 @@ type DueStore interface {
 	// a child that posted its next due time during this very wake keeps it.
 	ClearNextDueIf(host string, due int64) error
 	DueInstances(now int64) ([]registry.Route, error)
+	// AlwaysOnWorkers lists the non-hibernating sidecar rows this box carries,
+	// so the sweep can start one that appeared after the agent's boot pass —
+	// which runs once, at arming, and never again.
+	AlwaysOnWorkers() ([]registry.Route, error)
 	SetVersions(host, ver, prev string) error
 }
 
@@ -410,6 +414,13 @@ func settlePoll(window time.Duration) time.Duration {
 	}
 	return poll
 }
+
+// maxWorkerStartsPerSweep bounds the sweep's always-on arm — how many
+// stranded always-on sidecars it starts per tick. The same trade host's
+// workerBootConcurrency makes: bounded fan-out, not one-at-a-time and not
+// the whole box at once, because each wake claims a lease and restores a
+// database. The remainder is started on the next sweep.
+const maxWorkerStartsPerSweep = 8
 
 // Build convergence: how long an awake child may serve a symlink-stale binary
 // before the sweep gracefully cycles it, and how many to cycle per tick.
@@ -1735,6 +1746,12 @@ func (a *Service) sweepOnce() {
 	if err != nil {
 		log.Printf("activator: due-time sweep: %v", err)
 	}
+	// The always-on arm's input, read on the same off-lock terms and for the
+	// same reason: nothing under a.mu should wait on SQLite.
+	alwaysOn, err := a.due.AlwaysOnWorkers()
+	if err != nil {
+		log.Printf("activator: always-on sidecar sweep: %v", err)
+	}
 	a.mu.Lock()
 	cycled := 0 // build-convergence cycles started this tick (rate-limited)
 	for _, e := range a.entries {
@@ -1935,6 +1952,37 @@ func (a *Service) sweepOnce() {
 		}
 		a.entries[rt.Host] = e
 		go a.wake(e)
+	}
+
+	// The always-on arm: design §7.2 says the record exists ⇒ the process
+	// runs, and until this existed that held only across agent RESTARTS. The
+	// boot pass (host's runWorkerBootPass) runs once, at arming; the due loop
+	// above gates on Hibernate; so an always-on sidecar created while the
+	// agent was running had nothing that would ever start it — no request can
+	// reach one, and it has no schedule. It also covers every other way an
+	// always-on worker ends up with no live entry: a wake that failed, or a
+	// stop with no re-wake behind it.
+	//
+	// Bounded per sweep for the reason host's workerBootConcurrency is
+	// bounded: each wake claims an S3 lease and restores a database, so a box
+	// just handed a fleet of sidecars starts them in batches. The remainder
+	// comes up on the next sweep.
+	started := 0
+	for _, rt := range alwaysOn {
+		if a.shuttingDown {
+			break // the agent is going away; nothing new may claim a lease
+		}
+		if started >= maxWorkerStartsPerSweep {
+			break
+		}
+		if _, live := a.entries[rt.Host]; live {
+			continue // awake, waking, or draining a stop — none of those is stranded
+		}
+		log.Printf("activator: always-on sidecar %s is not running — starting it", rt.Host)
+		e := a.newWorkerEntry(rt)
+		a.entries[rt.Host] = e
+		go a.wake(e)
+		started++
 	}
 	a.mu.Unlock()
 }

@@ -3043,6 +3043,73 @@ func TestAlwaysOnWorkerIgnoresIdleClockAndMaxRun(t *testing.T) {
 	}
 }
 
+// §7.2's contract is "the record exists ⇒ the process runs", and until the
+// sweep grew this arm it held only across agent RESTARTS: the boot pass runs
+// once, at arming, and the due-time loop gates on Hibernate — so an always-on
+// sidecar created while the agent was running had nothing at all that would
+// start it.
+func TestSweepStartsAnAlwaysOnWorkerThatAppearedMidFlight(t *testing.T) {
+	a, b, _, reg := testActivator(t, time.Hour)
+	rt := alwaysOnWorkerRoute("bot.x.internal")
+	if err := reg.Upsert(rt); err != nil { // the reconcile pass mints it, mid-flight
+		t.Fatalf("upsert: %v", err)
+	}
+
+	a.sweepOnce()
+	waitFor(t, "the always-on sidecar to start", func() bool { return a.entryAwake(rt.Host) })
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d, want 1", n)
+	}
+
+	// And it is a one-shot, not a per-tick respawn: an entry that is already
+	// live is left entirely alone.
+	for i := 0; i < 3; i++ {
+		a.sweepOnce()
+	}
+	if n := b.workerStarts(); n != 1 {
+		t.Fatalf("workerStarts = %d after three more sweeps, want 1 — a running always-on sidecar must not be started again", n)
+	}
+}
+
+// The arm is for always-on rows only. A HIBERNATING sidecar exists precisely
+// so that nothing runs until a wake — starting one here would delete the
+// class.
+func TestSweepNeverStartsAHibernatingWorker(t *testing.T) {
+	a, b, _, reg := testActivator(t, time.Hour)
+	rt := testWorkerRoute("bot.x.internal") // Hibernate: true, no next_due
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		a.sweepOnce()
+	}
+	if n := b.workerStarts(); n != 0 {
+		t.Fatalf("workerStarts = %d — a hibernating sidecar must stay asleep until a wake source fires", n)
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("a hibernating sidecar was given a live entry by the sweep")
+	}
+}
+
+// A stranded always-on worker is a bounded batch, not a stampede: each wake
+// claims an S3 lease and restores a database.
+func TestSweepBoundsAlwaysOnStartsPerTick(t *testing.T) {
+	a, b, _, reg := testActivator(t, time.Hour)
+	for i := 0; i < maxWorkerStartsPerSweep+3; i++ {
+		rt := alwaysOnWorkerRoute(fmt.Sprintf("bot%02d.x.internal", i))
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+	}
+	a.sweepOnce()
+	waitFor(t, "the first batch to start", func() bool { return b.workerStarts() == maxWorkerStartsPerSweep })
+	if n := b.workerStarts(); n != maxWorkerStartsPerSweep {
+		t.Fatalf("workerStarts = %d in one sweep, want the per-sweep bound %d", n, maxWorkerStartsPerSweep)
+	}
+	a.sweepOnce() // the remainder comes up on the next tick
+	waitFor(t, "the remainder to start", func() bool { return b.workerStarts() == maxWorkerStartsPerSweep+3 })
+}
+
 // A supervised restart must not exec while holding the activator's global
 // mutex: ExecBackend.StartWorker materializes the build from the bucket when
 // live/<host> is dangling, and a slow fetch held across a.mu stalls every

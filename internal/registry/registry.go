@@ -1327,6 +1327,33 @@ func (r *Registry) ClearNextDueIf(host string, due int64) error {
 	return err
 }
 
+// AlwaysOnWorkers returns every non-hibernating sidecar route in a runnable
+// status — design §7.2's "the record exists ⇒ the process runs", asked as a
+// query so the activator's sweep can start one that appeared AFTER the
+// agent's boot pass ran (the boot pass runs once, at arming, and never
+// again).
+//
+// Status is filtered exactly as the due-time sweep and the boot pass filter
+// it (host's workersToStart): only "ready", or the legacy "" some pre-status
+// rows carry — a row still provisioning, or draining, must not be spawned.
+func (r *Registry) AlwaysOnWorkers() ([]Route, error) {
+	rows, err := r.sql.Query(`SELECT ` + routeCols + ` FROM routes
+WHERE kind = 'sidecar' AND hibernate = 0 AND (status = '' OR status = 'ready') ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Route
+	for rows.Next() {
+		t, err := scanRoute(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // SetSeed stamps a route's first-boot init argv as a narrow UPDATE — same
 // rationale as SetAccount (a read-modify-write Upsert racing a deploy's
 // SetVersions or the activator's SetNextDue would clobber it). Unlike
