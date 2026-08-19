@@ -352,6 +352,31 @@ func TestArchBucketEdgeOnlyWhenNamed(t *testing.T) {
 	}
 }
 
+// A partial inventory is normal, so an attribute naming a resource the
+// estate read never returned must not leave an arrow pointing at nothing.
+func TestArchDrawsNoEdgeToAnUndrawnNode(t *testing.T) {
+	in := archFixture()
+	in.Inv.Resources = append(in.Inv.Resources,
+		infraview.Resource{Kind: infraview.KindIP, ID: "eipalloc-2",
+			Attrs: map[string]string{"address": "52.0.0.2", "attached_to": "i-gone"}},
+		infraview.Resource{Kind: infraview.KindAlarm, ID: "a-gone",
+			Attrs: map[string]string{"target": "i-gone"}},
+	)
+	v := BuildArch(in)
+	drawn := map[string]bool{}
+	for _, n := range v.Nodes {
+		drawn[n.ID] = true
+	}
+	for _, e := range v.Edges {
+		if !drawn[e.From] || !drawn[e.To] {
+			t.Errorf("edge %+v points at a node this view does not draw", e)
+		}
+	}
+	if !hasNode(v, "ip:eipalloc-2") {
+		t.Error("an IP attached to a machine the read missed is still part of the estate")
+	}
+}
+
 // An alarm watching a machine is an edge to the BOX running on it — the
 // operator's question is "is this box watched?", not "is i-123 watched?".
 func TestArchAlarmWatchesItsBox(t *testing.T) {

@@ -143,11 +143,34 @@ func BuildArch(in ArchInput) ArchView {
 	}
 
 	addDNSNodes(&v, in.Inv, claimed)
-	addBoxNodes(&v, in, claimed)
+	addBoxNodes(&v, in)
 	addMachineNodes(&v, in.Inv, claimed)
 	addAlarmNodes(&v, in.Inv, claimed)
 	v.Groups = resourceGroups(in.Inv)
+	pruneDanglingEdges(&v)
 	return v
+}
+
+// pruneDanglingEdges drops any edge whose endpoints this view does not
+// draw. One rule in one place, applied last, so every pass above can join on
+// whatever it reads without each of them checking. It matters because a
+// PARTIAL inventory is normal (infraview.Inventory.Partial): an EIP whose
+// instance read failed, or an alarm naming a machine that has since been
+// terminated, would otherwise leave an arrow pointing at nothing — and an
+// arrow pointing at nothing is exactly the kind of claim this page exists
+// to avoid making.
+func pruneDanglingEdges(v *ArchView) {
+	drawn := make(map[string]bool, len(v.Nodes))
+	for _, n := range v.Nodes {
+		drawn[n.ID] = true
+	}
+	kept := v.Edges[:0]
+	for _, e := range v.Edges {
+		if drawn[e.From] && drawn[e.To] {
+			kept = append(kept, e)
+		}
+	}
+	v.Edges = kept
 }
 
 // ---- the joins ---------------------------------------------------------
@@ -399,7 +422,7 @@ func addDNSNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]strin
 //
 // One apps node per box, never one per instance: a fleet of a hundred
 // tenants must still produce a diagram a person can read (spec §6.4).
-func addBoxNodes(v *ArchView, in ArchInput, claimed map[string]string) {
+func addBoxNodes(v *ArchView, in ArchInput) {
 	for _, b := range v.Boxes {
 		boxID := "box:" + b.Label
 		v.Nodes = append(v.Nodes, Node{
