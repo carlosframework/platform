@@ -5,11 +5,14 @@ package mail
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -205,4 +208,242 @@ func VerifyDomain(ctx context.Context, s release.Store, p Provisioner,
 		return nil, err
 	}
 	return rec, nil
+}
+
+// SMTPPort is the submission port every delivered credential uses. 587 with
+// STARTTLS is the whole of the delivered contract's transport (spec §1).
+const SMTPPort = "587"
+
+// SMTPHost is the submission endpoint for a region. Delivery resolves this
+// per instance, which is what makes region-local sending a lookup rather
+// than a subsystem (spec §8).
+func SMTPHost(region string) string { return "email-smtp." + region + ".amazonaws.com" }
+
+// Declare records the member's half. It does NOT validate the From address
+// against a domain, because a member may declare before any domain is
+// verified; Enable is where the two meet and where a mismatch is refused.
+func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, actor string,
+	now time.Time) (*Record, error) {
+
+	if envPrefix == "" {
+		envPrefix = DefaultEnvPrefix
+	}
+	if !ValidEnvPrefix(envPrefix) {
+		return nil, fmt.Errorf("mail: invalid env prefix %q — want ^[A-Z][A-Z0-9_]{0,31}$", envPrefix)
+	}
+	if !strings.Contains(from, "@") {
+		return nil, fmt.Errorf("mail: From %q is not an address", from)
+	}
+	rec, etag, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		rec = &Record{}
+	}
+	// The env prefix is LOCKED once delivery has happened: moving it would
+	// leave the old variables standing in every instance's config, and the
+	// app would keep reading the stale pair.
+	if rec.Declared != nil && rec.Provisioned != nil && rec.Declared.EnvPrefix != envPrefix {
+		return nil, fmt.Errorf("mail: env prefix is %q and cannot move after delivery",
+			rec.Declared.EnvPrefix)
+	}
+	rec.Declared = &Declared{EnvPrefix: envPrefix, From: from, At: now, By: actor}
+	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// grantedDomains is every domain in the account whose record names this app
+// and which has at least one VERIFIED region.
+func grantedDomains(ctx context.Context, s release.Store, acct, app string) ([]*DomainRecord, error) {
+	all, err := ListDomains(ctx, s, acct)
+	if err != nil {
+		return nil, err
+	}
+	var out []*DomainRecord
+	for _, d := range all {
+		if len(d.VerifiedARNs()) == 0 {
+			continue
+		}
+		for _, a := range d.Apps {
+			if a == app {
+				out = append(out, d)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// EnvDelivered reports which delivered variables are NOT present, of the
+// right kind, in the app's config. It is the walk's idempotence check and
+// the console's "what is missing" answer, and it exists because "the record
+// says provisioned" is not the same claim as "the app can actually send".
+func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix string) ([]string, error) {
+	man, err := appconfig.Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	host, port, user, pass, from := EnvNames(prefix)
+	var missing []string
+	check := func(name, wantKind string) {
+		v, ok := man.Vars[name]
+		if !ok || v.Kind != wantKind {
+			missing = append(missing, name)
+		}
+	}
+	check(host, "env")
+	check(port, "env")
+	check(from, "env")
+	check(user, "secret")
+	check(pass, "secret")
+	sort.Strings(missing)
+	return missing, nil
+}
+
+// Enable provisions the declared app's credential and delivers it.
+//
+// Idempotent: a healthy provisioned app makes this a no-op — no fresh key,
+// no rewrite — because minting on every pass would burn IAM's two-key
+// ceiling and churn every instance's config. "Healthy" means the record
+// says provisioned AND every delivered variable is present, of the right
+// kind; anything less and the walk runs, because a missing variable means
+// the app cannot send.
+func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+	d Deployment, acct, app string, now time.Time) (*Record, error) {
+
+	rec, etag, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Declared == nil {
+		return nil, ErrNotDeclared
+	}
+
+	domains, err := grantedDomains(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if len(domains) == 0 {
+		return nil, ErrNoDomains
+	}
+	var arns, names []string
+	for _, dom := range domains {
+		arns = append(arns, dom.VerifiedARNs()...)
+		names = append(names, dom.Domain)
+	}
+	sort.Strings(arns)
+	sort.Strings(names)
+
+	// The From address must be at a granted domain, or the policy's
+	// ses:FromAddress condition refuses every send at RUNTIME — which
+	// presents as "email silently does not work" instead of as this refusal.
+	at := strings.LastIndex(rec.Declared.From, "@")
+	fromDomain := rec.Declared.From[at+1:]
+	if !containsString(names, fromDomain) {
+		return nil, fmt.Errorf("mail: From %q is not at any verified domain (%s)",
+			rec.Declared.From, strings.Join(names, ", "))
+	}
+
+	// Idempotence short-circuit.
+	if rec.Provisioned != nil {
+		missing, err := EnvDelivered(ctx, s, acct, app, rec.Declared.EnvPrefix)
+		if err != nil {
+			return nil, err
+		}
+		if len(missing) == 0 {
+			return rec, nil
+		}
+	}
+
+	user := UserName(acct, app)
+	arn, err := p.EnsureUser(ctx, user, UserPath, arns, names)
+	if err != nil {
+		return nil, fmt.Errorf("mail: ensure user %s: %w", user, err)
+	}
+	// Reap before minting: reaching here means delivery is missing, so any
+	// current key is either undelivered (its secret died with a failed
+	// config write) or stranded by a crash between mint and record. No
+	// record names either; only list-and-delete finds them. A pending-finish
+	// key from an unfinished rotation is kept for its explicit finish.
+	var keep []string
+	if rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "" {
+		keep = append(keep, rec.Provisioned.PrevKeyID)
+	}
+	if err := p.ReapKeys(ctx, user, keep); err != nil {
+		return nil, fmt.Errorf("mail: reap keys for %s: %w", user, err)
+	}
+	keyID, secret, err := p.MintKey(ctx, user)
+	if err != nil {
+		return nil, fmt.Errorf("mail: mint key for %s: %w", user, err)
+	}
+
+	if err := writeSMTPEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
+		d.Region, keyID, secret, rec.Declared.From); err != nil {
+		return nil, err
+	}
+
+	prev := ""
+	if rec.Provisioned != nil {
+		prev = rec.Provisioned.PrevKeyID
+	}
+	rec.Provisioned = &Provisioned{
+		IAMUser: user, UserARN: arn, KeyID: keyID, PrevKeyID: prev, Active: true, At: now,
+	}
+	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+func containsString(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
+
+// writeSMTPEnv delivers the five variables. The DERIVED password goes out,
+// never the IAM secret — delivering the secret would authenticate against
+// nothing and would put a live AWS credential into an app's environment.
+//
+// Both credential halves are sealed. The username is not itself sensitive,
+// but a plaintext access key id in a config manifest is a free inventory of
+// the estate for anyone who reads one, and sealing both costs nothing.
+func writeSMTPEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
+	acct, app, prefix, region, keyID, secret, from string) error {
+
+	hostName, portName, userName, passName, fromName := EnvNames(prefix)
+	password := SMTPPassword(secret, region)
+
+	sets := map[string]appconfig.Var{
+		hostName: {Kind: "env", Value: SMTPHost(region)},
+		portName: {Kind: "env", Value: SMTPPort},
+		fromName: {Kind: "env", Value: from},
+	}
+	// Validate BEFORE sealing. A sealed value reaches appconfig as an opaque
+	// envelope, so an unrenderable byte would sail through and stall the
+	// app's whole config render on every host, hours later and out of sight.
+	// The errors name the VARIABLE and never the value — these strings reach
+	// logs and HTTP bodies, and one half is a live credential.
+	for _, half := range []struct{ name, plain string }{
+		{userName, keyID}, {passName, password},
+	} {
+		if err := appconfig.ValidVarValue(half.plain); err != nil {
+			return fmt.Errorf("mail: minted credential for %s is not EnvironmentFile-safe: %w", half.name, err)
+		}
+		env, err := appconfig.Seal(sealPub, []byte(half.plain))
+		if err != nil {
+			return fmt.Errorf("mail: seal %s: %w", half.name, err)
+		}
+		sets[half.name] = appconfig.Var{Kind: "secret", Envelope: env}
+	}
+	if _, err := appconfig.Apply(ctx, s, acct, app, sets, nil); err != nil {
+		return fmt.Errorf("mail: deliver smtp config for %s/%s: %w", acct, app, err)
+	}
+	return nil
 }

@@ -1,0 +1,204 @@
+package mail
+
+import (
+	"context"
+	"crypto/ecdh"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// enableFixture seeds a declared app with one VERIFIED domain — the state
+// Enable expects to find.
+func enableFixture(t *testing.T) (context.Context, release.Store, *MemProvisioner, *ecdh.PublicKey, time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+
+	_, pubB64, err := appconfig.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pub, err := appconfig.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+
+	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
+		"noreply@seapointish.bag.oncarlos.com", "paul@rslw.com", now); err != nil {
+		t.Fatalf("Declare: %v", err)
+	}
+	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("EnsureDomain: %v", err)
+	}
+	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
+	if _, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
+		t.Fatalf("VerifyDomain: %v", err)
+	}
+	return ctx, s, p, pub, now
+}
+
+// The v1 criterion in one test: the five variables seapointish already
+// reads arrive, with the right values, and the app changes nothing.
+func TestEnableDeliversSeapointishsEnv(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if rec.Provisioned == nil || rec.Provisioned.KeyID == "" {
+		t.Fatalf("nothing provisioned: %+v", rec)
+	}
+	man, err := appconfig.Get(ctx, s, "bag", "seapointish")
+	if err != nil {
+		t.Fatalf("appconfig.Get: %v", err)
+	}
+	if got := man.Vars["SEAPOINTISH_SMTP_HOST"].Value; got != "email-smtp.eu-west-1.amazonaws.com" {
+		t.Fatalf("HOST = %q", got)
+	}
+	if got := man.Vars["SEAPOINTISH_SMTP_PORT"].Value; got != "587" {
+		t.Fatalf("PORT = %q", got)
+	}
+	if got := man.Vars["SEAPOINTISH_SMTP_FROM"].Value; got != "noreply@seapointish.bag.oncarlos.com" {
+		t.Fatalf("FROM = %q", got)
+	}
+	// The username is the access key id and is NOT a secret; the password
+	// is, and must arrive sealed.
+	if man.Vars["SEAPOINTISH_SMTP_USER"].Kind != "secret" {
+		t.Fatal("USER must be delivered as a secret alongside PASS")
+	}
+	if man.Vars["SEAPOINTISH_SMTP_PASS"].Kind != "secret" {
+		t.Fatal("PASS was not delivered as a sealed secret")
+	}
+	if man.Vars["SEAPOINTISH_SMTP_PASS"].Envelope == "" {
+		t.Fatal("PASS has no envelope")
+	}
+}
+
+// The delivered password is the DERIVED one, not the raw IAM secret. This
+// is the test that catches delivering the secret access key by mistake —
+// which would authenticate against nothing and leak a real AWS credential
+// into an app's environment.
+//
+// This opens the actual delivered envelope rather than just re-deriving the
+// expected value from the fake's plaintext: a version that only checked
+// "the derivation function returns something different from its input"
+// would pass even if Enable delivered the raw secret, because it never
+// looks at what was actually sealed and sent.
+func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
+	ctx, s, p, _, now := enableFixture(t)
+	privB64, pubB64, err := appconfig.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	priv, err := appconfig.ParsePrivateKey(privB64, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	ownPub, err := appconfig.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+
+	rec, err := Enable(ctx, s, p, ownPub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	raw := p.Users[UserName("bag", "seapointish")].Keys[rec.Provisioned.KeyID].Secret
+	want := SMTPPassword(raw, "eu-west-1")
+	if want == raw {
+		t.Fatal("test is not meaningful — derivation returned the input")
+	}
+
+	man, err := appconfig.Get(ctx, s, "bag", "seapointish")
+	if err != nil {
+		t.Fatalf("appconfig.Get: %v", err)
+	}
+	env := man.Vars["SEAPOINTISH_SMTP_PASS"].Envelope
+	if env == "" {
+		t.Fatal("PASS has no envelope")
+	}
+	plain, err := appconfig.Open(priv, env)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if string(plain) != want {
+		t.Fatalf("delivered password = %q, want the derived password %q", plain, want)
+	}
+	if string(plain) == raw {
+		t.Fatal("Enable delivered the raw IAM secret instead of the derived SMTP password")
+	}
+}
+
+// A healthy provisioned app makes a re-run a no-op: no fresh key, no
+// rewrite. Minting on every pass would burn IAM's two-key ceiling and
+// churn every instance's config.
+func TestEnableIsIdempotent(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("second Enable: %v", err)
+	}
+	if first.Provisioned.KeyID != second.Provisioned.KeyID {
+		t.Fatal("a re-run minted a fresh key")
+	}
+}
+
+// Enable must refuse an app with no VERIFIED domain. A credential with no
+// identity is a principal that can send nothing while looking provisioned.
+func TestEnableRefusesWithoutAVerifiedDomain(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	_, pubB64, _ := appconfig.GenerateKey()
+	pub, _ := appconfig.ParsePublicKey(pubB64, "test")
+
+	Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "n@x.com", "paul@rslw.com", now)
+	EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now) // left pending
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err == nil {
+		t.Fatal("Enable succeeded with only a pending domain")
+	}
+}
+
+func TestEnableRefusesAnUndeclaredApp(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Now().UTC()
+	_, pubB64, _ := appconfig.GenerateKey()
+	pub, _ := appconfig.ParsePublicKey(pubB64, "test")
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != ErrNotDeclared {
+		t.Fatalf("Enable on an undeclared app = %v, want ErrNotDeclared", err)
+	}
+}
+
+// The From address must be at a granted domain. Otherwise the policy's
+// ses:FromAddress condition refuses every send at runtime — a failure that
+// surfaces as "email silently does not work" rather than as a refusal here.
+//
+// Declare itself accepts any From (a member may declare before any domain
+// is verified); Enable, which knows the granted domains, is what refuses
+// one outside every verified domain.
+func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	_ = p
+	_ = pub
+	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
+		"noreply@somewhere-else.com", "paul@rslw.com", now); err != nil {
+		t.Fatalf("Declare itself may accept any From: %v", err)
+	}
+	// but Enable, which knows the granted domains, must refuse it
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err == nil {
+		t.Fatal("Enable accepted a From address outside every granted domain")
+	}
+}
