@@ -81,18 +81,35 @@ func ParseEvent(body []byte) (Event, error) {
 	if raw.Mail.Source == "" {
 		return Event{}, fmt.Errorf("mail: ses event has no mail.source — it can be attributed to no tenant")
 	}
-	// Refuse sources with commas or multiple @ symbols: they indicate multiple
-	// address-shaped substrings, making attribution ambiguous. A single envelope
-	// MAIL FROM must have exactly one @ and no commas.
-	if strings.Contains(raw.Mail.Source, ",") || strings.Count(raw.Mail.Source, "@") > 1 {
-		return Event{}, fmt.Errorf("mail: ses event source %q is ambiguous — cannot reliably attribute to one tenant", raw.Mail.Source)
-	}
-	// Refuse control characters, which would pass through to the domain and indicate
-	// malformation or injection.
+	// Refuse control characters on the raw source: an injected newline anywhere
+	// in the field indicates malformation and must not be trusted.
 	for _, c := range raw.Mail.Source {
 		if c < 32 || c == 127 {
 			return Event{}, fmt.Errorf("mail: ses event source contains control character (0x%02x)", c)
 		}
+	}
+	// Extract the address part (stripping display-name wrapper if present) and
+	// test it for ambiguity. A single envelope MAIL FROM must extract to exactly
+	// one @ and no commas.
+	extractedAddr := raw.Mail.Source
+	s := strings.TrimSpace(raw.Mail.Source)
+	if i := strings.LastIndex(s, "<"); i >= 0 {
+		if j := strings.LastIndex(s, ">"); j > i {
+			// Has a bracketed span; refuse if there are multiple bracket pairs
+			// (indicated by another < before the final one).
+			if strings.Contains(s[:i], "<") {
+				return Event{}, fmt.Errorf("mail: ses event source %q is ambiguous — multiple bracketed address spans", raw.Mail.Source)
+			}
+			extractedAddr = strings.TrimSpace(s[i+1 : j])
+		}
+	}
+	// Check the extracted address for ambiguity: commas or multiple @ symbols.
+	// Note: "a@b"@example.com (a quoted local part containing @) is refused here.
+	// This is deliberate: SES mail.source is a bare envelope MAIL FROM with no
+	// display name, and quoted local parts with @ essentially never appear there.
+	// Quote-aware parsing is not worth the machinery for a case that does not occur.
+	if strings.Contains(extractedAddr, ",") || strings.Count(extractedAddr, "@") > 1 {
+		return Event{}, fmt.Errorf("mail: ses event source %q is ambiguous — cannot reliably attribute to one tenant", raw.Mail.Source)
 	}
 	dom := DomainOf(raw.Mail.Source)
 	if dom == "" {

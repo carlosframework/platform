@@ -90,13 +90,39 @@ func TestDomainOfStripsTrailingDot(t *testing.T) {
 // the event belongs to.
 func TestParseEventRefusesAmbiguousMultiAddressSources(t *testing.T) {
 	testCases := []string{
+		// Comma inside raw source (not in display name) indicates multiple addresses
 		`{"eventType":"Send","mail":{"source":"a@b.com,evil@attacker.com"}}`,
+		// Multiple bracket pairs separated by comma outside brackets
 		`{"eventType":"Send","mail":{"source":"Legit <legit@good.com>, Evil <evil@bad.com>"}}`,
+		// Multiple bracket pairs with no space between them
 		`{"eventType":"Send","mail":{"source":"<a@good.com><b@evil.com>"}}`,
 	}
 	for _, tc := range testCases {
 		if _, err := ParseEvent([]byte(tc)); err == nil {
 			t.Fatalf("ParseEvent accepted ambiguous multi-address source: %s", tc)
+		}
+	}
+}
+
+// Display-name-with-comma is standard and must be accepted. A comma inside
+// a display name (like "Smith, Bob") does not indicate multiple addresses.
+func TestParseEventAcceptsDisplayNameWithComma(t *testing.T) {
+	testCases := []struct {
+		source string
+		want   string
+	}{
+		{`Smith, Bob <bob@example.com>`, `example.com`},
+		{`Bob <bob@example.com>`, `example.com`},
+		{`noreply+tag@example.com`, `example.com`},
+		{`noreply@mail-eu-west-1.seapointish.bag.oncarlos.com`, `mail-eu-west-1.seapointish.bag.oncarlos.com`},
+	}
+	for _, tc := range testCases {
+		ev, err := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"` + tc.source + `"}}`))
+		if err != nil {
+			t.Fatalf("ParseEvent rejected valid address %q: %v", tc.source, err)
+		}
+		if ev.Domain != tc.want {
+			t.Fatalf("Domain for %q = %q, want %q", tc.source, ev.Domain, tc.want)
 		}
 	}
 }
