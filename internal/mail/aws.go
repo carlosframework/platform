@@ -118,6 +118,24 @@ func NewAWSProvisioner(ctx context.Context, region string) (Provisioner, error) 
 	}, nil
 }
 
+// checkRegion refuses a call naming a region other than the one this
+// provisioner is bound to. The SES client here is bound once at
+// construction (NewAWSProvisioner), but every SES-facing Provisioner method
+// still takes a region parameter — because the spec's multi-region story is
+// "capable, not deployed" and MemProvisioner genuinely models N regions. An
+// awsProvisioner silently routing every region through its one client would
+// let a walk test built against the fake pass while production quietly acts
+// on the wrong region (or, for EnsureIdentity, composes an ARN naming the
+// CALLER's region while the identity itself was created in a different
+// one). An empty region is accepted as "caller doesn't care" and treated as
+// this provisioner's own region.
+func (p *awsProvisioner) checkRegion(region string) error {
+	if region != "" && region != p.region {
+		return fmt.Errorf("mail: provisioner is bound to region %s, cannot act on %s", p.region, region)
+	}
+	return nil
+}
+
 // ---- error classification -------------------------------------------------
 
 func isAlreadyExists(err error) bool {
@@ -138,10 +156,23 @@ func isNotFound(err error) bool {
 //
 // See the TENANT ATTRIBUTION note at the top of this file: CreateTenant is a
 // real, present SESv2 API, verified against the live docs on 2026-08-19. This
-// only creates the named container — it does not associate identities or
-// configuration sets with it, because EnsureTenant's signature carries none
-// to associate. Isolation is unaffected either way: the tenant buys
-// reputation isolation, and authority isolation is the IAM policy (spec §4).
+// creates ONLY the named container — it does not call
+// CreateTenantResourceAssociation, because EnsureTenant's signature carries
+// no identity ARN or configuration-set name to associate. Isolation is
+// unaffected by that gap: the tenant buys reputation isolation, and
+// authority isolation is the IAM policy (spec §4), which this does not touch.
+//
+// PRECONDITION FOR SENDING, NOT YET MET HERE: per
+// docs.aws.amazon.com/ses/latest/dg/tenants.html, a tenant needs at least
+// one verified identity AND one configuration set associated via
+// CreateTenantResourceAssociation before SES will accept a send attributed
+// to it — SES validates that association on every send. Nothing in this
+// package wires that association yet. Consequently: the send path MUST NOT
+// emit the `X-SES-TENANT: <name>` header until associations are wired,
+// wherever that lands (identities and config sets are ensured by separate
+// calls, so it is not naturally EnsureTenant's job). Emitting the header
+// against a tenant with no associated resources fails every send, the
+// opposite of what tenants exist to do.
 func (p *awsProvisioner) EnsureTenant(ctx context.Context, name string) error {
 	_, err := p.ses.CreateTenant(ctx, &sesv2.CreateTenantInput{
 		TenantName: aws.String(name),
@@ -153,6 +184,9 @@ func (p *awsProvisioner) EnsureTenant(ctx context.Context, name string) error {
 }
 
 func (p *awsProvisioner) EnsureConfigSet(ctx context.Context, region, name, snsTopicARN string) error {
+	if err := p.checkRegion(region); err != nil {
+		return err
+	}
 	_, err := p.ses.CreateConfigurationSet(ctx, &sesv2.CreateConfigurationSetInput{
 		ConfigurationSetName: aws.String(name),
 	})
@@ -196,6 +230,9 @@ func (p *awsProvisioner) EnsureConfigSet(ctx context.Context, region, name, snsT
 // F3), in the exact shape SendPolicyJSON validates:
 // arn:aws:ses:<region>:<account-id>:identity/<domain>.
 func (p *awsProvisioner) EnsureIdentity(ctx context.Context, region, domain, mailFrom string) (Identity, error) {
+	if err := p.checkRegion(region); err != nil {
+		return Identity{}, err
+	}
 	var tokens []string
 	out, err := p.ses.CreateEmailIdentity(ctx, &sesv2.CreateEmailIdentityInput{
 		EmailIdentity: aws.String(domain),
@@ -219,6 +256,15 @@ func (p *awsProvisioner) EnsureIdentity(ctx context.Context, region, domain, mai
 		return Identity{}, fmt.Errorf("mail: create identity %q in %s: %w", domain, region, err)
 	}
 
+	// No tokens is not a partial success: with none to publish as CNAMEs,
+	// the domain can never converge to DKIM SUCCESS, and nothing else in
+	// the walk would ever surface why. This also catches an identity that
+	// exists but was created BYODKIM or as an email-address identity rather
+	// than Easy DKIM — GetEmailIdentity succeeds but has no Tokens either.
+	if len(tokens) == 0 {
+		return Identity{}, fmt.Errorf("mail: identity %q in %s has no Easy DKIM tokens available", domain, region)
+	}
+
 	if _, err := p.ses.PutEmailIdentityMailFromAttributes(ctx, &sesv2.PutEmailIdentityMailFromAttributesInput{
 		EmailIdentity:       aws.String(domain),
 		MailFromDomain:      aws.String(mailFrom),
@@ -234,6 +280,9 @@ func (p *awsProvisioner) EnsureIdentity(ctx context.Context, region, domain, mai
 }
 
 func (p *awsProvisioner) IdentityStatus(ctx context.Context, region, domain string) (Status, error) {
+	if err := p.checkRegion(region); err != nil {
+		return Status{}, err
+	}
 	got, err := p.ses.GetEmailIdentity(ctx, &sesv2.GetEmailIdentityInput{
 		EmailIdentity: aws.String(domain),
 	})
@@ -257,6 +306,9 @@ func (p *awsProvisioner) IdentityStatus(ctx context.Context, region, domain stri
 }
 
 func (p *awsProvisioner) DeleteIdentity(ctx context.Context, region, domain string) error {
+	if err := p.checkRegion(region); err != nil {
+		return err
+	}
 	_, err := p.ses.DeleteEmailIdentity(ctx, &sesv2.DeleteEmailIdentityInput{
 		EmailIdentity: aws.String(domain),
 	})
@@ -363,6 +415,13 @@ func (p *awsProvisioner) ReapKeys(ctx context.Context, user string, keep []strin
 			}
 		}
 		if !out.IsTruncated {
+			return nil
+		}
+		if out.Marker == nil {
+			// IsTruncated=true with no Marker to page from would otherwise
+			// spin forever re-issuing the same request. AWS is not observed
+			// to do this, but this loop runs inside a console door, and the
+			// guard is one line while the file is already open.
 			return nil
 		}
 		marker = out.Marker

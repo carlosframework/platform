@@ -135,7 +135,14 @@ func (p *MemProvisioner) IdentityStatus(_ context.Context, region, domain string
 	}
 	got, ok := p.Identities[identityKey(region, domain)]
 	if !ok {
-		return Status{}, fmt.Errorf("mail: no identity %s in %s", domain, region)
+		// Matches the real backend: SES's GetEmailIdentity 404s on an
+		// unknown identity, and awsProvisioner.IdentityStatus turns that
+		// into an all-NOT_STARTED Status with a nil error rather than an
+		// error — an identity nobody has ensured yet is not a failure, it
+		// just hasn't started. The fake used to error here; that was a
+		// divergence a walk test could pass against while production, given
+		// the same input, would not error at all.
+		return Status{DKIM: "NOT_STARTED", MailFrom: "NOT_STARTED", Sending: "NOT_STARTED"}, nil
 	}
 	return got.Status, nil
 }
@@ -190,6 +197,15 @@ func (p *MemProvisioner) MintKey(_ context.Context, user string) (string, string
 	u, ok := p.Users[user]
 	if !ok {
 		return "", "", fmt.Errorf("mail: no user %q", user)
+	}
+	// IAM hard-caps every user at two access keys and returns
+	// LimitExceededException on a third CreateAccessKey — this is the real
+	// constraint, so the fake enforces it too. Without this, a rotation walk
+	// that tries to mint a third key (the delivered key, a fresh key mid-
+	// rotation, and a stray third from a bug) would pass against the fake
+	// and fail the first time it ran against production.
+	if len(u.Keys) >= 2 {
+		return "", "", fmt.Errorf("mail: user %q already has 2 access keys, IAM's per-user limit", user)
 	}
 	p.nextKey++
 	id := fmt.Sprintf("AKIAFAKE%06d", p.nextKey)
