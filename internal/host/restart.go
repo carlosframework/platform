@@ -52,7 +52,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -299,19 +298,20 @@ func restartMarkKey(acct, app string) string { return acct + "|" + app }
 // anything is cycled — instead of after, which is the difference between one
 // logged refusal and an hourly restart of every app on the box forever.
 //
-// syscall.Flock is available on both linux and darwin, which is the whole
-// build matrix (CI cross-compiles darwin because the CLI runs on Macs).
+// The lock itself is taken through lockFileEx, which is per-OS: linux and
+// darwin flock, Windows refuses (see flock_windows.go — refusing dispatches
+// nothing, which is the safe answer on a platform that never runs a pass).
 func lockRestartMarks(path string) (unlock func(), err error) {
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFileEx(f); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		unlockFile(f)
 		f.Close()
 	}, nil
 }
