@@ -68,10 +68,12 @@ func TestEnableDeliversSeapointishsEnv(t *testing.T) {
 	if got := man.Vars["SEAPOINTISH_SMTP_FROM"].Value; got != "noreply@seapointish.bag.oncarlos.com" {
 		t.Fatalf("FROM = %q", got)
 	}
-	// The username is the access key id and is NOT a secret; the password
-	// is, and must arrive sealed.
-	if man.Vars["SEAPOINTISH_SMTP_USER"].Kind != "secret" {
-		t.Fatal("USER must be delivered as a secret alongside PASS")
+	// The username is the access key id and is NOT a secret — it is
+	// delivered as a plain env var, unsealed, precisely so it can be
+	// compared against rec.Provisioned.KeyID as a staleness check. The
+	// password IS the secret and must arrive sealed.
+	if got := man.Vars["SEAPOINTISH_SMTP_USER"]; got.Kind != "env" || got.Value != rec.Provisioned.KeyID {
+		t.Fatalf("USER = %+v, want Kind=env Value=%q", got, rec.Provisioned.KeyID)
 	}
 	if man.Vars["SEAPOINTISH_SMTP_PASS"].Kind != "secret" {
 		t.Fatal("PASS was not delivered as a sealed secret")
@@ -191,8 +193,6 @@ func TestEnableRefusesAnUndeclaredApp(t *testing.T) {
 // one outside every verified domain.
 func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	_ = p
-	_ = pub
 	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
 		"noreply@somewhere-else.com", "paul@rslw.com", now); err != nil {
 		t.Fatalf("Declare itself may accept any From: %v", err)
@@ -200,5 +200,85 @@ func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
 	// but Enable, which knows the granted domains, must refuse it
 	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err == nil {
 		t.Fatal("Enable accepted a From address outside every granted domain")
+	}
+}
+
+// A pause must survive a re-walk. Task 13 adds the pause verb
+// (Provisioned.Active = false); nothing writes it yet, but Enable must
+// already carry an existing Active value forward rather than hardcoding
+// true, or the pause — whose whole purpose is stopping one tenant's bounce
+// rate from putting the shared SES account under review — would be undone
+// silently the next time delivery needed repair.
+func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+
+	// Simulate a pause directly on the record — the way the pause verb
+	// (Task 13) will, once it exists.
+	got, etag, err := Get(ctx, s, "bag", "seapointish")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got.Provisioned.Active = false
+	if _, err := Put(ctx, s, "bag", "seapointish", got, etag); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Remove a delivered var so the idempotence short-circuit cannot fire —
+	// this forces Enable to actually re-walk rather than return early.
+	if _, err := appconfig.Unset(ctx, s, "bag", "seapointish", []string{"SEAPOINTISH_SMTP_HOST"}); err != nil {
+		t.Fatalf("Unset: %v", err)
+	}
+
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("re-walk Enable: %v", err)
+	}
+	if second.Provisioned.Active {
+		t.Fatal("a re-walk silently resumed a paused credential")
+	}
+}
+
+// If the record ever names a key that is not what was actually delivered
+// — e.g. a failed final Put after a successful mint+deliver, or hand
+// edited bucket data — EnvDelivered must catch it via the _USER value
+// comparison, and Enable must re-walk rather than short-circuit on a
+// disagreement that would otherwise be permanent.
+func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+	deliveredKeyID := first.Provisioned.KeyID
+
+	got, etag, err := Get(ctx, s, "bag", "seapointish")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got.Provisioned.KeyID = "AKIASTALE00000000"
+	if _, err := Put(ctx, s, "bag", "seapointish", got, etag); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	missing, err := EnvDelivered(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "AKIASTALE00000000")
+	if err != nil {
+		t.Fatalf("EnvDelivered: %v", err)
+	}
+	if !containsString(missing, "SEAPOINTISH_SMTP_USER") {
+		t.Fatalf("missing = %v, want SEAPOINTISH_SMTP_USER reported", missing)
+	}
+
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("second Enable: %v", err)
+	}
+	if second.Provisioned.KeyID == "AKIASTALE00000000" {
+		t.Fatal("Enable short-circuited on a stale recorded key id instead of re-walking")
+	}
+	if second.Provisioned.KeyID == deliveredKeyID {
+		t.Fatal("re-walk should mint a fresh key, not silently reuse the originally delivered one")
 	}
 }
