@@ -403,16 +403,70 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// Recording the per-tenant counts and enforcing the cap/pause is
-		// Task 16 (mailcounts.go); this door's job ends at having proven
-		// the event is authentic and parsed it.
-		_ = ev
+		s.recordAndEnforceMail(r.Context(), ev)
 		w.WriteHeader(http.StatusOK)
 	default:
 		// An SES event type this deployment does not act on (SES has more
 		// types than the five this package names). Deliberately ignored,
 		// so it is a 200 — see the dispatch comment on the handler above.
 		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// recordAndEnforceMail resolves ev.Domain to the account(s)/app(s) that own
+// it and, for each, records the count and re-evaluates the cap and rate
+// thresholds (Task 16, mailcounts.go). Best-effort throughout: a lookup or
+// storage failure here is logged and swallowed, never turned into a non-2xx
+// — the caller has already committed to answering 200 for every recognised
+// notification, retried or not, and losing one count must not become an
+// unbounded SNS retry flood.
+//
+// Domain identity (mail.DomainRecord) is ACCOUNT-scoped, and there is no
+// reverse index from a bare domain to the account that owns it — so every
+// live console account is walked. Console deployments run a small,
+// bounded number of accounts; this is the same shape ListDomains' own
+// callers (mail.Teardown, mail.grantedDomains) already accept for a single
+// account, one level up.
+func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
+	accts, err := s.store.Accounts()
+	if err != nil {
+		log.Printf("console: ses events: listing accounts for %s: %v", ev.Domain, err)
+		return
+	}
+	// The event's own timestamp decides which day's counters it lands in;
+	// a missing one (mail.ParseEvent leaves At zero when SES omits or
+	// mis-shapes mail.timestamp) falls back to now rather than bucketing
+	// into 0001-01-01. The SAME instant is then reused as enforceMailLimits'
+	// "now", so the cap/rate check reads the same day the count just landed
+	// in — using time.Now() there instead could evaluate a different UTC day
+	// than the one just written, right at midnight.
+	at := ev.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	day := at.UTC().Format("2006-01-02")
+	for _, a := range accts {
+		domains, err := mail.ListDomains(ctx, s.cfg.Releases, a.Sqid)
+		if err != nil {
+			log.Printf("console: ses events: listing domains for %s: %v", a.Sqid, err)
+			continue
+		}
+		for _, d := range domains {
+			if d.Domain != ev.Domain {
+				continue
+			}
+			for _, app := range d.Apps {
+				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, day, ev.Type); err != nil {
+					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
+					continue
+				}
+				if _, reason, err := s.enforceMailLimits(ctx, a.Sqid, app, at); err != nil {
+					log.Printf("console: ses events: enforcing limits for %s/%s: %v", a.Sqid, app, err)
+				} else if reason != "" {
+					log.Printf("console: ses events: paused %s/%s: %s", a.Sqid, app, reason)
+				}
+			}
+		}
 	}
 }
 

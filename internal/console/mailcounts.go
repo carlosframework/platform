@@ -1,0 +1,193 @@
+// Per-tenant send, bounce and complaint counts, and the limits they enforce
+// (tenant-email spec §9, §10).
+//
+// ENFORCEMENT IS REACTIVE. SES has no per-identity rate limit, so a cap can
+// only be applied by counting what has already been sent and then stopping
+// further sends. There are minutes of latency between the send and the
+// event, which means a cap of 50 is a cap of "about 50". That is stated
+// here rather than implied, because a caller who believes it is exact will
+// eventually be surprised by a bill or a complaint.
+package console
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/carlosframework/platform/internal/mail"
+)
+
+// MailCounts is one app's activity for one UTC day.
+type MailCounts struct {
+	Sends      int
+	Bounces    int
+	Complaints int
+	Rejects    int
+}
+
+// BounceRate and ComplaintRate are zero on a day with no sends — not NaN.
+// A NaN compares false against every threshold, so a divide-by-zero here
+// would present as a limiter that silently never trips.
+func (c MailCounts) BounceRate() float64 {
+	if c.Sends == 0 {
+		return 0
+	}
+	return float64(c.Bounces) / float64(c.Sends)
+}
+
+func (c MailCounts) ComplaintRate() float64 {
+	if c.Sends == 0 {
+		return 0
+	}
+	return float64(c.Complaints) / float64(c.Sends)
+}
+
+// The thresholds SES reviews an account on. Applied per tenant so one
+// tenant's stale list cannot put every tenant under review.
+const (
+	BounceThreshold    = 0.05
+	ComplaintThreshold = 0.001
+	// MinSendsForRates stops a single bounce on a two-message day reading
+	// as a 50% bounce rate and pausing a healthy tenant.
+	MinSendsForRates = 50
+)
+
+// TierCap is the daily send cap for a tier.
+//
+// An untiered or unrecognised account gets the FREE cap, never an unlimited
+// one. That default is what lets this ship before the billing work lands,
+// and the direction matters: falling back to unlimited would hand every
+// unknown account an uncapped estate.
+func TierCap(tier string) int {
+	switch tier {
+	case "pro":
+		return 10000
+	case "starter":
+		return 1000
+	default:
+		return 50
+	}
+}
+
+// mailCountColumn maps an mail.Event* type to the column RecordMailEvent
+// increments. false means "not one of the four counted types" — the same
+// tolerance mail.ParseEvent extends to a type it does not recognise: SES
+// adds event types, and refusing one here would need to fail the whole
+// ingest rather than just skip counting it.
+func mailCountColumn(evType string) (string, bool) {
+	switch evType {
+	case mail.EventSend:
+		return "sends", true
+	case mail.EventBounce:
+		return "bounces", true
+	case mail.EventComplaint:
+		return "complaints", true
+	case mail.EventReject:
+		return "rejects", true
+	default:
+		return "", false
+	}
+}
+
+// RecordMailEvent increments the one counter evType names for (acct, app,
+// day). An event type this function does not know (e.g. Delivery, or a
+// future SES type) is silently ignored — mirrored from mail.ParseEvent's own
+// tolerance of unknown types, for the same reason: SES adding a type must
+// never turn into a 500 that makes SNS retry forever.
+func (s *Store) RecordMailEvent(ctx context.Context, acct, app, day, evType string) error {
+	col, ok := mailCountColumn(evType)
+	if !ok {
+		return nil
+	}
+	q := fmt.Sprintf(`INSERT INTO mail_counts (account, app, day, %s)
+VALUES (?, ?, ?, 1)
+ON CONFLICT(account, app, day) DO UPDATE SET %s = %s + 1`, col, col, col)
+	_, err := s.db.ExecContext(ctx, q, acct, app, day)
+	return err
+}
+
+// MailCounts returns one app's counts for one UTC day. A day with no rows at
+// all is a legitimate zero, not an error.
+func (s *Store) MailCounts(ctx context.Context, acct, app, day string) (MailCounts, error) {
+	var c MailCounts
+	row := s.db.QueryRowContext(ctx, `SELECT sends, bounces, complaints, rejects
+FROM mail_counts WHERE account = ? AND app = ? AND day = ?`, acct, app, day)
+	err := row.Scan(&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects)
+	if err == sql.ErrNoRows {
+		return MailCounts{}, nil
+	}
+	if err != nil {
+		return MailCounts{}, err
+	}
+	return c, nil
+}
+
+// enforceMailLimits pauses an app that has exceeded its daily cap or is past
+// either SES threshold, and reports why.
+//
+// The rate thresholds are applied only once MinSendsForRates messages have
+// gone out that day: without that floor, one bounce on a two-message morning
+// is a 50% bounce rate and a healthy tenant is paused before it has sent
+// anything real.
+//
+// A pause MUST be visible. It is written to the account's audit log with the
+// counts that caused it and surfaced on the app page — a silent pause
+// presents to the member as "email stopped working", which is the failure
+// this whole mechanism is supposed to prevent someone else's tenant causing.
+func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now time.Time) (bool, string, error) {
+	rec, _, err := mail.Get(ctx, s.cfg.Releases, acct, app)
+	if err != nil {
+		return false, "", err
+	}
+	// Nothing provisioned, or already paused: there is nothing to stop.
+	// Re-pausing would rewrite the record and re-audit on every event, and
+	// — more importantly — would lift a pause that a human has not decided
+	// to lift. See "NOTHING auto-resumes" below.
+	if rec == nil || rec.Provisioned == nil || !rec.Provisioned.Active {
+		return false, "", nil
+	}
+	day := now.UTC().Format("2006-01-02")
+	c, err := s.store.MailCounts(ctx, acct, app, day)
+	if err != nil {
+		return false, "", err
+	}
+	cap := TierCap("")
+	if rec.Grant != nil && rec.Grant.DailyCap > 0 {
+		cap = rec.Grant.DailyCap
+	}
+
+	var reason string
+	switch {
+	case c.Sends >= cap:
+		reason = fmt.Sprintf("daily cap %d reached (%d sent)", cap, c.Sends)
+	// The send floor is what stops one bounce on a two-message morning
+	// reading as a 50% bounce rate and pausing a healthy tenant.
+	case c.Sends >= MinSendsForRates && c.BounceRate() > BounceThreshold:
+		reason = fmt.Sprintf("bounce rate %.1f%% over %.0f%% (%d of %d)",
+			c.BounceRate()*100, BounceThreshold*100, c.Bounces, c.Sends)
+	case c.Sends >= MinSendsForRates && c.ComplaintRate() > ComplaintThreshold:
+		reason = fmt.Sprintf("complaint rate %.2f%% over %.1f%% (%d of %d)",
+			c.ComplaintRate()*100, ComplaintThreshold*100, c.Complaints, c.Sends)
+	default:
+		return false, "", nil
+	}
+
+	if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, true, now); err != nil {
+		return false, "", err
+	}
+	// Audit AFTER the write it announces, and never before — a pause the
+	// member cannot see is the failure §9 exists to prevent someone else's
+	// tenant causing.
+	if a, err := s.store.AccountBySqid(acct); err != nil {
+		log.Printf("console: mail pause audit: resolving account %s: %v", acct, err)
+	} else if a != nil {
+		s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s: %s", app, reason))
+	}
+	return true, reason, nil
+}
+
+// NOTHING auto-resumes. A pause that lifted itself at midnight would let an
+// abusive tenant send its cap again every day forever, which is not a limit
+// — it is a schedule. Resume is a decision, taken through the door.

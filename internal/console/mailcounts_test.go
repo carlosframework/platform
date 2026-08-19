@@ -1,0 +1,229 @@
+package console
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// The two thresholds SES itself reviews an account on. They are per-tenant
+// here so one tenant's bad list cannot take the estate down (spec §9).
+func TestRatesAreComputedOverSends(t *testing.T) {
+	c := MailCounts{Sends: 1000, Bounces: 60, Complaints: 2}
+	if got := c.BounceRate(); got < 0.059 || got > 0.061 {
+		t.Fatalf("BounceRate = %v, want ~0.06", got)
+	}
+	if got := c.ComplaintRate(); got < 0.0019 || got > 0.0021 {
+		t.Fatalf("ComplaintRate = %v, want ~0.002", got)
+	}
+}
+
+// Zero sends must be zero rates, not a divide-by-zero or a NaN that
+// compares false against every threshold and silently never trips.
+func TestRatesWithNoSendsAreZeroNotNaN(t *testing.T) {
+	c := MailCounts{}
+	if c.BounceRate() != 0 || c.ComplaintRate() != 0 {
+		t.Fatalf("rates on an empty day = %v/%v, want 0/0", c.BounceRate(), c.ComplaintRate())
+	}
+}
+
+// An untiered account defaults to free rather than to unlimited. This is
+// what lets the primitive ship before the billing work on #226 lands
+// (spec §10) — and getting it backwards would hand every unknown account
+// an uncapped estate.
+func TestUntieredAccountsGetTheFreeCap(t *testing.T) {
+	if TierCap("") != TierCap("free") {
+		t.Fatal("an untiered account did not default to the free cap")
+	}
+	if TierCap("free") != 50 {
+		t.Fatalf("free cap = %d, want 50", TierCap("free"))
+	}
+	if TierCap("unknown-tier-name") != TierCap("free") {
+		t.Fatal("an unrecognised tier did not fall back to free")
+	}
+}
+
+// mailFixture seeds a declared, granted, provisioned app so enforce has
+// something to pause. Mirrors storeFixture in apistore_test.go.
+func mailFixture(t *testing.T) (*consoleFixture, time.Time) {
+	t.Helper()
+	fx := newConsoleFixture(t)
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	fx.srv.cfg.MailProvisioner = mail.NewMemProvisioner("1")
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "seapointish", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mail.Declare(context.Background(), fx.rel, release.OpsAccount, "seapointish",
+		"SEAPOINTISH_SMTP", "noreply@x.com", "paul@rslw.com", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mail.ApplyGrant(context.Background(), fx.rel, release.OpsAccount, "seapointish",
+		[]string{"x.com"}, 50, "tier:free", "tier", now); err != nil {
+		t.Fatal(err)
+	}
+	// Provision by hand: this test is about the limiter, not the walk.
+	rec, etag, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	rec.Provisioned = &mail.Provisioned{IAMUser: "u", KeyID: "AKIA1", Active: true, At: now}
+	if _, err := mail.Put(context.Background(), fx.rel, release.OpsAccount, "seapointish", rec, etag); err != nil {
+		t.Fatal(err)
+	}
+	p := fx.srv.cfg.MailProvisioner.(*mail.MemProvisioner)
+	p.EnsureUser(context.Background(), "u", mail.UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, []string{"x.com"})
+	return fx, now
+}
+
+func seedCounts(t *testing.T, fx *consoleFixture, day string, c MailCounts) {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < c.Sends; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "seapointish", day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < c.Bounces; i++ {
+		fx.st.RecordMailEvent(ctx, release.OpsAccount, "seapointish", day, mail.EventBounce)
+	}
+	for i := 0; i < c.Complaints; i++ {
+		fx.st.RecordMailEvent(ctx, release.OpsAccount, "seapointish", day, mail.EventComplaint)
+	}
+}
+
+func TestEnforcePausesOnCapBreach(t *testing.T) {
+	fx, now := mailFixture(t)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paused {
+		t.Fatal("cap reached and nothing paused")
+	}
+	if !strings.Contains(reason, "daily cap 50") {
+		t.Fatalf("reason = %q, want it to name the cap", reason)
+	}
+	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if rec.Provisioned.Active {
+		t.Fatal("record still says active")
+	}
+}
+
+// Below the send floor, a bad ratio is noise. One bounce on a two-message
+// morning is a 50% bounce rate and must NOT pause a healthy tenant.
+func TestEnforceIgnoresRatesBelowTheSendFloor(t *testing.T) {
+	fx, now := mailFixture(t)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 2, Bounces: 1})
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused {
+		t.Fatal("paused on a 2-message day — the send floor is not being applied")
+	}
+}
+
+func TestEnforcePausesOnBounceRate(t *testing.T) {
+	fx, now := mailFixture(t)
+	// Cap is 50, so raise it first: this test is about the RATE, and a
+	// cap breach would mask it.
+	mail.ApplyGrant(context.Background(), fx.rel, release.OpsAccount, "seapointish",
+		[]string{"x.com"}, 100000, "operator", "paul@rslw.com", now)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 100, Bounces: 10})
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paused {
+		t.Fatal("a 10% bounce rate did not pause")
+	}
+	if !strings.Contains(reason, "bounce rate") {
+		t.Fatalf("reason = %q", reason)
+	}
+}
+
+// A pause must not lift itself. Re-running enforce on a paused app with a
+// clean slate must leave it paused — resume is a decision, not a timer.
+func TestEnforceNeverAutoResumes(t *testing.T) {
+	fx, now := mailFixture(t)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
+	fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+
+	next := now.AddDate(0, 0, 1) // a fresh day, no counts at all
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused {
+		t.Fatal("enforce re-paused an already-paused app — it should have returned early")
+	}
+	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if rec.Provisioned.Active {
+		t.Fatal("the pause lifted itself at midnight")
+	}
+}
+
+// The other half of "nothing auto-resumes": TestEnforceNeverAutoResumes above
+// re-checks on a day with zero counts, which an early-return guard and a
+// mutant that DROPS that guard both pass — a day with nothing to trip trips
+// nothing either way, so that test alone does not prove the guard exists.
+// This test keeps the cap breached (even further breached) on the SAME day
+// and re-runs enforce: only the early-return guard stops a second pass, a
+// second SetPaused call and a second audit line. (Mutation testing caught
+// this gap — see the task report.)
+func TestEnforceAlreadyPausedDoesNotReprocess(t *testing.T) {
+	fx, now := mailFixture(t)
+	day := now.UTC().Format("2006-01-02")
+	seedCounts(t, fx, day, MailCounts{Sends: 50})
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// More sends land on the SAME day, well past the cap — a re-evaluating
+	// enforce would trip again.
+	seedCounts(t, fx, day, MailCounts{Sends: 25})
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused {
+		t.Fatalf("enforce re-processed an already-paused app (reason %q) — the early-return guard is not applied", reason)
+	}
+
+	entries, err := fx.st.Events(OpsAccountID, "seapointish", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauses := 0
+	for _, e := range entries {
+		if strings.Contains(e.Action, "mail.paused") {
+			pauses++
+		}
+	}
+	if pauses != 1 {
+		t.Fatalf("got %d mail.paused audit entries, want exactly 1 (a second pass must not re-audit)", pauses)
+	}
+}
+
+// A pause nobody can see presents to the member as "email stopped working".
+// The real audit reader is Store.Events(accountID, app, limit) — see F7:
+// Store has no AuditEntries method, and s.audit(acct *Account, app, addr,
+// action, detail string) is what production code calls.
+func TestEnforceRecordsTheReasonInTheAuditLog(t *testing.T) {
+	fx, now := mailFixture(t)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
+	fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+
+	entries, err := fx.st.Events(OpsAccountID, "seapointish", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Action, "mail.paused") && strings.Contains(e.Detail, "daily cap 50") {
+			return
+		}
+	}
+	t.Fatalf("no audit entry naming the pause reason: %+v", entries)
+}
