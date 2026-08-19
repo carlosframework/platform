@@ -441,6 +441,35 @@ func containsString(xs []string, want string) bool {
 	return false
 }
 
+// ApplyGrant records who authorised this app to send and at what cap.
+//
+// A TIER-sourced grant never overwrites an OPERATOR-sourced one. That is the
+// entire reason Source exists: an operator raising a cap is a decision, and
+// a nightly tier pass that flattened it back would revoke that decision
+// silently, days later, with nothing to point at.
+func ApplyGrant(ctx context.Context, s release.Store, acct, app string,
+	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, error) {
+
+	rec, etag, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Declared == nil {
+		return nil, ErrNotDeclared
+	}
+	if rec.Grant != nil && rec.Grant.Source == "operator" && source != "operator" {
+		return rec, nil
+	}
+	sort.Strings(domains)
+	rec.Grant = &GrantBlock{
+		Domains: domains, DailyCap: dailyCap, Source: source, At: now, By: actor,
+	}
+	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
 // writeSMTPEnv delivers the five variables. The DERIVED password goes out,
 // never the IAM secret — delivering the secret would authenticate against
 // nothing and would put a live AWS credential into an app's environment.
