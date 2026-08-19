@@ -317,6 +317,10 @@ func serve() {
 	// Same placement rule as the alert watcher: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
 	go srv.StartEconomicsPass(context.Background())
+	// The infrastructure inventory pass writes infra/inventory.json for
+	// /fleet/architecture (internal/console/infrapass.go). Same placement
+	// rule as the economics pass: started here, never in NewServer.
+	go srv.StartInfraPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	log.Printf("console: %s listening on %s", origin, addr)
 	// ReadHeaderTimeout guards against Slowloris-style slow-header connection

@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
@@ -31,6 +32,7 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
@@ -616,6 +618,16 @@ type Server struct {
 	ceClient     *costexplorer.Client
 	ceWarnOnce   sync.Once
 	ceDisabled   bool
+	// The infrastructure inventory seam (infrapass.go), built exactly like
+	// the Cost Explorer seam above it: tests set inventory to a fake, the
+	// real path lazily constructs an awsinv.Provider once. infraDisabled
+	// latches an auth-shaped failure off for the process — a deployment
+	// with no inventory IAM grant answers "ungranted" once, not hourly.
+	inventory       func(ctx context.Context) (infraview.Inventory, error)
+	infraOnce       sync.Once
+	infraProvider   infraview.Provider
+	infraDisabled   bool
+	infraRefreshing atomic.Bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing

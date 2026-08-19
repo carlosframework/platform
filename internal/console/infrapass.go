@@ -1,0 +1,157 @@
+// The infrastructure inventory pass: once an hour, ask the deployment's
+// cloud provider what it is carrying and write the answer to
+// infraview.InventoryKey in the deployment bucket, where
+// /fleet/architecture reads it.
+//
+// The failure posture is cepull.go's, verbatim and for the same reasons.
+// Construction-class failures — no AWS config, no usable credential, an
+// AccessDenied-shaped answer to the first calls — latch the pass off for
+// the process after a single log line. There is no "the IAM grant might
+// appear later" retry worth making, and a deployment without the grant must
+// show "not granted" rather than filling its log with an hourly error.
+// Everything else — throttling, a 5xx, a network blip — logs and the next
+// tick tries again.
+package console
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	"github.com/carlosframework/platform/internal/awsinv"
+	"github.com/carlosframework/platform/internal/infraview"
+)
+
+// infraPassInterval matches economicsPassInterval: an estate changes on the
+// timescale of a deploy, not a request, and the refresh button covers the
+// moment an operator actually needs it now.
+const infraPassInterval = time.Hour
+
+// infraPassTimeout bounds one whole inventory — every region, every
+// service. A pass that hangs must not hold the goroutine until the process
+// restarts.
+const infraPassTimeout = 2 * time.Minute
+
+// StartInfraPass runs infraPass immediately and then hourly until ctx is
+// done — StartEconomicsPass's shape (economicspass.go:38).
+func (s *Server) StartInfraPass(ctx context.Context) {
+	if s.cfg.Releases == nil {
+		return // no bucket, nowhere to write, nothing to do
+	}
+	t := time.NewTicker(infraPassInterval)
+	defer t.Stop()
+	for {
+		if err := s.infraPass(ctx); err != nil {
+			log.Printf("console: infra pass: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// resolveInventory is the seam: the test fake when one is set, otherwise a
+// lazily constructed awsinv.Provider reused for the life of the process.
+func (s *Server) resolveInventory(ctx context.Context) (infraview.Inventory, error) {
+	if s.inventory != nil {
+		return s.inventory(ctx)
+	}
+	if s.infraDisabled {
+		return infraview.Inventory{}, errors.New("console: infra inventory disabled for this process")
+	}
+	s.infraOnce.Do(func() {
+		p, err := awsinv.New(ctx)
+		if err != nil {
+			// Construction failed. Auth-shaped means no grant: latch.
+			// Anything else means this process cannot build a provider at
+			// all, which is equally permanent for this process.
+			log.Printf("console: infra inventory unavailable: %v", err)
+			s.infraDisabled = true
+			return
+		}
+		s.infraProvider = p
+	})
+	if s.infraProvider == nil {
+		s.infraDisabled = true
+		return infraview.Inventory{}, errors.New("console: no infrastructure provider")
+	}
+	return s.infraProvider.Inventory(ctx)
+}
+
+// infraPass takes one inventory and stores it. An auth-shaped failure
+// latches; everything else is returned for the caller to log and retry.
+func (s *Server) infraPass(ctx context.Context) error {
+	if s.infraDisabled {
+		return errors.New("console: infra inventory disabled for this process")
+	}
+	ctx, cancel := context.WithTimeout(ctx, infraPassTimeout)
+	defer cancel()
+
+	inv, err := s.resolveInventory(ctx)
+	if err != nil {
+		if awsinv.IsAuthShaped(err) || isAuthShapedError(err) {
+			s.infraDisabled = true
+			return fmt.Errorf("console: infra inventory not granted (disabled for this process): %w", err)
+		}
+		return fmt.Errorf("console: infra inventory: %w", err)
+	}
+	return s.putInventory(ctx, inv)
+}
+
+// putInventory CAS-writes the snapshot — upsertBill's read-etag-then-put
+// (economicspass.go:942), with os.ErrNotExist meaning "first ever write".
+func (s *Server) putInventory(ctx context.Context, inv infraview.Inventory) error {
+	if s.cfg.Releases == nil {
+		return nil
+	}
+	_, etag, err := s.cfg.Releases.Get(ctx, infraview.InventoryKey)
+	switch {
+	case err == nil:
+	case errors.Is(err, os.ErrNotExist):
+		etag = ""
+	default:
+		return fmt.Errorf("console: inventory: read: %w", err)
+	}
+	body, err := json.Marshal(inv)
+	if err != nil {
+		return fmt.Errorf("console: inventory: marshal: %w", err)
+	}
+	if _, err := s.cfg.Releases.Put(ctx, infraview.InventoryKey, body, etag); err != nil {
+		return fmt.Errorf("console: inventory: write: %w", err)
+	}
+	return nil
+}
+
+// loadInventory reads the stored snapshot for the page. The second return
+// is why there is nothing to show, and it distinguishes the three states
+// that must never be rendered as one: "never" (no pass has ever succeeded),
+// "ungranted" (this process latched off), and a read error. "no resources"
+// is a claim; none of these three earn it.
+func (s *Server) loadInventory(ctx context.Context) (*infraview.Inventory, string) {
+	if s.cfg.Releases == nil {
+		return nil, "never"
+	}
+	body, _, err := s.cfg.Releases.Get(ctx, infraview.InventoryKey)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if s.infraDisabled {
+			return nil, "ungranted"
+		}
+		return nil, "never"
+	case err != nil:
+		log.Printf("console: inventory read: %v", err)
+		return nil, "unreadable"
+	}
+	var inv infraview.Inventory
+	if err := json.Unmarshal(body, &inv); err != nil {
+		log.Printf("console: inventory parse: %v", err)
+		return nil, "unreadable"
+	}
+	return &inv, ""
+}
