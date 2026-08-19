@@ -62,12 +62,16 @@ func emailArmed(t *testing.T, code string) (*consoleFixture, *mail.MemProvisione
 	return fx, fake, writer, token
 }
 
-// emailOperatorToken mints a token for an address on MailOperators, adding
-// it as a member first — an operator is not automatically a member (the
-// pause door's own doc comment), so every operator test needs both.
+// emailOperatorToken mints a token for a genuine fleet operator (the
+// store.IsOperator bit set) on MailOperators — and DELIBERATELY does NOT
+// add them as a member of fx's account. I3: the pause door must be
+// drivable by an operator who is not a member of the account they are
+// pausing, which is the exact scenario the abuse brake exists for, so the
+// standard operator fixture proves that by construction rather than by a
+// separate test remembering to skip AddMember.
 func emailOperatorToken(t *testing.T, fx *consoleFixture, code string) string {
 	t.Helper()
-	if err := fx.st.AddMember(OpsAccountID, "ops@keymail.dev", RoleMember, time.Now()); err != nil {
+	if err := fx.st.SetOperator("ops@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
 	return cliToken(t, fx, "ops@keymail.dev", code)
@@ -678,23 +682,124 @@ func TestAPIEmailCredentialsRevokeRemovesIt(t *testing.T) {
 // ---- pause (operator) -------------------------------------------------------
 
 // TestAPIEmailPauseNeedsAnOperator: a member of the account — even the one
-// who declared and enabled — cannot pause or raise a cap. The refusal
-// names CARLOS_MAIL_OPERATORS, and nothing is changed.
+// who declared and enabled — cannot pause or raise a cap. The refusal is
+// the family's byte-identical 404 (I3: this door never speaks a 403 —
+// that would be an oracle telling a non-operator prober the route
+// exists), and nothing is changed.
 func TestAPIEmailPauseNeedsAnOperator(t *testing.T) {
 	fx, fake, _, token := emailArmed(t, "code-email-pause-operator")
 	app, domain := "titogo", "titogo.bab.oncarlos.com"
 	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
 
-	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, token)
-	if status != http.StatusForbidden {
-		t.Fatalf("pause by a non-operator member = %d %v, want 403", status, out)
+	status, body := postRaw(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, token)
+	if status != http.StatusNotFound {
+		t.Fatalf("pause by a non-operator member = %d %q, want 404", status, body)
 	}
-	if msg := str(t, out, "error"); !strings.Contains(msg, "CARLOS_MAIL_OPERATORS") {
-		t.Fatalf("error = %q, want the operator list named", msg)
+	if body != "404 page not found\n" {
+		t.Fatalf("refusal body = %q, want the stdlib http.NotFound output", body)
 	}
 	rec := emailRecord(t, fx, app)
 	if !rec.Provisioned.Active {
 		t.Fatal("a refused pause changed the record's active state")
+	}
+}
+
+// TestAPIEmailPauseOperatorNotOnMailOperatorsListIsRefused (I2): a genuine
+// fleet operator (store.IsOperator true) is STILL refused when
+// CARLOS_MAIL_OPERATORS does not name them — the list is fail-closed, not
+// "any fleet operator may." This is the invariant protecting the SHIPPED
+// deployment shape, where CARLOS_MAIL_OPERATORS is typically unset.
+func TestAPIEmailPauseOperatorNotOnMailOperatorsListIsRefused(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-notlisted")
+	fx.srv.cfg.MailOperators = nil // the shipped-binary default
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	if err := fx.st.SetOperator("random-operator@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	randomOp := cliToken(t, fx, "random-operator@keymail.dev", "code-email-pause-notlisted-op")
+
+	status, body := postRaw(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, randomOp)
+	if status != http.StatusNotFound {
+		t.Fatalf("pause by a fleet operator not on MailOperators = %d %q, want 404", status, body)
+	}
+	rec := emailRecord(t, fx, app)
+	if !rec.Provisioned.Active {
+		t.Fatal("a refused pause changed the record's active state")
+	}
+}
+
+// TestAPIEmailPauseOperatorNeedNotBeAMember (I3): the abuse brake's whole
+// reason for existing — an operator with NO membership in the account can
+// still pause it. Confirms non-membership explicitly, rather than relying
+// on emailOperatorToken never having called AddMember.
+func TestAPIEmailPauseOperatorNeedNotBeAMember(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-nonmember")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	ops := emailOperatorToken(t, fx, "code-email-pause-nonmember-ops")
+
+	role, err := fx.st.Role(OpsAccountID, "ops@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role != "" {
+		t.Fatalf("role = %q, want the operator to hold NO role in this account", role)
+	}
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, ops)
+	if status != http.StatusOK {
+		t.Fatalf("pause by a non-member operator = %d %v, want 200", status, out)
+	}
+	if out["active"] != false {
+		t.Fatalf("active = %v, want false after a non-member operator's pause", out["active"])
+	}
+}
+
+// TestAPIEmailPauseCapRaiseDoesNotResume (I1): a cap-raise-only request
+// ({"daily_cap": N}, no "paused" field) must not decode a missing Paused
+// as false and silently resume a tenant an earlier request paused.
+func TestAPIEmailPauseCapRaiseDoesNotResume(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-capnoresume")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	ops := emailOperatorToken(t, fx, "code-email-pause-capnoresume-ops")
+
+	if status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, ops); status != http.StatusOK {
+		t.Fatalf("pause = %d %v", status, out)
+	}
+	if emailRecord(t, fx, app).Provisioned.Active {
+		t.Fatal("sanity check failed: record is not paused after the pause call")
+	}
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"daily_cap": 5000}, ops)
+	if status != http.StatusOK {
+		t.Fatalf("cap-raise-only = %d %v", status, out)
+	}
+	if out["active"] != false {
+		t.Fatalf("active = %v, want false — a cap-raise-only request must not resume", out["active"])
+	}
+	rec := emailRecord(t, fx, app)
+	if rec.Provisioned.Active {
+		t.Fatal("a cap-raise-only request resumed a paused tenant")
+	}
+	if rec.Grant.DailyCap != 5000 || rec.Grant.Source != "operator" {
+		t.Fatalf("grant = %+v, want the cap raise to still have applied", rec.Grant)
+	}
+}
+
+// TestAPIEmailPauseRefusesAnEmptyBody: neither paused nor a positive
+// daily_cap is a request that would change nothing — refused rather than
+// silently answering 200 having done nothing.
+func TestAPIEmailPauseRefusesAnEmptyBody(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-empty")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	ops := emailOperatorToken(t, fx, "code-email-pause-empty-ops")
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{}, ops)
+	if status != http.StatusBadRequest {
+		t.Fatalf("empty pause body = %d %v, want 400", status, out)
 	}
 }
 

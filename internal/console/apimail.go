@@ -20,10 +20,22 @@
 // verb: declaring, bringing a domain into existence, verifying it, enabling,
 // rotating and minting/revoking a standalone credential all self-serve at
 // the account's tier cap (spec §10 — "free tier self-serves the platform
-// domain... paid tiers self-serve custom domains"). Only pausing/resuming and
-// raising a cap above what the tier grants need a deployment operator
-// (CARLOS_MAIL_OPERATORS) — the one door in this file with an allowlist gate,
-// run AFTER the member 404 exactly as store's grant door runs its own.
+// domain... paid tiers self-serve custom domains"). Only pausing/resuming
+// and raising a cap above what the tier grants need a deployment operator.
+//
+// THE PAUSE DOOR IS NOT apiAccountApp's SHAPE, and that is deliberate
+// (review round 1, I3). A pause is applied AGAINST a tenant, not asked for
+// by one — the abusive tenant has no reason to add the operator
+// investigating them as a member, and only that tenant's own owner can add
+// one, so member-then-allowlist (store's grant shape) would deadlock the
+// abuse brake in the exact scenario it exists for. handleAPIEmailPause
+// instead follows economicspass.go's handleAPIEconomicsBill shape: cliUser
+// -> store.IsOperator -> a bare, byte-identical http.NotFound, with the
+// account resolved afterward WITHOUT requiring membership
+// (mailPauseTarget, via AccountBySqid — viewer-independent, like
+// handleEconomicsTierSave's). CARLOS_MAIL_OPERATORS narrows the
+// fleet-operator bit further (mailOperator's doc comment says why); the
+// other eight doors never consult it.
 //
 // NOTHING SECRET CROSSES THESE DOORS except once. Every reply here echoes
 // the record's IAM user, its key id (the SMTP USERNAME) and the domains'
@@ -149,12 +161,29 @@ func (s *Server) mailSealKey(w http.ResponseWriter) (*ecdh.PublicKey, bool) {
 	return pub, true
 }
 
-// mailOperator reports whether addr may drive the pause/cap door. Matches
-// storeOperator's exact shape, including the reason it must NOT be
-// strings.EqualFold (see that function's doc comment): the address on a CLI
-// token is already ASCII-lowercased at every entry point, so the allowlist
-// entry is folded the same way and never Unicode-folded, which would let a
-// long-s lookalike claim someone else's entry.
+// mailOperator reports whether addr may drive the pause/cap door — a
+// NARROWING of store.IsOperator, not a replacement for it (review round 1,
+// I3). IsOperator is broad, fleet-wide authority: billing, every account's
+// economics, the alert watcher's recipient list. This door pauses a
+// tenant's SHARED SENDING REPUTATION specifically, and a deployment may
+// reasonably want to trust a smaller, different set of people with that
+// than with "can see the fleet bill" — so handleAPIEmailPause checks BOTH:
+// IsOperator first (cheap, and it is what makes the account resolution
+// membership-free — see the file comment), then this list.
+//
+// FAIL-CLOSED, like StoreOperators (that field's own doc comment): an
+// unset CARLOS_MAIL_OPERATORS means no fleet operator may drive this door,
+// not "any fleet operator may." That direction matters here more than for
+// store's grant — this list gates a brake against ABUSE, not merely
+// spending, and "everyone with the fleet-operator bit" is not the same
+// population as "everyone this deployment trusts with a tenant's sending
+// reputation."
+//
+// Matches storeOperator's exact shape otherwise, including the reason it
+// must NOT be strings.EqualFold (see that function's doc comment): the
+// address on a CLI token is already ASCII-lowercased at every entry point,
+// so the allowlist entry is folded the same way and never Unicode-folded,
+// which would let a long-s lookalike claim someone else's entry.
 func (s *Server) mailOperator(addr string) bool {
 	for _, op := range s.cfg.MailOperators {
 		if strings.ToLower(strings.TrimSpace(op)) == addr {
@@ -162,6 +191,44 @@ func (s *Server) mailOperator(addr string) bool {
 		}
 	}
 	return false
+}
+
+// mailPauseTarget resolves the pause door's {account}/{app} WITHOUT
+// requiring membership (review round 1, I3) — see the file comment for
+// why member-then-allowlist is backwards for a door applied AGAINST a
+// tenant. AccountBySqid is viewer-independent (it filters deleted_at, not
+// membership — store.go's own doc comment on it, and the same function
+// handleEconomicsTierSave uses to let an operator act on ANY account) and
+// sqid-ONLY, no name resolution — the same reason apiAccountApp's
+// `?exact=sqid` exists: the reference an operator reaches for here can
+// never itself be ambiguous.
+//
+// Every failure is a plain, byte-identical http.NotFound: an unknown
+// account, an app that account never claimed, and (via the caller, before
+// this is even reached) a non-operator's probe against a real one must all
+// read the same — the same non-probeability the member doors keep, just
+// earned a different way.
+func (s *Server) mailPauseTarget(w http.ResponseWriter, r *http.Request) (*Account, string, bool) {
+	acct, err := s.store.AccountBySqid(r.PathValue("account"))
+	if err != nil {
+		log.Printf("console: api email pause: account lookup: %v", err)
+		http.NotFound(w, r)
+		return nil, "", false
+	}
+	if acct == nil {
+		http.NotFound(w, r)
+		return nil, "", false
+	}
+	app := r.PathValue("app")
+	found, err := s.store.HasAppIn(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api email pause: has-app %s/%s: %v", acct.Sqid, app, err)
+	}
+	if err != nil || !found {
+		http.NotFound(w, r)
+		return nil, "", false
+	}
+	return acct, app, true
 }
 
 // mailBillingTier is the account's billing tier, as TierCap wants it.
@@ -827,39 +894,61 @@ func (s *Server) handleAPIEmailCredentialsRevoke(w http.ResponseWriter, r *http.
 // handleAPIEmailPause answers `carlos email pause`/`resume` AND an
 // operator's cap raise — ONE door for both, per the F2 controller ruling.
 //
-// OPERATOR-ONLY, and that is deliberate for pause/resume too, not just the
-// cap half: mailcounts.go's automatic abuse pause exists precisely so one
-// tenant's bounce rate cannot put the whole shared SES account under
-// review, and "NOTHING auto-resumes... resume is a decision" (that file's
-// own doc comment) would be hollow if the paused tenant could simply
-// resume itself through this door. The gate order is store's grant door's
-// exactly: member 404 FIRST (apiAccountApp), THEN the allowlist — an
-// operator is not automatically a member, and a stranger holding the
-// allowlist address must still get the byte-identical 404 for an account
-// they are not in.
+// FLEET-OPERATOR GATED via store.IsOperator, NOT apiAccountApp's
+// member-then-allowlist shape the other eight doors use (review round 1,
+// I3) — see the file comment for why. The order below matches
+// economicspass.go's handleAPIEconomicsBill exactly: cliUser -> IsOperator
+// -> a bare, byte-identical http.NotFound, before ANY account is even
+// looked up. CARLOS_MAIL_OPERATORS (mailOperator) narrows that further —
+// see its own doc comment for why a second, smaller list exists at all.
+// Both checks refuse with the SAME silent 404, never a speaking 403: a 403
+// here would be an oracle telling a non-operator prober "this route exists
+// and you lack authority for it," which is exactly the class of leak the
+// byte-identical 404 exists to prevent everywhere else in this file.
+//
+// I1 (review round 1): Paused is *bool, not bool, and SetPaused is called
+// ONLY when it is present. A body carrying just {"daily_cap": N} decoding
+// a MISSING paused as false would silently RESUME a tenant an earlier
+// request paused — directly contradicting "nothing auto-resumes... resume
+// is a decision" (mailcounts.go), the very rule that makes this whole door
+// operator-only in the first place.
 //
 // F2: a daily_cap in the body raises the cap with mail.ApplyGrant, source
 // "operator" — mail.ApplyGrant itself already refuses to let a later
 // tier-sourced grant (the enable door) overwrite an operator's raise; this
 // door only has to pass the right source.
 func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
-	addr, acct, app, ok := s.apiAccountApp(w, r)
+	addr, ok := s.cliUser(w, r)
 	if !ok {
 		return
 	}
-	if !s.mailOperator(addr) {
-		jsonError(w, http.StatusForbidden,
-			"pausing, resuming or raising an email cap needs a deployment operator (CARLOS_MAIL_OPERATORS)")
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: api email pause: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp || !s.mailOperator(addr) {
+		http.NotFound(w, r)
+		return
+	}
+	acct, app, ok := s.mailPauseTarget(w, r)
+	if !ok {
 		return
 	}
 	if !s.mailWriteGates(w, addr) {
 		return
 	}
 	var req struct {
-		Paused   bool `json:"paused"`
-		DailyCap int  `json:"daily_cap"`
+		Paused   *bool `json:"paused"`
+		DailyCap int   `json:"daily_cap"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Paused == nil && req.DailyCap <= 0 {
+		jsonError(w, http.StatusBadRequest,
+			"send paused (true/false) or a daily_cap to raise — this request would change nothing")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), mailPauseTimeout)
@@ -888,25 +977,46 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rec, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, req.Paused, time.Now())
-	if errors.Is(err, mail.ErrNotProvisioned) {
-		jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
-		return
+	// I1: SetPaused runs ONLY when the caller actually asked for a pause or
+	// a resume. A cap-only raise reads the current record instead of
+	// writing one — it must not touch Active at all.
+	var rec *mail.Record
+	if req.Paused != nil {
+		rec, err = mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, time.Now())
+		if errors.Is(err, mail.ErrNotProvisioned) {
+			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
+			return
+		}
+		if err != nil {
+			log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
+			return
+		}
+	} else {
+		rec, _, err = mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
+			return
+		}
+		if rec == nil {
+			jsonError(w, http.StatusNotFound, "no email is declared for this app — declare it first")
+			return
+		}
 	}
-	if err != nil {
-		log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
-		return
+
+	var detail []string
+	if req.Paused != nil {
+		action := "resumed"
+		if *req.Paused {
+			action = "paused"
+		}
+		detail = append(detail, "email "+action)
 	}
-	action := "resumed"
-	if req.Paused {
-		action = "paused"
-	}
-	detail := "email " + action + " (cli)"
 	if req.DailyCap > 0 {
-		detail += fmt.Sprintf("; daily cap raised to %d", req.DailyCap)
+		detail = append(detail, fmt.Sprintf("daily cap raised to %d", req.DailyCap))
 	}
-	s.audit(acct, app, addr, "email-pause", detail)
+	s.audit(acct, app, addr, "email-pause", strings.Join(detail, "; ")+" (cli)")
 	// No bumpSerial: SetPaused and ApplyGrant both write only email.json,
 	// never the app's own delivered config.
 	s.mailWalkReply(ctx, w, acct, app, rec)

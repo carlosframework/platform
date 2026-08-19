@@ -48,6 +48,16 @@
 // member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
 //
+// Tenant email (task 17) reads CARLOS_MAIL_OPERATORS (comma-separated
+// addresses; narrows the fleet-operator bit further for the pause/cap
+// door only — see mailOperators' doc comment), CARLOS_MAIL_REGION,
+// CARLOS_MAIL_PLATFORM_SUFFIX, CARLOS_MAIL_DMARC_RUA and
+// CARLOS_MAIL_SNS_TOPIC_ARN. All five are read regardless of whether a
+// mail Provisioner is wired (none is, yet — see mailDeployment's doc
+// comment): every email door 404s until that infra work lands, same
+// "config costs nothing to hold ahead of the backend" reasoning as
+// CARLOS_STORE_OPERATORS above.
+//
 // grant/revoke/owners need only CONSOLE_DB.
 package main
 
@@ -65,6 +75,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -258,6 +269,18 @@ func serve() {
 		// Deliberately independent of PLATFORM_APPS_DOMAIN (#167's blind
 		// spot), so it is read raw here rather than folded into appsDomain().
 		DelegationZone: os.Getenv("CARLOS_ACME_DELEGATION_ZONE"),
+		// MailDeployment/MailOperators (tenant-email task 17, review round
+		// 1 I4): MailProvisioner and DNSWriter are NOT wired here yet — a
+		// real AWS SES/IAM Provisioner and DNS writer are separate infra
+		// work this command does not yet do, so every email door still
+		// 404s in this binary (mailProvisionerGate) regardless of the two
+		// fields below. Wiring them now anyway is what lets an operator
+		// set CARLOS_MAIL_OPERATORS ahead of that work landing, same as
+		// storeOperators' own reasoning, and means the pause door's
+		// authority list and the mail deployment coordinates do not become
+		// a SECOND thing to remember to wire the day the Provisioner does.
+		MailDeployment: mailDeployment(),
+		MailOperators:  mailOperators(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -448,6 +471,61 @@ func storeOperators() []string {
 		}
 	}
 	return out
+}
+
+// mailOperators parses CARLOS_MAIL_OPERATORS (comma-separated addresses) —
+// who may drive the email pause/cap door (apimail.go's handleAPIEmailPause
+// and mailOperator's own doc comment explain why this is a SEPARATE list
+// from the fleet-operator bit console grant -operator sets, not a
+// replacement for it: pausing a tenant's shared sending reputation is a
+// narrower authority than "can see the fleet bill," and a deployment may
+// want to grant the two to different people).
+//
+// Same shape as storeOperators, for the same reason: unset is fail-closed,
+// not fail-open — no addresses means NO fleet operator may drive this
+// door, not "any fleet operator may." That is the right direction for a
+// list whose purpose is a per-tenant abuse brake, not merely a spending
+// gate.
+func mailOperators() []string {
+	var out []string
+	for _, a := range strings.Split(os.Getenv("CARLOS_MAIL_OPERATORS"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// mailDeployment builds the tenant-email half of the console's config from
+// CARLOS_MAIL_* (tenant-email spec §7, §9): the region and platform suffix
+// every mail walk needs, plus the optional DMARC aggregate-report address
+// and SNS topic ARN that feed the bounce/complaint counts mailcounts.go
+// enforces caps against.
+//
+// DELIBERATELY INDEPENDENT OF PLATFORM_APPS_DOMAIN, the same caution
+// DelegationZone's own comment above already applies to a different zone
+// (#167's blind spot): PLATFORM_APPS_DOMAIN is the edge's routing zone,
+// and conflating it with the zone SES sending identities are verified
+// under would repeat the exact class of bug #167 already cost this
+// codebase once, just for a new pair of variables.
+//
+// NOTHING HERE IS FATAL, unlike storeBackend's coordinates. A store
+// deployment booted with the wrong region stamps that region into bucket
+// names and IAM policies it then actually creates — a real, misplaced
+// estate. A mail Deployment with a blank region or suffix cannot do that:
+// MailProvisioner is not wired by this command yet (see this function's
+// own doc comment history / the task-17 review), so
+// mailProvisionerGate's 404 already refuses every email door regardless
+// of what these env vars hold. Once a real Provisioner is wired, the
+// coordinates below become load-bearing the same way storeBackend's are —
+// that wiring should promote the same fields to fatal-if-missing then.
+func mailDeployment() mail.Deployment {
+	return mail.Deployment{
+		Region:         strings.TrimSpace(os.Getenv("CARLOS_MAIL_REGION")),
+		PlatformSuffix: strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_MAIL_PLATFORM_SUFFIX"))),
+		DMARCRua:       strings.TrimSpace(os.Getenv("CARLOS_MAIL_DMARC_RUA")),
+		SNSTopicARN:    strings.TrimSpace(os.Getenv("CARLOS_MAIL_SNS_TOPIC_ARN")),
+	}
 }
 
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the
