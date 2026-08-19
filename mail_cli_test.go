@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -307,6 +308,39 @@ func TestStandalonePrintsThePasswordOnce(t *testing.T) {
 	}
 	if !strings.Contains(out, "shown once") && !strings.Contains(out, "not show it again") {
 		t.Fatalf("output does not warn this is a one-time display:\n%s", out)
+	}
+}
+
+// TestStandalonePasswordNeverReachesTheLogger closes the gap review found: a
+// future accidental `log.Printf` of the password inside
+// printEmailCredentialsCreate would pass every existing assertion, because
+// TestStandalonePrintsThePasswordOnce only inspects the io.Writer it was
+// given, never the standard logger. A credential leaked into a log has no
+// revocation story (it is the one door in this whole family that carries a
+// secret at all — printEmailCredentialsCreate's own doc comment), so this
+// asserts on the ACTUAL password value in BOTH places: present, once, in the
+// intended writer, and absent from the logger's own output entirely.
+func TestStandalonePasswordNeverReachesTheLogger(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	log.SetOutput(&logBuf)
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	}()
+
+	var out bytes.Buffer
+	printEmailCredentialsCreate(&out, apiEmailCredsReply{
+		App: "seapointish", Name: "laptop", Host: "email-smtp.eu-west-1.amazonaws.com",
+		Port: "587", Username: "AKIA2", Password: "swordfish-secret", From: "noreply@x.com",
+	})
+
+	if n := strings.Count(out.String(), "swordfish-secret"); n != 1 {
+		t.Fatalf("intended writer: password appears %d times, want exactly 1:\n%s", n, out.String())
+	}
+	if strings.Contains(logBuf.String(), "swordfish-secret") {
+		t.Fatalf("the password reached the standard logger — a leak with no revocation story:\n%s", logBuf.String())
 	}
 }
 
