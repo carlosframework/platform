@@ -65,3 +65,73 @@ func TestDomainOfIsCaseFoldedAndAngleTolerant(t *testing.T) {
 		}
 	}
 }
+
+// Stray trailing > from unbalanced brackets should be stripped.
+func TestDomainOfStripsStrayTrailingBracket(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"a@b.com>", "b.com"},
+		{"<<a@b.com>>", "b.com"},
+	} {
+		if got := DomainOf(c.in); got != c.want {
+			t.Fatalf("DomainOf(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// Trailing FQDN dots should be normalised away.
+func TestDomainOfStripsTrailingDot(t *testing.T) {
+	if got := DomainOf("a@b.com."); got != "b.com" {
+		t.Fatalf("DomainOf(\"a@b.com.\") = %q, want \"b.com\"", got)
+	}
+}
+
+// Multi-address sources are ambiguous and must be refused. Attribution is by
+// domain, and multiple addresses would make it impossible to know which tenant
+// the event belongs to.
+func TestParseEventRefusesAmbiguousMultiAddressSources(t *testing.T) {
+	testCases := []string{
+		`{"eventType":"Send","mail":{"source":"a@b.com,evil@attacker.com"}}`,
+		`{"eventType":"Send","mail":{"source":"Legit <legit@good.com>, Evil <evil@bad.com>"}}`,
+		`{"eventType":"Send","mail":{"source":"<a@good.com><b@evil.com>"}}`,
+	}
+	for _, tc := range testCases {
+		if _, err := ParseEvent([]byte(tc)); err == nil {
+			t.Fatalf("ParseEvent accepted ambiguous multi-address source: %s", tc)
+		}
+	}
+}
+
+// Control characters in the source indicate malformation or injection.
+func TestParseEventRefusesControlCharacters(t *testing.T) {
+	testCases := []struct {
+		name string
+		body string
+	}{
+		{"newline", `{"eventType":"Send","mail":{"source":"a@b.com\nX-Injected: true"}}`},
+		{"null", `{"eventType":"Send","mail":{"source":"a@b.com\x00injected"}}`},
+	}
+	for _, tc := range testCases {
+		if _, err := ParseEvent([]byte(tc.body)); err == nil {
+			t.Fatalf("ParseEvent accepted control character in source (%s)", tc.name)
+		}
+	}
+}
+
+// A malformed timestamp must be silently ignored, not fail the parse. Timestamp
+// is unrelated to attribution, so failing loudly would block valid events.
+func TestParseEventIgnoresMalformedTimestamp(t *testing.T) {
+	ev, err := ParseEvent([]byte(`{
+		"eventType":"Send",
+		"mail":{
+			"timestamp":"not-a-time",
+			"messageId":"msg123",
+			"source":"a@b.com"
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("ParseEvent failed on malformed timestamp: %v", err)
+	}
+	if !ev.At.IsZero() {
+		t.Fatalf("At = %v, want zero (timestamp ignored)", ev.At)
+	}
+}

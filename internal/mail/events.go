@@ -28,7 +28,8 @@ type Event struct {
 }
 
 // DomainOf extracts the lowercase domain from an address, tolerating a
-// display-name wrapper. Empty when there is no domain to find.
+// display-name wrapper. Empty when there is no domain to find. Strips one
+// trailing dot and any stray angle bracket.
 func DomainOf(address string) string {
 	s := strings.TrimSpace(address)
 	if i := strings.LastIndex(s, "<"); i >= 0 {
@@ -40,7 +41,19 @@ func DomainOf(address string) string {
 	if at < 0 || at == len(s)-1 {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(s[at+1:]))
+	dom := strings.TrimSpace(s[at+1:])
+	// Strip stray trailing > from unbalanced brackets
+	if len(dom) > 0 && dom[len(dom)-1] == '>' {
+		dom = strings.TrimRight(dom, ">")
+		if dom == "" {
+			return ""
+		}
+	}
+	// Strip exactly one trailing dot (FQDN normalisation)
+	if len(dom) > 1 && dom[len(dom)-1] == '.' {
+		dom = dom[:len(dom)-1]
+	}
+	return strings.ToLower(dom)
 }
 
 // ParseEvent reads one SES notification.
@@ -67,6 +80,19 @@ func ParseEvent(body []byte) (Event, error) {
 	}
 	if raw.Mail.Source == "" {
 		return Event{}, fmt.Errorf("mail: ses event has no mail.source — it can be attributed to no tenant")
+	}
+	// Refuse sources with commas or multiple @ symbols: they indicate multiple
+	// address-shaped substrings, making attribution ambiguous. A single envelope
+	// MAIL FROM must have exactly one @ and no commas.
+	if strings.Contains(raw.Mail.Source, ",") || strings.Count(raw.Mail.Source, "@") > 1 {
+		return Event{}, fmt.Errorf("mail: ses event source %q is ambiguous — cannot reliably attribute to one tenant", raw.Mail.Source)
+	}
+	// Refuse control characters, which would pass through to the domain and indicate
+	// malformation or injection.
+	for _, c := range raw.Mail.Source {
+		if c < 32 || c == 127 {
+			return Event{}, fmt.Errorf("mail: ses event source contains control character (0x%02x)", c)
+		}
 	}
 	dom := DomainOf(raw.Mail.Source)
 	if dom == "" {
