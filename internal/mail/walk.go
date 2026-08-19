@@ -155,3 +155,54 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 // ConfigSetName is the per-account SES configuration set that carries the
 // event destination feeding bounce, complaint and send counts (spec §9).
 func ConfigSetName(acct string) string { return "carlos-" + acct }
+
+// VerifyDomain re-reads SES's verdict for one (domain, region) and records
+// it.
+//
+// SES'S STATUS IS THE ONLY AUTHORITY. This function deliberately does NOT
+// do a DNS lookup to decide whether the records are live: a wildcard record
+// at a parent name can synthesise an answer for a name that is genuinely
+// absent, and a poller trusting its own lookup would flip a domain to
+// verified while SES still refuses to sign with it. Asking SES costs a round
+// trip and cannot be fooled that way.
+//
+// The status is recomputed from scratch each call rather than latched, so a
+// domain that SES later reports FAILED leaves verified, and one that
+// recovers leaves failed.
+func VerifyDomain(ctx context.Context, s release.Store, p Provisioner,
+	acct, domain, region string, now time.Time) (*DomainRecord, error) {
+
+	rec, etag, err := GetDomain(ctx, s, acct, domain)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, fmt.Errorf("mail: no domain record for %s", domain)
+	}
+	st, ok := rec.Regions[region]
+	if !ok {
+		return nil, fmt.Errorf("mail: domain %s has no identity in %s", domain, region)
+	}
+
+	got, err := p.IdentityStatus(ctx, region, domain)
+	if err != nil {
+		return nil, fmt.Errorf("mail: identity status for %s in %s: %w", domain, region, err)
+	}
+
+	switch {
+	case got.Verified():
+		st.Status = StatusVerified
+	case got.DKIM == "FAILED" || got.MailFrom == "FAILED":
+		// Terminal at SES until DNS changes. Recording it is what stops a
+		// member waiting on a spinner that will never resolve.
+		st.Status = StatusFailed
+	default:
+		st.Status = StatusPending
+	}
+	st.CheckedAt = now
+
+	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
