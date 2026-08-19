@@ -4,9 +4,10 @@ package console
 // complaint notifications here. It is unauthenticated — SNS is not a signed-
 // in member — so what stands between a forged bounce and an automatic pause
 // on a stranger's say-so is exactly what these tests pin: the TopicArn
-// allowlist, the SigningCertURL/SubscribeURL host check, certificate chain
-// verification, and the ordering that runs all of it before any network call
-// or trusted field.
+// allowlist, the SigningCertURL/SubscribeURL host check (pinned to this
+// deployment's own region when known), certificate chain and subject
+// verification, a redirect guard on both outbound fetches, and the ordering
+// that runs all of it before any network call or trusted field.
 
 import (
 	"context"
@@ -47,24 +48,40 @@ func newConfirmServer(t *testing.T, confirmed chan struct{}) *httptest.Server {
 	}))
 }
 
-// The SigningCertURL check is the ENTIRETY of SNS signature security. If an
+// notReached fails the test if its handler is ever invoked. Used where a
+// status code alone is not evidence — a timeout and an active refusal can
+// both produce a non-2xx, and only one of them proves the far end was never
+// asked.
+func notReached(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("hostile server was reached: %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusOK)
+	}))
+}
+
+// The SigningCertURL check is the ENTIRETY of SNS signature security — half
+// of it, along with fetchVerifiedCertKey's chain/subject check. If an
 // attacker can point it at a host they control, they sign their own message
 // with their own certificate and it verifies — which means forging the
 // bounce events that trigger an automatic pause, on any tenant.
 //
-// The host pattern is pinned to SNS's own regional endpoint shape
-// ("sns.<region>.amazonaws.com"), not the wider amazonaws.com family: that
-// wider family is every AWS customer's identity, not Amazon's — an S3
-// bucket or an API Gateway stage can serve a genuine, publicly-trusted
-// certificate from a host that satisfies a bare "ends in amazonaws.com".
+// This test exercises the FALLBACK shape check (region == ""): a
+// region-shaped middle label, never a bare service name. The stricter
+// exact-region pin is TestSigningCertURLPinsToConfiguredRegionExactly.
 func TestSigningCertURLMustBeAmazon(t *testing.T) {
 	ok := []string{
 		"https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-abc.pem",
 		"https://sns.us-east-1.amazonaws.com/x.pem",
+		"https://sns.us-gov-west-1.amazonaws.com/x.pem",
+		"https://sns.ap-southeast-4.amazonaws.com/x.pem",
+		// The real SubscribeURL shape: a query string, not a bare path —
+		// validSigningCertURL is reused unchanged to check SubscribeURL too.
+		"https://sns.eu-west-1.amazonaws.com/?Action=ConfirmSubscription&TopicArn=arn:aws:sns:eu-west-1:1:carlos-mail&Token=abc123",
 	}
 	for _, u := range ok {
-		if err := validSigningCertURL(u); err != nil {
-			t.Fatalf("validSigningCertURL(%q) = %v, want nil", u, err)
+		if err := validSigningCertURL(u, ""); err != nil {
+			t.Fatalf("validSigningCertURL(%q, \"\") = %v, want nil", u, err)
 		}
 	}
 	bad := []struct{ url, why string }{
@@ -83,10 +100,40 @@ func TestSigningCertURLMustBeAmazon(t *testing.T) {
 		{"https://evil-bucket.s3.amazonaws.com/x.pem", "S3 bucket, not SNS"},
 		{"https://evil-bucket.s3.eu-west-1.amazonaws.com/attacker.pem", "regional S3 bucket, not SNS"},
 		{"https://xyz.execute-api.eu-west-1.amazonaws.com/p/x.pem", "API Gateway stage, not SNS"},
+		// C1-RESIDUAL: pinning only the "sns." label and leaving the second
+		// label free is the documented sns-validator bypass shape — "sns"
+		// itself is a real, registered (and reachable — 403 AccessDenied,
+		// i.e. owned by someone) S3 bucket name.
+		{"https://sns.s3.amazonaws.com/x.pem", "sns-named S3 bucket — the documented sns-validator bypass"},
+		{"https://sns.s3-us-west-2.amazonaws.com/x.pem", "sns-named regional S3 bucket — same bypass shape"},
 	}
 	for _, c := range bad {
-		if err := validSigningCertURL(c.url); err == nil {
-			t.Fatalf("validSigningCertURL(%q) accepted — %s", c.url, c.why)
+		if err := validSigningCertURL(c.url, ""); err == nil {
+			t.Fatalf("validSigningCertURL(%q, \"\") accepted — %s", c.url, c.why)
+		}
+	}
+}
+
+// When this deployment's own region is known, the host must equal
+// sns.<region>.amazonaws.com EXACTLY — not merely "look like" a region.
+// Without this, a deployment in eu-west-1 would still accept a validly-
+// shaped certificate URL for an entirely different region, which is more
+// host than any single deployment's SNS topic ever needs to trust, and the
+// bucket-name bypass shape (C1-residual) is refused a second, independent
+// way.
+func TestSigningCertURLPinsToConfiguredRegionExactly(t *testing.T) {
+	if err := validSigningCertURL("https://sns.eu-west-1.amazonaws.com/x.pem", "eu-west-1"); err != nil {
+		t.Fatalf("the deployment's own region was refused: %v", err)
+	}
+	bad := []struct{ url, why string }{
+		{"https://sns.us-east-1.amazonaws.com/x.pem", "a different, but validly-shaped, region"},
+		{"https://sns.s3.amazonaws.com/x.pem", "the bypass shape, now doubly refused"},
+		{"https://sns.eu-west-1.amazonaws.com.evil.com/x.pem", "suffix lookalike"},
+		{"http://sns.eu-west-1.amazonaws.com/x.pem", "plain http"},
+	}
+	for _, c := range bad {
+		if err := validSigningCertURL(c.url, "eu-west-1"); err == nil {
+			t.Fatalf("validSigningCertURL(%q, \"eu-west-1\") accepted — %s", c.url, c.why)
 		}
 	}
 }
@@ -210,21 +257,36 @@ func TestSESEventsRefusesAnOversizeBodyEvenWhenOtherwiseValid(t *testing.T) {
 // that the string points somewhere safe to GET. Without a host check on it
 // this door is a blind SSRF dispatcher: an authentic message can carry a
 // SubscribeURL aimed at anything reachable from the console, including
-// link-local instance-metadata endpoints. This must be refused before any
-// fetch of SubscribeURL is attempted, which is also why no confirm server is
-// stood up here — one being reached at all would be the failure.
+// link-local instance-metadata endpoints.
+//
+// ROUND-3 FIX: the previous version of this test pointed SubscribeURL at
+// 169.254.169.254 and asserted on the STATUS CODE alone. That is vacuous —
+// removing the host-check constraint entirely still leaves this test green,
+// because the fetch to that address simply times out into a 502 in this
+// sandbox, which looks identical to a deliberate refusal. This version
+// stands up a REAL local server as the hostile target and asserts its
+// handler is NEVER invoked — the only way to prove the request was refused
+// BEFORE any fetch was attempted, not merely that some fetch eventually
+// failed.
 func TestSESEventsRefusesASubscribeURLOffAWS(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
 	fx.srv.snsVerify = func(_ snsEnvelope) error { return nil }
+
+	hostile := notReached(t)
+	defer hostile.Close()
+
 	resp := sesPost(t, fx, `{"Type":"SubscriptionConfirmation","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
 		`"Message":"You have chosen to subscribe...",`+
-		`"SubscribeURL":"http://169.254.169.254/latest/meta-data/iam/security-credentials/",`+
+		`"SubscribeURL":"`+hostile.URL+`",`+
 		`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		t.Fatal("a SubscribeURL off an SNS host was accepted")
 	}
+	// notReached's own handler calls t.Errorf if it is ever invoked — by the
+	// time sesPost has returned, the request (refusal or fetch) is already
+	// complete, so no further synchronization is needed here.
 }
 
 // The mechanical half of subscription handling: confirmSNSSubscription
@@ -246,6 +308,43 @@ func TestConfirmSNSSubscriptionFetchesTheURL(t *testing.T) {
 	case <-confirmed:
 	default:
 		t.Fatal("the SubscribeURL was never fetched — SNS will never deliver another event")
+	}
+}
+
+// IMPORTANT fix: neither outbound fetch this door makes may follow a
+// redirect. For SubscribeURL specifically, validSigningCertURL only ever
+// inspects the URL SNS's own signed message named — a redirect response
+// from that (now-verified) host is a completely different, UNvalidated
+// target, so following it defeats the host pin outright.
+func TestConfirmSNSSubscriptionDoesNotFollowARedirect(t *testing.T) {
+	hostile := notReached(t)
+	defer hostile.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, hostile.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	fx := newConsoleFixture(t)
+	if err := fx.srv.confirmSNSSubscription(context.Background(), redirector.URL); err == nil {
+		t.Fatal("a redirect response was treated as a successful confirmation")
+	}
+}
+
+// Same guard, same reasoning, for the certificate fetch: a redirect there
+// would hand an attacker-controlled host the chance to serve the bytes this
+// door treats as SNS's own signing certificate.
+func TestFetchVerifiedCertKeyDoesNotFollowARedirect(t *testing.T) {
+	hostile := notReached(t)
+	defer hostile.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, hostile.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	if _, err := fetchVerifiedCertKey(context.Background(), redirector.URL); err == nil {
+		t.Fatal("a redirect response was treated as a successful cert fetch")
 	}
 }
 
@@ -338,13 +437,18 @@ func TestVerifySNSSignatureBytesRefusesAnUnknownVersion(t *testing.T) {
 	}
 }
 
-// ---- fetchVerifiedCertKey: the certificate chain check -------------------
+// ---- fetchVerifiedCertKey: the certificate chain/subject check -----------
 
 // selfSignedTestCertPEM builds a certificate that is internally well-formed
-// — it parses, it has a matching DNSName — but is signed by nothing anyone
-// trusts: exactly what an attacker running `openssl req -x509` on their own
-// laptop produces.
-func selfSignedTestCertPEM(t *testing.T, cn string) []byte {
+// — it parses, and its SAN matches snsCertDNSName exactly — but is signed
+// by nothing anyone trusts: exactly what an attacker running
+// `openssl req -x509` on their own laptop produces. The SAN is deliberately
+// the FIXED constant, not whatever host happens to serve it (round-3 fix to
+// this fixture): fetchVerifiedCertKey no longer checks the fetch host at
+// all, so a fixture whose SAN was the serving host's address would trip the
+// DNSName check before chain verification is even reached, proving nothing
+// about the chain check specifically. See TestFetchVerifiedCertKeyRefusesASelfSignedCert.
+func selfSignedTestCertPEM(t *testing.T) []byte {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -352,8 +456,8 @@ func selfSignedTestCertPEM(t *testing.T, cn string) []byte {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: cn},
-		DNSNames:              []string{cn},
+		Subject:               pkix.Name{CommonName: snsCertDNSName},
+		DNSNames:              []string{snsCertDNSName},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
@@ -367,14 +471,17 @@ func selfSignedTestCertPEM(t *testing.T, cn string) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
-// CRITICAL-2 regression test: a certificate that parses fine and even names
-// the right host must still be REFUSED if nothing trusted signed it. Without
-// this check, an attacker who can point SigningCertURL at their own
-// (host-pinned-lookalike-proof) server — or who can otherwise get bytes onto
-// a URL that passes the host check — could serve a self-signed certificate
-// and have it accepted as SNS's own.
+// CRITICAL-2 regression test: a certificate whose SUBJECT matches exactly
+// what fetchVerifiedCertKey asserts (snsCertDNSName) must still be REFUSED
+// if nothing trusted signed it. Because the SAN matches, the DNSName check
+// inside cert.Verify passes trivially — what refuses this certificate is
+// ONLY the chain check, which is the property this test needs to isolate
+// (see the round-3 fix note on selfSignedTestCertPEM: the previous fixture
+// used a SAN that did not match the check at all, so it was refused by the
+// hostname mismatch and never reached the chain logic — a mutation that
+// deleted chain verification entirely still passed).
 func TestFetchVerifiedCertKeyRefusesASelfSignedCert(t *testing.T) {
-	certPEM := selfSignedTestCertPEM(t, "sns.eu-west-1.amazonaws.com")
+	certPEM := selfSignedTestCertPEM(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write(certPEM)
 	}))
@@ -382,7 +489,7 @@ func TestFetchVerifiedCertKeyRefusesASelfSignedCert(t *testing.T) {
 
 	_, err := fetchVerifiedCertKey(context.Background(), ts.URL)
 	if err == nil {
-		t.Fatal("a self-signed certificate passed chain verification")
+		t.Fatal("a self-signed certificate (with a matching subject) passed chain verification")
 	}
 }
 
@@ -405,5 +512,108 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 	}
 	if pub.N.Cmp(key.PublicKey.N) != 0 {
 		t.Fatal("verifiedCertKey returned a different key than the one cached")
+	}
+}
+
+// ---- decodeCertChain: leaf vs. intermediates -----------------------------
+
+// testCA builds either a self-signed root (parent == nil) or a certificate
+// issued by parent/parentKey — enough machinery to build a real,
+// independently-verifiable two-level chain entirely offline.
+func testCA(t *testing.T, cn string, parent *x509.Certificate, parentKey *rsa.PrivateKey) (*rsa.PrivateKey, *x509.Certificate) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	signerCert, signerKey := tmpl, key
+	if parent != nil {
+		signerCert, signerKey = parent, parentKey
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signerCert, &key.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, cert
+}
+
+// testLeaf builds a non-CA certificate for dnsName, issued by parent.
+func testLeaf(t *testing.T, dnsName string, parent *x509.Certificate, parentKey *rsa.PrivateKey) *x509.Certificate {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func pemEncodeCert(c *x509.Certificate) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+}
+
+// ROUND-3 FIX regression test, entirely offline: decodeCertChain must treat
+// the FIRST PEM block as the leaf and every subsequent block as an
+// intermediate — and the intermediate must actually be NECESSARY for the
+// leaf to chain, mirroring the real SNS leaf, which the round-2 review
+// proved does not chain to a system root without its own intermediate
+// ("Amazon RSA 2048 M01"). A root that is trusted only within this test
+// (never the real system pool) makes the whole chain independently
+// verifiable without any network access or system trust store changes.
+func TestDecodeCertChainSeparatesLeafFromIntermediates(t *testing.T) {
+	rootKey, rootCert := testCA(t, "Test Root CA", nil, nil)
+	interKey, interCert := testCA(t, "Test Intermediate CA", rootCert, rootKey)
+	leafCert := testLeaf(t, snsCertDNSName, interCert, interKey)
+
+	blob := append(pemEncodeCert(leafCert), pemEncodeCert(interCert)...)
+	leaf, intermediates, err := decodeCertChain(blob)
+	if err != nil {
+		t.Fatalf("decodeCertChain: %v", err)
+	}
+	if leaf.Subject.CommonName != leafCert.Subject.CommonName {
+		t.Fatalf("leaf = %q, want %q — the first block must be the leaf", leaf.Subject.CommonName, leafCert.Subject.CommonName)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+
+	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: snsCertDNSName, Intermediates: intermediates, Roots: roots}); err != nil {
+		t.Fatalf("leaf+intermediate did not verify against its own trusted root: %v", err)
+	}
+	// Prove the intermediate is NECESSARY, not incidental: the same leaf,
+	// against the same root, with no intermediate supplied, must fail. This
+	// is exactly the shape of the real Amazon leaf per the round-2 review —
+	// if this assertion did not hold, the fixture would prove nothing about
+	// needing decodeCertChain to carry the intermediate through at all.
+	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: snsCertDNSName, Roots: roots}); err == nil {
+		t.Fatal("leaf verified against its root with NO intermediate — the fixture proves nothing about needing one")
 	}
 }
