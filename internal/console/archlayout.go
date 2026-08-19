@@ -139,6 +139,16 @@ func layout(v *ArchView) {
 			layers = l + 1
 		}
 	}
+	// An empty graph (no boxes, no inventory yet — an ungranted console on
+	// day one) still has to carry a valid, positive viewBox: it is the
+	// FIRST page an operator sees, not the busiest. Without this clamp
+	// layers==0 and maxRows==0 drive Width/Height negative.
+	if layers < 1 {
+		layers = 1
+	}
+	if maxRows < 1 {
+		maxRows = 1
+	}
 	v.Width = padding*2 + layers*nodeW + (layers-1)*gapX
 	v.Height = padding*2 + maxRows*nodeH + (maxRows-1)*gapY
 }

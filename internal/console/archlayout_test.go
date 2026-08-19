@@ -70,3 +70,23 @@ func TestSVGIsSelfContainedAndEscaped(t *testing.T) {
 		t.Error("a box label must never reach the SVG unescaped")
 	}
 }
+
+// A deployment with no boxes and no inventory yet — an ungranted console on
+// day one — must still draw a valid, positive viewBox. This is the FIRST
+// page an operator sees after this ships, not a contrived corner case.
+func TestLayoutEmptyGraphHasValidViewBox(t *testing.T) {
+	v := BuildArch(ArchInput{})
+	if len(v.Nodes) != 0 {
+		t.Fatalf("this fixture is expected to draw no nodes at all, got %d", len(v.Nodes))
+	}
+	if v.Width <= 0 || v.Height <= 0 {
+		t.Fatalf("Width/Height must be positive even with zero nodes: %dx%d", v.Width, v.Height)
+	}
+	out := string(RenderArchSVG(v))
+	if !strings.Contains(out, "viewBox=") {
+		t.Error("SVG must carry a viewBox even when the graph is empty")
+	}
+	if strings.Contains(out, `viewBox="0 0 -`) {
+		t.Error("viewBox must never carry a negative dimension")
+	}
+}

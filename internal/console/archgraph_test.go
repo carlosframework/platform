@@ -425,6 +425,25 @@ func TestArchGroupsRecordsBySameZoneAndTarget(t *testing.T) {
 		t.Errorf("grouped node must use its lowest-id member's id: %+v", v.Nodes)
 	}
 
+	// Ruling 19 asked the grouped node to carry the count AND up to 3
+	// example names — pin the label text, not just the node count.
+	var recordNode *Node
+	for i := range v.Nodes {
+		if v.Nodes[i].Kind == "record" {
+			recordNode = &v.Nodes[i]
+		}
+	}
+	if recordNode == nil {
+		t.Fatal("no record node drawn")
+	}
+	if recordNode.Title != "21 records" {
+		t.Errorf("Title = %q, want %q", recordNode.Title, "21 records")
+	}
+	wantSub := "app00.carloku.com, app01.carloku.com, app02.carloku.com, +18"
+	if recordNode.Subtitle != wantSub {
+		t.Errorf("Subtitle = %q, want %q (3 sorted example names + the remainder)", recordNode.Subtitle, wantSub)
+	}
+
 	var dnsRows int
 	for _, g := range v.Groups {
 		if g.Title == "DNS" {
