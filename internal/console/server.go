@@ -611,6 +611,11 @@ type Server struct {
 	// ONLY: it never substitutes for the TopicArn or SigningCertURL checks,
 	// which every caller — production and test alike — runs for real.
 	snsVerify func(snsEnvelope) error
+	// snsCerts caches a verified signing certificate's RSA public key by URL
+	// (sesevents.go) — otherwise every request bearing the deployment's
+	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
+	// and full chain verification. Zero value is ready to use.
+	snsCerts snsCertCache
 }
 
 // normalizeDelegationZone lowercases, trims, and shape-validates raw (from

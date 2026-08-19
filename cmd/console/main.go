@@ -61,6 +61,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
@@ -273,7 +274,27 @@ func serve() {
 	go srv.StartEconomicsPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	log.Printf("console: %s listening on %s", origin, addr)
-	log.Fatal(http.ListenAndServe(addr, srv))
+	// ReadHeaderTimeout guards against Slowloris-style slow-header connection
+	// exhaustion — same value and reasoning as internal/edge's public
+	// listeners (edge.go). This console holds no long-lived proxied
+	// connections (no WebSockets), unlike the edge, so unlike the edge it
+	// also sets ReadTimeout: a body-size cap (sesEventMaxBody,
+	// apiShipMaxBytes, …) bounds BYTES, not TIME, and a connection trickling
+	// one byte at a time never trips it. Task 15 added the console's first
+	// unauthenticated body-reading route (sesevents.go) — the SES ingest
+	// endpoint has no login to slow an attacker down before they reach it —
+	// which is what makes a slow-body hold worth closing off here rather
+	// than leaving it as a theoretical gap. 5 minutes is generous enough for
+	// the largest `carlos ship` upload (apiShipMaxBytes, 256 MiB) over a
+	// genuinely slow connection, while still bounding a connection that
+	// would otherwise sit open forever.
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+	}
+	log.Fatal(httpSrv.ListenAndServe())
 }
 
 func openConsoleDB() *console.Store {
