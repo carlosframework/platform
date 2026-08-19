@@ -1,0 +1,85 @@
+// The inline IAM policy every sending principal carries (spec §4).
+//
+// This file, not the SES tenant, is what stops account A sending as account
+// B. The tenant layer isolates REPUTATION; this isolates AUTHORITY, and only
+// one of those is a security boundary.
+package mail
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// PolicyName is the single inline policy per user. One name, one document —
+// PutUserPolicy overwrites wholesale, so there is nothing to merge and no
+// version to reconcile. That is what lets a domain change rewrite the policy
+// without rotating the credential.
+const PolicyName = "carlos-mail"
+
+// UserPath keeps every sending principal in one IAM path, so an operator can
+// list the estate this package owns and nothing else.
+const UserPath = "/carlos-mail/"
+
+// UserName is the principal that owns an app's DELIVERED credentials.
+func UserName(acct, app string) string { return "carlos-mail-" + acct + "-" + app }
+
+// StandaloneUserName is the principal for one displayed credential.
+//
+// It is a SEPARATE user, and that is forced by IAM's ceiling of two access
+// keys per user: the delivered key plus PrevKeyID during a rotation overlap
+// already spend both. A standalone key on the shared user would work until
+// the first rotation and then make rotation impossible.
+func StandaloneUserName(acct, app, name string) string {
+	return "carlos-mail-" + acct + "-" + app + "-s-" + name
+}
+
+// SendPolicyJSON renders the policy for a set of verified identity ARNs and
+// the domains they cover.
+//
+// Both rails are mandatory and the function refuses to render without both.
+// An empty grant returns an error rather than a permissive document: the
+// failure worth having is "this app cannot send", never "this app can send
+// as anything in the estate".
+func SendPolicyJSON(identityARNs, domains []string) (string, error) {
+	if len(identityARNs) == 0 {
+		return "", fmt.Errorf("mail: refusing to render a send policy with no identity ARNs")
+	}
+	if len(domains) == 0 {
+		return "", fmt.Errorf("mail: refusing to render a send policy with no domains")
+	}
+	froms := make([]string, 0, len(domains))
+	for _, d := range domains {
+		// Re-validated HERE even though callers validate: this string
+		// becomes a match pattern, and an unchecked one ("*") would match
+		// every address on earth.
+		if !ValidDomain(d) {
+			return "", fmt.Errorf("mail: invalid domain %q in send policy", d)
+		}
+		froms = append(froms, "*@"+d)
+	}
+	for _, arn := range identityARNs {
+		if !strings.HasPrefix(arn, "arn:") {
+			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
+		}
+	}
+	doc := map[string]any{
+		"Version": "2012-10-17",
+		"Statement": []map[string]any{{
+			"Effect": "Allow",
+			// SMTP submission authorises against ses:SendRawEmail. The v2
+			// API's ses:SendEmail is deliberately NOT granted — the
+			// delivered contract is SMTP-only, and the API is not part of it.
+			"Action":   []string{"ses:SendRawEmail"},
+			"Resource": identityARNs,
+			"Condition": map[string]any{
+				"StringLike": map[string]any{"ses:FromAddress": froms},
+			},
+		}},
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
