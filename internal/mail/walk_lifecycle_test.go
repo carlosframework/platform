@@ -1,9 +1,12 @@
 package mail
 
 import (
+	"context"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // Rotation leaves the OLD key ACTIVE. Adoption swaps a symlink; it does not
@@ -36,6 +39,34 @@ func TestRotateKeepsTheOldKeyLive(t *testing.T) {
 	}
 }
 
+// C1: Rotate must not silently lift a standing pause at IAM. MintKey always
+// returns an ACTIVE key regardless of the record's own Active flag; without
+// the enforcement point, a paused app's record keeps saying paused (and the
+// console and audit log keep agreeing) while the freshly minted key is
+// live — an ordinary member `carlos email rotate` would defeat an abuse
+// pause.
+func TestRotateDoesNotLiftAPauseAtIAM(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+		t.Fatalf("SetPaused(true): %v", err)
+	}
+
+	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if rec.Provisioned.Active {
+		t.Fatal("rotate flipped the record back to active")
+	}
+	user := UserName("bag", "seapointish")
+	if p.Users[user].Keys[rec.Provisioned.KeyID].Active {
+		t.Fatal("rotate minted a LIVE key for a paused app — the pause was silently lifted at IAM")
+	}
+}
+
 // Finish is the only walk that destroys a credential an app might still be
 // using, so it is explicit and separate.
 func TestRotateFinishClosesTheWindow(t *testing.T) {
@@ -53,6 +84,38 @@ func TestRotateFinishClosesTheWindow(t *testing.T) {
 	}
 	if _, ok := p.Users[UserName("bag", "seapointish")].Keys[old]; ok {
 		t.Fatal("the old key survived the finish")
+	}
+}
+
+// I1: Enable's repair re-walk has the identical defect as Rotate. Task 12
+// made Enable carry Active forward in the RECORD; that alone is half the
+// feature — a repair re-walk still reaps the paused key and mints a fresh
+// one, and MintKey always hands back a live key.
+func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+		t.Fatalf("SetPaused(true): %v", err)
+	}
+	// Clear a delivered var so the idempotence short-circuit cannot fire —
+	// this forces Enable to actually re-walk (reap + re-mint) rather than
+	// return early.
+	if _, err := appconfig.Unset(ctx, s, "bag", "seapointish", []string{"SEAPOINTISH_SMTP_HOST"}); err != nil {
+		t.Fatalf("Unset: %v", err)
+	}
+
+	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("repair Enable: %v", err)
+	}
+	if rec.Provisioned.Active {
+		t.Fatal("repair re-walk flipped the record back to active")
+	}
+	user := UserName("bag", "seapointish")
+	if p.Users[user].Keys[rec.Provisioned.KeyID].Active {
+		t.Fatal("repair re-walk minted a LIVE key for a paused app — the pause was silently lifted at IAM")
 	}
 }
 
@@ -119,6 +182,48 @@ func TestPauseTogglesBothKeysDuringARotationOverlap(t *testing.T) {
 	}
 }
 
+// I2: SetPaused must reach standalone principals too. Each is its own IAM
+// user, so there is no two-key ceiling interaction to worry about; skipping
+// them leaves a tenant paused for abuse still sending through, say, a
+// laptop credential on the very domain the pause was meant to protect.
+func TestPauseReachesStandaloneCredentials(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
+		"laptop", "paul@rslw.com", now); err != nil {
+		t.Fatalf("CreateStandalone: %v", err)
+	}
+	standaloneUser := StandaloneUserName("bag", "seapointish", "laptop")
+
+	rec, _, err := Get(ctx, s, "bag", "seapointish")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var keyID string
+	for _, sa := range rec.Standalone {
+		if sa.Name == "laptop" {
+			keyID = sa.KeyID
+		}
+	}
+	if keyID == "" {
+		t.Fatal("fixture broken: standalone entry missing from record")
+	}
+
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+		t.Fatalf("SetPaused(true): %v", err)
+	}
+	if p.Users[standaloneUser].Keys[keyID].Active {
+		t.Fatal("pause did not reach the standalone credential — it can still send")
+	}
+
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, now); err != nil {
+		t.Fatalf("SetPaused(false): %v", err)
+	}
+	if !p.Users[standaloneUser].Keys[keyID].Active {
+		t.Fatal("resume did not reach the standalone credential")
+	}
+}
+
 // A standalone credential lives on its OWN IAM user, because the delivered
 // user's two key slots are spent on the delivered key and the rotation
 // overlap. Sharing would work until the first rotation and then break it.
@@ -179,7 +284,19 @@ func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 		t.Fatalf("sibling EnsureDomain: %v", err)
 	}
 
-	if err := Teardown(ctx, s, p, memWriterForTest(), testDeployment(), "bag", "seapointish"); err != nil {
+	// M3: thread a real, inspectable writer through (rather than a fresh
+	// throwaway one) so a wrongly-triggered record deletion would actually
+	// be visible to this test.
+	w := dnsrec.NewMemWriter()
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-publish into the inspectable writer: %v", err)
+	}
+	if len(w.Records) == 0 {
+		t.Fatal("fixture broken: no records published to inspect")
+	}
+
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "seapointish"); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
 	if _, ok := p.Identities[identityKey("eu-west-1", "seapointish.bag.oncarlos.com")]; !ok {
@@ -189,15 +306,105 @@ func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 	if len(dom.Apps) != 1 || dom.Apps[0] != "marketing" {
 		t.Fatalf("apps = %v, want [marketing]", dom.Apps)
 	}
+	if len(w.Records) == 0 {
+		t.Fatal("teardown deleted DNS records for a domain a sibling app still references")
+	}
 }
 
-// Teardown removes the identity and the app's record once it is the LAST
+// I4: the destroy branch's decision must be made on a FRESH read, not the
+// snapshot ListDomains took at the top of Teardown. A sibling that joins
+// this domain between that snapshot and the decision must not have its
+// identity, DKIM tokens, and (for a custom domain) hand-published DNS
+// destroyed out from under it.
+func TestTeardownDestroyDecisionSeesASiblingThatJoinsBetweenListAndDecision(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+
+	domain := "seapointish.bag.oncarlos.com"
+	rs := &raceGetStore{
+		Store:   s,
+		key:     DomainKey("bag", domain),
+		trigger: 2, // 1st Get is ListDomains' own unmarshal pass; 2nd is Teardown's decision re-read.
+		inject: func() error {
+			cur, etag, err := GetDomain(ctx, s, "bag", domain)
+			if err != nil {
+				return err
+			}
+			cur.AddApp("marketing")
+			_, err = PutDomain(ctx, s, "bag", cur, etag)
+			return err
+		},
+	}
+
+	if err := Teardown(ctx, rs, p, memWriterForTest(), testDeployment(), "bag", "seapointish"); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if _, ok := p.Identities[identityKey("eu-west-1", domain)]; !ok {
+		t.Fatal("teardown destroyed an identity a sibling that joined mid-teardown still references")
+	}
+	dom, _, err := GetDomain(ctx, s, "bag", domain)
+	if err != nil {
+		t.Fatalf("GetDomain: %v", err)
+	}
+	if dom == nil {
+		t.Fatal("teardown deleted the domain record even though a sibling joined mid-teardown")
+	}
+	if len(dom.Apps) != 1 || dom.Apps[0] != "marketing" {
+		t.Fatalf("apps = %v, want [marketing]", dom.Apps)
+	}
+}
+
+// raceGetStore wraps a release.Store and, on the Nth Get call for one
+// specific key, runs inject() immediately before that call returns. It
+// models a write landing between an earlier snapshot read (ListDomains' own
+// pass) and a later re-read (Teardown's decision), inside one synchronous
+// call, without real concurrency.
+type raceGetStore struct {
+	release.Store
+	key     string
+	trigger int
+	calls   int
+	inject  func() error
+}
+
+func (r *raceGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == r.key {
+		r.calls++
+		if r.calls == r.trigger && r.inject != nil {
+			if err := r.inject(); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	return r.Store.Get(ctx, key)
+}
+
+// Teardown removes the identity, every principal (delivered AND standalone —
+// I3), and every DNS record it published (M3), once it is the LAST
 // referrer.
 func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
 	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
+		"laptop", "paul@rslw.com", now); err != nil {
+		t.Fatalf("CreateStandalone: %v", err)
+	}
+	standaloneUser := StandaloneUserName("bag", "seapointish", "laptop")
+	if _, ok := p.Users[standaloneUser]; !ok {
+		t.Fatal("fixture broken: standalone user was not created")
+	}
 
-	if err := Teardown(ctx, s, p, memWriterForTest(), testDeployment(), "bag", "seapointish"); err != nil {
+	// M3: thread a real, inspectable writer through.
+	w := dnsrec.NewMemWriter()
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-publish into the inspectable writer: %v", err)
+	}
+	if len(w.Records) == 0 {
+		t.Fatal("fixture broken: no records published to inspect")
+	}
+
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "seapointish"); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
 	if _, ok := p.Identities[identityKey("eu-west-1", "seapointish.bag.oncarlos.com")]; ok {
@@ -205,6 +412,12 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	}
 	if _, ok := p.Users[UserName("bag", "seapointish")]; ok {
 		t.Fatal("teardown left the delivered IAM user behind")
+	}
+	if _, ok := p.Users[standaloneUser]; ok {
+		t.Fatal("teardown left the standalone IAM user behind")
+	}
+	if len(w.Records) != 0 {
+		t.Fatalf("teardown left DNS records behind: %v", w.Records)
 	}
 	rec, _, err := Get(ctx, s, "bag", "seapointish")
 	if err != nil {

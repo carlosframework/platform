@@ -387,6 +387,17 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 		}
 	}
 
+	// Active is carried forward, not reset. A re-walk that repairs missing
+	// delivery for a paused app is legitimate; silently un-pausing it is
+	// not — Active only ever moves from false to true through the pause
+	// verb itself (Task 13), never as a side effect of this walk running.
+	// A first-time enable (no prior Provisioned block) starts active.
+	active, prev := true, ""
+	if rec.Provisioned != nil {
+		prev = rec.Provisioned.PrevKeyID
+		active = rec.Provisioned.Active
+	}
+
 	user := UserName(acct, app)
 	arn, err := p.EnsureUser(ctx, user, UserPath, arns, names)
 	if err != nil {
@@ -398,8 +409,8 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	// record names either; only list-and-delete finds them. A pending-finish
 	// key from an unfinished rotation is kept for its explicit finish.
 	var keep []string
-	if rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "" {
-		keep = append(keep, rec.Provisioned.PrevKeyID)
+	if prev != "" {
+		keep = append(keep, prev)
 	}
 	if err := p.ReapKeys(ctx, user, keep); err != nil {
 		return nil, fmt.Errorf("mail: reap keys for %s: %w", user, err)
@@ -408,22 +419,18 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	if err != nil {
 		return nil, fmt.Errorf("mail: mint key for %s: %w", user, err)
 	}
+	// I1: same defect as C1, reached through the repair path — a re-walk
+	// that repairs missing delivery for a PAUSED app must not silently
+	// lift the pause at IAM just because it reaps and re-mints.
+	if err := enforceKeyActive(ctx, p, user, keyID, active); err != nil {
+		return nil, err
+	}
 
 	if err := writeSMTPEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
 		d.Region, keyID, secret, rec.Declared.From); err != nil {
 		return nil, err
 	}
 
-	// Active is carried forward, not reset. A re-walk that repairs missing
-	// delivery for a paused app is legitimate; silently un-pausing it is
-	// not — Active only ever moves from false to true through the pause
-	// verb itself (Task 13), never as a side effect of this walk running.
-	// A first-time enable (no prior Provisioned block) starts active.
-	active, prev := true, ""
-	if rec.Provisioned != nil {
-		prev = rec.Provisioned.PrevKeyID
-		active = rec.Provisioned.Active
-	}
 	rec.Provisioned = &Provisioned{
 		IAMUser: user, UserARN: arn, KeyID: keyID, PrevKeyID: prev, Active: active, At: now,
 	}
@@ -528,6 +535,24 @@ type StandaloneCreds struct {
 	Host, Port, Username, Password, From string
 }
 
+// enforceKeyActive sets a freshly minted key's IAM active state to match the
+// record's OWN Active flag. It is the single enforcement point every
+// mint-and-deliver path (Enable, Rotate) must call.
+//
+// MintKey always returns an ACTIVE key. Skipping this after a mint silently
+// lifts a standing pause at IAM even though the record keeps saying paused —
+// the console keeps showing paused, the audit log keeps showing the pause,
+// and the app is sending again. The call is UNCONDITIONAL, not gated behind
+// `if !active`: unconditional self-corrects in both directions (an active
+// record's freshly minted key is confirmed active, not just left alone) and
+// cannot drift out of sync with the record.
+func enforceKeyActive(ctx context.Context, p Provisioner, user, keyID string, active bool) error {
+	if err := p.SetKeyActive(ctx, user, keyID, active); err != nil {
+		return fmt.Errorf("mail: set key active for %s/%s: %w", user, keyID, err)
+	}
+	return nil
+}
+
 // Rotate mints a fresh key, delivers it, and leaves the OLD key ACTIVE.
 //
 // The overlap is the whole point. Adoption swaps a symlink; it does not
@@ -569,6 +594,12 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	if err != nil {
 		return nil, fmt.Errorf("mail: mint key for %s: %w", user, err)
 	}
+	// C1: a rotate against a PAUSED app must not silently lift the pause at
+	// IAM. MintKey returns an active key regardless; this brings it back in
+	// line with what the record already says.
+	if err := enforceKeyActive(ctx, p, user, keyID, rec.Provisioned.Active); err != nil {
+		return nil, err
+	}
 	if err := writeSMTPEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
 		d.Region, keyID, secret, rec.Declared.From); err != nil {
 		return nil, err
@@ -606,15 +637,20 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 	return rec, nil
 }
 
-// SetPaused stops or resumes sending.
+// SetPaused stops or resumes sending — every principal this app owns, not
+// just the delivered one.
 //
 // It toggles the KEY, never the policy. A policy rewrite would have to be
 // undone correctly to resume, and a half-failed rewrite leaves a grant that
 // is neither the old one nor the new one. Deactivating a key is atomic at
 // IAM and trivially reversible.
 //
-// BOTH keys are toggled: an app mid-rotation still holds the previous
-// credential, and pausing only the current one would leave it sending.
+// BOTH of the delivered user's keys are toggled: an app mid-rotation still
+// holds the previous credential, and pausing only the current one would
+// leave it sending. Every standalone credential (I2) is toggled too — each
+// is its OWN IAM user, so there is no two-key ceiling interaction, and
+// skipping them would leave a tenant paused for abuse still sending from the
+// same verified domain through, say, a laptop credential.
 func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app string, paused bool, now time.Time) (*Record, error) {
 
@@ -631,6 +667,11 @@ func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 			continue
 		}
 		if err := p.SetKeyActive(ctx, user, id, !paused); err != nil {
+			return nil, err
+		}
+	}
+	for _, sa := range rec.Standalone {
+		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, !paused); err != nil {
 			return nil, err
 		}
 	}
@@ -749,10 +790,19 @@ func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct,
 // referencing it goes. Getting that backwards revokes a sibling app's
 // verified domain — silently, and with the customer's own DNS still
 // pointing at an identity that no longer exists.
+//
+// NOT SELF-HEALING across a crash (I5): a crash between the DeleteUser calls
+// below and the domain loop leaves a zombie — the IAM user is gone, the
+// record still says Provisioned, and EnvDelivered is satisfied (there is
+// nothing left to compare against), so Enable will short-circuit rather than
+// recreate the user, and Rotate will fail at MintKey because there is no
+// user to mint against. Nothing re-runs Teardown automatically on a
+// half-failure; the caller must retry it to completion. A reconciler that
+// notices and repairs a half-torn-down app is out of scope here.
 func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app string) error {
 
-	rec, etag, err := Get(ctx, s, acct, app)
+	rec, _, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return err
 	}
@@ -774,22 +824,31 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		return err
 	}
 	for _, dom := range domains {
-		if !dom.RemoveApp(app) {
-			continue
+		// The re-read happens ONCE, before any branch, and every decision
+		// below is made on the fresh copy (cur), never on the stale one
+		// (dom) ListDomains returned. Two things depend on that:
+		//
+		//   - F6: an empty etag is CREATE-ONLY, and every one of these
+		//     records already exists, so a CAS position has to come from a
+		//     fresh read.
+		//   - I4: without a fresh read, the DESTROY branch below had no CAS
+		//     and no re-check at all — s.Delete was unconditional. A sibling
+		//     app joining this domain between the ListDomains call and this
+		//     decision would have its identity, DKIM tokens and (for a
+		//     custom domain) hand-published DNS destroyed out from under it.
+		//     Deciding on cur.Apps closes that window: a join that lands
+		//     before this read is seen and the domain survives instead.
+		cur, curEtag, err := GetDomain(ctx, s, acct, dom.Domain)
+		if err != nil {
+			return err
 		}
-		if len(dom.Apps) > 0 {
-			// ListDomains does not carry etags (nothing else needs them), so
-			// the record is re-read here to get a CAS position that is not
-			// "" — an empty etag is CREATE-ONLY, and every one of these
-			// records already exists (controller ruling F6).
-			cur, curEtag, err := GetDomain(ctx, s, acct, dom.Domain)
-			if err != nil {
-				return err
-			}
-			if cur == nil {
-				continue // gone since the list; nothing to write
-			}
-			cur.RemoveApp(app)
+		if cur == nil {
+			continue // gone since the list; nothing to do
+		}
+		if !cur.RemoveApp(app) {
+			continue // this app was never a referrer, or already removed
+		}
+		if len(cur.Apps) > 0 {
 			if _, err := PutDomain(ctx, s, acct, cur, curEtag); err != nil {
 				return err
 			}
@@ -798,25 +857,24 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		// Last referrer: remove the identity and, for a platform domain,
 		// the records CARLOS published. A custom domain's records are the
 		// customer's to remove.
-		for region, st := range dom.Regions {
-			if dom.Kind == KindPlatform {
-				for _, r := range RecordSet(dom.Domain, region, st.DKIMTokens, d.DMARCRua) {
+		for region, st := range cur.Regions {
+			if cur.Kind == KindPlatform {
+				for _, r := range RecordSet(cur.Domain, region, st.DKIMTokens, d.DMARCRua) {
 					if err := w.DeleteRecord(ctx, r); err != nil {
 						return err
 					}
 				}
 			}
-			if err := p.DeleteIdentity(ctx, region, dom.Domain); err != nil {
+			if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
 				return err
 			}
 		}
-		if err := s.Delete(ctx, DomainKey(acct, dom.Domain)); err != nil {
+		if err := s.Delete(ctx, DomainKey(acct, cur.Domain)); err != nil {
 			return err
 		}
 	}
 
 	if rec != nil {
-		_ = etag
 		if err := s.Delete(ctx, Key(acct, app)); err != nil {
 			return err
 		}
