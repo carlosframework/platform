@@ -1,0 +1,20 @@
+#!/bin/sh
+# The build gate from CLAUDE.md — "go build ./..., go vet ./..., go test
+# ./... -count=1 — all clean, every package, before any commit lands" —
+# as amadan CI runs it.
+#
+# A SECOND home for that gate, not a replacement.
+# .github/workflows/ci.yml stays the required check and stays the
+# definition of green; where the two disagree, the workflow is the one
+# that gates a merge and the difference is a bug in this file.
+#
+# -count=1 is the same rule for the same reason it is there: never
+# satisfy the gate from a cached pass. The 30m timeout is above Go's
+# 10m default because the root package's e2e tests compile the carlos
+# binary many times over — copied from the workflow rather than
+# re-derived, so a change there is a change in one place.
+set -eu
+
+go build ./...
+go vet ./...
+go test ./... -count=1 -timeout 30m
