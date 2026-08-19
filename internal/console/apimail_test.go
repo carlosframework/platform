@@ -437,23 +437,52 @@ func TestAPIEmailDomainEnsureReturnsPendingForACustomDomain(t *testing.T) {
 	}
 }
 
-// TestAPIEmailDomainEnsureWithNilDNSWriterDegradesToCustom proves
-// mailDeploymentFor's adaptation: a deployment with no DNSWriter must not
-// panic on a platform-suffixed domain — it has to hand back pending records
-// instead, exactly Config.DNSWriter's own documented contract.
-func TestAPIEmailDomainEnsureWithNilDNSWriterDegradesToCustom(t *testing.T) {
+// TestAPIEmailDomainEnsureWithNilDNSWriterDegradesPublishingOnly proves
+// mailDeploymentFor's corrected adaptation (I4, review round 2): a
+// deployment with no DNSWriter must not panic on a platform-suffixed
+// domain, and it must hand back pending records for the member to publish
+// by hand — Config.DNSWriter's own documented contract — but Kind must stay
+// "platform", NOT get silently relabeled "custom". The first cut of this
+// fix cleared PlatformSuffix to sidestep the nil writer, which also turned
+// off C1's ownership check for this whole deployment shape (with no suffix,
+// DomainKindFor can only ever answer custom, so platformNameOwnedBy never
+// runs at all). Kind staying "platform" is what proves the ownership check
+// ran — see TestAPIEmailDomainEnsureRefusesAPlatformNameWithNoConfiguredWriter
+// for the direct security assertion.
+func TestAPIEmailDomainEnsureWithNilDNSWriterDegradesPublishingOnly(t *testing.T) {
 	fx, _, _, token := emailArmed(t, "code-email-domain-nowriter")
 	fx.srv.cfg.DNSWriter = nil
-	app, domain := "titogo", "titogo.bab.oncarlos.com" // under the platform suffix
+	app, domain := "titogo", "titogo.bab.oncarlos.com" // under the platform suffix, owned by fx.sqid ("bab")
 	declareEmail(t, fx, token, app, "hello@"+domain)
 
 	out := ensureEmailDomain(t, fx, token, app, domain)
 	dom := block(t, out, "domain")
-	if dom["kind"] != mail.KindCustom {
-		t.Fatalf("kind = %v, want custom (no DNSWriter degrades a platform domain to custom)", dom["kind"])
+	if dom["kind"] != mail.KindPlatform {
+		t.Fatalf("kind = %v, want platform — no DNSWriter must degrade PUBLISHING only, never the domain's kind", dom["kind"])
 	}
 	if pending := pendingList(t, out); len(pending) == 0 {
 		t.Fatal("pending is empty — a platform domain with no DNSWriter must still hand back records")
+	}
+}
+
+// TestAPIEmailDomainEnsureRefusesAPlatformNameWithNoConfiguredWriter (I4,
+// review round 2): the ownership check must run even in a deployment with
+// no DNSWriter configured. Before this fix, mailDeploymentFor cleared
+// PlatformSuffix whenever DNSWriter was nil, which silently disabled
+// platformNameOwnedBy for the whole deployment — any account could take
+// the global claim on any OTHER account's platform name in that shape,
+// locking the real owner out of their own name (denial-of-name; no DKIM
+// gets published, so not a send capability, but still a 409 against the
+// rightful owner).
+func TestAPIEmailDomainEnsureRefusesAPlatformNameWithNoConfiguredWriter(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-nowriter-ownership")
+	fx.srv.cfg.DNSWriter = nil
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@x.aaa.oncarlos.com")
+
+	status, out := postJSON(t, emailURL(fx, app)+"/domains", map[string]any{"domain": "x.aaa.oncarlos.com"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("ensure a platform name for a DIFFERENT account (aaa), fx account is bab = %d, want 400: %v", status, out)
 	}
 }
 

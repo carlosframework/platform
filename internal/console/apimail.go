@@ -288,27 +288,31 @@ func (s *Server) mailAppDomains(ctx context.Context, acct *Account, app string) 
 }
 
 // mailDeploymentFor adapts s.cfg.MailDeployment and s.cfg.DNSWriter for one
-// EnsureDomain call.
+// EnsureDomain (or Teardown) call.
 //
 // Config.DNSWriter's own doc comment promises: "nil means platform domains
 // behave like custom ones: records are emitted for the member instead of
-// published." mail.EnsureDomain itself has no such nil handling — it calls
-// w.EnsureRecord unconditionally for a platform-kind domain, which would
-// panic on a nil Writer — because DomainKindFor decides platform-vs-custom
-// purely from d.PlatformSuffix. Clearing PlatformSuffix here is what makes
-// the documented behaviour true: with no suffix, DomainKindFor can only ever
-// answer KindCustom, so the placeholder Writer below is provably never
-// called. This is this task's first caller of DNSWriter; the adaptation
-// belongs here, not in mail.EnsureDomain, which has no opinion on what "no
-// writer" should degrade to.
+// published." The FIRST cut of this adaptation (this task, before review)
+// read that promise too broadly and cleared d.PlatformSuffix whenever
+// DNSWriter was nil — which also, silently, turned off C1's platform-name
+// ownership check (mail.platformNameOwnedBy only ever runs when
+// DomainKindFor answers KindPlatform, and DomainKindFor can only answer
+// that when PlatformSuffix is set). In a deployment with no DNSWriter
+// configured, ANY account could then take the global claim on ANY other
+// account's platform name — no DKIM gets published so it is denial-of-name
+// rather than a send capability, but the victim still gets 409'd off their
+// own name (I4, review round 2).
+//
+// The fix keeps the two questions separate, because they ARE separate:
+// "is this domain platform-kind, and whose name is it" (decided from the
+// CONFIGURED suffix, unconditionally) versus "do we have somewhere to
+// actually publish DNS" (decided from DNSWriter alone). d.PlatformSuffix
+// is therefore left untouched here; mail.EnsureDomain and mail.Teardown
+// gate their record-writing calls on w != nil themselves, not on Kind
+// alone, so a nil writer degrades ONLY publishing to the documented
+// pending/no-op behaviour and never touches ownership.
 func (s *Server) mailDeploymentFor() (mail.Deployment, dnsrec.Writer) {
-	d := s.cfg.MailDeployment
-	w := s.cfg.DNSWriter
-	if w == nil {
-		d.PlatformSuffix = ""
-		w = dnsrec.NewMemWriter()
-	}
-	return d, w
+	return s.cfg.MailDeployment, s.cfg.DNSWriter
 }
 
 // dnsRecordOut renders a dnsrec.Record in this API's lowercase-key style —

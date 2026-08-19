@@ -168,7 +168,7 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	if DomainKindFor(d, domain) == KindPlatform && !platformNameOwnedBy(d, domain, acct) {
 		return nil, nil, fmt.Errorf("mail: %q is not %s's platform name: %w", domain, acct, ErrNotOwnPlatformName)
 	}
-	if err := claimDomain(ctx, s, domain, acct, now); err != nil {
+	if err := claimDomain(ctx, s, domain, acct, app, now); err != nil {
 		// Wrapping preserves errors.Is(err, ErrDomainClaimed) for callers
 		// (the console door translates it into its own neutral refusal) —
 		// %w keeps the chain — and the added context is just the domain
@@ -215,7 +215,18 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 
 	records := RecordSet(domain, d.Region, ident.DKIMTokens, d.DMARCRua)
 	var pending []dnsrec.Record
-	if rec.Kind == KindPlatform {
+	// GATED ON w != nil, not on rec.Kind alone (C1/item-4, review
+	// follow-up round 2). Kind still answers truthfully from the
+	// CONFIGURED suffix — that is what platformNameOwnedBy's ownership
+	// check depends on above, and that check must run whether or not a
+	// publisher is wired up, or a deployment with no DNSWriter silently
+	// stops enforcing ownership on its own platform names (the exact bug
+	// this round closed: ownership and publishing are two different
+	// questions, and only publishing has any business asking about w).
+	// nil w degrades a platform-kind domain to pending exactly like a
+	// custom one — never a call on a nil interface, and never a "publish"
+	// into some throwaway writer nobody durable ever reads.
+	if rec.Kind == KindPlatform && w != nil {
 		for _, r := range records {
 			if err := w.EnsureRecord(ctx, r); err != nil {
 				// Deliberately BEFORE the record is written: a failed
@@ -964,7 +975,14 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		// the records CARLOS published. A custom domain's records are the
 		// customer's to remove.
 		for region, st := range cur.Regions {
-			if cur.Kind == KindPlatform {
+			// Same w != nil guard as EnsureDomain's publish branch, for
+			// the identical reason: a caller with no DNSWriter configured
+			// must not panic on a nil interface here either, even though
+			// nothing in this codebase wires Teardown to such a caller
+			// yet — the guard costs nothing and keeps the two record-
+			// writing sites in this file from drifting onto different
+			// nil-safety assumptions.
+			if cur.Kind == KindPlatform && w != nil {
 				for _, r := range RecordSet(cur.Domain, region, st.DKIMTokens, d.DMARCRua) {
 					if err := w.DeleteRecord(ctx, r); err != nil {
 						return err
@@ -1013,27 +1031,52 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 	// by ListDomains(acct) above (there is no record), so the loop just
 	// run never sees it, and without this pass it would never be
 	// reachable by any release verb at all: the member's only recourse is
-	// Teardown, and Teardown had nothing to walk it from. Reconcile
-	// against every claim this ACCOUNT holds — not just ones this app is
-	// known to have touched, because nothing durable records which app
-	// attempted a domain that was never written, so per-app scoping is
-	// not available here — and release any with no record anywhere in the
-	// account. A claim that still has a record is left alone regardless
-	// of which app owns it.
+	// Teardown, and Teardown had nothing to walk it from.
+	//
+	// SCOPED TO THIS APP (I1 item 1, review round 2), corrected from this
+	// task's first cut, which swept every claim the ACCOUNT held with no
+	// record, regardless of which app attempted it. That is wrong: an
+	// unrelated Teardown(acct, someOtherApp) would sweep up a DIFFERENT
+	// app's claim that is not abandoned at all — just waiting on an
+	// ordinary retry. The window where this matters is NOT a concurrency
+	// race (microseconds between goroutines); it is however long the
+	// member takes to retry — a quota bump or a support ticket, hours, not
+	// microseconds — and nothing durable told the sweep "abandoned" from
+	// "about to be retried" apart from which app the claim belongs to.
+	// DomainClaim.App now carries that attribution (set once, at claimDomain's
+	// first write, never rewritten by a later idempotent re-claim), so the
+	// sweep only ever releases a claim THIS app created.
 	claims, err := ListDomainClaims(ctx, s)
 	if err != nil {
 		return err
 	}
 	for _, c := range claims {
-		if c.Account != acct {
+		if c.Account != acct || c.App != app {
 			continue
 		}
-		if rec, _, err := GetDomain(ctx, s, acct, c.Domain); err != nil {
+		dr, _, err := GetDomain(ctx, s, acct, c.Domain)
+		if err != nil {
 			return err
-		} else if rec == nil {
-			if err := releaseDomainClaim(ctx, s, c.Domain, acct); err != nil {
-				return err
-			}
+		}
+		if dr != nil {
+			continue // a record exists; the domain loop above already handles it
+		}
+		// DESTROY THE IDENTITY BEFORE RELEASING (I1 item 2, review round
+		// 2). If the crash that left this claim orphaned landed AFTER
+		// EnsureIdentity but BEFORE PutDomain, a live SES identity exists
+		// with no record naming it — and releasing the claim without
+		// deleting it hands a stranger that identity's ARN and its
+		// already-minted DKIM tokens the moment they claim the domain,
+		// with no DNS proof of their own. EnsureDomain only ever mints an
+		// identity in d.Region (SMTPHost's own doc comment: one region,
+		// fleet-wide), so that is the only region this needs to check.
+		// DeleteIdentity is idempotent — "already gone" is success — so
+		// this is free when no identity was ever actually created.
+		if err := p.DeleteIdentity(ctx, d.Region, c.Domain); err != nil {
+			return err
+		}
+		if err := releaseDomainClaim(ctx, s, c.Domain, acct); err != nil {
+			return err
 		}
 	}
 

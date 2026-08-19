@@ -434,3 +434,140 @@ func TestTeardownOrphanReconciliationLeavesRecordedClaimsAlone(t *testing.T) {
 		t.Fatalf("app2's orphaned claim survived its own teardown: %+v", claim)
 	}
 }
+
+// ---- Round 2 (review follow-up): the sweep must not over-release, and --
+// ---- must not hand a stranger a live identity -------------------------
+
+// TestTeardownOrphanSweepScopedToTheAttemptingApp (I1 item 1, round 2): an
+// UNRELATED Teardown for a different app in the SAME account must never
+// release another app's in-flight claim. The window this closes is not a
+// microsecond race between goroutines — it is however long the member
+// takes to retry after a throttle (a quota bump, a support ticket: hours),
+// and nothing but the App attribution on the claim tells the sweep
+// "abandoned" from "about to be retried".
+func TestTeardownOrphanSweepScopedToTheAttemptingApp(t *testing.T) {
+	ctx := context.Background()
+	s, w := release.NewDirStore(t.TempDir()), dnsrec.NewMemWriter()
+	p := NewMemProvisioner("shared")
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	d := testDeployment()
+
+	// app2 is ordinary and unrelated to the domain under test.
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "aaa", "app2", "app2-domain.com", now); err != nil {
+		t.Fatalf("app2 setup: %v", err)
+	}
+
+	// app3 leaves an orphan: claimed, no record — an ordinary retryable
+	// state, not an abandonment.
+	p.FailNext["EnsureIdentity"] = errors.New("SES throttled")
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "aaa", "app3", "inflight.com", now); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+
+	// An UNRELATED Teardown, for a DIFFERENT app in the SAME account, must
+	// not touch app3's in-flight claim.
+	if err := Teardown(ctx, s, p, w, d, "aaa", "app2"); err != nil {
+		t.Fatalf("teardown app2: %v", err)
+	}
+	if claim, err := getDomainClaim(ctx, s, "inflight.com"); err != nil || claim == nil {
+		t.Fatalf("app2's teardown released app3's in-flight claim: claim=%+v err=%v", claim, err)
+	}
+
+	// app3's OWN teardown (a genuine give-up) still releases it.
+	if err := Teardown(ctx, s, p, w, d, "aaa", "app3"); err != nil {
+		t.Fatalf("teardown app3: %v", err)
+	}
+	if claim, err := getDomainClaim(ctx, s, "inflight.com"); err != nil || claim != nil {
+		t.Fatalf("app3's own teardown did not release its orphan: %+v", claim)
+	}
+}
+
+// TestTeardownOrphanSweepDestroysTheIdentityBeforeReleasing (I1 item 2,
+// round 2): if the crash that orphaned a claim landed AFTER EnsureIdentity
+// minted a real SES identity but BEFORE any record was ever written, the
+// sweep must destroy that identity before releasing — otherwise a stranger
+// who claims the domain next inherits the victim's already-minted ARN and
+// DKIM tokens with no DNS proof of their own, exactly what the review
+// demonstrated (stranger inherited ARN=…identity/cust.com,
+// DKIM=[tokeu1 tokeu2 tokeu3] — the victim's own tokens).
+func TestTeardownOrphanSweepDestroysTheIdentityBeforeReleasing(t *testing.T) {
+	ctx := context.Background()
+	s, w := release.NewDirStore(t.TempDir()), dnsrec.NewMemWriter()
+	p := NewMemProvisioner("shared-aws-account")
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	d := testDeployment() // SNSTopicARN set, so EnsureConfigSet runs right after EnsureIdentity
+
+	// Crash AFTER the identity is minted but BEFORE the record is ever
+	// written: EnsureConfigSet is the walk's very next step after
+	// EnsureIdentity, so failing it here reproduces exactly that ordering.
+	p.FailNext["EnsureConfigSet"] = errors.New("SES config set throttle")
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "aaa", "victimapp", "cust.com", now); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+	victim, ok := p.Identities[identityKey(d.Region, "cust.com")]
+	if !ok {
+		t.Fatal("test setup: the identity was not actually minted before the injected failure")
+	}
+	victimTokens := append([]string(nil), victim.DKIMTokens...)
+	if rec, _, err := GetDomain(ctx, s, "aaa", "cust.com"); err != nil || rec != nil {
+		t.Fatalf("a domain record exists despite the injected failure: %+v", rec)
+	}
+
+	if err := Teardown(ctx, s, p, w, d, "aaa", "victimapp"); err != nil {
+		t.Fatalf("teardown: %v", err)
+	}
+	if _, ok := p.Identities[identityKey(d.Region, "cust.com")]; ok {
+		t.Fatal("the orphan sweep released the claim without destroying the live identity")
+	}
+
+	// A stranger claiming the released domain must get a FRESH identity —
+	// unverified, with NEW DKIM tokens — never the victim's ARN state or
+	// already-issued tokens.
+	rec, _, err := EnsureDomain(ctx, s, p, w, d, "bbb", "strangerapp", "cust.com", now)
+	if err != nil {
+		t.Fatalf("stranger should be able to claim after the sweep: %v", err)
+	}
+	got := rec.Regions[d.Region]
+	for _, tok := range got.DKIMTokens {
+		for _, old := range victimTokens {
+			if tok == old {
+				t.Fatalf("stranger inherited the victim's DKIM token %q", tok)
+			}
+		}
+	}
+	if got.Status != StatusPending {
+		t.Fatalf("stranger's identity status = %q, want pending (unverified) — a fresh identity, not the victim's verified one", got.Status)
+	}
+}
+
+// ---- C1 coverage gap (item 3, round 2): pin equality, not sub/superset --
+
+// TestPlatformNameOwnedByRequiresExactLabelEquality pins platformNameOwnedBy's
+// comparison as EQUALITY — neither a HasSuffix nor a HasPrefix substitution
+// may pass this table. Also covers the bare-apex early return with an
+// account name ("com") chosen specifically so the FALLBACK label-extraction
+// logic would otherwise (wrongly) accept it — deleting the early-return
+// guard is invisible against every OTHER case in this file, because the
+// fallback happens to compute "com" from the apex and no other test
+// account is named that.
+func TestPlatformNameOwnedByRequiresExactLabelEquality(t *testing.T) {
+	d := testDeployment() // PlatformSuffix = "oncarlos.com"
+	cases := []struct {
+		name   string
+		domain string
+		acct   string
+		want   bool
+	}{
+		{"exact label match", "x.aaa.oncarlos.com", "aaa", true},
+		{"caller is a strict prefix of the real label", "x.aaa.oncarlos.com", "aa", false},
+		{"caller is a strict superset of the real label", "x.aa.oncarlos.com", "aaa", false},
+		{"bare apex refused even for the account named after the fallback's own tail label", d.PlatformSuffix, "com", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := platformNameOwnedBy(d, c.domain, c.acct); got != c.want {
+				t.Fatalf("platformNameOwnedBy(%q, %q) = %v, want %v", c.domain, c.acct, got, c.want)
+			}
+		})
+	}
+}

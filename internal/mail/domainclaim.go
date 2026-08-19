@@ -53,9 +53,17 @@ func domainClaimKey(domain string) string { return domainClaimsPrefix + domain +
 // CLAUDE.md's operate-via-API rule treats as a product gap to close, not a
 // workaround to reach for.
 type DomainClaim struct {
-	Schema    int       `json:"schema"` // 1
-	Domain    string    `json:"domain"`
-	Account   string    `json:"account"`
+	Schema  int    `json:"schema"` // 1
+	Domain  string `json:"domain"`
+	Account string `json:"account"`
+	// App is the app that FIRST claimed the domain — attribution for the
+	// orphan-claim sweep in Teardown (I1 round 2), and nothing else. It is
+	// omitempty for wire-additivity: a claim written before this field
+	// existed has none, and a legacy orphan with an empty App simply never
+	// matches any real Teardown call (ValidApp requires a non-empty app),
+	// which is the safe direction — unsweepable rather than swept by the
+	// wrong caller.
+	App       string    `json:"app,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -102,11 +110,14 @@ func getDomainClaimETag(ctx context.Context, s release.Store, domain string) (*D
 // at domainClaimKey(domain) to Put.
 //
 // Same account re-claiming is idempotent success (a re-run of EnsureDomain
-// by its own owner must never be refused by the gate it itself holds). Any
-// other account gets ErrDomainClaimed, with no identity ever minted and no
-// domain record ever written — the refusal happens before either exists.
-func claimDomain(ctx context.Context, s release.Store, domain, acct string, now time.Time) error {
-	body, err := json.Marshal(DomainClaim{Schema: 1, Domain: domain, Account: acct, CreatedAt: now})
+// by its own owner must never be refused by the gate it itself holds), and
+// deliberately does NOT rewrite App on that no-op path — App records only
+// who FIRST claimed the domain, for the orphan sweep's attribution (I1
+// round 2), not who most recently retried it. Any other account gets
+// ErrDomainClaimed, with no identity ever minted and no domain record ever
+// written — the refusal happens before either exists.
+func claimDomain(ctx context.Context, s release.Store, domain, acct, app string, now time.Time) error {
+	body, err := json.Marshal(DomainClaim{Schema: 1, Domain: domain, Account: acct, App: app, CreatedAt: now})
 	if err != nil {
 		return err
 	}
