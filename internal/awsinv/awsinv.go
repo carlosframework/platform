@@ -80,8 +80,17 @@ func newWithFactory(f Factory, home string, regions []string, account string) *P
 	return &Provider{factory: f, home: home, regions: regions, account: account, now: time.Now}
 }
 
-// Inventory walks every region's typed mappings, then the catch-all, then
-// the global services once from the home region.
+// Inventory walks the global services first, then every region's typed
+// mappings and catch-all.
+//
+// The global-first ordering matters: the tagging catch-all "only ever
+// ADDS" (never duplicates a typed resource), and it runs once per region —
+// including the bucket's own region for an S3 bucket, and whichever region
+// happens to be home for a hosted zone or an IAM role, since those are
+// global services surfaced through a regional tagging call. If the catch-
+// all for that region ran before the global mappings had populated seen,
+// the resource would be double-counted: once under its typed kind, once
+// again as KindOther. Running S3/Route53/IAM first closes that gap.
 //
 // The error contract: an error means "this deployment cannot inventory
 // itself at all". Anything less — a throttled call, one dead region, a
@@ -99,6 +108,15 @@ func (p *Provider) Inventory(ctx context.Context) (infraview.Inventory, error) {
 	add := func(rs []infraview.Resource) {
 		for _, r := range rs {
 			seen[r.ID] = true
+			// The catch-all derives its dedup key from an ARN's trailing
+			// path component (parseARN), while a typed resource's ID is not
+			// always that bare component — a Route53 zone's ID is
+			// "/hostedzone/Z1", not "Z1". Seeding the bare trailing
+			// component too is what lets the catch-all's parsed id match a
+			// typed ID that carries a path prefix.
+			if i := strings.LastIndex(r.ID, "/"); i >= 0 {
+				seen[r.ID[i+1:]] = true
+			}
 			inv.Resources = append(inv.Resources, r)
 		}
 	}
@@ -107,6 +125,23 @@ func (p *Provider) Inventory(ctx context.Context) (infraview.Inventory, error) {
 	// factory legitimately wires up only the service under test — a nil
 	// client here means "not exercised", not "denied", so it is skipped
 	// rather than dereferenced.
+	global := p.factory(p.home)
+	if global.S3 != nil {
+		rs, partial := s3Resources(ctx, global.S3)
+		add(rs)
+		note(partial)
+	}
+	if global.Route53 != nil {
+		rs, partial := route53Resources(ctx, global.Route53)
+		add(rs)
+		note(partial)
+	}
+	if global.IAM != nil {
+		rs, partial := iamResources(ctx, global.IAM)
+		add(rs)
+		note(partial)
+	}
+
 	for _, region := range p.regions {
 		c := p.factory(region)
 		if c.EC2 != nil {
@@ -129,23 +164,6 @@ func (p *Provider) Inventory(ctx context.Context) (infraview.Inventory, error) {
 			add(rs)
 			note(partial)
 		}
-	}
-
-	global := p.factory(p.home)
-	if global.S3 != nil {
-		rs, partial := s3Resources(ctx, global.S3)
-		add(rs)
-		note(partial)
-	}
-	if global.Route53 != nil {
-		rs, partial := route53Resources(ctx, global.Route53)
-		add(rs)
-		note(partial)
-	}
-	if global.IAM != nil {
-		rs, partial := iamResources(ctx, global.IAM)
-		add(rs)
-		note(partial)
 	}
 
 	for _, line := range inv.Partial {

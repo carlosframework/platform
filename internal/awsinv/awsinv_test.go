@@ -8,8 +8,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	rgtypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
+	"github.com/aws/aws-sdk-go-v2/service/route53"
+	r53types "github.com/aws/aws-sdk-go-v2/service/route53/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/carlosframework/platform/internal/infraview"
 )
 
@@ -24,7 +30,13 @@ func (f *fakeTagging) GetResources(context.Context, *resourcegroupstaggingapi.Ge
 
 // A resource the typed mappings already produced must NOT appear twice
 // because the catch-all also saw it; anything the catch-all alone knows
-// about must appear as "other" rather than vanishing.
+// about must appear as "other" rather than vanishing. This covers all
+// three global services (S3, Route53, IAM) as well as EC2, because the
+// tagging catch-all runs once per region and a global service's resources
+// surface through whichever region happens to be home for it — a bucket
+// in its own region, a hosted zone or an IAM role through us-east-1 — so a
+// test that wires only EC2 would never exercise the global/regional
+// ordering the catch-all's dedup depends on.
 func TestCatchAllDedupesAgainstTypedResources(t *testing.T) {
 	factory := func(region string) Clients {
 		return Clients{
@@ -33,10 +45,29 @@ func TestCatchAllDedupesAgainstTypedResources(t *testing.T) {
 					InstanceId: aws.String("i-123"),
 				}}}},
 			}},
+			S3: &fakeS3{
+				buckets: &s3.ListBucketsOutput{Buckets: []s3types.Bucket{{Name: aws.String("carlos-data-ie")}}},
+			},
+			Route53: &fakeRoute53{
+				zones: &route53.ListHostedZonesOutput{HostedZones: []r53types.HostedZone{
+					{Id: aws.String("/hostedzone/Z1"), Name: aws.String("carlosframework.com.")},
+				}},
+				recs: &route53.ListResourceRecordSetsOutput{},
+			},
+			IAM: &fakeIAM{
+				roles: &iam.ListRolesOutput{Roles: []iamtypes.Role{
+					{RoleName: aws.String("region-host"), Arn: aws.String("arn:aws:iam::1234:role/region-host")},
+				}},
+				users:    &iam.ListUsersOutput{},
+				attached: &iam.ListAttachedRolePoliciesOutput{},
+			},
 			Tagging: &fakeTagging{out: &resourcegroupstaggingapi.GetResourcesOutput{
 				ResourceTagMappingList: []rgtypes.ResourceTagMapping{
 					{ResourceARN: aws.String("arn:aws:ec2:eu-west-1:1234:instance/i-123")},
 					{ResourceARN: aws.String("arn:aws:sqs:eu-west-1:1234:some-queue")},
+					{ResourceARN: aws.String("arn:aws:s3:::carlos-data-ie")},
+					{ResourceARN: aws.String("arn:aws:route53:::hostedzone/Z1")},
+					{ResourceARN: aws.String("arn:aws:iam::1234:role/region-host")},
 				},
 			}},
 		}
@@ -50,6 +81,18 @@ func TestCatchAllDedupesAgainstTypedResources(t *testing.T) {
 	machines := inv.ByKind(infraview.KindMachine)
 	if len(machines) != 1 {
 		t.Fatalf("machines = %d, want 1 (the catch-all must not duplicate a typed resource)", len(machines))
+	}
+	buckets := inv.ByKind(infraview.KindBucket)
+	if len(buckets) != 1 {
+		t.Fatalf("buckets = %d, want 1 (the catch-all must not duplicate the S3 mapping)", len(buckets))
+	}
+	zones := inv.ByKind(infraview.KindDNSZone)
+	if len(zones) != 1 {
+		t.Fatalf("zones = %d, want 1 (the catch-all must not duplicate the Route53 mapping)", len(zones))
+	}
+	identities := inv.ByKind(infraview.KindIdentity)
+	if len(identities) != 1 {
+		t.Fatalf("identities = %d, want 1 (the catch-all must not duplicate the IAM mapping)", len(identities))
 	}
 	others := inv.ByKind(infraview.KindOther)
 	if len(others) != 1 || others[0].NativeType != "sqs" {

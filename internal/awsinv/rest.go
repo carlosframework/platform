@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
+	r53types "github.com/aws/aws-sdk-go-v2/service/route53/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/carlosframework/platform/internal/infraview"
 )
@@ -27,26 +28,29 @@ func s3Resources(ctx context.Context, api S3API) (out []infraview.Resource, part
 	if err != nil {
 		return nil, []string{fmt.Sprintf("buckets: %v", err)}
 	}
+	if o == nil {
+		return nil, partial
+	}
 	for _, b := range o.Buckets {
 		name := aws.ToString(b.Name)
 		r := res(infraview.KindBucket, "s3:bucket", name, name, "")
-		if loc, err := api.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: b.Name}); err == nil {
+		// Each of the four posture reads below is best-effort per bucket: a
+		// bucket whose versioning cannot be read still appears, with the
+		// attribute absent rather than a false "off". "off" is a claim.
+		if loc, err := api.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: b.Name}); err == nil && loc != nil {
 			region := string(loc.LocationConstraint)
 			if region == "" {
 				region = "us-east-1" // the API's documented empty-means-us-east-1
 			}
 			r.Region = region
 		}
-		// Each of the three posture reads is best-effort per bucket: a
-		// bucket whose versioning cannot be read still appears, with the
-		// attribute absent rather than a false "off". "off" is a claim.
-		if v, err := api.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: b.Name}); err == nil {
+		if v, err := api.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: b.Name}); err == nil && v != nil {
 			set(&r, "versioning", strings.ToLower(string(v.Status)))
 		}
 		if _, err := api.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: b.Name}); err == nil {
 			set(&r, "encryption", "on")
 		}
-		if p, err := api.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: b.Name}); err == nil && p.PublicAccessBlockConfiguration != nil {
+		if p, err := api.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: b.Name}); err == nil && p != nil && p.PublicAccessBlockConfiguration != nil {
 			c := p.PublicAccessBlockConfiguration
 			if aws.ToBool(c.BlockPublicAcls) && aws.ToBool(c.BlockPublicPolicy) {
 				set(&r, "public_access_block", "on")
@@ -64,6 +68,9 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 	if err != nil {
 		return nil, []string{fmt.Sprintf("hosted zones: %v", err)}
 	}
+	if zones == nil {
+		return nil, partial
+	}
 	for _, z := range zones.HostedZones {
 		id := aws.ToString(z.Id)
 		name := strings.TrimSuffix(aws.ToString(z.Name), ".")
@@ -72,13 +79,23 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 			set(&zr, "private", "yes")
 		}
 		count := 0
-		var next *string
+		// Route53 needs the full StartRecordName+StartRecordType+
+		// StartRecordIdentifier triple to resume at the exact record; a
+		// name-only cursor restarts each page at the FIRST record carrying
+		// that name, which both double-counts records at the page boundary
+		// and, when a single name owns a whole page, never advances at all.
+		var nextName, nextIdentifier *string
+		var nextType r53types.RRType
 		for {
 			recs, err := api.ListResourceRecordSets(ctx, &route53.ListResourceRecordSetsInput{
-				HostedZoneId: z.Id, StartRecordName: next,
+				HostedZoneId: z.Id, StartRecordName: nextName,
+				StartRecordType: nextType, StartRecordIdentifier: nextIdentifier,
 			})
 			if err != nil {
 				partial = append(partial, fmt.Sprintf("records in %s: %v", name, err))
+				break
+			}
+			if recs == nil {
 				break
 			}
 			for _, rec := range recs.ResourceRecordSets {
@@ -106,7 +123,19 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 			if !recs.IsTruncated {
 				break
 			}
-			next = recs.NextRecordName
+			// A nil next-name, or one that (together with the type) is
+			// identical to what we just asked for, means the cursor did not
+			// advance. Trusting IsTruncated forever here would spin an
+			// unbounded loop against a live API on an hourly pass, so stop
+			// and name the shortfall rather than loop or restart the zone.
+			if recs.NextRecordName == nil ||
+				(aws.ToString(recs.NextRecordName) == aws.ToString(nextName) && recs.NextRecordType == nextType) {
+				partial = append(partial, fmt.Sprintf("records in %s: pagination cursor did not advance, stopped short", name))
+				break
+			}
+			nextName = recs.NextRecordName
+			nextType = recs.NextRecordType
+			nextIdentifier = recs.NextRecordIdentifier
 		}
 		set(&zr, "record_count", strconv.Itoa(count))
 		out = append(out, zr)
@@ -120,12 +149,12 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 func iamResources(ctx context.Context, api IAMAPI) (out []infraview.Resource, partial []string) {
 	if o, err := api.ListRoles(ctx, &iam.ListRolesInput{}); err != nil {
 		partial = append(partial, fmt.Sprintf("IAM roles: %v", err))
-	} else {
+	} else if o != nil {
 		for _, role := range o.Roles {
 			name := aws.ToString(role.RoleName)
 			r := res(infraview.KindIdentity, "iam:role", aws.ToString(role.Arn), name, "")
 			set(&r, "kind", "role")
-			if pol, err := api.ListAttachedRolePolicies(ctx, &iam.ListAttachedRolePoliciesInput{RoleName: role.RoleName}); err == nil {
+			if pol, err := api.ListAttachedRolePolicies(ctx, &iam.ListAttachedRolePoliciesInput{RoleName: role.RoleName}); err == nil && pol != nil {
 				set(&r, "attached_policies", strconv.Itoa(len(pol.AttachedPolicies)))
 			}
 			out = append(out, r)
@@ -133,7 +162,7 @@ func iamResources(ctx context.Context, api IAMAPI) (out []infraview.Resource, pa
 	}
 	if o, err := api.ListUsers(ctx, &iam.ListUsersInput{}); err != nil {
 		partial = append(partial, fmt.Sprintf("IAM users: %v", err))
-	} else {
+	} else if o != nil {
 		for _, u := range o.Users {
 			r := res(infraview.KindIdentity, "iam:user", aws.ToString(u.Arn), aws.ToString(u.UserName), "")
 			set(&r, "kind", "user")
@@ -147,6 +176,9 @@ func alarmResources(ctx context.Context, api CloudWatchAPI, region string) (out 
 	o, err := api.DescribeAlarms(ctx, &cloudwatch.DescribeAlarmsInput{})
 	if err != nil {
 		return nil, []string{fmt.Sprintf("alarms in %s: %v", region, err)}
+	}
+	if o == nil {
+		return nil, partial
 	}
 	for _, a := range o.MetricAlarms {
 		r := res(infraview.KindAlarm, "cloudwatch:alarm", aws.ToString(a.AlarmArn), aws.ToString(a.AlarmName), region)
@@ -166,6 +198,9 @@ func certResources(ctx context.Context, api ACMAPI, region string) (out []infrav
 	o, err := api.ListCertificates(ctx, &acm.ListCertificatesInput{})
 	if err != nil {
 		return nil, []string{fmt.Sprintf("certificates in %s: %v", region, err)}
+	}
+	if o == nil {
+		return nil, partial
 	}
 	for _, c := range o.CertificateSummaryList {
 		r := res(infraview.KindCertificate, "acm:certificate", aws.ToString(c.CertificateArn), aws.ToString(c.DomainName), region)
@@ -190,6 +225,9 @@ func catchAll(ctx context.Context, api TaggingAPI, region string, seen map[strin
 		o, err := api.GetResources(ctx, &resourcegroupstaggingapi.GetResourcesInput{PaginationToken: token})
 		if err != nil {
 			return out, append(partial, fmt.Sprintf("resource inventory in %s: %v", region, err))
+		}
+		if o == nil {
+			return out, partial
 		}
 		for _, m := range o.ResourceTagMappingList {
 			arn := aws.ToString(m.ResourceARN)

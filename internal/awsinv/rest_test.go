@@ -158,6 +158,67 @@ func TestRoute53RecordsMaterialiseOnlyJoinable(t *testing.T) {
 	}
 }
 
+// fakeRoute53Stuck always claims IsTruncated with the same next cursor, no
+// matter what StartRecordName/Type it was called with — simulating a
+// pagination cursor that never advances (a single record name owning a
+// whole page is the real-world case). route53Resources must stop rather
+// than spin forever against a live API on an hourly pass.
+type fakeRoute53Stuck struct {
+	zones *route53.ListHostedZonesOutput
+	calls int
+}
+
+func (f *fakeRoute53Stuck) ListHostedZones(context.Context, *route53.ListHostedZonesInput, ...func(*route53.Options)) (*route53.ListHostedZonesOutput, error) {
+	return f.zones, nil
+}
+
+func (f *fakeRoute53Stuck) ListResourceRecordSets(context.Context, *route53.ListResourceRecordSetsInput, ...func(*route53.Options)) (*route53.ListResourceRecordSetsOutput, error) {
+	f.calls++
+	return &route53.ListResourceRecordSetsOutput{
+		ResourceRecordSets: []r53types.ResourceRecordSet{
+			{
+				Name: aws.String("stuck.carlosframework.com."), Type: r53types.RRTypeA,
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("52.0.0.9")}},
+			},
+		},
+		IsTruncated:    true,
+		NextRecordName: aws.String("stuck.carlosframework.com."),
+		NextRecordType: r53types.RRTypeA,
+	}, nil
+}
+
+func TestRoute53PaginationStopsWhenCursorDoesNotAdvance(t *testing.T) {
+	f := &fakeRoute53Stuck{
+		zones: &route53.ListHostedZonesOutput{HostedZones: []r53types.HostedZone{
+			{Id: aws.String("/hostedzone/Z2"), Name: aws.String("carlosframework.com.")},
+		}},
+	}
+
+	done := make(chan struct{})
+	var rs []infraview.Resource
+	var partial []string
+	go func() {
+		rs, partial = route53Resources(context.Background(), f)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("route53Resources did not return — a non-advancing cursor spun forever")
+	}
+
+	if f.calls > 3 {
+		t.Fatalf("ListResourceRecordSets called %d times for a cursor that never advances, want it to stop quickly", f.calls)
+	}
+	if len(partial) == 0 {
+		t.Fatal("a stalled cursor must be named in partial, not silently truncate the zone")
+	}
+	zone := find(rs, infraview.KindDNSZone, "/hostedzone/Z2")
+	if zone == nil {
+		t.Fatal("the zone itself must still be returned even though pagination stalled")
+	}
+}
+
 type fakeIAM struct {
 	roles    *iam.ListRolesOutput
 	users    *iam.ListUsersOutput
