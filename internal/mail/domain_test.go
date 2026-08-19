@@ -25,7 +25,11 @@ func TestValidDomainRefusesWhatWouldEscapeTheKey(t *testing.T) {
 	// A domain becomes a bucket KEY and an IAM policy RESOURCE. Anything
 	// that could traverse or inject must be refused here, at the only
 	// place every caller passes through.
-	for _, bad := range []string{"", ".", "../etc", "a/b.com", "UPPER.com", "-lead.com", "trail-.com", "a..b.com"} {
+	for _, bad := range []string{"", ".", "../etc", "a/b.com", "UPPER.com", "-lead.com", "trail-.com", "a..b.com",
+		// Wildcards are dangerous: the domain string becomes an IAM
+		// ses:FromAddress condition value, where * would match every
+		// address on earth.
+		"*", "*.example.com"} {
 		if ValidDomain(bad) {
 			t.Fatalf("ValidDomain(%q) = true, want false", bad)
 		}
