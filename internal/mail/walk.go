@@ -72,6 +72,12 @@ func DomainKindFor(d Deployment, domain string) string {
 func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app, domain string, now time.Time) (*DomainRecord, []dnsrec.Record, error) {
 
+	if !release.ValidAccount(acct) {
+		return nil, nil, fmt.Errorf("mail: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, nil, fmt.Errorf("mail: invalid app %q", app)
+	}
 	if !ValidDomain(domain) {
 		return nil, nil, fmt.Errorf("mail: invalid domain %q", domain)
 	}
@@ -100,8 +106,13 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 		return nil, nil, fmt.Errorf("mail: ensure identity %s in %s: %w", domain, d.Region, err)
 	}
 
-	configSet := ConfigSetName(acct)
+	// configSet stays empty when no SNS topic is configured — recording a
+	// name for a set that was never created would leave later sends
+	// failing with "Configuration set does not exist" instead of the
+	// degraded-but-working deployment the Deployment doc comment promises.
+	configSet := ""
 	if d.SNSTopicARN != "" {
+		configSet = ConfigSetName(acct)
 		if err := p.EnsureConfigSet(ctx, d.Region, configSet, d.SNSTopicARN); err != nil {
 			return nil, nil, fmt.Errorf("mail: ensure config set %s: %w", configSet, err)
 		}
@@ -123,7 +134,9 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	}
 
 	// Preserve a status already reached: a verified region must not be
-	// knocked back to pending by a re-run.
+	// knocked back to pending by a re-run. StatusFailed is NOT preserved —
+	// a re-run is a fresh attempt, so a previously failed region goes back
+	// to pending rather than staying stuck at failed.
 	status := StatusPending
 	if st, ok := rec.Regions[d.Region]; ok && st.Status == StatusVerified {
 		status = StatusVerified
