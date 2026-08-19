@@ -537,7 +537,7 @@ type StandaloneCreds struct {
 
 // enforceKeyActive sets a freshly minted key's IAM active state to match the
 // record's OWN Active flag. It is the single enforcement point every
-// mint-and-deliver path (Enable, Rotate) must call.
+// mint-and-deliver path — Enable, Rotate, AND CreateStandalone — must call.
 //
 // MintKey always returns an ACTIVE key. Skipping this after a mint silently
 // lifts a standing pause at IAM even though the record keeps saying paused —
@@ -727,6 +727,19 @@ func CreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Dep
 	if err != nil {
 		return StandaloneCreds{}, err
 	}
+	// A THIRD mint path, and enforceKeyActive's contract applies here just
+	// as it does to Enable and Rotate: minting a standalone credential for a
+	// PAUSED app must not hand back a live key just because the mint went
+	// through a different member verb. An app with no Provisioned block yet
+	// (declared and granted, never enabled) has nothing to be paused, so it
+	// defaults active.
+	active := true
+	if rec.Provisioned != nil {
+		active = rec.Provisioned.Active
+	}
+	if err := enforceKeyActive(ctx, p, user, keyID, active); err != nil {
+		return StandaloneCreds{}, err
+	}
 
 	replaced := false
 	for _, sa := range rec.Standalone {
@@ -793,12 +806,14 @@ func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct,
 //
 // NOT SELF-HEALING across a crash (I5): a crash between the DeleteUser calls
 // below and the domain loop leaves a zombie — the IAM user is gone, the
-// record still says Provisioned, and EnvDelivered is satisfied (there is
-// nothing left to compare against), so Enable will short-circuit rather than
-// recreate the user, and Rotate will fail at MintKey because there is no
-// user to mint against. Nothing re-runs Teardown automatically on a
-// half-failure; the caller must retry it to completion. A reconciler that
-// notices and repairs a half-torn-down app is out of scope here.
+// record still says Provisioned, and Teardown never unset the app's SMTP
+// env, so the stale delivered *_SMTP_USER still equals rec.Provisioned.KeyID
+// and EnvDelivered stays satisfied on that comparison. Enable therefore
+// short-circuits rather than recreate the user, and Rotate fails at MintKey
+// because there is no user left to mint against. Nothing re-runs Teardown
+// automatically on a half-failure; the caller must retry it to completion.
+// A reconciler that notices and repairs a half-torn-down app is out of
+// scope here.
 func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app string) error {
 
