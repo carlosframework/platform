@@ -571,3 +571,54 @@ func TestPlatformNameOwnedByRequiresExactLabelEquality(t *testing.T) {
 		})
 	}
 }
+
+// TestTeardownOrphanSweepDoesNotCrossAccountsOnAMatchingAppName (round 3,
+// review follow-up): the sweep's filter is `c.Account != acct ||
+// c.App != app` — BOTH halves ANDed together, not App alone. App names are
+// short, common words, so two DIFFERENT accounts sharing one (e.g. both
+// running an app called "web") is entirely plausible. If the Account half
+// ever regressed out, the sweep would read GetDomain under the WRONG
+// account, find nothing (domain records are account-keyed), conclude
+// "orphan", and call DeleteIdentity on a domain ANOTHER account has
+// live — destroying it — with releaseDomainClaim's own owner check only
+// then quietly no-op'ing the claim removal itself. The destructive
+// DeleteIdentity call happens BEFORE that guard, so the identity is gone
+// regardless. This test sets up exactly that shape (two accounts, the
+// SAME app name) and asserts account B's Teardown is a complete no-op
+// against account A's orphan: claim intact, identity intact.
+func TestTeardownOrphanSweepDoesNotCrossAccountsOnAMatchingAppName(t *testing.T) {
+	ctx := context.Background()
+	s, w := release.NewDirStore(t.TempDir()), dnsrec.NewMemWriter()
+	p := NewMemProvisioner("shared")
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	d := testDeployment()
+	const sameApp = "web"
+
+	// Account A leaves an orphan under app "web": claimed, identity
+	// minted, no record — the crash-after-EnsureIdentity shape item 2
+	// (round 2) closed for the SAME account/app; this test is about a
+	// DIFFERENT account reaching it.
+	p.FailNext["EnsureConfigSet"] = errors.New("SES config set throttle")
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "aaa", sameApp, "orphaned-by-a.com", now); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+	if _, ok := p.Identities[identityKey(d.Region, "orphaned-by-a.com")]; !ok {
+		t.Fatal("test setup: account A's identity was not actually minted")
+	}
+	if rec, _, err := GetDomain(ctx, s, "aaa", "orphaned-by-a.com"); err != nil || rec != nil {
+		t.Fatalf("a domain record exists despite the injected failure: %+v", rec)
+	}
+
+	// Account B, a totally unrelated account, happens to name its own app
+	// "web" too and tears it down. This must be a complete no-op against
+	// account A's orphan.
+	if err := Teardown(ctx, s, p, w, d, "bbb", sameApp); err != nil {
+		t.Fatalf("teardown bbb/%s: %v", sameApp, err)
+	}
+	if claim, err := getDomainClaim(ctx, s, "orphaned-by-a.com"); err != nil || claim == nil || claim.Account != "aaa" {
+		t.Fatalf("account B's teardown disturbed account A's claim: claim=%+v err=%v", claim, err)
+	}
+	if _, ok := p.Identities[identityKey(d.Region, "orphaned-by-a.com")]; !ok {
+		t.Fatal("account B's teardown destroyed account A's LIVE identity on a matching app name")
+	}
+}
