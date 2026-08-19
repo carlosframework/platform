@@ -55,13 +55,33 @@ type GrantBlock struct {
 // secret; the password is derived at delivery time and lands only in the
 // app's sealed config (spec §4). Active is the pause state (spec §9).
 type Provisioned struct {
-	IAMUser   string    `json:"iam_user"`
-	UserARN   string    `json:"user_arn"`
-	KeyID     string    `json:"key_id"`
-	PrevKeyID string    `json:"prev_key_id,omitempty"`
-	Active    bool      `json:"active"`
+	IAMUser   string `json:"iam_user"`
+	UserARN   string `json:"user_arn"`
+	KeyID     string `json:"key_id"`
+	PrevKeyID string `json:"prev_key_id,omitempty"`
+	Active    bool   `json:"active"`
+	// PauseKind distinguishes an automatic CAP pause from an automatic RATE
+	// pause and from a manual operator pause (I3, review follow-up) —
+	// additive field, so a record written before it existed decodes it as
+	// "", which correctly reads as "not a cap pause, do not auto-resume
+	// it". A CAP pause (PauseKindCap) is a PER-DAY limit and clears itself
+	// on the UTC day roll (internal/console/mailcounts.go's
+	// enforceMailLimits); a RATE pause (PauseKindRate) or a manual pause
+	// (PauseKind == "") never auto-resumes — SES's account-review
+	// thresholds are not a daily allowance, and a manual pause is an
+	// operator's decision to undo, not a timer's. Always cleared (set back
+	// to "") on resume, whatever resumed it.
+	PauseKind string    `json:"pause_kind,omitempty"`
 	At        time.Time `json:"at"`
 }
+
+// The two automatic pause kinds SetPaused records (spec §9, I3 review
+// follow-up). A manual (operator-driven) pause carries neither — see
+// Provisioned.PauseKind's own doc comment.
+const (
+	PauseKindCap  = "cap"
+	PauseKindRate = "rate"
+)
 
 // Standalone is a displayed credential for something not running on CARLOS.
 //

@@ -50,7 +50,7 @@ func TestRotateDoesNotLiftAPauseAtIAM(t *testing.T) {
 	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 
@@ -100,7 +100,7 @@ func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
 	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 	// Clear a delivered var so the idempotence short-circuit cannot fire —
@@ -136,7 +136,7 @@ func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 	user := UserName("bag", "seapointish")
 	policyBefore := p.Users[user].Policy
 
-	paused, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now)
+	paused, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now)
 	if err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
@@ -150,7 +150,7 @@ func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 		t.Fatal("the pause rewrote the policy — it must only toggle the key")
 	}
 
-	resumed, err := SetPaused(ctx, s, p, "bag", "seapointish", false, now)
+	resumed, err := SetPaused(ctx, s, p, "bag", "seapointish", false, "", now)
 	if err != nil {
 		t.Fatalf("SetPaused(false): %v", err)
 	}
@@ -175,7 +175,7 @@ func TestPauseTogglesBothKeysDuringARotationOverlap(t *testing.T) {
 		t.Fatal("fixture broken: expected a PrevKeyID after Rotate")
 	}
 
-	paused, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now)
+	paused, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now)
 	if err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
@@ -217,7 +217,7 @@ func TestPauseReachesStandaloneCredentials(t *testing.T) {
 		t.Fatal("fixture broken: standalone entry missing from record")
 	}
 
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 	su, ok := p.Users[standaloneUser]
@@ -232,7 +232,7 @@ func TestPauseReachesStandaloneCredentials(t *testing.T) {
 		t.Fatal("pause did not reach the standalone credential — it can still send")
 	}
 
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, "", now); err != nil {
 		t.Fatalf("SetPaused(false): %v", err)
 	}
 	su, ok = p.Users[standaloneUser]
@@ -259,7 +259,7 @@ func TestCreateStandaloneDoesNotBypassAPause(t *testing.T) {
 	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 
@@ -290,7 +290,7 @@ func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *t
 	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
@@ -316,7 +316,7 @@ func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *t
 		t.Fatal("a re-mint while paused produced a LIVE key")
 	}
 
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, "", now); err != nil {
 		t.Fatalf("SetPaused(false): %v", err)
 	}
 	su, ok = p.Users[standaloneUser]

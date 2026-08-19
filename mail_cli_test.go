@@ -390,6 +390,45 @@ func TestPrintEmailStatusPausedNamesEvidenceNotAGuess(t *testing.T) {
 	}
 }
 
+// TestPrintEmailStatusCapPausePointsAtDayRollNotResumeVerb (I3, review
+// follow-up): `carlos email resume` is operator-only and 404s for an
+// ordinary member — a cap-paused member must be told the pause clears
+// itself, never sent at a verb that will refuse them.
+func TestPrintEmailStatusCapPausePointsAtDayRollNotResumeVerb(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "seapointish", DailyCap: 50, Active: false,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1", PauseKind: "cap"},
+		Counts:      apiEmailCounts{Sends: 51},
+	})
+	out := buf.String()
+	if !strings.Contains(out, "UTC day roll") {
+		t.Fatalf("cap-pause status does not mention the day roll:\n%s", out)
+	}
+	if strings.Contains(out, "carlos email resume") {
+		t.Fatalf("cap-pause status still points an ordinary member at the operator-only resume verb:\n%s", out)
+	}
+}
+
+// TestPrintEmailStatusRatePausePointsAtOperator: the symmetric case — a
+// rate pause genuinely needs an operator, and the status output must say
+// so rather than suggesting the pause clears on its own.
+func TestPrintEmailStatusRatePausePointsAtOperator(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "seapointish", DailyCap: 100000, Active: false,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1", PauseKind: "rate"},
+		Counts:      apiEmailCounts{Sends: 1000, Bounces: 60},
+	})
+	out := buf.String()
+	if !strings.Contains(out, "operator") {
+		t.Fatalf("rate-pause status does not point at an operator:\n%s", out)
+	}
+	if strings.Contains(out, "UTC day roll") {
+		t.Fatalf("rate-pause status wrongly claims it clears on its own:\n%s", out)
+	}
+}
+
 func TestPrintEmailStatusActiveShowsKey(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
@@ -526,6 +565,10 @@ type fakeEmailConsole struct {
 	domainConflict  bool
 	credRevoked     bool
 	lastRevokedName string
+	// defaultHost is the not-declared GET /email 404's default_host field
+	// (I4, review follow-up) — "" reproduces a deployment with no platform
+	// suffix configured.
+	defaultHost string
 }
 
 func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
@@ -540,7 +583,10 @@ func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/email"):
 			if !fc.declared {
 				w.WriteHeader(http.StatusNotFound)
-				json.NewEncoder(w).Encode(map[string]any{"error": "no email is declared for this app — declare it first"})
+				json.NewEncoder(w).Encode(map[string]any{
+					"error":        "no email is declared for this app — declare it first",
+					"default_host": fc.defaultHost,
+				})
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]any{
@@ -686,6 +732,30 @@ func TestRunEmailEnableFlowNoFromNoDomainRefusesCleanly(t *testing.T) {
 	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "", "", "", time.Second)
 	if err == nil {
 		t.Fatal("want an error when neither -from nor -domain is given and nothing was declared before")
+	}
+}
+
+// TestRunEmailEnableFlowNoFromNoDomainDefaultsToTheAppsPlatformHost (I4,
+// review follow-up): with neither -from nor -domain given, and nothing
+// declared before, the console's own default_host (spec §3's default
+// identity, the app's own host) must drive both — the one-command story
+// `carlos email enable -app X` promises when the deployment has a
+// platform suffix configured.
+func TestRunEmailEnableFlowNoFromNoDomainDefaultsToTheAppsPlatformHost(t *testing.T) {
+	fc := newFakeEmailConsole(t, 1) // verified on the first check
+	fc.defaultHost = "seapointish.aaa.oncarlos.com"
+	sess := newTestSession(fc.ts.URL)
+	var buf bytes.Buffer
+
+	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "", "", "", 5*time.Second)
+	if err != nil {
+		t.Fatalf("runEmailEnableFlow: %v", err)
+	}
+	if !fc.enableCalled {
+		t.Fatal("enable door was never called")
+	}
+	if fc.declaredVia.From != "noreply@seapointish.aaa.oncarlos.com" {
+		t.Fatalf("From = %q, want noreply@ the console's default_host", fc.declaredVia.From)
 	}
 }
 

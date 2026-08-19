@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -11,7 +12,9 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -735,5 +738,59 @@ func TestPurgeAdviceMapsAStoreRefusalWithoutOverclaiming(t *testing.T) {
 	if !strings.Contains(msg, "may have") {
 		t.Fatalf("purgeAdvice = %q, want it to admit the store may only MAYBE exist "+
 			"(the guard wraps this sentinel for an unreadable record too)", msg)
+	}
+}
+
+// ---- purge and the email estate (I2, review follow-up) --------------------
+//
+// mail.Teardown had NO production caller anywhere before this fix. A purged
+// app left a live IAM user holding an active key, its SES identity, its
+// published DNS, and — worst — the create-only GLOBAL domain claim at
+// email/domain-claims/<domain>.json. Because release.PurgeApp removes
+// email.json while DomainRecord.Apps still names the deleted app, the
+// last-referrer branch inside mail.Teardown could never fire again for that
+// domain once the app was gone — the domain was then denied to every CARLOS
+// account, including its rightful owner, permanently.
+//
+// The proof used here is the claim's own semantics, not an internal peek at
+// bucket keys: a SECOND, unrelated account trying to ensure the SAME domain
+// is refused with ErrDomainClaimed before the purge (the claim is doing its
+// job), and succeeds after (the purge released it).
+func TestPurgeReleasesTheDomainClaim(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+	fake := mail.NewMemProvisioner("1")
+	writer := dnsrec.NewMemWriter()
+	fx.srv.cfg.MailProvisioner = fake
+	fx.srv.cfg.DNSWriter = writer
+	dep := mail.Deployment{Region: "eu-west-1"} // no PlatformSuffix: a custom
+	// domain keeps this test about the claim gate alone, not the SEPARATE
+	// platform-name-ownership gate (walk.go's platformNameOwnedBy), which
+	// would otherwise refuse the second account for an unrelated reason.
+
+	ctx := context.Background()
+	now := time.Now()
+	domain := "shared-claim.example.com"
+	// Deliberately no mail.Declare/Enable — kass has a domain record (and
+	// the claim it holds) but no Provisioned credential, exactly the shape
+	// `carlos email domains add` alone leaves. mail.Teardown must still
+	// find and release it: the domain-referrer set, not just a delivered
+	// credential, is what the claim traces back to.
+	if _, _, err := mail.EnsureDomain(ctx, fx.rel, fake, writer, dep, fx.sqid, "kass", domain, now); err != nil {
+		t.Fatalf("EnsureDomain for kass: %v", err)
+	}
+
+	if _, _, err := mail.EnsureDomain(ctx, fx.rel, fake, writer, dep, "zzzz", "other", domain, now); !errors.Is(err, mail.ErrDomainClaimed) {
+		t.Fatalf("a second account's EnsureDomain before the purge = %v, want ErrDomainClaimed", err)
+	}
+
+	status, _, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("purge = %d:\n%s", status, body)
+	}
+	auditedBy(t, fx, "kass", "email-teardown", "paul@keymail.dev", "email estate")
+
+	if _, _, err := mail.EnsureDomain(ctx, fx.rel, fake, writer, dep, "zzzz", "other", domain, now); err != nil {
+		t.Fatalf("EnsureDomain after the purge = %v, want the claim released for anyone to take", err)
 	}
 }

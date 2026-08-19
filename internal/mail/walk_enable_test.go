@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"crypto/ecdh"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,7 +264,7 @@ func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 
-	missing, err := EnvDelivered(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "AKIASTALE00000000")
+	missing, err := EnvDelivered(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "AKIASTALE00000000", "")
 	if err != nil {
 		t.Fatalf("EnvDelivered: %v", err)
 	}
@@ -280,5 +281,137 @@ func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 	}
 	if second.Provisioned.KeyID == deliveredKeyID {
 		t.Fatal("re-walk should mint a fresh key, not silently reuse the originally delivered one")
+	}
+}
+
+// C2 (review follow-up): the idempotence short-circuit used to return
+// BEFORE EnsureUser — the only place the delivered credential's policy is
+// written — so a second domain added and verified after the first enable
+// never reached the policy on a plain re-`enable`. Spec §4 states the
+// opposite explicitly: "attaching a custom domain adds an ARN and rewrites
+// the policy without rotating a credential."
+func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+	firstKeyID := first.Provisioned.KeyID
+
+	second := "second.bag.oncarlos.com"
+	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
+		"bag", "seapointish", second, now); err != nil {
+		t.Fatalf("EnsureDomain second: %v", err)
+	}
+	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
+	if _, err := VerifyDomain(ctx, s, p, "bag", second, "eu-west-1", now); err != nil {
+		t.Fatalf("VerifyDomain second: %v", err)
+	}
+
+	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("re-enable: %v", err)
+	}
+	if rewalked.Provisioned.KeyID != firstKeyID {
+		t.Fatal("re-enable minted a fresh key — the short-circuit must still govern the expensive half")
+	}
+	policy := p.Users[UserName("bag", "seapointish")].Policy
+	for _, want := range []string{
+		"seapointish.bag.oncarlos.com", second, "*@seapointish.bag.oncarlos.com", "*@" + second,
+	} {
+		if !strings.Contains(policy, want) {
+			t.Fatalf("policy after re-enable missing %q:\n%s", want, policy)
+		}
+	}
+}
+
+// The symmetric shrink case: a domain that WAS granted and verified stops
+// being verified (e.g. SES reports its DKIM/MAIL FROM failed), narrowing
+// grantedDomains on the NEXT Enable call. The surviving policy must not go
+// on naming the departed ARN and From pattern — the same defect C2 fixes,
+// approached from the other direction.
+func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	second := "second.bag.oncarlos.com"
+	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
+		"bag", "seapointish", second, now); err != nil {
+		t.Fatalf("EnsureDomain second: %v", err)
+	}
+	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
+	if _, err := VerifyDomain(ctx, s, p, "bag", second, "eu-west-1", now); err != nil {
+		t.Fatalf("VerifyDomain second: %v", err)
+	}
+
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+	policy := p.Users[UserName("bag", "seapointish")].Policy
+	if !strings.Contains(policy, second) {
+		t.Fatalf("policy before the regression missing %q:\n%s", second, policy)
+	}
+
+	// second regresses: SES now reports it FAILED.
+	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "FAILED", MailFrom: "FAILED", Sending: "PENDING"})
+	if _, err := VerifyDomain(ctx, s, p, "bag", second, "eu-west-1", now); err != nil {
+		t.Fatalf("VerifyDomain regression: %v", err)
+	}
+
+	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("re-enable after regression: %v", err)
+	}
+	if rewalked.Provisioned.KeyID != first.Provisioned.KeyID {
+		t.Fatal("re-enable minted a fresh key — the short-circuit must still govern the expensive half")
+	}
+	policy = p.Users[UserName("bag", "seapointish")].Policy
+	if strings.Contains(policy, second) {
+		t.Fatalf("policy after the regression still names the departed domain %q:\n%s", second, policy)
+	}
+	if !strings.Contains(policy, "seapointish.bag.oncarlos.com") {
+		t.Fatalf("policy after the regression lost the SURVIVING domain too:\n%s", policy)
+	}
+}
+
+// I1 (review follow-up): the exact failure class the _USER staleness check
+// was added to catch, applied to the OTHER unsealed variable it was never
+// extended to. Declare freely overwrites Declared.From at any time (only
+// the env prefix is locked once delivered); a re-declare followed by a
+// re-enable must re-deliver the new From, not leave the stale one standing
+// forever because nothing ever compared _FROM's VALUE.
+func TestEnableRedeliversAChangedFromAddress(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+
+	newFrom := "admin@seapointish.bag.oncarlos.com"
+	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", newFrom, "paul@rslw.com", now); err != nil {
+		t.Fatalf("re-declare: %v", err)
+	}
+
+	missing, err := EnvDelivered(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", first.Provisioned.KeyID, newFrom)
+	if err != nil {
+		t.Fatalf("EnvDelivered: %v", err)
+	}
+	if !containsString(missing, "SEAPOINTISH_SMTP_FROM") {
+		t.Fatalf("missing = %v, want SEAPOINTISH_SMTP_FROM reported after a re-declare changed it", missing)
+	}
+
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	if err != nil {
+		t.Fatalf("re-enable: %v", err)
+	}
+	if second.Declared.From != newFrom {
+		t.Fatalf("record's Declared.From = %q, want %q", second.Declared.From, newFrom)
+	}
+	man, err := appconfig.Get(ctx, s, "bag", "seapointish")
+	if err != nil {
+		t.Fatalf("appconfig.Get: %v", err)
+	}
+	fromVar, ok := man.Vars["SEAPOINTISH_SMTP_FROM"]
+	if !ok || fromVar.Value != newFrom {
+		t.Fatalf("delivered SEAPOINTISH_SMTP_FROM = %+v, want value %q", fromVar, newFrom)
 	}
 }

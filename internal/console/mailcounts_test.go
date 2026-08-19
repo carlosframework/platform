@@ -196,12 +196,83 @@ func TestSESThresholdConstants(t *testing.T) {
 
 // A pause must not lift itself. Re-running enforce on a paused app with a
 // clean slate must leave it paused — resume is a decision, not a timer.
-func TestEnforceNeverAutoResumes(t *testing.T) {
+// I3 (review follow-up): a CAP pause is a PER-DAY limit — the counts it was
+// computed from are per-day — so it MUST clear on the UTC day roll, or a
+// free-tier member's ordinary first day over 50 messages stops their email
+// forever, with resume gated behind an operator allowlist that ships empty
+// (CARLOS_MAIL_OPERATORS, fail-closed). This test used to assert the
+// OPPOSITE of what it asserts now — see the note SetPaused's own doc
+// comment carries about the day-roll check this behaviour depends on.
+func TestEnforceCapPauseResumesOnTheNextUTCDay(t *testing.T) {
 	fx, now := mailFixture(t)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
-	fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now)
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if rec.Provisioned.Active {
+		t.Fatal("did not pause on the cap breach")
+	}
+	if rec.Provisioned.PauseKind != mail.PauseKindCap {
+		t.Fatalf("PauseKind = %q, want %q", rec.Provisioned.PauseKind, mail.PauseKindCap)
+	}
 
-	next := now.AddDate(0, 0, 1) // a fresh day, no counts at all
+	next := now.AddDate(0, 0, 1) // a fresh UTC day, no counts at all
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused {
+		t.Fatal("enforce reports a NEW pause on the day-roll resume — nothing should trip on an empty day")
+	}
+	rec, _, _ = mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if !rec.Provisioned.Active {
+		t.Fatal("a cap pause from yesterday did not resume on the UTC day roll")
+	}
+	if rec.Provisioned.PauseKind != "" {
+		t.Fatalf("PauseKind = %q after the auto-resume, want cleared", rec.Provisioned.PauseKind)
+	}
+
+	entries, err := fx.st.Events(OpsAccountID, "seapointish", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if strings.Contains(e.Action, "mail.resumed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no audit entry for the automatic day-roll resume")
+	}
+}
+
+// The symmetric case: a RATE pause (a bounce/complaint threshold breach)
+// never auto-resumes, day roll or not — SES's account-review thresholds
+// are not a daily allowance, and lifting the brake on a schedule would let
+// an abusive tenant breach it again every day forever.
+func TestEnforceRatePauseNeverAutoResumes(t *testing.T) {
+	fx, now := mailFixture(t)
+	// Cap is 50, so raise it first: this test is about the RATE pause, and
+	// a cap breach would mask which kind actually paused it.
+	if _, err := mail.ApplyGrant(context.Background(), fx.rel, release.OpsAccount, "seapointish",
+		[]string{"x.com"}, 100000, "operator", "paul@rslw.com", now); err != nil {
+		t.Fatal(err)
+	}
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 1000, Bounces: 60})
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", now); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if rec.Provisioned.Active {
+		t.Fatal("did not pause on the bounce-rate breach")
+	}
+	if rec.Provisioned.PauseKind != mail.PauseKindRate {
+		t.Fatalf("PauseKind = %q, want %q", rec.Provisioned.PauseKind, mail.PauseKindRate)
+	}
+
+	next := now.AddDate(0, 0, 1) // a fresh UTC day
 	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "seapointish", next)
 	if err != nil {
 		t.Fatal(err)
@@ -209,9 +280,12 @@ func TestEnforceNeverAutoResumes(t *testing.T) {
 	if paused {
 		t.Fatal("enforce re-paused an already-paused app — it should have returned early")
 	}
-	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	rec, _, _ = mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
 	if rec.Provisioned.Active {
-		t.Fatal("the pause lifted itself at midnight")
+		t.Fatal("a rate pause auto-resumed on the UTC day roll — it must not")
+	}
+	if rec.Provisioned.PauseKind != mail.PauseKindRate {
+		t.Fatalf("PauseKind = %q after a no-op day roll, want it to survive as %q", rec.Provisioned.PauseKind, mail.PauseKindRate)
 	}
 }
 

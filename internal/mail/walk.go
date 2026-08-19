@@ -211,6 +211,22 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 		if err := p.EnsureConfigSet(ctx, d.Region, configSet, d.SNSTopicARN); err != nil {
 			return nil, nil, fmt.Errorf("mail: ensure config set %s: %w", configSet, err)
 		}
+		// C1 (review follow-up): EnsureConfigSet only creates the SET and
+		// its SNS event destination — nothing before this bound the
+		// IDENTITY just ensured above to it, and SES only emits events for
+		// a message sent WITH a configuration set. Without this call every
+		// send/bounce/complaint count for this identity stays zero
+		// forever: the daily cap never enforces and the automatic abuse
+		// pause — the one thing stopping a single tenant's stale list
+		// putting the whole shared SES account under review — never
+		// fires. Bound HERE, inside the `d.SNSTopicARN != ""` branch: the
+		// SNS-less deployment deliberately records an empty configSet
+		// (this function's own doc comment on Deployment), and calling
+		// this with an empty name would either error at a real backend or
+		// silently bind to nothing.
+		if err := p.SetIdentityConfigSet(ctx, d.Region, domain, configSet); err != nil {
+			return nil, nil, fmt.Errorf("mail: bind identity %s to config set %s: %w", domain, configSet, err)
+		}
 	}
 
 	records := RecordSet(domain, d.Region, ident.DKIMTokens, d.DMARCRua)
@@ -410,7 +426,18 @@ func grantedDomains(ctx context.Context, s release.Store, acct, app string) ([]*
 // regardless — a disagreement that is permanent, because nothing else ever
 // re-checks it. _PASS is sealed, so its value cannot be compared this way;
 // Kind is the best this function can do for it.
-func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix, wantKeyID string) ([]string, error) {
+//
+// wantFrom is the From address delivery is supposed to be carrying in
+// _FROM — normally rec.Declared.From. Pass "" to skip the value check, the
+// same convention wantKeyID uses. _FROM's VALUE is compared for the
+// identical reason _USER's is (I1, review follow-up): Declare freely
+// overwrites Declared.From at any time (only the env PREFIX is locked once
+// delivered), and before this check nothing ever re-verified that a
+// changed From actually reached delivery — a re-declare followed by a
+// re-enable left the record and the delivered value disagreeing
+// permanently, the same failure class the _USER check exists to catch,
+// just for the one delivered variable it had not been applied to yet.
+func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix, wantKeyID, wantFrom string) ([]string, error) {
 	man, err := appconfig.Get(ctx, s, acct, app)
 	if err != nil {
 		return nil, err
@@ -425,10 +452,12 @@ func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix, wantK
 	}
 	check(host, "env")
 	check(port, "env")
-	check(from, "env")
 	check(pass, "secret")
 	if v, ok := man.Vars[user]; !ok || v.Kind != "env" || (wantKeyID != "" && v.Value != wantKeyID) {
 		missing = append(missing, user)
+	}
+	if v, ok := man.Vars[from]; !ok || v.Kind != "env" || (wantFrom != "" && v.Value != wantFrom) {
+		missing = append(missing, from)
 	}
 	sort.Strings(missing)
 	return missing, nil
@@ -436,12 +465,18 @@ func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix, wantK
 
 // Enable provisions the declared app's credential and delivers it.
 //
-// Idempotent: a healthy provisioned app makes this a no-op — no fresh key,
-// no rewrite — because minting on every pass would burn IAM's two-key
-// ceiling and churn every instance's config. "Healthy" means the record
-// says provisioned AND every delivered variable is present, of the right
-// kind; anything less and the walk runs, because a missing variable means
-// the app cannot send.
+// Idempotent, but NOT all-or-nothing about it (C2, review follow-up): the
+// IAM user's policy is rewritten from the CURRENT granted domain set on
+// EVERY call, wholesale, cheaply — that is what makes attaching (or
+// losing) a domain take effect on a plain re-`enable` with no rotation.
+// Only the expensive half — mint a fresh key and re-deliver config — is
+// skipped when a healthy provisioned app makes it a no-op, because minting
+// on every pass would burn IAM's two-key ceiling and churn every
+// instance's config. "Healthy" means the record says provisioned AND every
+// delivered variable is present, of the right kind AND value where one is
+// checked; anything less and the rest of the walk runs too, because a
+// missing or stale variable means the app cannot send what the record
+// promises.
 func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 
@@ -478,9 +513,31 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 			rec.Declared.From, strings.Join(names, ", "))
 	}
 
-	// Idempotence short-circuit.
+	// C2 (review follow-up): EnsureUser runs UNCONDITIONALLY, before the
+	// idempotence short-circuit below — it is no longer gated behind it.
+	// EnsureUser is the ONLY place the delivered credential's policy is
+	// written (PutUserPolicy overwrites wholesale, spec §4), and arns/names
+	// above are recomputed from the CURRENT granted domain set on every
+	// call. Before this fix, the short-circuit returned before EnsureUser
+	// ever ran again: adding and verifying a second domain, then
+	// re-enabling, left the policy naming only the first domain forever —
+	// spec §4 promises the opposite ("attaching a custom domain adds an ARN
+	// and rewrites the policy without rotating a credential") — and the
+	// symmetric shrink (a domain leaving the granted set) left a departed
+	// ARN standing in the policy just as permanently. EnsureUser is cheap
+	// to re-run (idempotent CreateUser, one PutUserPolicy) — it is the reap
+	// and mint below that spend IAM's two-key ceiling, and THOSE are what
+	// the short-circuit still has to gate.
+	user := UserName(acct, app)
+	arn, err := p.EnsureUser(ctx, user, UserPath, arns, names)
+	if err != nil {
+		return nil, fmt.Errorf("mail: ensure user %s: %w", user, err)
+	}
+
+	// Idempotence short-circuit: governs ONLY the expensive mint-and-deliver
+	// half from here down.
 	if rec.Provisioned != nil {
-		missing, err := EnvDelivered(ctx, s, acct, app, rec.Declared.EnvPrefix, rec.Provisioned.KeyID)
+		missing, err := EnvDelivered(ctx, s, acct, app, rec.Declared.EnvPrefix, rec.Provisioned.KeyID, rec.Declared.From)
 		if err != nil {
 			return nil, err
 		}
@@ -500,11 +557,6 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 		active = rec.Provisioned.Active
 	}
 
-	user := UserName(acct, app)
-	arn, err := p.EnsureUser(ctx, user, UserPath, arns, names)
-	if err != nil {
-		return nil, fmt.Errorf("mail: ensure user %s: %w", user, err)
-	}
 	// Reap before minting: reaching here means delivery is missing, so any
 	// current key is either undelivered (its secret died with a failed
 	// config write) or stranded by a crash between mint and record. No
@@ -753,8 +805,17 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // is its OWN IAM user, so there is no two-key ceiling interaction, and
 // skipping them would leave a tenant paused for abuse still sending from the
 // same verified domain through, say, a laptop credential.
+//
+// kind records WHICH automatic pause this is (mail.PauseKindCap or
+// mail.PauseKindRate) so mailcounts.go's enforceMailLimits can tell a
+// per-day cap pause — which it auto-resumes on the UTC day roll — from a
+// rate pause or a manual one, which it never does (I3, review follow-up).
+// Pass "" for a manual pause (the operator door) and for every resume
+// (paused == false): PauseKind is always cleared back to "" on resume,
+// whatever resumed it, so a record never carries a stale kind from a pause
+// that is already lifted.
 func SetPaused(ctx context.Context, s release.Store, p Provisioner,
-	acct, app string, paused bool, now time.Time) (*Record, error) {
+	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -778,6 +839,11 @@ func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 		}
 	}
 	rec.Provisioned.Active = !paused
+	if paused {
+		rec.Provisioned.PauseKind = kind
+	} else {
+		rec.Provisioned.PauseKind = ""
+	}
 	rec.Provisioned.At = now
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err

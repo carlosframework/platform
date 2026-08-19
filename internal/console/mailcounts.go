@@ -141,12 +141,48 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 	if err != nil {
 		return false, "", err
 	}
-	// Nothing provisioned, or already paused: there is nothing to stop.
-	// Re-pausing would rewrite the record and re-audit on every event, and
-	// — more importantly — would lift a pause that a human has not decided
-	// to lift. See "NOTHING auto-resumes" below.
-	if rec == nil || rec.Provisioned == nil || !rec.Provisioned.Active {
+	if rec == nil || rec.Provisioned == nil {
 		return false, "", nil
+	}
+	if !rec.Provisioned.Active {
+		// I3 (review follow-up): a CAP pause is a PER-DAY limit, because
+		// the counts it was computed from are per-day — it MUST clear on
+		// the UTC day roll, or a free-tier member's ordinary first day
+		// over 50 messages stops their email forever, with resume gated
+		// behind an operator allowlist that ships empty
+		// (CARLOS_MAIL_OPERATORS, fail-closed). A RATE pause or a MANUAL
+		// (operator) pause — PauseKind is anything other than
+		// mail.PauseKindCap, including "" — still never auto-resumes: see
+		// "RATE AND MANUAL PAUSES NEVER AUTO-RESUME" below, which still
+		// holds for those two.
+		if rec.Provisioned.PauseKind != mail.PauseKindCap {
+			return false, "", nil
+		}
+		pausedDay := rec.Provisioned.At.UTC().Format("2006-01-02")
+		today := now.UTC().Format("2006-01-02")
+		if pausedDay >= today {
+			// Paused earlier TODAY (or a clock oddity puts the pause in
+			// the future) — not a day roll yet.
+			return false, "", nil
+		}
+		if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, false, "", now); err != nil {
+			return false, "", err
+		}
+		if a, err := s.store.AccountBySqid(acct); err != nil {
+			log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
+		} else if a != nil {
+			s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", app))
+		}
+		// Re-read: SetPaused just wrote a fresh record (Active, PauseKind
+		// and At all moved), and everything below reads rec fresh rather
+		// than patching the in-memory copy by hand.
+		rec, _, err = mail.Get(ctx, s.cfg.Releases, acct, app)
+		if err != nil {
+			return false, "", err
+		}
+		if rec == nil || rec.Provisioned == nil || !rec.Provisioned.Active {
+			return false, "", nil
+		}
 	}
 	day := now.UTC().Format("2006-01-02")
 	c, err := s.store.MailCounts(ctx, acct, app, day)
@@ -158,23 +194,26 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 		cap = rec.Grant.DailyCap
 	}
 
-	var reason string
+	var reason, kind string
 	switch {
 	case c.Sends >= cap:
 		reason = fmt.Sprintf("daily cap %d reached (%d sent)", cap, c.Sends)
+		kind = mail.PauseKindCap
 	// The send floor is what stops one bounce on a two-message morning
 	// reading as a 50% bounce rate and pausing a healthy tenant.
 	case c.Sends >= MinSendsForRates && c.BounceRate() > BounceThreshold:
 		reason = fmt.Sprintf("bounce rate %.1f%% over %.0f%% (%d of %d)",
 			c.BounceRate()*100, BounceThreshold*100, c.Bounces, c.Sends)
+		kind = mail.PauseKindRate
 	case c.Sends >= MinSendsForRates && c.ComplaintRate() > ComplaintThreshold:
 		reason = fmt.Sprintf("complaint rate %.2f%% over %.1f%% (%d of %d)",
 			c.ComplaintRate()*100, ComplaintThreshold*100, c.Complaints, c.Sends)
+		kind = mail.PauseKindRate
 	default:
 		return false, "", nil
 	}
 
-	if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, true, now); err != nil {
+	if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, true, kind, now); err != nil {
 		return false, "", err
 	}
 	// Audit AFTER the write it announces, and never before — a pause the
@@ -188,6 +227,14 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 	return true, reason, nil
 }
 
-// NOTHING auto-resumes. A pause that lifted itself at midnight would let an
-// abusive tenant send its cap again every day forever, which is not a limit
-// — it is a schedule. Resume is a decision, taken through the door.
+// RATE AND MANUAL PAUSES NEVER AUTO-RESUME. A RATE pause that lifted itself
+// at midnight would let an abusive tenant breach SES's account-review
+// thresholds again every day forever, which is not a limit — it is a
+// schedule. A MANUAL (operator) pause is a human's deliberate decision,
+// which only a human — through the door — gets to undo. Resume for either
+// is a decision, taken through the door.
+//
+// A CAP pause is different (I3, review follow-up, amending the rule this
+// comment used to state without exception): it is computed from PER-DAY
+// counts, so "never auto-resumes" turned an ordinary tier limit into a
+// permanent one — see the day-roll check above.

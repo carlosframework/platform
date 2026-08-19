@@ -59,6 +59,7 @@ type sesAPI interface {
 	DeleteEmailIdentity(context.Context, *sesv2.DeleteEmailIdentityInput, ...func(*sesv2.Options)) (*sesv2.DeleteEmailIdentityOutput, error)
 	CreateConfigurationSet(context.Context, *sesv2.CreateConfigurationSetInput, ...func(*sesv2.Options)) (*sesv2.CreateConfigurationSetOutput, error)
 	CreateConfigurationSetEventDestination(context.Context, *sesv2.CreateConfigurationSetEventDestinationInput, ...func(*sesv2.Options)) (*sesv2.CreateConfigurationSetEventDestinationOutput, error)
+	PutEmailIdentityConfigurationSetAttributes(context.Context, *sesv2.PutEmailIdentityConfigurationSetAttributesInput, ...func(*sesv2.Options)) (*sesv2.PutEmailIdentityConfigurationSetAttributesOutput, error)
 }
 
 // iamAPI is the subset of *iam.Client awsProvisioner calls.
@@ -218,6 +219,24 @@ func (p *awsProvisioner) EnsureConfigSet(ctx context.Context, region, name, snsT
 	})
 	if err != nil && !isAlreadyExists(err) {
 		return fmt.Errorf("mail: create event destination on %q: %w", name, err)
+	}
+	return nil
+}
+
+// SetIdentityConfigSet binds domain's identity to configSet — see the
+// Provisioner interface's doc comment on why this call, separate from
+// EnsureConfigSet, is what actually makes SES emit an event for a send
+// (C1, review follow-up).
+func (p *awsProvisioner) SetIdentityConfigSet(ctx context.Context, region, domain, configSet string) error {
+	if err := p.checkRegion(region); err != nil {
+		return err
+	}
+	_, err := p.ses.PutEmailIdentityConfigurationSetAttributes(ctx, &sesv2.PutEmailIdentityConfigurationSetAttributesInput{
+		EmailIdentity:        aws.String(domain),
+		ConfigurationSetName: aws.String(configSet),
+	})
+	if err != nil {
+		return fmt.Errorf("mail: set configuration set %q on identity %q: %w", configSet, domain, err)
 	}
 	return nil
 }

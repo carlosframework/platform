@@ -322,6 +322,63 @@ func TestAPIEmailDeclareWritesTheRecord(t *testing.T) {
 	auditedBy(t, fx, app, "email-declare", "alice@keymail.dev", "hello@titogo.example")
 }
 
+// TestAPIEmailStatusCarriesTheDefaultHostEvenWhenNotDeclared (I4, review
+// follow-up): `carlos email enable` with no -from needs the app's default
+// sending host on its VERY FIRST call — before anything has ever been
+// declared, which is exactly the 404 handleAPIEmailStatus gives. The field
+// must ride along on that 404, not only on a 200.
+func TestAPIEmailStatusCarriesTheDefaultHostEvenWhenNotDeclared(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-default-host-404")
+	app := "titogo"
+	if rec := emailRecord(t, fx, app); rec != nil {
+		t.Fatalf("a record exists before any declaration: %+v", rec)
+	}
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusNotFound {
+		t.Fatalf("status = %d %v, want 404 for an undeclared app", status, out)
+	}
+	want := "titogo.bab.oncarlos.com"
+	if got, _ := out["default_host"].(string); got != want {
+		t.Fatalf("default_host = %q, want %q", got, want)
+	}
+}
+
+// TestAPIEmailStatusCarriesTheDefaultHostOnceDeclared: the same field on
+// the ordinary 200 path, once something has actually been declared.
+func TestAPIEmailStatusCarriesTheDefaultHostOnceDeclared(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-default-host-200")
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@titogo.example")
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	want := "titogo.bab.oncarlos.com"
+	if got, _ := out["default_host"].(string); got != want {
+		t.Fatalf("default_host = %q, want %q", got, want)
+	}
+}
+
+// TestAPIEmailStatusDefaultHostEmptyWithNoPlatformSuffix: a deployment with
+// no CARLOS_MAIL_PLATFORM_SUFFIX configured has no zone to default into —
+// default_host must stay empty, which is what keeps the CLI's explicit
+// "no From address" refusal intact rather than defaulting to a bogus host.
+func TestAPIEmailStatusDefaultHostEmptyWithNoPlatformSuffix(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-default-host-empty")
+	fx.srv.cfg.MailDeployment.PlatformSuffix = ""
+	app := "titogo"
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusNotFound {
+		t.Fatalf("status = %d %v, want 404 for an undeclared app", status, out)
+	}
+	if got, _ := out["default_host"].(string); got != "" {
+		t.Fatalf("default_host = %q, want empty with no platform suffix configured", got)
+	}
+}
+
 // TestAPIEmailDeclareRefusesAnUnaddressedFrom: a From with no "@" is refused
 // before anything is written.
 func TestAPIEmailDeclareRefusesAnUnaddressedFrom(t *testing.T) {

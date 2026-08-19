@@ -427,6 +427,29 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 // bounded number of accounts; this is the same shape ListDomains' own
 // callers (mail.Teardown, mail.grantedDomains) already accept for a single
 // account, one level up.
+// domainMatchesEvent reports whether ev's domain attributes to d — either
+// the identity's own domain (the sender-supplied From SES usually reports
+// as mail.source) or, for ANY region, d's recorded custom MAIL FROM
+// subdomain (I6, review follow-up). SES may report the REWRITTEN envelope
+// — mail-<region>.<domain>, the custom MAIL FROM MX target (spec §7) —
+// rather than the sender-supplied From, and when it does, a match against
+// d.Domain alone attributes the event to nothing: every count for that
+// send silently drops, which is a second, independent way the whole of
+// spec §9 (caps, the abuse pause) stops working. Matched against RECORDED
+// values only, never a prefix-strip heuristic — MailFromDomain's shape
+// could change, and this must not assume it.
+func domainMatchesEvent(d *mail.DomainRecord, domain string) bool {
+	if d.Domain == domain {
+		return true
+	}
+	for _, st := range d.Regions {
+		if st != nil && st.MailFrom != "" && st.MailFrom == domain {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 	accts, err := s.store.Accounts()
 	if err != nil {
@@ -452,7 +475,7 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 			continue
 		}
 		for _, d := range domains {
-			if d.Domain != ev.Domain {
+			if !domainMatchesEvent(d, ev.Domain) {
 				continue
 			}
 			for _, app := range d.Apps {

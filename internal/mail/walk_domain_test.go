@@ -218,6 +218,56 @@ func TestEnsureDomainLeavesConfigSetEmptyWithoutSNS(t *testing.T) {
 	}
 }
 
+// C1 (review follow-up): recording a config set NAME in the domain record
+// is not the same as SES actually emitting events for that identity — SES
+// only does that for a send carrying a configuration set, and nothing
+// before this task ever bound the identity to one.  A domain ensured
+// against a deployment WITH an SNS topic must have its identity's default
+// configuration set stamped AT THE PROVISIONER, not just recorded in the
+// bucket.
+func TestEnsureDomainWithSNSStampsTheIdentitysConfigSet(t *testing.T) {
+	ctx := context.Background()
+	s, p, w := release.NewDirStore(t.TempDir()), NewMemProvisioner("1"), dnsrec.NewMemWriter()
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	d := testDeployment() // carries an SNSTopicARN
+
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("EnsureDomain: %v", err)
+	}
+	id, ok := p.Identities[identityKey(d.Region, "seapointish.bag.oncarlos.com")]
+	if !ok {
+		t.Fatal("no identity recorded at the provisioner")
+	}
+	if want := ConfigSetName("bag"); id.ConfigSet != want {
+		t.Fatalf("identity ConfigSet = %q, want %q — SetIdentityConfigSet was never called, so SES "+
+			"would never emit an event for this identity and the daily cap/abuse pause would never fire",
+			id.ConfigSet, want)
+	}
+}
+
+// The symmetric SNS-less case: without a configuration set to bind to,
+// SetIdentityConfigSet must not be called at all — calling it with an
+// empty name would either error at a real backend or silently bind the
+// identity to nothing.
+func TestEnsureDomainWithoutSNSStampsNoIdentityConfigSet(t *testing.T) {
+	ctx := context.Background()
+	s, p, w := release.NewDirStore(t.TempDir()), NewMemProvisioner("1"), dnsrec.NewMemWriter()
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	d := testDeployment()
+	d.SNSTopicARN = ""
+
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("EnsureDomain: %v", err)
+	}
+	id, ok := p.Identities[identityKey(d.Region, "seapointish.bag.oncarlos.com")]
+	if !ok {
+		t.Fatal("no identity recorded at the provisioner")
+	}
+	if id.ConfigSet != "" {
+		t.Fatalf("identity ConfigSet = %q, want empty — no SNS topic means no config set to bind to", id.ConfigSet)
+	}
+}
+
 // acct reaches EnsureTenant — a real backend call — before anything checks
 // it, unless validation gates the walk before that call. app is persisted
 // into the record and later turned into an IAM principal name by other

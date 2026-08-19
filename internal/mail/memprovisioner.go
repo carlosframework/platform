@@ -30,6 +30,11 @@ type MemIdentity struct {
 	DKIMTokens []string
 	MailFrom   string
 	Status     Status
+	// ConfigSet is stamped by SetIdentityConfigSet, mirroring
+	// PutEmailIdentityConfigurationSetAttributes (C1, review follow-up).
+	// Empty until then — including right after EnsureIdentity, which never
+	// sets it itself.
+	ConfigSet string
 }
 
 type MemProvisioner struct {
@@ -125,6 +130,23 @@ func (p *MemProvisioner) EnsureIdentity(_ context.Context, region, domain, mailF
 	}
 	p.Identities[k] = id
 	return Identity{ARN: id.ARN, DKIMTokens: id.DKIMTokens}, nil
+}
+
+// SetIdentityConfigSet models PutEmailIdentityConfigurationSetAttributes:
+// it stamps ConfigSet on an EXISTING identity and errors if there is none —
+// the real backend would 404 too (C1, review follow-up).
+func (p *MemProvisioner) SetIdentityConfigSet(_ context.Context, region, domain, configSet string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("SetIdentityConfigSet"); err != nil {
+		return err
+	}
+	got, ok := p.Identities[identityKey(region, domain)]
+	if !ok {
+		return fmt.Errorf("mail: no identity for %s in %s to set a configuration set on", domain, region)
+	}
+	got.ConfigSet = configSet
+	return nil
 }
 
 func (p *MemProvisioner) IdentityStatus(_ context.Context, region, domain string) (Status, error) {

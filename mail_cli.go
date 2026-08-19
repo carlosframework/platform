@@ -179,11 +179,17 @@ type apiEmailGrant struct {
 }
 
 type apiEmailProvisioned struct {
-	IAMUser   string    `json:"iam_user"`
-	UserARN   string    `json:"user_arn"`
-	KeyID     string    `json:"key_id"`
-	PrevKeyID string    `json:"prev_key_id,omitempty"`
-	Active    bool      `json:"active"`
+	IAMUser   string `json:"iam_user"`
+	UserARN   string `json:"user_arn"`
+	KeyID     string `json:"key_id"`
+	PrevKeyID string `json:"prev_key_id,omitempty"`
+	Active    bool   `json:"active"`
+	// PauseKind distinguishes a per-day CAP pause (clears itself on the
+	// UTC day roll) from a RATE pause or a manual operator pause (neither
+	// ever auto-resumes) — mail.Provisioned.PauseKind's wire form (I3,
+	// review follow-up). "" on an active record, on a manual pause, and on
+	// a record written before this field existed.
+	PauseKind string    `json:"pause_kind,omitempty"`
 	At        time.Time `json:"at"`
 }
 
@@ -235,6 +241,12 @@ type apiEmailReply struct {
 	DailyCap      int                  `json:"daily_cap"`
 	Active        bool                 `json:"active"`
 	Counts        apiEmailCounts       `json:"counts"`
+	// DefaultHost is this app's own host — <app>.<sqid>.<platform-suffix> —
+	// spec §3's default sending identity, computed console-side (I4,
+	// review follow-up: the CLI itself never learns
+	// CARLOS_MAIL_PLATFORM_SUFFIX). Empty when this deployment has no
+	// platform suffix configured.
+	DefaultHost string `json:"default_host,omitempty"`
 }
 
 type apiDNSRecord struct {
@@ -344,7 +356,17 @@ func (s *apiSession) emailStatus(ctx context.Context, a apiAcct, app string) (ap
 		return apiEmailReply{}, err
 	}
 	if status != http.StatusOK {
-		return apiEmailReply{}, mailAPIError(status, body)
+		// Even the "not declared" 404 carries the app's default sending
+		// host (I4, review follow-up) — `carlos email enable` with no
+		// -from needs it on the very FIRST call, before anything has ever
+		// been declared, which is exactly when this branch fires. Best
+		// effort: an unparseable body just leaves DefaultHost empty, same
+		// as a deployment with no platform suffix configured.
+		var partial struct {
+			DefaultHost string `json:"default_host"`
+		}
+		json.Unmarshal(body, &partial)
+		return apiEmailReply{DefaultHost: partial.DefaultHost}, mailAPIError(status, body)
 	}
 	var out apiEmailReply
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -631,6 +653,17 @@ func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct
 	if from == "" && domain != "" {
 		from = "noreply@" + domain
 	}
+	// Spec §3's default identity — the app's own host — computed
+	// console-side and carried on cur (I4, review follow-up). Only when
+	// NEITHER -from NOR -domain named anything, and no prior declaration
+	// supplied one either: this is what makes `carlos email enable -app
+	// X`, with no other flags at all, a one-command story. Empty when
+	// this deployment has no platform suffix configured, in which case
+	// the explicit error below still fires, exactly as before this fix.
+	if from == "" && domain == "" && cur.DefaultHost != "" {
+		domain = cur.DefaultHost
+		from = "noreply@" + domain
+	}
 	if from == "" {
 		return errors.New("no From address to declare — pass -from, or -domain (defaults From to noreply@<domain>)")
 	}
@@ -802,13 +835,29 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 			fmt.Fprintf(w, "  sending: %s (key %s)\n", c.ok("active"), res.Provisioned.KeyID)
 		} else {
 			warnf(w, "  sending: PAUSED — SMTP auth is failing for this app right now")
-			// The record does not carry a causal reason (mail.Provisioned has
-			// no Reason field) — the honest thing to print is the evidence a
-			// member CAN see (today's counts against the cap), not a
-			// diagnosis this reply cannot actually back up.
-			mutedf(w, "    today: %d sends, %d bounces, %d complaints, %d rejects against a cap of %d — "+
-				"check the console's audit log for exactly why; carlos email resume -app %s once it's addressed",
-				res.Counts.Sends, res.Counts.Bounces, res.Counts.Complaints, res.Counts.Rejects, res.DailyCap, res.App)
+			// The record does not carry a causal reason beyond PauseKind
+			// (mail.Provisioned has no free-text Reason field) — the
+			// honest thing to print is the evidence a member CAN see
+			// (today's counts against the cap), not a diagnosis this
+			// reply cannot actually back up.
+			mutedf(w, "    today: %d sends, %d bounces, %d complaints, %d rejects against a cap of %d",
+				res.Counts.Sends, res.Counts.Bounces, res.Counts.Complaints, res.Counts.Rejects, res.DailyCap)
+			// I3 (review follow-up): `carlos email resume` is OPERATOR-only
+			// and 404s for an ordinary member — pointing every paused
+			// member at it, regardless of why, was actively wrong advice.
+			// A CAP pause (PauseKindCap) clears itself on the next UTC day
+			// roll (mailcounts.go's enforceMailLimits); nothing to run. A
+			// RATE pause, or a manual pause this reply carries no kind
+			// for, does not clear on its own and genuinely needs an
+			// operator.
+			switch res.Provisioned.PauseKind {
+			case "cap":
+				mutedf(w, "    daily cap reached — this clears automatically at the next UTC day roll; no action needed")
+			case "rate":
+				mutedf(w, "    bounce/complaint rate over threshold — this does not clear on its own; ask a deployment operator to resume it")
+			default:
+				mutedf(w, "    paused by a deployment operator — ask them to resume it")
+			}
 		}
 		if res.PendingFinish {
 			warnf(w, "  a rotation is pending finish — the previous key is still live: carlos email rotate -finish -app %s", res.App)

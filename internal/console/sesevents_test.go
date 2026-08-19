@@ -5,9 +5,11 @@ package console
 // in member — so what stands between a forged bounce and an automatic pause
 // on a stranger's say-so is exactly what these tests pin: the TopicArn
 // allowlist, the SigningCertURL/SubscribeURL host check (pinned to this
-// deployment's own region when known), certificate chain and subject
-// verification, a redirect guard on both outbound fetches, and the ordering
-// that runs all of it before any network call or trusted field.
+// deployment's own region when known), HTTPS to that pinned host with
+// redirects refused on both outbound fetches, the certificate's subject
+// assertion — NOT a chain build; sesevents.go's file comment records why
+// there is no chain to build for SNS's own signing certificate — and the
+// ordering that runs all of it before any network call or trusted field.
 
 import (
 	"context"
@@ -29,6 +31,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // errFakeSignature stands in for a real crypto failure in the seam tests —
@@ -63,7 +68,9 @@ func notReached(t *testing.T) *httptest.Server {
 }
 
 // The SigningCertURL check is the ENTIRETY of SNS signature security — half
-// of it, along with fetchVerifiedCertKey's chain/subject check. If an
+// of it, along with fetchVerifiedCertKey's subject check (no chain build —
+// sesevents.go's file comment records why there is none to build for SNS's
+// own signing certificate). If an
 // attacker can point it at a host they control, they sign their own message
 // with their own certificate and it verifies — which means forging the
 // bounce events that trigger an automatic pause, on any tenant.
@@ -584,5 +591,87 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 	}
 	if pub.N.Cmp(key.PublicKey.N) != 0 {
 		t.Fatal("verifiedCertKey returned a different key than the one cached")
+	}
+}
+
+// ---- event-to-domain attribution (I6, review follow-up) --------------------
+//
+// ParseEvent attributes an event by the domain of mail.source. If SES
+// reports the REWRITTEN envelope — mail-<region>.<domain>, the custom MAIL
+// FROM MX target (spec §7) — rather than the sender-supplied From, an exact
+// match against DomainRecord.Domain alone attributes the event to nothing,
+// and it is silently dropped from the counts that enforce the cap and trip
+// the abuse pause: a second, independent way spec §9 stops working.
+
+func TestDomainMatchesEventAcceptsTheIdentitysOwnDomain(t *testing.T) {
+	d := &mail.DomainRecord{Domain: "seapointish.bag.oncarlos.com"}
+	if !domainMatchesEvent(d, "seapointish.bag.oncarlos.com") {
+		t.Fatal("the identity's own domain must match")
+	}
+}
+
+func TestDomainMatchesEventAcceptsTheRecordedMailFromForAnyRegion(t *testing.T) {
+	d := &mail.DomainRecord{
+		Domain: "seapointish.bag.oncarlos.com",
+		Regions: map[string]*mail.RegionState{
+			"eu-west-1": {MailFrom: "mail-eu-west-1.seapointish.bag.oncarlos.com"},
+			"us-east-1": {MailFrom: "mail-us-east-1.seapointish.bag.oncarlos.com"},
+		},
+	}
+	if !domainMatchesEvent(d, "mail-eu-west-1.seapointish.bag.oncarlos.com") {
+		t.Fatal("the eu-west-1 MAIL FROM subdomain must match")
+	}
+	if !domainMatchesEvent(d, "mail-us-east-1.seapointish.bag.oncarlos.com") {
+		t.Fatal("a second region's MAIL FROM subdomain must match too")
+	}
+}
+
+func TestDomainMatchesEventRefusesAnUnrelatedDomain(t *testing.T) {
+	d := &mail.DomainRecord{
+		Domain:  "seapointish.bag.oncarlos.com",
+		Regions: map[string]*mail.RegionState{"eu-west-1": {MailFrom: "mail-eu-west-1.seapointish.bag.oncarlos.com"}},
+	}
+	if domainMatchesEvent(d, "unrelated.example.com") {
+		t.Fatal("an unrelated domain must not match — this must stay a match against RECORDED values, never a prefix-strip heuristic")
+	}
+}
+
+// TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope is the
+// end-to-end proof: an SES event reporting the rewritten MAIL FROM envelope
+// (not the identity's own domain) must still land in this app's counts.
+func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "seapointish", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := &mail.DomainRecord{
+		Domain: "seapointish.bag.oncarlos.com",
+		Kind:   mail.KindPlatform,
+		Apps:   []string{"seapointish"},
+		Regions: map[string]*mail.RegionState{
+			"eu-west-1": {
+				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com",
+				MailFrom:    "mail-eu-west-1.seapointish.bag.oncarlos.com",
+				Status:      mail.StatusVerified,
+			},
+		},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	ev := mail.Event{Type: mail.EventSend, Domain: "mail-eu-west-1.seapointish.bag.oncarlos.com", At: now}
+	fx.srv.recordAndEnforceMail(ctx, ev)
+
+	day := now.UTC().Format("2006-01-02")
+	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "seapointish", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Sends != 1 {
+		t.Fatalf("Sends = %d, want 1 — the rewritten MAIL FROM envelope must still attribute to the app", counts.Sends)
 	}
 }

@@ -254,6 +254,29 @@ func mailEffectivePrefix(rec *mail.Record) string {
 	return mail.DefaultEnvPrefix
 }
 
+// mailDefaultHost is the app's own host — <app>.<sqid>.<platform-suffix> —
+// the default identity spec §3 promises (the same shape
+// internal/domains/reconcile.go mints a route for) and the one thing that
+// makes `carlos email enable` with no -from a one-command story (I4,
+// review follow-up). The CLI cannot compute this itself: it never learns
+// CARLOS_MAIL_PLATFORM_SUFFIX, only this console does — so it has to ride
+// along in the reply. Empty when this deployment has no platform suffix
+// configured; the CLI keeps its explicit "no From address" refusal in that
+// case, exactly as before this fix.
+//
+// DELIBERATELY INDEPENDENT OF Config.AppsDomain, the same caution
+// mailDeployment's own doc comment (cmd/console/main.go) already applies:
+// conflating the edge's routing zone with the zone SES identities are
+// verified under would repeat the class of bug #167 already cost this
+// codebase once. This uses ONLY s.cfg.MailDeployment.PlatformSuffix.
+func (s *Server) mailDefaultHost(acct *Account, app string) string {
+	suffix := s.cfg.MailDeployment.PlatformSuffix
+	if suffix == "" {
+		return ""
+	}
+	return app + "." + acct.Sqid + "." + suffix
+}
+
 // mailEffectiveCap mirrors mailcounts.go's enforceMailLimits exactly — the
 // cap a status reply names must be the SAME cap the limiter enforces, or a
 // member reading "cap: 1000" while running on the free tier's 50 would have
@@ -362,7 +385,12 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 	missing := []string{}
 	if rec.Provisioned != nil {
 		wantKeyID := rec.Provisioned.KeyID
-		got, err := mail.EnvDelivered(ctx, s.cfg.Releases, acct.Sqid, app, prefix, wantKeyID)
+		// rec.Declared is guaranteed non-nil here: Provisioned is only ever
+		// set by Enable, which itself requires Declared != nil — so
+		// rec.Declared.From is always the record's CURRENT From (I1,
+		// review follow-up: EnvDelivered compares _FROM's delivered value
+		// against it the same way _USER is compared against KeyID).
+		got, err := mail.EnvDelivered(ctx, s.cfg.Releases, acct.Sqid, app, prefix, wantKeyID, rec.Declared.From)
 		if err != nil {
 			return nil, err
 		}
@@ -378,13 +406,14 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		standalone = []*mail.Standalone{}
 	}
 	return map[string]any{
-		"app":         app,
-		"declared":    rec.Declared,
-		"grant":       rec.Grant,
-		"provisioned": rec.Provisioned,
-		"standalone":  standalone,
-		"domains":     domains,
-		"env_names":   names,
+		"app":          app,
+		"declared":     rec.Declared,
+		"grant":        rec.Grant,
+		"provisioned":  rec.Provisioned,
+		"standalone":   standalone,
+		"default_host": s.mailDefaultHost(acct, app),
+		"domains":      domains,
+		"env_names":    names,
 		// A rotation that minted a new key but has not yet deleted the old
 		// one — the member-visible half of the two-key overlap.
 		"pending_finish": rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "",
@@ -545,7 +574,15 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rec == nil {
-		jsonError(w, http.StatusNotFound, "no email is declared for this app — declare it first")
+		// Still carries default_host (I4, review follow-up), even on this
+		// 404: `carlos email enable` with no -from makes its FIRST call
+		// here, before anything has ever been declared, and that is
+		// exactly when the app's default sending host needs to reach the
+		// CLI for the one-command story to work at all.
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error":        "no email is declared for this app — declare it first",
+			"default_host": s.mailDefaultHost(acct, app),
+		})
 		return
 	}
 	out, err := s.emailReply(ctx, acct, app, rec)
@@ -1012,7 +1049,12 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 	// writing one — it must not touch Active at all.
 	var rec *mail.Record
 	if req.Paused != nil {
-		rec, err = mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, time.Now())
+		// "" — this is the MANUAL (operator) pause/resume door, not an
+		// automatic one; mail.PauseKindCap/PauseKindRate are stamped only
+		// by mailcounts.go's enforceMailLimits (I3, review follow-up). An
+		// empty PauseKind is exactly what makes a manual pause never
+		// auto-resume on the UTC day roll, same as a rate pause.
+		rec, err = mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, "", time.Now())
 		if errors.Is(err, mail.ErrNotProvisioned) {
 			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
 			return

@@ -43,6 +43,16 @@ type Provisioner interface {
 	// EnsureConfigSet creates the event destination that feeds bounce and
 	// complaint ingestion (spec §9).
 	EnsureConfigSet(ctx context.Context, region, name, snsTopicARN string) error
+	// SetIdentityConfigSet binds an identity to the configuration set that
+	// carries SES's event destination (spec §9; C1, review follow-up).
+	// EnsureConfigSet alone creates the SET — it does not touch any
+	// identity. SES only emits events (send, bounce, complaint) for a
+	// message sent WITH a configuration set, so an identity that never
+	// gets this call generates NO events, ever, no matter how many
+	// messages it sends: every count stays zero forever, the daily cap
+	// never enforces, and the automatic abuse pause never fires. Called
+	// once per (region, domain) — idempotent, like every verb here.
+	SetIdentityConfigSet(ctx context.Context, region, domain, configSet string) error
 
 	// EnsureIdentity creates the domain identity, enables Easy DKIM and
 	// sets the custom MAIL FROM subdomain, all idempotently.

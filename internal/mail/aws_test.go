@@ -63,6 +63,7 @@ type stubSES struct {
 	createEmailIdentity                func(*sesv2.CreateEmailIdentityInput) (*sesv2.CreateEmailIdentityOutput, error)
 	getEmailIdentity                   func(*sesv2.GetEmailIdentityInput) (*sesv2.GetEmailIdentityOutput, error)
 	putEmailIdentityMailFromAttributes func(*sesv2.PutEmailIdentityMailFromAttributesInput) (*sesv2.PutEmailIdentityMailFromAttributesOutput, error)
+	putEmailIdentityConfigurationSet   func(*sesv2.PutEmailIdentityConfigurationSetAttributesInput) (*sesv2.PutEmailIdentityConfigurationSetAttributesOutput, error)
 }
 
 func (s *stubSES) CreateTenant(_ context.Context, in *sesv2.CreateTenantInput, _ ...func(*sesv2.Options)) (*sesv2.CreateTenantOutput, error) {
@@ -103,6 +104,13 @@ func (s *stubSES) CreateConfigurationSet(_ context.Context, in *sesv2.CreateConf
 
 func (s *stubSES) CreateConfigurationSetEventDestination(_ context.Context, in *sesv2.CreateConfigurationSetEventDestinationInput, _ ...func(*sesv2.Options)) (*sesv2.CreateConfigurationSetEventDestinationOutput, error) {
 	return &sesv2.CreateConfigurationSetEventDestinationOutput{}, nil
+}
+
+func (s *stubSES) PutEmailIdentityConfigurationSetAttributes(_ context.Context, in *sesv2.PutEmailIdentityConfigurationSetAttributesInput, _ ...func(*sesv2.Options)) (*sesv2.PutEmailIdentityConfigurationSetAttributesOutput, error) {
+	if s.putEmailIdentityConfigurationSet != nil {
+		return s.putEmailIdentityConfigurationSet(in)
+	}
+	return &sesv2.PutEmailIdentityConfigurationSetAttributesOutput{}, nil
 }
 
 var _ sesAPI = (*stubSES)(nil)
@@ -167,6 +175,51 @@ func TestEnsureIdentityRefusesNoTokens(t *testing.T) {
 
 	if _, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com"); err == nil {
 		t.Fatal("EnsureIdentity with zero DKIM tokens returned success, want an error")
+	}
+}
+
+// TestSetIdentityConfigSetCallsThroughWithTheRightNames (C1, review
+// follow-up): this is the ONLY call in the whole package that actually
+// binds an identity to the configuration set carrying SES's event
+// destination — without it SES never emits an event for that identity, no
+// matter how many messages it sends. Pinned here at the AWS-facing layer,
+// not just against the in-memory fake, so a call built with the identity
+// and set-name arguments swapped (or dropped) would fail this test.
+func TestSetIdentityConfigSetCallsThroughWithTheRightNames(t *testing.T) {
+	var gotIdentity, gotConfigSet string
+	stub := &stubSES{
+		putEmailIdentityConfigurationSet: func(in *sesv2.PutEmailIdentityConfigurationSetAttributesInput) (*sesv2.PutEmailIdentityConfigurationSetAttributesOutput, error) {
+			gotIdentity = aws.ToString(in.EmailIdentity)
+			gotConfigSet = aws.ToString(in.ConfigurationSetName)
+			return &sesv2.PutEmailIdentityConfigurationSetAttributesOutput{}, nil
+		},
+	}
+	p := &awsProvisioner{ses: stub, account: "123456789012", region: "eu-west-1"}
+
+	if err := p.SetIdentityConfigSet(context.Background(), "eu-west-1", "example.com", "carlos-bag"); err != nil {
+		t.Fatalf("SetIdentityConfigSet: %v", err)
+	}
+	if gotIdentity != "example.com" {
+		t.Fatalf("EmailIdentity = %q, want %q", gotIdentity, "example.com")
+	}
+	if gotConfigSet != "carlos-bag" {
+		t.Fatalf("ConfigurationSetName = %q, want %q", gotConfigSet, "carlos-bag")
+	}
+}
+
+// A backend failure (e.g. the identity does not exist) must propagate, not
+// be swallowed as though the binding succeeded — a silently-not-bound
+// identity is exactly the C1 defect this whole verb exists to close.
+func TestSetIdentityConfigSetPropagatesBackendError(t *testing.T) {
+	stub := &stubSES{
+		putEmailIdentityConfigurationSet: func(*sesv2.PutEmailIdentityConfigurationSetAttributesInput) (*sesv2.PutEmailIdentityConfigurationSetAttributesOutput, error) {
+			return nil, &sesv2types.NotFoundException{Message: aws.String("no such identity")}
+		},
+	}
+	p := &awsProvisioner{ses: stub, account: "123456789012", region: "eu-west-1"}
+
+	if err := p.SetIdentityConfigSet(context.Background(), "eu-west-1", "example.com", "carlos-bag"); err == nil {
+		t.Fatal("SetIdentityConfigSet swallowed a backend error")
 	}
 }
 
