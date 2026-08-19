@@ -69,6 +69,51 @@ func TestPolicyListsEveryVerifiedARN(t *testing.T) {
 	}
 }
 
+// Steady state is multiple domains per app. Untested single-domain case would
+// allow an implementation that rendered only froms[0] to pass the suite.
+func TestPolicyWithMultipleDomainsAndARNs(t *testing.T) {
+	got, err := SendPolicyJSON([]string{
+		"arn:aws:ses:eu-west-1:1:identity/platform.com",
+		"arn:aws:ses:us-east-1:1:identity/custom.app",
+	}, []string{"platform.com", "custom.app"})
+	if err != nil {
+		t.Fatalf("SendPolicyJSON: %v", err)
+	}
+	d := parsePolicy(t, got)
+	st := d.Statement[0]
+
+	// Check resources
+	if len(st.Resource) != 2 {
+		t.Fatalf("Resource count = %d, want 2", len(st.Resource))
+	}
+	resourceSet := make(map[string]bool)
+	for _, r := range st.Resource {
+		resourceSet[r] = true
+	}
+	if !resourceSet["arn:aws:ses:eu-west-1:1:identity/platform.com"] {
+		t.Fatalf("Resource missing arn:aws:ses:eu-west-1:1:identity/platform.com")
+	}
+	if !resourceSet["arn:aws:ses:us-east-1:1:identity/custom.app"] {
+		t.Fatalf("Resource missing arn:aws:ses:us-east-1:1:identity/custom.app")
+	}
+
+	// Check from addresses
+	froms := st.Condition["StringLike"]["ses:FromAddress"]
+	if len(froms) != 2 {
+		t.Fatalf("ses:FromAddress count = %d, want 2", len(froms))
+	}
+	fromSet := make(map[string]bool)
+	for _, f := range froms {
+		fromSet[f] = true
+	}
+	if !fromSet["*@platform.com"] {
+		t.Fatalf("ses:FromAddress missing *@platform.com")
+	}
+	if !fromSet["*@custom.app"] {
+		t.Fatalf("ses:FromAddress missing *@custom.app")
+	}
+}
+
 // An empty grant must not render a policy that permits everything. Refusing
 // is the only safe direction: a wildcard here would let one app send as any
 // identity in the estate.
@@ -101,5 +146,9 @@ func TestUserNamesAreStableAndDistinct(t *testing.T) {
 	// plus the rotation overlap.
 	if StandaloneUserName("bag", "seapointish", "laptop") == UserName("bag", "seapointish") {
 		t.Fatal("standalone credential collided with the delivered user")
+	}
+	// App names allow hyphens, so ensure no collision with a different separator.
+	if StandaloneUserName("bag", "see", "laptop") == UserName("bag", "see-s-laptop") {
+		t.Fatal("standalone credential collided with a hyphenated app name")
 	}
 }

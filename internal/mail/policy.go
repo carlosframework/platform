@@ -31,7 +31,7 @@ func UserName(acct, app string) string { return "carlos-mail-" + acct + "-" + ap
 // already spend both. A standalone key on the shared user would work until
 // the first rotation and then make rotation impossible.
 func StandaloneUserName(acct, app, name string) string {
-	return "carlos-mail-" + acct + "-" + app + "-s-" + name
+	return "carlos-mail-" + acct + "-" + app + "+s+" + name
 }
 
 // SendPolicyJSON renders the policy for a set of verified identity ARNs and
@@ -41,6 +41,9 @@ func StandaloneUserName(acct, app, name string) string {
 // An empty grant returns an error rather than a permissive document: the
 // failure worth having is "this app cannot send", never "this app can send
 // as anything in the estate".
+// Each ARN must have the shape arn:aws:ses:<region>:<account-id>:identity/<name>,
+// the identity name must not contain wildcards, and it must be either exactly
+// one of the domains or a parent domain of one of them.
 func SendPolicyJSON(identityARNs, domains []string) (string, error) {
 	if len(identityARNs) == 0 {
 		return "", fmt.Errorf("mail: refusing to render a send policy with no identity ARNs")
@@ -59,8 +62,32 @@ func SendPolicyJSON(identityARNs, domains []string) (string, error) {
 		froms = append(froms, "*@"+d)
 	}
 	for _, arn := range identityARNs {
-		if !strings.HasPrefix(arn, "arn:") {
+		// Validate ARN shape: arn:aws:ses:<region>:<account-id>:identity/<name>
+		parts := strings.Split(arn, ":")
+		if len(parts) < 6 || parts[0] != "arn" || parts[1] != "aws" || parts[2] != "ses" {
 			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
+		}
+		// Extract identity name from the resource part
+		resourceParts := strings.SplitN(parts[5], "/", 2)
+		if len(resourceParts) != 2 || resourceParts[0] != "identity" {
+			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
+		}
+		identityName := resourceParts[1]
+		// Refuse wildcards in the identity name
+		if strings.Contains(identityName, "*") || strings.Contains(identityName, "?") {
+			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
+		}
+		// Check that identity matches domains: either exactly one of them,
+		// or a parent domain of one of them.
+		found := false
+		for _, d := range domains {
+			if identityName == d || strings.HasSuffix(d, "."+identityName) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", fmt.Errorf("mail: identity %q in ARN %q does not match any granted domain", identityName, arn)
 		}
 	}
 	doc := map[string]any{
