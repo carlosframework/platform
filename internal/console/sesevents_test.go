@@ -16,12 +16,14 @@ import (
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -437,18 +439,25 @@ func TestVerifySNSSignatureBytesRefusesAnUnknownVersion(t *testing.T) {
 	}
 }
 
-// ---- fetchVerifiedCertKey: the certificate chain/subject check -----------
+// ---- fetchVerifiedCertKey: the trust model that survived four rounds ----
+//
+// There is no chain to verify for SNS's own signing certificate (see
+// sesevents.go's package comment, "Round 4") — what's left is: fetched over
+// HTTPS (TLS chain validated by the http client itself), from a pinned
+// host, with no redirect followed, and the certificate's own subject
+// checked against snsCertDNSName. The tests below exercise exactly that
+// combination through fetchVerifiedCertKey ITSELF — not through a
+// hand-rolled x509.Verify call with its own options, which is what let
+// three mutations (dropping the Intermediates pool, asserting the regional
+// host, and fully reverting the round-2 cert fix) all pass unnoticed in an
+// earlier round: nothing exercised the real function on a happy path, so a
+// broken happy path had nothing to break loudly.
 
-// selfSignedTestCertPEM builds a certificate that is internally well-formed
-// — it parses, and its SAN matches snsCertDNSName exactly — but is signed
-// by nothing anyone trusts: exactly what an attacker running
-// `openssl req -x509` on their own laptop produces. The SAN is deliberately
-// the FIXED constant, not whatever host happens to serve it (round-3 fix to
-// this fixture): fetchVerifiedCertKey no longer checks the fetch host at
-// all, so a fixture whose SAN was the serving host's address would trip the
-// DNSName check before chain verification is even reached, proving nothing
-// about the chain check specifically. See TestFetchVerifiedCertKeyRefusesASelfSignedCert.
-func selfSignedTestCertPEM(t *testing.T) []byte {
+// genLeafCert builds a single self-signed leaf certificate for cn — usable
+// as BOTH a TLS server certificate and as the body fetchVerifiedCertKey
+// parses — mirroring AWS's actual wire format exactly: one bare leaf, never
+// an intermediate.
+func genLeafCert(t *testing.T, cn string) (der []byte, cert *x509.Certificate, key *rsa.PrivateKey) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -456,40 +465,103 @@ func selfSignedTestCertPEM(t *testing.T) []byte {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: snsCertDNSName},
-		DNSNames:              []string{snsCertDNSName},
+		Subject:               pkix.Name{CommonName: cn},
+		DNSNames:              []string{cn},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	cert, err = x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der, cert, key
 }
 
-// CRITICAL-2 regression test: a certificate whose SUBJECT matches exactly
-// what fetchVerifiedCertKey asserts (snsCertDNSName) must still be REFUSED
-// if nothing trusted signed it. Because the SAN matches, the DNSName check
-// inside cert.Verify passes trivially — what refuses this certificate is
-// ONLY the chain check, which is the property this test needs to isolate
-// (see the round-3 fix note on selfSignedTestCertPEM: the previous fixture
-// used a SAN that did not match the check at all, so it was refused by the
-// hostname mismatch and never reached the chain logic — a mutation that
-// deleted chain verification entirely still passed).
-func TestFetchVerifiedCertKeyRefusesASelfSignedCert(t *testing.T) {
-	certPEM := selfSignedTestCertPEM(t)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// hijackFetchClient points the package-level snsFetchClient at a local TLS
+// listener for the duration of the calling test: a custom Transport whose
+// DialContext ignores the requested address entirely and always dials
+// listenerAddr, while trusting ONLY trust (added directly to a fresh
+// RootCAs pool as its own anchor). The request's URL host is left
+// untouched, so Go's normal TLS hostname verification still runs for real —
+// against the certificate the local listener actually presents — the same
+// as it would over a genuine network path to the genuine pinned host.
+// Restored automatically via t.Cleanup.
+func hijackFetchClient(t *testing.T, listenerAddr string, trust *x509.Certificate) {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(trust)
+	orig := snsFetchClient
+	snsFetchClient = &http.Client{
+		CheckRedirect: orig.CheckRedirect,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, listenerAddr)
+			},
+			TLSClientConfig: &tls.Config{RootCAs: roots},
+		},
+	}
+	t.Cleanup(func() { snsFetchClient = orig })
+}
+
+// newHijackedCertServer starts a local httptest TLS server presenting
+// serverDER as its own TLS certificate, whose handler serves certPEM as the
+// response body — modelling a real SigningCertURL fetch, where the TLS
+// certificate the far end presents and the PEM content it serves need not
+// be (and for this fixture, are) the same bytes.
+func newHijackedCertServer(t *testing.T, der []byte, key *rsa.PrivateKey, certPEM []byte) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write(certPEM)
 	}))
-	defer ts.Close()
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	return ts
+}
 
-	_, err := fetchVerifiedCertKey(context.Background(), ts.URL)
-	if err == nil {
-		t.Fatal("a self-signed certificate (with a matching subject) passed chain verification")
+// THE HAPPY PATH, missing until this round: a certificate shaped exactly
+// like AWS's real one — a single bare leaf, subject sns.amazonaws.com, no
+// intermediate, fetched over a TLS connection whose chain the http client
+// validates itself — must be ACCEPTED by fetchVerifiedCertKey, and the
+// public key it returns must be the fixture's own.
+func TestFetchVerifiedCertKeyAcceptsTheRealShape(t *testing.T) {
+	der, leaf, key := genLeafCert(t, snsCertDNSName)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	ts := newHijackedCertServer(t, der, key, certPEM)
+	hijackFetchClient(t, ts.Listener.Addr().String(), leaf)
+
+	pub, err := fetchVerifiedCertKey(context.Background(), "https://"+snsCertDNSName+"/SimpleNotificationService.pem")
+	if err != nil {
+		t.Fatalf("a real-shaped SNS certificate (single bare leaf, subject %s, no intermediate) was refused: %v", snsCertDNSName, err)
+	}
+	if pub.N.Cmp(key.PublicKey.N) != 0 {
+		t.Fatal("fetchVerifiedCertKey returned a different key than the fixture's own")
+	}
+}
+
+// The subject assertion is now the ONLY check standing between an
+// authentically-fetched (valid TLS, pinned dial target, no redirect) but
+// WRONG-content certificate and treating it as SNS's own — there is no
+// chain check left to catch this (see fetchVerifiedCertKey's doc comment).
+// A certificate whose subject is NOT sns.amazonaws.com must still be
+// refused even though everything about how it was fetched is legitimate.
+func TestFetchVerifiedCertKeyRefusesAWrongSubject(t *testing.T) {
+	const wrongCN = "not-sns.example.com"
+	der, leaf, key := genLeafCert(t, wrongCN)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	ts := newHijackedCertServer(t, der, key, certPEM)
+	hijackFetchClient(t, ts.Listener.Addr().String(), leaf)
+
+	if _, err := fetchVerifiedCertKey(context.Background(), "https://"+wrongCN+"/x.pem"); err == nil {
+		t.Fatal("a certificate with the wrong subject was accepted")
 	}
 }
 
@@ -512,108 +584,5 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 	}
 	if pub.N.Cmp(key.PublicKey.N) != 0 {
 		t.Fatal("verifiedCertKey returned a different key than the one cached")
-	}
-}
-
-// ---- decodeCertChain: leaf vs. intermediates -----------------------------
-
-// testCA builds either a self-signed root (parent == nil) or a certificate
-// issued by parent/parentKey — enough machinery to build a real,
-// independently-verifiable two-level chain entirely offline.
-func testCA(t *testing.T, cn string, parent *x509.Certificate, parentKey *rsa.PrivateKey) (*rsa.PrivateKey, *x509.Certificate) {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(time.Now().UnixNano()),
-		Subject:               pkix.Name{CommonName: cn},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	signerCert, signerKey := tmpl, key
-	if parent != nil {
-		signerCert, signerKey = parent, parentKey
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, signerCert, &key.PublicKey, signerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return key, cert
-}
-
-// testLeaf builds a non-CA certificate for dnsName, issued by parent.
-func testLeaf(t *testing.T, dnsName string, parent *x509.Certificate, parentKey *rsa.PrivateKey) *x509.Certificate {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: dnsName},
-		DNSNames:     []string{dnsName},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cert
-}
-
-func pemEncodeCert(c *x509.Certificate) []byte {
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-}
-
-// ROUND-3 FIX regression test, entirely offline: decodeCertChain must treat
-// the FIRST PEM block as the leaf and every subsequent block as an
-// intermediate — and the intermediate must actually be NECESSARY for the
-// leaf to chain, mirroring the real SNS leaf, which the round-2 review
-// proved does not chain to a system root without its own intermediate
-// ("Amazon RSA 2048 M01"). A root that is trusted only within this test
-// (never the real system pool) makes the whole chain independently
-// verifiable without any network access or system trust store changes.
-func TestDecodeCertChainSeparatesLeafFromIntermediates(t *testing.T) {
-	rootKey, rootCert := testCA(t, "Test Root CA", nil, nil)
-	interKey, interCert := testCA(t, "Test Intermediate CA", rootCert, rootKey)
-	leafCert := testLeaf(t, snsCertDNSName, interCert, interKey)
-
-	blob := append(pemEncodeCert(leafCert), pemEncodeCert(interCert)...)
-	leaf, intermediates, err := decodeCertChain(blob)
-	if err != nil {
-		t.Fatalf("decodeCertChain: %v", err)
-	}
-	if leaf.Subject.CommonName != leafCert.Subject.CommonName {
-		t.Fatalf("leaf = %q, want %q — the first block must be the leaf", leaf.Subject.CommonName, leafCert.Subject.CommonName)
-	}
-
-	roots := x509.NewCertPool()
-	roots.AddCert(rootCert)
-
-	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: snsCertDNSName, Intermediates: intermediates, Roots: roots}); err != nil {
-		t.Fatalf("leaf+intermediate did not verify against its own trusted root: %v", err)
-	}
-	// Prove the intermediate is NECESSARY, not incidental: the same leaf,
-	// against the same root, with no intermediate supplied, must fail. This
-	// is exactly the shape of the real Amazon leaf per the round-2 review —
-	// if this assertion did not hold, the fixture would prove nothing about
-	// needing decodeCertChain to carry the intermediate through at all.
-	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: snsCertDNSName, Roots: roots}); err == nil {
-		t.Fatal("leaf verified against its root with NO intermediate — the fixture proves nothing about needing one")
 	}
 }

@@ -10,16 +10,38 @@
 // where the verifying certificate may come from, and verify the signature
 // before trusting any field the message carries.
 //
+// THE TRUST MODEL, IN ONE PARAGRAPH (read this before touching anything
+// below — four review rounds of history follow it, and the history is
+// there so the model doesn't get "corrected" back to something that
+// already failed): this door does NOT verify a certificate chain for SNS's
+// signing certificate, and that is deliberate. Trust instead comes from
+// THREE things together — the request is HTTPS (so the fetch itself rides
+// on a TLS connection whose OWN chain the Go http client already validates
+// against system roots — that is the chain check, done at the transport
+// layer, which is the only layer where it can actually succeed); the host
+// is PINNED to this deployment's own sns.<region>.amazonaws.com (or a
+// region-shaped fallback), so the TLS-validated connection is going
+// somewhere that is provably SNS's own infrastructure and not a stranger's;
+// and REDIRECTS are refused, so a 3xx response from that pinned, validated
+// host cannot hand control to a different, unvalidated one. On top of that,
+// the downloaded certificate's own subject is checked against
+// snsCertDNSName as a sanity check (catches a misconfigured or
+// wrong-endpoint response), NOT as a trust decision — there is no chain
+// verification of the certificate BODY at all, because (see Round 4 below)
+// there is no chain a client can build for it.
+//
 // SECURITY: validSigningCertURL and fetchVerifiedCertKey TOGETHER are the
 // entirety of SNS signature security. SNS tells the receiver where to fetch
 // the certificate that verifies the message — so an unvalidated URL, or an
-// unverified certificate, lets anyone who can reach this endpoint host
+// unvalidated certificate, lets anyone who can reach this endpoint host
 // their own certificate, sign their own payload, and have it verify. The
 // consequence here is not merely bad data: forged bounce events trip the
 // automatic pause, so it is a remote off-switch for any tenant's email.
 //
 // A host allowlist is NOT a signer identity by itself, and a parsed
-// certificate is NOT a verified one — two review rounds' worth of fixes
+// certificate is NOT a verified one — but ALSO, a certificate chain is not
+// always buildable, and code that insists on building one anyway can fail
+// closed on every legitimate message. Four review rounds' worth of fixes
 // live in this file because each of those was true in turn:
 //
 //   - Round 1: the original check accepted any *.amazonaws.com host, which
@@ -33,23 +55,45 @@
 //     not.
 //   - Round 2 (C2): the certificate was parsed and its public key trusted
 //     with no chain verification and no subject check at all — a
-//     self-signed certificate would have verified. fetchVerifiedCertKey now
-//     checks the chain against system roots AND the subject SNS's real
-//     certificate carries.
-//   - Round 3 (C2 fixed-closed bug): the FIRST attempt at C2 asserted
-//     DNSName against the FETCH host (e.g. sns.eu-west-1.amazonaws.com) and
-//     decoded only the first PEM block, discarding any intermediate — but a
-//     genuine SNS signing certificate names "sns.amazonaws.com" (one
-//     identity for the whole service, not one per region) and does not
-//     chain to a system root without its intermediate. That combination
-//     failed closed on every real message. fetchVerifiedCertKey now decodes
-//     every PEM block (leaf plus intermediates) and asserts the FIXED
-//     subject SNS actually uses, not the fetch host.
+//     self-signed certificate would have verified.
+//   - Round 3 (C2 fixed-closed bug, attempt 1): the FIRST attempt at C2
+//     asserted DNSName against the FETCH host (e.g.
+//     sns.eu-west-1.amazonaws.com) and decoded only the first PEM block,
+//     discarding any intermediate — but a genuine SNS signing certificate
+//     names "sns.amazonaws.com" (one identity for the whole service, not
+//     one per region), so this failed closed on every real message.
 //   - Round 3 (redirect guard): both outbound fetches used
 //     http.DefaultClient, which follows redirects — for the SubscribeURL
 //     fetch specifically, a redirect target is never re-validated against
 //     the host pin, so following one defeats it outright. Both fetches now
-//     use a client that refuses to follow a redirect at all.
+//     use snsFetchClient, which refuses to follow a redirect at all. (This
+//     fix stands; it is not touched by Round 4.)
+//   - Round 4 (C2 fixed-closed bug, attempt 2 — the SECOND reversal on this
+//     paragraph, and the one that stuck): attempt 1's fix DID assert the
+//     right subject, but it also tried to build an Intermediates pool from
+//     the response and verify the chain against system roots. THIS ALSO
+//     FAILS CLOSED, for a completely different reason than attempt 1's:
+//     AWS serves EXACTLY ONE certificate in a real SigningCertURL response
+//     — a bare leaf, no bundled intermediate (verified: `grep -c 'BEGIN
+//     CERTIFICATE'` on a real captured SimpleNotificationService-*.pem is
+//     1). That leaf's issuer is an intermediate CA (e.g. "Amazon RSA 2048
+//     M04") distributed via the leaf's AIA (Authority Information Access)
+//     extension — which Go's x509.Verify never fetches; it does not chase
+//     AIA. System root stores hold only the top-level Amazon Root CA
+//     certificates, several hops above that intermediate. So an
+//     Intermediates pool built only from what the response contains is
+//     ALWAYS empty against a real message, and cert.Verify against system
+//     roots always returns "certificate signed by unknown authority" —
+//     proven directly against a real captured certificate, with
+//     CurrentTime set inside its validity window so expiry could not mask
+//     the result. Every reference implementation agrees there is no chain
+//     to build here: aws-sdk-ruby's message_verifier.rb, robbiet480/go.sns,
+//     and AWS's own documented `openssl x509 -pubkey -noout` procedure all
+//     decode exactly ONE certificate block and verify no chain at all.
+//     fetchVerifiedCertKey now does the same: decode one leaf, assert its
+//     subject, done — no x509.CertPool, no Intermediates, no cert.Verify.
+//     DO NOT reintroduce a chain build here without re-deriving why it was
+//     removed twice.
 package console
 
 import (
@@ -458,69 +502,40 @@ func (s *Server) verifiedCertKey(ctx context.Context, certURL string) (*rsa.Publ
 // what remains unproven until a real message arrives.
 const snsCertDNSName = "sns.amazonaws.com"
 
-// decodeCertChain splits a PEM-encoded response body into its leaf
-// certificate (the first CERTIFICATE block) and every subsequent
-// CERTIFICATE block as an intermediates pool.
+// fetchVerifiedCertKey downloads the certificate at certURL and returns its
+// RSA public key. certURL is assumed already pinned (validSigningCertURL)
+// and fetched with redirects refused (snsFetchClient) — those two, plus the
+// TLS chain validation the http client performs automatically as part of
+// making an HTTPS request, are what make the BYTES this function receives
+// trustworthy. See the package comment's "TRUST MODEL" paragraph for the
+// full picture.
 //
-// ROUND-3 FIX: the previous version decoded only the FIRST PEM block and
-// discarded anything after it. A genuine Amazon leaf certificate does not
-// chain to a system root on its own — proven live, during the round-2
-// review, against the actual TLS leaf of sns.eu-west-1.amazonaws.com, which
-// fails chain verification until its intermediate ("Amazon RSA 2048 M01")
-// is supplied — so a signing-cert response that legitimately bundles an
-// intermediate was being silently truncated to just the part that can never
-// verify alone. This is what fixes-closed-on-every-real-message meant in
-// the round-3 review.
-func decodeCertChain(certPEM []byte) (leaf *x509.Certificate, intermediates *x509.CertPool, err error) {
-	intermediates = x509.NewCertPool()
-	rest := certPEM
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		c, perr := x509.ParseCertificate(block.Bytes)
-		if perr != nil {
-			return nil, nil, fmt.Errorf("sns: parsing signing cert: %w", perr)
-		}
-		if leaf == nil {
-			leaf = c
-		} else {
-			intermediates.AddCert(c)
-		}
-	}
-	if leaf == nil {
-		return nil, nil, fmt.Errorf("sns: signing cert response contained no PEM certificate")
-	}
-	return leaf, intermediates, nil
-}
-
-// fetchVerifiedCertKey downloads the certificate (and any bundled
-// intermediates) at certURL and returns its RSA public key, but only once
-// it has passed BOTH of two independent checks (CRITICAL-2 fix) — neither
-// is sufficient alone:
+// NO CHAIN IS BUILT OR VERIFIED FOR THE CERTIFICATE ITSELF, DELIBERATELY.
+// This reverses an EARLIER fix in this same file — twice (see the package
+// comment, "Round 4") — and the removal is deliberate, not an oversight to
+// "fix" back:
 //
-//   - Its chain verifies against the system root pool, using any
-//     intermediate certificates the response bundled alongside the leaf.
-//     Without this, a certificate that merely PARSES is trusted — a
-//     self-signed certificate generated on an attacker's laptop, or any
-//     other certificate not actually issued by a CA anyone trusts, would
-//     verify a forged signature.
-//   - It is valid for snsCertDNSName — the fixed subject every genuine SNS
-//     signing certificate carries, NOT the regional host certURL was
-//     fetched from (that was round 2's C2 fix, and it was wrong: SNS names
-//     one identity for the whole service). Without this, a validly-issued
-//     certificate for a completely different (but still
-//     amazonaws.com-hosted) service could be swapped in for SNS's own —
-//     chain verification alone says "some CA vouches for this cert", not
-//     "this cert speaks for SNS".
+//   - AWS serves EXACTLY ONE certificate in a real SigningCertURL response
+//     — a bare leaf, with no bundled intermediate.
+//   - That leaf's issuer is an intermediate CA distributed via the leaf's
+//     AIA extension, which Go's x509.Verify never fetches (no AIA
+//     chasing). System root stores hold only the top-level Amazon Root CA
+//     certificates, several hops above that intermediate.
+//   - So a chain built ONLY from what the response contains is ALWAYS
+//     empty against a real message, and verifying it against system roots
+//     ALWAYS fails with "certificate signed by unknown authority" —
+//     proven directly against a real captured certificate. Every
+//     reference implementation (aws-sdk-ruby's message_verifier.rb,
+//     robbiet480/go.sns, AWS's own documented `openssl x509 -pubkey
+//     -noout` procedure) agrees: decode one leaf, verify no chain.
 //
-// Uses snsFetchClient, never http.DefaultClient, so this fetch cannot be
-// redirected to an unpinned host either.
+// What remains is the ONE check that both means something and can actually
+// succeed: the certificate's own subject must be snsCertDNSName — SNS's
+// fixed identity, not the regional host it happened to be fetched from.
+// This is a SANITY check, not a trust decision on its own — it catches a
+// misconfigured or wrong-endpoint response, and it is deliberately paired
+// with the host pin and redirect guard elsewhere, which are what make the
+// FETCH itself trustworthy in the first place.
 func fetchVerifiedCertKey(ctx context.Context, certURL string) (*rsa.PublicKey, error) {
 	fctx, cancel := context.WithTimeout(ctx, sesFetchTimeout)
 	defer cancel()
@@ -540,15 +555,16 @@ func fetchVerifiedCertKey(ctx context.Context, certURL string) (*rsa.PublicKey, 
 	if err != nil {
 		return nil, fmt.Errorf("sns: reading signing cert: %w", err)
 	}
-	leaf, intermediates, err := decodeCertChain(certPEM)
-	if err != nil {
-		return nil, err
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil, fmt.Errorf("sns: signing cert is not PEM")
 	}
-	// Chain (system roots, plus any bundled intermediates) and subject, in
-	// one call: nil Roots defaults to the system pool, and DNSName
-	// additionally requires the leaf to be valid for SNS's own identity.
-	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: snsCertDNSName, Intermediates: intermediates}); err != nil {
-		return nil, fmt.Errorf("sns: signing cert failed chain/subject verification: %w", err)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("sns: parsing signing cert: %w", err)
+	}
+	if err := leaf.VerifyHostname(snsCertDNSName); err != nil {
+		return nil, fmt.Errorf("sns: signing cert subject is not %s: %w", snsCertDNSName, err)
 	}
 	pub, ok := leaf.PublicKey.(*rsa.PublicKey)
 	if !ok {
