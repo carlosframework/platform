@@ -145,3 +145,42 @@ func TestPartialSurvivesWhenSomethingWasDiscovered(t *testing.T) {
 		t.Fatal("failures must be named in Partial")
 	}
 }
+
+// A tagged resource that happens to share its trailing ARN component with
+// an unrelated typed resource's name must NOT be swallowed by dedup: only
+// a literal Resource.ID match may suppress a catch-all entry. Before this
+// fix, add() also seeded the bare trailing component of every resource's
+// ID into seen, so an IAM role named "worker" silently dropped an SQS
+// queue also named "worker" — a common naming collision, not a rare one.
+func TestCatchAllSurvivesTrailingNameCollision(t *testing.T) {
+	factory := func(region string) Clients {
+		return Clients{
+			IAM: &fakeIAM{
+				roles: &iam.ListRolesOutput{Roles: []iamtypes.Role{
+					{RoleName: aws.String("worker"), Arn: aws.String("arn:aws:iam::1234:role/worker")},
+				}},
+				users:    &iam.ListUsersOutput{},
+				attached: &iam.ListAttachedRolePoliciesOutput{},
+			},
+			Tagging: &fakeTagging{out: &resourcegroupstaggingapi.GetResourcesOutput{
+				ResourceTagMappingList: []rgtypes.ResourceTagMapping{
+					{ResourceARN: aws.String("arn:aws:sqs:eu-west-1:1234:worker")},
+				},
+			}},
+		}
+	}
+	p := newWithFactory(factory, "eu-west-1", []string{"eu-west-1"}, "1234")
+
+	inv, err := p.Inventory(context.Background())
+	if err != nil {
+		t.Fatalf("Inventory: %v", err)
+	}
+	identities := inv.ByKind(infraview.KindIdentity)
+	if len(identities) != 1 {
+		t.Fatalf("identities = %d, want 1 (the IAM role)", len(identities))
+	}
+	others := inv.ByKind(infraview.KindOther)
+	if len(others) != 1 || others[0].NativeType != "sqs" {
+		t.Fatalf("others = %+v, want the SQS queue to survive sharing the trailing name %q with the IAM role", others, "worker")
+	}
+}

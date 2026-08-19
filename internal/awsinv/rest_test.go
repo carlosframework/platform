@@ -3,6 +3,7 @@ package awsinv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -213,9 +214,117 @@ func TestRoute53PaginationStopsWhenCursorDoesNotAdvance(t *testing.T) {
 	if len(partial) == 0 {
 		t.Fatal("a stalled cursor must be named in partial, not silently truncate the zone")
 	}
-	zone := find(rs, infraview.KindDNSZone, "/hostedzone/Z2")
+	zone := find(rs, infraview.KindDNSZone, "Z2")
 	if zone == nil {
 		t.Fatal("the zone itself must still be returned even though pagination stalled")
+	}
+}
+
+// fakeRoute53AdvancingIdentifier simulates a weighted/latency/geolocation/
+// failover record set spanning THREE pages, where the second-to-third page
+// boundary repeats the SAME name and type and only NextRecordIdentifier
+// moves. Two pages alone can't distinguish the fix (the second page can
+// coincidentally end the response too), so this needs a run where the
+// name+type also repeats mid-stream, which is exactly what a stall check
+// blind to the identifier misreads as "the cursor didn't move".
+type fakeRoute53AdvancingIdentifier struct {
+	zones *route53.ListHostedZonesOutput
+	calls int
+}
+
+func (f *fakeRoute53AdvancingIdentifier) ListHostedZones(context.Context, *route53.ListHostedZonesInput, ...func(*route53.Options)) (*route53.ListHostedZonesOutput, error) {
+	return f.zones, nil
+}
+
+func (f *fakeRoute53AdvancingIdentifier) ListResourceRecordSets(_ context.Context, in *route53.ListResourceRecordSetsInput, _ ...func(*route53.Options)) (*route53.ListResourceRecordSetsOutput, error) {
+	f.calls++
+	const name = "weighted.carlosframework.com."
+	switch f.calls {
+	case 1:
+		return &route53.ListResourceRecordSetsOutput{
+			ResourceRecordSets: []r53types.ResourceRecordSet{
+				{
+					Name: aws.String(name), Type: r53types.RRTypeA,
+					SetIdentifier:   aws.String("primary"),
+					ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("52.0.0.10")}},
+				},
+			},
+			IsTruncated:          true,
+			NextRecordName:       aws.String(name),
+			NextRecordType:       r53types.RRTypeA,
+			NextRecordIdentifier: aws.String("secondary"),
+		}, nil
+	case 2:
+		if aws.ToString(in.StartRecordIdentifier) != "secondary" {
+			return nil, fmt.Errorf("want StartRecordIdentifier=secondary, got %q", aws.ToString(in.StartRecordIdentifier))
+		}
+		// SAME name and type as the cursor we were just handed — only the
+		// identifier is different. A stall check that ignores the
+		// identifier sees name+type match and stops here, one page short.
+		return &route53.ListResourceRecordSetsOutput{
+			ResourceRecordSets: []r53types.ResourceRecordSet{
+				{
+					Name: aws.String(name), Type: r53types.RRTypeA,
+					SetIdentifier:   aws.String("secondary"),
+					ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("52.0.0.11")}},
+				},
+			},
+			IsTruncated:          true,
+			NextRecordName:       aws.String(name),
+			NextRecordType:       r53types.RRTypeA,
+			NextRecordIdentifier: aws.String("tertiary"),
+		}, nil
+	case 3:
+		if aws.ToString(in.StartRecordIdentifier) != "tertiary" {
+			return nil, fmt.Errorf("want StartRecordIdentifier=tertiary, got %q", aws.ToString(in.StartRecordIdentifier))
+		}
+		return &route53.ListResourceRecordSetsOutput{
+			ResourceRecordSets: []r53types.ResourceRecordSet{
+				{
+					Name: aws.String(name), Type: r53types.RRTypeA,
+					SetIdentifier:   aws.String("tertiary"),
+					ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("52.0.0.12")}},
+				},
+			},
+			IsTruncated: false,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unexpected extra call %d", f.calls)
+	}
+}
+
+// The identical-name-and-type case at a page boundary must keep paginating
+// (and then terminate normally) rather than being misclassified as a
+// stall — the name/type/identifier triple only counts as stalled when ALL
+// THREE are unchanged from the request just made.
+func TestRoute53PaginationAdvancesOnIdentifierAlone(t *testing.T) {
+	f := &fakeRoute53AdvancingIdentifier{
+		zones: &route53.ListHostedZonesOutput{HostedZones: []r53types.HostedZone{
+			{Id: aws.String("/hostedzone/Z3"), Name: aws.String("carlosframework.com.")},
+		}},
+	}
+	rs, partial := route53Resources(context.Background(), f)
+	if len(partial) != 0 {
+		t.Fatalf("partial = %v, want none (an identifier-only advance must not be treated as a stall)", partial)
+	}
+	if f.calls != 3 {
+		t.Fatalf("ListResourceRecordSets calls = %d, want 3 (all three pages fetched)", f.calls)
+	}
+	dnsRecords := 0
+	for _, r := range rs {
+		if r.Kind == infraview.KindDNSRecord {
+			dnsRecords++
+		}
+	}
+	if dnsRecords != 3 {
+		t.Fatalf("dns_record resources = %d, want 3 (one per weighted record set member across all three pages)", dnsRecords)
+	}
+	zone := find(rs, infraview.KindDNSZone, "Z3")
+	if zone == nil {
+		t.Fatal("no zone produced")
+	}
+	if zone.Attr("record_count") != "3" {
+		t.Errorf("record_count = %q, want 3", zone.Attr("record_count"))
 	}
 }
 

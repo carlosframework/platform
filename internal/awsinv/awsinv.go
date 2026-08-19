@@ -105,18 +105,20 @@ func (p *Provider) Inventory(ctx context.Context) (infraview.Inventory, error) {
 	note := func(lines []string) {
 		inv.Partial = append(inv.Partial, lines...)
 	}
+	// seen is keyed on the literal Resource.ID only. A global bare-trailing-
+	// component seeding was tried here and removed: catchAll's parsed id is
+	// always an ARN's bare tail, so seeding every typed resource's tail too
+	// meant an IAM role or user named "worker" would seed "worker" into
+	// seen and silently swallow an unrelated SQS queue, Lambda function, or
+	// SNS topic sharing that same tail — a common naming collision. Any
+	// mapping whose typed ID needs to equal the catch-all's parsed id (the
+	// Route53 zone case that motivated the tail-seeding in the first place)
+	// fixes it at the source instead: route53Resources now uses the bare
+	// hosted-zone id as the Resource's ID, so it matches parseARN's output
+	// directly with no cross-service seeding rule.
 	add := func(rs []infraview.Resource) {
 		for _, r := range rs {
 			seen[r.ID] = true
-			// The catch-all derives its dedup key from an ARN's trailing
-			// path component (parseARN), while a typed resource's ID is not
-			// always that bare component — a Route53 zone's ID is
-			// "/hostedzone/Z1", not "Z1". Seeding the bare trailing
-			// component too is what lets the catch-all's parsed id match a
-			// typed ID that carries a path prefix.
-			if i := strings.LastIndex(r.ID, "/"); i >= 0 {
-				seen[r.ID[i+1:]] = true
-			}
 			inv.Resources = append(inv.Resources, r)
 		}
 	}

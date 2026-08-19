@@ -72,7 +72,15 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 		return nil, partial
 	}
 	for _, z := range zones.HostedZones {
-		id := aws.ToString(z.Id)
+		// AWS's own ID field carries an "/hostedzone/" prefix
+		// (aws.ToString(z.Id) == "/hostedzone/Z1"); the bare "Z1" is the
+		// canonical hosted-zone id used everywhere else (the console, the
+		// CLI, parseARN's tail), and nothing downstream depends on the
+		// prefixed form — the console joins records to their zone by NAME,
+		// not by id. Using the bare id here is what lets the catch-all's
+		// dedup, keyed on the literal Resource.ID, find this zone without
+		// a second, service-specific seeding rule.
+		id := strings.TrimPrefix(aws.ToString(z.Id), "/hostedzone/")
 		name := strings.TrimSuffix(aws.ToString(z.Name), ".")
 		zr := res(infraview.KindDNSZone, "route53:hosted-zone", id, name, "")
 		if z.Config != nil && z.Config.PrivateZone {
@@ -123,13 +131,20 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 			if !recs.IsTruncated {
 				break
 			}
-			// A nil next-name, or one that (together with the type) is
+			// A nil next-name, or a next name+type+identifier triple
 			// identical to what we just asked for, means the cursor did not
-			// advance. Trusting IsTruncated forever here would spin an
-			// unbounded loop against a live API on an hourly pass, so stop
-			// and name the shortfall rather than loop or restart the zone.
+			// advance. All three must match to call it a stall: weighted,
+			// latency, geolocation and failover record sets legitimately
+			// repeat the same name and type across a page boundary while
+			// only the identifier moves, and treating that as a stall would
+			// truncate the record set. Trusting IsTruncated forever on a
+			// genuine non-advance would spin an unbounded loop against a
+			// live API on an hourly pass, so stop and name the shortfall
+			// rather than loop or restart the zone.
 			if recs.NextRecordName == nil ||
-				(aws.ToString(recs.NextRecordName) == aws.ToString(nextName) && recs.NextRecordType == nextType) {
+				(aws.ToString(recs.NextRecordName) == aws.ToString(nextName) &&
+					recs.NextRecordType == nextType &&
+					aws.ToString(recs.NextRecordIdentifier) == aws.ToString(nextIdentifier)) {
 				partial = append(partial, fmt.Sprintf("records in %s: pagination cursor did not advance, stopped short", name))
 				break
 			}
