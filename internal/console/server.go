@@ -528,6 +528,19 @@ type Config struct {
 	// MailDeployment carries the region, the platform suffix, the DMARC rua
 	// and the SNS topic.
 	MailDeployment mail.Deployment
+	// MailOperators are the addresses allowed to drive the email pause/cap
+	// door (CARLOS_MAIL_OPERATORS, apimail.go): pausing or resuming a
+	// tenant's sending, and raising its daily cap above what its tier
+	// grants automatically. Its own list rather than StoreOperators' or
+	// console ownership, for the same reason StoreOperators is its own
+	// list (that field's doc comment): the authority here is specific to
+	// this deployment's shared SENDING REPUTATION, not to spending its
+	// cloud bill, and the two should be grantable to different people.
+	// Empty is fail-closed — nobody may pause, resume or raise a cap
+	// through this door. Automatic abuse enforcement (mailcounts.go) is
+	// unaffected either way: it calls mail.SetPaused directly, never
+	// through this door.
+	MailOperators []string
 }
 
 // Server is the console's http.Handler.
@@ -729,6 +742,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
+	// The email API's nine doors (apimail.go, tenant-email task 17) —
+	// registered separately from registerCLIRoutes because this task's file
+	// scope is server.go and apimail.go only.
+	s.registerEmailRoutes()
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)

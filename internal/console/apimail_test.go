@@ -1,0 +1,744 @@
+package console
+
+// The member half of the email API (apimail.go, tenant-email task 17). What
+// is pinned here, in the order it would hurt if lost: a stranger probing any
+// of the nine doors learns nothing (the byte-identical 404 the whole
+// /api/cli surface keeps, and — new to this file — the same 404 when this
+// deployment has no SES estate at all); the standalone-credential reply is
+// the only one that ever carries a password, and it is uncacheable; a
+// re-declare that changes nothing writes no audit line and bumps no serial;
+// and the enable door always leaves a grant behind BEFORE it provisions
+// anything, so the limiter never runs an app on the wrong cap.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+func emailFixture(t *testing.T, code string) (*consoleFixture, string) {
+	t.Helper()
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+	return fx, cliToken(t, fx, "alice@keymail.dev", code)
+}
+
+func emailURL(fx *consoleFixture, app string) string {
+	return fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/" + app + "/email"
+}
+
+// emailArmed is emailFixture with a whole deployment behind it: an
+// in-memory SES/IAM backend, an in-memory DNS writer, a secrets key the
+// console can seal with, a platform suffix, and an operator allowlist. It
+// hands back the fake provisioner and DNS writer so a test can assert on
+// the estate they actually built.
+func emailArmed(t *testing.T, code string) (*consoleFixture, *mail.MemProvisioner, *dnsrec.MemWriter, string) {
+	t.Helper()
+	fx, token := emailFixture(t, code)
+	pub, _, _ := sealedFor(t, "irrelevant")
+	fake := mail.NewMemProvisioner("1")
+	writer := dnsrec.NewMemWriter()
+	fx.srv.cfg.SecretsPub = pub
+	fx.srv.cfg.MailProvisioner = fake
+	fx.srv.cfg.DNSWriter = writer
+	fx.srv.cfg.MailDeployment = mail.Deployment{Region: "eu-west-1", PlatformSuffix: "oncarlos.com"}
+	// Spelled with different capitals on purpose, matching storeArmed: an
+	// operator list is typed by a human into a unit file, and addresses are
+	// case-insensitive.
+	fx.srv.cfg.MailOperators = []string{"Ops@Keymail.dev"}
+	return fx, fake, writer, token
+}
+
+// emailOperatorToken mints a token for an address on MailOperators, adding
+// it as a member first — an operator is not automatically a member (the
+// pause door's own doc comment), so every operator test needs both.
+func emailOperatorToken(t *testing.T, fx *consoleFixture, code string) string {
+	t.Helper()
+	if err := fx.st.AddMember(OpsAccountID, "ops@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return cliToken(t, fx, "ops@keymail.dev", code)
+}
+
+func declareEmail(t *testing.T, fx *consoleFixture, token, app, from string) {
+	t.Helper()
+	status, out := postJSON(t, emailURL(fx, app), map[string]any{"from": from}, token)
+	if status != http.StatusOK {
+		t.Fatalf("declare %s = %d %v", app, status, out)
+	}
+}
+
+func ensureEmailDomain(t *testing.T, fx *consoleFixture, token, app, domain string) map[string]any {
+	t.Helper()
+	status, out := postJSON(t, emailURL(fx, app)+"/domains", map[string]any{"domain": domain}, token)
+	if status != http.StatusOK {
+		t.Fatalf("ensure domain %s = %d %v", domain, status, out)
+	}
+	return out
+}
+
+func verifyEmailDomain(t *testing.T, fx *consoleFixture, token, app, domain string) {
+	t.Helper()
+	status, out := postJSON(t, emailURL(fx, app)+"/domains/"+domain+"/verify", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("verify domain %s = %d %v", domain, status, out)
+	}
+}
+
+func enableEmail(t *testing.T, fx *consoleFixture, token, app string) map[string]any {
+	t.Helper()
+	status, out := postJSON(t, emailURL(fx, app)+"/enable", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("enable %s = %d %v", app, status, out)
+	}
+	return out
+}
+
+// provisionEmail runs the whole self-serve happy path — declare, ensure a
+// platform-suffixed domain, drive the fake to verified, verify, enable —
+// leaving app with a live, delivered credential.
+func provisionEmail(t *testing.T, fx *consoleFixture, fake *mail.MemProvisioner, token, app, domain, from string) {
+	t.Helper()
+	declareEmail(t, fx, token, app, from)
+	fake.StatusOnEnsure = mail.Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"}
+	ensureEmailDomain(t, fx, token, app, domain)
+	verifyEmailDomain(t, fx, token, app, domain)
+	enableEmail(t, fx, token, app)
+}
+
+// pendingList reads the "pending" field of a domain-ensure reply — a list
+// of record OBJECTS (name/type/values/ttl), not plain strings, so it needs
+// its own reader rather than strList.
+func pendingList(t *testing.T, out map[string]any) []any {
+	t.Helper()
+	raw, ok := out["pending"].([]any)
+	if !ok {
+		t.Fatalf("pending = %#v, want a list", out["pending"])
+	}
+	return raw
+}
+
+// emailRecord reads the record straight out of the bucket — the check that
+// a 200 actually landed, and that a refusal left nothing behind.
+func emailRecord(t *testing.T, fx *consoleFixture, app string) *mail.Record {
+	t.Helper()
+	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, app)
+	if err != nil {
+		t.Fatalf("read email record: %v", err)
+	}
+	return rec
+}
+
+// ---- the gate ---------------------------------------------------------------
+
+// TestEmailDoorsAre404ForNonMembers: on all nine doors, a token that belongs
+// to no account, an account segment that doesn't exist, and an app the
+// account never claimed are one and the same 404 — byte-identical to
+// http.NotFound's own output. This runs on an UNARMED fixture (no
+// MailProvisioner, no secrets key) on purpose: the member gate must fire
+// before any of that is even consulted.
+func TestEmailDoorsAre404ForNonMembers(t *testing.T) {
+	fx, token := emailFixture(t, "code-email-gate")
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-email-gate-eve")
+
+	doors := []struct {
+		name string
+		call func(base, bearer string) (int, string)
+	}{
+		{"GET status", func(base, bearer string) (int, string) { return getRaw(t, base, bearer) }},
+		{"POST declare", func(base, bearer string) (int, string) {
+			return postRaw(t, base, map[string]any{"from": "hello@example.com"}, bearer)
+		}},
+		{"POST domains", func(base, bearer string) (int, string) {
+			return postRaw(t, base+"/domains", map[string]any{"domain": "example.com"}, bearer)
+		}},
+		{"POST domains verify", func(base, bearer string) (int, string) {
+			return postRaw(t, base+"/domains/example.com/verify", map[string]any{}, bearer)
+		}},
+		{"POST enable", func(base, bearer string) (int, string) {
+			return postRaw(t, base+"/enable", map[string]any{}, bearer)
+		}},
+		{"POST rotate", func(base, bearer string) (int, string) {
+			return postRaw(t, base+"/rotate", map[string]any{}, bearer)
+		}},
+		{"POST credentials", func(base, bearer string) (int, string) {
+			return postRaw(t, base+"/credentials", map[string]any{"name": "laptop"}, bearer)
+		}},
+		{"DELETE credentials", func(base, bearer string) (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, base+"/credentials/laptop", bearer, "")
+			return status, body
+		}},
+		{"POST pause", func(base, bearer string) (int, string) {
+			return postRaw(t, base+"/pause", map[string]any{"paused": true}, bearer)
+		}},
+	}
+	for _, d := range doors {
+		t.Run(d.name, func(t *testing.T) {
+			// (a) a member of nothing, against a real account and a real app.
+			statusA, bodyA := d.call(emailURL(fx, "titogo"), eve)
+			// (b) a member, against an account that does not exist.
+			statusB, bodyB := d.call(fx.ts.URL+"/api/cli/apps/zzzz/titogo/email", token)
+			// (c) a member of the account, against an app it never claimed.
+			statusC, bodyC := d.call(emailURL(fx, "ghost-app"), token)
+			if statusA != http.StatusNotFound || statusB != http.StatusNotFound || statusC != http.StatusNotFound {
+				t.Fatalf("%s gate = %d / %d / %d, want 404 for all three", d.name, statusA, statusB, statusC)
+			}
+			if bodyA != bodyB || bodyB != bodyC {
+				t.Fatalf("%s refusals are not byte-identical:\n(a) %q\n(b) %q\n(c) %q", d.name, bodyA, bodyB, bodyC)
+			}
+			if bodyA != "404 page not found\n" {
+				t.Fatalf("%s refusal body = %q, want the stdlib http.NotFound output", d.name, bodyA)
+			}
+		})
+	}
+}
+
+// TestEmailDoorsAre404WithNoProvisioner: a deployment with no SES estate
+// answers 404 on every door, never a panic on the nil interface and never
+// the 503 store's sibling doors give for a missing backend — see
+// apimail.go's file comment for why the two differ.
+func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-noprovisioner")
+	opsToken := emailOperatorToken(t, fx, "code-email-noprovisioner-ops")
+	fx.srv.cfg.MailProvisioner = nil
+
+	calls := []struct {
+		name string
+		do   func() (int, string)
+	}{
+		{"GET status", func() (int, string) { return getRaw(t, emailURL(fx, "titogo"), token) }},
+		{"POST declare", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo"), map[string]any{"from": "hello@example.com"}, token)
+		}},
+		{"POST domains", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo")+"/domains", map[string]any{"domain": "example.com"}, token)
+		}},
+		{"POST domains verify", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo")+"/domains/example.com/verify", map[string]any{}, token)
+		}},
+		{"POST enable", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo")+"/enable", map[string]any{}, token)
+		}},
+		{"POST rotate", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo")+"/rotate", map[string]any{}, token)
+		}},
+		{"POST credentials", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo")+"/credentials", map[string]any{"name": "laptop"}, token)
+		}},
+		{"DELETE credentials", func() (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, "titogo")+"/credentials/laptop", token, "")
+			return status, body
+		}},
+		// The pause door needs an operator too — proving the 404 fires
+		// AFTER operator authority is established, not in place of it.
+		{"POST pause", func() (int, string) {
+			return postRaw(t, emailURL(fx, "titogo")+"/pause", map[string]any{"paused": true}, opsToken)
+		}},
+	}
+	for _, c := range calls {
+		t.Run(c.name, func(t *testing.T) {
+			status, body := c.do()
+			if status != http.StatusNotFound {
+				t.Fatalf("%s with a nil provisioner = %d %q, want 404 (never a panic)", c.name, status, body)
+			}
+		})
+	}
+}
+
+// ---- declare and its changed-gating ------------------------------------
+
+// TestAPIEmailDeclareWritesTheRecord: the happy path. From is required (a
+// bare env_prefix with no From is refused), the record lands in the
+// bucket, and declaring never bumps the serial — nothing a box reads has
+// changed.
+func TestAPIEmailDeclareWritesTheRecord(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-declare")
+	app := "titogo"
+	if rec := emailRecord(t, fx, app); rec != nil {
+		t.Fatalf("a record exists before any declaration: %+v", rec)
+	}
+
+	status, out := postJSON(t, emailURL(fx, app), map[string]any{"from": "hello@titogo.example"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("declare = %d %v", status, out)
+	}
+	declared := block(t, out, "declared")
+	if declared["from"] != "hello@titogo.example" || declared["by"] != "alice@keymail.dev" {
+		t.Fatalf("declared = %v", declared)
+	}
+	if declared["env_prefix"] != mail.DefaultEnvPrefix {
+		t.Fatalf("env_prefix = %v, want the default %q", declared["env_prefix"], mail.DefaultEnvPrefix)
+	}
+	if out["grant"] != nil || out["provisioned"] != nil {
+		t.Fatalf("grant/provisioned = %v/%v, want null before enable", out["grant"], out["provisioned"])
+	}
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after a declaration = %d, want 0 — declaring delivers nothing to a box", got)
+	}
+	auditedBy(t, fx, app, "email-declare", "alice@keymail.dev", "hello@titogo.example")
+}
+
+// TestAPIEmailDeclareRefusesAnUnaddressedFrom: a From with no "@" is refused
+// before anything is written.
+func TestAPIEmailDeclareRefusesAnUnaddressedFrom(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-declare-badfrom")
+	status, out := postJSON(t, emailURL(fx, "titogo"), map[string]any{"from": "not-an-address"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("declare with a bad From = %d %v, want 400", status, out)
+	}
+	if rec := emailRecord(t, fx, "titogo"); rec != nil {
+		t.Fatalf("a refused declaration wrote a record: %+v", rec)
+	}
+}
+
+// TestNoOpDeclareDoesNotBumpTheSerial: a re-declare of the SAME env prefix
+// and From writes no audit line — declaring never bumps the serial either
+// way, changed or not, but the audit trail must not be buried under a no-op
+// re-run. A declaration that DOES change something still audits.
+func TestNoOpDeclareDoesNotBumpTheSerial(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-noop")
+	app := "titogo"
+	body := map[string]any{"env_prefix": "TITOGO_SMTP", "from": "hello@titogo.example"}
+
+	status, out := postJSON(t, emailURL(fx, app), body, token)
+	if status != http.StatusOK {
+		t.Fatalf("declare = %d %v", status, out)
+	}
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after declare = %d, want 0", got)
+	}
+	before, err := fx.st.Events(OpsAccountID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A no-op re-declare: identical prefix, identical From.
+	status, out = postJSON(t, emailURL(fx, app), body, token)
+	if status != http.StatusOK {
+		t.Fatalf("no-op re-declare = %d %v", status, out)
+	}
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after a no-op re-declare = %d, want 0", got)
+	}
+	after, err := fx.st.Events(OpsAccountID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("event count = %d after a no-op re-declare, want unchanged from %d\nbefore=%+v\nafter=%+v",
+			len(after), len(before), before, after)
+	}
+
+	// A genuinely changed re-declare DOES audit — the gating is on the
+	// content, not a blanket "never audit a re-declare".
+	body["from"] = "other@titogo.example"
+	status, out = postJSON(t, emailURL(fx, app), body, token)
+	if status != http.StatusOK {
+		t.Fatalf("changed re-declare = %d %v", status, out)
+	}
+	changed, err := fx.st.Events(OpsAccountID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changed) != len(after)+1 {
+		t.Fatalf("event count = %d after a changed re-declare, want %d", len(changed), len(after)+1)
+	}
+}
+
+// ---- domains --------------------------------------------------------------
+
+// TestAPIEmailDomainEnsurePublishesForAPlatformDomain: a domain under this
+// deployment's own suffix is auto-published — pending is empty, and the
+// records actually landed in the fake DNS writer.
+func TestAPIEmailDomainEnsurePublishesForAPlatformDomain(t *testing.T) {
+	fx, _, writer, token := emailArmed(t, "code-email-domain-platform")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	declareEmail(t, fx, token, app, "hello@"+domain)
+
+	out := ensureEmailDomain(t, fx, token, app, domain)
+	dom := block(t, out, "domain")
+	if dom["kind"] != mail.KindPlatform {
+		t.Fatalf("kind = %v, want platform", dom["kind"])
+	}
+	if pending := pendingList(t, out); len(pending) != 0 {
+		t.Fatalf("pending = %v, want empty — a platform domain publishes itself", pending)
+	}
+	if len(writer.Records) == 0 {
+		t.Fatal("no records landed in the DNS writer for a platform domain")
+	}
+	auditedBy(t, fx, app, "email-domain-ensure", "alice@keymail.dev", domain)
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after ensuring a domain = %d, want 0 — nothing in the app's own config changed", got)
+	}
+}
+
+// TestAPIEmailDomainEnsureReturnsPendingForACustomDomain: a domain outside
+// this deployment's suffix is never auto-published — the member gets the
+// record set back to publish by hand, and nothing lands in the DNS writer.
+func TestAPIEmailDomainEnsureReturnsPendingForACustomDomain(t *testing.T) {
+	fx, _, writer, token := emailArmed(t, "code-email-domain-custom")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@"+domain)
+
+	out := ensureEmailDomain(t, fx, token, app, domain)
+	dom := block(t, out, "domain")
+	if dom["kind"] != mail.KindCustom {
+		t.Fatalf("kind = %v, want custom", dom["kind"])
+	}
+	if pending := pendingList(t, out); len(pending) == 0 {
+		t.Fatal("pending is empty for a custom domain — the member has nothing to publish")
+	}
+	if len(writer.Records) != 0 {
+		t.Fatalf("records landed in the DNS writer for a CUSTOM domain: %v", writer.Records)
+	}
+}
+
+// TestAPIEmailDomainEnsureWithNilDNSWriterDegradesToCustom proves
+// mailDeploymentFor's adaptation: a deployment with no DNSWriter must not
+// panic on a platform-suffixed domain — it has to hand back pending records
+// instead, exactly Config.DNSWriter's own documented contract.
+func TestAPIEmailDomainEnsureWithNilDNSWriterDegradesToCustom(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-nowriter")
+	fx.srv.cfg.DNSWriter = nil
+	app, domain := "titogo", "titogo.bab.oncarlos.com" // under the platform suffix
+	declareEmail(t, fx, token, app, "hello@"+domain)
+
+	out := ensureEmailDomain(t, fx, token, app, domain)
+	dom := block(t, out, "domain")
+	if dom["kind"] != mail.KindCustom {
+		t.Fatalf("kind = %v, want custom (no DNSWriter degrades a platform domain to custom)", dom["kind"])
+	}
+	if pending := pendingList(t, out); len(pending) == 0 {
+		t.Fatal("pending is empty — a platform domain with no DNSWriter must still hand back records")
+	}
+}
+
+// TestAPIEmailDomainVerifyRequiresAnEnsuredDomain: verifying a domain that
+// was never ensured is a speaking 404, not a crash on a missing region.
+func TestAPIEmailDomainVerifyRequiresAnEnsuredDomain(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-verify-missing")
+	status, out := postJSON(t, emailURL(fx, "titogo")+"/domains/never-ensured.example.com/verify", map[string]any{}, token)
+	if status != http.StatusNotFound {
+		t.Fatalf("verify an unensured domain = %d %v, want 404", status, out)
+	}
+}
+
+// TestAPIEmailDomainVerifyRecordsSESVerdict: driving the fake to verified
+// and calling verify moves the domain's region to StatusVerified.
+func TestAPIEmailDomainVerifyRecordsSESVerdict(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-verify")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	declareEmail(t, fx, token, app, "hello@"+domain)
+	fake.StatusOnEnsure = mail.Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"}
+	ensureEmailDomain(t, fx, token, app, domain)
+
+	status, out := postJSON(t, emailURL(fx, app)+"/domains/"+domain+"/verify", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("verify = %d %v", status, out)
+	}
+	dom := block(t, out, "domain")
+	regions, _ := dom["regions"].(map[string]any)
+	region, _ := regions["eu-west-1"].(map[string]any)
+	if region["status"] != mail.StatusVerified {
+		t.Fatalf("region status = %v, want verified", region["status"])
+	}
+	auditedBy(t, fx, app, "email-domain-verify", "alice@keymail.dev", "verified")
+}
+
+// ---- enable and the F2 grant wiring ----------------------------------------
+
+// TestEnableAppliesTheTierGrantBeforeProvisioning: F2's ruling, pinned. The
+// enable door must leave a `grant` block on the record naming the tier's
+// cap — without it the limiter silently runs the app on the default free
+// cap with no record of why.
+func TestEnableAppliesTheTierGrantBeforeProvisioning(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-grant")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	declareEmail(t, fx, token, app, "hello@"+domain)
+	fake.StatusOnEnsure = mail.Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"}
+	ensureEmailDomain(t, fx, token, app, domain)
+	verifyEmailDomain(t, fx, token, app, domain)
+
+	out := enableEmail(t, fx, token, app)
+	grant := block(t, out, "grant")
+	if grant["daily_cap"] != float64(TierCap("free")) {
+		t.Fatalf("grant.daily_cap = %v, want %d", grant["daily_cap"], TierCap("free"))
+	}
+	if grant["source"] != "tier:free" {
+		t.Fatalf("grant.source = %v, want tier:free", grant["source"])
+	}
+	if out["daily_cap"] != float64(TierCap("free")) {
+		t.Fatalf("daily_cap = %v, want %d", out["daily_cap"], TierCap("free"))
+	}
+
+	rec := emailRecord(t, fx, app)
+	if rec.Grant == nil {
+		t.Fatal("record has no grant block after enable")
+	}
+	if rec.Grant.DailyCap != TierCap("free") || rec.Grant.Source != "tier:free" {
+		t.Fatalf("record grant = %+v, want cap %d source tier:free", rec.Grant, TierCap("free"))
+	}
+	if rec.Provisioned == nil || rec.Provisioned.KeyID == "" {
+		t.Fatalf("record provisioned = %+v, want a delivered credential", rec.Provisioned)
+	}
+	auditedBy(t, fx, app, "email-enable", "alice@keymail.dev", "enabled")
+	if got := serial(t, fx); got == 0 {
+		t.Fatal("serial did not bump after enable delivered config")
+	}
+}
+
+// TestAPIEmailEnableRequiresAVerifiedDomain: enabling before any domain has
+// verified is refused, not silently short-circuited.
+func TestAPIEmailEnableRequiresAVerifiedDomain(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-enable-nodomain")
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@titogo.bab.oncarlos.com")
+
+	status, out := postJSON(t, emailURL(fx, app)+"/enable", map[string]any{}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("enable with no verified domain = %d %v, want 409", status, out)
+	}
+}
+
+// ---- rotate -----------------------------------------------------------------
+
+// TestAPIEmailRotateThenFinish: rotate leaves both keys live
+// (pending_finish true) and delivers a new key; finish closes the window
+// and bumps no serial.
+func TestAPIEmailRotateThenFinish(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-rotate")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	firstKey := emailRecord(t, fx, app).Provisioned.KeyID
+
+	status, out := postJSON(t, emailURL(fx, app)+"/rotate", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("rotate = %d %v", status, out)
+	}
+	if out["pending_finish"] != true {
+		t.Fatalf("pending_finish = %v, want true right after a rotate", out["pending_finish"])
+	}
+	rec := emailRecord(t, fx, app)
+	if rec.Provisioned.KeyID == firstKey {
+		t.Fatal("rotate did not mint a new key")
+	}
+	if rec.Provisioned.PrevKeyID != firstKey {
+		t.Fatalf("PrevKeyID = %q, want %q", rec.Provisioned.PrevKeyID, firstKey)
+	}
+	serialAfterRotate := serial(t, fx)
+	if serialAfterRotate == 0 {
+		t.Fatal("serial did not bump after rotate delivered a new key")
+	}
+
+	status, out = postJSON(t, emailURL(fx, app)+"/rotate?finish=1", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("rotate finish = %d %v", status, out)
+	}
+	if out["pending_finish"] != false {
+		t.Fatalf("pending_finish = %v, want false after finish", out["pending_finish"])
+	}
+	if got := serial(t, fx); got != serialAfterRotate {
+		t.Fatalf("serial after finish = %d, want unchanged from %d — finish delivers nothing", got, serialAfterRotate)
+	}
+}
+
+// ---- standalone credentials -------------------------------------------------
+
+// TestStandaloneResponseIsNoStoreAndTheOnlyOneWithAPassword: the credential
+// create reply is uncacheable and the only reply in this file carrying a
+// password. Every sibling reply in the same flow is checked and must not.
+func TestStandaloneResponseIsNoStoreAndTheOnlyOneWithAPassword(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-standalone")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+
+	status, headers, body := rawReq(t, http.MethodPost, emailURL(fx, app)+"/credentials", token, `{"name":"laptop"}`)
+	if status != http.StatusOK {
+		t.Fatalf("credentials create = %d %s", status, body)
+	}
+	if got := headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("body is not JSON: %v\n%s", err, body)
+	}
+	pass, _ := out["password"].(string)
+	if pass == "" {
+		t.Fatalf("password = %q, want a real credential", pass)
+	}
+	user, _ := out["username"].(string)
+	if user == "" {
+		t.Fatal("username (the key id) is empty")
+	}
+
+	// No sibling reply in this same flow ever carries the substring
+	// "password" — declare, status, enable, rotate.
+	_, declareBody := postRaw(t, emailURL(fx, app), map[string]any{"from": "hello@" + domain}, token)
+	if strings.Contains(declareBody, "password") {
+		t.Fatalf("declare reply carries a password: %s", declareBody)
+	}
+	_, statusBody := getRaw(t, emailURL(fx, app), token)
+	if strings.Contains(statusBody, "password") {
+		t.Fatalf("status reply carries a password: %s", statusBody)
+	}
+	_, enableBody := postRaw(t, emailURL(fx, app)+"/enable", map[string]any{}, token)
+	if strings.Contains(enableBody, "password") {
+		t.Fatalf("enable reply carries a password: %s", enableBody)
+	}
+	_, rotateBody := postRaw(t, emailURL(fx, app)+"/rotate", map[string]any{}, token)
+	if strings.Contains(rotateBody, "password") {
+		t.Fatalf("rotate reply carries a password: %s", rotateBody)
+	}
+}
+
+// TestStatusReplyNeverCarriesAPassword: a dedicated check on the status
+// door specifically, with a standalone credential already minted (the one
+// place a password could leak from if rec.Standalone were ever echoed
+// wrong) — key_id is expected and fine; password is not.
+func TestStatusReplyNeverCarriesAPassword(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-status-password")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	if status, out := postJSON(t, emailURL(fx, app)+"/credentials", map[string]any{"name": "laptop"}, token); status != http.StatusOK {
+		t.Fatalf("credentials create = %d %v", status, out)
+	}
+
+	status, body := getRaw(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %s", status, body)
+	}
+	if strings.Contains(body, "password") {
+		t.Fatalf("status reply carries a password: %s", body)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	prov := block(t, out, "provisioned")
+	if s, _ := prov["key_id"].(string); s == "" {
+		t.Fatalf("provisioned.key_id = %v, want the delivered key id (not a secret)", prov["key_id"])
+	}
+	standalone, _ := out["standalone"].([]any)
+	if len(standalone) != 1 {
+		t.Fatalf("standalone = %v, want the one minted credential", out["standalone"])
+	}
+}
+
+// TestAPIEmailCredentialsRevokeUnknownNameIs404: revoking a name that was
+// never minted is a speaking 404, not a silent no-op 200.
+func TestAPIEmailCredentialsRevokeUnknownNameIs404(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-revoke-missing")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+
+	status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, app)+"/credentials/never-minted", token, "")
+	if status != http.StatusNotFound {
+		t.Fatalf("revoke an unminted credential = %d %s, want 404", status, body)
+	}
+}
+
+// TestAPIEmailCredentialsRevokeRemovesIt: revoke actually deletes the
+// credential and does not disturb the delivered one.
+func TestAPIEmailCredentialsRevokeRemovesIt(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-revoke")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	deliveredKey := emailRecord(t, fx, app).Provisioned.KeyID
+	if status, out := postJSON(t, emailURL(fx, app)+"/credentials", map[string]any{"name": "laptop"}, token); status != http.StatusOK {
+		t.Fatalf("credentials create = %d %v", status, out)
+	}
+
+	status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, app)+"/credentials/laptop", token, "")
+	if status != http.StatusOK {
+		t.Fatalf("revoke = %d %s", status, body)
+	}
+	rec := emailRecord(t, fx, app)
+	if len(rec.Standalone) != 0 {
+		t.Fatalf("standalone = %+v, want empty after revoke", rec.Standalone)
+	}
+	if rec.Provisioned.KeyID != deliveredKey {
+		t.Fatal("revoking a standalone credential disturbed the delivered one")
+	}
+}
+
+// ---- pause (operator) -------------------------------------------------------
+
+// TestAPIEmailPauseNeedsAnOperator: a member of the account — even the one
+// who declared and enabled — cannot pause or raise a cap. The refusal
+// names CARLOS_MAIL_OPERATORS, and nothing is changed.
+func TestAPIEmailPauseNeedsAnOperator(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-operator")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, token)
+	if status != http.StatusForbidden {
+		t.Fatalf("pause by a non-operator member = %d %v, want 403", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "CARLOS_MAIL_OPERATORS") {
+		t.Fatalf("error = %q, want the operator list named", msg)
+	}
+	rec := emailRecord(t, fx, app)
+	if !rec.Provisioned.Active {
+		t.Fatal("a refused pause changed the record's active state")
+	}
+}
+
+// TestAPIEmailPauseTogglesTheKeyAndRaisesTheCap: an operator can pause,
+// resume and raise the cap through the same door. Raising the cap applies
+// mail.ApplyGrant with source "operator" (F2), and that grant SURVIVES a
+// later tier-sourced enable — proving the wiring passes the right source
+// rather than re-implementing ApplyGrant's own precedence rule.
+func TestAPIEmailPauseTogglesTheKeyAndRaisesTheCap(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	ops := emailOperatorToken(t, fx, "code-email-pause-ops")
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, ops)
+	if status != http.StatusOK {
+		t.Fatalf("pause = %d %v", status, out)
+	}
+	if out["active"] != false {
+		t.Fatalf("active = %v, want false after a pause", out["active"])
+	}
+	rec := emailRecord(t, fx, app)
+	if rec.Provisioned.Active {
+		t.Fatal("record still active after a pause")
+	}
+	auditedBy(t, fx, app, "email-pause", "ops@keymail.dev", "paused")
+
+	status, out = postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": false, "daily_cap": 5000}, ops)
+	if status != http.StatusOK {
+		t.Fatalf("resume+raise = %d %v", status, out)
+	}
+	if out["active"] != true {
+		t.Fatalf("active = %v, want true after a resume", out["active"])
+	}
+	grant := block(t, out, "grant")
+	if grant["daily_cap"] != float64(5000) || grant["source"] != "operator" {
+		t.Fatalf("grant = %v, want cap 5000 source operator", grant)
+	}
+
+	// A later enable's TIER-sourced grant must not silently flatten the
+	// operator's raise back to the free cap.
+	enableEmail(t, fx, token, app)
+	rec = emailRecord(t, fx, app)
+	if rec.Grant.Source != "operator" || rec.Grant.DailyCap != 5000 {
+		t.Fatalf("grant after a later enable = %+v, want the operator's raise to survive", rec.Grant)
+	}
+}

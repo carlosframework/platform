@@ -1,0 +1,913 @@
+// The member-facing email API (tenant-email spec, task 17): declare that an
+// app sends mail, bring a sending domain into existence and verify it,
+// enable delivery, rotate or pause the delivered credential, and mint or
+// revoke a standalone one for something not running on CARLOS. Every door
+// here sits behind the same apiAccountApp gate as store/config/domains — an
+// unknown account, an unknown app and someone else's account are one
+// byte-identical 404 — and the file is deliberately apistore.go's sibling:
+// same doorRefusal shaping, same audit-after-write discipline, same serial
+// bumping gated on an actual write.
+//
+// ONE DEPARTURE FROM apistore.go, DELIBERATE: a nil MailProvisioner answers
+// 404, not 503. Object storage's "no backend" is a state a member is told
+// about (store's `backend` field, storeNoBucket's 503) because an operator
+// may configure one later and the declaration is queued for that. Email has
+// no such queued-operator step — self-serve is the whole design (spec §10) —
+// so a deployment with no SES estate at all is better read as "this API does
+// not exist here" than "it exists but is broken". See mailProvisionerGate.
+//
+// TWO AUTHORITIES, NOT THREE. Unlike store, most of this surface is a MEMBER
+// verb: declaring, bringing a domain into existence, verifying it, enabling,
+// rotating and minting/revoking a standalone credential all self-serve at
+// the account's tier cap (spec §10 — "free tier self-serves the platform
+// domain... paid tiers self-serve custom domains"). Only pausing/resuming and
+// raising a cap above what the tier grants need a deployment operator
+// (CARLOS_MAIL_OPERATORS) — the one door in this file with an allowlist gate,
+// run AFTER the member 404 exactly as store's grant door runs its own.
+//
+// NOTHING SECRET CROSSES THESE DOORS except once. Every reply here echoes
+// the record's IAM user, its key id (the SMTP USERNAME) and the domains'
+// DKIM tokens — none of that is a secret; mail.Provisioned's own doc comment
+// says so. The ONE exception is handleAPIEmailCredentialsCreate: a
+// standalone credential is displayed once, at mint time, because nothing
+// else ever will — see that handler's doc comment.
+//
+// Spec: docs/superpowers/specs/2026-08-19-tenant-email-design.md §9, §10.
+package console
+
+import (
+	"context"
+	"crypto/ecdh"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// mailTimeout bounds a single round trip: declare, status, and a domain
+// verify (one SES call). Matches storeTimeout for the same reason — a
+// wedged bucket or a wedged SES call must cost one request this long, not a
+// console goroutine forever.
+const mailTimeout = 15 * time.Second
+
+// mailDomainTimeout bounds EnsureDomain: an SES identity, an optional
+// config set, and — for a platform domain — several DNS record writes.
+// Longer than mailTimeout for the same reason storeGrantTimeout is longer
+// than storeTimeout: this is not one round trip.
+const mailDomainTimeout = 60 * time.Second
+
+// mailEnableTimeout and mailStandaloneTimeout bound Enable and
+// CreateStandalone: both ensure an IAM user, reap stray keys, mint a fresh
+// one and (Enable only) deliver it into config. Same shape and ceiling as
+// storeGrantTimeout.
+const (
+	mailEnableTimeout     = 60 * time.Second
+	mailStandaloneTimeout = 60 * time.Second
+)
+
+// mailRotateTimeout bounds Rotate, RotateFinish and RevokeStandalone: all
+// three act on an estate that already exists (delete, reap, mint, deliver,
+// or just delete), so shorter than a mint-from-nothing walk but still well
+// past a single object write. Matches storeRotateTimeout.
+const mailRotateTimeout = 30 * time.Second
+
+// mailPauseTimeout bounds SetPaused, which toggles every key this app's
+// principals hold — the delivered pair and every standalone — plus, when a
+// cap is being raised in the same request, one extra record write.
+const mailPauseTimeout = 30 * time.Second
+
+// mailNoBucket is the 503 every door gives when this console has no
+// deployment bucket. Matches storeNoBucket exactly, for the same reason:
+// the record IS a bucket object, and answering as if email were merely
+// undeclared would be a lie a member could act on.
+func mailNoBucket(w http.ResponseWriter) {
+	jsonError(w, http.StatusServiceUnavailable,
+		"no deployment bucket on this host — this console cannot serve email")
+}
+
+// mailProvisionerGate is the ONE departure from apistore.go's shape — see
+// the file comment. A nil MailProvisioner reads as "this deployment has no
+// email API" (404), not "email exists but its backend is unset" (503).
+func (s *Server) mailProvisionerGate(w http.ResponseWriter) bool {
+	if s.cfg.MailProvisioner == nil {
+		jsonError(w, http.StatusNotFound, "email is not available on this deployment")
+		return false
+	}
+	return true
+}
+
+// mailAvailable is every email door's shape gate: a bucket to record into,
+// and a backend to act through. Run AFTER the member gate (and, on the pause
+// door, the operator gate) so neither becomes an oracle for a stranger.
+func (s *Server) mailAvailable(w http.ResponseWriter) bool {
+	if s.cfg.Releases == nil {
+		mailNoBucket(w)
+		return false
+	}
+	return s.mailProvisionerGate(w)
+}
+
+// mailWriteGates is mailAvailable plus the shared write budget, keyed on the
+// ADDRESS like every other write door here — a budget belongs to the person,
+// not the terminal they typed on.
+func (s *Server) mailWriteGates(w http.ResponseWriter, addr string) bool {
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return false
+	}
+	return s.mailAvailable(w)
+}
+
+// mailSealKey is the gate that says: no sealing key, no minting. Matches
+// storeSealKey exactly — a credential this console cannot seal is one it
+// cannot deliver, and a key minted without delivery is the worst state in
+// the system (see storeSealKey's own doc comment for why). Enable and
+// Rotate need it; CreateStandalone does not, because a standalone
+// credential is displayed, never sealed into config (mail.StandaloneCreds'
+// doc comment).
+func (s *Server) mailSealKey(w http.ResponseWriter) (*ecdh.PublicKey, bool) {
+	if s.cfg.SecretsPub == "" {
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver an email credential, so it will not enable sending")
+		return nil, false
+	}
+	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
+	if err != nil {
+		log.Printf("console: api email seal key: %v", err)
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console's secrets key (CARLOS_SECRETS_PUBKEY) cannot be read — it cannot deliver an email credential, so it will not enable sending")
+		return nil, false
+	}
+	return pub, true
+}
+
+// mailOperator reports whether addr may drive the pause/cap door. Matches
+// storeOperator's exact shape, including the reason it must NOT be
+// strings.EqualFold (see that function's doc comment): the address on a CLI
+// token is already ASCII-lowercased at every entry point, so the allowlist
+// entry is folded the same way and never Unicode-folded, which would let a
+// long-s lookalike claim someone else's entry.
+func (s *Server) mailOperator(addr string) bool {
+	for _, op := range s.cfg.MailOperators {
+		if strings.ToLower(strings.TrimSpace(op)) == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// mailBillingTier is the account's billing tier, as TierCap wants it.
+//
+// THERE IS NO BILLING-TIER FIELD ON Account YET (issue #226). The design
+// spec is explicit that this ships before that work lands: "an account with
+// no tier defaults to free, so this ships whether or not [#226] lands"
+// (design doc §10). Every account therefore reads as "free" until #226
+// wires a real value through here — acct is already the right shape to
+// extend this with when it does, so no caller has to change.
+func mailBillingTier(acct *Account) string {
+	_ = acct
+	return "free"
+}
+
+// mailEffectivePrefix mirrors storeEffectivePrefix: the prefix a record's
+// variables are delivered under, falling back to the default only when no
+// declaration has named one.
+func mailEffectivePrefix(rec *mail.Record) string {
+	if rec != nil && rec.Declared != nil && rec.Declared.EnvPrefix != "" {
+		return rec.Declared.EnvPrefix
+	}
+	return mail.DefaultEnvPrefix
+}
+
+// mailEffectiveCap mirrors mailcounts.go's enforceMailLimits exactly — the
+// cap a status reply names must be the SAME cap the limiter enforces, or a
+// member reading "cap: 1000" while running on the free tier's 50 would have
+// no way to know their own console lied to them.
+func mailEffectiveCap(rec *mail.Record) int {
+	dailyCap := TierCap("")
+	if rec != nil && rec.Grant != nil && rec.Grant.DailyCap > 0 {
+		dailyCap = rec.Grant.DailyCap
+	}
+	return dailyCap
+}
+
+// mailAppDomains is every domain record in acct's account that names app as
+// a referrer — the app-scoped view of an account-scoped resource (see
+// domain.go's package comment for why domains live one level up). Used for
+// the status/enable replies and for computing ApplyGrant's domain list.
+func (s *Server) mailAppDomains(ctx context.Context, acct *Account, app string) ([]*mail.DomainRecord, error) {
+	all, err := mail.ListDomains(ctx, s.cfg.Releases, acct.Sqid)
+	if err != nil {
+		return nil, err
+	}
+	var out []*mail.DomainRecord
+	for _, d := range all {
+		for _, a := range d.Apps {
+			if a == app {
+				out = append(out, d)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// mailDeploymentFor adapts s.cfg.MailDeployment and s.cfg.DNSWriter for one
+// EnsureDomain call.
+//
+// Config.DNSWriter's own doc comment promises: "nil means platform domains
+// behave like custom ones: records are emitted for the member instead of
+// published." mail.EnsureDomain itself has no such nil handling — it calls
+// w.EnsureRecord unconditionally for a platform-kind domain, which would
+// panic on a nil Writer — because DomainKindFor decides platform-vs-custom
+// purely from d.PlatformSuffix. Clearing PlatformSuffix here is what makes
+// the documented behaviour true: with no suffix, DomainKindFor can only ever
+// answer KindCustom, so the placeholder Writer below is provably never
+// called. This is this task's first caller of DNSWriter; the adaptation
+// belongs here, not in mail.EnsureDomain, which has no opinion on what "no
+// writer" should degrade to.
+func (s *Server) mailDeploymentFor() (mail.Deployment, dnsrec.Writer) {
+	d := s.cfg.MailDeployment
+	w := s.cfg.DNSWriter
+	if w == nil {
+		d.PlatformSuffix = ""
+		w = dnsrec.NewMemWriter()
+	}
+	return d, w
+}
+
+// dnsRecordOut renders a dnsrec.Record in this API's lowercase-key style —
+// dnsrec.Record itself carries no json tags, since nothing before this
+// task ever put one on the wire.
+type dnsRecordOut struct {
+	Name   string   `json:"name"`
+	Type   string   `json:"type"`
+	Values []string `json:"values"`
+	TTL    int64    `json:"ttl"`
+}
+
+func dnsRecordsOut(recs []dnsrec.Record) []dnsRecordOut {
+	out := make([]dnsRecordOut, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, dnsRecordOut{Name: r.Name, Type: r.Type, Values: r.Values, TTL: r.TTL})
+	}
+	return out
+}
+
+// emailReply is the ONE answer shape every door in this file that returns a
+// whole record gives — storeReply's counterpart. Kept in a single function
+// so enable, rotate and status can never drift into describing the same
+// record differently.
+//
+// standalone and domains are NEVER null, matching storeReply's env_names —
+// a client reads them rather than testing for absence. Neither carries a
+// password: mail.Standalone stores a name, an IAM user and a key id, never
+// the secret (see that type's doc comment); a domain record carries DKIM
+// tokens and ARNs, not credentials.
+//
+// counts/daily_cap/active are computed fresh on every call — never latched
+// on the record — because they are exactly the sight a member with no box
+// access and no AWS console has of what the automatic limiter (mailcounts.go)
+// is about to do to their app.
+func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec *mail.Record) (map[string]any, error) {
+	domains, err := s.mailAppDomains(ctx, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if domains == nil {
+		domains = []*mail.DomainRecord{}
+	}
+	prefix := mailEffectivePrefix(rec)
+	host, port, user, pass, from := mail.EnvNames(prefix)
+	names := []string{host, port, user, pass, from}
+	missing := []string{}
+	if rec.Provisioned != nil {
+		wantKeyID := rec.Provisioned.KeyID
+		got, err := mail.EnvDelivered(ctx, s.cfg.Releases, acct.Sqid, app, prefix, wantKeyID)
+		if err != nil {
+			return nil, err
+		}
+		missing = append(missing, got...)
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	counts, err := s.store.MailCounts(ctx, acct.Sqid, app, day)
+	if err != nil {
+		return nil, err
+	}
+	standalone := rec.Standalone
+	if standalone == nil {
+		standalone = []*mail.Standalone{}
+	}
+	return map[string]any{
+		"app":         app,
+		"declared":    rec.Declared,
+		"grant":       rec.Grant,
+		"provisioned": rec.Provisioned,
+		"standalone":  standalone,
+		"domains":     domains,
+		"env_names":   names,
+		// A rotation that minted a new key but has not yet deleted the old
+		// one — the member-visible half of the two-key overlap.
+		"pending_finish": rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "",
+		"missing_vars":   missing,
+		"daily_cap":      mailEffectiveCap(rec),
+		"active":         rec.Provisioned != nil && rec.Provisioned.Active,
+		"counts": map[string]any{
+			"sends": counts.Sends, "bounces": counts.Bounces,
+			"complaints": counts.Complaints, "rejects": counts.Rejects,
+		},
+	}, nil
+}
+
+// mailWalkReply is the shared tail of every walk door that hands back a
+// whole record: render the same answer shape the status door gives, from
+// the record the walk just wrote. Matches storeWalkReply.
+func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct *Account, app string, rec *mail.Record) {
+	out, err := s.emailReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api email reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"email changed, but its status could not be read — run `carlos email status`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// registerEmailRoutes wires this file's nine doors onto s.mux. Every other
+// CLI route in the console registers centrally in registerCLIRoutes
+// (authcli.go); this one is separate because this task's file scope is
+// server.go (which calls it, beside registerCLIRoutes) and apimail.go —
+// not authcli.go.
+func (s *Server) registerEmailRoutes() {
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email", s.handleAPIEmailDeclare)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/email", s.handleAPIEmailStatus)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/domains", s.handleAPIEmailDomainEnsure)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", s.handleAPIEmailDomainVerify)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/enable", s.handleAPIEmailEnable)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/rotate", s.handleAPIEmailRotate)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/credentials", s.handleAPIEmailCredentialsCreate)
+	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", s.handleAPIEmailCredentialsRevoke)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/pause", s.handleAPIEmailPause)
+}
+
+// ---- declare ------------------------------------------------------------
+
+// handleAPIEmailDeclare answers the member's first step: record the env
+// prefix and From address an app wants to send under. A REQUEST, like
+// store's create door — nothing is provisioned when this returns 200.
+//
+// The doors, in order: token (cliUser's 401) — account+app 404
+// (apiAccountApp) — rate limit (the shared write budget) — mailAvailable
+// (bucket, then backend) — the body's own validation, refused before any
+// record read so a corrected retry starts clean.
+//
+// CHANGED-GATING (#151's rule, this task's own extension of it):
+// mail.Declare itself always refreshes At/By and always writes — it has no
+// concept of a no-op. This door decides "changed" itself, from a pre-read,
+// so a re-declare of the SAME prefix and From does not bury the tenant's
+// audit log under no-ops. Declaring never bumps the serial regardless —
+// nothing a box reads has changed either way.
+func (s *Server) handleAPIEmailDeclare(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	var req struct {
+		EnvPrefix string `json:"env_prefix"`
+		From      string `json:"from"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	prefix := strings.TrimSpace(req.EnvPrefix)
+	if prefix == "" {
+		prefix = mail.DefaultEnvPrefix
+	}
+	if !mail.ValidEnvPrefix(prefix) {
+		jsonError(w, http.StatusBadRequest,
+			fmt.Sprintf("invalid env prefix %q — want ^[A-Z][A-Z0-9_]{0,31}$ (e.g. %s)", req.EnvPrefix, mail.DefaultEnvPrefix))
+		return
+	}
+	from := strings.TrimSpace(req.From)
+	if !strings.Contains(from, "@") {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("From %q is not an address", req.From))
+		return
+	}
+	if err := appconfig.ValidVarValue(from); err != nil {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("From %q is not usable: %v", req.From, err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	rec0, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api email read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
+		return
+	}
+	// THE ENV PREFIX IS FIXED ONCE DELIVERED — mail.Declare enforces this
+	// too, but checking it here first keeps the refusal a clean 409 naming
+	// the reason, instead of a stringified backend error.
+	if rec0 != nil && rec0.Declared != nil && rec0.Provisioned != nil && rec0.Declared.EnvPrefix != prefix {
+		jsonError(w, http.StatusConflict,
+			fmt.Sprintf("the env prefix is %q and cannot move after delivery", rec0.Declared.EnvPrefix))
+		return
+	}
+	changed := rec0 == nil || rec0.Declared == nil || rec0.Declared.EnvPrefix != prefix || rec0.Declared.From != from
+	rec, err := mail.Declare(ctx, s.cfg.Releases, acct.Sqid, app, prefix, from, addr, time.Now())
+	if err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			jsonError(w, http.StatusConflict, "the email record changed underneath you — try again")
+			return
+		}
+		log.Printf("console: api email declare %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not record the declaration — nothing was changed; try again")
+		return
+	}
+	if changed {
+		s.audit(acct, app, addr, "email-declare", "declared email with env prefix "+prefix+" from "+from+" (cli)")
+	}
+	// No bumpSerial: a declaration touches nothing a box reads.
+	out, err := s.emailReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api email reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "the email was declared, but its status could not be read — try `carlos email status`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ---- status ---------------------------------------------------------------
+
+// handleAPIEmailStatus answers `carlos email status`: the whole record plus
+// today's counts against the cap and which delivered variables have not
+// arrived — the same sight store's status door gives, for the same reason
+// (a member with no box access and no AWS console has no other way to see
+// it). Not rate limited, matching every other read door: an exhausted write
+// budget must not blind a member to the state of what they already asked
+// for.
+func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailAvailable(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	rec, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api email status %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
+		return
+	}
+	if rec == nil {
+		jsonError(w, http.StatusNotFound, "no email is declared for this app — declare it first")
+		return
+	}
+	out, err := s.emailReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api email delivery %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email's config delivery — try again")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ---- domains ----------------------------------------------------------------
+
+// handleAPIEmailDomainEnsure answers `carlos email domains add`: bring a
+// sending domain into existence for this app, publishing its DNS itself
+// when this deployment owns the zone, or handing back the record set for
+// the member to publish when it does not.
+//
+// A MEMBER VERB (spec §10) — no operator gate. It spends nothing that
+// exceeds the account's tier; only raising the CAP above a tier's default
+// needs an operator, through the pause door.
+func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	var req struct {
+		Domain string `json:"domain"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(req.Domain))
+	if !mail.ValidDomain(domain) {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid domain %q", req.Domain))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailDomainTimeout)
+	defer cancel()
+	d, writer := s.mailDeploymentFor()
+	rec, pending, err := mail.EnsureDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain, time.Now())
+	if err != nil {
+		log.Printf("console: api email domain ensure %s/%s (%s): %v", acct.Sqid, app, domain, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not ensure the sending domain — nothing unrecorded was left behind; re-run to resume")
+		return
+	}
+	s.audit(acct, app, addr, "email-domain-ensure", domain+" ("+rec.Kind+") (cli)")
+	// No bumpSerial: nothing in the app's own config changed — only the
+	// domain record and, for a platform domain, DNS this console published
+	// itself.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":  rec,
+		"pending": dnsRecordsOut(pending),
+	})
+}
+
+// handleAPIEmailDomainVerify answers `carlos email domains verify`:
+// re-check SES's own verdict for this deployment's region and record it.
+// Account-scoped, like the domain record itself (domain.go's package
+// comment) — {app} in the path is only the membership gate, not an
+// ownership filter, so any member of the account may verify any of its
+// domains.
+func (s *Server) handleAPIEmailDomainVerify(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(r.PathValue("domain")))
+	if !mail.ValidDomain(domain) {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid domain %q", r.PathValue("domain")))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	existing, _, err := mail.GetDomain(ctx, s.cfg.Releases, acct.Sqid, domain)
+	if err != nil {
+		log.Printf("console: api email domain read %s/%s: %v", acct.Sqid, domain, err)
+		jsonError(w, http.StatusBadGateway, "could not read the domain record — try again")
+		return
+	}
+	if existing == nil {
+		jsonError(w, http.StatusNotFound,
+			fmt.Sprintf("no sending domain %q for this account — run \"carlos email domains add\" first", domain))
+		return
+	}
+	region := s.cfg.MailDeployment.Region
+	rec, err := mail.VerifyDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, domain, region, time.Now())
+	if err != nil {
+		log.Printf("console: api email domain verify %s/%s: %v", acct.Sqid, domain, err)
+		jsonError(w, http.StatusBadGateway, "could not check verification — try again")
+		return
+	}
+	status := ""
+	if st, ok := rec.Regions[region]; ok {
+		status = st.Status
+	}
+	s.audit(acct, app, addr, "email-domain-verify", domain+": "+status+" (cli)")
+	// No bumpSerial: nothing in the app's own config changed.
+	writeJSON(w, http.StatusOK, map[string]any{"domain": rec})
+}
+
+// ---- enable -----------------------------------------------------------------
+
+// handleAPIEmailEnable answers `carlos email enable`: provision the
+// declared app's credential against its verified domains and deliver it.
+//
+// F2 (controller ruling): the tier's cap is applied via mail.ApplyGrant
+// BEFORE mail.Enable runs, never after. enforceMailLimits (mailcounts.go)
+// reads rec.Grant.DailyCap on every SES event this app generates — if
+// Enable delivered a credential before a grant existed, the FIRST message
+// this app could ever send would land with no cap on record, and
+// enforceMailLimits's own fallback (TierCap("")) happens to be the same
+// number today only by coincidence. Applying the grant first makes the cap
+// unconditionally present before delivery, not merely usually present.
+func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	pub, ok := s.mailSealKey(w)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailEnableTimeout)
+	defer cancel()
+
+	tier := mailBillingTier(acct)
+	domains, err := s.mailAppDomains(ctx, acct, app)
+	if err != nil {
+		log.Printf("console: api email enable %s/%s: listing domains: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read this app's domains — try again")
+		return
+	}
+	names := make([]string, 0, len(domains))
+	for _, d := range domains {
+		names = append(names, d.Domain)
+	}
+	sort.Strings(names)
+	if _, err := mail.ApplyGrant(ctx, s.cfg.Releases, acct.Sqid, app, names, TierCap(tier), "tier:"+tier, addr, time.Now()); err != nil {
+		if errors.Is(err, mail.ErrNotDeclared) {
+			jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
+			return
+		}
+		log.Printf("console: api email enable %s/%s: apply grant: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not authorise sending for this app — try again")
+		return
+	}
+
+	rec, err := mail.Enable(ctx, s.cfg.Releases, s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
+	switch {
+	case errors.Is(err, mail.ErrNotDeclared):
+		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
+		return
+	case errors.Is(err, mail.ErrNoDomains):
+		jsonError(w, http.StatusConflict, "no verified sending domain for this app — verify a domain first")
+		return
+	case err != nil && strings.Contains(err.Error(), "is not at any verified domain"):
+		// Not a backend failure: the member's own declared From address
+		// does not match any domain this app can send from yet. Safe to
+		// hand back verbatim — it names only data the caller already gave.
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	case err != nil:
+		log.Printf("console: api email enable %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not enable email — nothing unrecorded was left behind; re-run to resume")
+		return
+	}
+	s.audit(acct, app, addr, "email-enable", "enabled email (cli)")
+	// The app's config bundle changed: boxes read config only when the
+	// serial moves.
+	s.bumpSerial(ctx)
+	s.mailWalkReply(ctx, w, acct, app, rec)
+}
+
+// ---- rotate -----------------------------------------------------------------
+
+// handleAPIEmailRotate answers `carlos email rotate` and, with
+// `?finish=1`, `carlos email rotate -finish`. A MEMBER VERB throughout
+// (spec §8's store precedent): rotation cycles a credential inside an
+// estate already granted, and the person who needs it most is a member who
+// has just leaked a key.
+func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	if r.URL.Query().Get("finish") == "1" {
+		ctx, cancel := context.WithTimeout(r.Context(), mailRotateTimeout)
+		defer cancel()
+		rec, err := mail.RotateFinish(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app)
+		if errors.Is(err, mail.ErrNotProvisioned) {
+			jsonError(w, http.StatusConflict, "no provisioned email credential to finish rotating — enable email first")
+			return
+		}
+		if err != nil {
+			log.Printf("console: api email rotate finish %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway,
+				"could not finish the rotation — the previous key may still be live; re-run to resume")
+			return
+		}
+		s.audit(acct, app, addr, "email-rotate-finish", "finished the email credential rotation (cli)")
+		// No bumpSerial: delivery is untouched — only PrevKeyID moved.
+		s.mailWalkReply(ctx, w, acct, app, rec)
+		return
+	}
+
+	pub, ok := s.mailSealKey(w)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailRotateTimeout)
+	defer cancel()
+	rec, err := mail.Rotate(ctx, s.cfg.Releases, s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
+	switch {
+	case errors.Is(err, mail.ErrNotDeclared):
+		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
+		return
+	case errors.Is(err, mail.ErrNotProvisioned):
+		jsonError(w, http.StatusConflict, "no provisioned email credential to rotate — enable email first")
+		return
+	case err != nil:
+		log.Printf("console: api email rotate %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not rotate the email credential — nothing unrecorded was left behind; re-run the rotation to resume")
+		return
+	}
+	s.audit(acct, app, addr, "email-rotate", "rotated the email credential (cli)")
+	s.bumpSerial(ctx)
+	s.mailWalkReply(ctx, w, acct, app, rec)
+}
+
+// ---- standalone credentials ---------------------------------------------
+
+// handleAPIEmailCredentialsCreate answers `carlos email credentials
+// create`: mint a displayed credential for something not running on CARLOS.
+//
+// THE ONLY REPLY IN THIS FILE THAT CARRIES A PASSWORD. mail.CreateStandalone
+// derives the password and hands it straight back; nothing stores it —
+// mail.Standalone's own fields are Name, IAMUser, KeyID, At, By, and no
+// more. writeJSON sets Cache-Control: no-store on every reply in this
+// console (authcli.go), which is what makes handing the plaintext straight
+// back here safe rather than requiring a second, cacheable fetch.
+func (s *Server) handleAPIEmailCredentialsCreate(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	ctx, cancel := context.WithTimeout(r.Context(), mailStandaloneTimeout)
+	defer cancel()
+	creds, err := mail.CreateStandalone(ctx, s.cfg.Releases, s.cfg.MailProvisioner, s.cfg.MailDeployment, acct.Sqid, app, name, addr, time.Now())
+	switch {
+	case errors.Is(err, mail.ErrNotDeclared):
+		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
+		return
+	case errors.Is(err, mail.ErrNoDomains):
+		jsonError(w, http.StatusConflict, "no verified sending domain for this app — verify a domain first")
+		return
+	case err != nil && strings.Contains(err.Error(), "invalid credential name"):
+		jsonError(w, http.StatusBadRequest, err.Error()+" — want ^[a-z0-9][a-z0-9-]{0,30}$")
+		return
+	case err != nil:
+		log.Printf("console: api email credentials create %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not mint the credential — try again")
+		return
+	}
+	// Audited WITHOUT the password: the name and the minted key id, never
+	// the secret the reply below is about to carry.
+	s.audit(acct, app, addr, "email-credentials-create", "minted a standalone credential "+name+" (key "+creds.Username+") (cli)")
+	// No bumpSerial: a standalone credential is never delivered into the
+	// app's own config.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app": app, "name": name,
+		"host": creds.Host, "port": creds.Port,
+		"username": creds.Username, "password": creds.Password,
+		"from": creds.From,
+	})
+}
+
+// handleAPIEmailCredentialsRevoke answers `carlos email credentials
+// revoke`: delete one displayed credential and its own IAM principal. It
+// cannot disturb delivery — see mail.Standalone's doc comment on why a
+// standalone credential gets its own principal.
+func (s *Server) handleAPIEmailCredentialsRevoke(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	name := r.PathValue("name")
+	ctx, cancel := context.WithTimeout(r.Context(), mailRotateTimeout)
+	defer cancel()
+	rec, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api email credentials read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
+		return
+	}
+	found := false
+	if rec != nil {
+		for _, sa := range rec.Standalone {
+			if sa.Name == name {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		jsonError(w, http.StatusNotFound, fmt.Sprintf("no credential named %q for this app", name))
+		return
+	}
+	if err := mail.RevokeStandalone(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, name); err != nil {
+		log.Printf("console: api email credentials revoke %s/%s (%s): %v", acct.Sqid, app, name, err)
+		jsonError(w, http.StatusBadGateway, "could not revoke the credential — try again")
+		return
+	}
+	s.audit(acct, app, addr, "email-credentials-revoke", "revoked the standalone credential "+name+" (cli)")
+	// No bumpSerial: revoking a standalone credential never touched the
+	// app's own delivered config.
+	writeJSON(w, http.StatusOK, map[string]any{"app": app, "name": name, "revoked": true})
+}
+
+// ---- pause (operator) -------------------------------------------------------
+
+// handleAPIEmailPause answers `carlos email pause`/`resume` AND an
+// operator's cap raise — ONE door for both, per the F2 controller ruling.
+//
+// OPERATOR-ONLY, and that is deliberate for pause/resume too, not just the
+// cap half: mailcounts.go's automatic abuse pause exists precisely so one
+// tenant's bounce rate cannot put the whole shared SES account under
+// review, and "NOTHING auto-resumes... resume is a decision" (that file's
+// own doc comment) would be hollow if the paused tenant could simply
+// resume itself through this door. The gate order is store's grant door's
+// exactly: member 404 FIRST (apiAccountApp), THEN the allowlist — an
+// operator is not automatically a member, and a stranger holding the
+// allowlist address must still get the byte-identical 404 for an account
+// they are not in.
+//
+// F2: a daily_cap in the body raises the cap with mail.ApplyGrant, source
+// "operator" — mail.ApplyGrant itself already refuses to let a later
+// tier-sourced grant (the enable door) overwrite an operator's raise; this
+// door only has to pass the right source.
+func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailOperator(addr) {
+		jsonError(w, http.StatusForbidden,
+			"pausing, resuming or raising an email cap needs a deployment operator (CARLOS_MAIL_OPERATORS)")
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	var req struct {
+		Paused   bool `json:"paused"`
+		DailyCap int  `json:"daily_cap"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailPauseTimeout)
+	defer cancel()
+
+	if req.DailyCap > 0 {
+		domains, err := s.mailAppDomains(ctx, acct, app)
+		if err != nil {
+			log.Printf("console: api email pause %s/%s: listing domains: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not read this app's domains — try again")
+			return
+		}
+		names := make([]string, 0, len(domains))
+		for _, d := range domains {
+			names = append(names, d.Domain)
+		}
+		sort.Strings(names)
+		if _, err := mail.ApplyGrant(ctx, s.cfg.Releases, acct.Sqid, app, names, req.DailyCap, "operator", addr, time.Now()); err != nil {
+			if errors.Is(err, mail.ErrNotDeclared) {
+				jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
+				return
+			}
+			log.Printf("console: api email pause %s/%s: apply grant: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not raise the cap — try again")
+			return
+		}
+	}
+
+	rec, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, req.Paused, time.Now())
+	if errors.Is(err, mail.ErrNotProvisioned) {
+		jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
+		return
+	}
+	if err != nil {
+		log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
+		return
+	}
+	action := "resumed"
+	if req.Paused {
+		action = "paused"
+	}
+	detail := "email " + action + " (cli)"
+	if req.DailyCap > 0 {
+		detail += fmt.Sprintf("; daily cap raised to %d", req.DailyCap)
+	}
+	s.audit(acct, app, addr, "email-pause", detail)
+	// No bumpSerial: SetPaused and ApplyGrant both write only email.json,
+	// never the app's own delivered config.
+	s.mailWalkReply(ctx, w, acct, app, rec)
+}
