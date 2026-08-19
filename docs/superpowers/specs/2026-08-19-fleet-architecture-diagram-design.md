@@ -324,6 +324,12 @@ inventory is not granted. **The page must be built and merged without
 depending on the grant existing** — the ungranted state is a first-class
 rendering, not a broken one.
 
+**Status (2026-08-19):** the module statement is in this repo as of this
+branch. The flagship box runs a role provisioned from pinfra, so the grant
+reaches production only when the matching pinfra change is applied — until
+then `/fleet/architecture` renders the CARLOS half and reports the estate
+as ungranted, which is the designed state and not a fault.
+
 ## 9. Testing
 
 - `internal/infraview`: shape round-trip, and the additive rule — an
