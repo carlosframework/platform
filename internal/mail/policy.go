@@ -62,21 +62,30 @@ func SendPolicyJSON(identityARNs, domains []string) (string, error) {
 		froms = append(froms, "*@"+d)
 	}
 	for _, arn := range identityARNs {
-		// Validate ARN shape: arn:aws:ses:<region>:<account-id>:identity/<name>
-		parts := strings.Split(arn, ":")
-		if len(parts) < 6 || parts[0] != "arn" || parts[1] != "aws" || parts[2] != "ses" {
+		// Refuse wildcards anywhere in the ARN before parsing.
+		// IAM expands * and ? as match patterns in all segments, not just identity name.
+		if strings.Contains(arn, "*") || strings.Contains(arn, "?") {
 			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
 		}
+
+		// Validate ARN shape: arn:aws:ses:<region>:<account-id>:identity/<name>
+		parts := strings.Split(arn, ":")
+		if len(parts) != 6 || parts[0] != "arn" || parts[1] != "aws" || parts[2] != "ses" {
+			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
+		}
+
+		// Require region and account-id to be non-empty
+		if parts[3] == "" || parts[4] == "" {
+			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
+		}
+
 		// Extract identity name from the resource part
 		resourceParts := strings.SplitN(parts[5], "/", 2)
 		if len(resourceParts) != 2 || resourceParts[0] != "identity" {
 			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
 		}
 		identityName := resourceParts[1]
-		// Refuse wildcards in the identity name
-		if strings.Contains(identityName, "*") || strings.Contains(identityName, "?") {
-			return "", fmt.Errorf("mail: invalid identity ARN %q in send policy", arn)
-		}
+
 		// Check that identity matches domains: either exactly one of them,
 		// or a parent domain of one of them.
 		found := false

@@ -137,6 +137,47 @@ func TestPolicyRefusesAnInvalidDomain(t *testing.T) {
 	}
 }
 
+// IAM expands * and ? as match patterns in ALL ARN segments, not just the
+// identity name. Reject wildcards anywhere in the ARN, and validate the
+// entire structure: exactly 6 colon-delimited parts, region and account-id
+// non-empty, no trailing segments, no bypasses.
+func TestPolicyRefusesARNWildcards(t *testing.T) {
+	tests := []struct {
+		name string
+		arn  string
+	}{
+		// Wildcards in different segments
+		{"wildcard in region", "arn:aws:ses:*:1:identity/example.com"},
+		{"wildcard in account", "arn:aws:ses:eu-west-1:*:identity/example.com"},
+		{"wildcard in both", "arn:aws:ses:*:*:identity/example.com"},
+		{"question mark in region", "arn:aws:ses:?:1:identity/example.com"},
+
+		// Malformed structure
+		{"trailing segment", "arn:aws:ses:eu-west-1:1:identity/x.com:extra"},
+		{"empty region", "arn:aws:ses::1:identity/example.com"},
+		{"empty account", "arn:aws:ses:eu-west-1::identity/example.com"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := SendPolicyJSON([]string{tt.arn}, []string{"example.com"})
+			if err == nil {
+				t.Fatalf("SendPolicyJSON accepted invalid ARN: %s", tt.arn)
+			}
+		})
+	}
+}
+
+// Legitimate production shape must pass: real 12-digit account ID, valid region.
+func TestPolicyAcceptsLegitimateARN(t *testing.T) {
+	_, err := SendPolicyJSON(
+		[]string{"arn:aws:ses:eu-west-1:123456789012:identity/seapointish.bag.oncarlos.com"},
+		[]string{"seapointish.bag.oncarlos.com"})
+	if err != nil {
+		t.Fatalf("SendPolicyJSON rejected legitimate ARN: %v", err)
+	}
+}
+
 func TestUserNamesAreStableAndDistinct(t *testing.T) {
 	if got, want := UserName("bag", "seapointish"), "carlos-mail-bag-seapointish"; got != want {
 		t.Fatalf("UserName = %q, want %q", got, want)
