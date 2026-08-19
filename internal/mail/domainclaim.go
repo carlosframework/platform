@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"time"
 
@@ -42,9 +43,16 @@ const domainClaimsPrefix = "email/domain-claims/"
 
 func domainClaimKey(domain string) string { return domainClaimsPrefix + domain + ".json" }
 
-// domainClaim is the wire shape at domainClaimKey(Domain) — the global
-// record of which account claimed a sending domain first.
-type domainClaim struct {
+// DomainClaim is the wire shape at domainClaimKey(Domain) — the global
+// record of which account claimed a sending domain first. Exported (unlike
+// the rest of this file) so ListDomainClaims can hand it to a caller
+// outside this package — I2's operator-visibility fix: until an
+// operator-facing CLI/console verb is built on top of this (filed, not
+// built here), this listing is the ONLY way to see or diagnose a claim
+// that isn't the caller's own, short of a direct bucket read — which
+// CLAUDE.md's operate-via-API rule treats as a product gap to close, not a
+// workaround to reach for.
+type DomainClaim struct {
 	Schema    int       `json:"schema"` // 1
 	Domain    string    `json:"domain"`
 	Account   string    `json:"account"`
@@ -61,7 +69,7 @@ var ErrDomainClaimed = errors.New("mail: domain is claimed")
 // getDomainClaim reads domain's claim. A not-yet-claimed domain returns
 // (nil, nil), matching GetDomain's convention rather than propagating
 // os.ErrNotExist to every caller.
-func getDomainClaim(ctx context.Context, s release.Store, domain string) (*domainClaim, error) {
+func getDomainClaim(ctx context.Context, s release.Store, domain string) (*DomainClaim, error) {
 	c, _, err := getDomainClaimETag(ctx, s, domain)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -69,12 +77,12 @@ func getDomainClaim(ctx context.Context, s release.Store, domain string) (*domai
 	return c, err
 }
 
-func getDomainClaimETag(ctx context.Context, s release.Store, domain string) (*domainClaim, string, error) {
+func getDomainClaimETag(ctx context.Context, s release.Store, domain string) (*DomainClaim, string, error) {
 	raw, etag, err := s.Get(ctx, domainClaimKey(domain))
 	if err != nil {
 		return nil, "", err
 	}
-	var c domainClaim
+	var c DomainClaim
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, "", fmt.Errorf("mail: domain claim %s: %w", domain, err)
 	}
@@ -98,7 +106,7 @@ func getDomainClaimETag(ctx context.Context, s release.Store, domain string) (*d
 // other account gets ErrDomainClaimed, with no identity ever minted and no
 // domain record ever written — the refusal happens before either exists.
 func claimDomain(ctx context.Context, s release.Store, domain, acct string, now time.Time) error {
-	body, err := json.Marshal(domainClaim{Schema: 1, Domain: domain, Account: acct, CreatedAt: now})
+	body, err := json.Marshal(DomainClaim{Schema: 1, Domain: domain, Account: acct, CreatedAt: now})
 	if err != nil {
 		return err
 	}
@@ -128,10 +136,14 @@ func claimDomain(ctx context.Context, s release.Store, domain, acct string, now 
 // A claim already absent is a quiet no-op: release, like the claim itself,
 // is idempotent.
 //
-// Callers: ONLY Teardown, and only after it has deleted the account's own
-// domain record — i.e. only when the last app referencing the domain has
-// gone. Releasing any earlier would let a stranger claim a domain a
-// sibling app is still sending from.
+// Callers: ONLY Teardown, at two points (I1, review follow-up) — right
+// after the identity/DNS for the LAST referring app is torn down (the
+// shared resource is gone by then, so releasing first is safe), and again
+// in Teardown's orphan-claim reconciliation pass for a claim this account
+// holds with NO backing record at all (reachable when EnsureDomain fails
+// after claiming but before ever writing a record). Releasing outside
+// either of those two conditions would let a stranger claim a domain still
+// backed by a live record.
 func releaseDomainClaim(ctx context.Context, s release.Store, domain, acct string) error {
 	cur, err := getDomainClaim(ctx, s, domain)
 	if err != nil {
@@ -141,4 +153,46 @@ func releaseDomainClaim(ctx context.Context, s release.Store, domain, acct strin
 		return nil
 	}
 	return s.Delete(ctx, domainClaimKey(domain))
+}
+
+// ListDomainClaims returns every valid domain claim in the bucket — global,
+// not scoped to any one account, mirroring domains.ListClaims. This is I2's
+// fix (review follow-up): before this existed, there was no way to see or
+// diagnose a claim that was not the caller's own short of reading the
+// bucket directly, which CLAUDE.md's operate-via-API rule treats as a
+// product gap to close rather than a workaround to reach for. It is also
+// what makes Teardown's orphan-claim reconciliation possible at all — that
+// pass has no other way to enumerate an account's claims.
+//
+// An unparseable or newer-schema object is logged and skipped, the same
+// discipline domains.ListClaims applies — one bad claim must never take
+// the whole listing down.
+//
+// The operator-facing CLI/console verb this enables is filed as owed, not
+// built here — this function is the read path a future door calls, not a
+// door itself.
+func ListDomainClaims(ctx context.Context, s release.Store) ([]DomainClaim, error) {
+	keys, err := s.List(ctx, domainClaimsPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("mail: list domain claims: %w", err)
+	}
+	var claims []DomainClaim
+	for _, key := range keys {
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("mail: domain claim %s: %v", key, err)
+			continue
+		}
+		var c DomainClaim
+		if err := json.Unmarshal(raw, &c); err != nil {
+			log.Printf("mail: domain claim %s: unparseable: %v", key, err)
+			continue
+		}
+		if c.Schema > 1 {
+			log.Printf("mail: domain claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
+			continue
+		}
+		claims = append(claims, c)
+	}
+	return claims, nil
 }

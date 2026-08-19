@@ -874,3 +874,49 @@ func TestAPIEmailPauseTogglesTheKeyAndRaisesTheCap(t *testing.T) {
 		t.Fatalf("grant after a later enable = %+v, want the operator's raise to survive", rec.Grant)
 	}
 }
+
+// TestAPIEmailDomainEnsureRefusesADomainClaimedByAnotherAccount (I3, Task
+// 17a review follow-up): a domain another account already claimed must
+// come back as a clean 409, not the door's generic 502 — the refusal is
+// PERMANENT (nothing changes between attempts), so telling the member to
+// retry would be actively misleading. The refusal must also stay neutral:
+// the holding account's sqid must never appear in the response body.
+func TestAPIEmailDomainEnsureRefusesADomainClaimedByAnotherAccount(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-claimed")
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@shared.com")
+	ensureEmailDomain(t, fx, token, app, "shared.com") // fx.sqid now holds the claim
+
+	// A genuinely SEPARATE account — not just a second app in the same
+	// account — attempts the same domain.
+	now := time.Now()
+	const otherAcctID int64 = 4242
+	otherSqid := accountSqid(otherAcctID)
+	if err := fx.st.CreateAccount(otherAcctID, otherSqid, "Other", "carol@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(otherAcctID, "otherapp", "carol@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(otherAcctID, "carol@keymail.dev", RoleOwner, now); err != nil {
+		t.Fatal(err)
+	}
+	otherToken := cliToken(t, fx, "carol@keymail.dev", "code-email-domain-claimed-other")
+	otherURL := fx.ts.URL + "/api/cli/apps/" + otherSqid + "/otherapp/email"
+	status, _ := postJSON(t, otherURL, map[string]any{"from": "hello@shared.com"}, otherToken)
+	if status != http.StatusOK {
+		t.Fatalf("declare for the other account = %d", status)
+	}
+
+	status, out := postJSON(t, otherURL+"/domains", map[string]any{"domain": "shared.com"}, otherToken)
+	if status != http.StatusConflict {
+		t.Fatalf("ensure domain by a second account = %d, want 409: %v", status, out)
+	}
+	msg, _ := out["error"].(string)
+	if strings.Contains(msg, fx.sqid) {
+		t.Fatalf("refusal named the holding account's sqid: %q", msg)
+	}
+	if strings.Contains(strings.ToLower(msg), "try again") || strings.Contains(strings.ToLower(msg), "re-run") {
+		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
+	}
+}

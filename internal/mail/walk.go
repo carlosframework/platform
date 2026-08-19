@@ -31,6 +31,12 @@ var (
 	// never provisioned. These verbs edit an existing credential estate;
 	// they never create one.
 	ErrNotProvisioned = errors.New("mail: app has no provisioned credential")
+	// ErrNotOwnPlatformName is EnsureDomain's refusal of a platform-suffixed
+	// domain the caller does not own — see platformNameOwnedBy. Unlike
+	// ErrDomainClaimed, naming the caller's OWN account here is fine: this
+	// is not a cross-account leak, it is telling the caller which name IS
+	// theirs.
+	ErrNotOwnPlatformName = errors.New("mail: not this account's platform name")
 )
 
 // Deployment is the per-deployment configuration the walks need.
@@ -62,28 +68,73 @@ func DomainKindFor(d Deployment, domain string) string {
 	return KindCustom
 }
 
+// platformNameOwnedBy reports whether domain, a KindPlatform name, is
+// acct's to ask for.
+//
+// CORRECTION (spec §4a, 2026-08-19): this section originally claimed
+// platform names need no ownership check because they are "account-scoped
+// by construction". They are not — DomainKindFor matches only the
+// *suffix*, and nothing else compared the account to the name. Review
+// demonstrated account "bbb" claiming "seapointish.aaa.oncarlos.com" and
+// getting a verified identity AND a published DNS record set for it,
+// without any DNS control of its own — CARLOS published the proof on the
+// attacker's behalf, which is strictly worse than the custom-domain case
+// the global claim exists for. The bare suffix itself (no account label at
+// all) was accepted too, writing a DMARC record at the platform's own zone
+// apex.
+//
+// The fix: for a platform name, the label immediately left of the suffix —
+// "aaa" in "seapointish.aaa.oncarlos.com" — MUST equal the calling
+// account's sqid, and the bare suffix is refused outright (there is no
+// label to check, so there is no account it could belong to). This check
+// is INDEPENDENT of, and runs ALONGSIDE, the global claim below: the claim
+// is first-come-first-served, which is the right rule where DNS control is
+// the real proof (a custom domain) and no rule at all where CARLOS itself
+// supplies the proof — first-come-first-served over that would let "bbb"
+// squat "aaa"'s future platform name before "aaa" ever asks for it, even
+// with the claim gate fully working.
+func platformNameOwnedBy(d Deployment, domain, acct string) bool {
+	if domain == d.PlatformSuffix {
+		return false // the bare suffix belongs to no account
+	}
+	rest := strings.TrimSuffix(domain, "."+d.PlatformSuffix)
+	label := rest
+	if i := strings.LastIndex(rest, "."); i != -1 {
+		label = rest[i+1:]
+	}
+	return label == acct
+}
+
 // EnsureDomain brings a sending domain into existence for an app.
 //
 // It is one code path for both kinds because the record SET is identical;
 // only the publisher differs. For a platform domain the walk writes every
 // record and returns nothing pending. For a custom domain it writes nothing
 // and returns the whole set for the member to publish. Platform domains are
-// NOT exempt from the claim below — the names are account-scoped by
-// construction so they are not more exposed, but the claim costs nothing
-// there and one code path beats a special case.
+// NOT exempt from the claim below, and — as of Task 17a's follow-up review
+// (C1) — they get a SECOND, independent gate the claim alone cannot
+// provide: platformNameOwnedBy. The claim is first-come-first-served,
+// which is fine when DNS control is the real proof; a platform name is
+// proven by CARLOS itself, so first-come-first-served over it would let
+// any account squat any other account's future platform name. See
+// platformNameOwnedBy's doc comment for the full story.
 //
-// The order, after validation: CLAIM the domain first, then create the
-// identity (which mints the DKIM tokens the records name), then publish,
-// then record. The claim is deliberately the very first durable side
-// effect this walk performs — before EnsureTenant, not just before
-// EnsureIdentity. Nothing about the domain the caller named is trustworthy
-// until the claim says it is theirs, and EnsureTenant is a real backend
-// call; doing it (or anything else) for a request the claim is about to
-// refuse would mean a losing account's call still bought it a wasted
-// SES/IAM round trip. Once the claim is confirmed, the rest of the walk is
-// self-healing on a re-run (identity idempotent and token-stable, DNS
-// writes are upserts) exactly as before — this task changes nothing about
-// that repair story, it only closes what happens before it starts.
+// The order, after validation: check platform-name ownership (no I/O, so
+// it costs nothing to do first and unconditionally), then CLAIM the
+// domain, then create the identity (which mints the DKIM tokens the
+// records name), then publish, then record. The claim is deliberately the
+// very first DURABLE side effect this walk performs — before EnsureTenant,
+// not just before EnsureIdentity. The ownership check precedes even the
+// claim only because it is pure and free, not because it is a second
+// claim-like gate in its own right. Nothing about the domain the caller
+// named is trustworthy until the claim says it is theirs, and EnsureTenant
+// is a real backend call; doing it (or anything else) for a request the
+// claim is about to refuse would mean a losing account's call still bought
+// it a wasted SES/IAM round trip. Once the claim is confirmed, the rest of
+// the walk is self-healing on a re-run (identity idempotent and
+// token-stable, DNS writes are upserts) exactly as before — this task
+// changes nothing about that repair story, it only closes what happens
+// before it starts.
 //
 // This ordering is spec §4a, added after review found the cross-tenant
 // hole this closes: SES identities are per-AWS-ACCOUNT, not per-tenant, so
@@ -106,6 +157,16 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	}
 	if !ValidDomain(domain) {
 		return nil, nil, fmt.Errorf("mail: invalid domain %q", domain)
+	}
+	// Platform-name ownership is checked BEFORE the claim, and unconditionally
+	// — it costs no I/O, and the claim alone is the wrong gate for a name
+	// CARLOS itself supplies the proof for (platformNameOwnedBy's doc
+	// comment has the full story: this is C1 from Task 17a's follow-up
+	// review, and the claim by itself does not close it — a second account
+	// could claim its own platform-shaped lookalike name before the real
+	// owner ever asks for it).
+	if DomainKindFor(d, domain) == KindPlatform && !platformNameOwnedBy(d, domain, acct) {
+		return nil, nil, fmt.Errorf("mail: %q is not %s's platform name: %w", domain, acct, ErrNotOwnPlatformName)
 	}
 	if err := claimDomain(ctx, s, domain, acct, now); err != nil {
 		// Wrapping preserves errors.Is(err, ErrDomainClaimed) for callers
@@ -914,20 +975,65 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 				return err
 			}
 		}
+		// The global claim (Task 17a, spec §4a) releases HERE, in the same
+		// branch as deleting the account's own domain record — the exact
+		// moment the last app referencing this domain has gone. Releasing
+		// any earlier (e.g. at the top of Teardown, or keyed off "this app
+		// is going" rather than "the domain record is going") would let a
+		// stranger claim a domain a sibling app is still sending from — the
+		// same class of bug RemoveApp's own comment warns about for the
+		// identity/DNS cleanup above.
+		//
+		// RELEASE BEFORE DELETE (I1, review follow-up), reversed from this
+		// task's first cut. The shared resource the claim protects is the
+		// SES identity, and by this point in the branch it is ALREADY
+		// destroyed (DeleteIdentity, above) — so releasing the claim before
+		// the record is gone hands nothing live to a winner. The reverse
+		// order (delete-then-release, the original cut) has a real defect:
+		// if the process dies between the two, the record is gone, so
+		// ListDomains(acct) on any later Teardown run never lists this
+		// domain again — the release call becomes permanently unreachable,
+		// and the claim is stranded forever, un-reclaimable even by its own
+		// owner's account under a different app. Releasing FIRST means a
+		// crash before the record delete just repeats a no-op release
+		// (idempotent) and a retriable s.Delete on the next run — self-
+		// healing again, matching every other step in this loop.
+		if err := releaseDomainClaim(ctx, s, cur.Domain, acct); err != nil {
+			return err
+		}
 		if err := s.Delete(ctx, DomainKey(acct, cur.Domain)); err != nil {
 			return err
 		}
-		// The global claim (Task 17a, spec §4a) releases HERE and only
-		// here — right after, in the same branch as, deleting the account's
-		// own domain record, which is the exact moment the last app
-		// referencing this domain has gone. Releasing any earlier (e.g. at
-		// the top of Teardown, or keyed off "this app is going" rather than
-		// "the domain record is going") would let a stranger claim a domain
-		// a sibling app is still sending from — the same class of bug
-		// RemoveApp's own comment warns about for the identity/DNS cleanup
-		// two lines above.
-		if err := releaseDomainClaim(ctx, s, cur.Domain, acct); err != nil {
+	}
+
+	// Orphaned claims (I1's second, far more ordinary strand): a claim can
+	// exist with NO backing domain record whenever EnsureDomain fails
+	// AFTER claimDomain but before PutDomain ever runs — an SES throttle,
+	// a tenant limit, a bad region, anything. That domain is never listed
+	// by ListDomains(acct) above (there is no record), so the loop just
+	// run never sees it, and without this pass it would never be
+	// reachable by any release verb at all: the member's only recourse is
+	// Teardown, and Teardown had nothing to walk it from. Reconcile
+	// against every claim this ACCOUNT holds — not just ones this app is
+	// known to have touched, because nothing durable records which app
+	// attempted a domain that was never written, so per-app scoping is
+	// not available here — and release any with no record anywhere in the
+	// account. A claim that still has a record is left alone regardless
+	// of which app owns it.
+	claims, err := ListDomainClaims(ctx, s)
+	if err != nil {
+		return err
+	}
+	for _, c := range claims {
+		if c.Account != acct {
+			continue
+		}
+		if rec, _, err := GetDomain(ctx, s, acct, c.Domain); err != nil {
 			return err
+		} else if rec == nil {
+			if err := releaseDomainClaim(ctx, s, c.Domain, acct); err != nil {
+				return err
+			}
 		}
 	}
 

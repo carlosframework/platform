@@ -587,6 +587,32 @@ func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Reque
 	d, writer := s.mailDeploymentFor()
 	rec, pending, err := mail.EnsureDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain, time.Now())
 	if err != nil {
+		// I3 (Task 17a review follow-up): ErrDomainClaimed is a PERMANENT
+		// refusal, not a transient failure — re-running buys the member
+		// nothing, because the outcome does not depend on anything that
+		// changes between attempts. Rendering it as the generic 502 below
+		// told a member to retry something that can never succeed, with a
+		// server-error status for a client-side condition. 409 names the
+		// real shape (a conflict with existing state) and the message stays
+		// neutral — mail.ErrDomainClaimed's own text never names the
+		// holding account, and this door must not add it back.
+		if errors.Is(err, mail.ErrDomainClaimed) {
+			jsonError(w, http.StatusConflict,
+				"this domain is already claimed by another CARLOS account — choose a different domain")
+			return
+		}
+		// Same reasoning for ErrNotOwnPlatformName: refused because of what
+		// the domain NAME is, not because of any backend state, so a retry
+		// changes nothing either. 400, not 409/502 — this is a malformed
+		// request for THIS account, not a conflict with someone else's
+		// state, and naming the caller's own account here leaks nothing
+		// (mail.EnsureDomain's error already does, deliberately — see
+		// ErrNotOwnPlatformName's doc comment).
+		if errors.Is(err, mail.ErrNotOwnPlatformName) {
+			jsonError(w, http.StatusBadRequest,
+				fmt.Sprintf("%q is not a platform name this account owns", domain))
+			return
+		}
 		log.Printf("console: api email domain ensure %s/%s (%s): %v", acct.Sqid, app, domain, err)
 		jsonError(w, http.StatusBadGateway,
 			"could not ensure the sending domain — nothing unrecorded was left behind; re-run to resume")
