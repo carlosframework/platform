@@ -67,12 +67,34 @@ func DomainKindFor(d Deployment, domain string) string {
 // It is one code path for both kinds because the record SET is identical;
 // only the publisher differs. For a platform domain the walk writes every
 // record and returns nothing pending. For a custom domain it writes nothing
-// and returns the whole set for the member to publish.
+// and returns the whole set for the member to publish. Platform domains are
+// NOT exempt from the claim below — the names are account-scoped by
+// construction so they are not more exposed, but the claim costs nothing
+// there and one code path beats a special case.
 //
-// The order is: create the identity FIRST (it is what mints the DKIM tokens
-// the records name), then publish, then record. A crash between any two is
-// repaired by running again — the identity is idempotent and token-stable,
-// and the DNS writes are upserts.
+// The order, after validation: CLAIM the domain first, then create the
+// identity (which mints the DKIM tokens the records name), then publish,
+// then record. The claim is deliberately the very first durable side
+// effect this walk performs — before EnsureTenant, not just before
+// EnsureIdentity. Nothing about the domain the caller named is trustworthy
+// until the claim says it is theirs, and EnsureTenant is a real backend
+// call; doing it (or anything else) for a request the claim is about to
+// refuse would mean a losing account's call still bought it a wasted
+// SES/IAM round trip. Once the claim is confirmed, the rest of the walk is
+// self-healing on a re-run (identity idempotent and token-stable, DNS
+// writes are upserts) exactly as before — this task changes nothing about
+// that repair story, it only closes what happens before it starts.
+//
+// This ordering is spec §4a, added after review found the cross-tenant
+// hole this closes: SES identities are per-AWS-ACCOUNT, not per-tenant, so
+// any domain one account has verified is verified globally at SES. Without
+// the claim, a second account could call EnsureDomain on a domain another
+// account already controlled, walk straight to EnsureIdentity, and obtain
+// the SAME identity ARN with no proof of its own — Enable would then build
+// it an IAM policy granting ses:SendRawEmail at that domain. Writing the
+// claim AFTER EnsureIdentity (the reverse order) would not close this: two
+// accounts could each mint an identity and only discover the conflict from
+// the fleet, by which point both already hold a working ARN.
 func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app, domain string, now time.Time) (*DomainRecord, []dnsrec.Record, error) {
 
@@ -84,6 +106,14 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	}
 	if !ValidDomain(domain) {
 		return nil, nil, fmt.Errorf("mail: invalid domain %q", domain)
+	}
+	if err := claimDomain(ctx, s, domain, acct, now); err != nil {
+		// Wrapping preserves errors.Is(err, ErrDomainClaimed) for callers
+		// (the console door translates it into its own neutral refusal) —
+		// %w keeps the chain — and the added context is just the domain
+		// name the caller already supplied, never the account that holds
+		// the claim.
+		return nil, nil, fmt.Errorf("mail: claim domain %s: %w", domain, err)
 	}
 	if err := p.EnsureTenant(ctx, acct); err != nil {
 		return nil, nil, fmt.Errorf("mail: ensure tenant %s: %w", acct, err)
@@ -885,6 +915,18 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 			}
 		}
 		if err := s.Delete(ctx, DomainKey(acct, cur.Domain)); err != nil {
+			return err
+		}
+		// The global claim (Task 17a, spec §4a) releases HERE and only
+		// here — right after, in the same branch as, deleting the account's
+		// own domain record, which is the exact moment the last app
+		// referencing this domain has gone. Releasing any earlier (e.g. at
+		// the top of Teardown, or keyed off "this app is going" rather than
+		// "the domain record is going") would let a stranger claim a domain
+		// a sibling app is still sending from — the same class of bug
+		// RemoveApp's own comment warns about for the identity/DNS cleanup
+		// two lines above.
+		if err := releaseDomainClaim(ctx, s, cur.Domain, acct); err != nil {
 			return err
 		}
 	}
