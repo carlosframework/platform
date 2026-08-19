@@ -1,6 +1,7 @@
 package console
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/economics"
@@ -388,5 +389,51 @@ func TestArchAlarmWatchesItsBox(t *testing.T) {
 	v := BuildArch(in)
 	if !hasEdge(v, "alarm:auto-recover-i-123", "box:carlos-eu-west-1") {
 		t.Errorf("an alarm naming a box's machine must edge to that box: %+v", v.Edges)
+	}
+}
+
+// A zone can carry dozens of A records aimed at one address — one per app
+// host, all behind the same Elastic IP — and the diagram must draw that as
+// ONE arrow, not dozens, while the DNS resource group below still lists
+// every record individually: grouping happens only in the picture.
+func TestArchGroupsRecordsBySameZoneAndTarget(t *testing.T) {
+	in := archFixture()
+	// r1 (from the fixture) already shares zone "carloku.com" and value
+	// "52.0.0.1" with these — 21 records in all should collapse to one node.
+	for i := 0; i < 20; i++ {
+		in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
+			Kind: infraview.KindDNSRecord, ID: fmt.Sprintf("bulk-%02d", i),
+			Name:  fmt.Sprintf("app%02d.carloku.com", i),
+			Attrs: map[string]string{"zone": "carloku.com", "type": "A", "value": "52.0.0.1"},
+		})
+	}
+	v := BuildArch(in)
+
+	recordNodes := 0
+	for _, n := range v.Nodes {
+		if n.Kind == "record" {
+			recordNodes++
+		}
+	}
+	if recordNodes != 1 {
+		t.Errorf("record nodes = %d, want 1 (all 21 records share zone+target)", recordNodes)
+	}
+	// The grouped node's id is deterministic (the lowest record id in the
+	// group, by string sort) rather than depending on input order — here
+	// that is "bulk-00", which sorts before "r1".
+	if !hasEdge(v, "record:bulk-00", "ip:eipalloc-1") {
+		t.Errorf("grouped node must use its lowest-id member's id: %+v", v.Nodes)
+	}
+
+	var dnsRows int
+	for _, g := range v.Groups {
+		if g.Title == "DNS" {
+			dnsRows = len(g.Rows)
+		}
+	}
+	// 1 zone row + 21 record rows: nothing hidden, just not repeated in the
+	// diagram.
+	if dnsRows != 22 {
+		t.Errorf("DNS resource group rows = %d, want 22 (every record listed individually)", dnsRows)
 	}
 }

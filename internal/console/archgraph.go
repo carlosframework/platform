@@ -148,6 +148,7 @@ func BuildArch(in ArchInput) ArchView {
 	addAlarmNodes(&v, in.Inv, claimed)
 	v.Groups = resourceGroups(in.Inv)
 	pruneDanglingEdges(&v)
+	layout(&v)
 	return v
 }
 
@@ -375,45 +376,122 @@ func addDNSNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]strin
 			v.Edges = append(v.Edges, Edge{From: id, To: to, Kind: "routes"})
 		}
 	}
-	external := map[string]bool{}
+	addRecordNodes(v, inv, zones, claimed)
+}
+
+// recordGroup collects every DNS record that shares a zone and a resolved
+// destination. The flagship carries one A record per app host, all pointing
+// at the same Elastic IP — without grouping that layer is dozens of nodes
+// wide and unreadable. Grouping happens only in the diagram: every record
+// still appears individually, in full, in the DNS resource group below
+// (resourceGroups walks the inventory directly and never sees a group).
+type recordGroup struct {
+	ids    []string // record ids, sorted; ids[0] names the drawn node
+	names  []string // record display names, sorted, for the example list
+	zone   string   // the raw "zone" attr this group's records share
+	typ    string   // record type, meaningful only when len(names) == 1
+	value  string   // record value, meaningful only when len(names) == 1
+	target string   // edge destination: "", "ip:…", "box:…"/"machine:…", "external:…"
+}
+
+// addRecordNodes groups the estate's DNS records by (zone, resolved
+// destination) and draws one node per group, sorted by each group's lowest
+// record id — never by map iteration, which Go randomises on every run and
+// this diagram must not.
+func addRecordNodes(v *ArchView, inv *infraview.Inventory, zones []infraview.Resource, claimed map[string]string) {
+	groups := map[string]*recordGroup{}
 	for _, rec := range inv.ByKind(infraview.KindDNSRecord) {
-		id := "record:" + rec.ID
-		v.Nodes = append(v.Nodes, Node{
-			ID: id, Kind: "record", Title: nameOf(rec),
-			Subtitle: strings.TrimSpace(rec.Attr("type") + " " + rec.Attr("value")),
-		})
+		zoneName := rec.Attr("zone")
+		value := rec.Attr("value")
+		target := recordTarget(inv, value, claimed)
+		key := zoneName + "\x00" + target
+		g := groups[key]
+		if g == nil {
+			g = &recordGroup{zone: zoneName, target: target}
+			groups[key] = g
+		}
+		g.ids = append(g.ids, rec.ID)
+		g.names = append(g.names, nameOf(rec))
+		g.typ, g.value = rec.Attr("type"), value
+	}
+	keys := make([]string, 0, len(groups))
+	for k, g := range groups {
+		sort.Strings(g.ids)
+		sort.Strings(g.names)
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		return groups[keys[a]].ids[0] < groups[keys[b]].ids[0]
+	})
+
+	external := map[string]bool{}
+	for _, k := range keys {
+		g := groups[k]
+		id := "record:" + g.ids[0]
+		title, sub := recordNodeText(g)
+		v.Nodes = append(v.Nodes, Node{ID: id, Kind: "record", Title: title, Subtitle: sub})
 		for _, z := range zones {
-			if z.Name != "" && rec.Attr("zone") == z.Name {
+			if z.Name != "" && g.zone == z.Name {
 				v.Edges = append(v.Edges, Edge{From: "zone:" + z.ID, To: id, Kind: "resolves"})
 			}
 		}
-		// Find refuses to match on an empty value, so an absent record value
-		// falls straight through both joins — and then out of the estate
-		// check below, which only fires on a value there is one of.
-		value := rec.Attr("value")
-		ip := inv.Find(infraview.KindIP, "address", value)
-		machine := inv.Find(infraview.KindMachine, "public_ip", value)
 		switch {
-		case value == "":
+		case g.target == "":
 			// An absent value is absence. Nothing is claimed about it.
-		case ip != nil:
-			v.Edges = append(v.Edges, Edge{From: id, To: "ip:" + ip.ID, Kind: "resolves"})
-		case machine != nil:
-			// An address the estate owns but holds directly on a machine
-			// rather than through an allocated IP.
-			v.Edges = append(v.Edges, Edge{From: id, To: targetOf(machine.ID, claimed), Kind: "resolves"})
-		default:
-			ext := "external:" + value
-			if !external[value] {
-				external[value] = true
+		case strings.HasPrefix(g.target, "external:"):
+			val := strings.TrimPrefix(g.target, "external:")
+			if !external[val] {
+				external[val] = true
 				v.Nodes = append(v.Nodes, Node{
-					ID: ext, Kind: "external", Title: value,
+					ID: g.target, Kind: "external", Title: val,
 					Subtitle: "outside this estate",
 				})
 			}
-			v.Edges = append(v.Edges, Edge{From: id, To: ext, Kind: "resolves"})
+			v.Edges = append(v.Edges, Edge{From: id, To: g.target, Kind: "resolves"})
+		default:
+			v.Edges = append(v.Edges, Edge{From: id, To: g.target, Kind: "resolves"})
 		}
 	}
+}
+
+// recordTarget is where a DNS record's value actually points: an allocated
+// IP, a machine holding that address directly, or outside the estate
+// entirely. Pure — it only reads the inventory — so the grouping pass above
+// can call it once per record before deciding which records share a
+// destination. Find refuses to match on an empty value, so an absent value
+// falls straight through to the "" case.
+func recordTarget(inv *infraview.Inventory, value string, claimed map[string]string) string {
+	if value == "" {
+		return ""
+	}
+	if ip := inv.Find(infraview.KindIP, "address", value); ip != nil {
+		return "ip:" + ip.ID
+	}
+	if m := inv.Find(infraview.KindMachine, "public_ip", value); m != nil {
+		// An address the estate owns but holds directly on a machine rather
+		// than through an allocated IP.
+		return targetOf(m.ID, claimed)
+	}
+	return "external:" + value
+}
+
+// recordNodeText is the node's label. A single record keeps exactly the
+// shape it had before grouping existed: its own name, and its type and
+// value as the subtitle. A group of more than one names the count and up to
+// three example names, sorted, with the remainder folded into a "+N".
+func recordNodeText(g *recordGroup) (title, subtitle string) {
+	if len(g.names) == 1 {
+		return g.names[0], strings.TrimSpace(g.typ + " " + g.value)
+	}
+	examples := g.names
+	if len(examples) > 3 {
+		examples = examples[:3]
+	}
+	sub := strings.Join(examples, ", ")
+	if rest := len(g.names) - len(examples); rest > 0 {
+		sub += fmt.Sprintf(", +%d", rest)
+	}
+	return fmt.Sprintf("%d records", len(g.names)), sub
 }
 
 // addBoxNodes draws every box CARLOS reports — with or without a machine

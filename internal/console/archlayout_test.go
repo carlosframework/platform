@@ -1,0 +1,72 @@
+package console
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/infraview"
+)
+
+// The same fleet must draw the same picture every time. A diagram that
+// reshuffles between refreshes cannot be read for change, which is most of
+// what an operator opens it for.
+func TestLayoutIsDeterministic(t *testing.T) {
+	a := RenderArchSVG(BuildArch(archFixture()))
+	b := RenderArchSVG(BuildArch(archFixture()))
+	if a != b {
+		t.Fatal("two builds of the same input produced different SVG")
+	}
+}
+
+// Layer order is the story the page tells: DNS enters at the left, routers
+// and boxes in the middle, apps at the right. A record pointing outside the
+// estate must sit to the RIGHT of the record that names it — the diagram's
+// headline unjoined case reads left-to-right like everything else.
+func TestLayoutOrdersLayers(t *testing.T) {
+	in := archFixture()
+	in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
+		Kind: infraview.KindDNSRecord, ID: "r2", Name: "mail.carloku.com",
+		Attrs: map[string]string{"zone": "carloku.com", "type": "A", "value": "203.0.113.9"},
+	})
+	v := BuildArch(in)
+	x := map[string]int{}
+	for _, n := range v.Nodes {
+		x[n.ID] = n.X
+	}
+	if !(x["zone:Z1"] < x["record:r1"] && x["record:r1"] < x["ip:eipalloc-1"] &&
+		x["ip:eipalloc-1"] < x["box:carlos-eu-west-1"] && x["box:carlos-eu-west-1"] < x["apps:carlos-eu-west-1"]) {
+		t.Fatalf("layers out of order: %+v", x)
+	}
+	if !(x["record:r2"] < x["external:203.0.113.9"]) {
+		t.Fatalf("external must sit right of the record that points at it: %+v", x)
+	}
+}
+
+// No node may overlap another: the layout is the only thing standing
+// between a growing fleet and an unreadable page.
+func TestLayoutDoesNotOverlap(t *testing.T) {
+	v := BuildArch(archFixture())
+	for i := range v.Nodes {
+		for j := i + 1; j < len(v.Nodes); j++ {
+			a, b := v.Nodes[i], v.Nodes[j]
+			if a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H {
+				t.Fatalf("%s overlaps %s", a.ID, b.ID)
+			}
+		}
+	}
+}
+
+// The SVG must scale without script and must not carry raw user strings
+// unescaped.
+func TestSVGIsSelfContainedAndEscaped(t *testing.T) {
+	in := archFixture()
+	in.Fleet.Boxes[0].Label = `evil"><script>alert(1)</script>`
+	in.Hosts[0].Label = in.Fleet.Boxes[0].Label
+	out := string(RenderArchSVG(BuildArch(in)))
+	if !strings.Contains(out, "viewBox=") {
+		t.Error("SVG must carry a viewBox so it scales with no JS")
+	}
+	if strings.Contains(out, "<script") {
+		t.Error("a box label must never reach the SVG unescaped")
+	}
+}
