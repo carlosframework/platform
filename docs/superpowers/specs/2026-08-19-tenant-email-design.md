@@ -176,10 +176,30 @@ Order matters and is the same lesson `domainattach.go` records: claim
 first, then provision. The reverse ordering lets two accounts each create
 an identity and discover the conflict from the fleet.
 
-A platform-suffixed domain (`<app>.<sqid>.oncarlos.com`) is not exempt.
-It is not *more* exposed — the names are account-scoped by construction —
-but the claim costs nothing there and a single code path is worth more than
-a special case.
+**A platform-suffixed domain is not exempt, and the reason first given here
+was WRONG.** This section originally said platform names are "account-scoped
+by construction". They are not: `DomainKindFor` matches only the *suffix*,
+and nothing compares the `<sqid>` label to the calling account. Review
+demonstrated account `bbb` claiming `seapointish.aaa.oncarlos.com` and
+obtaining a verified identity plus a policy for `*@` that name.
+
+That is **strictly worse** than the custom-domain case, because CARLOS owns
+the zone: it publishes the DKIM, MAIL FROM and DMARC records *on the
+attacker's behalf*, so the attacker needs **no DNS control at all**. The
+platform apex itself (`oncarlos.com`) was likewise accepted, with CARLOS
+writing a DMARC record at its own zone apex.
+
+So a platform domain needs BOTH gates:
+
+1. The claim in this section, and
+2. **an ownership check on the name**: for `KindPlatform`, the label
+   immediately left of the platform suffix MUST equal the calling account's
+   sqid, and the bare suffix itself must be refused outright. A name inside
+   the platform zone is only that account's to ask for if the name says so.
+
+The claim alone is first-come-first-served, which is adequate where DNS
+control is the real proof, and inadequate where CARLOS itself supplies the
+proof.
 
 ## 5. The provisioner seam
 
