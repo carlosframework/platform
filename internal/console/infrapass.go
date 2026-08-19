@@ -59,6 +59,15 @@ func (s *Server) StartInfraPass(ctx context.Context) {
 			}
 			log.Printf("console: infra pass: %v", err)
 		}
+		// The pass that FLIPS the latch returns its own wrapped error, not
+		// the sentinel — it is only the NEXT call that hits the top-of-
+		// function guard. Checking the latch itself here means the goroutine
+		// leaves as soon as there is provably nothing left to do, instead of
+		// parking on the ticker for an hour first. The log line above has
+		// already been printed exactly once, which is the whole contract.
+		if s.infraDisabled.Load() {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return

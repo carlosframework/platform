@@ -260,10 +260,15 @@ func serve() {
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	srv, err := console.NewServer(console.Config{
-		Origin:           origin,
-		Keymail:          envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry:         envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases:         openStore(),
+		Origin:   origin,
+		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases: openStore(),
+		// The deployment bucket's NAME, from the same variable openStore()
+		// opens it with — /fleet/architecture draws the box -> bucket edge
+		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
+		// correctly draws no bucket node.
+		Bucket:           os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		ReleasePub:       pub,
 		Key:              key,
 		EdgeIPs:          edgeIPs(),

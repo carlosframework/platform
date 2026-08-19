@@ -1,0 +1,85 @@
+{{/* /fleet/architecture (archpage.go): the deployment's map — how a request
+     reaches a process, drawn over the estate the account is carrying.
+
+     Everything here is server-rendered: the diagram is inline SVG built in
+     Go (archlayout.go's RenderArchSVG) so the picture is deterministic and
+     testable as a whole, and the page works with JS off because there is no
+     JS. Every block below is independently guarded — the inventory, the
+     boxes, the resource tables and the failed-reads footer each appear only
+     when their own read produced something, so one bad read costs its own
+     section and never the page. */}}
+{{define "architecture"}}{{template "top" .}}
+<h1>Architecture</h1>
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{with .Arch}}
+{{/* The three missing states are named apart, never collapsed into one
+     "nothing here": never-taken, ungranted and unreadable are three
+     different facts about the deployment and only one of them is normal. */}}
+{{if .Missing}}
+<p class="banner">{{icon "triangle-alert"}}
+  {{if eq .Missing "never"}}No inventory has been taken yet — the first pass runs within the hour. The boxes below are what CARLOS itself reports.
+  {{else if eq .Missing "ungranted"}}This deployment has no infrastructure read grant, so the cloud half of this page is unavailable. The boxes below are what CARLOS itself reports.
+  {{else}}The inventory snapshot could not be read. The boxes below are what CARLOS itself reports.{{end}}
+</p>
+{{else}}
+<p class="small">Estate {{.Account}} &middot; inventoried {{fmtTime .TakenAt}}</p>
+{{end}}
+
+<div class="archwrap">{{$.ArchSVG}}</div>
+
+<h2>Boxes</h2>
+{{range .Boxes}}
+<section class="archbox">
+  <h3>{{.Label}}{{if .Region}} <span class="small">{{.Region}}</span>{{end}}</h3>
+  {{/* Each fact is its own span and the separators are drawn by CSS
+       (.fact + .fact::before), because every one of these is independently
+       absent — a deployment with no rate card entry has no size and no
+       price, and a hand-written separator would leave a dangling middot on
+       the commonest page of all. */}}
+  <p class="small">
+    {{if .InstanceType}}<span class="fact">{{.InstanceType}}</span>{{end}}
+    {{if .State}}<span class="fact">{{.State}}</span>{{end}}
+    {{if .MemGB}}<span class="fact">{{printf "%.0f" .MemGB}} GB</span>{{end}}
+    {{if .DiscoveredDiskGB}}<span class="fact">{{printf "%.0f" .DiscoveredDiskGB}} GB disk</span>{{end}}
+    {{if .USDMonth}}<span class="fact">${{printf "%.0f" .USDMonth}}/mo</span>{{end}}
+    {{if not .CloudID}}<span class="fact">no cloud machine (bring-your-own box)</span>{{end}}
+  </p>
+  <p class="small">Apps: {{if .Apps}}{{range .Apps}}<code>{{.}}</code> {{end}}{{else}}none reported{{end}}</p>
+  <p class="small">
+    static {{.Static}} &middot; resident {{.Resident}} &middot; hibernating {{.Hibernating}} &middot;
+    awake {{intOrDash .Awake}} &middot; asleep {{intOrDash .Asleep}}
+    {{with .Release}}&middot; <code>{{.}}</code>{{end}}
+  </p>
+  {{if .Stale}}<p><span class="chip chip-stale">dark{{if .Dark}} {{.Dark}}{{end}}</span></p>{{end}}
+  {{/* Drift is where the rate card and the estate disagree — a fact to
+       watch, not an outage, so it wears chip-stale's bordered warn tone
+       rather than a filled marker. */}}
+  {{range .Drift}}<p><span class="chip chip-stale">{{.}}</span></p>{{end}}
+</section>
+{{else}}
+<p>No box has reported to this deployment yet.</p>
+{{end}}
+
+{{range .Groups}}
+<h2>{{.Title}}</h2>
+<div class="tablewrap"><table>
+  <tr><th>Name</th><th>Type</th><th>Region</th><th>Detail</th></tr>
+  {{range .Rows}}<tr><td>{{.Name}}</td><td><code>{{.NativeType}}</code></td><td>{{.Region}}</td><td class="small">{{.Detail}}</td></tr>{{end}}
+</table></div>
+{{end}}
+
+{{/* The inventory's own partial-read list: which service or region the
+     estate read could not see. A page that quietly dropped these would be
+     claiming the estate is smaller than it is. */}}
+{{if .Partial}}
+<h2>Reads that failed</h2>
+<ul class="small">{{range .Partial}}<li>{{.}}</li>{{end}}</ul>
+{{end}}
+{{end}}
+
+<form method="post" action="/fleet/architecture/refresh">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit">Refresh inventory</button>
+</form>
+{{template "bottom" .}}{{end}}
