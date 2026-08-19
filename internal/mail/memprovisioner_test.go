@@ -89,6 +89,28 @@ func TestMemReapKeysKeepsOnlyTheNamedOnes(t *testing.T) {
 	}
 }
 
+// IAM hard-caps every user at two access keys. MintKey must enforce that
+// cap in the fake too, since a rotation walk (Task 13) mints a second key
+// while the first is still live, and a fake that let a third key through
+// would pass a test that fails the first time it runs against real IAM.
+// Both halves matter: the first two must succeed (a cap misapplied at two
+// would break ordinary rotation), and only the third must fail.
+func TestMemMintKeyEnforcesTheTwoKeyCap(t *testing.T) {
+	ctx, p := context.Background(), NewMemProvisioner("1")
+	if _, err := p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, []string{"x.com"}); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	if _, _, err := p.MintKey(ctx, "u"); err != nil {
+		t.Fatalf("first MintKey: %v, want success", err)
+	}
+	if _, _, err := p.MintKey(ctx, "u"); err != nil {
+		t.Fatalf("second MintKey: %v, want success — the cap must not fire before the third key", err)
+	}
+	if _, _, err := p.MintKey(ctx, "u"); err == nil {
+		t.Fatal("third MintKey succeeded, want IAM's two-key-per-user limit enforced")
+	}
+}
+
 // EnsureUser must refuse an ungranted principal rather than create one with
 // no policy — an unscoped sending user is the failure this package exists to
 // prevent.

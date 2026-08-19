@@ -129,9 +129,14 @@ func NewAWSProvisioner(ctx context.Context, region string) (Provisioner, error) 
 // CALLER's region while the identity itself was created in a different
 // one). An empty region is accepted as "caller doesn't care" and treated as
 // this provisioner's own region.
+// errRegionMismatch is the sentinel checkRegion wraps, so a test (or a
+// future caller) can check errors.Is(err, errRegionMismatch) rather than
+// matching against the formatted message.
+var errRegionMismatch = errors.New("mail: region mismatch")
+
 func (p *awsProvisioner) checkRegion(region string) error {
 	if region != "" && region != p.region {
-		return fmt.Errorf("mail: provisioner is bound to region %s, cannot act on %s", p.region, region)
+		return fmt.Errorf("mail: provisioner is bound to region %s, cannot act on %s: %w", p.region, region, errRegionMismatch)
 	}
 	return nil
 }
