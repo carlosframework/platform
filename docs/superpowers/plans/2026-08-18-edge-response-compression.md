@@ -1447,10 +1447,20 @@ that a platform roll performs. Verify on a real host with the header, against
 the box, not a cached answer:
 
 ```bash
-curl -sI -H 'Accept-Encoding: gzip' --resolve <host>:443:<box-ip> https://<host>/<asset.css> \
+# -D - (headers to stdout) with a GET body, NOT -I: curl -I sends a HEAD, and
+# HEAD is deliberately excluded from compression, so -I can never show this
+# working however correct the deploy is. This cost a confused minute on the
+# 2026-08-19 roll.
+curl -s -D - -o /tmp/body.gz -H 'Accept-Encoding: gzip' \
+  --resolve <host>:443:<box-ip> https://<host>/ \
   | grep -iE 'content-encoding|vary|x-carlos-version'
+
+# and the identity half, from the same URL
+curl -s -o /tmp/body.id --resolve <host>:443:<box-ip> https://<host>/
+gunzip -c /tmp/body.gz | cmp - /tmp/body.id && echo "decompresses byte-identical"
 ```
 
 Expect `content-encoding: gzip`, a `vary` naming `Accept-Encoding`, and the
 `X-Carlos-Version` of the build you just rolled. A request without the
-`Accept-Encoding` header must come back identity from the same URL.
+`Accept-Encoding` header must come back identity from the same URL, and the
+compressed body must decompress to exactly those identity bytes.

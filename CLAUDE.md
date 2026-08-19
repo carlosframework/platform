@@ -164,7 +164,9 @@ read as a single piece rather than commit by commit.
   update-platform-binary.sh does it). `carlos deploy` is the member one-command
   form: ship → promote → wait until `X-Carlos-Version` on the URL reports the
   shipped build over 2xx. Verify deploys with that header (`curl -sI
-  --resolve`), never a cached answer.
+  --resolve`), never a cached answer. `-I` is fine for the VERSION header, but
+  it sends a HEAD — and HEAD is excluded from edge compression, so anything
+  about `Content-Encoding` needs a GET (`curl -s -D - -o /tmp/b`) instead.
 - **Console restarts: manual until the route is unit-stamped** (#110, fixed
   in main 916cd6b, not yet rolled). Routes can now name the systemd unit that
   owns their process (`carlos route -registry /data/registry.db -host
