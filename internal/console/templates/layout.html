@@ -414,12 +414,21 @@
      own wrapper rather than making the page scroll sideways — the drawing
      has a minimum readable width the viewport may not have. */
   .archwrap { overflow-x: auto; margin: 1rem 0 2rem; }
-  .archsvg { width: 100%; min-width: 720px; height: auto; }
+  /* No width rule: the SVG carries its own width/height (RenderArchSVG), so
+     it renders 1:1 and .archwrap scrolls when the viewport is narrower.
+     Sizing it to the container instead would scale a 1918-unit-wide drawing
+     into a ~1024px column and take the 13px labels to ~7px. */
+  .archsvg { display: block; }
   .archsvg rect { fill: var(--accent-soft); stroke: var(--rule); }
   .archsvg .archnode-box rect { stroke: var(--accent); }
   .archsvg .archtitle { fill: var(--ink); font: 600 13px var(--sans); }
   .archsvg .archsub { fill: var(--muted); font: 400 11px var(--sans); }
-  .archsvg .archedge { fill: none; stroke: var(--rule); stroke-width: 1.5; }
+  /* The edges carry the whole meaning of the diagram — which name reaches
+     which box — so they are stroked off --muted, not --rule. --rule is the
+     1px table-hairline token (#eae7f0 light, #2c2836 dark): correct for a
+     node's outline sitting on a filled body, invisible for a line that has
+     to be followed across the page. */
+  .archsvg .archedge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
   .archbox {
     border: 1px solid var(--rule); border-radius: 0.6rem;
     padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 44rem;

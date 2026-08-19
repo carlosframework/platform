@@ -157,9 +157,21 @@ func layout(v *ArchView) {
 // a tag or a label goes through template.HTMLEscapeString — these are
 // operator-supplied values from a registry and a cloud account, and the one
 // thing this page must never do is execute one of them.
+//
+// width/height are emitted ALONGSIDE the viewBox, and they are what make the
+// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
+// so a browser sizes it at 100% of its container and scales the drawing to
+// fit: a full estate is 1918 units wide and the console's main column is
+// ~1024px, which renders 13px node titles at ~7px and no scrollbar ever
+// appears, because the SVG never overflows anything. With an intrinsic size
+// the drawing renders 1:1 and .archwrap (overflow-x: auto) scrolls when the
+// viewport is narrower — legible everywhere, at the cost of a sideways
+// scroll on the widest graphs, which is the right trade for a diagram whose
+// labels are the content.
 func RenderArchSVG(v ArchView) template.HTML {
 	var b strings.Builder
-	fmt.Fprintf(&b, `<svg class="archsvg" viewBox="0 0 %d %d" role="img" aria-label="Deployment architecture">`, v.Width, v.Height)
+	fmt.Fprintf(&b, `<svg class="archsvg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="Deployment architecture">`,
+		v.Width, v.Height, v.Width, v.Height)
 	pos := map[string]Node{}
 	for _, n := range v.Nodes {
 		pos[n.ID] = n

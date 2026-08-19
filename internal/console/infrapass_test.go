@@ -107,3 +107,36 @@ func TestLoadInventoryNeverTaken(t *testing.T) {
 		t.Fatalf("loadInventory = %+v, %q; want nil, \"never\"", inv, why)
 	}
 }
+
+// StartInfraPass leaves as soon as the latch is set, not an hour later. The
+// pass that FLIPS the latch returns its own wrapped error rather than
+// errInfraDisabled — only the NEXT call hits the top-of-function guard — so
+// without the post-pass latch check the goroutine parks on a one-hour ticker
+// with provably nothing left to do. This test would sit for infraPassInterval
+// if that check were removed, which is exactly the regression it exists to
+// catch.
+func TestStartInfraPassStopsWhenLatched(t *testing.T) {
+	fx := newConsoleFixture(t)
+	calls := 0
+	fx.srv.inventory = func(context.Context) (infraview.Inventory, error) {
+		calls++
+		return infraview.Inventory{}, awsinv.ErrNoGrant
+	}
+
+	done := make(chan struct{})
+	go func() {
+		fx.srv.StartInfraPass(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartInfraPass is still ticking after the latch was set")
+	}
+	if calls != 1 {
+		t.Errorf("provider called %d times, want exactly 1 — the latch is permanent for the process", calls)
+	}
+	if !fx.srv.infraDisabled.Load() {
+		t.Error("the latch was not set")
+	}
+}

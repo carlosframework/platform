@@ -9,6 +9,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -16,7 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // TestFleetOperatorOnly's shape against /fleet/architecture: signed out,
@@ -236,5 +241,161 @@ func TestArchitectureNamesAFailedRead(t *testing.T) {
 	}
 	if !strings.Contains(body, "Reads that failed") || !strings.Contains(body, "route registry could not be opened") {
 		t.Errorf("the failed registry read is not named on the page:\n%s", body)
+	}
+}
+
+// A POST to the PAGE is the same 404 an unrouted path gives. A
+// "GET /fleet/architecture" mux pattern would answer 405 + Allow, which
+// distinguishes this route from a missing one to anyone who guesses the URL
+// — the same hole the refresh door is registered bare to avoid.
+func TestArchitecturePageRefusesOtherMethods(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	_, _, ghost := postForm(t, newBrowser(t), fx.ts.URL+"/this-route-does-not-exist", url.Values{})
+
+	st, _, body := postForm(t, c, fx.ts.URL+"/fleet/architecture", url.Values{})
+	if st != http.StatusNotFound || body != ghost {
+		t.Fatalf("POST on the page = %d %q, want the same 404 as a missing route", st, body)
+	}
+}
+
+// archBrokenFleetStore fails exactly the one read the box list comes from,
+// leaving every other read on the page working — the shape of a real bad
+// moment, not a dead bucket.
+type archBrokenFleetStore struct{ release.Store }
+
+func (s archBrokenFleetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == "status/fleet.json" {
+		return nil, "", errors.New("bucket having a bad moment")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// An empty box list has two causes and the page must not confuse them. With
+// the fleet read broken, "No box has reported" would be a confident negative
+// claim about an estate nobody managed to look at.
+func TestArchitectureUnreadBoxesIsNotAnEmptyEstate(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// First, the honest empty state: nothing broken, no box reporting.
+	if st, _, body := get(t, c, fx.ts.URL+"/fleet/architecture"); st != 200 ||
+		!strings.Contains(body, "No box has reported to this deployment yet") {
+		t.Fatalf("a genuinely empty fleet = %d, want the empty-state sentence:\n%s", st, body)
+	}
+
+	fx.srv.cfg.Releases = archBrokenFleetStore{fx.rel}
+	st, _, body := get(t, c, fx.ts.URL+"/fleet/architecture")
+	if st != 200 {
+		t.Fatalf("= %d, want 200 — a failed fleet read costs its section, not the page", st)
+	}
+	if strings.Contains(body, "No box has reported to this deployment yet") {
+		t.Errorf("the page claims an empty estate it failed to read:\n%s", body)
+	}
+	if !strings.Contains(body, "The box list could not be read") {
+		t.Errorf("the page must say the box list is unread:\n%s", body)
+	}
+	if !strings.Contains(body, "published fleet status could not be read") {
+		t.Errorf("the failed read must also be named at the foot:\n%s", body)
+	}
+}
+
+// A box card with real content in it: what the estate says the machine is,
+// what the rate card says it costs, the apps and counts CARLOS reports, and
+// the drift chip where the two disagree. Without this every field inside
+// {{range .Boxes}} is unexercised — the fixture's fleet is empty.
+func TestArchitectureBoxCardShowsEstateAndDrift(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// The box CARLOS reports: two static routes, one resident, running a
+	// known build, carrying the fixture's own kass route.
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: time.Now(),
+		Label:       "ada-stargazing",
+		Region:      "eu-west-1",
+		Routes:      status.RouteCounts{Static: 2, Resident: 1},
+		Metrics: &status.BoxMetrics{
+			Release:       "v9.9.9-test",
+			RouteVersions: map[string]string{"kass.carlosapp.dev": "abc123"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, fx.rel, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, fx.rel, f); err != nil {
+		t.Fatal(err)
+	}
+
+	// The rate card prices this box explicitly at 30 GB of EBS...
+	sc := economics.DefaultScenario()
+	sc.Name = "test"
+	sc.RateCard.Boxes["ada-stargazing"] = economics.BoxSpec{HourUSD: 0.02, Cores: 2, MemGB: 4, EBSGB: 30}
+	putStoreJSON(t, fx.rel, economics.ScenarioKey("test"), sc)
+	putStoreJSON(t, fx.rel, economics.ActiveKey, economics.Active{Schema: 1, Name: "test"})
+
+	// ...while the estate has 40 GB attached to the machine behind it.
+	fx.srv.inventory = func(context.Context) (infraview.Inventory, error) {
+		return infraview.Inventory{Provider: "aws", Account: "1234", TakenAt: time.Now().UTC(),
+			Resources: []infraview.Resource{
+				{Provider: "aws", Kind: infraview.KindMachine, ID: "i-123", Name: "ada-stargazing", Region: "eu-west-1",
+					Attrs: map[string]string{"type": "t4g.medium", "state": "running"}},
+				{Provider: "aws", Kind: infraview.KindDisk, ID: "vol-1",
+					Attrs: map[string]string{"size_gb": "40", "attached_to": "i-123"}},
+			}}, nil
+	}
+	if err := fx.srv.infraPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _, body := get(t, c, fx.ts.URL+"/fleet/architecture")
+	if st != 200 {
+		t.Fatalf("= %d, want 200", st)
+	}
+	for _, want := range []string{
+		"ada-stargazing",             // the card is there at all
+		"eu-west-1",                  // region
+		"t4g.medium",                 // discovered instance type
+		"running",                    // discovered state
+		"4 GB",                       // rate-card memory
+		"40 GB disk",                 // discovered disk
+		"/mo",                        // rate-card price
+		"<code>kass</code>",          // the app, joined through the registry
+		"static 2",                   // fleet counts
+		"resident 1",                 //
+		"<code>v9.9.9-test</code>",   // the release the box reports
+		"chip chip-stale",            // drift wears the fact-to-watch chip
+		"rate card says 30 GB of EB", // and says what disagrees
+		"the estate has 40 GB",       //
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("box card is missing %q in:\n%s", want, body)
+		}
+	}
+	// A box the rate card names explicitly must NOT also report the
+	// priced-by-the-default-spec drift.
+	if strings.Contains(body, "priced by the default spec") {
+		t.Errorf("an explicitly priced box reported default-spec drift:\n%s", body)
 	}
 }

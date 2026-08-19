@@ -803,11 +803,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
-	// The deployment's map (archpage.go), same operatorOnly gate. The
-	// refresh door is registered WITHOUT a method prefix for the reason
-	// spelled out below the economics doors: "POST /path" answers a GET
-	// with 405 + Allow, which leaks that the route exists.
-	s.mux.HandleFunc("GET /fleet/architecture", s.handleArchitecture)
+	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
+	// registered WITHOUT a method prefix, for the reason spelled out below
+	// the economics doors: a "GET /path" pattern answers a POST with 405 +
+	// Allow, which distinguishes this route from an unrouted one to anyone
+	// who merely guessed the URL — the exact probe the gate exists to
+	// prevent. Each handler checks r.Method itself, first thing.
+	s.mux.HandleFunc("/fleet/architecture", s.handleArchitecture)
 	s.mux.HandleFunc("/fleet/architecture/refresh", s.handleArchitectureRefresh)
 	// Per-account table (Task 14): same gate, its own search/filter/cursor
 	// controls (econlistquery.go) over the same LoadEconomics rows.
@@ -1102,8 +1104,14 @@ type page struct {
 	// only on paths this handler never takes; ArchSVG is pre-rendered in Go
 	// rather than assembled in the template because the layout has to be
 	// deterministic and testable as a whole.
-	Arch    *ArchView
-	ArchSVG template.HTML
+	//
+	// ArchBoxesUnread is why the box list is empty: an empty Boxes with a
+	// failed fleet/host read behind it must say "could not be read", never
+	// "no box has reported". The distinction cannot be made from Boxes
+	// alone — both cases are len 0 — so the handler carries it here.
+	Arch            *ArchView
+	ArchSVG         template.HTML
+	ArchBoxesUnread bool
 
 	// /fleet/economics: the operator unit-economics dashboard (Task 13),
 	// from LoadEconomics (economicsview.go). nil only on a rendering path

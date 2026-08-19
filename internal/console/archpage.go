@@ -21,6 +21,14 @@ import (
 )
 
 func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
+	// Method-checked here rather than by a "GET /path" mux pattern: that
+	// pattern answers a POST with 405 + Allow, which tells an unauthenticated
+	// prober this route exists — the one thing operatorOnly's bare 404 is
+	// there to withhold. HEAD is GET without a body and is served as such.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.NotFound(w, r)
+		return
+	}
 	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
 		return
@@ -32,8 +40,10 @@ func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
 	// A read that failed is SAID, not only logged. An empty Boxes section
 	// with nothing beside it reads as "this deployment has no boxes", which
 	// is the one claim a page whose bucket read just failed has no business
-	// making.
+	// making. failed names them at the foot; boxesUnread is the same fact
+	// carried to the place the false claim would otherwise be printed.
 	var failed []string
+	var boxesUnread bool
 
 	// Reads two, three and five all go through the deployment bucket; a
 	// console configured without one (CARLOS_DEPLOYMENT_DIR-less, legal per
@@ -43,12 +53,14 @@ func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
 		if f, err := FleetView(r.Context(), s.cfg.Releases); err != nil {
 			log.Printf("console: architecture: fleet view: %v", err)
 			failed = append(failed, "the published fleet status could not be read")
+			boxesUnread = true
 		} else {
 			in.Fleet = f
 		}
 		if hosts, err := HostRows(r.Context(), s.cfg.Releases, time.Now()); err != nil {
 			log.Printf("console: architecture: hosts: %v", err)
 			failed = append(failed, "the per-box snapshots could not be read")
+			boxesUnread = true
 		} else {
 			in.Hosts = hosts
 		}
@@ -82,7 +94,8 @@ func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
 	if len(failed) > 0 {
 		v.Partial = append(append([]string{}, v.Partial...), failed...)
 	}
-	p := page{Title: "Architecture", Address: addr, CSRF: raw, Arch: &v, ArchSVG: RenderArchSVG(v)}
+	p := page{Title: "Architecture", Address: addr, CSRF: raw,
+		Arch: &v, ArchSVG: RenderArchSVG(v), ArchBoxesUnread: boxesUnread}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "architecture", p)
 }

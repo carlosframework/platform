@@ -1,6 +1,7 @@
 package console
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -88,5 +89,27 @@ func TestLayoutEmptyGraphHasValidViewBox(t *testing.T) {
 	}
 	if strings.Contains(out, `viewBox="0 0 -`) {
 		t.Error("viewBox must never carry a negative dimension")
+	}
+}
+
+// The SVG carries an intrinsic size, not a viewBox alone. Without width and
+// height a browser has nothing to size the element by, so it fills its
+// container and scales the drawing down to fit: a full estate is ~1918 units
+// wide against a ~1024px column, which renders 13px node titles at ~7px and
+// never overflows, so the wrapper's scrollbar never appears either. The
+// labels ARE the content of this diagram, so the size attributes are what
+// make it a diagram rather than a texture.
+func TestSVGCarriesIntrinsicSize(t *testing.T) {
+	v := BuildArch(archFixture())
+	out := string(RenderArchSVG(v))
+	if want := fmt.Sprintf(`width="%d" height="%d"`, v.Width, v.Height); !strings.Contains(out, want) {
+		t.Errorf("SVG must carry %s so it renders 1:1 and .archwrap scrolls; got:\n%s", want, out)
+	}
+	if !strings.Contains(out, fmt.Sprintf(`viewBox="0 0 %d %d"`, v.Width, v.Height)) {
+		t.Error("the viewBox must still match the intrinsic size")
+	}
+	// Deterministic with the attributes as it was without them.
+	if out != string(RenderArchSVG(BuildArch(archFixture()))) {
+		t.Error("two renders of the same input differ")
 	}
 }

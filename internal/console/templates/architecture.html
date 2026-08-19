@@ -58,7 +58,12 @@
   {{range .Drift}}<p><span class="chip chip-stale">{{.}}</span></p>{{end}}
 </section>
 {{else}}
-<p>No box has reported to this deployment yet.</p>
+{{/* An empty box list has two causes and they are not the same fact: no box
+     has reported, or the read that would have listed them failed. Saying the
+     first when the second happened is the confident negative claim this page
+     exists to avoid — so the handler carries which one it is. */}}
+{{if $.ArchBoxesUnread}}<p>The box list could not be read — this is not a claim that the deployment has no boxes.</p>
+{{else}}<p>No box has reported to this deployment yet.</p>{{end}}
 {{end}}
 
 {{range .Groups}}
