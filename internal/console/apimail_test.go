@@ -262,6 +262,33 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 	}
 }
 
+// TestOperatorStatusBuysNothingOnMemberDoors: I3 moved the pause door off
+// apiAccountApp's member gate onto store.IsOperator — this proves that
+// move did not leak into the other eight. A fleet operator (IsOperator
+// true) who is NOT a member of the target account gets the exact same
+// byte-identical 404 an ordinary stranger gets on a WRITE (declare) and a
+// READ (status) member door. Operator status must buy nothing here.
+func TestOperatorStatusBuysNothingOnMemberDoors(t *testing.T) {
+	fx, _ := emailFixture(t, "code-email-operator-not-member")
+	ops := emailOperatorToken(t, fx, "code-email-operator-not-member-ops")
+
+	status, body := postRaw(t, emailURL(fx, "titogo"), map[string]any{"from": "hello@example.com"}, ops)
+	if status != http.StatusNotFound {
+		t.Fatalf("declare by a non-member operator = %d %q, want 404", status, body)
+	}
+	if body != "404 page not found\n" {
+		t.Fatalf("declare refusal body = %q, want the stdlib http.NotFound output", body)
+	}
+
+	status, body = getRaw(t, emailURL(fx, "titogo"), ops)
+	if status != http.StatusNotFound {
+		t.Fatalf("status by a non-member operator = %d %q, want 404", status, body)
+	}
+	if body != "404 page not found\n" {
+		t.Fatalf("status refusal body = %q, want the stdlib http.NotFound output", body)
+	}
+}
+
 // ---- declare and its changed-gating ------------------------------------
 
 // TestAPIEmailDeclareWritesTheRecord: the happy path. From is required (a
