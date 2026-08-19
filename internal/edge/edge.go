@@ -157,6 +157,10 @@ type Edge struct {
 	// quietly 503s. Never stopped in production (the edge lives as long as the
 	// process); tests Stop it so probe goroutines don't outlive them.
 	probers *proberSet
+	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
+	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
+	// byte-for-byte what it was before compression existed (compress.go).
+	gzipOn bool
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -179,7 +183,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet()}
+	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -799,6 +803,24 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		up.proxy.ServeHTTP(w, r)
 		return
+	}
+
+	// Response compression (compress.go). Placed AFTER the upgrade branch, so
+	// an upgrading request keeps the exact writer stack it has always had —
+	// purge_header.go's contract records what wrapping the raw ResponseWriter
+	// on that path has already cost this package — and BEFORE the cache check,
+	// so a cache hit compresses on replay like any other delivery.
+	//
+	// The recorders constructed below wrap THIS writer, so they record
+	// identity bytes and the cache keeps storing identity bodies; the usage
+	// meter's countingWriter is below it, so the metered count is the
+	// compressed one. This defer is registered after the meter's, so LIFO
+	// closes the gzip stream — trailer included — before Record reads it.
+	if e.gzipOn {
+		if gw := newGzipWriter(w, r); gw != nil {
+			w = gw
+			defer gw.finish()
+		}
 	}
 
 	// Cache check happens before the hibernation branch below — a hit must

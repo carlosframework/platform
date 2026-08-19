@@ -121,6 +121,18 @@ read as a single piece rather than commit by commit.
   production route. It refuses any row carrying a column the record cannot
   express (`Backing`, `Tunnel`, `Caps`) or owned by another pass (`Platform`,
   `Canary`).
+- **A ResponseWriter wrapper that edits headers needs its own header map.**
+  Wrappers in `internal/edge` embed the writer below, so `Header()` is ONE
+  shared map from handler to connection — and `maybeStore` caches
+  `rec.Header().Clone()`. The gzip wrapper (`internal/edge/compress.go`) keeps
+  a private map and writes `Content-Encoding` only to the real writer's; on the
+  shared map it would have stored an identity body labelled gzip and served it
+  to every later visitor. Two corollaries it paid for: a header set AFTER
+  `WriteHeader` is a TRAILER, so the wrapper must sync late additions down or
+  it silently eats them; and canonical for `ETag` is `Etag`, so a raw map-key
+  comparison spelled `"ETag"` matches nothing. Ordering is load-bearing too:
+  recorder ABOVE the compressor (cache stores identity), usage counter BELOW it
+  (tenants are billed for wire bytes), wrap site AFTER the upgrade branch.
 - **Console security gates are ordered**: session → CSRF → owner (byte-identical
   404) → `requireFreshAuth` LAST. A non-member must never get a redirect that
   confirms an account exists.
