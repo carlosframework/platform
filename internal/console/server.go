@@ -623,10 +623,18 @@ type Server struct {
 	// real path lazily constructs an awsinv.Provider once. infraDisabled
 	// latches an auth-shaped failure off for the process — a deployment
 	// with no inventory IAM grant answers "ungranted" once, not hourly.
-	inventory       func(ctx context.Context) (infraview.Inventory, error)
-	infraOnce       sync.Once
-	infraProvider   infraview.Provider
-	infraDisabled   bool
+	// Unlike ceDisabled above, this one IS reached from more than the
+	// single-goroutine hourly ticker: loadInventory reads it to serve an
+	// HTTP handler, and the refresh door (a later task) calls infraPass
+	// directly from another — so it is atomic.Bool, not a plain bool.
+	inventory     func(ctx context.Context) (infraview.Inventory, error)
+	infraOnce     sync.Once
+	infraProvider infraview.Provider
+	infraDisabled atomic.Bool
+	// infraRefreshing single-flights concurrent refresh-door callers
+	// against EACH OTHER only — it says nothing about the ticker, which is
+	// why infraDisabled above needs its own atomicity and this field
+	// cannot stand in for that fix.
 	infraRefreshing atomic.Bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which

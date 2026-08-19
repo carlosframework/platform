@@ -21,6 +21,18 @@ import (
 // otherwise hang on IMDS.
 const credentialProbe = 5 * time.Second
 
+// ErrNoGrant is Inventory's sentinel for "every read was denied and
+// nothing was discovered" — this deployment has no inventory IAM grant.
+// A sentinel, not a wrapped original error, because by the time Inventory
+// decides this the individual mapping failures have already been turned
+// into Partial STRINGS (looksDenied scans those, not error values) — no
+// error object survives assembly to wrap, so a sentinel is the only way to
+// keep this one rule in one place. IsAuthShaped matches it via errors.Is,
+// same as it matches a denied smithy code, so the console's latch fires on
+// both the construction-time denial (a bad DescribeRegions call) and this
+// assembly-time one.
+var ErrNoGrant = errors.New("awsinv: every read was denied — this deployment has no inventory grant")
+
 // Provider is the AWS implementation of infraview.Provider.
 type Provider struct {
 	factory Factory
@@ -175,7 +187,7 @@ func (p *Provider) Inventory(ctx context.Context) (infraview.Inventory, error) {
 		}
 	}
 	if len(inv.Resources) == 0 && authDenied {
-		return inv, errors.New("awsinv: every read was denied — this deployment has no inventory grant")
+		return inv, ErrNoGrant
 	}
 	return inv, nil
 }
@@ -184,6 +196,9 @@ func (p *Provider) Inventory(ctx context.Context) (infraview.Inventory, error) {
 // console classifies THIS package's construction errors by the same rule it
 // classifies Cost Explorer's. One rule, one list of codes.
 func IsAuthShaped(err error) bool {
+	if errors.Is(err, ErrNoGrant) {
+		return true
+	}
 	var apiErr smithy.APIError
 	if !errors.As(err, &apiErr) {
 		return false

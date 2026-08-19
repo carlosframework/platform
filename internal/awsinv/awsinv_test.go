@@ -115,8 +115,25 @@ func TestAuthShapedWithNoResourcesIsAnError(t *testing.T) {
 		}
 	}
 	p := newWithFactory(factory, "eu-west-1", []string{"eu-west-1"}, "")
-	if _, err := p.Inventory(context.Background()); err == nil {
+	_, err := p.Inventory(context.Background())
+	if err == nil {
 		t.Fatal("want an error when every read is denied and nothing was discovered")
+	}
+	if !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("err = %v, want it to satisfy errors.Is(err, ErrNoGrant) — this is what the console's latch matches on", err)
+	}
+}
+
+// IsAuthShaped must also recognize ErrNoGrant itself, not just a denied
+// smithy code — Inventory's assembly-time denial (this test's own sibling,
+// TestAuthShapedWithNoResourcesIsAnError) has no surviving smithy.APIError
+// to classify by the time it reaches the caller, only this sentinel.
+func TestIsAuthShapedRecognizesErrNoGrant(t *testing.T) {
+	if !IsAuthShaped(ErrNoGrant) {
+		t.Fatal("IsAuthShaped(ErrNoGrant) = false, want true")
+	}
+	if IsAuthShaped(errors.New("some other error")) {
+		t.Fatal("IsAuthShaped(plain error) = true, want false")
 	}
 }
 

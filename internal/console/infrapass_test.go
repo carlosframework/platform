@@ -3,25 +3,14 @@ package console
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
 	"github.com/aws/smithy-go"
 
+	"github.com/carlosframework/platform/internal/awsinv"
 	"github.com/carlosframework/platform/internal/infraview"
 )
-
-// fakeAPIError is the same four-method smithy.APIError shape used by
-// internal/awsinv's fakeAPIErr (rest_test.go) — the minimum a caller needs
-// to satisfy errors.As(err, &apiErr) and drive isAuthShapedError/
-// awsinv.IsAuthShaped off ErrorCode() alone.
-type fakeAPIError struct{ code string }
-
-func (e *fakeAPIError) Error() string                 { return e.code }
-func (e *fakeAPIError) ErrorCode() string             { return e.code }
-func (e *fakeAPIError) ErrorMessage() string          { return e.code }
-func (e *fakeAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
 
 // The pass writes the snapshot where the page reads it, and loadInventory
 // reads back exactly what was written.
@@ -56,12 +45,22 @@ func TestInfraPassWritesSnapshot(t *testing.T) {
 // An auth-shaped failure latches the pass off for the process after ONE
 // attempt: "this deployment has no inventory grant" is a permanent answer,
 // not something to re-ask AWS every hour forever.
+//
+// The fake returns awsinv.ErrNoGrant — the REAL error value
+// awsinv.Provider.Inventory produces when every read comes back denied and
+// nothing was discovered (internal/awsinv/awsinv.go) — not a hand-made
+// smithy.APIError. A prior version of this test used a fake AccessDenied
+// smithy error, an error shape the real seam never actually emits (the
+// per-mapping denials are folded into Partial strings well before
+// assembly decides anything, so no smithy.APIError survives to the
+// caller); that let the pass pass its tests while the real deny path
+// never latched at all. Using the real sentinel is what proves the fix.
 func TestInfraPassLatchesOnAuthShapedFailure(t *testing.T) {
 	fx := newConsoleFixture(t)
 	calls := 0
 	fx.srv.inventory = func(context.Context) (infraview.Inventory, error) {
 		calls++
-		return infraview.Inventory{}, &fakeAPIError{code: "AccessDenied"}
+		return infraview.Inventory{}, awsinv.ErrNoGrant
 	}
 	if err := fx.srv.infraPass(context.Background()); err == nil {
 		t.Fatal("want an error from the denied pass")
@@ -78,13 +77,18 @@ func TestInfraPassLatchesOnAuthShapedFailure(t *testing.T) {
 }
 
 // A transient failure is NOT the latch: CE throttles under load and a blip
-// must not silently kill inventory until the next redeploy.
+// must not silently kill inventory until the next redeploy. Uses a real
+// smithy.GenericAPIError coded ThrottlingException — the same fake type
+// cepull_test.go uses in this package — so this proves a genuine AWS
+// throttle survives errors.As(&smithy.APIError{}) and still fails
+// awsinv.IsAuthShaped's code check, rather than merely proving a plain
+// non-API error fails the type assertion outright.
 func TestInfraPassRetriesTransientFailure(t *testing.T) {
 	fx := newConsoleFixture(t)
 	calls := 0
 	fx.srv.inventory = func(context.Context) (infraview.Inventory, error) {
 		calls++
-		return infraview.Inventory{}, errors.New("Throttling: rate exceeded")
+		return infraview.Inventory{}, &smithy.GenericAPIError{Code: "ThrottlingException"}
 	}
 	_ = fx.srv.infraPass(context.Background())
 	_ = fx.srv.infraPass(context.Background())

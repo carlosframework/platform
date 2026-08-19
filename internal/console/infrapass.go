@@ -36,6 +36,14 @@ const infraPassInterval = time.Hour
 // restarts.
 const infraPassTimeout = 2 * time.Minute
 
+// errInfraDisabled is infraPass's sentinel for "this process already
+// latched off" — StartInfraPass matches it with errors.Is to stop ticking
+// rather than log it hourly forever: the latch is permanent for the
+// process, so there is nothing left for the goroutine to do. A direct
+// caller (the refresh door, a later task) still gets the error back from
+// infraPass itself; only the ticker's own logging loop is silenced.
+var errInfraDisabled = errors.New("console: infra inventory disabled for this process")
+
 // StartInfraPass runs infraPass immediately and then hourly until ctx is
 // done — StartEconomicsPass's shape (economicspass.go:38).
 func (s *Server) StartInfraPass(ctx context.Context) {
@@ -46,6 +54,9 @@ func (s *Server) StartInfraPass(ctx context.Context) {
 	defer t.Stop()
 	for {
 		if err := s.infraPass(ctx); err != nil {
+			if errors.Is(err, errInfraDisabled) {
+				return // permanent for the process — nothing left to tick for
+			}
 			log.Printf("console: infra pass: %v", err)
 		}
 		select {
@@ -62,8 +73,8 @@ func (s *Server) resolveInventory(ctx context.Context) (infraview.Inventory, err
 	if s.inventory != nil {
 		return s.inventory(ctx)
 	}
-	if s.infraDisabled {
-		return infraview.Inventory{}, errors.New("console: infra inventory disabled for this process")
+	if s.infraDisabled.Load() {
+		return infraview.Inventory{}, errInfraDisabled
 	}
 	s.infraOnce.Do(func() {
 		p, err := awsinv.New(ctx)
@@ -72,14 +83,14 @@ func (s *Server) resolveInventory(ctx context.Context) (infraview.Inventory, err
 			// Anything else means this process cannot build a provider at
 			// all, which is equally permanent for this process.
 			log.Printf("console: infra inventory unavailable: %v", err)
-			s.infraDisabled = true
+			s.infraDisabled.Store(true)
 			return
 		}
 		s.infraProvider = p
 	})
 	if s.infraProvider == nil {
-		s.infraDisabled = true
-		return infraview.Inventory{}, errors.New("console: no infrastructure provider")
+		s.infraDisabled.Store(true)
+		return infraview.Inventory{}, errInfraDisabled
 	}
 	return s.infraProvider.Inventory(ctx)
 }
@@ -87,16 +98,21 @@ func (s *Server) resolveInventory(ctx context.Context) (infraview.Inventory, err
 // infraPass takes one inventory and stores it. An auth-shaped failure
 // latches; everything else is returned for the caller to log and retry.
 func (s *Server) infraPass(ctx context.Context) error {
-	if s.infraDisabled {
-		return errors.New("console: infra inventory disabled for this process")
+	if s.infraDisabled.Load() {
+		return errInfraDisabled
 	}
 	ctx, cancel := context.WithTimeout(ctx, infraPassTimeout)
 	defer cancel()
 
 	inv, err := s.resolveInventory(ctx)
 	if err != nil {
-		if awsinv.IsAuthShaped(err) || isAuthShapedError(err) {
-			s.infraDisabled = true
+		// awsinv.IsAuthShaped alone covers this seam: it matches both a
+		// denied smithy code AND awsinv.ErrNoGrant (the "every read was
+		// denied" assembly-time sentinel, which carries no smithy.APIError
+		// to classify by construction), so isAuthShapedError's narrower,
+		// smithy-only check can never turn a false into a true here.
+		if awsinv.IsAuthShaped(err) {
+			s.infraDisabled.Store(true)
 			return fmt.Errorf("console: infra inventory not granted (disabled for this process): %w", err)
 		}
 		return fmt.Errorf("console: infra inventory: %w", err)
@@ -140,7 +156,7 @@ func (s *Server) loadInventory(ctx context.Context) (*infraview.Inventory, strin
 	body, _, err := s.cfg.Releases.Get(ctx, infraview.InventoryKey)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		if s.infraDisabled {
+		if s.infraDisabled.Load() {
 			return nil, "ungranted"
 		}
 		return nil, "never"
