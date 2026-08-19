@@ -2,12 +2,8 @@ package edge
 
 import (
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
-	"os"
-	"sync"
-	"syscall"
 )
 
 // PurgeListener is a per-instance, local-only channel for invalidating
@@ -26,13 +22,6 @@ type purgeRequest struct {
 	Path  string `json:"path"`
 	Query string `json:"query"`
 }
-
-// listenMu guards the umask-wrapped net.Listen call in ListenPurge. Since
-// syscall.Umask is process-wide and not per-goroutine, concurrent ListenPurge
-// calls (e.g., in carlos agent spawning multiple instances) must serialize
-// around the umask change to avoid race windows where the socket is created
-// world-connectable before being chmod'd to 0600.
-var listenMu sync.Mutex
 
 // ListenPurge binds socketPath (removing any stale file left behind by a
 // crashed previous instance) and serves purge requests scoped to host.
@@ -74,27 +63,8 @@ var listenMu sync.Mutex
 // result (see backend_unit.go); their cached routes rely on the TTL
 // ceiling alone until that gets its own design.
 func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) {
-	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-
-	// Create the socket with umask 0177 to prevent a world-connectable race window.
-	// syscall.Umask is process-wide, so we serialize around it with listenMu
-	// to protect against concurrent ListenPurge calls (e.g., in carlos agent
-	// spawning multiple instances).
-	listenMu.Lock()
-	prevUmask := syscall.Umask(0177)
-	ln, err := net.Listen("unix", socketPath)
-	syscall.Umask(prevUmask)
-	listenMu.Unlock()
-
+	ln, err := secureUnixListen(socketPath)
 	if err != nil {
-		return nil, err
-	}
-
-	// Defensive chmod as backstop (no longer load-bearing, but kept for defense-in-depth).
-	if err := os.Chmod(socketPath, 0600); err != nil {
-		ln.Close()
 		return nil, err
 	}
 

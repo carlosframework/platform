@@ -17,7 +17,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -154,7 +153,7 @@ func readMemFrac() *float64 {
 }
 
 // readDiskFrac reports how full the data volume is (1 - available/total),
-// via syscall.Statfs on dataDir() — /data by default, CARLOS_DATA_DIR when
+// via diskBytes on dataDir() — /data by default, CARLOS_DATA_DIR when
 // set, matching every other on-box path in this package. There is no
 // existing "floor" config to mirror: ops/litestream (grepped before writing
 // this) carries no reserved-space setting, so this is the plain fraction,
@@ -162,16 +161,11 @@ func readMemFrac() *float64 {
 // missing dir) -> nil; a zero-block filesystem (shouldn't happen, but would
 // divide by zero) also -> nil rather than a crash.
 func readDiskFrac() *float64 {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataDir(), &st); err != nil {
+	total, avail, err := diskBytes(dataDir())
+	if err != nil || total == 0 {
 		return nil
 	}
-	if st.Blocks == 0 {
-		return nil
-	}
-	total := float64(st.Blocks) * float64(st.Bsize)
-	avail := float64(st.Bavail) * float64(st.Bsize)
-	frac := 1 - avail/total
+	frac := 1 - float64(avail)/float64(total)
 	return &frac
 }
 
@@ -325,17 +319,14 @@ func readLoad1() *float64 {
 }
 
 // readDiskFreeBytes reports how much free space is available on the data
-// volume, via syscall.Statfs on dataDir() — /data by default, CARLOS_DATA_DIR
+// volume, via diskBytes on dataDir() — /data by default, CARLOS_DATA_DIR
 // when set. Statfs failure or a zero-block filesystem -> nil rather than a
 // crash.
 func readDiskFreeBytes() *int64 {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataDir(), &st); err != nil {
+	total, avail, err := diskBytes(dataDir())
+	if err != nil || total == 0 {
 		return nil
 	}
-	if st.Blocks == 0 {
-		return nil
-	}
-	freeBytes := int64(st.Bavail) * int64(st.Bsize)
+	freeBytes := int64(avail)
 	return &freeBytes
 }

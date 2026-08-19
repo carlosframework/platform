@@ -172,6 +172,45 @@ func TestInstallMethod(t *testing.T) {
 	// asserted here — /usr/bin/carlos on a non-deb box is still "binary".
 }
 
+// Windows has no package manager in this story and no working
+// self-replace — a running .exe cannot be renamed over — so every Windows
+// install is the zip download, whatever the path looks like. The check
+// comes FIRST: a path containing /Cellar/ on Windows is a coincidence, not
+// a brew install, and handing such a user `brew upgrade` would be a dead
+// end rather than a smaller inconvenience.
+func TestInstallMethodWindowsIsZip(t *testing.T) {
+	old := updateGOOS
+	updateGOOS = "windows"
+	t.Cleanup(func() { updateGOOS = old })
+	for _, path := range []string{
+		`C:\Users\tom\bin\carlos.exe`,
+		`C:\Program Files\carlos\carlos.exe`,
+		"/opt/homebrew/Cellar/carlos/0.7.0/bin/carlos",
+	} {
+		if got := installMethod(path); got != "zip" {
+			t.Errorf("installMethod(%q) on windows = %q, want %q", path, got, "zip")
+		}
+	}
+	updateGOOS = old
+	if got := installMethod("/home/tom/bin/carlos"); got != "binary" {
+		t.Errorf("installMethod off windows = %q, want %q", got, "binary")
+	}
+}
+
+// The Windows zip's name is a contract with the release recipe, not a
+// cosmetic string: `carlos update` prints this exact URL to a user who then
+// has to find the file on the release. Pinned here so renaming the artifact
+// on one side without the other fails a test instead of a download.
+func TestWindowsAssetName(t *testing.T) {
+	old := updateGOOS
+	updateGOOS = "windows"
+	t.Cleanup(func() { updateGOOS = old })
+	want := "carlos-windows-" + runtime.GOARCH + ".zip"
+	if got := windowsAsset(); got != want {
+		t.Errorf("windowsAsset() = %q, want %q", got, want)
+	}
+}
+
 // releaseServer serves a fake carlosframework/releases download endpoint:
 // a binary, its SHA256SUMS.txt, and a signature by the given key.
 func releaseServer(t *testing.T, binary []byte, sums string, priv ed25519.PrivateKey, breakSig bool) {
