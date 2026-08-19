@@ -182,7 +182,8 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -389,8 +390,8 @@ func (s *Server) storeOperator(addr string) bool {
 // this request: the member's declaration still stands and the sentence names
 // the variable that would wire it up, which is the only thing the person
 // reading it can do about it.
-func (s *Server) storeWalkGates(w http.ResponseWriter, addr string) bool {
-	if !s.cli.write.allow(addr, time.Now()) {
+func (s *Server) storeWalkGates(w http.ResponseWriter, p Principal) bool {
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return false
 	}
@@ -511,7 +512,8 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 			"store grants need a deployment operator (CARLOS_STORE_OPERATORS)")
 		return
 	}
-	if !s.storeWalkGates(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
 		return
 	}
 	pub, ok := s.storeSealKey(w)
@@ -583,7 +585,8 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.storeWalkGates(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
 		return
 	}
 	pub, ok := s.storeSealKey(w)
@@ -652,7 +655,8 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if !s.storeWalkGates(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)

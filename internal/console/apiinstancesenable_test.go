@@ -221,8 +221,8 @@ func TestAPIInstanceCreateSiblingApexRefused(t *testing.T) {
 
 // TestAPIInstanceEnableRefusals: every way of not being allowed to enable,
 // and the order the answers keep secrets in. Before membership is proven the
-// answer is the family's byte-identical 404; an app token meets cliUser's
-// 401 (enabling is a human act); only after the gate do causes get names —
+// answer is the family's byte-identical 404; a service credential meets the
+// closed door's 403 (enabling is a human act); only after the gate do causes get names —
 // including the one refusal that guards somebody else's standing policy,
 // the foreign-domain 409.
 func TestAPIInstanceEnableRefusals(t *testing.T) {
@@ -246,10 +246,15 @@ func TestAPIInstanceEnableRefusals(t *testing.T) {
 		assertNotFound(t, "enable: "+c.what, want, status, h, out)
 	}
 
-	// An app token cannot enable: CLITokenAddress answers only user tokens,
-	// so the binding that authorizes record writes meets a plain 401 here.
-	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), appTok, `{}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token enable = %d %s, want 401", status, out)
+	// An app token cannot enable. The containment is unchanged and always
+	// was — no app token has ever reached this handler — but the ANSWER
+	// moved from 401 to 403 when the door was registered with the zero Set
+	// (service-principals ruling C25). Enabling writes the manifest that
+	// bounds what the app may ever be brought up as, so it takes the same
+	// escalation cut the mint door takes, and the refusal now comes from
+	// cliRoute before the handler rather than from cliUser inside it.
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), appTok, `{}`); status != http.StatusForbidden {
+		t.Fatalf("app token enable = %d %s, want 403", status, out)
 	}
 
 	// Cheap validation refusals, after the gate.

@@ -94,6 +94,8 @@ func main() {
 		RunApps(args)
 	case "fleets":
 		RunFleets(args)
+	case "services":
+		RunServices(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -180,6 +182,10 @@ Your deployment — stand up and administer boxes, routes and accounts
                    detach-box | ls — box tokens print exactly once, at mint
                    or rotate, and a compromised box needs detach-box, not
                    rotate-token
+  services        credentials a SERVER holds, not a person: create | ls |
+                   rotate | revoke, owner-only and closed to service
+                   credentials themselves — secrets print exactly once, and
+                   a compromised one needs revoke, not rotate
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

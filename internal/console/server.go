@@ -35,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/usage"
 )
 
@@ -530,6 +531,15 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// cliRoles is pattern -> allowed roles, recorded by cliRoute as it
+	// registers each /api/cli/ door (authcli.go). Written once, during
+	// registerCLIRoutes, before the server serves anything, and only read
+	// afterwards. It exists for two readers: the coverage tests, which
+	// assert that every door names its roles and that the closed ones stay
+	// closed, and the services API, which hands an operator the door list
+	// for the role they just granted so they can see what they gave away
+	// without reading a spec.
+	cliRoles map[string]svcrole.Set
 	// redirects is cfg.RedirectHosts, normalized (lowercase, no port) into a
 	// lookup set — ServeHTTP checks it before the mux sees the request.
 	redirects map[string]bool
@@ -764,6 +774,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/members/remove", s.handleRemoveMember)
 	s.mux.HandleFunc("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
 	s.mux.HandleFunc("POST /a/{sqid}/delete", s.handleDeleteAccount)
+	// The service-credential pane's writes (svcpage.go, issue #220):
+	// owner-only, and create/rotate behind passkey step-up besides. Revoke
+	// deliberately is NOT — it is the emergency control, and it must not sit
+	// behind a round trip that fails closed. See svcpage.go's doc comment.
+	s.mux.HandleFunc("POST /a/{sqid}/services/new", s.handleServiceCreatePage)
+	s.mux.HandleFunc("POST /a/{sqid}/services/rotate", s.handleServiceRotatePage)
+	s.mux.HandleFunc("POST /a/{sqid}/services/revoke", s.handleServiceRevokePage)
 	s.mux.HandleFunc("GET /a/{sqid}/trash", s.handleTrash)
 	s.mux.HandleFunc("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
 	s.mux.HandleFunc("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
@@ -1029,6 +1046,27 @@ type page struct {
 	// never re-derivable from a later view of this same page.
 	RotatedLabel string
 	RotatedToken string
+
+	// The service-credential pane on /a/{sqid}/settings (svcpage.go, issue
+	// #220). Filled ONLY for an owner, which is why the pane needs no new
+	// template condition — it sits inside the {{if .IsOwner}} block that
+	// already exists. A member therefore sees the page WITHOUT the section
+	// rather than with an empty one: an empty section reads as "this account
+	// has no service credentials", a different and possibly false statement.
+	//
+	// Services carries no secret and never can: only a credential's sha256 is
+	// stored, so there is nothing in a listed row to leak. ServicesUnknown
+	// says the listing READ FAILED, so the pane can say so instead of
+	// rendering an empty table as "none" — nil is otherwise both answers at
+	// once.
+	Services        []CLIToken
+	ServicesUnknown bool
+	ServiceRoles    []string // the mint form's role choices, from svcrole.All
+	ServiceApps     []string // the mint form's scope choices: this account's apps
+	// ServiceSecret is the once-only block, set ONLY on the response to the
+	// create or rotate POST that produced it — never redirected to, never
+	// flashed (a flash is a cookie, and a credential does not belong in one).
+	ServiceSecret *ServiceSecretView
 }
 
 // IsOwner is the template's one permission question.
@@ -1945,6 +1983,12 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.HasApps = n > 0
+	// The service-credential pane (svcpage.go), owners only — see page's
+	// Services field for why a member gets no section rather than an empty
+	// one.
+	if role == RoleOwner {
+		s.servicePane(&p, acct)
+	}
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
