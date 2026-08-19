@@ -80,13 +80,20 @@ type BoxCard struct {
 	DiscoveredDiskGB                   float64
 	USDMonth                           float64
 	Apps                               []string
-	Static, Resident, Hibernating      int
-	Awake, Asleep                      *int
-	Release, Load                      string
-	Stale                              bool
-	Dark                               string
-	Drift                              []string
-	CloudID                            string // "" = no cloud machine behind this box
+	// Static/Resident/Hibernating come from the fleet aggregate and ONLY
+	// from it, so a box that read never described has no counts at all —
+	// not three zeroes. CountsKnown is that fact, and it gates every
+	// rendering of them: a zero here would be a claim about a read that
+	// never happened, two words from an Awake/Asleep that correctly says
+	// "unknown".
+	Static, Resident, Hibernating int
+	CountsKnown                   bool
+	Awake, Asleep                 *int
+	Release, Load                 string
+	Stale                         bool
+	Dark                          string
+	Drift                         []string
+	CloudID                       string // "" = no cloud machine behind this box
 }
 
 // ResourceGroup is one table below the diagram.
@@ -147,14 +154,19 @@ func BuildArch(in ArchInput) ArchView {
 	addMachineNodes(&v, in.Inv, claimed)
 	addAlarmNodes(&v, in.Inv, claimed)
 	v.Groups = resourceGroups(in.Inv)
-	pruneDanglingEdges(&v)
+	// AFTER layout, not before: layout is what makes the node set final (it
+	// drops the satellite kinds the diagram lists in tables instead), so an
+	// edge is only knowably dangling once layout has run. Pruning earlier
+	// left the shipped ArchView carrying edges to nodes it does not draw.
 	layout(&v)
+	pruneDanglingEdges(&v)
 	return v
 }
 
 // pruneDanglingEdges drops any edge whose endpoints this view does not
-// draw. One rule in one place, applied last, so every pass above can join on
-// whatever it reads without each of them checking. It matters because a
+// draw. One rule in one place, applied last — after layout, which is what
+// decides which nodes are drawn — so every pass above can join on whatever
+// it reads without each of them checking. It matters because a
 // PARTIAL inventory is normal (infraview.Inventory.Partial): an EIP whose
 // instance read failed, or an alarm naming a machine that has since been
 // terminated, would otherwise leave an arrow pointing at nothing — and an
@@ -304,7 +316,11 @@ func buildBoxCards(in ArchInput) []BoxCard {
 
 	cards := make([]BoxCard, 0, len(labels))
 	for _, label := range labels {
-		fb := fleetBoxes[label]
+		// described is whether the FLEET read produced a row for this box.
+		// A box the host table alone knows about — and every box when the
+		// fleet read failed — has no counts, and fb's zero value must not be
+		// mistaken for a fleet that counted zero of everything.
+		fb, described := fleetBoxes[label]
 		host := hosts[label]
 
 		card := BoxCard{
@@ -313,6 +329,7 @@ func buildBoxCards(in ArchInput) []BoxCard {
 			Static:      fb.Routes.Static,
 			Resident:    fb.Routes.Resident,
 			Hibernating: fb.Routes.Hibernating,
+			CountsKnown: described,
 			Awake:       fb.Routes.Awake,
 			Asleep:      fb.Routes.Asleep,
 			Stale:       fb.Stale || host.Stale,
@@ -692,10 +709,18 @@ func appsTitle(b BoxCard) string {
 	return strings.Join(b.Apps, ", ")
 }
 
-// countsSubtitle renders the box's instance counts. Awake and Asleep are
-// *int and null means the socket table was unreadable — "unknown", never 0,
-// because 0 is a claim.
+// countsSubtitle renders the box's instance counts. Two absences, both of
+// which must read as absence: a box the fleet read never described has NO
+// counts (three zeroes would state a read that never happened), and Awake
+// and Asleep are *int whose null means the socket table was unreadable.
+// "unknown", never 0, because 0 is a claim.
+//
+// The unknown form is deliberately short: this string is a subtitle inside a
+// 190-unit node rect, and the long form already overruns it.
 func countsSubtitle(b BoxCard) string {
+	if !b.CountsKnown {
+		return "counts unknown"
+	}
 	return fmt.Sprintf("static %d · resident %d · hibernating %d · awake %s · asleep %s",
 		b.Static, b.Resident, b.Hibernating, countOrUnknown(b.Awake), countOrUnknown(b.Asleep))
 }

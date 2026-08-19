@@ -40,15 +40,21 @@
   <p class="small">
     {{if .InstanceType}}<span class="fact">{{.InstanceType}}</span>{{end}}
     {{if .State}}<span class="fact">{{.State}}</span>{{end}}
+    {{if .Cores}}<span class="fact">{{printf "%.0f" .Cores}} cores</span>{{end}}
     {{if .MemGB}}<span class="fact">{{printf "%.0f" .MemGB}} GB</span>{{end}}
     {{if .DiscoveredDiskGB}}<span class="fact">{{printf "%.0f" .DiscoveredDiskGB}} GB disk</span>{{end}}
     {{if .USDMonth}}<span class="fact">${{printf "%.0f" .USDMonth}}/mo</span>{{end}}
     {{if not .CloudID}}<span class="fact">no cloud machine (bring-your-own box)</span>{{end}}
   </p>
   <p class="small">Apps: {{if .Apps}}{{range .Apps}}<code>{{.}}</code> {{end}}{{else}}none reported{{end}}</p>
+  {{/* The counts come from the fleet aggregate and nowhere else, so a box
+       that read never described has NO counts — printing three zeroes here
+       would state a read that never happened, beside an awake/asleep that
+       correctly says it does not know. */}}
   <p class="small">
-    static {{.Static}} &middot; resident {{.Resident}} &middot; hibernating {{.Hibernating}} &middot;
+    {{if .CountsKnown}}static {{.Static}} &middot; resident {{.Resident}} &middot; hibernating {{.Hibernating}} &middot;
     awake {{intOrDash .Awake}} &middot; asleep {{intOrDash .Asleep}}
+    {{else}}counts unknown{{end}}
     {{with .Release}}&middot; <code>{{.}}</code>{{end}}
   </p>
   {{if .Stale}}<p><span class="chip chip-stale">dark{{if .Dark}} {{.Dark}}{{end}}</span></p>{{end}}

@@ -378,6 +378,7 @@ func TestArchitectureBoxCardShowsEstateAndDrift(t *testing.T) {
 		"eu-west-1",                  // region
 		"t4g.medium",                 // discovered instance type
 		"running",                    // discovered state
+		"2 cores",                    // rate-card cores (spec §7: cores/memory)
 		"4 GB",                       // rate-card memory
 		"40 GB disk",                 // discovered disk
 		"/mo",                        // rate-card price
@@ -397,5 +398,43 @@ func TestArchitectureBoxCardShowsEstateAndDrift(t *testing.T) {
 	// priced-by-the-default-spec drift.
 	if strings.Contains(body, "priced by the default spec") {
 		t.Errorf("an explicitly priced box reported default-spec drift:\n%s", body)
+	}
+}
+
+// The counts come from the published fleet aggregate and nowhere else. A box
+// whose own snapshot is on the bucket but which the last fleet merge did not
+// describe has NO counts — and "static 0 · resident 0 · hibernating 0" would
+// be three confident claims about a read that never happened, printed beside
+// an awake/asleep that correctly says it does not know.
+func TestArchitectureBoxWithoutAFleetRowSaysCountsUnknown(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	// Written, but never merged into status/fleet.json: the box exists in the
+	// host table alone.
+	if err := status.WriteBox(context.Background(), fx.rel, status.Box{
+		GeneratedAt: time.Now(),
+		Label:       "grace-unmerged",
+		Region:      "eu-west-1",
+		Routes:      status.RouteCounts{Static: 2, Resident: 1},
+		Metrics:     &status.BoxMetrics{Release: "v9.9.9-test"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _, body := get(t, c, fx.ts.URL+"/fleet/architecture")
+	if st != 200 {
+		t.Fatalf("= %d, want 200", st)
+	}
+	if !strings.Contains(body, "grace-unmerged") {
+		t.Fatalf("the host-table box has no card:\n%s", body)
+	}
+	if !strings.Contains(body, "counts unknown") {
+		t.Errorf("a box the fleet never described must say its counts are unknown:\n%s", body)
+	}
+	if strings.Contains(body, "static 0") || strings.Contains(body, "hibernating 0") {
+		t.Errorf("the page states a count for a read that never happened:\n%s", body)
 	}
 }

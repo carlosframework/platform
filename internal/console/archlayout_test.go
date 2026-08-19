@@ -113,3 +113,93 @@ func TestSVGCarriesIntrinsicSize(t *testing.T) {
 		t.Error("two renders of the same input differ")
 	}
 }
+
+// archAlarmFixture is the flagship's real shape for this: one auto-recover
+// alarm per box, plus one alarm naming a machine the estate read did not
+// return.
+func archAlarmFixture() ArchInput {
+	in := archFixture()
+	in.Inv.Resources = append(in.Inv.Resources,
+		infraview.Resource{Kind: infraview.KindAlarm, ID: "a-1", Name: "auto-recover-eu-west-1",
+			Attrs: map[string]string{"target": "i-123", "state": "OK", "metric": "StatusCheckFailed"}},
+		infraview.Resource{Kind: infraview.KindAlarm, ID: "a-2", Name: "auto-recover-mystery",
+			Attrs: map[string]string{"target": "i-999", "state": "ALARM", "metric": "StatusCheckFailed"}},
+	)
+	return in
+}
+
+// Alarms are DRAWN, as satellites in the column immediately left of the
+// thing they watch — an armed auto-recover alarm beside its box is the
+// operator-facing fact this page exists to surface. Left of, not right of,
+// so the `watches` edge reads in the same direction as every other edge.
+func TestLayoutDrawsAlarmSatellites(t *testing.T) {
+	v := BuildArch(archAlarmFixture())
+	x := map[string]int{}
+	for _, n := range v.Nodes {
+		x[n.ID] = n.X
+	}
+	for _, c := range []struct{ alarm, watched string }{
+		{"alarm:a-1", "box:carlos-eu-west-1"},
+		{"alarm:a-2", "machine:i-999"},
+	} {
+		if _, ok := x[c.alarm]; !ok {
+			t.Fatalf("%s was dropped by layout: %+v", c.alarm, v.Nodes)
+		}
+		if !hasEdge(v, c.alarm, c.watched) {
+			t.Fatalf("%s must watch %s: %+v", c.alarm, c.watched, v.Edges)
+		}
+		if x[c.alarm] >= x[c.watched] {
+			t.Errorf("%s at x=%d must sit left of %s at x=%d", c.alarm, x[c.alarm], c.watched, x[c.watched])
+		}
+	}
+	for i := range v.Nodes {
+		for j := i + 1; j < len(v.Nodes); j++ {
+			a, b := v.Nodes[i], v.Nodes[j]
+			if a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H {
+				t.Fatalf("%s overlaps %s", a.ID, b.ID)
+			}
+		}
+	}
+	if RenderArchSVG(v) != RenderArchSVG(BuildArch(archAlarmFixture())) {
+		t.Error("two builds of an alarm-bearing estate produced different SVG")
+	}
+}
+
+// The ordering contract between layout and pruneDanglingEdges. LAYOUT is
+// what decides which nodes are drawn — it drops the satellite kinds the page
+// lists in tables instead of drawing — so the prune has to run after it, or
+// the shipped ArchView carries edges to nodes nobody draws and the invariant
+// rests entirely on RenderArchSVG's skip. Two halves: the two functions
+// compose in that order, and a built view is already clean when it ships.
+func TestPruneRunsAfterLayoutDropsSatellites(t *testing.T) {
+	v := ArchView{
+		Nodes: []Node{
+			{ID: "box:a", Kind: "box", Title: "a"},
+			{ID: "identity:role", Kind: "identity", Title: "carlos-box-role"},
+		},
+		Edges: []Edge{{From: "box:a", To: "identity:role", Kind: "runs"}},
+	}
+	layout(&v)
+	pruneDanglingEdges(&v)
+	if hasNode(v, "identity:role") {
+		t.Fatal("an identity is table-only; layout must drop it")
+	}
+	if len(v.Edges) != 0 {
+		t.Errorf("edges = %+v, want none — the only edge pointed at a node layout dropped", v.Edges)
+	}
+
+	// And on a real build carrying both drawn alarms and a partial estate:
+	// pruning the shipped view again must change nothing, because BuildArch
+	// already pruned AFTER laying out.
+	in := archAlarmFixture()
+	in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
+		Kind: infraview.KindAlarm, ID: "a-gone",
+		Attrs: map[string]string{"target": "i-terminated", "state": "OK"},
+	})
+	built := BuildArch(in)
+	before := len(built.Edges)
+	pruneDanglingEdges(&built)
+	if len(built.Edges) != before {
+		t.Errorf("a shipped view still had %d dangling edges in it", before-len(built.Edges))
+	}
+}

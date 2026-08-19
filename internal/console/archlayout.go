@@ -20,8 +20,17 @@ import (
 // "external" shares layer 3 with "router": nothing emits a router node yet,
 // so the layer is otherwise empty, and an address leaving the estate must
 // sit to the RIGHT of the record that names it, not in the zone column.
+//
+// "alarm" is the one satellite that is DRAWN (spec §6.4). It shares that
+// same layer 3, which puts it in the column immediately LEFT of the boxes
+// and machines: its `watches` edge then reads left-to-right like every
+// other edge on the page, it costs no extra width because that column is
+// reserved anyway, and the barycentre sweep below orders it by the row of
+// the thing it watches — which is what "anchored to its owner" amounts to
+// in a layered layout. Non-overlap is structural: every node in a layer
+// gets its own row index.
 var archLayer = map[string]int{
-	"zone": 0, "record": 1, "ip": 2, "router": 3, "external": 3,
+	"zone": 0, "record": 1, "ip": 2, "router": 3, "external": 3, "alarm": 3,
 	"box": 4, "machine": 4, "apps": 5, "bucket": 6,
 }
 
@@ -31,13 +40,17 @@ const (
 	gapX           = 90
 	gapY           = 26
 	padding        = 24
-	satelliteKinds = "alarm identity firewall network disk certificate other"
+	satelliteKinds = "identity firewall network disk certificate other"
 )
 
 func layout(v *ArchView) {
-	// Satellites (alarms, identities, firewalls…) are listed in the cards
-	// below the diagram rather than drawn: a graph that draws every IAM role
-	// is a hairball, and the resource groups already carry them in full.
+	// Identities, firewalls, networks, disks and certificates are listed in
+	// the tables below the diagram rather than drawn: a graph that draws
+	// every IAM role is a hairball, and the resource groups already carry
+	// them in full. Alarms are the exception and are drawn — they are few
+	// (one auto-recover alarm per box on this fleet) and an armed alarm
+	// beside the box it watches is exactly the operator-facing fact this
+	// page exists to surface.
 	kept := v.Nodes[:0]
 	for _, n := range v.Nodes {
 		if strings.Contains(satelliteKinds, n.Kind) {
@@ -68,13 +81,21 @@ func layout(v *ArchView) {
 			row[v.Nodes[i].ID] = r
 		}
 	}
+	// An edge whose other end this layout does not draw carries no row to
+	// average, and BuildArch prunes such edges only once layout has run.
+	// Counting them would place a node by the row of something that is not
+	// on the page — deterministic, but wrong.
+	drawn := make(map[string]bool, len(v.Nodes))
+	for _, n := range v.Nodes {
+		drawn[n.ID] = true
+	}
 	neighbours := func(id string, forward bool) []string {
 		var out []string
 		for _, e := range v.Edges {
-			if forward && e.To == id {
+			if forward && e.To == id && drawn[e.From] {
 				out = append(out, e.From)
 			}
-			if !forward && e.From == id {
+			if !forward && e.From == id && drawn[e.To] {
 				out = append(out, e.To)
 			}
 		}
@@ -181,7 +202,11 @@ func RenderArchSVG(v ArchView) template.HTML {
 		from, okF := pos[e.From]
 		to, okT := pos[e.To]
 		if !okF || !okT {
-			continue // a satellite edge whose node the layout dropped
+			// The second net only: BuildArch prunes dangling edges after
+			// layout, so a built view never reaches here. A caller that
+			// hand-assembles an ArchView still cannot make this function
+			// dereference a node it has not been given.
+			continue
 		}
 		x1, y1 := from.X+from.W, from.Y+from.H/2
 		x2, y2 := to.X, to.Y+to.H/2

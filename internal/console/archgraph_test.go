@@ -2,6 +2,7 @@ package console
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/economics"
@@ -380,15 +381,34 @@ func TestArchDrawsNoEdgeToAnUndrawnNode(t *testing.T) {
 
 // An alarm watching a machine is an edge to the BOX running on it — the
 // operator's question is "is this box watched?", not "is i-123 watched?".
+//
+// Asserted on the RENDERED page, not merely on the join: an armed
+// auto-recover alarm beside the box it watches is the operator-facing fact
+// this page exists to surface, and a build that produced the edge while the
+// layout dropped the node would satisfy a join-only assertion and show the
+// operator nothing.
 func TestArchAlarmWatchesItsBox(t *testing.T) {
 	in := archFixture()
 	in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
 		Kind: infraview.KindAlarm, ID: "auto-recover-i-123", Name: "auto-recover",
-		Attrs: map[string]string{"target": "i-123", "state": "OK"},
+		Attrs: map[string]string{"target": "i-123", "state": "OK", "metric": "StatusCheckFailed"},
 	})
 	v := BuildArch(in)
 	if !hasEdge(v, "alarm:auto-recover-i-123", "box:carlos-eu-west-1") {
 		t.Errorf("an alarm naming a box's machine must edge to that box: %+v", v.Edges)
+	}
+	if !hasNode(v, "alarm:auto-recover-i-123") {
+		t.Fatalf("the alarm must survive layout and be drawn: %+v", v.Nodes)
+	}
+	out := string(RenderArchSVG(v))
+	if !strings.Contains(out, "archnode-alarm") || !strings.Contains(out, "auto-recover") {
+		t.Errorf("the alarm never reaches the SVG:\n%s", out)
+	}
+	// RenderArchSVG skips an edge whose endpoints it cannot place. That skip
+	// is the second net, not the mechanism: every edge on a built view must
+	// reach the page.
+	if got := strings.Count(out, `<path class="archedge"`); got != len(v.Edges) {
+		t.Errorf("%d edge paths drawn for %d edges — the renderer is silently dropping edges", got, len(v.Edges))
 	}
 }
 
@@ -455,4 +475,76 @@ func TestArchGroupsRecordsBySameZoneAndTarget(t *testing.T) {
 	if dnsRows != 22 {
 		t.Errorf("DNS resource group rows = %d, want 22 (every record listed individually)", dnsRows)
 	}
+}
+
+// A count is a claim. The fleet aggregate is the ONLY read that carries
+// static/resident/hibernating, so a box that read never described — a box
+// present only in the private host table, or every box when the fleet read
+// failed outright — must say its counts are unknown rather than print three
+// confident zeroes beside an "unknown" awake/asleep two words away.
+func TestArchCountsAreUnknownWhenTheFleetNeverDescribedTheBox(t *testing.T) {
+	in := archFixture()
+	in.Hosts = append(in.Hosts, HostRow{Label: "extra-box", Region: "us-east-1"})
+	v := BuildArch(in)
+
+	byLabel := map[string]BoxCard{}
+	for _, b := range v.Boxes {
+		byLabel[b.Label] = b
+	}
+	described, ok := byLabel["carlos-eu-west-1"]
+	if !ok {
+		t.Fatal("no card for the fleet-described box")
+	}
+	if !described.CountsKnown {
+		t.Error("a box the fleet described must carry its counts")
+	}
+	if got := countsSubtitle(described); !strings.Contains(got, "static 0 · resident 0 · hibernating 0") {
+		t.Errorf("countsSubtitle = %q, want the fleet's own counts", got)
+	}
+
+	undescribed, ok := byLabel["extra-box"]
+	if !ok {
+		t.Fatal("no card for the host-only box")
+	}
+	if undescribed.CountsKnown {
+		t.Error("the fleet never described this box, so its counts are not known")
+	}
+	if got := countsSubtitle(undescribed); got != "counts unknown" {
+		t.Errorf("countsSubtitle = %q, want %q — a read that never happened is not a zero", got, "counts unknown")
+	}
+	if n := nodeByID(v, "apps:extra-box"); n == nil {
+		t.Fatal("no apps node for the host-only box")
+	} else if strings.Contains(n.Subtitle, "static") {
+		t.Errorf("the diagram states counts for a box the fleet never described: %q", n.Subtitle)
+	}
+}
+
+// The same rule with the fleet read gone entirely: every card says unknown,
+// and no zero reaches the diagram.
+func TestArchCountsAreUnknownWithNoFleetRead(t *testing.T) {
+	in := archFixture()
+	in.Fleet = nil
+	v := BuildArch(in)
+	if len(v.Boxes) == 0 {
+		t.Fatal("the host table alone must still produce cards")
+	}
+	for _, b := range v.Boxes {
+		if b.CountsKnown {
+			t.Errorf("%s: counts claimed with no fleet read at all", b.Label)
+		}
+	}
+	for _, n := range v.Nodes {
+		if n.Kind == "apps" && strings.Contains(n.Subtitle, "static") {
+			t.Errorf("%s subtitle states counts nobody read: %q", n.ID, n.Subtitle)
+		}
+	}
+}
+
+func nodeByID(v ArchView, id string) *Node {
+	for i := range v.Nodes {
+		if v.Nodes[i].ID == id {
+			return &v.Nodes[i]
+		}
+	}
+	return nil
 }
