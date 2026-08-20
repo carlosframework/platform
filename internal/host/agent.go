@@ -345,7 +345,15 @@ func RunAgent(args []string) {
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
 		go usageLoop(m.Drain)
-	})
+	},
+		// Certificate issuance is a deployment-global duty, so it runs where
+		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
+		// edge as a func — this package imports internal/edge and never the
+		// reverse — and it is the GATE, not the bare flag: an ACME order runs
+		// for seconds to minutes, and the context ends the instant this box
+		// stops being the housekeeper. Armed above, so this closure is live
+		// and correct by the time the edge reads it.
+		edge.WithIssuerGate(housekeeperGate))
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).

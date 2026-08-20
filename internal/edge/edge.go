@@ -161,7 +161,25 @@ type Edge struct {
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
 	gzipOn bool
+	// issuer, when set, gates certificate ISSUANCE on this box holding the
+	// deployment's housekeeper lease (certsync.go). It arrives through
+	// WithIssuerGate because internal/host imports this package and never the
+	// reverse. nil = ungated, which is `carlos edge` without the agent and
+	// every single-box deployment's behaviour to date: mint as always.
+	// Serving is never gated by it.
+	issuer IssuerGate
 }
+
+// RunOption configures the Edge that Run/RunWithActivator* builds, before it
+// serves anything. Variadic rather than another positional parameter: the
+// composing caller (internal/host's agent role) hands host-owned state DOWN
+// into this package, and every existing call site keeps compiling unchanged.
+type RunOption func(*Edge)
+
+// WithIssuerGate hands the edge the deployment's certificate-issuer gate —
+// the housekeeper's, in the agent role. Without it the edge issues exactly
+// as it always has. See IssuerGate (certsync.go).
+func WithIssuerGate(g IssuerGate) RunOption { return func(e *Edge) { e.issuer = g } }
 
 // upstream is one served host: the handler for its backend, plus — when the
 // activator manages it — the route itself, so a request can trigger the wake.
@@ -1676,7 +1694,13 @@ func RunWithActivator(args []string, act Activator, cache *Cache) {
 // Edge (e.g. to read tunnel state for status reporting) without racing the
 // configuration it needs. It runs on the calling goroutine, so a hook that
 // blocks holds the front door shut: hand off to a goroutine and return.
-func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready func(*Edge)) {
+//
+// opts configure the Edge the moment it exists — before any EnableXxx, and
+// long before the TLS listener — so a knob the composing caller owns
+// (WithIssuerGate) is in place for the construction decisions that read it.
+// The ready hook is the wrong home for those: it fires once, at the end, for
+// state a caller wants to REACH.
+func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready func(*Edge), opts ...RunOption) {
 	dataDir := envOr("CARLOS_DATA_DIR", "/data")
 	fs := flag.NewFlagSet("edge", flag.ExitOnError)
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
@@ -1697,6 +1721,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	e, err := New(reg, act)
 	if err != nil {
 		log.Fatalf("edge: load routes: %v", err)
+	}
+	for _, opt := range opts {
+		opt(e)
 	}
 	e.fallbackURL = *fallbackURL
 	e.EnableCache(cache)
@@ -1761,16 +1788,26 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err != nil {
 		log.Fatalf("edge: %v", err)
 	}
+	// Publish every issuance artifact to the control bucket (certsync.go):
+	// per-host certs, the ACME account keys, HTTP-01 tokens, and — through
+	// the same handle below — the DNS-01 wildcards. Only the deployment's
+	// elected issuer writes; every other edge serves from the mirror of that
+	// prefix. No deployment store configured means no bucket to publish to:
+	// a single box keeping its certs on its own disk, exactly as before.
+	if e.staticStore != nil {
+		certCache = &publishingCache{inner: certCache, s: e.staticStore, issuer: e.issuerGate}
+		log.Printf("edge: publishing issued certs to %s* in the deployment bucket", certPrefix)
+	} else {
+		log.Printf("edge: cert publishing off (no deployment store configured) — certs stay on this box")
+	}
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
 		Cache:  certCache,
-		HostPolicy: func(_ context.Context, host string) error {
-			if e.Allowed(host) {
-				return nil
-			}
-			return fmt.Errorf("acme: host %q not in registry", host)
-		},
+		// Registry membership AND the issuance gate — see issuerHostPolicy
+		// (certsync.go) for why the gate cannot be relaxed for cached names,
+		// and for why a transient double-holder is deliberately not fenced.
+		HostPolicy: e.issuerHostPolicy(),
 	}
 	tlsCfg := m.TLSConfig()
 	// Wildcard certs (wildcard.go, ACME DNS-01): covered names — one label

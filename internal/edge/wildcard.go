@@ -97,6 +97,18 @@ type wildcardManager struct {
 	// with no usable cert (a new account's first route). Capacity 1: a wake
 	// is a level, not a count.
 	wake chan struct{}
+
+	// issuer gates ORDERING (certsync.go): in a multi-edge deployment only
+	// the housekeeper talks to the CA, and its context ends the moment the
+	// holding does, so a stand-down mid-order is observable inside the order.
+	// nil = ungated, which is every single-box deployment and `carlos edge`
+	// without the agent. Loading and serving a cert some other box obtained
+	// is never gated — that is the whole point of the shared cache.
+	issuer IssuerGate
+
+	// lastNotIssuerLog rate-limits the one line a non-issuer prints when it
+	// stands down from a pass. Read/written under mu.
+	lastNotIssuerLog time.Time
 }
 
 func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, delegated func() []string, delegationZone string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
@@ -386,48 +398,113 @@ func parseWildcardPEM(raw []byte) (*tls.Certificate, error) {
 // with no usable cert (a new account).
 func (w *wildcardManager) run() {
 	for {
-		delay := 12 * time.Hour
-		w.mu.Lock()
-		parents := append([]string(nil), w.parents...)
-		w.mu.Unlock()
-		for _, p := range parents {
-			if !w.needsObtain(p, time.Now()) {
-				continue
-			}
-			if w.backingOff(p, time.Now()) {
-				// A wake (fired because some OTHER parent needs a cert) does
-				// not shorten this parent's own hourly retry.
-				continue
-			}
-			// Another process (or pool sibling) may have obtained it already.
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			w.loadCached(ctx, p)
-			cancel()
-			if !w.needsObtain(p, time.Now()) {
-				continue
-			}
-			ctx, cancel = context.WithTimeout(context.Background(), 10*time.Minute)
-			err := w.obtain(ctx, p)
-			cancel()
-			if err != nil {
-				log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in 1h", p, err)
-				delay = time.Hour
-				w.mu.Lock()
-				w.nextAttempt[p] = time.Now().Add(time.Hour)
-				w.mu.Unlock()
-				continue
-			}
-			w.mu.Lock()
-			delete(w.nextAttempt, p)
-			cert := w.certs[p]
-			w.mu.Unlock()
-			log.Printf("edge: wildcard *.%s obtained (valid until %s)", p, cert.Leaf.NotAfter.Format(time.RFC3339))
-		}
+		delay := w.pass()
 		select {
 		case <-time.After(delay):
 		case <-w.wake:
 		}
 	}
+}
+
+// pass is one sweep over the current parent set — load what the cache
+// already has, order what is still missing — and returns how long run()
+// should wait before the next one. Split out of run() so the gating and
+// backoff decisions are testable without spinning the loop.
+func (w *wildcardManager) pass() time.Duration {
+	delay := 12 * time.Hour
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	standDowns := 0
+	for _, p := range parents {
+		if !w.needsObtain(p, time.Now()) {
+			continue
+		}
+		if w.backingOff(p, time.Now()) {
+			// A wake (fired because some OTHER parent needs a cert) does
+			// not shorten this parent's own hourly retry.
+			continue
+		}
+		// Another process (or pool sibling) may have obtained it already.
+		// Ungated on purpose: reading a cert someone else issued — including
+		// one this box's mirror of control/certs/ has just landed — is
+		// SERVING, and every edge serves.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		w.loadCached(ctx, p)
+		cancel()
+		if !w.needsObtain(p, time.Now()) {
+			continue
+		}
+		// The order gate (certsync.go): one elected issuer talks to the CA.
+		// A non-issuer stands down HERE, after the cache load and before the
+		// CA — so it still picks up the issuer's wildcard, and never arms the
+		// per-parent backoff (standing down is not a failure; the moment this
+		// box wins the lease it must be able to order immediately).
+		held, ok := w.issuerGate()
+		if !ok {
+			standDowns++
+			continue
+		}
+		// The order runs under the HOLDING's context, not a bare background
+		// one: an ACME order takes seconds to minutes, and work started as
+		// the issuer must not outlive the authority it started under.
+		ctx, cancel = context.WithTimeout(held, 10*time.Minute)
+		err := w.obtain(ctx, p)
+		cancel()
+		if err != nil {
+			log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in 1h", p, err)
+			delay = time.Hour
+			w.mu.Lock()
+			w.nextAttempt[p] = time.Now().Add(time.Hour)
+			w.mu.Unlock()
+			continue
+		}
+		w.mu.Lock()
+		delete(w.nextAttempt, p)
+		cert := w.certs[p]
+		w.mu.Unlock()
+		log.Printf("edge: wildcard *.%s obtained (valid until %s)", p, cert.Leaf.NotAfter.Format(time.RFC3339))
+	}
+	if standDowns > 0 {
+		w.logStandDown(standDowns)
+		// Come back in an hour, not twelve. A non-issuer's next pass is what
+		// LOADS the wildcard the issuer has meanwhile minted into this box's
+		// cache — certFor serves from the in-memory map loadCached fills — and
+		// refresh() only wakes the loop on a route swap, which a quiet box may
+		// not see for a day. No ACME traffic is involved in the retry.
+		if delay > time.Hour {
+			delay = time.Hour
+		}
+	}
+	return delay
+}
+
+// issuerGate is this manager's read of the deployment's issuer gate, with
+// the ungated default applied (see IssuerGate, certsync.go).
+func (w *wildcardManager) issuerGate() (context.Context, bool) {
+	if w.issuer == nil {
+		return context.Background(), true
+	}
+	return w.issuer()
+}
+
+// logStandDown says once an hour, at most, that this box wanted wildcards it
+// is not allowed to order. Not silent — a box with no wildcard and no reason
+// in the journal is the hard kind of production puzzle — and not per-pass
+// either: refresh() can wake a pass on every route swap, and on a
+// non-issuer every one of those would repeat the same line.
+func (w *wildcardManager) logStandDown(parents int) {
+	now := time.Now()
+	w.mu.Lock()
+	quiet := now.Sub(w.lastNotIssuerLog) < time.Hour
+	if !quiet {
+		w.lastNotIssuerLog = now
+	}
+	w.mu.Unlock()
+	if quiet {
+		return
+	}
+	log.Printf("edge: wildcard: %d parent(s) need issuance but this box is not the deployment's certificate issuer — serving what the issuer publishes", parents)
 }
 
 // obtain runs one full ACME DNS-01 issuance for *.parent and swaps the
@@ -656,7 +733,13 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		mu.Unlock()
 		return out
 	}
-	return newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)
+	w := newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)
+	// DNS-01 orders are gated on the same election per-host HTTP-01 orders
+	// are (certsync.go): one issuer per deployment, whichever protocol the
+	// name needs. The cache handle is already the publishing one, so the
+	// wildcard PEM and its ACME account key distribute with everything else.
+	w.issuer = e.issuerGate
+	return w
 }
 
 // wrapGetCertificate serves the wildcard for covered names and hands
