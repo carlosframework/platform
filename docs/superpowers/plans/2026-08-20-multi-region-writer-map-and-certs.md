@@ -539,7 +539,7 @@ git commit -m "edge: e2e — issuer mints, every edge serves cert and challenge"
   snapshot keys still live in both buckets — delete after both
   deployments run this build (one `aws s3 rm` pair per bucket, listed
   verbatim); (b) the teamtito runbook PR (key-shape update §Step 0/3)
-  is owed at that same moment; (c) #158 closes on merge — comment
+  is owed when THAT DEPLOYMENT rolls this build (see rollout note 2 — the earlier "same moment as deletion" phrasing was the bug); (c) #158 closes on merge — comment
   linking the audit doc; pinfra #15's blocker note gets updated.
 - [ ] **Step 2:** Full gate, commit `docs: stage 1-2 rollout notes`.
 
