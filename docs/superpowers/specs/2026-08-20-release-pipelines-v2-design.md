@@ -85,9 +85,19 @@ channel with no pipeline entry, or an app with no pipeline on a channel name
 the box doesn't recognise, keeps today's fail-closed 72h.
 
 **The loosening ratchet** (same pattern as the production-flag memory in
-`FirstSeen.Production`): a box honours a *shorter* bake — or a fast-track of
-a held release — only after the *previously-known* window has elapsed since
-the box first observed the change. A *longer* bake is honoured immediately.
+`FirstSeen.Production`): a box honours a *shorter* bake window only after
+the *previously-known* window has elapsed since the box first observed the
+change. A *longer* bake is honoured immediately. A channel the box has no
+memory of starts from its fail-closed legacy window (`HoldFor` semantics:
+the rung's default, 72h for an unknown name), so a brand-new channel's
+narrower window also ratchets in rather than applying instantly.
+
+*(Amended 2026-08-20 during planning:)* a **fast-track of one specific held
+release** stays honoured immediately, exactly as shipped today
+(`ptr.FastTrack` in the root-key-re-signed pointer) — ratcheting it box-side
+would make it wait out the very window it exists to skip, a no-op. Its
+protection is console-side (`change_approvals` + passkey, §4) plus root-key
+possession; the ratchet covers policy changes.
 The clock is the box's own observation, never a manifest timestamp. So a
 fully compromised console session cannot collapse a 72h window and ship in
 the same hour: the old window still runs once, locally, on clocks the
@@ -124,7 +134,13 @@ fast-track:
 - **Confirming requires the member's passkey, in the console.** The CLI can
   propose and list, never confirm — the existing "finish in the console"
   shape, now uniform across every gated action.
-- **Quorum is N distinct members; the proposer counts as the first.**
+- **Quorum is N distinct members; the proposer counts as the first** — but
+  *(amended 2026-08-20 during planning)* only when the proposal itself was
+  made through the console's passkey step-up. A CLI-proposed change starts
+  at zero confirmations: a bearer token must never count toward a quorum
+  whose whole point is passkeys. With `approvals: 1`, a console proposal
+  therefore executes immediately (it degenerates to a passkey rule) while a
+  CLI proposal still requires one console confirmation.
   Setting any approvals value above the account's member count is refused at
   write time with an error that names the member count.
 - **Pending changes expire after 7 days.** A promotion confirmed against a
