@@ -379,6 +379,83 @@ func TestAPIEmailStatusDefaultHostEmptyWithNoPlatformSuffix(t *testing.T) {
 	}
 }
 
+// TestAPIEmailStatusResumesAStaleCapPause: R2, review follow-up. The SES
+// event path (enforceMailLimits) is enforceMailLimits' only production
+// caller, and a paused app's IAM key is deactivated — it sends nothing, so
+// no SES event ever arrives to run that check. The status READ door must
+// run the same day-roll check itself, or an app alone on its own domain
+// would see its cap pause as permanent, contradicting what the CLI tells
+// the member. Proves the wiring end to end, over HTTP — not just the
+// shared function in isolation.
+func TestAPIEmailStatusResumesAStaleCapPause(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-status-resume")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+
+	rec, etag, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Provisioned.Active = false
+	rec.Provisioned.PauseKind = mail.PauseKindCap
+	rec.Provisioned.At = time.Now().AddDate(0, 0, -1) // yesterday, UTC
+	if _, err := mail.Put(context.Background(), fx.rel, release.OpsAccount, app, rec, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if out["active"] != true {
+		t.Fatalf("active = %v, want true — a cap pause from yesterday must clear on a status read", out["active"])
+	}
+
+	got := emailRecord(t, fx, app)
+	if !got.Provisioned.Active {
+		t.Fatal("the record on disk is still paused after the status read resumed it")
+	}
+	if got.Provisioned.PauseKind != "" {
+		t.Fatalf("PauseKind = %q on disk after resume, want cleared", got.Provisioned.PauseKind)
+	}
+}
+
+// TestAPIEmailStatusLeavesARatePauseAlone: the same door must NEVER resume
+// a RATE pause — that pause exists because the tenant is abusive, not
+// because a budget rolled over, and it needs a human.
+func TestAPIEmailStatusLeavesARatePauseAlone(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-status-no-resume-rate")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+
+	rec, etag, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Provisioned.Active = false
+	rec.Provisioned.PauseKind = mail.PauseKindRate
+	rec.Provisioned.At = time.Now().AddDate(0, 0, -1) // yesterday, UTC
+	if _, err := mail.Put(context.Background(), fx.rel, release.OpsAccount, app, rec, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if out["active"] != false {
+		t.Fatalf("active = %v, want false — a rate pause must never auto-resume", out["active"])
+	}
+
+	got := emailRecord(t, fx, app)
+	if got.Provisioned.Active {
+		t.Fatal("the record on disk was resumed — a rate pause must never auto-resume")
+	}
+	if got.Provisioned.PauseKind != mail.PauseKindRate {
+		t.Fatalf("PauseKind = %q on disk, want it to survive as %q", got.Provisioned.PauseKind, mail.PauseKindRate)
+	}
+}
+
 // TestAPIEmailDeclareRefusesAnUnaddressedFrom: a From with no "@" is refused
 // before anything is written.
 func TestAPIEmailDeclareRefusesAnUnaddressedFrom(t *testing.T) {

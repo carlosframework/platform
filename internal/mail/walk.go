@@ -546,15 +546,22 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 		}
 	}
 
-	// Active is carried forward, not reset. A re-walk that repairs missing
-	// delivery for a paused app is legitimate; silently un-pausing it is
-	// not — Active only ever moves from false to true through the pause
-	// verb itself (Task 13), never as a side effect of this walk running.
-	// A first-time enable (no prior Provisioned block) starts active.
-	active, prev := true, ""
+	// Active and PauseKind are carried forward, not reset. A re-walk that
+	// repairs missing delivery for a paused app is legitimate; silently
+	// un-pausing it is not — Active only ever moves from false to true
+	// through the pause verb itself (Task 13), never as a side effect of
+	// this walk running. PauseKind must travel with Active: dropping it
+	// here would turn a CAP pause into a kind-less one on the very next
+	// repair walk, which enforceMailLimits and the status-read auto-resume
+	// (R2) never resume, and which the CLI describes as needing an
+	// operator — resurrecting the exact defect PauseKind was added to fix,
+	// through this door instead of SetPaused. A first-time enable (no
+	// prior Provisioned block) starts active with no pause kind.
+	active, prev, pauseKind := true, "", ""
 	if rec.Provisioned != nil {
 		prev = rec.Provisioned.PrevKeyID
 		active = rec.Provisioned.Active
+		pauseKind = rec.Provisioned.PauseKind
 	}
 
 	// Reap before minting: reaching here means delivery is missing, so any
@@ -586,7 +593,7 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	}
 
 	rec.Provisioned = &Provisioned{
-		IAMUser: user, UserARN: arn, KeyID: keyID, PrevKeyID: prev, Active: active, At: now,
+		IAMUser: user, UserARN: arn, KeyID: keyID, PrevKeyID: prev, Active: active, PauseKind: pauseKind, At: now,
 	}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err

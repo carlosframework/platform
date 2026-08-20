@@ -124,6 +124,64 @@ FROM mail_counts WHERE account = ? AND app = ? AND day = ?`, acct, app, day)
 	return c, nil
 }
 
+// resumeStaleCapPause is the ONE place the day-roll resume check lives
+// (R2, review follow-up). enforceMailLimits' only production caller is the
+// SES event path (recordAndEnforceMail): a paused app's IAM key is
+// deactivated, so it sends nothing, so no events ever arrive to run that
+// check, so an app alone on its own domain saw its cap pause as permanent
+// as before the cap/rate split — while the CLI now promises it clears
+// automatically. The email-status READ path (handleAPIEmailStatus) is the
+// other caller: a member running `carlos email status` is exactly the
+// moment a rolled-over daily budget should clear, and it is a moment that
+// happens without SES traffic.
+//
+// Both callers share this one function so they can never drift.
+//
+// Fail-safe by construction, matching "RATE AND MANUAL PAUSES NEVER
+// AUTO-RESUME" below: resumes ONLY when rec is currently paused (Active ==
+// false), the pause is a CAP pause (PauseKind == mail.PauseKindCap — a
+// RATE pause or a kind-less manual/pre-existing pause, PauseKind == "",
+// both fall through untouched), and the pause was applied on a UTC day
+// STRICTLY EARLIER than now — same-day resumes would make the cap
+// meaningless.
+//
+// Returns the freshly re-read record when it resumes (rec's SetPaused
+// write moves Active, PauseKind and At, so callers must not patch the
+// in-memory copy by hand) and whether a resume happened; rec is passed
+// straight back, and resumed is false, in every other case, including
+// rec == nil or rec.Provisioned == nil.
+func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app string, rec *mail.Record, now time.Time) (*mail.Record, bool, error) {
+	if rec == nil || rec.Provisioned == nil || rec.Provisioned.Active {
+		return rec, false, nil
+	}
+	// A RATE pause or a MANUAL (operator) pause — PauseKind is anything
+	// other than mail.PauseKindCap, including "" — never auto-resumes: see
+	// "RATE AND MANUAL PAUSES NEVER AUTO-RESUME" below.
+	if rec.Provisioned.PauseKind != mail.PauseKindCap {
+		return rec, false, nil
+	}
+	pausedDay := rec.Provisioned.At.UTC().Format("2006-01-02")
+	today := now.UTC().Format("2006-01-02")
+	if pausedDay >= today {
+		// Paused earlier TODAY (or a clock oddity puts the pause in the
+		// future) — not a day roll yet.
+		return rec, false, nil
+	}
+	if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, false, "", now); err != nil {
+		return nil, false, err
+	}
+	if a, err := s.store.AccountBySqid(acct); err != nil {
+		log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
+	} else if a != nil {
+		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", app))
+	}
+	fresh, _, err := mail.Get(ctx, s.cfg.Releases, acct, app)
+	if err != nil {
+		return nil, false, err
+	}
+	return fresh, true, nil
+}
+
 // enforceMailLimits pauses an app that has exceeded its daily cap or is past
 // either SES threshold, and reports why.
 //
@@ -145,41 +203,18 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 		return false, "", nil
 	}
 	if !rec.Provisioned.Active {
-		// I3 (review follow-up): a CAP pause is a PER-DAY limit, because
-		// the counts it was computed from are per-day — it MUST clear on
-		// the UTC day roll, or a free-tier member's ordinary first day
-		// over 50 messages stops their email forever, with resume gated
-		// behind an operator allowlist that ships empty
-		// (CARLOS_MAIL_OPERATORS, fail-closed). A RATE pause or a MANUAL
-		// (operator) pause — PauseKind is anything other than
-		// mail.PauseKindCap, including "" — still never auto-resumes: see
-		// "RATE AND MANUAL PAUSES NEVER AUTO-RESUME" below, which still
-		// holds for those two.
-		if rec.Provisioned.PauseKind != mail.PauseKindCap {
-			return false, "", nil
-		}
-		pausedDay := rec.Provisioned.At.UTC().Format("2006-01-02")
-		today := now.UTC().Format("2006-01-02")
-		if pausedDay >= today {
-			// Paused earlier TODAY (or a clock oddity puts the pause in
-			// the future) — not a day roll yet.
-			return false, "", nil
-		}
-		if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, false, "", now); err != nil {
-			return false, "", err
-		}
-		if a, err := s.store.AccountBySqid(acct); err != nil {
-			log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
-		} else if a != nil {
-			s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", app))
-		}
-		// Re-read: SetPaused just wrote a fresh record (Active, PauseKind
-		// and At all moved), and everything below reads rec fresh rather
-		// than patching the in-memory copy by hand.
-		rec, _, err = mail.Get(ctx, s.cfg.Releases, acct, app)
+		fresh, resumed, err := s.resumeStaleCapPause(ctx, acct, app, rec, now)
 		if err != nil {
 			return false, "", err
 		}
+		if !resumed {
+			return false, "", nil
+		}
+		// Re-read via resumeStaleCapPause: SetPaused just wrote a fresh
+		// record (Active, PauseKind and At all moved), and everything
+		// below reads rec fresh rather than patching the in-memory copy by
+		// hand.
+		rec = fresh
 		if rec == nil || rec.Provisioned == nil || !rec.Provisioned.Active {
 			return false, "", nil
 		}

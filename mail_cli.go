@@ -846,13 +846,18 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 			// and 404s for an ordinary member — pointing every paused
 			// member at it, regardless of why, was actively wrong advice.
 			// A CAP pause (PauseKindCap) clears itself on the next UTC day
-			// roll (mailcounts.go's enforceMailLimits); nothing to run. A
+			// roll — evaluated both on the SES event path
+			// (mailcounts.go's enforceMailLimits) and on THIS status read
+			// itself (R2, review follow-up: a paused app sends nothing, so
+			// no SES event ever arrives to trigger the event-path check —
+			// running `carlos email status` after the roll is what
+			// actually clears it for an app alone on its own domain). A
 			// RATE pause, or a manual pause this reply carries no kind
 			// for, does not clear on its own and genuinely needs an
 			// operator.
 			switch res.Provisioned.PauseKind {
 			case "cap":
-				mutedf(w, "    daily cap reached — this clears automatically at the next UTC day roll; no action needed")
+				mutedf(w, "    daily cap reached — this clears at the next UTC day roll; running `carlos email status` after that will clear it")
 			case "rate":
 				mutedf(w, "    bounce/complaint rate over threshold — this does not clear on its own; ask a deployment operator to resume it")
 			default:

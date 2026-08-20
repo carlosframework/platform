@@ -413,20 +413,6 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// recordAndEnforceMail resolves ev.Domain to the account(s)/app(s) that own
-// it and, for each, records the count and re-evaluates the cap and rate
-// thresholds (Task 16, mailcounts.go). Best-effort throughout: a lookup or
-// storage failure here is logged and swallowed, never turned into a non-2xx
-// — the caller has already committed to answering 200 for every recognised
-// notification, retried or not, and losing one count must not become an
-// unbounded SNS retry flood.
-//
-// Domain identity (mail.DomainRecord) is ACCOUNT-scoped, and there is no
-// reverse index from a bare domain to the account that owns it — so every
-// live console account is walked. Console deployments run a small,
-// bounded number of accounts; this is the same shape ListDomains' own
-// callers (mail.Teardown, mail.grantedDomains) already accept for a single
-// account, one level up.
 // domainMatchesEvent reports whether ev's domain attributes to d — either
 // the identity's own domain (the sender-supplied From SES usually reports
 // as mail.source) or, for ANY region, d's recorded custom MAIL FROM
@@ -450,6 +436,20 @@ func domainMatchesEvent(d *mail.DomainRecord, domain string) bool {
 	return false
 }
 
+// recordAndEnforceMail resolves ev.Domain to the account(s)/app(s) that own
+// it and, for each, records the count and re-evaluates the cap and rate
+// thresholds (Task 16, mailcounts.go). Best-effort throughout: a lookup or
+// storage failure here is logged and swallowed, never turned into a non-2xx
+// — the caller has already committed to answering 200 for every recognised
+// notification, retried or not, and losing one count must not become an
+// unbounded SNS retry flood.
+//
+// Domain identity (mail.DomainRecord) is ACCOUNT-scoped, and there is no
+// reverse index from a bare domain to the account that owns it — so every
+// live console account is walked. Console deployments run a small,
+// bounded number of accounts; this is the same shape ListDomains' own
+// callers (mail.Teardown, mail.grantedDomains) already accept for a single
+// account, one level up.
 func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 	accts, err := s.store.Accounts()
 	if err != nil {

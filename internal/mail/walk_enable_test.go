@@ -223,6 +223,7 @@ func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 		t.Fatalf("Get: %v", err)
 	}
 	got.Provisioned.Active = false
+	got.Provisioned.PauseKind = PauseKindCap
 	if _, err := Put(ctx, s, "bag", "seapointish", got, etag); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -239,6 +240,11 @@ func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 	}
 	if second.Provisioned.Active {
 		t.Fatal("a re-walk silently resumed a paused credential")
+	}
+	// R1: PauseKind must survive the rewrite alongside Active — dropping it
+	// turns a CAP pause into a kind-less one, which nothing auto-resumes.
+	if second.Provisioned.PauseKind != PauseKindCap {
+		t.Fatalf("PauseKind = %q, want %q to survive the re-walk", second.Provisioned.PauseKind, PauseKindCap)
 	}
 }
 

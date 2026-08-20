@@ -592,6 +592,53 @@ func TestPurgeRefusesAStoreThisConsoleCannotTearDown(t *testing.T) {
 	}
 }
 
+// TestPurgeRefusesNoMailBackendBeforeTouchingTheStore: R5, review
+// follow-up. The "this app has an email estate but no MailProvisioner"
+// refusal used to sit AFTER objstore.Teardown had already destroyed the
+// object store, mirroring the very bug
+// TestPurgeRefusesAStoreThisConsoleCannotTearDown above already guards
+// against on the store side — a purge that was always going to be refused
+// destroyed the store first. Same shape, but for the email-side refusal:
+// the store must still be standing after it.
+func TestPurgeRefusesNoMailBackendBeforeTouchingTheStore(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+
+	// An email estate with no MailProvisioner configured — this deployment
+	// cannot tear it down, so the whole purge must refuse before it
+	// touches anything.
+	now := time.Now()
+	if _, err := mail.Declare(context.Background(), fx.rel, release.OpsAccount, "kass",
+		"KASS_SMTP", "noreply@kass.example.com", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	mrec, metag, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "kass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mrec.Provisioned = &mail.Provisioned{IAMUser: "u", KeyID: "AKIA1", Active: true, At: now}
+	if _, err := mail.Put(context.Background(), fx.rel, release.OpsAccount, "kass", mrec, metag); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.MailProvisioner = nil
+
+	status, loc, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("purge with no mail backend = %d:\n%s", status, body)
+	}
+	// R5: the store must be untouched — the refusal must have fired BEFORE
+	// objstore.Teardown, not after.
+	estateStanding(t, fx, fake, "kass", bucket, "a purge refused for lacking a mail backend")
+	if rec := storedRecord(t, fx, "kass"); rec == nil || rec.Provisioned == nil {
+		t.Fatalf("the store record did not survive the refusal: %+v", rec)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "no SES backend configured") {
+		t.Fatalf("the refusal does not name the missing backend:\n%s", page)
+	}
+}
+
 // The whole point of the door: the backend estate comes down FIRST, and only
 // then is the deployment prefix swept — store.json included, now that it names
 // nothing.

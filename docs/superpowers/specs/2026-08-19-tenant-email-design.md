@@ -555,11 +555,38 @@ complains. So a pause MUST surface at the moment it happens, with the
 counts that caused it. A silent pause is a bug.
 
 **Amended 2026-08-20 on where the reason lives.** The reason string reaches
-the **audit log** and nothing else: `Provisioned` carries only `Active`, so
-`carlos email status` shows the pause, the counts and the cap, and points at
-the audit log for the reason rather than printing it. Adding
-`Provisioned.Reason` is additive and small; until it exists this document
-must not claim the status surface carries it.
+the **audit log** and nothing else: `Provisioned` carries `Active` and
+`PauseKind`, not a free-text reason, so `carlos email status` shows the
+pause, the counts and the cap, and points at the audit log for the reason
+rather than printing it. Adding `Provisioned.Reason` is additive and small;
+until it exists this document must not claim the status surface carries it.
+
+**Amended 2026-08-20 on the two kinds of pause, and which one clears
+itself.** `Provisioned.PauseKind` distinguishes a **cap** pause (the daily
+budget spent) from a **rate** pause (a bounce/complaint threshold breached
+— abuse). The difference is load-bearing, because only one of the two is
+safe to lift on a timer:
+
+- A **cap** pause is a PER-DAY limit, computed from counts that reset every
+  UTC day, so it clears itself once a day has rolled over since it was
+  applied — same-day never clears, that would make the cap meaningless.
+  The check runs in two places, sharing one function so they cannot drift:
+  on the SES event path (`enforceMailLimits`, which is also where a cap
+  pause is first applied), and on the `carlos email status` READ path.
+  The second place exists because a paused app's IAM key is deactivated —
+  it sends nothing, so no SES event ever arrives to run the event-path
+  check — so an app alone on its own domain would otherwise see its cap
+  pause as permanent; reading status is the moment that resume actually
+  happens for it.
+- A **rate** pause never auto-resumes, day roll or not — SES's
+  account-review thresholds are not a daily allowance, and lifting the
+  brake on a schedule would let an abusive tenant breach it again every
+  day forever. It needs a deployment operator, through `carlos email
+  resume`.
+- A pause with no kind recorded (`PauseKind == ""` — every record written
+  before this split, and every manual operator pause) is treated the same
+  as a rate pause for this purpose: it never auto-resumes either. Fail
+  safe: the default is "needs a human," not "clears itself."
 
 **Suppression.** SES's account-level suppression list does the enforcing.
 CARLOS ingests suppression events so a tenant can see and clear its own

@@ -585,6 +585,20 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// R2 (review follow-up): resume a stale CAP pause on the status READ
+	// path, not only on the SES event path. A paused app's IAM key is
+	// deactivated, so it sends nothing, so no events ever arrive to run
+	// enforceMailLimits' day-roll check — a member running `carlos email
+	// status` is exactly the moment a rolled-over daily budget should
+	// clear. Shares resumeStaleCapPause with enforceMailLimits so the two
+	// can never drift; a RATE pause or a kind-less pause is left untouched
+	// by that function, fail-safe.
+	rec, _, err = s.resumeStaleCapPause(ctx, acct.Sqid, app, rec, time.Now())
+	if err != nil {
+		log.Printf("console: api email status resume %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
+		return
+	}
 	out, err := s.emailReply(ctx, acct, app, rec)
 	if err != nil {
 		log.Printf("console: api email delivery %s/%s: %v", acct.Sqid, app, err)

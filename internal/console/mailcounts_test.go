@@ -351,3 +351,108 @@ func TestEnforceRecordsTheReasonInTheAuditLog(t *testing.T) {
 	}
 	t.Fatalf("no audit entry naming the pause reason: %+v", entries)
 }
+
+// pauseDirectly writes rec.Provisioned's Active/PauseKind/At by hand — the
+// way SetPaused already would, without needing to breach a threshold
+// first. Used by the resumeStaleCapPause tests below, which pin the shared
+// day-roll function's contract directly (R2, review follow-up) rather than
+// only through enforceMailLimits' caller.
+func pauseDirectly(t *testing.T, fx *consoleFixture, app, kind string, at time.Time) {
+	t.Helper()
+	rec, etag, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Provisioned.Active = false
+	rec.Provisioned.PauseKind = kind
+	rec.Provisioned.At = at
+	if _, err := mail.Put(context.Background(), fx.rel, release.OpsAccount, app, rec, etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// R2: resumeStaleCapPause is the ONE function both enforceMailLimits (the
+// SES event path) and handleAPIEmailStatus (the status READ path) share,
+// so these four cases pin its contract directly.
+
+func TestResumeStaleCapPauseClearsACapPauseFromYesterday(t *testing.T) {
+	fx, now := mailFixture(t)
+	pauseDirectly(t, fx, "seapointish", mail.PauseKindCap, now.AddDate(0, 0, -1))
+	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "seapointish", rec, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resumed {
+		t.Fatal("did not resume a cap pause applied on an earlier UTC day")
+	}
+	if !got.Provisioned.Active {
+		t.Fatal("resumed record still reports Active == false")
+	}
+	if got.Provisioned.PauseKind != "" {
+		t.Fatalf("PauseKind = %q after resume, want cleared", got.Provisioned.PauseKind)
+	}
+}
+
+func TestResumeStaleCapPauseLeavesATodayCapPauseAlone(t *testing.T) {
+	fx, now := mailFixture(t)
+	pauseDirectly(t, fx, "seapointish", mail.PauseKindCap, now) // paused earlier the SAME UTC day
+	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "seapointish", rec, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed {
+		t.Fatal("resumed a cap pause applied the SAME UTC day — that makes the cap meaningless")
+	}
+	if got.Provisioned.Active {
+		t.Fatal("same-day cap pause was lifted")
+	}
+}
+
+func TestResumeStaleCapPauseNeverTouchesARatePause(t *testing.T) {
+	fx, now := mailFixture(t)
+	pauseDirectly(t, fx, "seapointish", mail.PauseKindRate, now.AddDate(0, 0, -1))
+	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "seapointish", rec, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed {
+		t.Fatal("resumed a RATE pause — a rate pause must never auto-resume, day roll or not")
+	}
+	if got.Provisioned.Active {
+		t.Fatal("a rate pause from yesterday was lifted")
+	}
+	if got.Provisioned.PauseKind != mail.PauseKindRate {
+		t.Fatalf("PauseKind = %q, want it to survive as %q", got.Provisioned.PauseKind, mail.PauseKindRate)
+	}
+}
+
+func TestResumeStaleCapPauseNeverTouchesAKindlessPause(t *testing.T) {
+	fx, now := mailFixture(t)
+	pauseDirectly(t, fx, "seapointish", "", now.AddDate(0, 0, -1))
+	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "seapointish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "seapointish", rec, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed {
+		t.Fatal("resumed a kind-less pause (pre-existing record or manual pause) — fail safe means these never auto-resume")
+	}
+	if got.Provisioned.Active {
+		t.Fatal("a kind-less pause from yesterday was lifted")
+	}
+}

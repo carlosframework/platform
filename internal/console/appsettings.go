@@ -38,7 +38,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
-	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -600,37 +599,17 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 			"this deployment has to tear it down.")
 		return
 	}
-	// An email estate is torn down alongside the object store here too (I2,
-	// review follow-up): mail.Teardown is the ONLY place that releases this
-	// app's global domain claims (spec §4a), and this button — like
-	// ownership.go's handlePurgeApp, which already does the same — is one
-	// of the two backend-destroying surfaces objstore.Teardown was called
-	// from with no email counterpart. Checked BEFORE requireFreshAuth, same
-	// as the store's own backend check above: a doomed request must not
-	// spend the passkey.
-	mrec, _, mrerr := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
-	if mrerr != nil {
-		log.Printf("console: store destroy mail read %s/%s: %v", acct.Sqid, app, mrerr)
-		fail("Could not read “" + app + "”'s email record — nothing was destroyed. Try again.")
-		return
-	}
-	mailEstate := mrec != nil && (mrec.Provisioned != nil || len(mrec.Standalone) > 0)
-	if !mailEstate {
-		// A domain claim can exist with no delivered credential at all —
-		// `carlos email domains add` alone, never followed by `enable` —
-		// and mail.Teardown releases that claim too.
-		if doms, derr := s.mailAppDomains(ctx, acct, app); derr == nil && len(doms) > 0 {
-			mailEstate = true
-		}
-	}
-	if mailEstate && s.cfg.MailProvisioner == nil {
-		fail("This console has no SES backend configured, so it cannot delete “" + app + "”'s email " +
-			"credentials — nothing was destroyed. An operator of this deployment has to tear it down.")
-		return
-	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
+	// R3 (review follow-up): this door tears down ONLY the object store.
+	// It used to also tear down the app's email estate — the SES identity,
+	// the IAM principal, delivered credentials, published DNS and,
+	// irreversibly and globally, the domain claim — but consent for THAT
+	// was never obtained here: the confirm word is the bucket name, the
+	// button says "Destroy store", and the success flash below names only
+	// the object store. Email teardown belongs to ownership.go's
+	// handlePurgeApp, which destroys the whole app and says so.
 	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
 		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
 		if errors.Is(err, release.ErrCASConflict) {
@@ -640,18 +619,6 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 		fail("Could not destroy “" + app + "”'s object store — it is still there; try again once the " +
 			"backend is reachable.")
 		return
-	}
-	if s.cfg.MailProvisioner != nil {
-		mdep, mwriter := s.mailDeploymentFor()
-		if terr := mail.Teardown(ctx, s.cfg.Releases, s.cfg.MailProvisioner, mwriter, mdep, acct.Sqid, app); terr != nil {
-			log.Printf("console: store destroy mail teardown %s/%s: %v", acct.Sqid, app, terr)
-			fail("Destroyed the object store, but could not tear down “" + app + "”'s email estate — " +
-				"the store is already gone; try again to finish tearing down email.")
-			return
-		}
-		if mailEstate {
-			s.audit(acct, app, addr, "email-teardown", "tore down the email estate alongside the object store")
-		}
 	}
 	what, flash := "the store declaration", "Withdrew “"+app+"”'s store declaration."
 	if estate {
