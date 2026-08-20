@@ -33,8 +33,25 @@
 // housekeeper strands the lease until expiry, so handover can stall up to
 // ~15m. Nothing here cares. The prune is idempotent and not urgent (a policy
 // written now is promised "within ~10 minutes", and the loop is a 5-minute
-// tick anyway), and cert renewals run ~30 days early. A GRACEFUL stand-down
-// releases immediately.
+// tick anyway), and cert renewals run ~30 days early.
+//
+// A GRACEFUL stand-down releases immediately, and that path has to be
+// REACHABLE, not merely written: a `systemctl restart carlos-agent` is not a
+// crash, and if it left the lock behind, every ordinary platform roll would
+// cost the deployment up to ~15m (+ a retry) with no housekeeper — including
+// a single-box deployment, which would be inert against its own lock, and
+// from Part 2 that gap is "no cert issuer" after every deploy. So
+// startHousekeeper returns a stop func and RunAgent calls it in the same
+// post-drain block that shuts the activator's children down, beside the
+// comment about not orphaning leases until TTL. That is the same principle.
+//
+// The hold owns a context, not just a flag. Every duty runs under a context
+// derived from the holding, cancelled the instant the hold ends — a prune is
+// a full list+delete sweep and Part 2's ACME order takes seconds to minutes,
+// so a duty that kept running after a lost renewal would stretch the window
+// where two boxes act on deployment-global state from housekeeperPoll to
+// housekeeperPoll plus however long the duty runs. Duties must therefore
+// honour their context; the ones here already do (every store call takes it).
 package host
 
 import (
@@ -63,6 +80,12 @@ const housekeeperLeasePrefix = "control/housekeeper-lease"
 // per-tick contention, and bounds takeover after a hard crash at roughly the
 // 15m TTL plus one retry.
 const housekeeperRetry = 5 * time.Minute
+
+// housekeeperStopWait bounds how long a graceful stand-down may take before
+// the agent stops waiting for it. The release itself gets 5s
+// (releaseHousekeeperLease) and a holder's poll tick is instant, so this is
+// generous; it exists only so a wedged S3 call cannot hold a restart open.
+const housekeeperStopWait = 10 * time.Second
 
 // housekeeperPoll is how often a HOLDER checks that renewal is still winning.
 // Renewal itself runs inside internal/lease (TTL/3 = 5m); this only decides
@@ -122,8 +145,17 @@ const (
 	housekeeperElect
 )
 
+// holding is one continuous stretch of this box being the housekeeper. Its
+// context is what every duty runs under, so ending the holding ends the
+// duties: there is no state where this box believes it does not hold the
+// lease while work it started as holder is still running.
+type holding struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // housekeeper is the long-lived acquire/renew/stand-down lifecycle plus the
-// flag every gated caller reads.
+// state every gated caller reads.
 type housekeeper struct {
 	mode    housekeeperMode
 	reason  string // the one line run() logs when it arms
@@ -132,14 +164,15 @@ type housekeeper struct {
 	retry   time.Duration
 	poll    time.Duration
 
-	flag atomic.Bool
+	// cur is the current holding, or nil when this box is not the
+	// housekeeper. ONE atomic, deliberately: a separate "held" flag beside
+	// it would have an instant where the two disagree, and both the duty
+	// gate and Task 4's cert gate read this on live paths.
+	cur atomic.Pointer[holding]
 }
 
 // newHousekeeper decides the mode from the environment. Nothing is acquired
-// here — run() does the work — EXCEPT the sole-housekeeper case, which is a
-// pure fact about the deployment shape and is therefore true from the moment
-// the box is configured, not from whenever a goroutine happens to be
-// scheduled.
+// and no holding is begun here — start() does both.
 func newHousekeeper(getenv func(string) string, acquire leaseAcquirer) *housekeeper {
 	hk := &housekeeper{acquire: acquire, retry: housekeeperRetry, poll: housekeeperPoll}
 	switch {
@@ -157,7 +190,6 @@ func newHousekeeper(getenv func(string) string, acquire leaseAcquirer) *housekee
 	case getenv("CARLOS_DEPLOYMENT_DIR") != "":
 		hk.mode = housekeeperSole
 		hk.reason = "directory-backed deployment — this box is its own housekeeper (no bucket to elect in)"
-		hk.flag.Store(true)
 	default:
 		hk.mode = housekeeperNever
 		hk.reason = "no deployment store configured — never contending"
@@ -169,10 +201,67 @@ func newHousekeeper(getenv func(string) string, acquire leaseAcquirer) *housekee
 // non-blocking by contract: it is read on a duty tick and, from Part 2, on
 // the edge's certificate path.
 func (hk *housekeeper) held() bool {
+	_, ok := hk.gate()
+	return ok
+}
+
+// gate is held() plus the context the caller's work must run under: valid
+// only while the holding lasts, cancelled the moment it ends. A duty that
+// takes this context cannot outlive the authority it started under.
+func (hk *housekeeper) gate() (context.Context, bool) {
 	if hk == nil {
-		return false
+		return nil, false
 	}
-	return hk.flag.Load()
+	h := hk.cur.Load()
+	if h == nil {
+		return nil, false
+	}
+	return h.ctx, true
+}
+
+// beginHolding marks this box the housekeeper for as long as parent lives.
+func (hk *housekeeper) beginHolding(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
+	hk.cur.Store(&holding{ctx: ctx, cancel: cancel})
+}
+
+// endHolding stops this box being the housekeeper: the gate closes FIRST (no
+// new duty can start) and only then is the context cancelled (whatever is
+// already running unwinds). Idempotent — the stop func calls it after the
+// loop has usually done it already.
+func (hk *housekeeper) endHolding() {
+	if h := hk.cur.Swap(nil); h != nil {
+		h.cancel()
+	}
+}
+
+// start arms this housekeeper and returns the stand-down: cancel the loop,
+// wait for it to release and exit, and close the gate. Calling it is what
+// makes the graceful release reachable — see the file header.
+func (hk *housekeeper) start(parent context.Context) (stop func()) {
+	ctx, cancel := context.WithCancel(parent)
+	// A lone box is the housekeeper from the instant it is configured, not
+	// from whenever a goroutine is scheduled: no acquisition is involved, so
+	// there is nothing to wait for.
+	if hk.mode == housekeeperSole {
+		hk.beginHolding(ctx)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hk.run(ctx)
+	}()
+	return func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(housekeeperStopWait):
+			// Never wedge a shutdown on this: the lock expires on its own
+			// TTL, which is exactly the crash behaviour we already accept.
+			log.Printf("agent: housekeeper: stand-down did not complete within %s — the lease will expire on its TTL instead", housekeeperStopWait)
+		}
+		hk.endHolding()
+	}
 }
 
 // run is the election loop; it returns only when ctx ends (or immediately, on
@@ -203,14 +292,15 @@ func (hk *housekeeper) run(ctx context.Context) {
 			continue
 		}
 		log.Printf("agent: housekeeper: lease acquired — this box runs the deployment's global duties")
-		hk.flag.Store(true)
+		hk.beginHolding(ctx)
 		hk.hold(ctx, held)
 	}
 }
 
-// hold blocks while this box is the housekeeper, and clears the flag BEFORE
-// it gives the lease up either way — a duty must never start against a lease
-// this box has already decided to let go of.
+// hold blocks while this box is the housekeeper, and ends the holding BEFORE
+// it gives the lease up either way — closing the gate so no duty starts
+// against a lease this box has decided to let go of, and cancelling any duty
+// already in flight so none outlives the authority it began under.
 //
 // A failed renewal means leadership is lost (internal/lease stops renewing on
 // the first failure, precisely so a re-try can't fence a claimant who took
@@ -221,12 +311,12 @@ func (hk *housekeeper) run(ctx context.Context) {
 func (hk *housekeeper) hold(ctx context.Context, held heldLease) {
 	for {
 		if !sleepCtx(ctx, hk.poll) {
-			hk.flag.Store(false)
+			hk.endHolding()
 			releaseHousekeeperLease(held)
 			return
 		}
 		if err := held.Err(); err != nil {
-			hk.flag.Store(false)
+			hk.endHolding()
 			log.Printf("agent: housekeeper: lease renewal failed — standing down: %v", err)
 			return
 		}
@@ -265,16 +355,24 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 var theHousekeeper atomic.Pointer[housekeeper]
 
 // housekeeperHeld reports whether THIS box currently holds the deployment's
-// housekeeper lease — the gate every deployment-global duty consults. Cheap,
-// non-blocking, and safe before (or without) startHousekeeper: false.
+// housekeeper lease. Cheap, non-blocking, and safe before (or without)
+// startHousekeeper: false. This is the read for callers that only need the
+// answer — Part 2's edge cert gate. Anything that then goes and DOES work
+// wants housekeeperGate instead, so the work is bound to the holding.
 func housekeeperHeld() bool { return theHousekeeper.Load().held() }
 
-// startHousekeeper arms the election for this process. Called once from
-// RunAgent, before the loops whose duties it gates.
-func startHousekeeper() {
+// housekeeperGate is housekeeperHeld plus the context the duty must run
+// under — the gate every deployment-global duty consults.
+func housekeeperGate() (context.Context, bool) { return theHousekeeper.Load().gate() }
+
+// startHousekeeper arms the election for this process and returns its
+// stand-down. Called once from RunAgent, before the loops whose duties it
+// gates; the returned func MUST be called on the way out (RunAgent's
+// post-drain block) or a restart strands the lock until its TTL.
+func startHousekeeper() (stop func()) {
 	hk := newHousekeeper(os.Getenv, acquireDeploymentLease)
 	theHousekeeper.Store(hk)
-	go hk.run(context.Background())
+	return hk.start(context.Background())
 }
 
 // housekeeperDuty is one deployment-global job: a name for the log and the
@@ -286,17 +384,29 @@ type housekeeperDuty struct {
 }
 
 // runHousekeeperDuties runs one tick of the given duties — but only on the
-// box holding the lease. A non-holder does nothing and says nothing: that is
-// the normal state of every box but one, on every tick, forever.
+// box holding the lease, and only under the context of THAT holding. A
+// non-holder does nothing and says nothing: that is the normal state of every
+// box but one, on every tick, forever.
+//
+// The gate is consulted once per tick, not once per duty: within a tick the
+// context is what carries a mid-flight stand-down, and re-reading the gate
+// between duties would just replace one cancellation mechanism with two.
 //
 // Per-duty isolation, the shape retentionPass already uses for per-app
 // errors: one duty's failure is logged and the next still runs.
-func runHousekeeperDuties(ctx context.Context, held func() bool, duties ...housekeeperDuty) {
-	if !held() {
+func runHousekeeperDuties(gate func() (context.Context, bool), duties ...housekeeperDuty) {
+	ctx, ok := gate()
+	if !ok {
 		return
 	}
 	for _, d := range duties {
-		if err := d.run(ctx); err != nil {
+		// The holding can end mid-tick. What is left is not this box's to
+		// run, and the duty that was interrupted stood down — it did not
+		// fail, so it gets no error line either.
+		if ctx.Err() != nil {
+			return
+		}
+		if err := d.run(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("agent: housekeeper: %s: %v", d.name, err)
 		}
 	}

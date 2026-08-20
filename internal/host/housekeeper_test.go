@@ -148,27 +148,30 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// runElection starts hk.run in the background with fast timings and returns a
-// stop func that cancels it and waits for the loop to exit.
+// runElection arms hk the way RunAgent does and registers its stand-down, so
+// every test exercises the same start/stop pair production uses. The returned
+// func is safe to call twice (the cleanup calls it again).
 func runElection(t *testing.T, hk *housekeeper) func() {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		hk.run(ctx)
-	}()
-	stop := func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Error("election loop did not exit after cancel")
+	stop := hk.start(context.Background())
+	stopped := false
+	once := func() {
+		if stopped {
+			return
 		}
+		stopped = true
+		stop()
 	}
-	t.Cleanup(stop)
-	return stop
+	t.Cleanup(once)
+	return once
 }
+
+// heldGate is the gate a duty sees on a holder, for the tests that are about
+// duty dispatch rather than the election.
+func heldGate() (context.Context, bool) { return context.Background(), true }
+
+// noGate is the gate every non-holding box sees.
+func noGate() (context.Context, bool) { return nil, false }
 
 func fastHousekeeper(getenv func(string) string, a *acquirer) *housekeeper {
 	hk := newHousekeeper(getenv, a.acquire)
@@ -182,7 +185,7 @@ func fastHousekeeper(getenv func(string) string, a *acquirer) *housekeeper {
 func TestRunHousekeeperDutiesRunsEachDutyOncePerTickWhenHeld(t *testing.T) {
 	quietLog(t)
 	a, b := 0, 0
-	runHousekeeperDuties(context.Background(), func() bool { return true },
+	runHousekeeperDuties(heldGate,
 		housekeeperDuty{"a", func(context.Context) error { a++; return nil }},
 		housekeeperDuty{"b", func(context.Context) error { b++; return nil }},
 	)
@@ -194,7 +197,7 @@ func TestRunHousekeeperDutiesRunsEachDutyOncePerTickWhenHeld(t *testing.T) {
 func TestRunHousekeeperDutiesSkipsQuietlyWhenNotHeld(t *testing.T) {
 	buf := captureRacyLog(t)
 	ran := 0
-	runHousekeeperDuties(context.Background(), func() bool { return false },
+	runHousekeeperDuties(noGate,
 		housekeeperDuty{"retention pass", func(context.Context) error { ran++; return nil }},
 	)
 	if ran != 0 {
@@ -210,7 +213,7 @@ func TestRunHousekeeperDutiesSkipsQuietlyWhenNotHeld(t *testing.T) {
 func TestRunHousekeeperDutiesLogsOneDutysErrorAndRunsTheRest(t *testing.T) {
 	buf := captureRacyLog(t)
 	later := 0
-	runHousekeeperDuties(context.Background(), func() bool { return true },
+	runHousekeeperDuties(heldGate,
 		housekeeperDuty{"retention pass", func(context.Context) error { return errors.New("boom") }},
 		housekeeperDuty{"later duty", func(context.Context) error { later++; return nil }},
 	)
@@ -263,14 +266,22 @@ func TestHousekeeperDirDeploymentIsItsOwnHousekeeper(t *testing.T) {
 	quietLog(t)
 	a := &acquirer{answer: func(int) (heldLease, error) { return &fakeLease{}, nil }}
 	hk := fastHousekeeper(envFunc(map[string]string{"CARLOS_DEPLOYMENT_DIR": t.TempDir()}), a)
+	stop := runElection(t, hk)
 
-	hk.run(context.Background())
-
+	// No goroutine to wait on: a lone box holds from the instant it is armed,
+	// because there is nothing to acquire.
+	if !hk.held() {
+		t.Fatal("dir deployment does not hold: a directory-backed deployment is one box by construction and must keep pruning")
+	}
 	if a.count() != 0 {
 		t.Fatalf("dir deployment attempted acquisition %d times, want 0 — there is no bucket to elect in", a.count())
 	}
-	if !hk.held() {
-		t.Fatal("dir deployment does not hold: a directory-backed deployment is one box by construction and must keep pruning")
+
+	// And it stands down with the process, so nothing believes it is the
+	// housekeeper after the agent has gone.
+	stop()
+	if hk.held() {
+		t.Fatal("dir deployment still reports holding after stand-down")
 	}
 }
 
@@ -377,7 +388,11 @@ func TestHousekeeperStandsDownWhenRenewalFails(t *testing.T) {
 	}
 }
 
-func TestHousekeeperReleasesTheLeaseOnShutdown(t *testing.T) {
+// The stand-down is the path an ordinary `systemctl restart` takes, so it has
+// to release the lock AND come back — a stop that hung would wedge the
+// restart, and one that returned before the loop had released would strand
+// control/housekeeper-lease/lock.json for its 15-minute TTL.
+func TestHousekeeperStopReleasesTheLeaseAndReturns(t *testing.T) {
 	quietLog(t)
 	held := &fakeLease{}
 	a := &acquirer{answer: func(int) (heldLease, error) { return held, nil }}
@@ -385,7 +400,17 @@ func TestHousekeeperReleasesTheLeaseOnShutdown(t *testing.T) {
 	stop := runElection(t, hk)
 
 	waitFor(t, "the lease to be held", hk.held)
-	stop()
+
+	returned := make(chan struct{})
+	go func() {
+		stop()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stop() did not return — a shutdown would hang here")
+	}
 
 	if hk.held() {
 		t.Fatal("still reports holding the lease after shutdown")
@@ -393,12 +418,96 @@ func TestHousekeeperReleasesTheLeaseOnShutdown(t *testing.T) {
 	if held.releases() != 1 {
 		t.Fatalf("releases = %d, want 1 — a graceful stand-down hands the lease over immediately", held.releases())
 	}
+	// The election goroutine is gone, not merely told to go: stop() waits on
+	// it, so a leaked loop would still be acquiring after this point.
+	before := a.count()
+	time.Sleep(20 * time.Millisecond) // many retries at the 1ms test cadence
+	if after := a.count(); after != before {
+		t.Fatalf("acquisitions after stop: %d → %d, want no further attempts (the loop leaked)", before, after)
+	}
 }
 
-// ---- the process-wide flag -------------------------------------------------
+// ---- duties are bound to the holding ---------------------------------------
+
+// A duty must not outlive the authority it started under: when renewal fails
+// mid-prune, the sweep's context is cancelled rather than left to finish its
+// deletes against a lock another box now owns.
+func TestHousekeeperCancelsDutiesWhenTheHoldEnds(t *testing.T) {
+	quietLog(t)
+	held := &fakeLease{}
+	a := &acquirer{answer: func(n int) (heldLease, error) {
+		if n == 1 {
+			return held, nil
+		}
+		return nil, contended()
+	}}
+	hk := fastHousekeeper(envFunc(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "dep-bucket"}), a)
+	runElection(t, hk)
+	waitFor(t, "the lease to be held", hk.held)
+
+	started := make(chan struct{})
+	observed := make(chan error, 1)
+	go func() {
+		runHousekeeperDuties(hk.gate, housekeeperDuty{"slow duty", func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-ctx.Done():
+				observed <- ctx.Err()
+			case <-time.After(3 * time.Second):
+				observed <- nil
+			}
+			return ctx.Err()
+		}})
+	}()
+
+	<-started
+	held.fail(errors.New("renew: precondition failed"))
+
+	select {
+	case err := <-observed:
+		if err == nil {
+			t.Fatal("the duty ran to completion after the hold ended — it must be cancelled")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the duty to observe the stand-down")
+	}
+
+	// And the gate is shut for the next tick, so nothing new starts either.
+	if _, ok := hk.gate(); ok {
+		t.Fatal("the gate is still open after the hold ended")
+	}
+}
+
+// A duty that starts on a holder and is cancelled mid-flight stood down; it
+// did not fail, so it must not be logged as a failure — and the duties behind
+// it in the same tick are no longer this box's to run.
+func TestRunHousekeeperDutiesStopQuietlyWhenTheHoldEndsMidTick(t *testing.T) {
+	buf := captureRacyLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	later := 0
+	runHousekeeperDuties(
+		func() (context.Context, bool) { return ctx, true },
+		housekeeperDuty{"retention pass", func(ctx context.Context) error {
+			cancel() // the hold ends while this duty is running
+			return ctx.Err()
+		}},
+		housekeeperDuty{"later duty", func(context.Context) error { later++; return nil }},
+	)
+	if later != 0 {
+		t.Fatalf("later duty ran %d times after the hold ended, want 0", later)
+	}
+	if out := buf.String(); out != "" {
+		t.Fatalf("stand-down logged as a failure: %q", out)
+	}
+}
+
+// ---- the process-wide gate -------------------------------------------------
 
 func TestHousekeeperHeldIsFalseBeforeAnyElectionIsArmed(t *testing.T) {
 	if housekeeperHeld() {
 		t.Fatal("housekeeperHeld() is true with no housekeeper armed")
+	}
+	if _, ok := housekeeperGate(); ok {
+		t.Fatal("housekeeperGate() reports held with no housekeeper armed")
 	}
 }

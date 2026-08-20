@@ -316,8 +316,9 @@ func RunAgent(args []string) {
 	// The deployment-global election, armed BEFORE the loops it gates so a
 	// single-box deployment is holding well before their first tick (a
 	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
-	// the process's housekeeper and spawns its loop itself.
-	startHousekeeper()
+	// the process's housekeeper and spawns its loop itself. Its stand-down
+	// runs in the post-drain block at the end of this function.
+	stopHousekeeper := startHousekeeper()
 	go retentionLoop(reg)
 	go registrySnapshotLoop(reg)
 	// The sweep reads the registry only through this closure — the stamped
@@ -353,6 +354,14 @@ func RunAgent(args []string) {
 		defer cancel()
 		svc.Shutdown(ctx)
 	}
+	// Same principle one level up: this process may hold the DEPLOYMENT's
+	// housekeeper lease, and a restart that walked away from it would leave
+	// control/housekeeper-lease/lock.json standing for up to its 15-minute
+	// TTL — no pruner, and from Part 2 no cert issuer, across an ordinary
+	// roll of a single-box deployment. Stopping cancels every duty in flight
+	// and releases the lock, so the next box (or this one, a second later)
+	// takes over immediately.
+	stopHousekeeper()
 }
 
 // peekRegistryPath pre-parses the agent args for -registry (default
@@ -1602,6 +1611,9 @@ func retentionLoop(reg *registry.Registry) {
 		return
 	}
 	log.Printf("agent: retention loop armed (5min + jitter) — prunes only while this box holds the housekeeper lease")
+	// The pass runs under the HOLDING's context, not this loop's: a sweep
+	// that is halfway through its deletes when renewal fails must stop, not
+	// finish against a lock another box now owns (housekeeper.go).
 	prune := housekeeperDuty{"retention pass", func(ctx context.Context) error {
 		return retentionPass(ctx, store, pub, reg)
 	}}
@@ -1609,7 +1621,7 @@ func retentionLoop(reg *registry.Registry) {
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		runHousekeeperDuties(ctx, housekeeperHeld, prune)
+		runHousekeeperDuties(housekeeperGate, prune)
 	}
 }
 
