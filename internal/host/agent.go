@@ -97,6 +97,16 @@
 //     page's entire config surface is documented in one place rather than
 //     split across this file and the tofu module.
 //
+// The status-lease above is one of TWO elections this process runs, and the
+// only per-tick one. The other is the HOUSEKEEPER lease (housekeeper.go):
+// the same internal/lease mechanism, held long-term, at the fixed
+// deployment-bucket key control/housekeeper-lease/lock.json, electing the one
+// box that performs this deployment's global duties — today the releases
+// retention prune (retentionLoop), from Part 2 of the multi-region spec
+// certificate issuance. It reads CARLOS_DEPLOYMENT_BUCKET (or
+// CARLOS_DEPLOYMENT_DIR, which makes the box its own housekeeper) and the
+// same CARLOS_FLEET guard, and adds no env var of its own.
+//
 // Domains config surface (read by domainsLoop / domainsTickConfig):
 //
 //   - PLATFORM_APPS_DOMAIN — the deployment's platform apps domain
@@ -303,6 +313,11 @@ func RunAgent(args []string) {
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
+	// The deployment-global election, armed BEFORE the loops it gates so a
+	// single-box deployment is holding well before their first tick (a
+	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
+	// the process's housekeeper and spawns its loop itself.
+	startHousekeeper()
 	go retentionLoop(reg)
 	go registrySnapshotLoop(reg)
 	// The sweep reads the registry only through this closure — the stamped
@@ -1546,6 +1561,16 @@ func instancesLoop(reg *registry.Registry) {
 // deployment config or a missing/unparseable release pubkey disables the
 // loop with one log line — fail closed, domainsLoop's auto-purge shape: a
 // box that cannot verify pointers must not delete anything.
+//
+// Since the multi-region writer map (spec
+// 2026-08-20-multi-region-ingress-design.md, Part 1) the pass itself is a
+// HOUSEKEEPER DUTY: it runs only on the one box holding the deployment's
+// housekeeper lease. releases/** is deployment-global state, and N boxes
+// pruning it concurrently is the bug class the spec refuses to have. Every
+// other box still arms this loop and still ticks — it just prunes nothing,
+// silently, until the day it wins the lease (housekeeper.go). On a
+// single-box deployment the holder is always this box, so the behaviour is
+// unchanged.
 func retentionLoop(reg *registry.Registry) {
 	ctx := context.Background()
 	// Platform boxes only (spec F6). Retention prunes the PLATFORM's release
@@ -1576,14 +1601,15 @@ func retentionLoop(reg *registry.Registry) {
 		log.Printf("agent: retention loop disabled: %v — retention policies will not be enforced by this box", err)
 		return
 	}
-	log.Printf("agent: retention loop armed (5min + jitter)")
+	log.Printf("agent: retention loop armed (5min + jitter) — prunes only while this box holds the housekeeper lease")
+	prune := housekeeperDuty{"retention pass", func(ctx context.Context) error {
+		return retentionPass(ctx, store, pub, reg)
+	}}
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := retentionPass(ctx, store, pub, reg); err != nil {
-			log.Printf("agent: retention pass: %v", err)
-		}
+		runHousekeeperDuties(ctx, housekeeperHeld, prune)
 	}
 }
 
