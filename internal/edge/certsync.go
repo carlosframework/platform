@@ -87,7 +87,17 @@ func (e *Edge) issuerGate() (context.Context, bool) {
 // deployment's certificate issuer. Sentinel (errors.Is-able) so the gate is
 // distinguishable from "that host isn't mine", which is a different fault
 // with a different fix.
-var errNotIssuer = errors.New("acme: this box is not the deployment's certificate issuer")
+//
+// The message text is deliberately generic, not diagnostic: autocert's own
+// HTTPHandler writes this exact string, verbatim, as the body of an
+// unauthenticated :80 response (http.Error(w, err.Error(), 403) at
+// autocert.go's HTTPHandler) — OUR code never gets a chance to intercept or
+// reword it before it reaches the wire. "acme: this box is not the
+// deployment's certificate issuer" told any anonymous prober both that
+// multi-edge issuance exists and which box is not the issuer; the identity
+// that matters everywhere else in this file is errors.Is(err, errNotIssuer),
+// never the string, so softening it costs nothing internal.
+var errNotIssuer = errors.New("acme: not available here")
 
 // armCertIssuance wires cert DISTRIBUTION and the issuance GATE together,
 // because they are one decision and not two: a box may only be told "you are
@@ -424,6 +434,17 @@ type certMirror struct {
 	// issuance to arm.
 	gated func() bool
 
+	// refreshMu serializes Refresh's whole body. Production has exactly one
+	// caller today (the 30s loop, run()), so this is insurance rather than a
+	// live fix: two overlapping polls (a second caller added later, or a
+	// boot-time refresh racing the loop's first tick) could otherwise both
+	// read m.snapshot() as prev, build independently, and publish out of
+	// order — the SECOND Store to finish under m.mu.Lock() wins regardless
+	// of which list was actually more recent, so a slow poll could clobber a
+	// fresher one. Locking the body makes Refresh calls queue and apply in
+	// the order they were made.
+	refreshMu sync.Mutex
+
 	mu   sync.RWMutex
 	snap *certSnapshot
 	// partialPolls counts polls that could not read every object, for the
@@ -494,6 +515,8 @@ func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
 // matters more here than usual: an empty map on a bucket blip would be a TLS
 // outage on every non-issuer in the deployment.
 func (m *certMirror) Refresh(ctx context.Context) error {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
 	keys, err := m.s.List(ctx, certPrefix)
 	if err != nil {
 		return fmt.Errorf("list %s: %w", certPrefix, err)

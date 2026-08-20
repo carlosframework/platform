@@ -252,6 +252,17 @@ func (hk *housekeeper) start(parent context.Context) (stop func()) {
 		hk.run(ctx)
 	}()
 	return func() {
+		// Close the gate BEFORE cancelling: cancel() only reaches the
+		// holding's context by propagation (it is a child of this ctx via
+		// beginHolding), so between cancel() and the run loop noticing and
+		// calling endHolding() itself there is a window where hk.cur is
+		// still non-nil over an already-cancelled context — held() reads
+		// true against dead work. Calling endHolding() first closes hk.cur
+		// synchronously, before ctx is even touched, so that window never
+		// opens. The run path's own endHolding() call (in hold()) stays and
+		// is idempotent — this is belt and braces for a path that doesn't
+		// go through hold() (housekeeperSole) or that races it.
+		hk.endHolding()
 		cancel()
 		select {
 		case <-done:
