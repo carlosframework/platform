@@ -55,20 +55,35 @@ deployment-global get a lease.** The status publisher's CAS-lease is the
 one election mechanism, reused; no second election pattern may be
 introduced.
 
+**Implementation status (2026-08-20): implemented, dormant.** Per-box
+snapshot keys (commits `b466af4`, `02f449a`) close #158 and retire the
+pinfra #15 blocker. The housekeeper lease (commits `45a2ea6`..`aadd18e`)
+moves retention prune behind a single elected holder, reusing
+`internal/lease.Acquire` — no second election mechanism was introduced.
+Both are inert on today's single-box deployments. Full bucket-writer
+audit: `docs/superpowers/specs/2026-08-20-bucket-writer-audit.md`
+(commits `3f88049`..`a4bb6d6`). Old fixed snapshot keys remain live in
+both deployment buckets until both run this build — deletion commands are
+in the plan's rollout notes, not code.
+
 | Prefix | Writer today | Ruling |
 |---|---|---|
 | `apps/**`, `domains/*`, `control/serial`, restart-gen | console | unchanged — console stays the single control-plane writer, homed on one box; remote edges backhaul console traffic to it |
-| `control/registry-snapshot*` (fixed keys) | any platform box — **#158** | **per-box keys**: `control/registry-snapshot/<box>.db` + `<box>.json`; generations `control/registry-snapshots/<box>/<stamp>.db`. Every box snapshots its own registry. Closes #158; retires the pinfra #15 blocker |
-| `status/**` | lease-elected publisher | unchanged; verify the lease is deployment-scoped (it is bucket-scoped, which is the same thing) |
-| `releases/**` retention prune | every box | moves behind the **housekeeper lease** — five concurrent pruners racing a promote is a bug class we refuse to have |
-| usage metering day objects | the (single) edge | **audit**: if day-object keys are not box-scoped, they become `…/<box>/…` in the same shape as snapshots |
-| `control/certs/**`, `control/acme-challenges/**` (new) | housekeeper | Part 2 |
+| `control/registry-snapshot*` (fixed keys) | any platform box — **#158** | **per-box keys**: `control/registry-snapshot/<box>.db` + `<box>.json`; generations `control/registry-snapshots/<box>/<stamp>.db`. Every box snapshots its own registry. Closes #158; retires the pinfra #15 blocker. **Implemented, dormant** (`b466af4`, `02f449a`) |
+| `status/**` | lease-elected publisher | unchanged; verify the lease is deployment-scoped (it is bucket-scoped, which is the same thing). **Audited**: `internal/lease`'s `status-lease` election confirmed deployment-scoped (bucket-writer audit §1) |
+| `releases/**` retention prune | every box | moves behind the **housekeeper lease** — five concurrent pruners racing a promote is a bug class we refuse to have. **Implemented, dormant** (`45a2ea6`..`aadd18e`) |
+| usage metering day objects | the (single) edge | **audit**: if day-object keys are not box-scoped, they become `…/<box>/…` in the same shape as snapshots. **Confirmed already box-scoped** (`usage/edge/<box>/days/`, bucket-writer audit) |
+| `control/certs/**`, `control/acme-challenges/**` (new) | housekeeper | Part 2 — **implemented, dormant** (`7eff14b`..`f7e67fe`) |
 | `control/edges/<box>.json` (new) | each box, own key only | Part 3 |
 | `control/edge-mesh-key` (new) | housekeeper mints if absent (create-only CAS) | Part 3 |
 
 Stage-1 audit deliverable: an enumerated list of EVERY bucket writer in
 the codebase with its ruling from the table above, checked into the spec's
 plan; anything discovered outside this table gets a ruling before stage 2.
+**Done**: `docs/superpowers/specs/2026-08-20-bucket-writer-audit.md`
+(2026-08-20). One writer found outside this table —
+`control/restore-verify.json` — is RULED per-box keys, deferred to issue
+#241 (must land before a second platform box arms the verify timer).
 
 **Snapshot key migration** is a storage-shape change; the consumer list is
 what PARSES it: the DR runbook (teamtito/carlos-infrastructure
@@ -99,6 +114,23 @@ rebuild the AU box after an AU-region failure and must not be stored in
 the blast radius it insures against. Certs never appear in data buckets.
 
 ## Part 2 — certificates
+
+**Implementation status (2026-08-20): implemented, dormant.**
+Housekeeper-gated issuance publishing certs and tokens to the bucket
+(commits `7eff14b`, `7187b4d`); the edge cert mirror, `GetCertificate`
+layering and challenge-anywhere serving (commits `eea3f60`, `eb6332a`);
+the door ACL tripwire proving cert material never transits the fleet
+door (`8e43989`); the two-edge e2e proving mint-on-one/serve-on-the-other
+plus challenge-anywhere over http-01 (`f7e67fe`). Single-box deployments:
+the one box always holds the housekeeper lease, so behaviour is identical
+to today. Residual: tls-alpn-01 (autocert's PREFERRED challenge type) is
+NOT end-to-end proven — only http-01 is; tls-alpn-01 has real unit
+coverage (`TestMirrorAnswersAnotherEdgesALPNValidation`,
+`TestMirrorALPNReadThroughOnlyForServedHosts`,
+`TestMirrorNeverServesATokenCertToAnOrdinaryHello`,
+`TestALPNTokenCertIsReadLiveNotFromTheSnapshot` in
+`internal/edge/certsync_test.go`) but not the e2e proof — tracked as a
+residual, not a blocker (see the plan's rollout notes).
 
 **Issuer.** The housekeeper runs today's issuance machinery unmodified:
 per-host ACME HTTP-01, DNS-01 wildcards, the delegation zone
