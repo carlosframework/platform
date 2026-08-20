@@ -1426,3 +1426,246 @@ func TestMirrorWithNoGateDefaultsToServingFirst(t *testing.T) {
 		t.Fatalf("autocert was consulted %d time(s) — with no gate the mirror answers first", n)
 	}
 }
+
+// ---- review fixes -----------------------------------------------------------
+
+// keyFailingStore fails Get for exactly the keys named (all of them when
+// `all` is set), and counts every Get.
+type keyFailingStore struct {
+	release.Store
+	mu   sync.Mutex
+	fail map[string]bool
+	all  bool
+	n    int
+}
+
+func (k *keyFailingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	k.mu.Lock()
+	k.n++
+	bad := k.all || k.fail[key]
+	k.mu.Unlock()
+	if bad {
+		return nil, "", errors.New("object unreadable")
+	}
+	return k.Store.Get(ctx, key)
+}
+
+func (k *keyFailingStore) setFail(keys ...string) {
+	k.mu.Lock()
+	k.fail = map[string]bool{}
+	for _, key := range keys {
+		k.fail[key] = true
+	}
+	k.mu.Unlock()
+}
+
+func (k *keyFailingStore) setAll(v bool) {
+	k.mu.Lock()
+	k.all = v
+	k.mu.Unlock()
+}
+
+func (k *keyFailingStore) gets() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.n
+}
+
+// FINDING 3: one unreadable object used to discard the WHOLE rebuild — every
+// unrelated new cert with it, plus syncLocal and the wildcard wake. A poll
+// fails only when the listing fails, or when nothing at all could be read.
+func TestCertMirrorPollCarriesUnreadableObjectsForward(t *testing.T) {
+	inner := release.NewDirStore(t.TempDir())
+	s := &keyFailingStore{Store: inner}
+	putBucket(t, inner, "a.example.com", []byte("A"))
+	putBucket(t, inner, "b.example.com", []byte("B"))
+	local := autocert.DirCache(t.TempDir())
+	m := newCertMirror(s, local)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// a.example.com goes unreadable; a brand-new cert lands at the same time.
+	s.setFail(certKey("a.example.com"))
+	putBucket(t, inner, "c.example.com", hostCertPEM(t, "c.example.com", time.Now().Add(80*24*time.Hour)))
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("one bad object must not fail the whole poll: %v", err)
+	}
+	if b, ok := m.Cert("a.example.com"); !ok || string(b) != "A" {
+		t.Fatalf("the unreadable object's previous copy = %q, %v — want it carried forward", b, ok)
+	}
+	if _, ok := m.Cert("c.example.com"); !ok {
+		t.Fatal("the new cert must land even though a sibling object was unreadable")
+	}
+	if _, err := local.Get(context.Background(), "c.example.com"); err != nil {
+		t.Fatalf("syncLocal must still run on a partially failed poll: %v", err)
+	}
+
+	// Everything unreadable IS a failed poll — and the last-good map stands.
+	s.setAll(true)
+	if err := m.Refresh(context.Background()); err == nil {
+		t.Fatal("a poll where every object failed must be reported")
+	}
+	if _, ok := m.Cert("b.example.com"); !ok {
+		t.Fatal("a failed poll must keep the last-good map")
+	}
+}
+
+// FINDING 1: tls-alpn-01 token certs are keyed by HOSTNAME, not by a unique
+// token, so a previous order's entry for the same host is a live collision.
+// The snapshot is up to a poll stale (and, if a gated Delete leaked, far
+// staler than that) — token certs are read live, never served from the poll.
+func TestALPNTokenCertIsReadLiveNotFromTheSnapshot(t *testing.T) {
+	inner := release.NewDirStore(t.TempDir())
+	s := &bucketGetCounter{Store: inner}
+	stale := hostCertPEM(t, mirrorHost, time.Now().Add(24*time.Hour))
+	putBucket(t, inner, mirrorHost+"+token", stale)
+
+	m := newCertMirror(s, nil)
+	m.allowed = func(h string) bool { return h == mirrorHost }
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A new order for the same host replaces the token cert in the bucket.
+	fresh := hostCertPEM(t, mirrorHost, time.Now().Add(23*time.Hour))
+	putBucket(t, inner, mirrorHost+"+token", fresh)
+
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	got, err := get(alpnHello(mirrorHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := parseCertEntry(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Certificate[0], want.Certificate[0]) {
+		t.Fatal("the CA was handed the PREVIOUS order's token cert — the validation fails and the order burns")
+	}
+	if s.gets() == 0 {
+		t.Fatal("a token cert must be read live, not served out of the poll's snapshot")
+	}
+}
+
+// ...and a token read-through is remembered for seconds, not for a poll: two
+// orders for one host can be minutes apart, but they can also be seconds.
+func TestALPNTokenReadThroughTTLIsShort(t *testing.T) {
+	if readThroughTTL(mirrorHost+alpnTokenSuffix) > 5*time.Second {
+		t.Fatalf("token TTL = %s, want a few seconds at most", readThroughTTL(mirrorHost+alpnTokenSuffix))
+	}
+	if got := readThroughTTL("tok" + httpTokenSuffix); got != readThroughHitTTL {
+		t.Fatalf("HTTP-01 token TTL = %s, want %s — those names are unique per order", got, readThroughHitTTL)
+	}
+
+	prev := readThroughTokenTTL
+	readThroughTokenTTL = 0
+	t.Cleanup(func() { readThroughTokenTTL = prev })
+	inner := release.NewDirStore(t.TempDir())
+	s := &bucketGetCounter{Store: inner}
+	putBucket(t, inner, mirrorHost+"+token", hostCertPEM(t, mirrorHost, time.Now().Add(24*time.Hour)))
+	m := newCertMirror(s, nil)
+	m.allowed = func(string) bool { return true }
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	for range 2 {
+		if _, err := get(alpnHello(mirrorHost)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := s.gets(); n != 2 {
+		t.Fatalf("bucket gets = %d, want 2 — an expired token memo must be re-read", n)
+	}
+}
+
+// FINDING 2: some clients (curl, and anything not doing IDNA itself) send
+// unicode SNI. autocert converts with idna.Lookup.ToASCII before it looks in
+// its cache (autocert.go:307); a mirror that did not would hard-fail a
+// handshake the same box serves today.
+func TestMirrorConvertsUnicodeSNIToPunycode(t *testing.T) {
+	const unicodeHost, asciiHost = "bücher.example", "xn--bcher-kva.example"
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, asciiHost, hostCertPEM(t, asciiHost, time.Now().Add(80*24*time.Hour)))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), asciiHost)
+	got, err := get(ecdsaHello(unicodeHost))
+	if err != nil {
+		t.Fatalf("unicode SNI must find the punycode cache name: %v", err)
+	}
+	if got.Leaf.VerifyHostname(asciiHost) != nil {
+		t.Fatal("served cert does not cover the punycode host")
+	}
+	// The last-resort local read looks under the same converted name.
+	local := autocert.DirCache(t.TempDir())
+	if err := local.Put(context.Background(), asciiHost, hostCertPEM(t, asciiHost, time.Now().Add(80*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	m2 := newCertMirror(release.NewDirStore(t.TempDir()), local)
+	get2, _ := gatedChain(t, m2, local, asciiHost)
+	if _, err := get2(ecdsaHello(unicodeHost)); err != nil {
+		t.Fatalf("the local last resort must convert too: %v", err)
+	}
+}
+
+// A name IDNA cannot convert (and an empty one) must not panic or fetch: it
+// falls through as an ordinary miss.
+func TestMirrorSurvivesUnconvertibleSNI(t *testing.T) {
+	m := newCertMirror(release.NewDirStore(t.TempDir()), nil)
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	for _, sni := range []string{"", "-.-", strings.Repeat("x", 300) + ".example"} {
+		if _, err := get(ecdsaHello(sni)); err == nil {
+			t.Fatalf("%q: want a miss, got a certificate", sni)
+		}
+	}
+}
+
+// challengeRequestHost is challengeRequest with an explicit Host header.
+func challengeRequestHost(t *testing.T, h http.Handler, host, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest("GET", "http://"+host+"/.well-known/acme-challenge/"+token, nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// FINDING 4a: the live lookup on :80 is bounded by the host under
+// validation, exactly as autocert's own handler bounds its token lookup. A
+// real CA always sends it; a flood against hosts this box does not serve
+// never reaches the bucket.
+func TestChallengeReadThroughIsBoundedByHost(t *testing.T) {
+	inner := release.NewDirStore(t.TempDir())
+	putBucket(t, inner, mirrorTestToken+"+http-01", []byte("keyauth"))
+	s := &bucketGetCounter{Store: inner}
+	m := newCertMirror(s, nil)
+	m.allowed = func(h string) bool { return h == mirrorHost }
+	h := gatedHTTPHandler(t, m)
+
+	if got := challengeRequestHost(t, h, "stranger.example", mirrorTestToken); got.Code == 200 {
+		t.Fatal("a host this box does not serve must not drive a bucket read")
+	}
+	if n := s.gets(); n != 0 {
+		t.Fatalf("bucket gets for an unserved host = %d, want 0", n)
+	}
+	if got := challengeRequestHost(t, h, mirrorHost+":80", mirrorTestToken); got.Code != 200 {
+		t.Fatalf("the host under validation must be answered: %d", got.Code)
+	}
+}
+
+// FINDING 4b: :80 and 443 do not share one budget. An unauthenticated flood
+// of challenge requests must not starve a tls-alpn-01 rescue on 443.
+func TestChallengeFloodDoesNotStarveALPNRescue(t *testing.T) {
+	inner := release.NewDirStore(t.TempDir())
+	putBucket(t, inner, mirrorHost+"+token", hostCertPEM(t, mirrorHost, time.Now().Add(24*time.Hour)))
+	s := &bucketGetCounter{Store: inner}
+	m := newCertMirror(s, nil)
+	m.allowed = func(string) bool { return true }
+	h := gatedHTTPHandler(t, m)
+	for i := range 200 {
+		challengeRequest(t, h, fmt.Sprintf("%s%03d", strings.Repeat("z", 39), i))
+	}
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	if _, err := get(alpnHello(mirrorHost)); err != nil {
+		t.Fatalf("a :80 flood starved the 443 validation path: %v", err)
+	}
+}
