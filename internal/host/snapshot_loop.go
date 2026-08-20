@@ -105,14 +105,20 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 	if _, err := s.Put(ctx, genKey, body, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
 		return fmt.Errorf("snapshot: put %s: %w", genKey, err)
 	}
-	// Overwriting a sidecar another box wrote is the cold-standby clobber
-	// (runbook step 0): a freshly bootstrapped standby whose agent starts
-	// before the operator restores will replace the dead box's snapshot with
-	// its own empty registry, and every self-consistency check downstream
-	// (bytes, created_at) still passes. Nothing here can safely decide whose
-	// registry is authoritative — a legitimate promotion looks identical —
-	// so this does not refuse the write; it makes the moment loud, in the
-	// agent log, where a rehearsal will see it.
+	// This guard predates per-box keys and is retained for the shared-key
+	// era and for hand-placed sidecars only (a sidecar copied or edited by
+	// an operator with a Box field that does not match this box). Under
+	// per-box keys it reads ONLY this box's own key, and the only writer
+	// that ever lands there stamps meta.Box = box — so prior.Box != box
+	// cannot occur through normal operation, INCLUDING the same-name
+	// standby-restore case the runbook worries about (a rebuilt standby
+	// reusing the dead box's machine-id before restoring: same name means
+	// prior.Box already equals box, so this stays silent). That clobber —
+	// the freshly bootstrapped standby's agent starting and writing its own
+	// empty registry over the dead box's last-good snapshot before the
+	// operator restores it — is NOT detected here; the DR runbook's Step 0
+	// ordering rule (restore before the agent is allowed to snapshot) owns
+	// that hazard instead.
 	if prior := readSnapshotMeta(ctx, s, box); prior != nil && prior.Box != "" && prior.Box != box {
 		log.Printf("agent: registry snapshot: OVERWRITING a snapshot written by box %q (this box is %q, prior created_at %s) — if this box is a standby that has not been restored yet, STOP and preserve the prior snapshot",
 			prior.Box, box, prior.CreatedAt.Format(time.RFC3339))

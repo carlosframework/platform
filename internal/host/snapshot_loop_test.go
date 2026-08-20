@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -279,6 +280,42 @@ func TestTwoBoxesSnapshotWithoutColliding(t *testing.T) {
 	gens, err := s.List(context.Background(), "control/registry-snapshots/annie/")
 	if err != nil || len(gens) != 1 {
 		t.Fatalf("annie generations = %v, %v; want exactly 1", gens, err)
+	}
+
+	// Prove the prune is scoped per box, not global. Interleave four more
+	// fingerprint-changing passes for each box (registry content varies
+	// each round so the fingerprint gate always writes). After this, each
+	// box has 5 generations of its own (1 above + 4 here) — under
+	// snapshotKeep (8), so a correctly per-box-scoped prune leaves both at
+	// exactly 5. But the AGGREGATE across both boxes is 10, which crosses
+	// snapshotKeep — so a prune that (wrongly) lists the GLOBAL
+	// "control/registry-snapshots/" prefix would prune down to 8 total,
+	// eating into one or both boxes' tails. This is exactly the mutation
+	// the reviewer flagged: snapshotGenPrefix(box) collapsed back to a
+	// shared "control/registry-snapshots/" would pass every other test in
+	// this file (each of which uses only one box) but must fail here.
+	for i := 0; i < 4; i++ {
+		at := now.Add(time.Duration(i+1) * time.Minute)
+		if err := regA.Upsert(registry.Route{Host: fmt.Sprintf("annie-%d.example.com", i), Kind: "service", Addr: "10.0.1.1:3000", Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := registrySnapshotPass(context.Background(), s, regA, "annie", at, &fpA); err != nil {
+			t.Fatal(err)
+		}
+		if err := regB.Upsert(registry.Route{Host: fmt.Sprintf("betty-%d.example.com", i), Kind: "service", Addr: "10.0.2.1:3000", Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := registrySnapshotPass(context.Background(), s, regB, "betty", at, &fpB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gensA, err := s.List(context.Background(), "control/registry-snapshots/annie/")
+	if err != nil || len(gensA) != 5 {
+		t.Fatalf("annie generations after interleaving = %v, %v; want exactly 5 (per-box prune must not see betty's writes)", gensA, err)
+	}
+	gensB, err := s.List(context.Background(), "control/registry-snapshots/betty/")
+	if err != nil || len(gensB) != 5 {
+		t.Fatalf("betty generations after interleaving = %v, %v; want exactly 5 (per-box prune must not see annie's writes)", gensB, err)
 	}
 }
 
