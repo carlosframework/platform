@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -525,5 +527,902 @@ func TestWildcardUngatedOrdersAsToday(t *testing.T) {
 	w.pass()
 	if n := cache.count(wildcardAccountKeyName); n == 0 {
 		t.Fatal("with no gate configured (carlos edge, single box) issuance must run exactly as today")
+	}
+}
+
+// ---- the mirror (Task 5) ----------------------------------------------------
+
+// hostCertPEM mints a cert for host in autocert's own cache-entry shape (the
+// private key PEM, then the chain) — byte-for-byte what the issuer publishes
+// to control/certs/<host>.
+func hostCertPEM(t *testing.T, host string, notAfter time.Time) []byte {
+	t.Helper()
+	cert, key := selfSignedLeaf(t, host, notAfter)
+	raw, err := encodeWildcardPEM(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// putBucket writes one control/certs/ entry the way the issuer's
+// publishingCache would.
+func putBucket(t *testing.T, s release.Store, name string, body []byte) {
+	t.Helper()
+	if err := putCert(context.Background(), s, name, body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCertMirrorServesBucketCert(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, "example.com", []byte("PEM"))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM" {
+		t.Fatalf("mirror cert = %q, %v", b, ok)
+	}
+	if _, ok := m.Cert("nobody.example"); ok {
+		t.Fatal("a name the bucket does not hold must miss")
+	}
+}
+
+// The HTTP-01 cache key is autocert's, read from the vendored source
+// (autocert.go:896): path.Base(tokenPath) + "+http-01" — a FLAT name, no
+// /.well-known/ prefix (publishableCertName would refuse one anyway). Task 7
+// fails loudly if this drifts.
+func TestCertMirrorServesChallengeTokens(t *testing.T) {
+	const token = "0123456789abcdefghij0123456789abcdefghijkl"
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, token+"+http-01", []byte("resp"))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := m.Challenge(token); !ok || string(b) != "resp" {
+		t.Fatalf("challenge = %q, %v", b, ok)
+	}
+}
+
+// Account keys are ISSUER material: they must never enter the serving map,
+// where a name lookup could hand one to a handshake.
+func TestCertMirrorKeepsAccountKeysOutOfTheServingMap(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, "acme_account+key", []byte("KEY"))
+	putBucket(t, s, wildcardAccountKeyName, []byte("KEY"))
+	putBucket(t, s, "example.com", []byte("PEM"))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"acme_account+key", wildcardAccountKeyName} {
+		if _, ok := m.Cert(name); ok {
+			t.Fatalf("%s is issuer material and must not be servable", name)
+		}
+	}
+	if _, ok := m.Cert("example.com"); !ok {
+		t.Fatal("ordinary cert material must still be served")
+	}
+}
+
+// listFailingStore fails List (and optionally Get) on demand — a bucket blip
+// mid-poll.
+type listFailingStore struct {
+	release.Store
+	mu   sync.Mutex
+	fail bool
+}
+
+func (l *listFailingStore) setFail(v bool) {
+	l.mu.Lock()
+	l.fail = v
+	l.mu.Unlock()
+}
+
+func (l *listFailingStore) failing() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fail
+}
+
+func (l *listFailingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if l.failing() {
+		return nil, errors.New("bucket down")
+	}
+	return l.Store.List(ctx, prefix)
+}
+
+func (l *listFailingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if l.failing() {
+		return nil, "", errors.New("bucket down")
+	}
+	return l.Store.Get(ctx, key)
+}
+
+// Degrade, don't die: a failed poll keeps the last-good map. The alternative
+// (an empty map) turns a bucket blip into a TLS outage on every non-issuer.
+func TestCertMirrorRefreshErrorKeepsLastGood(t *testing.T) {
+	s := &listFailingStore{Store: release.NewDirStore(t.TempDir())}
+	putBucket(t, s.Store, "example.com", []byte("PEM"))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.setFail(true)
+	if err := m.Refresh(context.Background()); err == nil {
+		t.Fatal("a failed poll must be reported to the loop, which logs it")
+	}
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM" {
+		t.Fatalf("after a failed refresh the mirror = %q, %v — want the last-good copy", b, ok)
+	}
+}
+
+// A withdrawn entry (a spent challenge token the issuer deleted) leaves the
+// map on the next good poll.
+func TestCertMirrorRefreshDropsWithdrawnEntries(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, "example.com", []byte("PEM"))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(context.Background(), certKey("example.com")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Cert("example.com"); ok {
+		t.Fatal("a deleted bucket entry must leave the mirror")
+	}
+}
+
+// ---- R3: the mirror feeds this box's own autocert cache ---------------------
+
+// localCert reads a name back out of a local autocert cache.
+func localCert(t *testing.T, c autocert.Cache, name string) ([]byte, error) {
+	t.Helper()
+	return c.Get(context.Background(), name)
+}
+
+// autocert's renewal timers never consult HostPolicy, and renewal.go's do()
+// checks the CACHE first — so a mirror-fed local cache is what stops a
+// stood-down box's stale timers from ordering. It also carries a box through
+// the boot window before the election has been decided.
+func TestCertMirrorWritesFreshCertsIntoTheLocalCache(t *testing.T) {
+	const host = "app.bab.oncarlos.com"
+	s := release.NewDirStore(t.TempDir())
+	fresh := hostCertPEM(t, host, time.Now().Add(80*24*time.Hour))
+	putBucket(t, s, host, fresh)
+	putBucket(t, s, "wildcard-bab.oncarlos.com.pem", hostCertPEM(t, "*.bab.oncarlos.com", time.Now().Add(80*24*time.Hour)))
+
+	local := autocert.DirCache(t.TempDir())
+	m := newCertMirror(s, local)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := localCert(t, local, host)
+	if err != nil || !bytes.Equal(got, fresh) {
+		t.Fatalf("local cache after refresh = %d byte(s), %v — want the mirrored cert", len(got), err)
+	}
+	// The wildcard PEM lands under wildcard.go's own cache name, which is what
+	// the wildcard manager's loadCached reads.
+	if _, err := localCert(t, local, "wildcard-bab.oncarlos.com.pem"); err != nil {
+		t.Fatalf("wildcard PEM did not reach the local cache: %v", err)
+	}
+}
+
+// A renewal in the bucket replaces an older local copy; a local copy that is
+// already newer is left alone (this box may be the issuer, one poll ahead of
+// what it published).
+func TestCertMirrorLocalWriteRespectsFreshness(t *testing.T) {
+	const host = "app.bab.oncarlos.com"
+	s := release.NewDirStore(t.TempDir())
+	local := autocert.DirCache(t.TempDir())
+
+	old := hostCertPEM(t, host, time.Now().Add(10*24*time.Hour))
+	newer := hostCertPEM(t, host, time.Now().Add(80*24*time.Hour))
+
+	// Local holds the OLD one; the bucket holds a renewal.
+	if err := local.Put(context.Background(), host, old); err != nil {
+		t.Fatal(err)
+	}
+	putBucket(t, s, host, newer)
+	m := newCertMirror(s, local)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := localCert(t, local, host); !bytes.Equal(got, newer) {
+		t.Fatal("a renewal in the bucket must replace the older local copy")
+	}
+
+	// Now the other way round: local is fresher than the bucket.
+	local2 := autocert.DirCache(t.TempDir())
+	if err := local2.Put(context.Background(), host, newer); err != nil {
+		t.Fatal(err)
+	}
+	s2 := release.NewDirStore(t.TempDir())
+	putBucket(t, s2, host, old)
+	m2 := newCertMirror(s2, local2)
+	if err := m2.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := localCert(t, local2, host); !bytes.Equal(got, newer) {
+		t.Fatal("a local cert that is already fresher must not be downgraded by the mirror")
+	}
+}
+
+// Account keys reach the local cache for issuer-takeover warmth (one ACME
+// account per deployment, one rate-limit bucket) — but only when this box has
+// none: clobbering a registered account key is never an improvement.
+func TestCertMirrorSeedsAccountKeysOnlyWhenAbsent(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, "acme_account+key", []byte("BUCKET-KEY"))
+	putBucket(t, s, wildcardAccountKeyName, []byte("BUCKET-WILDCARD-KEY"))
+
+	local := autocert.DirCache(t.TempDir())
+	m := newCertMirror(s, local)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := localCert(t, local, "acme_account+key"); err != nil || string(got) != "BUCKET-KEY" {
+		t.Fatalf("account key not seeded: %q, %v", got, err)
+	}
+
+	local2 := autocert.DirCache(t.TempDir())
+	if err := local2.Put(context.Background(), "acme_account+key", []byte("MINE")); err != nil {
+		t.Fatal(err)
+	}
+	m2 := newCertMirror(s, local2)
+	if err := m2.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := localCert(t, local2, "acme_account+key"); string(got) != "MINE" {
+		t.Fatalf("this box's own account key was clobbered: %q", got)
+	}
+}
+
+// Challenge tokens are ephemeral and the issuer owns their deletion: copying
+// them onto every box's disk would litter caches nothing ever sweeps.
+func TestCertMirrorNeverWritesChallengeTokensLocally(t *testing.T) {
+	const token = "0123456789abcdefghij0123456789abcdefghijkl"
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, token+"+http-01", []byte("resp"))
+	local := autocert.DirCache(t.TempDir())
+	m := newCertMirror(s, local)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localCert(t, local, token+"+http-01"); !errors.Is(err, autocert.ErrCacheMiss) {
+		t.Fatalf("a challenge token must not land in the local cache: %v", err)
+	}
+}
+
+// A steady state costs no local I/O: an unchanged entry is not rewritten.
+func TestCertMirrorSkipsUnchangedLocalWrites(t *testing.T) {
+	const host = "app.bab.oncarlos.com"
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, host, hostCertPEM(t, host, time.Now().Add(80*24*time.Hour)))
+	local := &countingWriteCache{Cache: autocert.DirCache(t.TempDir())}
+	m := newCertMirror(s, local)
+	for range 3 {
+		if err := m.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := local.puts(); n != 1 {
+		t.Fatalf("local writes = %d, want exactly 1 — an unchanged mirror must not rewrite the cache", n)
+	}
+}
+
+// countingWriteCache counts Puts.
+type countingWriteCache struct {
+	autocert.Cache
+	mu sync.Mutex
+	n  int
+}
+
+func (c *countingWriteCache) Put(ctx context.Context, key string, data []byte) error {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return c.Cache.Put(ctx, key, data)
+}
+
+func (c *countingWriteCache) puts() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+// ---- R4: a wildcard takeover propagates on the poll -------------------------
+
+func TestCertMirrorWakesTheWildcardManagerOnChangedWildcardMaterial(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, "app.bab.oncarlos.com", hostCertPEM(t, "app.bab.oncarlos.com", time.Now().Add(80*24*time.Hour)))
+	local := autocert.DirCache(t.TempDir())
+	m := newCertMirror(s, local)
+	var wakes int
+	m.wake = func() { wakes++ }
+
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if wakes != 0 {
+		t.Fatalf("a per-host cert is not wildcard material: %d wake(s)", wakes)
+	}
+
+	putBucket(t, s, "wildcard-bab.oncarlos.com.pem", hostCertPEM(t, "*.bab.oncarlos.com", time.Now().Add(80*24*time.Hour)))
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if wakes != 1 {
+		t.Fatalf("a new wildcard must wake the manager: %d wake(s)", wakes)
+	}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if wakes != 1 {
+		t.Fatalf("an unchanged poll must not wake the manager: %d wake(s)", wakes)
+	}
+	putBucket(t, s, "wildcard-bab.oncarlos.com.pem", hostCertPEM(t, "*.bab.oncarlos.com", time.Now().Add(85*24*time.Hour)))
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if wakes != 2 {
+		t.Fatalf("a renewed wildcard must wake the manager: %d wake(s)", wakes)
+	}
+}
+
+// ---- R1: the serving chain --------------------------------------------------
+
+const mirrorHost = "app.bab.oncarlos.com"
+
+// gatedChain builds what RunWithActivatorReady builds for a NON-ISSUER: a
+// gated autocert manager with m in front of it and autocert's own cache
+// (counted, so "did autocert serve this?" is observable) behind it.
+//
+// The mirror is passed in rather than built here so that a test can give it
+// NO local cache: the mirror layer and the last-resort local-cache layer both
+// serve the same bytes, and a test that means to pin one must not be able to
+// pass on the other.
+func gatedChain(t *testing.T, m *certMirror, local autocert.Cache, hosts ...string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), *countingCache) {
+	t.Helper()
+	e := testIssuerEdge(hosts...)
+	e.issuer = func() (context.Context, bool) { return nil, false } // never the issuer
+	counting := &countingCache{Cache: local, gets: map[string]int{}}
+	mgr := offlineManager(t, counting, e.issuerHostPolicy())
+	return m.wrapGetCertificate(mgr.GetCertificate), counting
+}
+
+// The whole point of Task 5: a gated box serves the issuer's cert, and does
+// so BEFORE autocert — which would refuse the name outright.
+func TestMirrorServesTheGatedNonIssuersHandshake(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour)))
+	// No local cache on the mirror: only the mirror layer itself can answer.
+	m := newCertMirror(s, nil)
+	get, counting := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := get(ecdsaHello(mirrorHost))
+	if err != nil {
+		t.Fatalf("a non-issuer must serve the mirrored cert: %v", err)
+	}
+	if got.Leaf == nil || got.Leaf.VerifyHostname(mirrorHost) != nil {
+		t.Fatalf("served cert does not cover %s", mirrorHost)
+	}
+	if n := counting.count(mirrorHost); n != 0 {
+		t.Fatalf("autocert was consulted %d time(s) — a valid mirror cert must short-circuit before it", n)
+	}
+}
+
+// Each layer's miss falls through cleanly. With no gate (a single-box
+// deployment) and an empty mirror, autocert serves from its own cache exactly
+// as it does today.
+func TestMirrorFallsThroughToAutocert(t *testing.T) {
+	local := autocert.DirCache(t.TempDir())
+	if err := local.Put(context.Background(), mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	e := testIssuerEdge(mirrorHost) // ungated
+	m := newCertMirror(release.NewDirStore(t.TempDir()), local)
+	get := m.wrapGetCertificate(offlineManager(t, local, e.issuerHostPolicy()).GetCertificate)
+	if _, err := get(ecdsaHello(mirrorHost)); err != nil {
+		t.Fatalf("an empty mirror must fall through to autocert: %v", err)
+	}
+}
+
+// Last resort: gated autocert AND an empty mirror (a bucket outage across a
+// restart), but the cert is on this box's disk from before. autocert refuses
+// it — HostPolicy runs before its cache lookup — so the chain reads the
+// DirCache directly rather than dropping the handshake.
+func TestMirrorLastResortServesTheLocalCacheEvenWhenGated(t *testing.T) {
+	local := autocert.DirCache(t.TempDir())
+	if err := local.Put(context.Background(), mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	m := newCertMirror(release.NewDirStore(t.TempDir()), local)
+	get, _ := gatedChain(t, m, local, mirrorHost)
+	got, err := get(ecdsaHello(mirrorHost))
+	if err != nil {
+		t.Fatalf("the local cache is the last resort, and it has the cert: %v", err)
+	}
+	if got.Leaf.VerifyHostname(mirrorHost) != nil {
+		t.Fatal("served cert does not cover the host")
+	}
+}
+
+// Nothing anywhere: the error the caller sees is autocert's own, so the
+// journal still says WHY (not-issuer, or unknown host) rather than blaming
+// the mirror.
+func TestMirrorChainKeepsAutocertsError(t *testing.T) {
+	get, _ := gatedChain(t, newCertMirror(release.NewDirStore(t.TempDir()), nil), autocert.DirCache(t.TempDir()), mirrorHost)
+	_, err := get(ecdsaHello(mirrorHost))
+	if !errors.Is(err, errNotIssuer) {
+		t.Fatalf("chain error = %v, want errNotIssuer", err)
+	}
+}
+
+// A mirrored entry that is expired, or does not cover the name asked for, is
+// not served: the chain falls through instead. Serving a dead cert is worse
+// than serving none — the handshake fails either way, but a fall-through can
+// still find a good one.
+func TestMirrorRefusesUnusableEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+		pem  []byte
+	}{
+		{"expired", mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(-time.Hour))},
+		{"wrong host", mirrorHost, hostCertPEM(t, "other.bab.oncarlos.com", time.Now().Add(80*24*time.Hour))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := release.NewDirStore(t.TempDir())
+			putBucket(t, s, tc.key, tc.pem)
+			m := newCertMirror(s, nil)
+			get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+			if err := m.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := get(ecdsaHello(mirrorHost)); !errors.Is(err, errNotIssuer) {
+				t.Fatalf("an unusable mirrored entry must fall through, got %v", err)
+			}
+		})
+	}
+}
+
+// autocert keys legacy clients' certs under "<host>+rsa", so the mirror must
+// look under the SAME name for the SAME client — with both entries present,
+// the choice is the one autocert would have made.
+func TestMirrorPicksTheEntryAutocertWouldHave(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ecdsaPEM := hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour))
+	rsaPEM := hostCertPEM(t, mirrorHost, time.Now().Add(70*24*time.Hour))
+	putBucket(t, s, mirrorHost, ecdsaPEM)
+	putBucket(t, s, mirrorHost+"+rsa", rsaPEM)
+	m := newCertMirror(s, nil)
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rsaOnly := &tls.ClientHelloInfo{
+		ServerName:       mirrorHost,
+		SignatureSchemes: []tls.SignatureScheme{tls.PKCS1WithSHA256},
+		CipherSuites:     []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+	}
+	for _, tc := range []struct {
+		name  string
+		hello *tls.ClientHelloInfo
+		want  []byte
+	}{
+		{"ecdsa client", ecdsaHello(mirrorHost), ecdsaPEM},
+		{"rsa-only client", rsaOnly, rsaPEM},
+	} {
+		got, err := get(tc.hello)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		want, err := parseCertEntry(tc.want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Certificate[0], want.Certificate[0]) {
+			t.Fatalf("%s was served the other entry", tc.name)
+		}
+	}
+}
+
+// ---- tls-alpn-01: the challenge autocert PREFERS ----------------------------
+
+func alpnHello(host string) *tls.ClientHelloInfo {
+	h := ecdsaHello(host)
+	h.SupportedProtos = []string{acme.ALPNProto}
+	return h
+}
+
+// autocert tries tls-alpn-01 first and only falls back to http-01 after a
+// whole failed order, so an N-edge deployment would burn a failed validation
+// on (N-1)/N of its orders if only the issuer could answer these.
+func TestMirrorAnswersAnotherEdgesALPNValidation(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost+"+token", hostCertPEM(t, mirrorHost, time.Now().Add(24*time.Hour)))
+	m := newCertMirror(s, nil)
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	m.allowed = func(h string) bool { return h == mirrorHost }
+	// Deliberately NOT refreshed: a validation is live, and the poll is 30s.
+	if _, err := get(alpnHello(mirrorHost)); err != nil {
+		t.Fatalf("a non-issuer must answer another edge's tls-alpn-01 validation: %v", err)
+	}
+}
+
+// The SNI here is attacker-chosen, so the live lookup is bounded to hosts
+// this box actually serves.
+func TestMirrorALPNReadThroughOnlyForServedHosts(t *testing.T) {
+	s := &bucketGetCounter{Store: release.NewDirStore(t.TempDir())}
+	m := newCertMirror(s, nil)
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	m.allowed = func(string) bool { return false }
+	if _, err := get(alpnHello("stranger.example")); err == nil {
+		t.Fatal("there is no token cert for a host this box does not serve")
+	}
+	if n := s.gets(); n != 0 {
+		t.Fatalf("bucket gets = %d, want 0 for an unserved host", n)
+	}
+}
+
+// A token cert is NOT a certificate for the host: it is self-signed and only
+// meaningful to a validating CA. It must never leak into an ordinary
+// handshake.
+func TestMirrorNeverServesATokenCertToAnOrdinaryHello(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost+"+token", hostCertPEM(t, mirrorHost, time.Now().Add(24*time.Hour)))
+	m := newCertMirror(s, nil)
+	get, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	m.allowed = func(string) bool { return true }
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := get(ecdsaHello(mirrorHost)); !errors.Is(err, errNotIssuer) {
+		t.Fatalf("an ordinary hello must not be served the tls-alpn-01 token cert: %v", err)
+	}
+}
+
+// The wildcard stays in front of everything: a covered name never reaches the
+// mirror at all (this is the composition RunWithActivatorReady builds).
+func TestWildcardWinsAheadOfTheMirror(t *testing.T) {
+	const parent = "bab.oncarlos.com"
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour)))
+	m := newCertMirror(s, nil)
+	inner, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), mirrorHost)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	w := newWildcardManager([]string{parent}, "", func() []string { return nil }, nil, "", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	wildcard, _ := selfSignedWildcard(t, parent, time.Now().Add(80*24*time.Hour))
+	w.refresh()
+	w.mu.Lock()
+	w.certs[parent] = wildcard
+	w.mu.Unlock()
+
+	got, err := wrapGetCertificate(w, inner)(ecdsaHello(mirrorHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != wildcard {
+		t.Fatal("a wildcard-covered name must be served the wildcard, not the mirror's per-host cert")
+	}
+}
+
+// ---- R2: challenges, in front of autocert's own handler ---------------------
+
+const mirrorTestToken = "0123456789abcdefghij0123456789abcdefghijkl"
+
+func challengeRequest(t *testing.T, h http.Handler, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest("GET", "http://"+mirrorHost+"/.well-known/acme-challenge/"+token, nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// gatedHTTPHandler is the :80 chain of a non-issuer: the mirror's handler in
+// front of autocert's, which 403s every challenge on this box.
+func gatedHTTPHandler(t *testing.T, m *certMirror) http.Handler {
+	t.Helper()
+	e := testIssuerEdge(mirrorHost)
+	e.issuer = func() (context.Context, bool) { return nil, false }
+	mgr := offlineManager(t, autocert.DirCache(t.TempDir()), e.issuerHostPolicy())
+	fallback := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Fallback", "yes")
+		w.WriteHeader(http.StatusTeapot)
+	})
+	return m.challengeHandler(mgr.HTTPHandler(fallback))
+}
+
+// autocert's HTTPHandler runs its HostPolicy — the issuance gate — before it
+// ever looks a token up, so a non-issuer 403s a challenge it is holding the
+// answer to. The mirror answers first.
+func TestChallengeHandlerAnswersInFrontOfAutocert(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorTestToken+"+http-01", []byte("keyauth"))
+	m := newCertMirror(s, nil)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := challengeRequest(t, gatedHTTPHandler(t, m), mirrorTestToken)
+	if got.Code != 200 || got.Body.String() != "keyauth" {
+		t.Fatalf("challenge = %d %q, want 200 \"keyauth\"", got.Code, got.Body.String())
+	}
+}
+
+// Everything that is not a challenge path is somebody else's request.
+func TestChallengeHandlerDelegatesEverythingElse(t *testing.T) {
+	m := newCertMirror(release.NewDirStore(t.TempDir()), nil)
+	r := httptest.NewRequest("GET", "http://"+mirrorHost+"/whatever", nil)
+	w := httptest.NewRecorder()
+	gatedHTTPHandler(t, m).ServeHTTP(w, r)
+	if w.Header().Get("X-Fallback") != "yes" {
+		t.Fatalf("non-challenge request = %d, want the fallback handler", w.Code)
+	}
+}
+
+// A live validation is faster than a 30s poll: the token was written to the
+// bucket a second ago and Accept() has already been sent. A miss reads
+// through — once, then from a short-lived cache.
+func TestChallengeReadsThroughForLiveTokens(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorTestToken+"+http-01", []byte("keyauth"))
+	counting := &bucketGetCounter{Store: s}
+	m := newCertMirror(counting, nil) // deliberately never refreshed
+	h := gatedHTTPHandler(t, m)
+	for range 3 {
+		got := challengeRequest(t, h, mirrorTestToken)
+		if got.Code != 200 || got.Body.String() != "keyauth" {
+			t.Fatalf("read-through challenge = %d %q", got.Code, got.Body.String())
+		}
+	}
+	if n := counting.gets(); n != 1 {
+		t.Fatalf("bucket gets = %d, want 1 — a live token is cached briefly after the first read", n)
+	}
+}
+
+// A miss is negative-cached: a scanner walking /.well-known/acme-challenge/
+// must not turn into one bucket GET per request.
+func TestChallengeReadThroughNegativeCachesMisses(t *testing.T) {
+	counting := &bucketGetCounter{Store: release.NewDirStore(t.TempDir())}
+	m := newCertMirror(counting, nil)
+	h := gatedHTTPHandler(t, m)
+	for range 5 {
+		if got := challengeRequest(t, h, mirrorTestToken); got.Code == 200 {
+			t.Fatal("there is no such token; the handler must not answer 200")
+		}
+	}
+	if n := counting.gets(); n != 1 {
+		t.Fatalf("bucket gets = %d, want 1 — misses are negative-cached", n)
+	}
+}
+
+// Only names shaped like an ACME token are ever fetched: the read-through is
+// a bucket read driven by an unauthenticated URL path.
+func TestChallengeReadThroughRefusesNonTokenPaths(t *testing.T) {
+	counting := &bucketGetCounter{Store: release.NewDirStore(t.TempDir())}
+	m := newCertMirror(counting, nil)
+	h := gatedHTTPHandler(t, m)
+	for _, token := range []string{"short", "../../control/serial", "wildcard-account.key", strings.Repeat("a", 300)} {
+		if got := challengeRequest(t, h, token); got.Code == 200 {
+			t.Fatalf("%q answered 200", token)
+		}
+	}
+	if n := counting.gets(); n != 0 {
+		t.Fatalf("bucket gets = %d, want 0 — a name that cannot be an ACME token is never fetched", n)
+	}
+}
+
+// Distinct token names defeat the negative cache, so the read-through carries
+// its own budget: a flood degrades to "no read-through", never to a bucket
+// GET per request.
+func TestChallengeReadThroughIsRateLimited(t *testing.T) {
+	counting := &bucketGetCounter{Store: release.NewDirStore(t.TempDir())}
+	m := newCertMirror(counting, nil)
+	h := gatedHTTPHandler(t, m)
+	for i := range 200 {
+		challengeRequest(t, h, fmt.Sprintf("%s%03d", strings.Repeat("z", 39), i))
+	}
+	if n := counting.gets(); n > readThroughBurst {
+		t.Fatalf("bucket gets = %d under a flood, want <= %d", n, readThroughBurst)
+	}
+	if counting.gets() == 0 {
+		t.Fatal("test bug: the read-through never ran at all")
+	}
+}
+
+// bucketGetCounter counts Gets.
+type bucketGetCounter struct {
+	release.Store
+	mu sync.Mutex
+	n  int
+}
+
+func (c *bucketGetCounter) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return c.Store.Get(ctx, key)
+}
+
+func (c *bucketGetCounter) gets() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+// slowGetStore blocks every Get until release is closed.
+type slowGetStore struct {
+	release.Store
+	release chan struct{}
+	mu      sync.Mutex
+	n       int
+}
+
+func (s *slowGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.mu.Lock()
+	s.n++
+	s.mu.Unlock()
+	<-s.release
+	return s.Store.Get(ctx, key)
+}
+
+func (s *slowGetStore) gets() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n
+}
+
+// A CA opens several connections for one validation. They share one bucket
+// read: the slow one is in flight, the rest wait on it.
+func TestChallengeReadThroughIsSingleFlighted(t *testing.T) {
+	inner := release.NewDirStore(t.TempDir())
+	putBucket(t, inner, mirrorTestToken+"+http-01", []byte("keyauth"))
+	s := &slowGetStore{Store: inner, release: make(chan struct{})}
+	m := newCertMirror(s, nil)
+	h := gatedHTTPHandler(t, m)
+
+	var wg sync.WaitGroup
+	got := make([]int, 6)
+	for i := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i] = challengeRequest(t, h, mirrorTestToken).Code
+		}()
+	}
+	// Let the waiters pile up behind the leader, then let it through.
+	time.Sleep(50 * time.Millisecond)
+	close(s.release)
+	wg.Wait()
+
+	for i, code := range got {
+		if code != 200 {
+			t.Fatalf("request %d = %d, want 200", i, code)
+		}
+	}
+	if n := s.gets(); n != 1 {
+		t.Fatalf("bucket gets = %d, want 1 — concurrent lookups share one read", n)
+	}
+}
+
+// The loop is the whole delivery mechanism: it must pick material up without
+// anybody asking, keep going after a failure, and stop when told.
+func TestCertMirrorLoopPollsAndStops(t *testing.T) {
+	prev := certMirrorInterval
+	certMirrorInterval = 5 * time.Millisecond
+	t.Cleanup(func() { certMirrorInterval = prev })
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	s := &listFailingStore{Store: release.NewDirStore(t.TempDir())}
+	s.setFail(true) // the loop starts against a broken bucket
+	m := newCertMirror(s, nil)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		m.run(stop)
+		close(done)
+	}()
+
+	putBucket(t, s.Store, "example.com", []byte("PEM"))
+	s.setFail(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, ok := m.Cert("example.com"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the loop never picked the cert up")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the loop did not stop")
+	}
+}
+
+// autocert arms its renewal timers LAZILY, from GetCertificate: m.cert()
+// loads the cache and calls startRenew (autocert.go:464), and nothing else
+// ever does. A mirror that short-circuited every hello would therefore
+// silently stop an ISSUER from renewing anything it had not ordered in this
+// process — the certs would simply expire in 90 days.
+//
+// So the short-circuit is for the GATED case only, which is the case it
+// exists for: an ungated box's autocert can serve everything the mirror holds
+// anyway, because syncLocal has already put it in its cache.
+func TestMirrorLetsAnIssuersAutocertSeeTheHello(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour)))
+
+	local := autocert.DirCache(t.TempDir())
+	counting := &countingCache{Cache: local, gets: map[string]int{}}
+	m := newCertMirror(s, local)
+	m.gated = func() bool { return false } // this box IS the issuer
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e := testIssuerEdge(mirrorHost) // ungated host policy
+	get := m.wrapGetCertificate(offlineManager(t, counting, e.issuerHostPolicy()).GetCertificate)
+	if _, err := get(ecdsaHello(mirrorHost)); err != nil {
+		t.Fatalf("the issuer must serve the mirrored cert (through autocert): %v", err)
+	}
+	if n := counting.count(mirrorHost); n == 0 {
+		t.Fatal("autocert never saw the hello — its renewal timer for this host is never armed")
+	}
+}
+
+// The mirror is still there behind autocert on an ungated box: a name
+// autocert cannot serve (and, being offline, cannot order) is rescued.
+func TestMirrorStillRescuesAnUngatedBox(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour)))
+	m := newCertMirror(s, nil)
+	m.gated = func() bool { return false }
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e := testIssuerEdge(mirrorHost)
+	get := m.wrapGetCertificate(offlineManager(t, autocert.DirCache(t.TempDir()), e.issuerHostPolicy()).GetCertificate)
+	if _, err := get(ecdsaHello(mirrorHost)); err != nil {
+		t.Fatalf("an ungated box whose order fails must still fall back to the mirror: %v", err)
+	}
+}
+
+// A mirror with no gate wired (every test, and any future caller that
+// forgets) behaves as though this box were gated: it serves, which is always
+// safe, rather than assuming an issuance authority it was never given.
+func TestMirrorWithNoGateDefaultsToServingFirst(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	putBucket(t, s, mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour)))
+	m := newCertMirror(s, nil) // no gate
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	local := autocert.DirCache(t.TempDir())
+	if err := local.Put(context.Background(), mirrorHost, hostCertPEM(t, mirrorHost, time.Now().Add(80*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingCache{Cache: local, gets: map[string]int{}}
+	e := testIssuerEdge(mirrorHost) // ungated host policy: autocert WOULD serve
+	get := m.wrapGetCertificate(offlineManager(t, counting, e.issuerHostPolicy()).GetCertificate)
+	if _, err := get(ecdsaHello(mirrorHost)); err != nil {
+		t.Fatal(err)
+	}
+	if n := counting.count(mirrorHost); n != 0 {
+		t.Fatalf("autocert was consulted %d time(s) — with no gate the mirror answers first", n)
 	}
 }

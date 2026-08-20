@@ -1788,6 +1788,11 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err != nil {
 		log.Fatalf("edge: %v", err)
 	}
+	// The RAW local cache, kept before the publishing wrapper goes on. The
+	// mirror writes INWARDS through this handle and reads it as its last
+	// serving resort; going through the wrapper instead would have the issuer
+	// re-publishing its own material to the bucket on every poll.
+	localCerts := certCache
 	// Publish every issuance artifact to the control bucket, and gate
 	// issuance on being the box that may write there (certsync.go): per-host
 	// certs, the ACME account keys, HTTP-01 tokens, and — through the same
@@ -1795,6 +1800,23 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// decision: a box with no store to publish to also has no mirror to
 	// serve from, so it stays ungated and keeps issuing for itself.
 	certCache = e.armCertIssuance(certCache)
+
+	// The other side of that decision (certsync.go): the mirror of
+	// control/certs/, which is what makes the gate safe to shut. nil when
+	// there is no deployment store — armCertIssuance has then cleared the
+	// gate too, and this box issues and serves entirely for itself.
+	mirror := e.newCertMirror(localCerts)
+	if mirror != nil {
+		// One synchronous pass before anything listens: a box that has just
+		// booted must not spend its first 30 seconds handshaking with nothing,
+		// and the wildcard manager's first pass (below) reads what this lands
+		// in the local cache.
+		ctx, cancel := context.WithTimeout(context.Background(), certMirrorBootTimeout)
+		if err := mirror.Refresh(ctx); err != nil {
+			log.Printf("edge: first cert mirror refresh failed: %v — serving from this box's own cache until a later poll lands", err)
+		}
+		cancel()
+	}
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
@@ -1805,28 +1827,54 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		HostPolicy: e.issuerHostPolicy(),
 	}
 	tlsCfg := m.TLSConfig()
+	// The handshake chain, built inside out: autocert, then the mirror (which
+	// also carries the direct local-cache last resort behind it), then the
+	// wildcard. See certMirror.wrapGetCertificate for why the mirror sits in
+	// FRONT of autocert rather than behind it.
+	getCert := tlsCfg.GetCertificate
+	if mirror != nil {
+		getCert = mirror.wrapGetCertificate(getCert)
+	}
 	// Wildcard certs (wildcard.go, ACME DNS-01): covered names — one label
 	// under a per-account or configured parent — are served the wildcard;
 	// everything else (custom domains, canary hosts, parents not yet
 	// obtained) stays on autocert's per-host HTTP-01 above. nil = not
 	// configured = exactly the pre-wildcard edge.
 	if w := newWildcardFromEnv(e, certCache); w != nil {
-		tlsCfg.GetCertificate = wrapGetCertificate(w, tlsCfg.GetCertificate)
+		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
+		if mirror != nil {
+			// A wildcard the ISSUER minted reaches this box's handshakes on the
+			// next poll rather than on this manager's 12h tick.
+			mirror.wake = w.refresh
+		}
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
 			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
+	}
+	tlsCfg.GetCertificate = getCert
+	if mirror != nil {
+		// Started last: every field the loop reads (wake above) is in place.
+		go mirror.run(make(chan struct{})) // process-lifetime; never stopped
 	}
 
 	// The non-ACME :80 handler. See httpFallbackHandler's doc comment for the
 	// Allowed-vs-lookupUpstream split.
 	httpFallback := e.httpFallbackHandler()
 
+	// :80's ACME path, outermost first: the mirror answers any edge's HTTP-01
+	// challenge, autocert answers its own live orders, and everything else
+	// falls through to the redirect handler.
+	acmeAndFallback := m.HTTPHandler(httpFallback)
+	if mirror != nil {
+		acmeAndFallback = mirror.challengeHandler(acmeAndFallback)
+	}
+
 	// ReadHeaderTimeout guards the public front door against Slowloris-style
 	// slow-header connection exhaustion. No ReadTimeout/WriteTimeout — those
 	// would break long-lived proxied WebSockets.
-	httpSrv := &http.Server{Addr: *httpAddr, Handler: m.HTTPHandler(httpFallback), ReadHeaderTimeout: 10 * time.Second}
+	httpSrv := &http.Server{Addr: *httpAddr, Handler: acmeAndFallback, ReadHeaderTimeout: 10 * time.Second}
 	httpsSrv := &http.Server{Addr: *httpsAddr, Handler: e, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
 
 	// :80 serves the ACME HTTP-01 challenge and redirects everything else.
