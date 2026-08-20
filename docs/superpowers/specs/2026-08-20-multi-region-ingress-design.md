@@ -107,12 +107,13 @@ per-host ACME HTTP-01, DNS-01 wildcards, the delegation zone
 One ACME account, one order stream — the shared-account blast-radius
 rulings hold by construction.
 
-**Distribution.** Minted and renewed certs publish to
-`control/certs/<host>.json` — chain, private key, `expires_at` — and the
-write bumps `control/serial`. Every edge mirrors the prefix on the
-existing 2s serial cadence; `GetCertificate` serves from the local
-mirror. Renewals run ~30 days early, so distribution latency is never on
-a deadline.
+**Distribution.** Minted and renewed certs publish under
+`control/certs/` (autocert cache-key naming: per-host PEM, the account
+key, and HTTP-01 tokens). Cert writes do NOT bump `control/serial` —
+the serial stays console-written per the writer map; edges refresh a
+local certs mirror on their own 30-second list-poll, and
+`GetCertificate` serves from that mirror. Renewals run ~30 days early,
+so a 30s propagation cadence is never on a deadline.
 
 **Keys in the bucket — the trust statement.** Any box with deployment-
 bucket read already serves this deployment's traffic and reads its
