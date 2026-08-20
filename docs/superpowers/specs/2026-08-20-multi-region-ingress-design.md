@@ -73,7 +73,7 @@ in the plan's rollout notes, not code.
 | `status/**` | lease-elected publisher | unchanged; verify the lease is deployment-scoped (it is bucket-scoped, which is the same thing). **Audited**: `internal/lease`'s `status-lease` election confirmed deployment-scoped (bucket-writer audit §1) |
 | `releases/**` retention prune | every box | moves behind the **housekeeper lease** — five concurrent pruners racing a promote is a bug class we refuse to have. **Implemented, dormant** (`45a2ea6`..`aadd18e`) |
 | usage metering day objects | the (single) edge | **audit**: if day-object keys are not box-scoped, they become `…/<box>/…` in the same shape as snapshots. **Confirmed already box-scoped** (`usage/edge/<box>/days/`, bucket-writer audit) |
-| `control/certs/**`, `control/acme-challenges/**` (new) | housekeeper | Part 2 — **implemented, dormant** (`7eff14b`..`f7e67fe`) |
+| `control/certs/**` (new; carries HTTP-01 tokens as `<token>+http-01` and tls-alpn-01 token certs as `<host>+token` — no separate acme-challenges prefix) | housekeeper | Part 2 — **implemented, dormant** (`7eff14b`..`f7e67fe`) |
 | `control/edges/<box>.json` (new) | each box, own key only | Part 3 |
 | `control/edge-mesh-key` (new) | housekeeper mints if absent (create-only CAS) | Part 3 |
 
@@ -158,11 +158,15 @@ certs never replicate to data buckets.
 **HTTP-01 under latency DNS** — the one new mechanism. LE's validators
 hit whichever edge is nearest to them, not the issuer. Before answering
 an order, the issuer writes each active token to
-`control/acme-challenges/<token>`; EVERY edge serves
-`/.well-known/acme-challenge/*` from its mirror of that prefix. Tokens
-are deleted after validation and carry a TTL stamp so a crashed order
-never leaves permanent litter. The issuer remains the only box that
-talks to the CA.
+`control/certs/<token>+http-01` (the autocert cache-key naming — no
+separate acme-challenges prefix); EVERY edge serves
+`/.well-known/acme-challenge/*` from its mirror of that key space. Tokens
+are deleted from the bucket by the issuer after validation. There is no
+TTL stamp on them: a crashed order can leave a spent token behind, but
+the litter is bounded — one small object per abandoned order, under a
+prefix already listed and read on every mirror poll — and is left for a
+later sweep rather than solved here; tracked as issue #243 (filed). The
+issuer remains the only box that talks to the CA.
 
 **Issuer death**: the lease expires and the next box's housekeeper takes
 over with identical machinery. Distributed certs keep every edge serving

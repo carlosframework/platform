@@ -25,7 +25,8 @@ edge), existing fake-store test harness.
   Key shapes verbatim from it: `control/registry-snapshot/<box>.db`,
   `control/registry-snapshot/<box>.json`,
   `control/registry-snapshots/<box>/<stamp>.db`, `control/certs/**`,
-  `control/housekeeper.json`.
+  `control/housekeeper-lease/lock.json` (Task 3's RULED replacement for the
+  original `control/housekeeper.json` sketch — see Task 3).
 - **Wire-shape changes are additive.** Old fixed snapshot keys are NOT
   deleted by this plan; deletion happens after both deployments roll
   (recorded in the rollout notes, not code).
@@ -603,7 +604,10 @@ checklist for the rollout that follows.
      --prefix control/registry-snapshots/ --delimiter / \
      --query 'Contents[].Key' --output text | tr '\t' '\n' | \
      while read -r key; do
-       [ -n "$key" ] && aws --profile keymail s3 rm "s3://$BUCKET/$key"
+       # "None" is what the AWS CLI's --output text prints for an empty
+       # Contents[].Key result (not an empty string) — without this guard
+       # an already-empty prefix runs `aws s3 rm s3://$BUCKET/None`.
+       [ -n "$key" ] && [ "$key" != "None" ] && aws --profile keymail s3 rm "s3://$BUCKET/$key"
      done
    aws --profile keymail s3 rm "s3://$BUCKET/control/registry-snapshot.db"
    aws --profile keymail s3 rm "s3://$BUCKET/control/registry-snapshot.json"
@@ -620,19 +624,28 @@ checklist for the rollout that follows.
      --prefix control/registry-snapshots/ --delimiter / \
      --query 'Contents[].Key' --output text | tr '\t' '\n' | \
      while read -r key; do
-       [ -n "$key" ] && aws --profile titogo s3 rm "s3://$BUCKET/$key"
+       # Same "None" guard as the flagship loop above — the AWS CLI prints
+       # the literal string "None" for an empty Contents[].Key, not "".
+       [ -n "$key" ] && [ "$key" != "None" ] && aws --profile titogo s3 rm "s3://$BUCKET/$key"
      done
    aws --profile titogo s3 rm "s3://$BUCKET/control/registry-snapshot.db"
    aws --profile titogo s3 rm "s3://$BUCKET/control/registry-snapshot.json"
    ```
 
-2. **teamtito runbook PR is owed at that same moment** (Task 1 ledger).
-   `teamtito/carlos-infrastructure/RUNBOOK-edge-failover.md` parses the
-   snapshot keys and must land the key-shape update in the same window as
-   the deletion above, not before (old runbook still needs to name the old
-   keys until the deletion happens) and not long after (a runbook naming
-   dead keys is a live footgun during a restore). Two content requirements
-   beyond the key rename, both from the ledger:
+2. **teamtito runbook flips to the new key shapes when TITO rolls this
+   build — not when both deployments have** (spec :91-93 is the ruling;
+   this note previously said "same window as the deletion", which
+   contradicted it and is corrected here). New keys and the runbook update
+   land in the same PR per the spec: the moment tito's deployment runs a
+   binary containing Task 1, its boxes stop writing the old fixed keys —
+   an operator following a runbook that still names the old keys during a
+   restore in that window would restore a stale (frozen, no-longer-updated)
+   snapshot instead of the live per-box one. The runbook must therefore
+   name the new keys as of tito's own rollout, independent of flagship's.
+   Only the old-key DELETION (note 1 above) waits for BOTH deployments —
+   deleting is destructive and irreversible, flipping a runbook's key names
+   is not. Two content requirements beyond the key rename, both from the
+   ledger:
    - **Step 0 ordering rule**: restore-before-agent-start /
      machine-id-reuse — a rebuilt standby must be restored from the dead
      box's snapshot BEFORE the agent starts and mints a fresh machine id,
@@ -678,7 +691,13 @@ checklist for the rollout that follows.
    invariant. No code fix landed this round (Task 4 fix-round-1 residual,
    tagged T8); the rollout mitigation is operational: audit every box's env
    before arming a second housekeeper-eligible box, and exclude (or hand a
-   pubkey to) any bucket-backed box that lacks one.
+   pubkey to) any bucket-backed box that lacks one. Related: a standalone
+   `carlos edge` (run outside the agent — `IssuerGate` is nil, which
+   `issuerGate()` reads as "ungated") on a bucket-backed box is ALSO
+   ungated and ALSO publishes to `control/certs/**` unconditionally, the
+   same orphaned-second-issuer failure mode by a different door — don't run
+   a bare `carlos edge` against a deployment bucket on a multi-edge
+   deployment; ruling tracked in issue #244.
 
 6. **Check `carlos-agent`'s systemd `TimeoutStopSec` covers the shutdown
    chain (pinfra).** Housekeeper stand-down now runs AFTER `svc.Shutdown`
