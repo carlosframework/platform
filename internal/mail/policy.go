@@ -24,6 +24,19 @@ const UserPath = "/carlos-mail/"
 // UserName is the principal that owns an app's DELIVERED credentials.
 func UserName(acct, app string) string { return "carlos-mail-" + acct + "-" + app }
 
+// TenantName is the SES tenant CARLOS creates for a CARLOS account.
+//
+// It is prefixed, never the bare sqid, because the SES tenant namespace is
+// shared with whatever else lives in the same AWS account — the live estate
+// this package ships into already holds keymail's `dermdaly`, `paul` and
+// `till` tenants, and a CARLOS account sqid (`^[a-z]{3,16}$`, all lowercase
+// letters) can collide with one of those outright, or simply land among
+// them as if it belonged to that other product. The prefix must not change
+// once any tenant exists: renaming an SES tenant means destroying it and
+// recreating it, along with every resource association it carries, not
+// editing a name in place.
+func TenantName(acct string) string { return "carlos-" + acct }
+
 // StandaloneUserName is the principal for one displayed credential.
 //
 // It is a SEPARATE user, and that is forced by IAM's ceiling of two access

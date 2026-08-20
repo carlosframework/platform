@@ -280,8 +280,30 @@ func TestEnsureDomainRefusesInvalidAccount(t *testing.T) {
 	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(), "../evil", "seapointish", "seapointish.bag.oncarlos.com", now); err == nil {
 		t.Fatal("EnsureDomain accepted an invalid account")
 	}
-	if p.Tenants["../evil"] {
+	if p.Tenants["../evil"] || p.Tenants[TenantName("../evil")] {
 		t.Fatal("an invalid account reached EnsureTenant before validation")
+	}
+}
+
+// EnsureDomain must create the tenant under its PREFIXED name, never the
+// bare account sqid — the SES tenant namespace is shared with other
+// products in the same AWS account (TenantName's doc comment in policy.go
+// has the live collision this guards against), so a bare sqid landing in
+// p.Tenants would be the exact defect this closes.
+func TestEnsureDomainCreatesPrefixedTenant(t *testing.T) {
+	ctx := context.Background()
+	s, p, w := release.NewDirStore(t.TempDir()), NewMemProvisioner("1"), dnsrec.NewMemWriter()
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("EnsureDomain: %v", err)
+	}
+	if !p.Tenants["carlos-bag"] {
+		t.Fatal("EnsureDomain did not create the prefixed tenant carlos-bag")
+	}
+	if p.Tenants["bag"] {
+		t.Fatal("EnsureDomain created a bare-sqid tenant — this collides with another product's namespace")
 	}
 }
 

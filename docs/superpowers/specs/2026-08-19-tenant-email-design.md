@@ -74,10 +74,25 @@ prevents either; the record shapes are account-agnostic.
 
 Three levels, three owners, three lifetimes.
 
-**SES tenant ↔ CARLOS account.** One tenant per account, named by sqid,
-created on first use. This is what makes one account's reputation stop at
-its own boundary and what makes a per-account pause meaningful to SES
-itself rather than only to us.
+**SES tenant ↔ CARLOS account.** One tenant per account, named
+`carlos-<sqid>` (`TenantName`, `internal/mail/policy.go`), created on first
+use. This is what makes one account's reputation stop at its own boundary
+and what makes a per-account pause meaningful to SES itself rather than
+only to us.
+
+**CORRECTED 2026-08-20:** this section originally said the tenant is
+"named by sqid" — a bare account sqid, with no prefix. That is wrong: the
+live AWS account this estate deploys into (`271376211898`, eu-west-1)
+already carries SES tenants from keymail, a different product sharing the
+account — `dermdaly`, `paul`, `till` — and the SES tenant namespace has no
+per-product scoping of its own. A CARLOS account sqid (`^[a-z]{3,16}$`, all
+lowercase letters) can collide with one of those directly, and even absent
+a collision a bare sqid scatters CARLOS tenants through another product's
+namespace with nothing to tell them apart. The prefix closes both problems
+and, once any tenant exists, is permanent: SES has no rename, so correcting
+a live tenant's name means destroying it and recreating it along with every
+resource association it carries — which is why this had to be fixed before
+any tenant was ever created.
 
 The tenant layer is **additive and seam-shaped**, not load-bearing.
 

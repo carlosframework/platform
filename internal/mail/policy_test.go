@@ -178,6 +178,12 @@ func TestPolicyAcceptsLegitimateARN(t *testing.T) {
 	}
 }
 
+func TestTenantNameIsPrefixed(t *testing.T) {
+	if got, want := TenantName("bag"), "carlos-bag"; got != want {
+		t.Fatalf("TenantName = %q, want %q", got, want)
+	}
+}
+
 func TestUserNamesAreStableAndDistinct(t *testing.T) {
 	if got, want := UserName("bag", "seapointish"), "carlos-mail-bag-seapointish"; got != want {
 		t.Fatalf("UserName = %q, want %q", got, want)

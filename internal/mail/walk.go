@@ -176,8 +176,11 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 		// the claim.
 		return nil, nil, fmt.Errorf("mail: claim domain %s: %w", domain, err)
 	}
-	if err := p.EnsureTenant(ctx, acct); err != nil {
-		return nil, nil, fmt.Errorf("mail: ensure tenant %s: %w", acct, err)
+	// TenantName, not the bare acct: the SES tenant namespace is shared with
+	// other products in this AWS account (see its doc comment in policy.go).
+	tenant := TenantName(acct)
+	if err := p.EnsureTenant(ctx, tenant); err != nil {
+		return nil, nil, fmt.Errorf("mail: ensure tenant %s: %w", tenant, err)
 	}
 
 	rec, etag, err := GetDomain(ctx, s, acct, domain)
