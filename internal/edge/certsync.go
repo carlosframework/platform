@@ -34,6 +34,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/acme/autocert"
 
@@ -79,6 +80,41 @@ func (e *Edge) issuerGate() (context.Context, bool) {
 // with a different fix.
 var errNotIssuer = errors.New("acme: this box is not the deployment's certificate issuer")
 
+// armCertIssuance wires cert DISTRIBUTION and the issuance GATE together,
+// because they are one decision and not two: a box may only be told "you are
+// not the issuer" if some other box's certificates can reach it.
+//
+// WITH a deployment store: every issuance artifact publishes to
+// control/certs/ and the gate applies — one elected issuer mints, every
+// other edge serves the published copy.
+//
+// WITHOUT one there is nothing to publish to and, just as importantly,
+// nothing to mirror FROM. The gate is cleared and the box issues for itself
+// exactly as it always has. Three real box classes land here, and gating any
+// of them would leave it permanently certificate-less — no new orders AND no
+// serving out of its own on-disk cache, since autocert consults HostPolicy
+// before its cache lookup:
+//
+//   - fleet boxes (CARLOS_FLEET): the housekeeper never contends there, and
+//     the fleet store door's ACL denies control/certs/** by design, so no
+//     future mirror can rescue them either;
+//   - boxes with neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR;
+//   - boxes with a bucket but no CARLOS_RELEASE_PUBKEY, where
+//     enableStaticFromEnv leaves staticStore nil.
+//
+// Clearing the field (rather than only skipping the HostPolicy wrap) is what
+// keeps the wildcard manager symmetric too: newWildcardFromEnv reads the
+// same gate a few lines later.
+func (e *Edge) armCertIssuance(inner autocert.Cache) autocert.Cache {
+	if e.staticStore == nil {
+		e.issuer = nil
+		log.Printf("edge: cert publishing off (no deployment store configured) — this box issues and keeps its own certs, as before")
+		return inner
+	}
+	log.Printf("edge: publishing issued certs to %s* in the deployment bucket", certPrefix)
+	return &publishingCache{inner: inner, s: e.staticStore, issuer: e.issuerGate}
+}
+
 // issuerHostPolicy is the autocert HostPolicy: the registry check this edge
 // has always applied (Allowed), plus the issuance gate.
 //
@@ -91,6 +127,19 @@ var errNotIssuer = errors.New("acme: this box is not the deployment's certificat
 // be relaxed into "allow if we have it cached": autocert treats an EXPIRED
 // cached cert as a miss and would go straight to an order, so a policy that
 // says yes for a cached name is a policy that lets a non-issuer order.
+//
+// It does NOT stop renewals, and nothing here should be read as claiming it
+// does: autocert's renewal timers (renewal.go's domainRenewal.do) never
+// consult HostPolicy. A timer started while this box held the lease keeps
+// firing after a stand-down; each firing re-checks the cache first, and only
+// orders when the cache has nothing fresh. Two consequences, both landing on
+// Task 5: the mirror MUST write fresh certs into this box's LOCAL cache, so
+// that cache-first check short-circuits the timer before it orders; and
+// until it does, a stood-down box's timer fails HTTP-01 against our own
+// gated handler every ~30 minutes, burning the shared account's
+// failed-validation budget. (A tls-alpn-01 validation would even succeed —
+// the token-cert branch at autocert.go:288 precedes the policy check — and
+// then the gated publisher declines to publish the result.)
 //
 // The flag is not a fence. Under a hung lease renewal two boxes can
 // transiently both believe they hold — the housekeeper's own stand-down is
@@ -131,9 +180,30 @@ type publishingCache struct {
 	// It is the gate's boolean that is used and not its context: publishing
 	// is not an order, and cancelling a publish because the holding ended
 	// mid-write would strand a freshly minted cert on one box's disk with
-	// nothing scheduled to re-publish it. The caller's context (autocert's,
-	// already deadline-bounded) carries the write.
+	// nothing scheduled to re-publish it. The write runs on its own budget
+	// (publishCtx) instead.
 	issuer IssuerGate
+}
+
+// certPublishTimeout budgets ONE bucket publish or delete. It exists because
+// autocert calls this cache from under its own locks: deleteHTTPToken and
+// deleteCertToken call Cache.Delete while HOLDING m.challengeMu for write,
+// and both httpToken (the :80 challenge handler) and GetCertificate's
+// tls-alpn-01 branch read under that same mutex. An unbudgeted bucket call
+// there wedges challenge serving and ALPN handshakes on the issuer for as
+// long as the network takes. The Put path is no better off inheriting
+// autocert's own 5-10 minute order deadline.
+//
+// A var, not a const, so tests can shorten it.
+var certPublishTimeout = 10 * time.Second
+
+// publishCtx budgets one bucket call, detached from the caller's
+// cancellation. WithoutCancel is deliberate: an order that has already been
+// abandoned still has to clean up its challenge token, and a cancelled
+// context would skip exactly the delete that prevents litter every edge
+// would go on to mirror and serve.
+func publishCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), certPublishTimeout)
 }
 
 func (p *publishingCache) Get(ctx context.Context, key string) ([]byte, error) {
@@ -150,8 +220,10 @@ func (p *publishingCache) Put(ctx context.Context, key string, data []byte) erro
 	if !p.publishes(key) {
 		return nil
 	}
-	if err := putCert(ctx, p.s, key, data); err != nil {
-		log.Printf("certsync: bucket publish failed for %q: %v — the cert is live on this box; the next renewal republishes", key, err)
+	pctx, cancel := publishCtx(ctx)
+	defer cancel()
+	if err := putCert(pctx, p.s, key, data); err != nil {
+		log.Printf("certsync: bucket publish failed for %q: %v — the cert is live on this box; the issuer's next renewal republishes", key, err)
 	}
 	return nil
 }
@@ -172,7 +244,9 @@ func (p *publishingCache) Delete(ctx context.Context, key string) error {
 	if !p.publishes(key) {
 		return err
 	}
-	if derr := p.s.Delete(ctx, certKey(key)); derr != nil {
+	pctx, cancel := publishCtx(ctx)
+	defer cancel()
+	if derr := p.s.Delete(pctx, certKey(key)); derr != nil {
 		log.Printf("certsync: bucket delete failed for %q: %v — a spent challenge token may linger until it is overwritten", key, derr)
 	}
 	return err

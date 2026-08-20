@@ -3,14 +3,18 @@ package edge
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"io"
 	"log"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -165,6 +169,118 @@ func TestPublishingCacheNonIssuerPublishesNothing(t *testing.T) {
 	}
 }
 
+// hangingStore blocks every write until its context ends — a bucket that has
+// stopped answering rather than one that refuses.
+type hangingStore struct {
+	release.Store
+	mu      sync.Mutex
+	entered int
+}
+
+func (h *hangingStore) enter() {
+	h.mu.Lock()
+	h.entered++
+	h.mu.Unlock()
+}
+
+func (h *hangingStore) Get(ctx context.Context, _ string) ([]byte, string, error) {
+	h.enter()
+	<-ctx.Done()
+	return nil, "", ctx.Err()
+}
+
+func (h *hangingStore) Put(ctx context.Context, _ string, _ []byte, _ string) (string, error) {
+	h.enter()
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func (h *hangingStore) Delete(ctx context.Context, _ string) error {
+	h.enter()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// autocert calls Delete while holding challengeMu for write, and serves
+// tls-alpn-01 handshakes and :80 challenge requests under that same mutex —
+// so a publish that waits on a stalled bucket wedges the issuer's front
+// door. Every bucket call gets its own budget.
+func TestPublishingCacheBoundsHowLongABucketCanStall(t *testing.T) {
+	prev := certPublishTimeout
+	certPublishTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { certPublishTimeout = prev })
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	s := &hangingStore{}
+	dir := t.TempDir()
+	pc := &publishingCache{inner: autocert.DirCache(dir), s: s}
+
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"Put", func() error { return pc.Put(context.Background(), "tok+http-01", []byte("challenge")) }},
+		{"Delete", func() error { return pc.Delete(context.Background(), "tok+http-01") }},
+	} {
+		start := time.Now()
+		if err := step.run(); err != nil {
+			t.Fatalf("%s on a stalled bucket: %v", step.name, err)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Fatalf("%s waited %s on a stalled bucket — the publish must carry its own budget", step.name, took)
+		}
+	}
+	if s.entered == 0 {
+		t.Fatal("test bug: the bucket was never called")
+	}
+	// The local half completed both times, which is the half that matters.
+	if _, err := pc.Get(context.Background(), "tok+http-01"); !errors.Is(err, autocert.ErrCacheMiss) {
+		t.Fatalf("local delete did not happen: %v", err)
+	}
+}
+
+// ctxAwareStore refuses work on a dead context, the way a real S3 client
+// does and the local DirStore (which ignores its context) does not.
+type ctxAwareStore struct{ release.Store }
+
+func (c ctxAwareStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	return c.Store.Get(ctx, key)
+}
+
+func (c ctxAwareStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return c.Store.Put(ctx, key, body, ifMatch)
+}
+
+func (c ctxAwareStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Store.Delete(ctx, key)
+}
+
+// A cancelled order still has to clean up its challenge token: the delete
+// runs on a context detached from the caller's.
+func TestPublishingCacheDeletesEvenUnderACancelledCaller(t *testing.T) {
+	s := ctxAwareStore{release.NewDirStore(t.TempDir())}
+	pc := &publishingCache{inner: autocert.DirCache(t.TempDir()), s: s}
+	if err := pc.Put(context.Background(), "tok+http-01", []byte("challenge")); err != nil {
+		t.Fatal(err)
+	}
+	dead, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = pc.Delete(dead, "tok+http-01")
+	if _, err := certStoreGet(t, s, "control/certs/tok+http-01"); err == nil {
+		t.Fatal("an abandoned order must still take its token out of the bucket")
+	}
+}
+
 // ---- the issuance gate ------------------------------------------------------
 
 func testIssuerEdge(hosts ...string) *Edge {
@@ -175,6 +291,98 @@ func testIssuerEdge(hosts ...string) *Edge {
 	}
 	e.upstreams.Store(&m)
 	return e
+}
+
+// seedCachedCert writes a cert for host into cache in autocert's own entry
+// shape (private key PEM, then the chain) — what a previous process, or Task
+// 5's mirror, leaves on a box's disk.
+func seedCachedCert(t *testing.T, cache autocert.Cache, parent, host string) {
+	t.Helper()
+	cert, key := selfSignedWildcard(t, parent, time.Now().Add(60*24*time.Hour))
+	raw, err := encodeWildcardPEM(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Put(context.Background(), host, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ecdsaHello is a handshake that supports ECDSA, so autocert looks under the
+// bare host name rather than "<host>+rsa".
+func ecdsaHello(host string) *tls.ClientHelloInfo {
+	return &tls.ClientHelloInfo{
+		ServerName:       host,
+		SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		SupportedCurves:  []tls.CurveID{tls.CurveP256},
+		CipherSuites:     []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+	}
+}
+
+// offlineManager is a real autocert.Manager pointed at a dead directory, so
+// a test that accidentally reaches the ordering path fails offline and fast
+// instead of dialling Let's Encrypt.
+func offlineManager(t *testing.T, cache autocert.Cache, pol autocert.HostPolicy) *autocert.Manager {
+	return &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		Cache:      cache,
+		HostPolicy: pol,
+		Client:     &acme.Client{DirectoryURL: deadDirectory(t)},
+	}
+}
+
+// A box with no deployment store has nothing to publish to AND nothing to
+// mirror from — fleet boxes (barred from control/certs/** by the door ACL),
+// boxes with no bucket or dir, and bucket-without-pubkey boxes. Gating those
+// would leave them permanently certificate-less, because autocert consults
+// HostPolicy BEFORE its cache lookup: no orders and no serving either.
+func TestNoStoreEdgeKeepsIssuingAndServingWithTheGateShut(t *testing.T) {
+	const parent, host = "bab.oncarlos.com", "app.bab.oncarlos.com"
+	dir := autocert.DirCache(t.TempDir())
+	seedCachedCert(t, dir, parent, host)
+
+	e := testIssuerEdge(host)
+	e.issuer = func() (context.Context, bool) { return nil, false } // never holds
+
+	cache := e.armCertIssuance(dir) // no staticStore
+	if _, wrapped := cache.(*publishingCache); wrapped {
+		t.Fatal("no deployment store: there is nothing to publish through")
+	}
+	if _, ok := e.issuerGate(); !ok {
+		t.Fatal("the gate must be cleared, so the wildcard path is ungated too")
+	}
+	got, err := offlineManager(t, cache, e.issuerHostPolicy()).GetCertificate(ecdsaHello(host))
+	if err != nil {
+		t.Fatalf("a box with no mirror must keep serving its own cache: %v", err)
+	}
+	if got.Leaf == nil || got.Leaf.VerifyHostname(host) != nil {
+		t.Fatalf("served cert does not cover %s", host)
+	}
+}
+
+// The same edge WITH a store stays gated: the refusal is the gate's, and the
+// cert it declines to serve is sitting right there on disk — which is the
+// whole reason Task 5's mirror layer has to sit behind this.
+func TestStoreBackedEdgeStaysGated(t *testing.T) {
+	const parent, host = "bab.oncarlos.com", "app.bab.oncarlos.com"
+	dir := autocert.DirCache(t.TempDir())
+	seedCachedCert(t, dir, parent, host)
+
+	e := testIssuerEdge(host)
+	e.staticStore = release.NewDirStore(t.TempDir())
+	e.issuer = func() (context.Context, bool) { return nil, false }
+
+	cache := e.armCertIssuance(dir)
+	if _, wrapped := cache.(*publishingCache); !wrapped {
+		t.Fatal("a deployment store means every artifact publishes")
+	}
+	if _, err := cache.Get(context.Background(), host); err != nil {
+		t.Fatalf("test bug: the local cert should still be readable: %v", err)
+	}
+	_, err := offlineManager(t, cache, e.issuerHostPolicy()).GetCertificate(ecdsaHello(host))
+	if !errors.Is(err, errNotIssuer) {
+		t.Fatalf("non-issuer with a mirror behind it = %v, want errNotIssuer", err)
+	}
 }
 
 func TestHostPolicyUngatedIsTodaysBehaviour(t *testing.T) {

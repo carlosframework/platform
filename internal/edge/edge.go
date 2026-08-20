@@ -1788,18 +1788,13 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err != nil {
 		log.Fatalf("edge: %v", err)
 	}
-	// Publish every issuance artifact to the control bucket (certsync.go):
-	// per-host certs, the ACME account keys, HTTP-01 tokens, and — through
-	// the same handle below — the DNS-01 wildcards. Only the deployment's
-	// elected issuer writes; every other edge serves from the mirror of that
-	// prefix. No deployment store configured means no bucket to publish to:
-	// a single box keeping its certs on its own disk, exactly as before.
-	if e.staticStore != nil {
-		certCache = &publishingCache{inner: certCache, s: e.staticStore, issuer: e.issuerGate}
-		log.Printf("edge: publishing issued certs to %s* in the deployment bucket", certPrefix)
-	} else {
-		log.Printf("edge: cert publishing off (no deployment store configured) — certs stay on this box")
-	}
+	// Publish every issuance artifact to the control bucket, and gate
+	// issuance on being the box that may write there (certsync.go): per-host
+	// certs, the ACME account keys, HTTP-01 tokens, and — through the same
+	// handle below — the DNS-01 wildcards. One call because it is one
+	// decision: a box with no store to publish to also has no mirror to
+	// serve from, so it stays ungated and keeps issuing for itself.
+	certCache = e.armCertIssuance(certCache)
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
