@@ -25,14 +25,21 @@ import (
 // window — enough for matching/renewal/PEM tests, no ACME involved.
 func selfSignedWildcard(t *testing.T, parent string, notAfter time.Time) (*tls.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
+	return selfSignedLeaf(t, "*."+parent, notAfter)
+}
+
+// selfSignedLeaf mints a throwaway cert for one DNS name (a host, or a
+// "*.parent" wildcard) valid until notAfter.
+func selfSignedLeaf(t *testing.T, dnsName string, notAfter time.Time) (*tls.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "*." + parent},
-		DNSNames:     []string{"*." + parent},
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     notAfter,
 	}

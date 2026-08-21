@@ -25,7 +25,8 @@ edge), existing fake-store test harness.
   Key shapes verbatim from it: `control/registry-snapshot/<box>.db`,
   `control/registry-snapshot/<box>.json`,
   `control/registry-snapshots/<box>/<stamp>.db`, `control/certs/**`,
-  `control/housekeeper.json`.
+  `control/housekeeper-lease/lock.json` (Task 3's RULED replacement for the
+  original `control/housekeeper.json` sketch — see Task 3).
 - **Wire-shape changes are additive.** Old fixed snapshot keys are NOT
   deleted by this plan; deletion happens after both deployments roll
   (recorded in the rollout notes, not code).
@@ -220,6 +221,16 @@ git commit -m "docs: bucket-writer audit — every write call site ruled for N b
 
 ### Task 3: Housekeeper lease; releases prune moves behind it
 
+**RULED (Paul, 2026-08-20, superseding the original sketch):** the
+housekeeper reuses `internal/lease.Acquire` — the SAME mechanism the
+status publisher elects with (audit row: lss3.Leaser lock at
+`<status-prefix>/status-lease/lock.json`) — on its own path. No
+store-CAS lease, no `control/housekeeper.json`, no 90s TTL: the lease
+package's fixed 15-minute TTL is accepted (a dead housekeeper hands over
+in <=15min; renewals run ~30 days early and the prune is idempotent, so
+nothing cares). The original sketch below this ruling is VOID where it
+conflicts.
+
 **Files:**
 - Create: `internal/host/housekeeper.go`
 - Test: `internal/host/housekeeper_test.go`
@@ -228,104 +239,53 @@ git commit -m "docs: bucket-writer audit — every write call site ruled for N b
 
 **Interfaces:**
 - Consumes: `retentionPass(ctx, store, pub, reg)` from
-  `internal/host/retention.go:26` (unchanged signature); the status
-  publisher's election in `agent.go`'s statusLoop as the pattern to
-  mirror (read it first — reuse its store client and clock idioms, and
-  if a helper can be shared without contortion, share it).
-- Produces: `acquireHousekeeper(ctx context.Context, s release.Store,
-  box string, now time.Time) (held bool, err error)` — Task 4 gates
-  issuance on it.
+  `internal/host/retention.go:26` (unchanged signature);
+  `lease.Acquire` exactly as the status publisher consumes it — read
+  `internal/host/agent.go:1895` and its surrounding
+  acquire/hold/release/skip structure FIRST and mirror it, including
+  `shouldSkipPublisherElection`-style fleet-box short-circuiting if the
+  status path has one.
+- Produces: `housekeeperHeld() bool` — a cheap, non-blocking check the
+  agent tick (and Task 4's edge issuance gate) can consult; backed by a
+  long-lived acquire/renew loop like the publisher lease, at prefix
+  `control/housekeeper-lease` in the DEPLOYMENT bucket (lock lands at
+  `control/housekeeper-lease/lock.json`).
 
-- [ ] **Step 1: Failing tests** — CAS contention and expiry:
+- [ ] **Step 1: Read the publisher's election end-to-end** —
+  `agent.go:1895` region, `internal/lease` `Acquire`(:187)/`Held.Release`(:233)/
+  `startRenewer`(:109), and how the status loop degrades when NOT held.
+  Your housekeeper must degrade the same way: not-held is a normal,
+  quiet state (debug-level at most), never an error loop.
 
-```go
-func TestHousekeeperSingleHolder(t *testing.T) {
-	s := newFakeStore(t)
-	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
-	heldA, err := acquireHousekeeper(context.Background(), s, "annie", now)
-	if err != nil || !heldA {
-		t.Fatalf("annie should acquire: held=%v err=%v", heldA, err)
-	}
-	heldB, err := acquireHousekeeper(context.Background(), s, "betty", now.Add(10*time.Second))
-	if err != nil || heldB {
-		t.Fatalf("betty must NOT hold while annie's lease is live: held=%v err=%v", heldB, err)
-	}
-	// After expiry betty takes over.
-	heldB, err = acquireHousekeeper(context.Background(), s, "betty", now.Add(housekeeperTTL+time.Second))
-	if err != nil || !heldB {
-		t.Fatalf("betty should acquire after expiry: held=%v err=%v", heldB, err)
-	}
-}
+- [ ] **Step 2: Failing test.** Test what is unit-testable without a
+  live S3: the gating. Structure `housekeeper.go` so the
+  election-transport is injected the way the status path does it (or via
+  a small seam), and write tests proving: (a) when the seam reports
+  held, `runHousekeeperDuties` invokes the prune callback exactly once
+  per tick; (b) when not held, the callback is never invoked and no
+  error is logged; (c) a fleet-shaped box (the publisher's skip
+  condition) never even attempts acquisition. If the existing lease
+  package has a test harness for lock behaviour (check
+  `internal/lease/*_test.go`), reuse it for one acquire/contend test;
+  if it only tests against real S3-compatible backends, do NOT invent a
+  fake S3 — the gating tests plus the shared mechanism's own coverage
+  suffice, and you note that boundary in your report.
 
-func TestHousekeeperRenewsOwnLease(t *testing.T) {
-	s := newFakeStore(t)
-	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
-	if held, _ := acquireHousekeeper(context.Background(), s, "annie", now); !held {
-		t.Fatal("first acquire")
-	}
-	// Same box re-acquiring mid-TTL renews rather than being locked out.
-	if held, _ := acquireHousekeeper(context.Background(), s, "annie", now.Add(housekeeperTTL/2)); !held {
-		t.Fatal("holder must renew its own live lease")
-	}
-}
-```
+- [ ] **Step 3: Implement** `housekeeper.go`: a `startHousekeeper`
+  mirroring the publisher's acquire/renew/release lifecycle on
+  `control/housekeeper-lease`, exposing `housekeeperHeld() bool`
+  (atomic flag maintained by the loop), plus `runHousekeeperDuties`
+  taking the duty callbacks. Gate `retentionPass` in `agent.go` behind
+  it: held → prune as today; not held → skip quietly. Single-box
+  deployments always hold within one acquire round — provably inert.
 
-- [ ] **Step 2: Verify failure** — `go test ./internal/host/ -run
-  Housekeeper -count=1` → FAIL, undefined.
+- [ ] **Step 4: Full package test** `go test ./internal/host/ -count=1`.
 
-- [ ] **Step 3: Implement `housekeeper.go`:**
-
-```go
-// Package-internal single election for deployment-global duties (spec
-// 2026-08-20 Part 1): releases retention prune (this plan) and cert
-// issuance (Task 4). ONE lease, several duties — never a second election.
-const (
-	housekeeperKey = "control/housekeeper.json"
-	housekeeperTTL = 90 * time.Second
-)
-
-type housekeeperLease struct {
-	Box     string    `json:"box"`
-	Expires time.Time `json:"expires"`
-}
-
-// acquireHousekeeper CAS-writes the lease if absent, expired, or already
-// ours (renewal). It never blocks; a false return means another box
-// holds a live lease and the caller simply skips housekeeper duties this
-// tick — duties are idempotent and re-run within a TTL of any handover.
-func acquireHousekeeper(ctx context.Context, s release.Store, box string, now time.Time) (bool, error)
-```
-
-Implementation mirrors the status publisher election: `Get` the key; if
-present, unmarshal, and return true early only when `Box == box ||
-now.After(Expires)` fails the other way — i.e. contend only when absent,
-expired, or self-owned; write with the store's conditional-PUT (the same
-CAS the publisher election and `putReplacing` use — reuse, don't
-duplicate; if extraction of a shared helper from the statusLoop election
-is clean, do it and note it in the report). Losing the CAS race returns
-`(false, nil)`.
-
-- [ ] **Step 4: Gate the prune.** In `agent.go`, wrap the existing
-  `retentionPass` call:
-
-```go
-held, err := acquireHousekeeper(ctx, store, boxName, time.Now())
-if err != nil {
-	log.Printf("housekeeper: election error (prune skipped this tick): %v", err)
-} else if held {
-	if err := retentionPass(ctx, store, pub, reg); err != nil { /* existing handling */ }
-}
-```
-
-(Exact surrounding names come from the call site — keep its logging
-style. On a single-box deployment the box always holds: provably inert.)
-
-- [ ] **Step 5: Package gate + commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-go test ./internal/host/ -count=1
 git add internal/host/housekeeper.go internal/host/housekeeper_test.go internal/host/agent.go
-git commit -m "host: housekeeper lease; releases prune single-holder (spec Part 1)"
+git commit -m "host: housekeeper via the one lease mechanism; prune single-holder"
 ```
 
 ---
@@ -579,7 +539,7 @@ git commit -m "edge: e2e — issuer mints, every edge serves cert and challenge"
   snapshot keys still live in both buckets — delete after both
   deployments run this build (one `aws s3 rm` pair per bucket, listed
   verbatim); (b) the teamtito runbook PR (key-shape update §Step 0/3)
-  is owed at that same moment; (c) #158 closes on merge — comment
+  is owed when THAT DEPLOYMENT rolls this build (see rollout note 2 — the earlier "same moment as deletion" phrasing was the bug); (c) #158 closes on merge — comment
   linking the audit doc; pinfra #15's blocker note gets updated.
 - [ ] **Step 2:** Full gate, commit `docs: stage 1-2 rollout notes`.
 
@@ -587,7 +547,231 @@ git commit -m "edge: e2e — issuer mints, every edge serves cert and challenge"
 
 ## Rollout notes (filled by Task 8 at execution)
 
-- Old-key deletion commands: (recorded at execution)
-- Runbook PR: (recorded at execution)
-- Issue comments: #158 close, pinfra #15 unblock, #207 interaction —
-  per-box keys change the generation-window arithmetic note.
+Synthesized from the SDD ledger (`progress.md`) across all seven
+implementation tasks and their reviews. This plan ships stages 1-2
+dormant; nothing below is armed by merging this branch — it is the
+checklist for the rollout that follows.
+
+1. **Delete the old fixed snapshot keys — only after BOTH deployments run
+   this build.** Task 1 (`b466af4`) replaced the fixed
+   `control/registry-snapshot.{db,json}` + `control/registry-snapshots/`
+   keys with per-box ones; the old keys are abandoned in place, not
+   migrated, and stay live in both deployment buckets until every box in
+   both deployments has converged onto a release containing this branch.
+
+   **Verify first, per deployment** (no CLI/console surface for this
+   today, so it's a direct-bucket check, consistent with CLAUDE.md's
+   carve-out for platform-internal infra work):
+
+   ```bash
+   aws --profile keymail s3 ls s3://carlos-flagship-271376211898/control/registry-snapshot/
+   aws --profile titogo s3 ls s3://carlos-tito-platform-665106592142/control/registry-snapshot/
+   ```
+
+   Expect exactly one `<box>.db` + one `<box>.json` per box currently live
+   in that deployment (a single-box deployment shows one pair). Open each
+   `.json` and eyeball its `Box`/`CreatedAt` fields match the box that
+   should have written it before touching anything below.
+
+   **Deletion — do NOT use `s3 rm --recursive` on
+   `control/registry-snapshots/`.** S3 prefixes are not directories:
+   `--recursive` on that prefix deletes everything under it, including the
+   NEW per-box generation trees at `control/registry-snapshots/<box>/<stamp>.db`
+   — and the precondition above ("both deployments run this build")
+   guarantees those trees hold live, real DR history at exactly the moment
+   this step runs. A recursive delete here destroys precisely what the
+   per-box scheme exists to protect. Instead, list only the DIRECT
+   children of the prefix (the old flat `<stamp>.db` objects have no
+   further `/` in their key; the new per-box trees do) with a delimited
+   list, review that the output is old flat keys only — `CommonPrefixes`
+   in the same listing are the per-box trees, and must not appear in what
+   gets deleted — then delete exactly those keys plus the two fixed
+   top-level keys:
+
+   ```bash
+   # flagship (carlos-flagship-271376211898)
+   BUCKET=carlos-flagship-271376211898
+   # Review: Contents = old flat <stamp>.db keys to delete. CommonPrefixes
+   # (query separately) = per-box trees to LEAVE ALONE.
+   aws --profile keymail s3api list-objects-v2 --bucket "$BUCKET" \
+     --prefix control/registry-snapshots/ --delimiter / \
+     --query 'Contents[].Key' --output text
+   aws --profile keymail s3api list-objects-v2 --bucket "$BUCKET" \
+     --prefix control/registry-snapshots/ --delimiter / \
+     --query 'CommonPrefixes[].Prefix' --output text
+   # Delete only the direct-child keys the first query listed:
+   aws --profile keymail s3api list-objects-v2 --bucket "$BUCKET" \
+     --prefix control/registry-snapshots/ --delimiter / \
+     --query 'Contents[].Key' --output text | tr '\t' '\n' | \
+     while read -r key; do
+       # "None" is what the AWS CLI's --output text prints for an empty
+       # Contents[].Key result (not an empty string) — without this guard
+       # an already-empty prefix runs `aws s3 rm s3://$BUCKET/None`.
+       [ -n "$key" ] && [ "$key" != "None" ] && aws --profile keymail s3 rm "s3://$BUCKET/$key"
+     done
+   aws --profile keymail s3 rm "s3://$BUCKET/control/registry-snapshot.db"
+   aws --profile keymail s3 rm "s3://$BUCKET/control/registry-snapshot.json"
+
+   # tito (carlos-tito-platform-665106592142)
+   BUCKET=carlos-tito-platform-665106592142
+   aws --profile titogo s3api list-objects-v2 --bucket "$BUCKET" \
+     --prefix control/registry-snapshots/ --delimiter / \
+     --query 'Contents[].Key' --output text
+   aws --profile titogo s3api list-objects-v2 --bucket "$BUCKET" \
+     --prefix control/registry-snapshots/ --delimiter / \
+     --query 'CommonPrefixes[].Prefix' --output text
+   aws --profile titogo s3api list-objects-v2 --bucket "$BUCKET" \
+     --prefix control/registry-snapshots/ --delimiter / \
+     --query 'Contents[].Key' --output text | tr '\t' '\n' | \
+     while read -r key; do
+       # Same "None" guard as the flagship loop above — the AWS CLI prints
+       # the literal string "None" for an empty Contents[].Key, not "".
+       [ -n "$key" ] && [ "$key" != "None" ] && aws --profile titogo s3 rm "s3://$BUCKET/$key"
+     done
+   aws --profile titogo s3 rm "s3://$BUCKET/control/registry-snapshot.db"
+   aws --profile titogo s3 rm "s3://$BUCKET/control/registry-snapshot.json"
+   ```
+
+2. **teamtito runbook flips to the new key shapes when TITO rolls this
+   build — not when both deployments have** (spec :91-93 is the ruling;
+   this note previously said "same window as the deletion", which
+   contradicted it and is corrected here). New keys and the runbook update
+   land in the same PR per the spec: the moment tito's deployment runs a
+   binary containing Task 1, its boxes stop writing the old fixed keys —
+   an operator following a runbook that still names the old keys during a
+   restore in that window would restore a stale (frozen, no-longer-updated)
+   snapshot instead of the live per-box one. The runbook must therefore
+   name the new keys as of tito's own rollout, independent of flagship's.
+   Only the old-key DELETION (note 1 above) waits for BOTH deployments —
+   deleting is destructive and irreversible, flipping a runbook's key names
+   is not. Two content requirements beyond the key rename, both from the
+   ledger:
+   - **Step 0 ordering rule**: restore-before-agent-start /
+     machine-id-reuse — a rebuilt standby must be restored from the dead
+     box's snapshot BEFORE the agent starts and mints a fresh machine id,
+     or it seeds its own empty registry under a new box label instead of
+     inheriting the dead box's key.
+   - **The agent-log "OVERWRITING a snapshot written by box …" line is NO
+     LONGER a clobber signal** for a runbook reader once keys are per-box:
+     it now only fires for a same-named box reusing a dead box's label
+     (the intended restore path), not for two different boxes colliding —
+     that collision is structurally impossible post-Task-1. The runbook
+     should say so explicitly so an operator doesn't panic at a line that
+     is now expected, not alarming.
+   - Flagship has no DR runbook today — this gap is recorded in the spec,
+     not hidden; the teamtito PR only touches tito's runbook.
+
+3. **Never deploy Task 4's issuer gate without Task 5's mirror.** The
+   HostPolicy gate (`errNotIssuer` on non-issuers) and the cert/challenge
+   mirror are two halves of one mechanism — a box running only the gate
+   with no mirror to serve from has a no-TLS window for exactly as long as
+   it isn't the issuer. Roll both in the same build, same deploy. (Task 4
+   T8 rollout rule, promoted from review.)
+
+4. **Drop `CARLOS_DEPLOYMENT_BUCKET` on grandfathered fleet boxes (the
+   Pi) before this rolls.** `internal/edge/certsync.go`'s `armCertIssuance`
+   comment: a fleet box (`CARLOS_FLEET` set) that still carries a
+   deployment-bucket env from before the fleet-placement cutover reads
+   `control/certs/**` directly over its own IAM and is gated + mirrored
+   like any other non-issuer edge — "a transition state, resolved by the
+   rollout dropping that env." Until that env is dropped, the Pi is a real
+   (if inert) reader of cert material outside the intended fleet-door
+   boundary. Task 4 fix-round-1 residual.
+
+5. **Don't let a pubkey-less bucket-backed box become housekeeper.** The
+   host-level housekeeper election (`internal/host/housekeeper.go`) has no
+   visibility into `CARLOS_RELEASE_PUBKEY` — a box with a deployment bucket
+   but no release pubkey CAN win the housekeeper lease at the host layer,
+   while its edge layer (`enableStaticFromEnv`) leaves `staticStore` nil for
+   want of a pubkey, which makes `armCertIssuance` treat it as "no
+   deployment store": it issues and serves its OWN certs unconditionally,
+   outside the gate entirely, orphaned from the shared mechanism — a second
+   uncoordinated ACME order stream running alongside whichever box the
+   deployment actually intends as issuer, defeating the one-elected-issuer
+   invariant. No code fix landed this round (Task 4 fix-round-1 residual,
+   tagged T8); the rollout mitigation is operational: audit every box's env
+   before arming a second housekeeper-eligible box, and exclude (or hand a
+   pubkey to) any bucket-backed box that lacks one. Related: a standalone
+   `carlos edge` (run outside the agent — `IssuerGate` is nil, which
+   `issuerGate()` reads as "ungated") on a bucket-backed box is ALSO
+   ungated and ALSO publishes to `control/certs/**` unconditionally, the
+   same orphaned-second-issuer failure mode by a different door — don't run
+   a bare `carlos edge` against a deployment bucket on a multi-edge
+   deployment; ruling tracked in issue #244.
+
+6. **Check `carlos-agent`'s systemd `TimeoutStopSec` covers the shutdown
+   chain (pinfra).** Housekeeper stand-down now runs AFTER `svc.Shutdown`
+   in `agent.go`'s post-drain block (`stopHousekeeper()` called after the
+   60s-bounded `svc.Shutdown`), so a full stop can take up to ~80s
+   (60s child-shutdown budget + the housekeeper's own stand-down/lease
+   handling). If the unit's `TimeoutStopSec` is shorter, systemd SIGKILLs
+   mid-stand-down, stranding the housekeeper lease for up to its 15-minute
+   TTL instead of releasing it cleanly. Verify the pinfra unit file before
+   rolling to a second box. (Task 3 review, ledgered.)
+
+7. **Retention coverage narrows to the housekeeper's app set the moment a
+   second box arms.** `retentionPass` protects whatever apps are pinned in
+   the CALLING box's own registry (`internal/host/retention.go`) — today,
+   with one box, that registry is the deployment's whole app set. The
+   instant a second box exists and the housekeeper lease can move to it,
+   prune coverage narrows to whichever box currently holds the lease and
+   its own registry's view, not the deployment-wide union. Protection
+   never gets WEAKER (idempotent, keep-newest-N, fails toward keeping
+   data) but coverage can miss apps the current holder's registry doesn't
+   know about. Future fix, ordering matters: **union the pins across every
+   box's registry BEFORE enumerating the bucket for deletion candidates**,
+   not after — this is a real fix owed before arming a second box's
+   housekeeper eligibility in production, not merely a documentation note.
+   (Task 3 review, "concern-1" restated for rollout.)
+
+8. **#241 (restore-verify per-box keys) must land before a second platform
+   box arms `carlos-hibernate-verify.timer`.** The bucket-writer audit
+   found `control/restore-verify.json` is a single fixed key whose
+   `Merge` step deterministically drops any host not in the CALLING box's
+   own fleet view on every publish — not a race, a guaranteed clobber the
+   moment two boxes with different hibernating-instance sets both publish.
+   Ruled per-box keys (`control/restore-verify/<box>.json`, snapshots'
+   shape); implementation deferred to #241, gate: land it before stage 5
+   (arming a second box). Note the timer being INSTALLED on every box
+   (`internal/host/units/carlos-hibernate-verify.timer`) is not the same as
+   it being ARMED/enabled — it's not in the bootstrap `enabledUnits` set
+   today, which is the margin that makes "land #241 before a second box
+   arms it" an operational gate rather than an already-blown deadline.
+
+9. **tls-alpn-01 is not end-to-end proven — residual, not a blocker.**
+   Task 7's two-edge e2e (`f7e67fe`) proves challenge-anywhere over
+   http-01 only; tls-alpn-01 is autocert's PREFERRED challenge type, so
+   the headline "challenge-anywhere e2e-proven" claim is true only of the
+   second-choice path in production. Real unit coverage exists — four
+   named tests in `internal/edge/certsync_test.go`:
+   `TestMirrorAnswersAnotherEdgesALPNValidation`,
+   `TestMirrorALPNReadThroughOnlyForServedHosts`,
+   `TestMirrorNeverServesATokenCertToAnOrdinaryHello`,
+   `TestALPNTokenCertIsReadLiveNotFromTheSnapshot` — but not an e2e path.
+   Carried forward rather than looped on; worth an e2e pass before or
+   during stage 5 (arming flagship AU).
+
+10. **Issuer observability gap: which box holds the housekeeper lease has
+    no readout beyond one agent log line.** `internal/host/housekeeper.go`
+    logs `"agent: housekeeper: lease acquired — this box runs the
+    deployment's global duties"` on acquisition and nothing else durable —
+    no status-heartbeat field, no CLI/console surface. An operator asking
+    "which box is minting certs right now" today has to grep agent logs on
+    a specific box, which is exactly the box-local-only gap CLAUDE.md's
+    operate-via-API-and-CLI rule calls out. Task 4's review flagged three
+    issue-worthy items together, all tagged (T8), none filed as numbered
+    issues yet — the controller should decide whether to file them before
+    or alongside the stage-2 rollout:
+    - which-box-is-issuer observability (a `held` bool on the status
+      heartbeat) — the one described above;
+    - `domains` package's `hostCertExpiry` reads blank on non-issuer boxes
+      (it reads the local `DirCache` directly — `internal/domains/reconcile.go:446,452,724`
+      — which is empty on a box that never issues locally; it needs to
+      consult the mirror too);
+    - spent ACME-challenge token litter has no TTL sweep on the mirror
+      side — tokens are deleted from the bucket after validation by the
+      issuer, but a crashed order's token has no independent expiry check
+      from the mirror's perspective.
+
+**Issue comments** (drafted here; the controller posts them — see the
+task-8 report for the exact text of each).
