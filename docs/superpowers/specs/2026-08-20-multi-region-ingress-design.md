@@ -192,7 +192,12 @@ certs ruling; edges mirror the `control/edges/` prefix on their own
 30-second poll, the same cadence the certs mirror uses. Every edge
 folds these files into a deployment-wide host→home map. The file
 doubles as the DR runbook's explicit statement of what a dead box was
-serving.
+serving. **Keys are registry row hosts verbatim, including `*.parent`
+catch-all rows** — this writer performs no wildcard expansion, so a
+reader that needs exact-host answers must apply `lookupUpstream`'s
+one-label wildcard rule (`internal/edge/edge.go`) itself: an exact
+match wins, and on a miss the first label's leading dot is swapped for
+`*` before trying again.
 
 **The hop.** A remote edge dials `home-EIP:443` with ordinary SNI — the
 home edge presents the same bucket-distributed cert. Two headers make it

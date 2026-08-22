@@ -41,7 +41,7 @@ type edgesFile struct {
 }
 
 // edgesFilePass builds this box's edges file from the routes currently in
-// reg (every row this box serves, ALL kinds — the serving-class split
+// reg (every SERVED row on this box, ALL kinds — the serving-class split
 // belongs to the reader, Task 3, not to this writer) and publishes it at
 // edgesFileKey(box) when it changed.
 //
@@ -53,9 +53,16 @@ type edgesFile struct {
 // cleared) and is updated only after a successful write, mirroring
 // registrySnapshotPass's *lastFP contract.
 //
-// eip may be "" (readPublicIP's "unknown" case, e.g. not on EC2 or IMDS
-// disabled) — the file is still published, with `"eip":""`, so the DR
-// runbook's hosts list never depends on IMDS working.
+// eip may be "" (readPublicIP's "unknown" case, e.g. not on EC2, IMDS
+// disabled, or a transient metadata-endpoint failure). A blank reading is
+// NOT taken at face value: this box's public IP does not change tick to
+// tick, so "" almost always means the probe hiccuped, not that the address
+// vanished — publishing it verbatim would blank a known-good EIP for
+// every remote edge's dial address for up to one loop cadence. When eip is
+// "" and *last already holds a published file, this pass reuses that
+// file's EIP instead. "" only ever reaches the wire for a box that has
+// NEVER had a discoverable IP — the DR runbook's hosts list still gets
+// published in that case, just without a dial address.
 func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip string, last *[]byte) error {
 	routes, err := reg.List()
 	if err != nil {
@@ -63,7 +70,32 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 	}
 	hosts := make(map[string]edgeHost, len(routes))
 	for _, r := range routes {
+		// edge.Reload (internal/edge/edge.go) is the deployment's own
+		// definition of "serves": it skips any row whose Status != "ready"
+		// because a pending/creating/failed row has no working backend and
+		// is never dialed by any edge, home or remote. Mirroring that gate
+		// here means this file never claims role:"home" for a host nothing
+		// actually serves. Hibernating routes stay Status "ready" (that is
+		// what makes wake-on-request possible), so nothing reachable is
+		// excluded by this filter.
+		if r.Status != "ready" {
+			continue
+		}
+		// Keys are registry row Host values verbatim, INCLUDING *.parent
+		// catch-all wildcard rows (Task 3's reconcile pass derives these
+		// from a claim's catch-all row, same as edge.go's upstream map) —
+		// this writer performs no expansion. A reader that needs exact-host
+		// answers must apply edge.go's lookupUpstream one-label wildcard
+		// rule itself: an exact match wins, and on a miss "*.<parent>"
+		// (the leading dot of the first label only) is tried next.
 		hosts[r.Host] = edgeHost{Role: "home"}
+	}
+
+	if eip == "" && *last != nil {
+		var prior edgesFile
+		if err := json.Unmarshal(*last, &prior); err == nil {
+			eip = prior.EIP
+		}
 	}
 
 	f := edgesFile{V: 1, Box: box, EIP: eip, Hosts: hosts}
