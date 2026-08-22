@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1549,4 +1550,63 @@ func TestDeployPromoteProposedExitsCleanly(t *testing.T) {
 		t.Fatalf("stdout = %q, must never reach the watch loop (nothing converges until the proposal is confirmed)", out)
 	}
 	checkNoRegistry()
+}
+
+// TestDeployTargetsStaticNoHostIsTyped pins the refusal runDeploy answers by
+// MINTING the app's platform host (static-platform-host design §3.2). It is
+// typed for errAmbiguousChannel's reason: a refusal matched by text would
+// eventually mint in answer to a different sentence that merely mentioned a
+// hostname.
+func TestDeployTargetsStaticNoHostIsTyped(t *testing.T) {
+	_, _, static, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{PipelineEntry: "edge"}, nil
+	})
+	if !static {
+		t.Fatal("static = false, want true")
+	}
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+}
+
+// The mint needs a channel, and the only place it can come from is the
+// resolution deployTargets already does — so errNoStaticHost travels WITH a
+// usable channel.
+func TestDeployTargetsStaticNoHostCarriesResolvedChannel(t *testing.T) {
+	channel, hosts, _, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{PipelineEntry: "edge"}, nil
+	})
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+	if channel != "edge" {
+		t.Fatalf("channel = %q, want %q — the mint needs it", channel, "edge")
+	}
+	if len(hosts) != 0 {
+		t.Fatalf("hosts = %v, want none", hosts)
+	}
+}
+
+// Both unresolved: the host refusal names something the member can supply,
+// so it is the one that surfaces.
+func TestDeployTargetsStaticNoHostNoChannelPrefersHostRefusal(t *testing.T) {
+	_, _, _, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{}, nil
+	})
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+}
+
+// Unchanged: a -host whose static record names a channel resolves from the
+// record and never lists channels.
+func TestDeployTargetsStaticHostRecordChannelSkipsListing(t *testing.T) {
+	recs := []apiInstanceRecord{{Host: "site.example.com", Kind: "static", Channel: "beta"}}
+	channel, hosts, static, err := deployTargets(recs, "static", "", "site.example.com", func() (apiChannelsResult, error) {
+		t.Error("channels() called; the record already names the channel")
+		return apiChannelsResult{}, nil
+	})
+	if err != nil || !static || channel != "beta" || len(hosts) != 1 || hosts[0] != "site.example.com" {
+		t.Fatalf("got %q %v %v %v", channel, hosts, static, err)
+	}
 }
