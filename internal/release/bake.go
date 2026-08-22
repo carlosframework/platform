@@ -534,6 +534,57 @@ type holdMemory struct {
 	// unchanged must not push this forward, or the clock would never
 	// elapse against a fleet that polls faster than the window itself.
 	PendingAt time.Time `json:"pending_at,omitzero"`
+	// DeletedAt is this box's own first sighting of the pipeline's ABSENCE
+	// for this channel — additive, and stamped only on the p == nil path.
+	//
+	// It exists because the pending machinery cannot carry the deletion
+	// ratchet on its own for every channel name. Deletion re-declares the
+	// name's LEGACY default, and for an app-defined name that default is
+	// HoldFor's 72h fail-closed fallback — LONGER than the window such a
+	// channel usually enforces, so it lands instantly (a longer bake always
+	// does) and stamps no Pending at all. The window is then perfectly safe
+	// and the memory looks, to any reader, exactly like a legacy app's:
+	// nothing pending, window == legacy. Without this stamp the adopt pass
+	// would have no evidence that this app was pipelined ninety seconds ago,
+	// would take the flagless legacy VERDICT, and one keyless DELETE would
+	// adopt a build minutes old — collapsing the very protection the ratchet
+	// exists to give (spec §3: "deletion never collapses a window
+	// instantly"). Re-observing absence must not restart it, exactly as
+	// PendingAt must not; a verified pipeline clears it.
+	DeletedAt time.Time `json:"deleted_at,omitzero"`
+}
+
+// liveRatchet reports whether this box is still running a pipeline ratchet
+// for the channel — the adopt pass's evidence that the app IS pipelined as
+// far as this box knows, independent of whether the memory happens to RAISE
+// the window above legacy (an app-defined name's legacy resolution is 72h,
+// so an ordinary 24h production channel raises nothing at all).
+//
+// Three shapes, any of which is live:
+//   - the enforced window differs from the name's legacy resolution, in
+//     EITHER direction: something other than the legacy ladder set it.
+//   - a pending loosening is waiting out its old window.
+//   - a deletion is still running its cycle: the window it re-declared has
+//     not yet elapsed on this box's own clock since the absence was first
+//     seen. The cycle is measured against the window now ENFORCED, which
+//     after a deletion is never shorter than the one it replaced — fail
+//     closed, and self-clearing: a landed deletion whose legacy window is
+//     zero is over the moment it lands.
+//
+// name is the channel's own name, jitter and now the pass's (FirstSeen.Jitter
+// and its single stamped instant), so every hold on the box answers the same
+// clock.
+func (mem *holdMemory) liveRatchet(name string, jitter float64, now time.Time) bool {
+	if mem == nil {
+		return false
+	}
+	if mem.Window != HoldFor(DefaultHolds, name) || !mem.PendingAt.IsZero() {
+		return true
+	}
+	if mem.DeletedAt.IsZero() {
+		return false
+	}
+	return now.Before(mem.DeletedAt.Add(time.Duration(float64(mem.Window) * (1 + jitter))))
 }
 
 // holdKeyPrefix is channelClockKey's key shape without the channel segment,
@@ -631,6 +682,19 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 			// is deliberately left standing, so a replayed pipeline object
 			// older than the one that was deleted still cannot tick the
 			// memory later.
+			// Stamp the absence itself, once. The window machinery below
+			// cannot express "this app was pipelined until just now" for a
+			// channel whose legacy default is LONGER than what it was
+			// enforcing (every app-defined name, whose legacy resolution is
+			// the 72h fallback): that lands instantly and leaves a memory
+			// indistinguishable from a legacy app's. DeletedAt is what the
+			// adopt pass's verdict rides on for one cycle afterwards — see
+			// holdMemory.DeletedAt and liveRatchet. Never restarted by
+			// re-observing absence, same rule as PendingAt.
+			if mem.DeletedAt.IsZero() {
+				mem.DeletedAt = now.UTC().Truncate(time.Second)
+				changed = true
+			}
 			w := HoldFor(DefaultHolds, name)
 			if w >= mem.Window {
 				if mem.Window != w || !mem.PendingAt.IsZero() {
@@ -655,6 +719,15 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 	for _, ch := range p.Channels {
 		key := channelClockKey(acct, app, ch.Name)
 		mem := f.Holds[key]
+		// A verified pipeline naming the channel ends any deletion cycle:
+		// the app is pipelined, on the object's own word, and the stamp's
+		// only job was to carry the verdict across the gap. Cleared for a
+		// channel whose bake string does not parse too — the app is
+		// verifiably pipelined either way, which is all this stamp says.
+		if mem != nil && !mem.DeletedAt.IsZero() {
+			mem.DeletedAt = time.Time{}
+			changed = true
+		}
 		if w, err := ch.BakeWindow(); err == nil {
 			firstSighting := mem == nil
 			if firstSighting {
