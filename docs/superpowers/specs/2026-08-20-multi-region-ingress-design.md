@@ -240,6 +240,33 @@ one-label wildcard rule (`internal/edge/edge.go`) itself: an exact
 match wins, and on a miss the first label's leading dot is swapped for
 `*` before trying again.
 
+**Amendment (2026-08-22, T8, on Task 1's stage-5 gate):** the file
+gained an additive `region` field (commit `07a41eb`) — the AWS region
+(e.g. `eu-west-1`) IMDS reports at loop arm
+(`/latest/meta-data/placement/region`), overridden by
+`CARLOS_AWS_REGION` for testing/non-EC2. Deliberately NOT `CARLOS_REGION`
+(the CARLOS placement code, e.g. `ie`) — an earlier plan sketch
+conflated the two, caught on Task 1's own review before it shipped.
+Empty on a non-EC2 box, which correctly leaves that edge unarmed for
+steering (Part 4's latency records route by AWS region); Task 4's fold
+additionally validates the AWS-region pattern
+(`^[a-z]{2}(-[a-z]+)+-\d$`) before treating a region as present, never
+just non-empty.
+
+**Part 4's steering converger deliberately does NOT read `Hosts`/`role`
+from this file** — its own `edgesFileView`
+(`internal/steering/steering.go`, a separate declaration from this
+section's reader) carries only box/EIP/region, because steering is
+any-edge-any-app and never needs to know which hosts a box homes. The
+`role: "home"` over-claim on adopted static/everywhere-class hosts
+(every box that adopts a static route publishes it as `"home"`,
+harmless today because static routes never backhaul — recorded in the
+`2026-08-22-multi-region-backhaul` plan's rollout notes) is therefore
+unaffected by and irrelevant to Part 4. It stays live for the
+read-local anticipation below (§"Anticipated, not built"), which WILL
+need a `"replica"` role added before it can trust this map — restated
+here as the still-open pointer, not solved by this plan.
+
 **The hop.** A remote edge dials `home-EIP:443` with ordinary SNI — the
 home edge presents the same bucket-distributed cert. Two headers make it
 a trusted hop: an HMAC over (host, timestamp) keyed by
@@ -264,10 +291,34 @@ singleflight, #199), and a backhaul hop is just another first client.
 
 **Steering opt-in.** New additive record field `steering` (string;
 `"latency"` is the only v1 value; absent = today's single-region DNS).
-Member-settable via console and CLI like any record field;
-fingerprint-covered; rides the #137 record shape. Serving capability
-exists on every edge regardless — steering only controls whether DNS
-sends anyone there.
+Member-settable via console and CLI like any record field; rides the
+#137 record shape. Serving capability exists on every edge regardless —
+steering only controls whether DNS sends anyone there.
+
+**Amendment (2026-08-22, T8, correcting "fingerprint-covered" above, on
+Task 2's review ruling):** `SnapshotFingerprint` rides the full
+registry column set and DOES cover `steering`, like every other column.
+The edge-relevant `Fingerprint` set does NOT — it is a hand-curated
+reload-relevance list, and steering has no edge consumer to reload for
+(the converger is a HOST duty reading bucket records directly, below,
+never something an edge watches for a config change).
+`shapeMismatch` does not compare it either, for the same reason
+Channel/Environment are excluded: it is a record-owned column, and
+comparing it would let a route carrying a stale registry-cached value
+refuse adoption forever — the exact case adoption exists to fix. Both
+exclusions are deliberate (`internal/provision/reconcile.go`,
+`internal/registry/registry.go`), recorded there as such, not a gap.
+
+**Amendment (2026-08-22, T8, v1 pool rail, from the plan-2 ledger):**
+the console door and CLI REFUSE `steering:"latency"` on a route whose
+`Pool != ""` (409, naming the constraint) — a pool-scoped route's
+latency records would point at edges that cannot structurally serve it,
+since only the boxes configured for a pool ever serve it. The
+desired-state fold (Part 4) also excludes any pool-carrying steered
+route defensively, with a loud log, in case one ever reaches the bucket
+by a path other than the door. Per-pool record scoping — steering a
+pool-scoped route to only the edges that serve its pool — is a recorded
+future (§"Anticipated, not built"), not v1.
 
 Consequences stated honestly:
 - an opted-in addr route is probed by N edges — N× probe cadence on the
@@ -279,27 +330,109 @@ Consequences stated honestly:
 
 ## Part 4 — steering mechanics, failure, rollout, testing
 
-**DNS.** Route53 latency records (both production zones are already
-Route53). A steered apps-domain hostname gets one latency record per
-armed edge, each bound to a Route53 health check on that edge's EIP
-(HTTPS + SNI), TTL 60. Console-driven through the existing zone
-machinery — never tofu-per-app. Custom domains: CNAME to a steering
-hostname (shape: `edge.<apps-domain>`, itself latency-routed) gets full
-steering; apexes cannot CNAME, so apex guidance remains
-A-records-to-all-EIPs — round-robin without latency bias, documented as
-such in attach guidance. Edge death: health checks withdraw its records
-in ~90s globally — steered routes thereby get most of rung-2 warm
-standby for free.
+**Implementation status (2026-08-22): implemented, dormant.** The
+per-route `steering` field and its 4-place registry column
+(`76c4482`..`15377fb`); the console door + CLI setter with the pool
+rail (`02222c5`, `35ce275`); the desired-state fold — steered hosts ×
+armed edges, case-fold dedupe, the synthetic `edge.<apps-domain>`
+steering hostname (`8623687`..`ac2e728`); the Route53 converger — the
+managed-set boundary, latency records, health checks, the shrink guard,
+plain/CNAME/policy conflict handling (`7ca22b1`..`39b36ec`); the
+housekeeper duty wiring, reading bucket records rather than the local
+registry (`08e134d`, `dc30c28`); and the IAM surface, custom-domain CNAME
+guidance, and the steering health-probe's cert coverage plus 200 handler
+(`e83dc6f`..`460ac9b`) are all merged. Every box today has
+`CARLOS_STEERING_ZONE_ID` unset, so the duty logs once at arm and calls
+no AWS API — this is the stage-4 code drop; stage 5 (arming a real
+deployment) has not run anywhere, see the plan's rollout notes for the
+sequence.
+
+**DNS.** Route53 latency records — **Route53-only in v1**: no DNSimple
+path for steering exists or is planned near-term; both production zones
+are already Route53, so this is a stated scope boundary, not a gap. A
+steered apps-domain hostname gets one latency A record per armed edge
+(TTL 60), `SetIdentifier` = the box label, `Region` = the edge's AWS
+region (the `region` edges-file field, Part 3's amendment above), bound
+to a Route53 health check on that edge's EIP.
+
+**Amendment (2026-08-22, T8, dated correction — the plan's Global
+Constraints flagged this before Task 6 shipped, and this spec's original
+wording ["Console-driven through the existing zone machinery"] is
+corrected here rather than left standing):** the console SETS the
+`steering` field (member-settable, per Part 3's amendment above) — it
+never touches Route53. The elected HOUSEKEEPER converges the zone, on
+its own
+5-minute-plus-jitter loop, and reads the desired set from **bucket
+records** (`provision.ListAllRecords`), never the lease-holder's local
+registry: routes are not uniformly provisioned (an exec/unit/socket
+route is homed to exactly one box and is therefore absent from every
+other box's registry), so a registry-sourced desired set would flap a
+home-boxed steered host to NXDOMAIN on every housekeeper lease
+migration — a real defect Task 6's review caught and fixed (`dc30c28`),
+not a hypothetical. "Never tofu-per-app" stands unchanged: tofu only
+ever provisions the zone-scoped IAM grant (Part 4's IAM below), never a
+per-route record.
+
+**The health check**, corrected from an earlier sketch that only said
+"HTTPS + SNI": `FullyQualifiedDomainName` and the TLS SNI are the
+synthetic steering hostname `edge.<apps-domain>` — never a member's own
+hostname — port 443, `GET /`. That hostname is one label SHALLOWER than
+the per-account wildcard parents an edge otherwise holds, so answering
+it needed its own mechanism, both halves verified in code rather than
+assumed: with steering armed, `*.<apps-domain>` itself joins the elected
+issuer's wildcard parent set (DNS-01 is the only path that can work
+here — the sole client that ever sends this SNI is the health checker,
+so a per-host order triggered lazily by the handshake would be
+cancelled with it, and a per-host exception would breach the
+exact-registry `Allowed` rule from PR #180 in two places); and every
+edge answers a dedicated 200 for `GET /` on that host, placed ahead of
+all other routing, because the hostname is not a registry route and
+would otherwise 404 — or, on a `-fallback` edge, 302, which Route53
+scores as healthy either way, a false-healthy check that never
+withdraws anything and explains nothing in the journal. Disclosed cost,
+the same property every per-account wildcard parent has had since it
+existed: a stranger's unknown one-label host under the apps domain now
+completes the TLS handshake before reaching the ordinary 404/302, where
+before arming it failed at the handshake. Non-issuer edges cannot answer
+the check until the wildcard reaches them — the cert mirror's 30s poll
+is the normal path, an hourly stand-down pass is the fallback if that
+wake is ever missed — so confirm per-EIP before treating steering as
+live; see the plan's rollout notes for the exact sequence.
+
+Custom domains: CNAME to the steering hostname (`edge.<apps-domain>`,
+itself latency-routed) gets full steering; apexes cannot CNAME, so apex
+guidance remains A-records-to-all-EIPs — round-robin without latency
+bias, documented as such in attach guidance. Edge death: health checks
+withdraw its records in ~90s globally — steered routes thereby get most
+of rung-2 warm standby for free, **provided an operator has also deleted
+the dead box's `control/edges/<box>.json`**: nothing else ever retires
+that file, so a terminated box's EIP is contributed to every fold
+forever and the health check is the only withdrawal (of the answer, not
+the record) — see the plan's rollout notes.
 
 **Failure modes.**
 - Edge dies: steered → fails away via health checks; unsteered routes
-  homed there are down until rung-1 recovery (unchanged today).
+  homed there are down until rung-1 recovery (unchanged today). Full
+  retirement is a two-step operator action (stop the box, then delete
+  its edges file) — see the DNS paragraph above.
 - Issuer dies: Part 2 — costs nothing for ~30 days.
 - Control-bucket region outage: global control freeze, edges serve
   last-converged state. Accepted.
 - Stale home map during a move: one 503 + Retry-After, healed in
   seconds; the hop guard makes loops structurally impossible.
 - Mesh-key rotation: dual-accept window.
+- **A genuine withdrawal of more than half the managed records** (a real
+  multi-box retirement) is refused by the converger's shrink guard on
+  EVERY tick, forever, with no override flag — by design, the same
+  refusal that protects against a short/truncated read. Recovery is an
+  operator deleting the records by hand, or withdrawing boxes in batches
+  under the limit. The housekeeper duty reports success (nil) on a
+  refused pass regardless — both safety refusals log loudly and return
+  nil, deliberately, so a five-minute error cadence does not bury the
+  one line that says what happened — so the operator surface for
+  steering health is the JOURNAL
+  (`journalctl -u carlos -g "^steering:"`), never the housekeeper's own
+  error log.
 
 **Rollout.** Stages 1–4 land dormant on single-box deployments
 (one-candidate elections; per-box keys with one box; no steered routes):
@@ -308,10 +441,16 @@ standby for free.
 2. Issuer election + cert distribution + challenge-anywhere.
 3. Backhaul: edges files, mesh key, hop serving + guard.
 4. Steering: record field, console/CLI setter, Route53 latency records +
-   health checks (tofu for the health-check scaffolding, console for
-   per-host records).
+   health checks — tofu provisions the IAM scaffolding only; the elected
+   housekeeper converges per-host records, never the console (corrected
+   2026-08-22, T8; see the DNS paragraph's dated amendment above).
+   **Implemented, dormant** (this Part's implementation-status block
+   above).
 5. Arm flagship AU alone; steer one static site and one exec app;
-   verify from real vantage points; then UK/US.
+   verify from real vantage points; then UK/US. **Not started — this is
+   the next operator action**, detailed in the plan's rollout notes
+   (tofu apply → env on both units → per-EIP wildcard verification →
+   guinea-pig host → vantage-point dig).
 6. Tito UK/SE: new region hosts + `carlos-tito-{uk,se}` data buckets in
    teamtito/carlos-infrastructure; second deployment of a proven
    pattern. (This is where the original UK/SE member request lands —
@@ -325,6 +464,18 @@ the door-ACL-never-reads-certs guard. Steering verified live per edge
 with `curl --resolve` and geo vantage checks; the Route53 record shape
 gets a tofu-plan golden. Every stage keeps the full `go build/vet/test`
 gate green with stages dormant.
+
+**Amendment (2026-08-22, T8):** the steering sentence above describes
+the STAGE-5 ROLLOUT verification, not automated test coverage that
+exists today — stated plainly so Part 4's claims match what actually
+shipped. The automated coverage is Task 5's fake-Route53-API suite
+(`internal/steering/route53_test.go`) and Task 7's steering-probe suite
+(`internal/edge/steeringprobe_test.go`); there is no tofu-plan golden —
+the region-host module has no test harness at all (stated at Task 7;
+`tofu validate`/`tofu fmt` are the only automated tofu checks) — and the
+`curl --resolve`/geo-vantage checks are manual, operator-run steps, not
+CI. See the plan's rollout notes for the exact arming and verification
+sequence.
 
 ## Anticipated, not built
 
@@ -348,6 +499,13 @@ Committed shapes so neither feature requires unwinding this spec:
    then-cutover — the opposite of fleet-placement's D6
    state-does-not-follow ruling, deliberately), and region-aware unit
    economics.
+3. **Per-pool steering** (added 2026-08-22, T8): v1 refuses
+   `steering:"latency"` outright on any route whose `Pool != ""` (Part 3's
+   pool-rail amendment) rather than scoping its latency records to the
+   armed edges that actually serve that pool. Scoping the desired-state
+   fold by pool membership is the natural extension — the fold already
+   carries `Pool` on every candidate route — deferred because no
+   pool-scoped deployment steers yet, not because it is hard.
 
 ## Non-goals
 
