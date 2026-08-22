@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -24,10 +25,14 @@ import (
 //
 // It deliberately reproduces the real API's refusals that matter to this
 // converger: DELETE of a record that is not present errors (Route53's
-// InvalidChangeBatch), ListTagsForResources refuses more than 10 ids, and
+// InvalidChangeBatch), a name+type may not hold BOTH a plain record and a
+// routing-policy record set (also InvalidChangeBatch, and it takes the whole
+// atomic batch with it), ListTagsForResources refuses more than 10 ids, and
 // DeleteHealthCheck of a check still referenced by a record errors
 // (HealthCheckInUse). A fake that is more permissive than the service would
-// let a bug through.
+// let a bug through — the plain-vs-policy rule is in here precisely because
+// an earlier version of this file was more permissive and enshrined a zone
+// state Route53 forbids.
 type fakeR53 struct {
 	records []r53types.ResourceRecordSet
 	checks  []r53types.HealthCheck
@@ -107,12 +112,15 @@ func (f *fakeR53) ChangeResourceRecordSets(ctx context.Context, in *route53.Chan
 	if in.ChangeBatch == nil || len(in.ChangeBatch.Changes) == 0 {
 		return nil, errors.New("fake: empty change batch")
 	}
+
+	// A batch is ATOMIC: project it onto a copy, validate the result, and
+	// commit only if the whole thing is legal.
+	projected := append([]r53types.ResourceRecordSet(nil), f.records...)
 	for _, c := range in.ChangeBatch.Changes {
-		f.submitted = append(f.submitted, c)
 		rr := *c.ResourceRecordSet
 		key := rrKey(rr)
 		idx := -1
-		for i, have := range f.records {
+		for i, have := range projected {
 			if rrKey(have) == key {
 				idx = i
 				break
@@ -121,19 +129,40 @@ func (f *fakeR53) ChangeResourceRecordSets(ctx context.Context, in *route53.Chan
 		switch c.Action {
 		case r53types.ChangeActionUpsert:
 			if idx >= 0 {
-				f.records[idx] = rr
+				projected[idx] = rr
 			} else {
-				f.records = append(f.records, rr)
+				projected = append(projected, rr)
 			}
 		case r53types.ChangeActionDelete:
 			if idx < 0 {
 				return nil, fmt.Errorf("fake: InvalidChangeBatch: no such record %s", key)
 			}
-			f.records = append(f.records[:idx], f.records[idx+1:]...)
+			projected = append(projected[:idx], projected[idx+1:]...)
 		default:
 			return nil, fmt.Errorf("fake: unsupported action %q", c.Action)
 		}
 	}
+
+	// Route53's rule: for one (name, type), either a single simple record OR
+	// a set of routing-policy records — never both.
+	type nt struct{ name, typ string }
+	plain, policy := map[nt]bool{}, map[nt]bool{}
+	for _, rr := range projected {
+		k := nt{strings.ToLower(aws.ToString(rr.Name)), string(rr.Type)}
+		if aws.ToString(rr.SetIdentifier) == "" {
+			plain[k] = true
+		} else {
+			policy[k] = true
+		}
+	}
+	for k := range plain {
+		if policy[k] {
+			return nil, fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s cannot be both a simple record and a routing-policy record set", k.name, k.typ)
+		}
+	}
+
+	f.submitted = append(f.submitted, in.ChangeBatch.Changes...)
+	f.records = projected
 	sort.SliceStable(f.records, func(i, j int) bool { return rrKey(f.records[i]) < rrKey(f.records[j]) })
 	return &route53.ChangeResourceRecordSetsOutput{}, nil
 }
@@ -533,6 +562,7 @@ func TestConvergeStaticRecordsUntouched(t *testing.T) {
 	}
 	before := recordNames(f.records)
 
+	buf := captureLog(t)
 	want := append([]desiredRecord{dublinRec}, hostRecs("app.example.com.", dublinRec)...)
 	mustConverge(t, f, want)
 
@@ -555,11 +585,167 @@ func TestConvergeStaticRecordsUntouched(t *testing.T) {
 			t.Errorf("record %s disappeared", name)
 		}
 	}
-	// the plain A for the steered name still stands beside the latency ones
-	// (different (name,type,SetIdentifier) keys — no collision).
+
+	// app.example.com. already holds a PLAIN A record. Route53 forbids a
+	// name from holding both a simple record and a latency record set, and
+	// change batches are atomic — so writing a latency record there would
+	// not merely fail for that name, it would take every other steering
+	// record in the zone down with it, on every tick, forever. The name is
+	// skipped entirely: no upsert, no delete, and loudly.
+	for _, c := range f.submitted {
+		if strings.EqualFold(aws.ToString(c.ResourceRecordSet.Name), "app.example.com.") {
+			t.Errorf("submitted a change for the plain-record-conflicted name: %s %s", c.Action, rrKey(*c.ResourceRecordSet))
+		}
+	}
+	if !strings.Contains(buf.String(), "SKIPPING app.example.com.") {
+		t.Errorf("the conflict was not named in the log; log = %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "9.9.9.9") {
+		t.Errorf("the log did not name the conflicting record's value; log = %q", buf.String())
+	}
 	plain := find(t, f, "app.example.com.", "")
-	if aws.ToInt64(plain.TTL) != 300 {
-		t.Errorf("the static app.example.com. A record was rewritten: TTL %d", aws.ToInt64(plain.TTL))
+	if aws.ToInt64(plain.TTL) != 300 || aws.ToString(plain.ResourceRecords[0].Value) != "9.9.9.9" {
+		t.Errorf("the operator's app.example.com. A record was changed: TTL %d value %v", aws.ToInt64(plain.TTL), plain.ResourceRecords)
+	}
+
+	// ...and the OTHER name's record still lands. One conflicting name must
+	// not wedge the whole zone.
+	edgeRR := find(t, f, "edge.example.com.", "dublin")
+	if aws.ToString(edgeRR.ResourceRecords[0].Value) != "1.2.3.4" {
+		t.Errorf("the unconflicted name did not converge: %v", edgeRR.ResourceRecords)
+	}
+	if f.nChangeRecords != 1 {
+		t.Errorf("want 1 change batch (the unconflicted name), got %d", f.nChangeRecords)
+	}
+}
+
+// TestFakeRejectsPlainVsPolicyConflict proves the fake's new refusal is real,
+// so the skip above is a fix and not a tautology: submitting the batch the
+// converger used to submit does fail, atomically, taking an unrelated and
+// perfectly legal change in the same batch down with it.
+func TestFakeRejectsPlainVsPolicyConflict(t *testing.T) {
+	f := newFake()
+	f.records = []r53types.ResourceRecordSet{staticA("app.example.com.", "9.9.9.9")}
+
+	latency := r53types.ResourceRecordSet{
+		Name: aws.String("app.example.com."), Type: r53types.RRTypeA,
+		SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
+		ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("1.2.3.4")}},
+	}
+	innocent := r53types.ResourceRecordSet{
+		Name: aws.String("edge.example.com."), Type: r53types.RRTypeA,
+		SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
+		ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("1.2.3.4")}},
+	}
+	_, err := f.ChangeResourceRecordSets(context.Background(), &route53.ChangeResourceRecordSetsInput{
+		HostedZoneId: aws.String(testZone),
+		ChangeBatch: &r53types.ChangeBatch{Changes: []r53types.Change{
+			{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &innocent},
+			{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &latency},
+		}},
+	})
+	if err == nil {
+		t.Fatalf("the fake accepted a plain-plus-latency name — it is more permissive than Route53")
+	}
+	if !strings.Contains(err.Error(), "InvalidChangeBatch") {
+		t.Errorf("wrong error: %v", err)
+	}
+	if len(f.records) != 1 {
+		t.Fatalf("the batch was not atomic: %v", recordNames(f.records))
+	}
+}
+
+// TestConvergeShrinkGuard is FINDING 1: the empty-desired-set refusal only
+// catches a read that returned NOTHING. A SHORT read has a non-empty want and
+// would delete every record for the members that went missing — NXDOMAIN for
+// a live steered host. A pass that would remove most of what it manages must
+// refuse and describe itself instead.
+func TestConvergeShrinkGuard(t *testing.T) {
+	// 2 names x 2 edges = 4 managed records.
+	full := append([]desiredRecord{dublinRec, oregonRec}, hostRecs("app.example.com.", dublinRec, oregonRec)...)
+
+	t.Run("deleting 3 of 4 refuses with zero writes and names them", func(t *testing.T) {
+		f := newFake()
+		mustConverge(t, f, full)
+		before := f.writes()
+		state := recordNames(f.records)
+
+		buf := captureLog(t)
+		// A short read that saw only one edge and only the synthetic name.
+		mustConverge(t, f, []desiredRecord{dublinRec})
+
+		if got := f.writes() - before; got != 0 {
+			t.Fatalf("the refused pass made %d write calls, want 0", got)
+		}
+		if len(f.deletedChecks) != 0 {
+			t.Errorf("the refused pass GC'd checks: %v", f.deletedChecks)
+		}
+		if got := recordNames(f.records); !reflect.DeepEqual(got, state) {
+			t.Fatalf("the zone changed: %v -> %v", state, got)
+		}
+		logged := buf.String()
+		if !strings.Contains(logged, "refusing to converge") {
+			t.Errorf("the refusal was not logged; log = %q", logged)
+		}
+		// all three intended deletions named by (name, setid)
+		for _, want := range []string{
+			"would delete edge.example.com. (set oregon",
+			"would delete app.example.com. (set dublin",
+			"would delete app.example.com. (set oregon",
+		} {
+			if !strings.Contains(logged, want) {
+				t.Errorf("log does not name %q; log = %q", want, logged)
+			}
+		}
+	})
+
+	t.Run("deleting 1 of 4 proceeds", func(t *testing.T) {
+		f := newFake()
+		mustConverge(t, f, full)
+
+		// drop exactly one record: app.example.com. on oregon
+		var want []desiredRecord
+		for _, rec := range full {
+			if rec.Name == "app.example.com." && rec.Box == "oregon" {
+				continue
+			}
+			want = append(want, rec)
+		}
+		mustConverge(t, f, want)
+
+		if len(f.records) != 3 {
+			t.Fatalf("want 3 records left, got %v", recordNames(f.records))
+		}
+		for _, rr := range f.records {
+			if strings.EqualFold(aws.ToString(rr.Name), "app.example.com.") && aws.ToString(rr.SetIdentifier) == "oregon" {
+				t.Errorf("the ordinary deletion did not happen")
+			}
+		}
+	})
+
+	t.Run("the floor lets a small zone shrink", func(t *testing.T) {
+		// 2 managed records; half of 2 is 1, but the floor allows 2.
+		f := newFake()
+		two := []desiredRecord{dublinRec, oregonRec}
+		mustConverge(t, f, two)
+		mustConverge(t, f, append(hostRecs("app.example.com.", dublinRec), dublinRec))
+		if len(f.records) != 2 {
+			t.Fatalf("want 2 records, got %v", recordNames(f.records))
+		}
+	})
+}
+
+// TestShrinkLimit pins the threshold arithmetic on its own — the zone-level
+// test above can only exercise the sizes it happens to build.
+func TestShrinkLimit(t *testing.T) {
+	tests := []struct{ managed, want int }{
+		{0, shrinkFloor}, {1, shrinkFloor}, {2, shrinkFloor}, {4, shrinkFloor},
+		{6, 3}, {10, 5}, {11, 5}, {100, 50},
+	}
+	for _, tt := range tests {
+		if got := shrinkLimit(tt.managed); got != tt.want {
+			t.Errorf("shrinkLimit(%d) = %d, want %d", tt.managed, got, tt.want)
+		}
 	}
 }
 
