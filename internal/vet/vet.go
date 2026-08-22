@@ -53,11 +53,7 @@ func Check(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, ap
 	}
 
 	// Deterministic problem order: artifacts by map key.
-	keys := make([]string, 0, len(m.Artifacts))
-	for k := range m.Artifacts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := artifactKeys(m.Artifacts)
 
 	var problems []string
 	var bootBytes []byte // verified bytes of the artifact this platform runs
@@ -96,6 +92,55 @@ func Check(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, ap
 		}
 	}
 	return problems
+}
+
+// artifactKeys returns m's artifact map keys sorted, so both Check and
+// Advisories iterate a release's artifacts in the same deterministic order.
+func artifactKeys(artifacts map[string]release.Artifact) []string {
+	keys := make([]string, 0, len(artifacts))
+	for k := range artifacts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// Advisories re-inspects an already-shipped release for guidance that is
+// never a contract failure — today, just unstripped binaries (debugsections.go).
+// It is a SEPARATE channel from Check's problems on purpose: Check's
+// []string return is treated by every caller as "non-empty means fail"
+// (see e2e_test.go), and an unstripped binary is a missed optimisation, not
+// a broken release — folding it into problems would fail vets of every
+// existing app that has never passed -ldflags="-s -w". Advisories is the
+// distinct-exported-function option (over a second Check return value, or
+// printing straight from the CLI): it keeps Check's signature and problem
+// semantics untouched everywhere else that calls it, and gives Advisories
+// its own doc comment and its own tests rather than overloading Check's.
+//
+// Errors are swallowed exactly the way Check's boot-skip path swallows an
+// unlistenable sandbox: a manifest that can't be read, or an artifact that
+// can't be fetched, yields no advisories rather than a second error
+// surface an operator has to reason about — Check already owns reporting
+// that as a problem.
+func Advisories(ctx context.Context, s release.Store, acct, app, version string) []string {
+	m, err := release.GetManifest(ctx, s, acct, app, version)
+	if err != nil || m.Kind != "binary" {
+		return nil
+	}
+	var notes []string
+	for _, k := range artifactKeys(m.Artifacts) {
+		a := m.Artifacts[k]
+		b, _, err := release.GetQualified(ctx, s, release.ArtifactKey(acct, app, version, a.File))
+		if err != nil {
+			continue
+		}
+		n, ok := DebugSectionBytesFromData(b)
+		if !ok || n <= 0 {
+			continue
+		}
+		notes = append(notes, DebugAdvisory(k, n))
+	}
+	return notes
 }
 
 // canListenUnix probes whether this environment permits unix-socket
@@ -206,6 +251,11 @@ func Run(args []string) {
 	problems := Check(context.Background(), s, pub, *acct, *app, *ver, *boot)
 	if len(problems) == 0 {
 		fmt.Printf("vet: %s %s OK\n", *app, *ver)
+		// Advisories only on the clean path: a release with problems isn't
+		// worth guessing about further, and Check already owns reporting it.
+		for _, note := range Advisories(context.Background(), s, *acct, *app, *ver) {
+			fmt.Printf("vet: %s %s: note: %s\n", *app, *ver, note)
+		}
 		return
 	}
 	for _, p := range problems {

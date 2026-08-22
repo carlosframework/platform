@@ -33,6 +33,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
+	"github.com/carlosframework/platform/internal/vet"
 )
 
 // stdout is the print seam for the four release-pipeline verbs that now
@@ -1884,6 +1885,57 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "%s %s %s (%d artifacts)\n", colorFor(stdout).ok("shipped"), *app, shipVersion, len(files))
+	printUnstrippedAdvisoriesFromData(*kind, files)
+}
+
+// printUnstrippedAdvisoriesFromData is runShip's (direct-mode) half of the
+// unstripped-binary advisory: bytes are already in memory here (the addFile
+// closure above built `files` from disk), so it goes straight through
+// vet.DebugSectionBytesFromData rather than reading anything a second time.
+// kind:static is skipped outright — its one artifact is site.tar.gz, never
+// an ELF binary — and vet's own fail-silent rule covers everything else: a
+// non-ELF artifact or a parse error prints nothing, never an error.
+func printUnstrippedAdvisoriesFromData(kind string, files map[string][]byte) {
+	if kind != "binary" {
+		return
+	}
+	for _, name := range sortedFileNames(files) {
+		n, ok := vet.DebugSectionBytesFromData(files[name])
+		if !ok || n <= 0 {
+			continue
+		}
+		mutedf(stdout, "note: %s", vet.DebugAdvisory(name, n))
+	}
+}
+
+// printUnstrippedAdvisoriesFromPaths is runShipAPI's half of the same
+// advisory: this body only ever holds file PATHS (artifacts are streamed
+// from disk, per its doc comment above), so it reads through
+// vet.DebugSectionBytes rather than buffering a second copy of a
+// potentially large binary into memory just to check it.
+func printUnstrippedAdvisoriesFromPaths(kind string, files map[string]string) {
+	if kind != "binary" {
+		return
+	}
+	for _, name := range sortedFileNames(files) {
+		n, ok := vet.DebugSectionBytes(files[name])
+		if !ok || n <= 0 {
+			continue
+		}
+		mutedf(stdout, "note: %s", vet.DebugAdvisory(name, n))
+	}
+}
+
+// sortedFileNames gives both advisory printers a deterministic order —
+// generic over the two files-map shapes (bytes in direct mode, paths in API
+// mode) ship's two bodies use.
+func sortedFileNames[V any](files map[string]V) []string {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // readCapabilities is the ship-time declaration surface: a file holding
@@ -2027,6 +2079,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	} else {
 		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, res.Version)
 	}
+	printUnstrippedAdvisoriesFromPaths(kind, files)
 	return nil
 }
 
