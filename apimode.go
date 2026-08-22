@@ -2055,6 +2055,31 @@ type apiInstanceManifest struct {
 	Seed    []string `json:"seed"`
 }
 
+// enableError carries the instances-manifest door's STATUS alongside its
+// message. apiErrorFromBody collapses a refusal to its sentence, which is
+// right for a message a member reads and wrong for a decision a caller has
+// to make: the deploy mint must tell "this deployment has no platform host
+// to give" from "your credential just lost authority", and reading English
+// to do it is the mistake errAmbiguousChannel's comment records. Same shape
+// as domainListError, for the same reason.
+type enableError struct {
+	status int
+	msg    string
+}
+
+func (e *enableError) Error() string { return e.msg }
+
+// enableUnavailable reports whether the deployment simply has no platform
+// host for this app: no apps domain configured at all (503), or an
+// instance domain an operator pinned elsewhere in store mode (409), which
+// this door refuses to speak for. Both mean "ask the member for a hostname
+// instead"; every other status is a real failure and must not be swallowed.
+func enableUnavailable(err error) bool {
+	var ee *enableError
+	return errors.As(err, &ee) &&
+		(ee.status == http.StatusServiceUnavailable || ee.status == http.StatusConflict)
+}
+
 // instancesEnable asks the console to write (or update) the app's instances
 // manifest under the account's own platform subdomain — the member-facing
 // half of `carlos instances enable` (issue #66). channel and seed are
@@ -2071,7 +2096,7 @@ func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string,
 		return apiInstanceManifest{}, err
 	}
 	if status != http.StatusOK {
-		return apiInstanceManifest{}, apiErrorFromBody(status, body)
+		return apiInstanceManifest{}, &enableError{status: status, msg: apiErrorFromBody(status, body).Error()}
 	}
 	var out apiInstanceManifest
 	if err := json.Unmarshal(body, &out); err != nil {
