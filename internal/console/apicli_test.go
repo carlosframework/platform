@@ -616,34 +616,65 @@ func TestAPIPromoteUnshippedVersion(t *testing.T) {
 	}
 }
 
-// TestAPIPromoteNoHotfix: the request struct has no hotfix field at all —
-// encoding/json silently ignores the unknown key, and the ladder gate still
-// refuses a skip exactly as it would with no such key present. There is no
-// way, from this door, to bypass the ladder.
-func TestAPIPromoteNoHotfix(t *testing.T) {
+// TestAPIPromoteHotfixIsOrderOnly: `hotfix` became a real field on this door
+// with release pipelines v2 (§5, and the CLI's own client-side refusal of
+// -hotfix in API mode goes with it). It bypasses ORDER, and that is the whole
+// of what it does — the stable rule a pipeline-less app carries still refuses
+// it, byte for byte.
+//
+// It replaces TestAPIPromoteNoHotfix, which pinned the previous shape (the
+// request struct had no such field, so the key was silently ignored). The
+// change is deliberate: the flag is the sanctioned, recorded bypass of the
+// ladder's ORDER, and it was never the thing standing between a token and
+// stable — the rung gate is.
+func TestAPIPromoteHotfixIsOrderOnly(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
 	shipVersion(t, fx, "titogo", "abc1234")
-	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-nohotfix")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-hotfix")
+	promoteURL := fx.ts.URL + "/api/cli/apps/bab/titogo/promote"
 
 	// abc1234 is on no rung yet (nothing has promoted it there), so promoting
 	// straight to "beta" is the ladder-ORDERING refusal (beta is entered from
 	// edge only) — not the "not a rung" arm a nested non-canary segment like
-	// "beta/x" would hit instead. hotfix:true rides along and must be inert.
-	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
-		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
+	// "beta/x" would hit instead.
+	status, out := postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "beta"}, token)
 	if status != http.StatusConflict {
-		t.Fatalf("ladder-skip promote with hotfix:true = %d %v, want 409 (hotfix must be inert)", status, out)
+		t.Fatalf("ladder-skip promote = %d %v, want 409", status, out)
 	}
 	if !strings.Contains(str(t, out, "error"), "beta is entered from edge only") {
 		t.Fatalf("ladder-skip error = %q, want the ladder-ordering refusal text", str(t, out, "error"))
 	}
-	// And the pointer must not exist — the promotion truly never happened.
 	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "beta"); err == nil {
 		t.Fatalf("beta channel exists after a refused promotion, want it absent")
+	}
+
+	// The same request with the flag lands, and the pointer records it.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
+	if status != http.StatusOK || str(t, out, "result") != "promoted" {
+		t.Fatalf("hotfixed ladder-skip = %d %v, want 200 promoted", status, out)
+	}
+	p := fx.channelVersion(t, "titogo", "beta")
+	if p.Version != "abc1234" {
+		t.Fatalf("beta serves %q, want abc1234", p.Version)
+	}
+	if len(p.Audit) == 0 || !p.Audit[0].Hotfix {
+		t.Fatalf("beta's audit trail = %+v, want the bypass recorded on the pointer", p.Audit)
+	}
+
+	// And it buys nothing at stable, which is a RULE, not an order.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "stable", "hotfix": true}, token)
+	if status != http.StatusForbidden {
+		t.Fatalf("hotfixed stable promote = %d %v, want the 403 passkey refusal", status, out)
+	}
+	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "stable"); err == nil {
+		t.Fatalf("stable channel exists after a refused promotion, want it absent")
 	}
 }
 

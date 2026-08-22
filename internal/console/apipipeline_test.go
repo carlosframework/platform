@@ -138,14 +138,18 @@ func TestAPIPipelineGetUnreadableIsNot502(t *testing.T) {
 	}
 }
 
-// TestAPIPipelinePutGuardedChannelInterimRefusal: until Task 8 builds the
-// real quorum flow, a PUT that edits, removes or reorders a channel whose
-// CURRENT stored rules already carry change_approvals >= 1 is refused (403)
-// rather than silently applied — the exact loophole spec §2 calls out
-// ("removing the channel or moving its position ... counts as an edit to
-// its entry"). Adding a guard where there was none is a tightening edit
-// against an UNGUARDED channel and goes straight through.
-func TestAPIPipelinePutGuardedChannelInterimRefusal(t *testing.T) {
+// TestAPIPipelinePutGuardedChannelProposes: a PUT that edits, removes or
+// reorders a channel whose CURRENT stored rules already carry
+// change_approvals >= 1 does not land — it becomes a pending change (202)
+// for the members to confirm in the console, which is the exact loophole
+// spec §2 calls out ("removing the channel or moving its position ... counts
+// as an edit to its entry"). Adding a guard where there was none is a
+// tightening edit against an UNGUARDED channel and goes straight through.
+//
+// The refusal this replaces was Task 6's interim 403, deliberately temporary
+// until the pending-change flow existed; what is pinned here — that no
+// guarded edit ever lands from a bearer token alone — is unchanged.
+func TestAPIPipelinePutGuardedChannelProposes(t *testing.T) {
 	fx := newConsoleFixture(t)
 	// A second member so a change_approvals of 2 (the re-tightening case
 	// below) is not itself refused by the member-count ceiling — this test
@@ -173,51 +177,56 @@ func TestAPIPipelinePutGuardedChannelInterimRefusal(t *testing.T) {
 	}
 
 	// Editing the guarded channel's bake — leaving its own guard untouched —
-	// is refused: 403, naming the quorum and pointing at the console.
+	// proposes: 202, naming the quorum, at zero confirmations, pointing at
+	// the console where the passkeys are.
 	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pipeline",
 		map[string]any{"channels": []map[string]any{
 			{"name": "edge"},
 			{"name": "production", "bake": "1h", "rules": map[string]any{"change_approvals": 1}},
 		}}, token)
-	if status != http.StatusForbidden {
-		t.Fatalf("guarded edit = %d %v, want 403", status, out)
+	if status != http.StatusAccepted {
+		t.Fatalf("guarded edit = %d %v, want 202", status, out)
 	}
-	if !strings.Contains(str(t, out, "error"), "1-member confirmation") {
-		t.Fatalf("guarded edit error = %v, want it to name the quorum", out["error"])
+	if str(t, out, "result") != "proposed" || str(t, out, "pending_id") == "" {
+		t.Fatalf("guarded edit = %v, want a proposal with a pending_id", out)
+	}
+	if num(t, out, "needed") != 1 || num(t, out, "confirmed") != 0 {
+		t.Fatalf("guarded edit = %v, want needed 1 / confirmed 0 — a token never counts", out)
 	}
 	if !strings.Contains(str(t, out, "console_url"), "/a/bab/apps/widget") {
 		t.Fatalf("guarded edit console_url = %v, want the app page", out["console_url"])
 	}
 
-	// Removing the guarded channel is refused the same way.
+	// Removing the guarded channel proposes the same way.
 	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pipeline",
 		map[string]any{"channels": []map[string]any{{"name": "edge"}}}, token)
-	if status != http.StatusForbidden {
-		t.Fatalf("removing the guarded channel = %d %v, want 403", status, out)
+	if status != http.StatusAccepted {
+		t.Fatalf("removing the guarded channel = %d %v, want 202", status, out)
 	}
 
-	// Reordering it is refused the same way.
+	// Reordering it proposes the same way.
 	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pipeline",
 		map[string]any{"channels": []map[string]any{
 			{"name": "production", "rules": map[string]any{"change_approvals": 1}},
 			{"name": "edge"},
 		}}, token)
-	if status != http.StatusForbidden {
-		t.Fatalf("reordering the guarded channel = %d %v, want 403", status, out)
+	if status != http.StatusAccepted {
+		t.Fatalf("reordering the guarded channel = %d %v, want 202", status, out)
 	}
 
-	// Re-tightening it further (raising its OWN approvals count) is refused
+	// Re-tightening it further (raising its OWN approvals count) proposes
 	// too — the CURRENT stored rule is what gates, not the proposed one.
 	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pipeline",
 		map[string]any{"channels": []map[string]any{
 			{"name": "edge"},
 			{"name": "production", "rules": map[string]any{"change_approvals": 2}},
 		}}, token)
-	if status != http.StatusForbidden {
-		t.Fatalf("re-tightening the guarded channel = %d %v, want 403", status, out)
+	if status != http.StatusAccepted {
+		t.Fatalf("re-tightening the guarded channel = %d %v, want 202", status, out)
 	}
 
-	// None of the refused attempts moved the stored pipeline.
+	// None of the proposals moved the stored pipeline: a proposal is a row in
+	// the console's database, never a write to the bucket.
 	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pipeline", token)
 	if status != http.StatusOK {
 		t.Fatalf("pipeline get = %d %v", status, out)

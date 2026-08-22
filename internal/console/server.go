@@ -741,6 +741,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
+	// The pending-change doors (pendinghandlers.go, release pipelines v2 §4):
+	// confirm is member-gated with the passkey step-up LAST, reject is the
+	// proposer's or an owner's and deliberately carries no step-up — refusing
+	// authority is not exercising it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pending/{id}/confirm", s.handlePendingConfirm)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pending/{id}/reject", s.handlePendingReject)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
@@ -2634,13 +2640,30 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
+	// Which gate this promotion meets is the pipeline's answer (release
+	// pipelines v2 §5), so the pipeline is read before any of them. An
+	// unreadable one refuses: "not safely nil" must never fall back to the
+	// legacy ladder under the app that opted out of it.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: promote %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
 	// The stable rung's owner gate fires BEFORE the confirm card: a member
 	// probing an owner-only promote must meet the byte-identical 404, never a
 	// card that concedes the action would otherwise proceed. promoteGate
 	// re-checks this for owners on the confirmed POST; the duplication is the
 	// point — the confirm step must sit strictly between owner 404 and
 	// requireFreshAuth without weakening either.
-	if rung, _ := release.Rung(channel); rung == release.RungStable && role != RoleOwner {
+	//
+	// Legacy path only. A PIPELINED app's channel named "stable" is an
+	// app-defined channel that happens to share a rung's name, and its gates
+	// are the ones its pipeline declares (spec §7: the unconditional
+	// stable-passkey becomes legacy-path-only) — reading the rung table for
+	// it would impose an owner rule the account never asked for and cannot
+	// remove.
+	if rung, _ := release.Rung(channel); pipe == nil && rung == release.RungStable && role != RoleOwner {
 		http.NotFound(w, r)
 		return
 	}
@@ -2648,12 +2671,38 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version)
 		return
 	}
-	// The rung's own gate, LAST — after membership, after the app check, after
-	// CSRF, and after every refusal that costs nothing. Order is load-bearing:
-	// a non-member must meet the byte-identical 404 before step-up is ever
-	// mentioned, or the redirect into Keymail would confirm what the 404 is
-	// there to hide.
-	if !s.promoteGate(w, r, addr, raw, role, channel) {
+	// The channel's own gate, LAST — after membership, after the app check,
+	// after CSRF, and after every refusal that costs nothing. Order is
+	// load-bearing: a non-member must meet the byte-identical 404 before
+	// step-up is ever mentioned, or the redirect into Keymail would confirm
+	// what the 404 is there to hide.
+	if !s.promoteGate(w, r, addr, raw, role, channel, pipe) {
+		return
+	}
+	// An approvals rule turns the promotion into a proposal — but only now,
+	// with the proposer's presence just proved by promoteGate's step-up,
+	// which is what earns their own confirmation its place in the quorum
+	// (spec §4). Order is checked first, so a proposal that could never
+	// execute never goes out for signatures.
+	//
+	// `pipe != nil` is already implied by a nonzero rule — channelRules
+	// answers the zero ChannelRules for a nil pipeline — and is written out
+	// anyway, because VersionStage below DEREFERENCES the pipeline it is
+	// handed and would panic on nil.
+	if rules := channelRules(pipe, channel); pipe != nil && rules.PromoteApprovals >= 1 {
+		stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version, pipe)
+		if serr != nil {
+			log.Printf("console: promote %s/%s: stage: %v", acct.Sqid, app, serr)
+			back("err", "Could not work out where "+version+" sits in the pipeline. Nothing has been changed.")
+			return
+		}
+		if aerr := release.PipelinePromotionAllowed(pipe, stage, channel); aerr != nil {
+			back("err", "Promote refused: "+aerr.Error())
+			return
+		}
+		kind, msg := s.proposeThenExecute(ctx, acct, app, kindPromote,
+			promotePayload{Version: version, Channel: channel}, rules.PromoteApprovals, addr)
+		back(kind, msg)
 		return
 	}
 	// PromoteOnLadder, not Promote: the ladder is enforced here, not merely
@@ -2720,24 +2769,50 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// of this handler's box-consumed writes — the pointer and, when the
 	// checkbox was ticked, the production flag — in a single bump.
 	s.bumpSerial(ctx)
-	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
+	// Whether the boxes will actually hold this, said the same way the CLI
+	// door's `held` field says it (channelHeld, apicli.go): the window comes
+	// from the pipeline when there is one, and a PIPELINED app never consults
+	// the production flag at all — its bake policy is the pipeline's alone
+	// (spec §3), which is exactly what adopt.go does.
+	if holdWindow(pipe, channel) > 0 && (pipe != nil || baking) {
 		msg += " It goes live everywhere after the safety delay — rollbacks skip it."
 	}
 	back("ok", msg)
 }
 
-// promoteGate applies the gate the TARGET RUNG carries (pipelines spec §3's
-// gate table). Below stable, membership — which the caller has already
-// proved — is the gate, and this waves the promotion through.
+// promoteGate applies the gate the TARGET CHANNEL carries. Which table it
+// reads is the pipeline's answer, and the two are deliberately exclusive:
 //
-// Stable is different in kind: it puts a build in front of every user of the
-// app, so it takes an account OWNER, and a live session is not sufficient
-// proof that the owner is the one asking. A member probing it gets the same
-// 404 a stranger gets, and only then, last of all, is the passkey demanded.
+//	pipe == nil — the legacy ladder (pipelines spec §3's gate table). Below
+//	  stable, membership — which the caller has already proved — is the gate,
+//	  and this waves the promotion through. Stable is different in kind: it
+//	  puts a build in front of every user of the app, so it takes an account
+//	  OWNER, and a live session is not sufficient proof that the owner is the
+//	  one asking.
+//	pipe != nil — the channel's own declared rules (release pipelines v2 §2).
+//	  A passkey rule, or an approvals rule (whose every confirmation is
+//	  passkey-backed, the proposer's included), demands the step-up; a channel
+//	  with neither — and every channel outside the pipeline, canary/* included
+//	  — is waved through on membership. There is no owner rule on this path:
+//	  the pipeline says what a channel costs, and ownership is not one of the
+//	  things it can say (spec §2). That places the weight on WHO MAY WRITE A
+//	  PIPELINE — any member of the account, or an admin-role service
+//	  credential (handleAPIPipelinePut) — so an account that wants a channel
+//	  only its owner can promote onto expresses that as a passkey plus
+//	  approvals, not by naming the channel after a rung.
 //
-// It returns false when it has already written the response — either the 404
-// or the step-up redirect — and the caller must simply return.
-func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, role, channel string) bool {
+// The ORDER is the same on both paths and is the load-bearing part: the
+// byte-identical 404 first, requireFreshAuth strictly last. It returns false
+// when it has already written the response — either the 404 or the step-up
+// redirect — and the caller must simply return.
+func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, role, channel string, pipe *release.Pipeline) bool {
+	if pipe != nil {
+		rules := channelRules(pipe, channel)
+		if !rules.Passkey && rules.PromoteApprovals < 1 {
+			return true
+		}
+		return s.requireFreshAuth(w, r, addr, raw)
+	}
 	if rung, _ := release.Rung(channel); rung != release.RungStable {
 		return true
 	}
@@ -2926,32 +3001,56 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	// never bakes as "fast-tracked past the bake window", forever.
 	//
 	// Placed HERE, after both owner gates, and not with the cheap refusals
-	// above: HoldFor is pure vocabulary and leaks nothing on its own, but a
+	// above: the window is pure vocabulary and leaks nothing on its own, but a
 	// refusal that fires before the owner check would make this endpoint's
-	// response vary with the channel name for a NON-OWNER, who must see the
-	// byte-identical 404 and nothing else. The mandated order (session → CSRF
-	// → owner 404 → requireFreshAuth LAST) then leaves only this spot. The
-	// cost is a passkey tap spent on a refusal; the alternative is an oracle.
-	if release.HoldFor(release.DefaultHolds, channel) == 0 {
+	// response vary with the channel name — and now with the app's PIPELINE —
+	// for a NON-OWNER, who must see the byte-identical 404 and nothing else.
+	// The mandated order (session → CSRF → owner 404 → requireFreshAuth LAST)
+	// then leaves only this spot. The cost is a passkey tap spent on a
+	// refusal; the alternative is an oracle.
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	// holdWindow, not HoldFor: a pipelined channel's window is its own, for a
+	// name the legacy table may never have heard of — and an app that
+	// declared a 0s bake on a channel has nothing to waive there either.
+	// An unreadable pipeline refuses rather than falling back to the legacy
+	// table, which could offer a waiver on a channel the pipeline gives no
+	// window at all.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: fast-track %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
+	if holdWindow(pipe, channel) == 0 {
 		back("err", "Channel "+channel+" has no safety delay running — there is nothing to skip.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+	// The head is read here rather than only when a pin is present, because a
+	// proposal has to PIN the build it waives: what gets confirmed must be a
+	// specific version, not "whatever this channel carries whenever somebody
+	// gets round to it".
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+	if err != nil {
+		back("err", "Could not read channel "+channel+".")
+		return
+	}
 	// The card pinned the version whose window it offered to waive; if the
 	// channel has moved since, the waiver must not land on the newcomer.
 	// Pin-present-only, like the rollback pin: a pinless POST waives the
 	// current head, which is FastTrack's own contract.
-	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" {
-		cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
-		if err != nil {
-			back("err", "Could not read channel "+channel+".")
-			return
-		}
-		if cur.Version != pinned {
-			back("err", "Channel "+channel+" changed while you were confirming — review skipping the delay again.")
-			return
-		}
+	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" && cur.Version != pinned {
+		back("err", "Channel "+channel+" changed while you were confirming — review skipping the delay again.")
+		return
+	}
+	// change_approvals covers overriding a channel's bake as well as editing
+	// its entry (spec §2: "one field covers both changing and overriding").
+	// The step-up above already ran, so this proposal counts its proposer.
+	if rules := channelRules(pipe, channel); rules.ChangeApprovals >= 1 {
+		kind, msg := s.proposeThenExecute(ctx, acct, app, kindFastTrack,
+			fastTrackPayload{Channel: channel, Version: cur.Version}, rules.ChangeApprovals, addr)
+		back(kind, msg)
+		return
 	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {

@@ -12,16 +12,15 @@
 // day-to-day deploy work. A human member reaches it regardless of role: the
 // role gate in cliRoute only ever narrows a SERVICE credential.
 //
-// PUT is a stepping stone, not the finished gate. The real approval
-// machinery (spec §4's pending-change primitive: proposals, quorum,
-// passkey-confirmed counting) is Task 8. Until then, this door refuses
-// outright — 403, "finish in the console" — any edit that touches a channel
-// whose CURRENTLY STORED rules already demand change_approvals: a member
-// typing a bearer-token PUT must never be able to strip or reorder past a
-// rule that exists specifically to require more than one bearer token's
-// say-so. Tightening (raising a channel's own approvals, or adding a guard
-// where there was none) still goes straight through — only a channel the
-// stored pipeline ALREADY guards is closed off.
+// An edit that touches a channel whose CURRENTLY STORED rules already demand
+// change_approvals does not land from here: it becomes a PROPOSAL (202,
+// "finish in the console"), pinned to the pipeline it was composed against
+// and starting at zero confirmations, because a member typing a bearer-token
+// PUT must never be able to strip or reorder past a rule that exists
+// specifically to require more than one bearer token's say-so. Tightening
+// (raising a channel's own approvals, or adding a guard where there was none)
+// still goes straight through — only a channel the stored pipeline ALREADY
+// guards takes the quorum.
 package console
 
 import (
@@ -30,7 +29,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -144,12 +142,12 @@ func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
 			"approvals of %d exceed the account's %d member(s) — add members first", n, len(members)))
 		return
 	}
-	if ch, n := guardedEdit(cur, in.Channels); n > 0 {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": fmt.Sprintf(
-				"channel %s needs %d-member confirmation to change — finish in the console", ch, n),
-			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
-		})
+	if _, n := guardedEdit(cur, in.Channels); n > 0 {
+		// The guard is met by a QUORUM, not refused outright (release
+		// pipelines v2 §4): the edit becomes a proposal pinned to the
+		// pipeline it was composed against, at zero confirmations, and the
+		// members finish it in the console with their passkeys.
+		s.proposeOverAPI(w, acct, app, kindPolicy, policyProposal(cur, in.Channels), n, addr)
 		return
 	}
 	set, err := release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, in.Channels, addr)
@@ -167,18 +165,20 @@ func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ensureProductionForBakes(ctx, acct, app, set, addr)
-	s.audit(acct, app, addr, "pipeline", pipelineAuditDetail(set))
+	s.audit(acct, app, addr, "pipeline", pipelineAuditDetail(set, "cli"))
 	// Box-consumed (carlos-deploy §3): boxes read pipeline.json on the same
 	// fast pass channel pointers and config already ride.
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"pipeline": set})
 }
 
-// guardedEdit is the interim confirmation gate (this file's doc comment;
-// Task 8 replaces it with the real quorum flow). It reports the first
-// channel in cur whose CURRENTLY STORED rules demand change_approvals >= 1
-// and whose entry next does not preserve, plus that channel's quorum — or
-// ("", 0) when nothing guarded was touched.
+// guardedEdit is the confirmation gate on a policy write. It reports the
+// channel in cur whose CURRENTLY STORED rules demand the HIGHEST
+// change_approvals among those this edit touches, and that quorum — or
+// ("", 0) when nothing guarded was touched. The whole edit then proposes at
+// that quorum (handleAPIPipelinePut): an edit touching two guarded channels
+// must meet the stricter of them, or the looser one would be the way past the
+// stricter in the same request.
 //
 // cur is nil for an app that has never had a pipeline (GetPipeline's
 // (nil, nil) case): nothing is guarded yet, so nothing can be touched.
@@ -192,19 +192,29 @@ func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
 // is the loophole around every rule it carries." Only a channel cur did NOT
 // already guard is free to be added, removed or reordered without
 // confirmation.
+//
+// One boundary this DELIBERATELY leaves open, named here so it reads as
+// chosen rather than missed: swapping a guarded channel's PREDECESSOR changes
+// what may be promoted into it, and is not itself an edit to its entry. Spec
+// §2 scopes the guard to "this channel's entry in the pipeline", and the
+// predecessor's own entry is the thing being edited — so a predecessor swap
+// passes unless that predecessor is itself guarded. The promotion into the
+// guarded channel still meets every rule the guarded channel carries, which
+// is where its protection actually lives.
 func guardedEdit(cur *release.Pipeline, next []release.PipelineChannel) (string, int) {
 	if cur == nil {
 		return "", 0
 	}
+	name, quorum := "", 0
 	for i, c := range cur.Channels {
-		if c.Rules.ChangeApprovals < 1 {
+		if c.Rules.ChangeApprovals < 1 || c.Rules.ChangeApprovals <= quorum {
 			continue
 		}
 		if i >= len(next) || next[i] != c {
-			return c.Name, c.Rules.ChangeApprovals
+			name, quorum = c.Name, c.Rules.ChangeApprovals
 		}
 	}
-	return "", 0
+	return name, quorum
 }
 
 // ensureProductionForBakes is spec §3's old-binary mitigation: enabling a
@@ -297,7 +307,9 @@ func classifySetPipelineError(err error) (int, string) {
 // tell a one-line typo fix from a whole new ladder without opening the
 // bucket object themselves — and this row documents a POLICY rewrite, not a
 // routine write like a config var.
-func pipelineAuditDetail(p *release.Pipeline) string {
+// via names the door the write came through — "cli" for a direct PUT, or
+// what a confirmed proposal was proposed by and how many members signed off.
+func pipelineAuditDetail(p *release.Pipeline, via string) string {
 	names := make([]string, len(p.Channels))
 	for i, c := range p.Channels {
 		names[i] = c.Name
@@ -306,7 +318,8 @@ func pipelineAuditDetail(p *release.Pipeline) string {
 	if len(p.Channels) == 1 {
 		suffix = ""
 	}
-	return fmt.Sprintf("set the pipeline (%s; %d channel%s, cli)", strings.Join(names, " → "), len(p.Channels), suffix)
+	return fmt.Sprintf("set the pipeline (%s; %d channel%s, %s)",
+		strings.Join(names, " → "), len(p.Channels), suffix, via)
 }
 
 // holdWindow is the pipeline-aware form of release.HoldFor (bake.go), for

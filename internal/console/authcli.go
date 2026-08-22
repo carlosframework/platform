@@ -450,6 +450,12 @@ func (s *Server) registerCLIRoutes() {
 	// the ledgers and store families.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/pipeline", svcrole.Allow(svcrole.Publish), s.handleAPIPipelineGet)
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/pipeline", svcrole.Allow(svcrole.Admin), s.handleAPIPipelinePut)
+	// What the app is waiting on: the proposals a gated promote, fast-track
+	// or policy edit turned into (pendinghandlers.go). Read-only, and Publish
+	// like channels and releases — a proposal names no secret, and the CLI
+	// needs to see one precisely because it can never confirm one itself
+	// (spec §4: confirming takes a passkey, in the console).
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/pending", svcrole.Allow(svcrole.Publish), s.handleAPIPending)
 	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
 	// door and restore through the trashed-apps one, so each verb answers
 	// only for an app in the state it can act on — and both give a stranger
