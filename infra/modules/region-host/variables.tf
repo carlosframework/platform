@@ -77,6 +77,16 @@ variable "route53_zone_ids" {
   }
 }
 
+variable "steering_zone_ids" {
+  description = "Hosted-zone IDs the DNS-steering converger (internal/steering, a housekeeper duty) may write latency A records into, and whose health checks it may manage. Empty = no steering grant, which is every deployment that leaves CARLOS_STEERING_ZONE_ID unset. Normally ONE id: the zone holding the apps domain and any steered custom domains."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for z in var.steering_zone_ids : can(regex("^Z[A-Z0-9]+$", z))])
+    error_message = "steering_zone_ids entries must be bare hosted-zone ids (Z...), not /hostedzone/-prefixed paths or wildcards."
+  }
+}
+
 variable "enable_auto_recovery" {
   description = "Arm an EC2 auto-recovery alarm on the host (HA ladder rung 0)."
   type        = bool
