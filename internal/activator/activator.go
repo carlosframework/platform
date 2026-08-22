@@ -798,6 +798,47 @@ func (a *Service) Bounce(host string) bool {
 	return true
 }
 
+// BounceIfStale is Bounce with the cycle decision re-derived from live state:
+// gracefully stop host's exec child iff it is AWAKE and the build it execed
+// (spawnVersion) no longer matches the live/<host> symlink — the convergence
+// sweep's own comparison (ConvergeDecision), with ZERO grace. Reports whether
+// it cycled.
+//
+// It exists for the host package's root→agent bounce relay (bounce_relay.go):
+// a marker file is a request that can outlive its reason — an agent crash, a
+// box reboot, a repoint rolled back, a second repoint overtaking the first —
+// so the consumer must never take it as an instruction to cycle. Re-deriving
+// the decision here is what makes any stale marker harmless: no drift, no
+// cycle. The zero grace is the relay's whole point: the marker names a
+// deliberate, committed adoption, which is exactly the knowledge
+// ConvergeGrace exists to do without — observed drift of unknown cause keeps
+// the sweep's full grace, untouched.
+//
+// A symlink read error refuses (ConvergeDecision's rule: unknown is not
+// stale), and a not-awake entry refuses before any read. Like Bounce, this
+// can stop a process but can never, on any path, start one. staleSince is
+// carried through ConvergeDecision the same way the sweep carries it, so a
+// refusal here also clears (on convergence) or preserves (on read error) the
+// sweep's own grace clock rather than running a second, drifting copy of it.
+func (a *Service) BounceIfStale(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[host]
+	if e == nil || e.state != actAwake {
+		return false
+	}
+	cur, readErr := a.liveVer(host)
+	cycle, next := ConvergeDecision(cur, readErr, e.spawnVersion, e.staleSince, a.now(), 0)
+	e.staleSince = next
+	if !cycle {
+		return false
+	}
+	log.Printf("activator: %s serving %s but live symlink is now %s — bouncing onto the adopted build", host, e.spawnVersion, cur)
+	emitEvent(a.Logs, e.route, "info", "instance restarting (new release adopted)")
+	a.beginStopLocked(e)
+	return true
+}
+
 // stop drives awake→asleep: stop the child (its SIGTERM drain is the final
 // write), checkpoint what's on disk to S3 and release the lease, then forget
 // the entry. The local DB stays in place — it's the warm cache for the next
