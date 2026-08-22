@@ -78,6 +78,7 @@
 <p class="small">Safety delay: off — new versions go live as soon as they're promoted.{{if .Nudge}} {{icon "triangle-alert"}} This app looks like it's serving real users — consider turning it on, on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a>.{{end}}</p>
 {{end}}
 {{end}}
+{{template "pending" .}}
 {{if .Events}}
 <h2>Recent activity</h2>
 <ul class="feed">

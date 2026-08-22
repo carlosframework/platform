@@ -59,6 +59,15 @@ type promotePayload struct {
 	Version string `json:"version"`
 	Channel string `json:"channel"`
 	Hotfix  bool   `json:"hotfix,omitempty"`
+	// Rollback marks a proposal that came from the rollback door rather than
+	// promote (server.go's browser handleRollback, apicli.go's API rollback
+	// door) — additive, so a row written before this field existed still
+	// parses and simply renders as a promotion, exactly as it did before
+	// (Task 8 review: pendingSummary said "promote vX to Y" for a rollback,
+	// which is illegible to a confirmer who never asked for vX). Display
+	// only: both doors already pin the OLDER version as a promotion with
+	// Hotfix set, and execution (executePendingPromote) is unchanged by it.
+	Rollback bool `json:"rollback,omitempty"`
 }
 
 // policyPayload pins a pipeline edit: the full proposed channel list, plus
@@ -119,6 +128,14 @@ func pendingSummary(pc PendingChange) string {
 		var p promotePayload
 		if err := json.Unmarshal(pc.Payload, &p); err != nil {
 			return "promote " + pc.App
+		}
+		if p.Rollback {
+			// "roll back Y to vX", not "promote vX to Y" — the same pin, read
+			// the way a confirmer who never asked for vX can actually judge
+			// it (Task 8 review): a rollback proposal pins the OLDER version
+			// as a promotion (Hotfix, order bypassed), and this is display
+			// only — execution is untouched.
+			return "roll back " + p.Channel + " to " + p.Version
 		}
 		out := "promote " + p.Version + " to " + p.Channel
 		if p.Hotfix {

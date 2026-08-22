@@ -1,0 +1,22 @@
+{{define "pending"}}
+{{if .Pending}}
+<h2>Pending changes</h2>
+<p class="small">Proposed by a member and waiting on the rest — confirm with your passkey, or
+withdraw it. A change nobody acts on expires on its own after 7 days.</p>
+<ul class="feed">
+  {{range .Pending}}
+  <li>
+    <p>{{.Summary}} <span class="small">— {{.Confirmed}}/{{.Needed}} confirmed</span></p>
+    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/confirm" class="inline">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button type="submit" class="btn-sm">Confirm</button>
+    </form>
+    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/reject" class="inline">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button type="submit" class="btn-sm btn-danger">Reject</button>
+    </form>
+  </li>
+  {{end}}
+</ul>
+{{end}}
+{{end}}

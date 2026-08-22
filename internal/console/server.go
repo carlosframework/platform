@@ -737,6 +737,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
+	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
+	// GET renders the current (or default) channel list as an editable
+	// form; POST goes through the same guarded path the API PUT does.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettings)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettingsSave)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
@@ -909,6 +914,22 @@ type page struct {
 	Instances       *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events          []Event         // app page: recent console actions, newest first
 	CanPromote      bool            // a signing key is configured on this host
+
+	// Pending is the app page's pending-changes card (release pipelines v2
+	// §4, pendinghandlers.go): every unexpired, unexecuted change this app
+	// has, oldest first — a proposed promote, policy edit or fast-track,
+	// with its quorum progress and the confirm/reject buttons that post to
+	// Task 8's routes.
+	Pending []PendingChangeView
+
+	// The pipeline settings page (pipelinepage.go), GET/POST
+	// /a/{sqid}/apps/{app}/pipeline: PipelineRows is the current (or
+	// mid-edit draft) channel list as editable form rows, indexed ch.<i>.*;
+	// PipelineIsDefault is whether it's still the untouched one-channel
+	// default a fresh app is created with, which is when the two starter
+	// templates (Edge → Production, Full ladder) are worth offering.
+	PipelineRows      []PipelineFormRow
+	PipelineIsDefault bool
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -2150,6 +2171,11 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Events = events
 	}
+	if pcs, err := s.store.PendingChangesFor(acct.ID, app, time.Now()); err != nil {
+		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
+	} else {
+		p.Pending = pendingChangeViews(pcs)
+	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }
 
@@ -2165,7 +2191,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
-	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels)
+	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)
@@ -2903,10 +2929,27 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 			// leaves — a promotion of the older build, confirmed by a
 			// quorum, rather than a history pop.
 			kind, msg := s.proposeThenExecute(ctx, acct, app, kindPromote,
-				promotePayload{Version: target, Channel: channel, Hotfix: true},
+				promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true},
 				rules.PromoteApprovals, addr)
 			back(kind, msg)
 			return
+		}
+	} else if pipe == nil {
+		// Pre-existing gap (Task 8 review): the legacy ladder's stable rung
+		// carried NO gate at all on this door, while promoteGate takes
+		// owner+passkey for a PROMOTION onto it and the API door 403s a
+		// rollback of it outright — a rollback lands the same pointer write
+		// in front of the same users. Mirror promoteGate's legacy-path shape
+		// exactly: byte-identical 404 for a non-owner, requireFreshAuth last.
+		// Every other legacy rung is unchanged — membership alone, as before.
+		if rung, _ := release.Rung(channel); rung == release.RungStable {
+			if role != RoleOwner {
+				http.NotFound(w, r)
+				return
+			}
+			if !s.requireFreshAuth(w, r, addr, raw) {
+				return
+			}
 		}
 	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
@@ -3338,20 +3381,38 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
-// promoteChannelOptions is the per-row promote select's option list: the
-// ladder rungs first (so a fresh app with zero channels — nothing in
-// existing — still has somewhere to promote its first release), then any of
-// the app's existing channels not already a rung (canary/* and the like),
-// in their existing order. Ladder rungs are included whether or not the app
-// has them yet — promoting onto a rung that doesn't exist is exactly how it
-// comes to exist.
-func promoteChannelOptions(existing []ChannelView) []string {
-	rungs := []string{release.RungEdge, release.RungBeta, release.RungStable}
-	seen := make(map[string]bool, len(rungs))
-	options := make([]string, 0, len(rungs)+len(existing))
-	for _, r := range rungs {
-		options = append(options, r)
-		seen[r] = true
+// promoteChannelOptions is the per-row promote select's option list.
+//
+// For a pipelined app (pipe != nil), it's the pipeline's own declared
+// channels, IN PIPELINE ORDER — the app's promotion order comes from the
+// pipeline now (spec §5), not the frozen rungs, and offering a rung name a
+// pipelined app never declared would let a member promote somewhere the
+// pipeline itself refuses. Any existing channel outside the pipeline
+// (canary/*, a -hotfix target) is still offered after them, in existing
+// order, for the same reason the legacy path offers canary/*: it is a real,
+// already-published channel, whatever governs promoting onto it.
+//
+// For a legacy app (pipe == nil), it's the ladder rungs first (so a fresh
+// app with zero channels — nothing in existing — still has somewhere to
+// promote its first release), then any of the app's existing channels not
+// already a rung (canary/* and the like), in their existing order. Ladder
+// rungs are included whether or not the app has them yet — promoting onto a
+// rung that doesn't exist is exactly how it comes to exist.
+func promoteChannelOptions(existing []ChannelView, pipe *release.Pipeline) []string {
+	var first []string
+	if pipe != nil {
+		first = make([]string, len(pipe.Channels))
+		for i, c := range pipe.Channels {
+			first[i] = c.Name
+		}
+	} else {
+		first = []string{release.RungEdge, release.RungBeta, release.RungStable}
+	}
+	seen := make(map[string]bool, len(first))
+	options := make([]string, 0, len(first)+len(existing))
+	for _, name := range first {
+		options = append(options, name)
+		seen[name] = true
 	}
 	for _, ch := range existing {
 		if seen[ch.Name] {

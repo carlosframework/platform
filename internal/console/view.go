@@ -47,6 +47,21 @@ type AppView struct {
 	// is not deploying" a claim the page can back.
 	Mismatched    []MismatchedRoute
 	AllMismatched bool
+	// Pipeline is the app's declared release pipeline (release pipelines v2
+	// §2) — nil for a legacy app that has never opted in, or when the read
+	// failed (best-effort for a VIEW: a page that cannot read the object
+	// degrades to the legacy ladder rather than failing outright; a WRITE
+	// door such as handlePromote reads its own copy and refuses on error
+	// instead, which is the place that distinction is load-bearing).
+	Pipeline *release.Pipeline
+}
+
+// OneChannelPipeline reports whether this app has opted into a pipeline with
+// exactly one channel — spec §5's "hide the vocabulary entirely" case: no
+// ladder card, no promote form, no channel table on the app's pages at all,
+// only the releases list and the live marker.
+func (v AppView) OneChannelPipeline() bool {
+	return v.Pipeline != nil && len(v.Pipeline.Channels) == 1
 }
 
 // MismatchedRoute is one route whose stamped account disagrees with the
@@ -445,6 +460,16 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		}
 		seen[app] = true
 		channels := assembleChannels(ctx, s, pub, acct, app, now)
+		// Best-effort, view-only (see AppView.Pipeline's doc comment): an
+		// unreadable pipeline degrades this render to the legacy ladder
+		// rather than failing the whole page, matching every other
+		// best-effort read in this loop (ensureAccountManifest's sibling
+		// posture, assembleProduction's own Err-carrying fallback).
+		pipe, perr := release.GetPipeline(ctx, s, pub, acct, app)
+		if perr != nil {
+			log.Printf("console: assemble %s/%s: read pipeline: %v", acct, app, perr)
+			pipe = nil
+		}
 		mm := mismatchedByApp[app]
 		mismatch := ""
 		if len(mm) > 0 {
@@ -469,11 +494,12 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Domains:       domainsByApp[app],
 			Channels:      channels,
 			Canaries:      assembleCanaries(channels, byApp[app]),
-			Ladder:        assembleLadder(channels, byApp[app], now),
+			Ladder:        assembleLadder(channels, byApp[app], pipe, now),
 			Production:    pv,
 			RouteAccount:  mismatch,
 			Mismatched:    mm,
 			AllMismatched: len(mm) > 0 && len(mm) == routableByApp[app],
+			Pipeline:      pipe,
 		})
 	}
 	return out, nil

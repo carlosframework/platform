@@ -150,7 +150,11 @@ func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
 		s.proposeOverAPI(w, acct, app, kindPolicy, policyProposal(cur, in.Channels), n, addr)
 		return
 	}
-	set, err := release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, in.Channels, addr)
+	// writePipeline (pipelinepage.go) is the shared write tail: SetPipeline,
+	// the old-binary bake fallback, the audit row and the serial bump — the
+	// browser settings POST (Task 9) funnels through the same function
+	// rather than a second copy of it.
+	set, err := s.writePipeline(ctx, acct, app, in.Channels, addr, "cli")
 	if err != nil {
 		status, msg := classifySetPipelineError(err)
 		if status != http.StatusUnprocessableEntity {
@@ -164,11 +168,6 @@ func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, status, msg)
 		return
 	}
-	s.ensureProductionForBakes(ctx, acct, app, set, addr)
-	s.audit(acct, app, addr, "pipeline", pipelineAuditDetail(set, "cli"))
-	// Box-consumed (carlos-deploy §3): boxes read pipeline.json on the same
-	// fast pass channel pointers and config already ride.
-	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"pipeline": set})
 }
 

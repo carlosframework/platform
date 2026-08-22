@@ -938,7 +938,10 @@ func TestRollbackFlow(t *testing.T) {
 	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); !strings.Contains(body, `name="channel" value="stable"`) {
 		t.Fatal("no rollback button after stable gained history")
 	}
-	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
+	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
+	// — Task 8/9 review), so this walks the passkey round trip like every
+	// other stable-rung action.
+	status, loc, _ := postGated(t, fx, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("rollback = %d -> %q", status, loc)
@@ -954,10 +957,83 @@ func TestRollbackFlow(t *testing.T) {
 	// Same happy path, but posted from the releases tab (back=releases): the
 	// redirect must land back on the tab, not the app page. stable is v1 with
 	// v2 in history after the rollback above, so a second rollback is valid.
-	status, loc, _ = postForm(t, c, fx.u("/apps/kass/rollback"),
+	status, loc, _ = postGated(t, fx, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/releases") {
 		t.Fatalf("rollback with back=releases = %d -> %q, want %q", status, loc, fx.path("/apps/kass/releases"))
+	}
+}
+
+// TestLegacyStableRollbackGatedByOwnerAndStepUp pins the Task 8/9 review's
+// pre-existing-gap fix: a legacy (pipeline-less) app's stable rollback used
+// to carry NO gate at all on this door — while the API door 403s it outright
+// and a PROMOTION onto stable takes owner + passkey (promoteGate). It now
+// mirrors promoteGate's legacy-path shape exactly: byte-identical 404 for a
+// non-owner, requireFreshAuth last for an owner. A non-stable rung is
+// unchanged — membership alone, no owner or step-up gate.
+func TestLegacyStableRollbackGatedByOwnerAndStepUp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedChannel(t, fx, "kass", "stable", "v2") // history to roll back to
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// The owner, signed in FIRST — fx.setUser below points the fake OAuth
+	// provider at sam for the member checks, and signInPaul relies on the
+	// fixture's default (paul) at the moment it signs up.
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// A member: the byte-identical 404, same as a promotion onto stable.
+	fx.setUser("sam@keymail.dev")
+	cm := newBrowser(t)
+	signUp(t, fx, cm, "code-sam-rollback-stable")
+	if status, _, _ := postForm(t, cm, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {sessionToken(t, fx, cm)}, "channel": {"stable"}, "confirmed": {"1"}}); status != http.StatusNotFound {
+		t.Fatalf("member stable rollback = %d, want 404", status)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
+		t.Fatalf("stable moved to %s on a refused member rollback", p.Version)
+	}
+
+	// The owner: a plain POST with no step-up does not move the pointer — it
+	// is redirected into Keymail's re-authentication, same as a stable
+	// promotion (TestLadderPromoteToStableNeedsStepUp). The fake OAuth
+	// provider's identity is reset to paul first — the member check above
+	// left it pointed at sam, and completing the step-up exchanges a code
+	// against whatever address is currently configured there.
+	fx.setUser("paul@keymail.dev")
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up owner stable rollback = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
+		t.Fatalf("stable moved to %s with no passkey confirmation", p.Version)
+	}
+
+	// Completing the step-up carries the rollback out.
+	if status, _, body := completeStepUp(t, fx, c, loc); status != http.StatusSeeOther {
+		t.Fatalf("resumed rollback = %d:\n%s", status, body)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
+		t.Fatalf("stable = %s after a confirmed, stepped-up rollback, want v1", p.Version)
+	}
+
+	// A non-stable rung is unchanged: membership alone, no owner/step-up gate.
+	shipVersion(t, fx, "kass", "v8")
+	shipVersion(t, fx, "kass", "v9")
+	seedChannel(t, fx, "kass", "beta", "v8")
+	seedChannel(t, fx, "kass", "beta", "v9")
+	fx.setUser("sam@keymail.dev")
+	cm2 := newBrowser(t)
+	signUp(t, fx, cm2, "code-sam-rollback-beta")
+	status, loc, _ = postForm(t, cm2, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {sessionToken(t, fx, cm2)}, "channel": {"beta"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
+		t.Fatalf("member beta rollback = %d -> %q, want a plain 303 into the app page (no gate)", status, loc)
+	}
+	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v8" {
+		t.Fatalf("beta = %s after a member's ungated rollback, want v8", p.Version)
 	}
 }
 
@@ -1203,7 +1279,9 @@ func TestRecentActivity(t *testing.T) {
 	seedChannel(t, fx, "kass", "stable", "v2")
 	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}, "confirmed": {"1"}})
-	postForm(t, c, fx.u("/apps/kass/rollback"),
+	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
+	// — Task 8/9 review), so the confirmed post walks the passkey round trip.
+	postGated(t, fx, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})

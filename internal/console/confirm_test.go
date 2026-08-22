@@ -181,7 +181,9 @@ func TestConfirmRollbackCardShowsBothVersions(t *testing.T) {
 	}
 
 	form.Set("confirmed", "1")
-	if status, _, body := postForm(t, c, fx.u("/apps/kass/rollback"), form); status != http.StatusSeeOther {
+	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
+	// — Task 8/9 review), so the confirmed post walks the passkey round trip.
+	if status, _, body := postGated(t, fx, c, fx.u("/apps/kass/rollback"), form); status != http.StatusSeeOther {
 		t.Fatalf("confirmed rollback = %d:\n%s", status, body)
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {

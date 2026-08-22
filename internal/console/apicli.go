@@ -880,7 +880,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	switch rules := channelRules(pipe, channel); {
 	case rules.PromoteApprovals >= 1:
 		s.proposeOverAPI(w, acct, app, kindPromote,
-			promotePayload{Version: target, Channel: channel, Hotfix: true},
+			promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true},
 			rules.PromoteApprovals, addr)
 		return
 	case rules.Passkey:
