@@ -1322,6 +1322,232 @@ func TestAPIInstanceUpdateLostRace(t *testing.T) {
 	}
 }
 
+// sharedPoolManifest is titoManifest with Pool cleared — the shared-pool
+// shape steering requires (v1's pool guardrail), so a test needing a record
+// that MAY steer starts here rather than mutating titoManifest in place.
+func sharedPoolManifest() provision.Manifest {
+	m := titoManifest()
+	m.Pool = ""
+	return m
+}
+
+// TestAPIInstanceUpdateSteeringRoundTrip: the PATCH door's third PATCHable
+// field (Task 3) — a shared-pool record may opt into "latency" and back out
+// to "", each write bumping the serial exactly once, and neither write
+// disturbs the addrs/probe fields this same door already owns.
+func TestAPIInstanceUpdateSteeringRoundTrip(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-round")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"steer.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	afterCreate := serial(t, fx)
+
+	pu := updateURL(fx, "bab", "titogo", "steer.go.tito.io")
+	status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch steering on = %d %s, want 200", status, out)
+	}
+	var echoed provision.Record
+	if err := json.Unmarshal([]byte(out), &echoed); err != nil {
+		t.Fatalf("patch body %s: %v", out, err)
+	}
+	if echoed.Steering != "latency" {
+		t.Fatalf("echoed steering = %q, want latency", echoed.Steering)
+	}
+	if !slices.Equal(echoed.Addrs, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("steering-only patch moved addrs: %v", echoed.Addrs)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "steer.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "latency" {
+		t.Fatalf("stored steering = %q, want latency", stored.Steering)
+	}
+	if got := serial(t, fx); got != afterCreate+1 {
+		t.Fatalf("serial after patch on = %d, want exactly one bump past %d", got, afterCreate)
+	}
+	afterOn := serial(t, fx)
+
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{"steering":""}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch steering off = %d %s, want 200", status, out)
+	}
+	stored, err = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "steer.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored steering after clearing = %q, want empty", stored.Steering)
+	}
+	if !slices.Equal(stored.Addrs, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("steering-only patch moved addrs: %v", stored.Addrs)
+	}
+	if got := serial(t, fx); got != afterOn+1 {
+		t.Fatalf("serial after patch off = %d, want exactly one bump past %d", got, afterOn)
+	}
+
+	// A body naming neither addrs, probe nor steering is still refused — the
+	// third field joins the existing "nothing to update" rail rather than
+	// making it optional.
+	before := serial(t, fx)
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("patch with neither field = %d %s, want 400", status, out)
+	}
+	if !strings.Contains(out, "steering") {
+		t.Errorf("empty-body refusal = %s, want it to name steering among the patchable fields", out)
+	}
+	if got := serial(t, fx); got != before {
+		t.Errorf("serial after a refused empty patch = %d, want it unmoved from %d", got, before)
+	}
+}
+
+// TestAPIInstanceUpdateSteeringInvalidValue: the door's own vocabulary rail
+// (provision.ValidateShape -> ValidSteering), surfaced as a 400 with the
+// door's own sentence — a caller sending anything but "" or "latency" is
+// told exactly that, and nothing is written or announced.
+func TestAPIInstanceUpdateSteeringInvalidValue(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-invalid")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"badsteer.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	before := serial(t, fx)
+
+	status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "badsteer.go.tito.io"),
+		token, `{"steering":"geo"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("patch with invalid steering = %d %s, want 400", status, out)
+	}
+	var errBody struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &errBody); err != nil {
+		t.Fatalf("refusal body %s: %v", out, err)
+	}
+	if want := `steering "geo": want "" or "latency"`; errBody.Error != want {
+		t.Errorf("refusal = %q, want ValidateShape's own sentence %q", errBody.Error, want)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "badsteer.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("a refused patch reached the record: steering = %q", stored.Steering)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a refused patch = %d, want it unmoved from %d", got, before)
+	}
+}
+
+// TestAPIInstanceUpdateSteeringPoolConflict: v1's pool guardrail (plan-2
+// ledger) — a route whose Pool != "" cannot opt into latency steering,
+// because the latency records would point at edges that structurally
+// cannot serve a pool-scoped route. The refusal is a 409 naming the v1
+// constraint verbatim, not a 400: the request is well-formed, the record
+// merely cannot honour it TODAY.
+//
+// The self-review point this test is built to settle: the rail reads the
+// STORED RECORD's Pool — the field the door itself stamped at create and
+// the only copy this handler ever reads — not the app's manifest, which a
+// later `instances enable` may have since repointed to a different pool.
+// The second half of this test proves that: the record keeps the pool it
+// was created with even after the manifest changes underneath it, and the
+// 409 keeps firing on that account.
+func TestAPIInstanceUpdateSteeringPoolConflict(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-pool")
+	enableInstances(t, fx, "titogo", titoManifest()) // Pool: "tito"
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"pooled.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	created, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "pooled.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Pool != "tito" {
+		t.Fatalf("created record pool = %q, want tito (test setup)", created.Pool)
+	}
+	before := serial(t, fx)
+
+	pu := updateURL(fx, "bab", "titogo", "pooled.go.tito.io")
+	status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch steering on a pooled route = %d %s, want 409", status, out)
+	}
+	const wantMsg = "steering requires the shared pool — pool-scoped steering is a recorded future"
+	if out != `{"error":"`+wantMsg+`"}`+"\n" && !strings.Contains(out, wantMsg) {
+		t.Errorf("refusal = %s, want the v1 constraint named verbatim: %q", out, wantMsg)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "pooled.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("a refused patch reached the record: steering = %q", stored.Steering)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a refused patch = %d, want it unmoved from %d", got, before)
+	}
+
+	// Clearing steering (turning it off) is never blocked by the pool rail —
+	// only an attempt to TURN latency ON is.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":""}`); status != http.StatusOK {
+		t.Fatalf("patch steering off on a pooled route = %d %s, want 200", status, out)
+	}
+
+	// The manifest changes to the shared pool AFTER the record was created —
+	// the record itself is immutable on this axis (Pool is stamped at
+	// create and this door never touches it), so the rail must keep reading
+	// the record it fetched, not re-derive the pool from the manifest that
+	// happens to be live right now.
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch steering after the MANIFEST moved to the shared pool = %d %s, want 409 still "+
+			"(the RECORD's own pool, stamped at create, is what the rail reads)", status, out)
+	}
+}
+
+// TestAPIInstanceUpdateSteeringLostRace: the steering field goes through
+// the exact same CAS write-back as addrs/probe — a concurrent writer means
+// the decision to steer was made about bytes that no longer exist, and the
+// honest answer is 409, not a silent clobber.
+func TestAPIInstanceUpdateSteeringLostRace(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-race")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token,
+		`{"host":"steerrace.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	before := serial(t, fx)
+
+	fx.srv.cfg.Releases = staleETagStore{fx.rel}
+	status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "steerrace.go.tito.io"),
+		token, `{"steering":"latency"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch steering losing the race = %d %s, want 409", status, out)
+	}
+	fx.srv.cfg.Releases = fx.rel
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "steerrace.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Steering != "" {
+		t.Fatalf("the lost race still overwrote the record: steering = %q", rec.Steering)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a failed write = %d, want it unmoved from %d", got, before)
+	}
+}
+
 // TestAPIInstanceListJoinsUpstreams: the list's third join (beside
 // staged_version and health) — per-upstream probe state, read from the box
 // snapshots the same way and with the same staleness rule, so `carlos

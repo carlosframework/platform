@@ -478,3 +478,107 @@ func runInstancesSetUpstreams(args []string) {
 	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("updated upstreams for"), rec.Host)
 	mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
 }
+
+// requireSteeringAPISession resolves signed-in mode for `carlos steering`,
+// refusing direct-bucket mode with THIS verb's own name in the message — the
+// requireRestartAPISession precedent (restart.go), not requireAPISession's:
+// steering is a top-level verb ("carlos steering", not "carlos instances
+// steering"), so requireAPISession's hardcoded "carlos instances %s" would
+// name a command that does not exist.
+func requireSteeringAPISession(consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos steering works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Steering is a console-authorized\n" +
+			"write, the same family instance records belong to; unset the store env and run:\n" +
+			"carlos auth login -console <url>.")
+	}
+	return sess
+}
+
+const steeringUsage = `usage: carlos steering -app <a> -host <h> latency|off
+
+Sets an instance's DNS steering opt-in — a top-level verb, not an
+"instances" sub-verb, because unlike set-upstreams this is not repointing a
+route's upstreams: it decides whether the host's DNS answer varies by
+requester at all.
+
+  latency   opt into a Route53 latency record per armed edge — the nearest
+            edge answers, instead of today's single static answer
+  off       clear the opt-in — back to today's static per-host answer
+
+flags:
+  -app        <a>       app the instance belongs to
+  -host       <h>       instance host to steer
+  -account    <a>       account (sqid or name; default "ops")
+  -account-id <id>      account sqid, matched as a sqid ONLY
+  -console    <origin>  console to act through (default: the only logged-in one)
+
+v1 constraint: steering requires the shared pool (-pool "" on the app's
+instances manifest). A pool-scoped route is refused with a 409 naming this —
+pool-scoped steering is a recorded future, not v1.
+
+Signed-in only (carlos auth login): steering is a console-authorized write,
+the same family create/list/delete/set-upstreams belong to.
+
+SINGLE-BOX INERT: setting this field changes nothing on its own. It reaches
+the record and the registry row and stops there until a deployment arms the
+Route53 steering converger (CARLOS_STEERING_ZONE_ID) — this verb states the
+opt-in, it does not turn steering ON for the fleet.
+`
+
+// runSteering is `carlos steering` — the CLI front over
+// handleAPIInstanceUpdate's PATCH steering field (Task 3,
+// multi-region-steering plan). It follows set-upstreams' shape (signed-in
+// only, the same -app/-host/-account/-console flags) but resolves its
+// session through requireSteeringAPISession rather than requireAPISession,
+// since it is a top-level verb, not an "instances" sub-verb — see that
+// function's own comment. The one other difference: the value is a bare
+// trailing word, "latency" or "off", rather than a flag — this door has no
+// "leave it alone" spelling to protect with a flag/no-flag distinction, so a
+// positional argument reads plainer at the terminal than an always-required
+// -steering flag would.
+//
+// The refusal text — the pool 409 or ValidateShape's 400 — is surfaced
+// verbatim, exactly as set-upstreams' refusals are: it names the only thing
+// an operator can act on (the constraint, or the bad value), and paraphrasing
+// it here would throw that away.
+func runSteering(args []string) {
+	fs := flag.NewFlagSet("steering", flag.ExitOnError)
+	app := fs.String("app", "", "app the instance belongs to")
+	host := fs.String("host", "", "instance host to steer")
+	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	if *host == "" || fs.NArg() != 1 {
+		log.Fatal(steeringUsage)
+	}
+	var steering string
+	switch fs.Arg(0) {
+	case "latency":
+		steering = "latency"
+	case "off":
+		steering = ""
+	default:
+		log.Fatal(steeringUsage)
+	}
+	sess := requireSteeringAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, steeringUsage)
+	rec, err := sess.instanceSetSteering(context.Background(), acct, app2, strings.TrimSpace(*host), steering)
+	if err != nil {
+		log.Fatalf("steering: %v", err)
+	}
+	if steering == "" {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("steering turned off for"), rec.Host)
+	} else {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("steering set to latency for"), rec.Host)
+	}
+	mutedf(stdout, "  the record and its registry row update within seconds of the next converge tick;")
+	mutedf(stdout, "  the fleet only ACTS on this once a deployment arms its Route53 steering converger")
+}
