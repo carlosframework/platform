@@ -192,11 +192,11 @@ func Converge(ctx context.Context, client route53API, zoneID string, want []desi
 	}
 
 	// 3a. names Route53 forbids us from writing at all.
-	conflicted := plainConflicts(want, existing)
+	conflicted := conflictedNames(want, existing)
 	if len(conflicted) > 0 {
 		want = dropNames(want, conflicted)
 		if len(want) == 0 {
-			log.Printf("steering: every steered name in zone %s collides with a plain record — refusing to change anything", zoneID)
+			log.Printf("steering: every steered name in zone %s collides with an existing record — refusing to change anything", zoneID)
 			return nil
 		}
 	}
@@ -214,6 +214,7 @@ func Converge(ctx context.Context, client route53API, zoneID string, want []desi
 
 	// 4. health checks for every wanted EIP.
 	sni := steeringHostname(want)
+	loggedSNIFallback := false
 	for _, eip := range distinctEIPs(want) {
 		if _, ok := checkByEIP[eip]; ok {
 			continue
@@ -221,6 +222,22 @@ func Converge(ctx context.Context, client route53API, zoneID string, want []desi
 		fqdnFor := sni
 		if fqdnFor == "" {
 			fqdnFor = fallbackHostname(want, eip)
+			// The shared steering hostname is the RIGHT SNI name because
+			// every edge holds a certificate for it — a check on it tests
+			// the path every visitor takes. Falling back to one member's
+			// hostname is a real downgrade: the check now depends on that
+			// one member's name and certificate, so if the member later
+			// moves or its route is removed, the check starts failing for
+			// reasons that have nothing to do with the edge's health.
+			//
+			// Note the interaction worth seeing in a log: if the synthetic
+			// edge.<apps-domain> name was DROPPED for a record conflict just
+			// above, this is where that shows up — a name-level conflict
+			// silently degrading every health check created afterwards.
+			if !loggedSNIFallback {
+				log.Printf("steering: no edge.<apps-domain> record in the desired set — new health checks fall back to a member hostname (%s) for SNI instead of the shared steering hostname; if that name was skipped for a record conflict above, THAT is the cause, and the check now rides one member's name and certificate", fqdnFor)
+				loggedSNIFallback = true
+			}
 		}
 		id, err := createHealthCheck(ctx, client, zoneID, eip, fqdnFor)
 		if err != nil {
@@ -620,43 +637,108 @@ func sameRRSet(have, want r53types.ResourceRecordSet) bool {
 	return true
 }
 
-// plainConflicts returns the wanted names the zone already holds a PLAIN A
-// record for — one with no SetIdentifier — lowercased with the trailing dot.
+// conflictedNames returns the wanted names this converger cannot write a
+// latency A record at, lowercased with the trailing dot, because an existing
+// record there makes the write illegal.
 //
-// FINDING 2 (review, 2026-08-22). Route53 will not let a name+type hold BOTH
-// a simple record and a routing-policy record set: submitting a latency A for
-// a name that already has a plain A is rejected with InvalidChangeBatch. And
-// change batches are ATOMIC — the rejection takes the whole batch with it. So
-// a single operator-made A record at a name somebody later steers would wedge
-// every steering record in the zone, on every tick, forever: the pass would
-// fail, retry identically, and fail again, while unrelated names never got
-// their records.
+// FINDING 2 (review round 1) + FINDING A (round 2, 2026-08-22). Three record
+// shapes at a wanted name are all rejected by Route53, and change batches are
+// ATOMIC — so the rejection takes the whole batch with it. A single such
+// record would wedge EVERY steering record in the zone, on every tick,
+// forever: the pass would fail, retry identically, and fail again, while
+// unrelated names never got their records. conflictReason enumerates the
+// three; they share one failure mode and therefore one cure.
 //
-// The resolution is to skip the conflicting NAME entirely — no upsert, no
-// delete — and say so loudly. Never the alternative of deleting the plain
-// record to make room: it is an operator's record (no SetIdentifier means
-// static/operator territory, the same rule isManaged enforces), and taking a
-// name away from its owner because a member typed it into a steering field
-// is not a call this code gets to make.
-func plainConflicts(want []desiredRecord, existing []r53types.ResourceRecordSet) map[string]bool {
+// The cure is to skip the conflicting NAME entirely — no upsert, no delete —
+// and say so loudly, naming what is in the way. Never the alternative of
+// deleting the offending record to make room: it is an operator's record
+// (a plain record has no SetIdentifier, which is static/operator territory
+// under the same rule isManaged enforces; a CNAME or a weighted set is
+// somebody's deliberate routing), and taking a name away from its owner
+// because a member typed it into a steering field is not a call this code
+// gets to make.
+//
+// Scope note: this is a NAME-level refusal, and deliberately so — all three
+// shapes make the whole name unwritable. It is not the right shape for a
+// KEY-level conflict such as an existing ALIAS latency record at exactly one
+// (name, SetIdentifier) we want, which Route53 also refuses to convert in
+// place via UPSERT; that one is left open on the report rather than guessed
+// at here, because dropping the whole name for it would refuse to steer names
+// that are in fact steerable.
+func conflictedNames(want []desiredRecord, existing []r53types.ResourceRecordSet) map[string]bool {
 	wantNames := make(map[string]bool, len(want))
 	for _, rec := range want {
 		wantNames[strings.ToLower(rec.Name)] = true
 	}
 	conflicted := map[string]bool{}
 	for _, rr := range existing {
-		if rr.Type != r53types.RRTypeA || aws.ToString(rr.SetIdentifier) != "" {
-			continue
-		}
 		name := strings.ToLower(aws.ToString(rr.Name))
 		if !wantNames[name] || conflicted[name] {
 			continue
 		}
+		reason := conflictReason(rr)
+		if reason == "" {
+			continue
+		}
 		conflicted[name] = true
-		log.Printf("steering: SKIPPING %s entirely: the zone already holds a plain A record there (value %s, TTL %d) and Route53 forbids a name from holding both a plain record and a latency record set — steering this name needs that record removed by its owner first",
-			aws.ToString(rr.Name), firstValue(rr), aws.ToInt64(rr.TTL))
+		log.Printf("steering: SKIPPING %s entirely: %s — steering this name needs that record changed by its owner first; every other steered name in this zone is unaffected",
+			aws.ToString(rr.Name), reason)
 	}
 	return conflicted
+}
+
+// conflictReason names why an existing record makes its name unwritable by
+// this converger, or "" if it does not. Three shapes, all with the SAME
+// failure mode — the write is rejected and takes the whole atomic batch with
+// it — and therefore all with the same cure: skip the name.
+func conflictReason(rr r53types.ResourceRecordSet) string {
+	setID := aws.ToString(rr.SetIdentifier)
+	switch {
+	// A CNAME is EXCLUSIVE in DNS: a name holding one may hold no other
+	// record type at all. A member steering a hostname that already CNAMEs
+	// somewhere in the steering zone is not exotic — it is the ordinary
+	// custom-domain shape the spec itself recommends (CNAME to
+	// edge.<apps-domain>), pointed at a name inside the same zone.
+	case rr.Type == r53types.RRTypeCname:
+		return fmt.Sprintf("the zone already holds a CNAME there (-> %s, TTL %d), and a name holding a CNAME may hold no other record type",
+			firstValue(rr), aws.ToInt64(rr.TTL))
+
+	// A plain (simple) A record and a routing-policy record set cannot share
+	// a name+type.
+	case rr.Type == r53types.RRTypeA && setID == "":
+		return fmt.Sprintf("the zone already holds a plain A record there (value %s, TTL %d), and Route53 forbids a name from holding both a simple record and a routing-policy record set",
+			firstValue(rr), aws.ToInt64(rr.TTL))
+
+	// One routing POLICY per name+type: a weighted, failover, geo, geo-
+	// proximity, CIDR or multivalue A set at this name cannot coexist with a
+	// latency set. Latency records are the one policy we write, and they are
+	// identified by Region being set.
+	case rr.Type == r53types.RRTypeA && setID != "" && rr.Region == "":
+		return fmt.Sprintf("the zone already holds a NON-LATENCY A record set there (set %q, %s), and Route53 allows only one routing policy per name and type",
+			setID, otherPolicyName(rr))
+	}
+	return ""
+}
+
+// otherPolicyName describes which non-latency routing policy a record set
+// uses, for the conflict log — an operator reading it should not have to go
+// look the record up to know what they are being told about.
+func otherPolicyName(rr r53types.ResourceRecordSet) string {
+	switch {
+	case rr.Weight != nil:
+		return "weighted"
+	case rr.Failover != "":
+		return "failover"
+	case rr.GeoLocation != nil:
+		return "geolocation"
+	case rr.GeoProximityLocation != nil:
+		return "geoproximity"
+	case rr.CidrRoutingConfig != nil:
+		return "CIDR"
+	case aws.ToBool(rr.MultiValueAnswer):
+		return "multivalue-answer"
+	}
+	return "a routing policy this converger does not write"
 }
 
 // dropNames removes every desired record whose Name is in the set.
@@ -679,10 +761,10 @@ func dropNames(want []desiredRecord, names map[string]bool) []desiredRecord {
 //
 // Records at a conflicted name are excluded from both halves: the pass has
 // already promised not to touch that name. That exclusion is a STRUCTURAL
-// BACKSTOP and is deliberately untested — a conflicted name is one holding a
-// plain record, and Route53 forbids a plain record and a latency record set
-// from sharing a name, so a MANAGED record at a conflicted name is a state
-// the service cannot produce. It is kept, in the same spirit as
+// BACKSTOP and is deliberately untested — every conflict shape
+// (conflictReason) is one Route53 forbids from coexisting with a latency
+// record set at that name, so a MANAGED record at a conflicted name is a
+// state the service cannot produce. It is kept, in the same spirit as
 // dedupeRecords in steering.go, so that a misread listing fails by leaving
 // records alone rather than by deleting our own.
 func partitionManaged(want []desiredRecord, existing []r53types.ResourceRecordSet, ownedIDs, conflicted map[string]bool) (managed int, unwanted []r53types.ResourceRecordSet) {
@@ -700,7 +782,14 @@ func partitionManaged(want []desiredRecord, existing []r53types.ResourceRecordSe
 			// do not own is either an operator's or an orphan of ours whose
 			// check went missing. Either way we do not touch it, and either
 			// way somebody should know it is there.
-			if rr.Type == r53types.RRTypeA && aws.ToString(rr.SetIdentifier) != "" && rr.Region != "" && rr.AliasTarget == nil {
+			//
+			// NOT when this pass WANTS that key, though: recordChanges is
+			// about to adopt it, so "leaving it alone" would be a lie about
+			// the one record here that does get taken over. (The wanted
+			// check was lost when this loop was split out of recordChanges
+			// in review round 1; round 2 caught the regression.)
+			if rr.Type == r53types.RRTypeA && aws.ToString(rr.SetIdentifier) != "" && rr.Region != "" && rr.AliasTarget == nil &&
+				!wanted[recordKey(rr)] {
 				log.Printf("steering: leaving latency record %s (set %s) alone: health check %q is not one this deployment owns",
 					aws.ToString(rr.Name), aws.ToString(rr.SetIdentifier), aws.ToString(rr.HealthCheckId))
 			}

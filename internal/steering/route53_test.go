@@ -67,6 +67,86 @@ func (f *fakeR53) writes() int {
 	return f.nChangeRecords + f.nCreateCheck + f.nDeleteCheck + f.nChangeTags
 }
 
+// validateZone enforces the three Route53 rules this converger can violate,
+// each of which rejects the WHOLE batch:
+//
+//  1. a name+type holds either one simple record OR a routing-policy record
+//     set, never both;
+//  2. a name holding a CNAME holds no other record type;
+//  3. one routing policy per name+type — a weighted set and a latency set
+//     cannot share a name.
+//
+// Modelled on the projected post-batch state, so a batch is judged by what it
+// would produce, atomically.
+func validateZone(recs []r53types.ResourceRecordSet) error {
+	type nt struct{ name, typ string }
+	plain, policy := map[nt]bool{}, map[nt]bool{}
+	policies := map[nt]map[string]bool{}
+	names := map[string]map[string]bool{} // name -> set of types
+	for _, rr := range recs {
+		name := strings.ToLower(aws.ToString(rr.Name))
+		k := nt{name, string(rr.Type)}
+		if names[name] == nil {
+			names[name] = map[string]bool{}
+		}
+		names[name][string(rr.Type)] = true
+		if aws.ToString(rr.SetIdentifier) == "" {
+			plain[k] = true
+			continue
+		}
+		policy[k] = true
+		if policies[k] == nil {
+			policies[k] = map[string]bool{}
+		}
+		policies[k][fakePolicyKind(rr)] = true
+	}
+	for k := range plain {
+		if policy[k] {
+			return fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s cannot be both a simple record and a routing-policy record set", k.name, k.typ)
+		}
+	}
+	for name, types := range names {
+		if types["CNAME"] && len(types) > 1 {
+			return fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s has a CNAME, which cannot coexist with any other record type", name)
+		}
+	}
+	for k, kinds := range policies {
+		if len(kinds) > 1 {
+			return fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s mixes routing policies (%v) — only one policy per name and type", k.name, k.typ, sortedKeys(kinds))
+		}
+	}
+	return nil
+}
+
+func fakePolicyKind(rr r53types.ResourceRecordSet) string {
+	switch {
+	case rr.Region != "":
+		return "latency"
+	case rr.Weight != nil:
+		return "weighted"
+	case rr.Failover != "":
+		return "failover"
+	case rr.GeoLocation != nil:
+		return "geolocation"
+	case rr.GeoProximityLocation != nil:
+		return "geoproximity"
+	case rr.CidrRoutingConfig != nil:
+		return "cidr"
+	case aws.ToBool(rr.MultiValueAnswer):
+		return "multivalue"
+	}
+	return "unknown"
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func rrKey(rr r53types.ResourceRecordSet) string {
 	return strings.ToLower(aws.ToString(rr.Name)) + "|" + string(rr.Type) + "|" + aws.ToString(rr.SetIdentifier)
 }
@@ -143,22 +223,8 @@ func (f *fakeR53) ChangeResourceRecordSets(ctx context.Context, in *route53.Chan
 		}
 	}
 
-	// Route53's rule: for one (name, type), either a single simple record OR
-	// a set of routing-policy records — never both.
-	type nt struct{ name, typ string }
-	plain, policy := map[nt]bool{}, map[nt]bool{}
-	for _, rr := range projected {
-		k := nt{strings.ToLower(aws.ToString(rr.Name)), string(rr.Type)}
-		if aws.ToString(rr.SetIdentifier) == "" {
-			plain[k] = true
-		} else {
-			policy[k] = true
-		}
-	}
-	for k := range plain {
-		if policy[k] {
-			return nil, fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s cannot be both a simple record and a routing-policy record set", k.name, k.typ)
-		}
+	if err := validateZone(projected); err != nil {
+		return nil, err
 	}
 
 	f.submitted = append(f.submitted, in.ChangeBatch.Changes...)
@@ -619,39 +685,179 @@ func TestConvergeStaticRecordsUntouched(t *testing.T) {
 	}
 }
 
-// TestFakeRejectsPlainVsPolicyConflict proves the fake's new refusal is real,
-// so the skip above is a fix and not a tautology: submitting the batch the
-// converger used to submit does fail, atomically, taking an unrelated and
-// perfectly legal change in the same batch down with it.
-func TestFakeRejectsPlainVsPolicyConflict(t *testing.T) {
-	f := newFake()
-	f.records = []r53types.ResourceRecordSet{staticA("app.example.com.", "9.9.9.9")}
+// TestFakeRejectsConflictingBatches proves the fake's refusals are real, so
+// the skips are fixes and not tautologies: submitting the batch the converger
+// used to submit does fail, atomically, taking an unrelated and perfectly
+// legal change in the same batch down with it. One row per conflict shape.
+func TestFakeRejectsConflictingBatches(t *testing.T) {
+	tests := []struct {
+		name    string
+		seeded  r53types.ResourceRecordSet
+		wantErr string
+	}{
+		{
+			name:    "plain A",
+			seeded:  staticA("app.example.com.", "9.9.9.9"),
+			wantErr: "cannot be both a simple record and a routing-policy record set",
+		},
+		{
+			name: "CNAME",
+			seeded: r53types.ResourceRecordSet{
+				Name: aws.String("app.example.com."), Type: r53types.RRTypeCname, TTL: aws.Int64(300),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("elsewhere.example.net.")}},
+			},
+			wantErr: "cannot coexist with any other record type",
+		},
+		{
+			name: "weighted A set",
+			seeded: r53types.ResourceRecordSet{
+				Name: aws.String("app.example.com."), Type: r53types.RRTypeA,
+				SetIdentifier: aws.String("legacy"), Weight: aws.Int64(10), TTL: aws.Int64(60),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("8.8.8.8")}},
+			},
+			wantErr: "mixes routing policies",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFake()
+			f.records = []r53types.ResourceRecordSet{tt.seeded}
 
-	latency := r53types.ResourceRecordSet{
-		Name: aws.String("app.example.com."), Type: r53types.RRTypeA,
-		SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
-		ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("1.2.3.4")}},
+			latency := r53types.ResourceRecordSet{
+				Name: aws.String("app.example.com."), Type: r53types.RRTypeA,
+				SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("1.2.3.4")}},
+			}
+			innocent := r53types.ResourceRecordSet{
+				Name: aws.String("edge.example.com."), Type: r53types.RRTypeA,
+				SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("1.2.3.4")}},
+			}
+			_, err := f.ChangeResourceRecordSets(context.Background(), &route53.ChangeResourceRecordSetsInput{
+				HostedZoneId: aws.String(testZone),
+				ChangeBatch: &r53types.ChangeBatch{Changes: []r53types.Change{
+					{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &innocent},
+					{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &latency},
+				}},
+			})
+			if err == nil {
+				t.Fatalf("the fake accepted the batch — it is more permissive than Route53")
+			}
+			if !strings.Contains(err.Error(), "InvalidChangeBatch") || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("wrong error: %v", err)
+			}
+			// atomic: the innocent change did NOT land either
+			if len(f.records) != 1 {
+				t.Fatalf("the batch was not atomic: %v", recordNames(f.records))
+			}
+		})
 	}
-	innocent := r53types.ResourceRecordSet{
-		Name: aws.String("edge.example.com."), Type: r53types.RRTypeA,
-		SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
-		ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("1.2.3.4")}},
+}
+
+// TestConvergeSkipsConflictingNames is FINDING A: the plain-A wedge has two
+// siblings with the identical failure mode. Each must be skipped by name, and
+// each must leave the OTHER steered names converging normally.
+func TestConvergeSkipsConflictingNames(t *testing.T) {
+	tests := []struct {
+		name       string
+		seeded     r53types.ResourceRecordSet
+		wantLogged string
+	}{
+		{
+			name: "a CNAME at a steered name",
+			seeded: r53types.ResourceRecordSet{
+				Name: aws.String("app.example.com."), Type: r53types.RRTypeCname, TTL: aws.Int64(300),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("elsewhere.example.net.")}},
+			},
+			wantLogged: "a name holding a CNAME may hold no other record type",
+		},
+		{
+			name: "a weighted A set at a steered name",
+			seeded: r53types.ResourceRecordSet{
+				Name: aws.String("app.example.com."), Type: r53types.RRTypeA,
+				SetIdentifier: aws.String("legacy"), Weight: aws.Int64(10), TTL: aws.Int64(60),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("8.8.8.8")}},
+			},
+			wantLogged: "only one routing policy per name and type",
+		},
+		{
+			name: "a failover A set at a steered name",
+			seeded: r53types.ResourceRecordSet{
+				Name: aws.String("app.example.com."), Type: r53types.RRTypeA,
+				SetIdentifier: aws.String("primary"), Failover: r53types.ResourceRecordSetFailoverPrimary,
+				TTL:             aws.Int64(60),
+				ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("8.8.8.8")}},
+			},
+			wantLogged: "only one routing policy per name and type",
+		},
 	}
-	_, err := f.ChangeResourceRecordSets(context.Background(), &route53.ChangeResourceRecordSetsInput{
-		HostedZoneId: aws.String(testZone),
-		ChangeBatch: &r53types.ChangeBatch{Changes: []r53types.Change{
-			{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &innocent},
-			{Action: r53types.ChangeActionUpsert, ResourceRecordSet: &latency},
-		}},
-	})
-	if err == nil {
-		t.Fatalf("the fake accepted a plain-plus-latency name — it is more permissive than Route53")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFake()
+			f.records = []r53types.ResourceRecordSet{tt.seeded}
+			seededKey := rrKey(tt.seeded)
+
+			buf := captureLog(t)
+			want := append([]desiredRecord{dublinRec}, hostRecs("app.example.com.", dublinRec)...)
+			mustConverge(t, f, want)
+
+			// the conflicted name is skipped ENTIRELY — no upsert, no delete
+			for _, c := range f.submitted {
+				if strings.EqualFold(aws.ToString(c.ResourceRecordSet.Name), "app.example.com.") {
+					t.Errorf("submitted a change for the conflicted name: %s %s", c.Action, rrKey(*c.ResourceRecordSet))
+				}
+			}
+			// the operator's record is untouched
+			var found bool
+			for _, rr := range f.records {
+				if rrKey(rr) == seededKey {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("the operator's record disappeared; zone = %v", recordNames(f.records))
+			}
+			// the log names the conflict and why
+			logged := buf.String()
+			if !strings.Contains(logged, "SKIPPING app.example.com.") {
+				t.Errorf("the conflict was not named; log = %q", logged)
+			}
+			if !strings.Contains(logged, tt.wantLogged) {
+				t.Errorf("the log did not explain the conflict (%q); log = %q", tt.wantLogged, logged)
+			}
+			// ...and the OTHER name still converges in the same pass
+			edgeRR := find(t, f, "edge.example.com.", "dublin")
+			if aws.ToString(edgeRR.ResourceRecords[0].Value) != "1.2.3.4" {
+				t.Errorf("the unconflicted name did not converge: %v", edgeRR.ResourceRecords)
+			}
+		})
 	}
-	if !strings.Contains(err.Error(), "InvalidChangeBatch") {
-		t.Errorf("wrong error: %v", err)
+}
+
+// TestConvergeSNIDowngradeIsLogged: when the synthetic edge.<apps-domain>
+// name is itself dropped for a conflict, every health check created
+// afterwards silently falls back to a member hostname for SNI. That
+// downgrade must be visible.
+func TestConvergeSNIDowngradeIsLogged(t *testing.T) {
+	f := newFake()
+	f.records = []r53types.ResourceRecordSet{staticA("edge.example.com.", "9.9.9.9")}
+
+	buf := captureLog(t)
+	want := append([]desiredRecord{dublinRec}, hostRecs("app.example.com.", dublinRec)...)
+	mustConverge(t, f, want)
+
+	if len(f.createdChecks) != 1 {
+		t.Fatalf("want 1 check, got %d", len(f.createdChecks))
 	}
-	if len(f.records) != 1 {
-		t.Fatalf("the batch was not atomic: %v", recordNames(f.records))
+	if got := aws.ToString(f.createdChecks[0].HealthCheckConfig.FullyQualifiedDomainName); got != "app.example.com" {
+		t.Fatalf("SNI = %q, want the member hostname fallback", got)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "fall back to a member hostname") {
+		t.Errorf("the SNI downgrade was silent; log = %q", logged)
+	}
+	if !strings.Contains(logged, "SKIPPING edge.example.com.") {
+		t.Errorf("the cause was not logged alongside it; log = %q", logged)
 	}
 }
 
@@ -926,6 +1132,37 @@ func TestConvergeAdoptsForeignLatencyRecordUnderOurKey(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "adopting") {
 		t.Errorf("the takeover was silent; log = %q", buf.String())
+	}
+	// ...and it must NOT also claim to be leaving that same record alone.
+	// The two lines describe opposite fates for one record; only one of them
+	// is true. (Regression: the "leaving alone" log lost its wanted-key
+	// guard when the loop was split out of recordChanges in review round 1.)
+	if strings.Contains(buf.String(), "leaving latency record") {
+		t.Errorf("logged BOTH adoption and 'leaving alone' for the same record; log = %q", buf.String())
+	}
+}
+
+// TestConvergeLeavingAloneLogNamesOnlyUnwantedKeys: the "leaving alone" line
+// is still owed for a foreign latency record this pass genuinely does not
+// touch — the FINDING B fix must not silence it everywhere.
+func TestConvergeLeavingAloneLogNamesOnlyUnwantedKeys(t *testing.T) {
+	f := newFake()
+	f.records = []r53types.ResourceRecordSet{
+		{ // a foreign latency record at a name/identifier we do NOT want
+			Name: aws.String("legacy.example.com."), Type: r53types.RRTypeA,
+			SetIdentifier: aws.String("dublin"), Region: "eu-west-1", TTL: aws.Int64(60),
+			HealthCheckId:   aws.String("hc-someone-else"),
+			ResourceRecords: []r53types.ResourceRecord{{Value: aws.String("7.7.7.7")}},
+		},
+	}
+	buf := captureLog(t)
+	mustConverge(t, f, []desiredRecord{dublinRec})
+
+	if !strings.Contains(buf.String(), "leaving latency record legacy.example.com.") {
+		t.Errorf("the untouched foreign record was not reported; log = %q", buf.String())
+	}
+	if len(f.records) != 2 {
+		t.Errorf("the foreign record was touched; zone = %v", recordNames(f.records))
 	}
 }
 
