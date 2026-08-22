@@ -147,6 +147,10 @@ read as a single piece rather than commit by commit.
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
   on the production console before this was isolated.
+- **Absence of `apps/<acct>/<app>/pipeline.json` = the legacy ladder**,
+  byte-for-byte; new apps get a one-channel `edge` pipeline at create;
+  per-channel rules are console-enforced, bake windows box-enforced through
+  the `FirstSeen.Holds` ratchet.
 
 ## Deploy reality (2026-08-02; convergence rewritten 2026-08-08)
 

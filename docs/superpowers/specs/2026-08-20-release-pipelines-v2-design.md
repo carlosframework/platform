@@ -1,6 +1,10 @@
 # Release pipelines v2 — one channel by default, pipelines opt-in
 
-**Status:** approved 2026-08-20 (design review in chat with Paul).
+**Status:** approved 2026-08-20 (design review in chat with Paul). Implemented
+2026-08-22 on branch `edge-beta-stable` (12 tasks, plan at
+`docs/superpowers/plans/`); §9's deferrals (key grants on app-defined
+channels, channel rename, auto-promotion, migrating the fleet's `canary/*`
+production channels) remain open follow-ups.
 **Amends** the pipelines design (2026-08-02) §3: the ladder stops being the
 platform's frozen vocabulary and becomes the built-in *template*. **Extends**
 the console bake controls design (2026-08-04): the production flag becomes a

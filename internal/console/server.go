@@ -2737,7 +2737,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !confirmed(r) {
-		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version)
+		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version, pipe)
 		return
 	}
 	// The channel's own gate, LAST — after membership, after the app check,
