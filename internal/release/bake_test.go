@@ -683,3 +683,95 @@ func TestHoldMemorySurvivesSaveLoadAndOldBinaryDrop(t *testing.T) {
 		t.Fatalf("legacy clock parse = %v, holds %v", err, legacy.Holds)
 	}
 }
+
+// TestHoldMemoryZeroBakeRatchetsIn is the review fix for the critical bug:
+// Pending's zero value is indistinguishable from "nothing pending", and a
+// declared bake of exactly ZERO is a legal value — without PendingAt as
+// its own sentinel, a brand-new channel with no bake declared would latch
+// its 72h fail-closed baseline and NEVER ratchet down, because
+// mem.Pending (freshly zeroed) already equals w=0 on the very first call.
+func TestHoldMemoryZeroBakeRatchetsIn(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	pipe := func(setAt time.Time) *Pipeline {
+		return &Pipeline{Schema: 1, Channels: []PipelineChannel{
+			{Name: "dev"}, {Name: "live"}}, SetAt: setAt}
+	}
+	f.ObservePipeline("bae", "web", pipe(now), now)
+	if h := f.HoldsForApp("bae", "web", pipe(now)); h["dev"] != 72*time.Hour || h["live"] != 72*time.Hour {
+		t.Fatalf("first-sighting windows = %v; want fail-closed 72h baseline on both channels", h)
+	}
+	later := now.Add(72*time.Hour + time.Second)
+	if !f.ObservePipeline("bae", "web", pipe(now), later) {
+		t.Fatal("re-observe past the elapsed baseline did not report changed")
+	}
+	h := f.HoldsForApp("bae", "web", pipe(now))
+	if h["dev"] != 0 || h["live"] != 0 {
+		t.Fatalf("post-ratchet windows = %v; want 0 (declared zero bake) on both channels", h)
+	}
+}
+
+// TestHoldsForAppBeforeObserveReturnsBaselines is the review fix for
+// HoldsForApp's fallback-agreement claim: before any ObservePipeline call,
+// every declared channel must still report the exact baseline
+// ObservePipeline would have latched on first sighting — including a rung
+// name like "edge" whose baseline is 0, which HoldFor's own unknown-channel
+// fallback (72h) would silently get wrong if left out of the map.
+func TestHoldsForAppBeforeObserveReturnsBaselines(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{
+		{Name: "edge"}, {Name: "custom"}}, SetAt: time.Now()}
+	h := f.HoldsForApp("bae", "web", p)
+	if h["edge"] != 0 {
+		t.Fatalf("edge baseline = %v; want 0 (rung default) before any observation", h["edge"])
+	}
+	if h["custom"] != 72*time.Hour {
+		t.Fatalf("custom baseline = %v; want 72h fail-closed before any observation", h["custom"])
+	}
+}
+
+// TestObservePipelineChangedContract pins the `changed` return value —
+// PassFilter's sole trigger for a changed-gated Save — across the cases
+// that matter: a genuine first sighting, a replay that changes nothing, a
+// pending promotion actually landing, and p == nil with nothing to
+// promote.
+func TestObservePipelineChangedContract(t *testing.T) {
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("first sighting reports changed", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "96h"}}, SetAt: now}
+		if !f.ObservePipeline("bae", "web", p, now) {
+			t.Fatal("first sighting did not report changed")
+		}
+	})
+
+	t.Run("replay of the same object with nothing pending reports no change", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		// 96h >= the 72h baseline: tightens immediately, no pending created.
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "96h"}}, SetAt: now}
+		f.ObservePipeline("bae", "web", p, now)
+		if f.ObservePipeline("bae", "web", p, now.Add(time.Hour)) {
+			t.Fatal("replay of the identical object (nothing pending) reported changed")
+		}
+	})
+
+	t.Run("pending promotion firing reports changed", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		// 1h < the 72h baseline: goes pending at the first sighting.
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "1h"}}, SetAt: now}
+		f.ObservePipeline("bae", "web", p, now)
+		if !f.ObservePipeline("bae", "web", p, now.Add(72*time.Hour+time.Second)) {
+			t.Fatal("pending promotion elapsing did not report changed")
+		}
+	})
+
+	t.Run("p == nil with nothing to promote reports no change", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "96h"}}, SetAt: now}
+		f.ObservePipeline("bae", "web", p, now) // tightens only, nothing pending
+		if f.ObservePipeline("bae", "web", nil, now.Add(time.Hour)) {
+			t.Fatal("p == nil with nothing pending reported changed")
+		}
+	})
+}

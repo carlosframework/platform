@@ -583,6 +583,16 @@ func (f *FirstSeen) checkHoldPromotion(mem *holdMemory, now time.Time) bool {
 // A channel whose BakeWindow() fails to parse is skipped: old memory is
 // kept (fail closed) and this never prevents any other channel in the same
 // pipeline from being observed.
+//
+// Never call this with a pipeline that failed verification — like Observe
+// and ObserveProduction, memory only ever ticks for a signed object. p ==
+// nil must mean genuinely, verifiably absent (the object deleted); a read
+// or verify FAILURE is a different thing and must fail toward the longest
+// window instead, never be handed to this function as nil — passing a
+// corrupt read as nil would let it cheaply masquerade as deletion and
+// inherit the calm "never loosens from absence" path above instead of
+// failing closed. (Enforcing that at the call site is Task 5's job; this
+// function's contract is documented here so that call site gets it right.)
 func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time) bool {
 	if f.Holds == nil {
 		f.Holds = map[string]*holdMemory{}
@@ -617,7 +627,17 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 					mem.Window = w
 					mem.Pending = 0
 					mem.PendingAt = time.Time{}
-				} else if mem.Pending != w {
+				} else if mem.PendingAt.IsZero() || mem.Pending != w {
+					// PendingAt.IsZero() must stand on its own here, not
+					// just mem.Pending != w: a declared window of exactly
+					// ZERO is a legal value, and Pending's own zero value
+					// is indistinguishable from "nothing pending" — without
+					// this, a fresh channel whose first-ever declared bake
+					// is 0 would never stamp PendingAt (mem.Pending, freshly
+					// zeroed, already equals w=0), so checkHoldPromotion's
+					// PendingAt.IsZero() guard would short-circuit forever
+					// and the channel would sit pinned at its fail-closed
+					// baseline for the life of the box.
 					mem.Pending = w
 					mem.PendingAt = now
 				}
@@ -631,24 +651,33 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 }
 
 // HoldsForApp returns the ENFORCED per-channel bake window map for a
-// pipelined app — one entry per channel this box has actually latched
-// memory for via ObservePipeline (a channel p declares but this box has
-// never observed simply has no entry yet). nil when p == nil, so the
-// caller falls back to DefaultHolds entirely, the pre-pipeline behaviour
-// for an app with no pipeline at all. Channels absent from the returned
-// map fall to HoldFor's 72h fail-closed default when the caller passes
-// this map to HoldFor — which lands on exactly the same baseline
-// ObservePipeline would have latched for that channel on its first
-// sighting, so the two paths agree.
+// pipelined app: one entry per channel p declares, using this box's
+// ratchet memory where it has any and HoldFor(DefaultHolds, name) — the
+// exact same fail-closed baseline ObservePipeline would latch on that
+// channel's first sighting — for a channel not yet observed. The two
+// paths therefore always agree, including for a rung name like "edge"
+// whose baseline is 0: synthesizing it here (rather than leaving the
+// channel absent from the map) matters precisely because HoldFor's OWN
+// unknown-channel fallback is a hardcoded 72h, which would silently
+// contradict a 0 baseline if this function ever left it out. nil when p
+// == nil, so the caller falls back to DefaultHolds entirely — the
+// pre-pipeline behaviour for an app with no pipeline at all.
+//
+// Never call this with a pipeline that failed verification, same
+// prohibition as ObservePipeline: p == nil must mean genuinely absent, not
+// "read or verify failed" — a verify failure must fail toward the longest
+// window at the call site instead (Task 5), never reach here as nil.
 func (f *FirstSeen) HoldsForApp(acct, app string, p *Pipeline) map[string]time.Duration {
 	if p == nil {
 		return nil
 	}
 	out := map[string]time.Duration{}
 	for _, ch := range p.Channels {
+		w := HoldFor(DefaultHolds, ch.Name)
 		if mem := f.Holds[channelClockKey(acct, app, ch.Name)]; mem != nil {
-			out[ch.Name] = mem.Window
+			w = mem.Window
 		}
+		out[ch.Name] = w
 	}
 	return out
 }
