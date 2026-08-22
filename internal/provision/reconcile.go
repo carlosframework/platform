@@ -128,11 +128,25 @@ func everywhereClass(rec Record) bool {
 //
 // The two must agree, or the widened mint gate leaves immortal routes: a far
 // box that mints an everywhere-class route and then cannot see it as one is a
-// box serving a retired site forever. They are separate functions rather than
-// one over a shared shape because the row carries columns no record can state
-// (Backing, Tunnel, Caps) — and a row that has GROWN one of those since it was
-// minted is deliberately read as home-boxed here, which costs a stale row on a
-// far box and never a surprise deletion.
+// box serving a retired site forever. They agree by construction today because
+// routeFor is the one renderer between them, and
+// TestEverywhereClassAgreesAcrossRecordAndRow locks that: a class rule added to
+// one of these functions alone recreates exactly the immortality bug this pair
+// was written to close, with every other test still green.
+//
+// They are separate functions rather than one over a shared shape because the
+// row carries columns no record can state (Backing, Tunnel, Caps), and a row
+// that has GROWN one of those since it was minted is deliberately read as
+// home-boxed here. State that cost honestly, because it is bigger than a stale
+// row: an operator who runs `carlos route -grant` (or -backing/-tunnel) against
+// the FAR box's copy takes that copy out of removal scope permanently. Deleting
+// the record then retires the route on its home box and leaves the far box
+// still SERVING the retired site, grants intact, with no record left anywhere
+// to explain it — so `carlos remove` stops being fleet-wide the moment anyone
+// touches a far copy. The alternative (removing rows carrying operator columns)
+// hands an unattended bucket-record deletion the grant purge registry.Delete
+// documents as human-gated, which is worse. The conservative gate stands; the
+// gap is tracked in the bookkeeping issue, not papered over here.
 func everywhereRoute(rt registry.Route) bool {
 	if rt.Unit != "" || rt.Hibernate || rt.Backing != "" || rt.Tunnel != "" || rt.Caps != "" {
 		return false
