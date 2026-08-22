@@ -1406,6 +1406,64 @@ func TestAPIInstanceUpdateSteeringRoundTrip(t *testing.T) {
 	}
 }
 
+// lastEventDetail returns the most recent instance-update audit row's
+// Detail — the field this test cares about — or fails the test if none
+// exists. Events is newest-first (the activity tab's own assumption, and
+// every other audit test in this file's).
+func lastEventDetail(t *testing.T, fx *consoleFixture, app string) string {
+	t.Helper()
+	events, err := fx.st.Events(OpsAccountID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Action == "instance-update" {
+			return e.Detail
+		}
+	}
+	t.Fatalf("events = %v, want an instance-update row", events)
+	return ""
+}
+
+// TestAPIInstanceUpdateAuditNamesChangedFields: review finding (Task 3
+// follow-up) — a field-agnostic "updated instance <host> (cli)" audit line
+// collapses three distinct member-facing changes (addrs/probe/steering)
+// into one indistinguishable string on a security surface: "did anyone turn
+// on steering for this host last week?" must stay answerable from the audit
+// log alone. The detail names exactly the fields THIS request carried, built
+// from the same req.* nil checks the mutation itself uses, so it can never
+// claim a change the request didn't make (or omit one it did).
+func TestAPIInstanceUpdateAuditNamesChangedFields(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-audit-fields")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"audit.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	pu := updateURL(fx, "bab", "titogo", "audit.go.tito.io")
+
+	// Single-field case: a steering-only patch names ONLY steering — not
+	// "upstreams", not addrs, not probe.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`); status != http.StatusOK {
+		t.Fatalf("patch steering = %d %s, want 200", status, out)
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (steering) (cli)" {
+		t.Fatalf("audit detail = %q, want it to name exactly steering", detail)
+	}
+
+	// Multi-field case: a patch touching addrs AND steering together names
+	// both, in the order the request struct declares them (addrs, probe,
+	// steering) — not just one of the two, and not a generic "updated".
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token,
+		`{"addrs":["127.0.0.1:7002"],"steering":""}`); status != http.StatusOK {
+		t.Fatalf("patch addrs+steering = %d %s, want 200", status, out)
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (addrs, steering) (cli)" {
+		t.Fatalf("audit detail = %q, want it to name both addrs and steering", detail)
+	}
+}
+
 // TestAPIInstanceUpdateSteeringInvalidValue: the door's own vocabulary rail
 // (provision.ValidateShape -> ValidSteering), surfaced as a 400 with the
 // door's own sentence — a caller sending anything but "" or "latency" is

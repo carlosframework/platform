@@ -827,9 +827,25 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// "upstreams" no longer names the whole of what this door can change
-	// (steering joined it in Task 3), so the audit line stays field-agnostic
-	// rather than claiming a change this particular patch may not have made.
-	s.audit(acct, app, principal, "instance-update", "updated instance "+host+" (cli)")
+	// (steering joined it in Task 3), so the audit line names exactly the
+	// fields THIS request carried rather than either overclaiming ("upstreams"
+	// on a steering-only patch) or going field-agnostic ("updated instance
+	// <host> (cli)" alone) — this is a security surface, and "did anyone turn
+	// on steering for this host last week?" has to stay answerable from the
+	// audit log. Built from the same req.* nil checks the mutation above
+	// already made, so it can never drift from what was actually applied.
+	var changed []string
+	if req.Addrs != nil {
+		changed = append(changed, "addrs")
+	}
+	if req.Probe != nil {
+		changed = append(changed, "probe")
+	}
+	if req.Steering != nil {
+		changed = append(changed, "steering")
+	}
+	s.audit(acct, app, principal, "instance-update",
+		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")
 	// Strictly after the write landed, and exactly once: the record is what a
 	// box's reconcile leg converges upstreams from (provision.convergeOwned),
 	// so this announcement is what makes the new set live in seconds instead

@@ -430,8 +430,9 @@ func runInstancesDelete(args []string) {
 // spec §9).
 //
 // Neither -addrs nor a -health-* flag is required by this parser: the
-// console's own refusal ("nothing to update — send addrs, probe, or both")
-// is left to fire when a caller gives neither, so that refusal's wording
+// console's own refusal ("nothing to update — send addrs, probe, steering,
+// or a combination") is left to fire when a caller gives neither, so that
+// refusal's wording
 // reaches the operator verbatim rather than being paraphrased here — the
 // self-review rule this task carries (ValidateShape's own sentences are
 // operator guidance, not something to summarize).
