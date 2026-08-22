@@ -362,17 +362,43 @@ Pre-filled by Task 7 (fold into the list above at Task 8):
   ANSWER, not the record. Retiring a region is therefore a two-step
   operator action: stop the box, then delete its edges file from the
   control bucket. Until that second step, the zone still names it.
-- **The steering env has THREE consumers on a box, not one.**
-  `CARLOS_STEERING_ZONE_ID` gates (a) the converger duty in the agent,
-  (b) the edge's steering-probe answer AND its `*.<apps-domain>` wildcard
-  parent — the cert the health check handshake needs, which no per-host
-  order can ever produce — and (c) the console's custom-domain guidance,
-  which only offers the CNAME to `edge.<apps-domain>` where the value is
-  set. All three read the same variable and validate it identically; a box
-  whose edge/console did not get it stays on the old behaviour silently
-  (dormant, not broken). The edge additionally needs a DNS provider
-  configured (`CARLOS_DNS_PROVIDER`) — without one the apps-domain
+- **`CARLOS_STEERING_ZONE_ID` has to reach TWO units on a box.** The
+  **agent unit** — `carlos agent` runs the converger duty and the edge in
+  ONE process, so one read arms both the DNS pass and the edge's
+  steering-probe answer plus its `*.<apps-domain>` wildcard parent (the
+  cert the health-check handshake needs) — and the **console unit**, whose
+  custom-domain guidance only offers the CNAME to `edge.<apps-domain>`
+  where the value is set. Both read the same variable and validate it
+  identically; a unit that did not get it stays on the old behaviour
+  silently (dormant, not broken). The edge additionally needs a DNS
+  provider configured (`CARLOS_DNS_PROVIDER`) — without one the apps-domain
   wildcard is never issued and every health check fails at the handshake.
+- **Arming makes every NON-ISSUER edge unhealthy until the new wildcard
+  reaches it, and the converger does not wait.** Only the elected issuer
+  orders `*.<apps-domain>`; the other edges SERVE it, which means they
+  cannot answer a health check until the PEM has been published to
+  `control/certs/` and mirrored down. Two paths, both verified in the code
+  rather than assumed: the ordinary one is the cert mirror's 30s poll,
+  which detects changed wildcard material and wakes the wildcard manager
+  (`edge.go`: `mirror.wake = w.refresh`), so the gap is the issuer's own
+  DNS-01 order (TXT publish, propagation wait, validation — a couple of
+  minutes) plus one poll; the fallback, if that wake is ever missed, is the
+  non-issuer's own stand-down pass, which is HOURLY (`wildcardManager.pass`
+  shortens its 12h sleep to 1h when it stood down). Meanwhile the converger
+  has already created the health checks and bound the records, so steered
+  traffic concentrates on the issuer for the duration. Sequence
+  accordingly: arm, then confirm the wildcard in EVERY edge's journal
+  (`edge: wildcard *.<apps-domain> obtained` on the issuer, `loaded from
+  cache` on the others) — or
+  `curl --resolve edge.<apps-domain>:443:<EIP> https://edge.<apps-domain>/`
+  once per EIP, which is the same check Route53 will run — BEFORE treating
+  steering as live.
+- **Set `steering_record_names` when you set `steering_zone_ids`.** Left
+  empty, the IAM grant covers A-record UPSERT/DELETE across the whole
+  steering zone, the apex A included; `["*.<apps-domain>"]` bounds it to
+  the names the converger actually writes. Steered CUSTOM domains need
+  nothing here — they reach steering through a CNAME in the customer's own
+  zone.
 - **`PLATFORM_EDGE_IPS` must list every armed edge's EIP once steering is
   armed**, not just the local box's: the DNS check that stamps a custom
   domain `pointing` compares the resolved address against that list, and a

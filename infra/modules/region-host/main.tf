@@ -157,20 +157,38 @@ resource "aws_iam_role_policy" "host_steering" {
     Version = "2012-10-17"
     Statement = [
       {
-        # The write. Conditioned as tightly as the converger's own behaviour
-        # allows: it only ever UPSERTs or DELETEs A records (desiredRecord is a
-        # latency A set; converge builds no other type or action), so an apex
-        # NS/SOA/MX in a steering zone is out of this role's reach by IAM and
-        # not merely by code.
+        # The write. Two bounds, and it is worth being exact about what each
+        # one does and does not buy:
+        #
+        #   - TYPE and ACTION are bounded always: the converger only ever
+        #     UPSERTs or DELETEs A records (desiredRecord is a latency A set;
+        #     converge builds no other type or action), so the zone's NS, SOA,
+        #     MX, TXT and CNAME records are out of this role's reach by IAM.
+        #   - NAME is bounded only if steering_record_names is set. WITHOUT it
+        #     this grant covers every A record in the zone — the APEX A
+        #     included, which on both our zones is a live site — and the only
+        #     thing standing in the way is the converger's own code
+        #     (isManaged, conflictedNames). That is a code bound, not an IAM
+        #     one. Set the variable to "*.<apps-domain>": it covers the
+        #     steering hostname and every steered platform host, and steered
+        #     CUSTOM domains need no grant here at all — they reach steering
+        #     through a CNAME in the customer's own zone.
         Effect   = "Allow"
         Action   = ["route53:ChangeResourceRecordSets"]
         Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
-        Condition = {
-          "ForAllValues:StringEquals" = {
-            "route53:ChangeResourceRecordSetsRecordTypes" = ["A"]
-            "route53:ChangeResourceRecordSetsActions"     = ["UPSERT", "DELETE"]
-          }
-        }
+        Condition = merge(
+          {
+            "ForAllValues:StringEquals" = {
+              "route53:ChangeResourceRecordSetsRecordTypes" = ["A"]
+              "route53:ChangeResourceRecordSetsActions"     = ["UPSERT", "DELETE"]
+            }
+          },
+          length(var.steering_record_names) > 0 ? {
+            "ForAllValues:StringLike" = {
+              "route53:ChangeResourceRecordSetsNormalizedRecordNames" = var.steering_record_names
+            }
+          } : {},
+        )
       },
       {
         # The read, split out because ListResourceRecordSets supports none of

@@ -693,14 +693,30 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// carries go.tito.io for the same reason: a domain whose one-label-deep
 	// hosts need certs).
 	//
-	// DNS-01 is not merely convenient here, it is the only path that works:
-	// the sole client that ever sends that SNI is the health checker, and a
-	// per-host order is triggered lazily BY a handshake and cancelled with
-	// it, so no checker-driven order could ever outlive the checker's own
-	// few-second timeout. This manager's loop orders on its own schedule,
-	// answers the challenge in our own zone, and needs no A record to exist
-	// first — which matters, because the record only appears once the
-	// converger runs.
+	// DNS-01 through this manager, rather than a narrow per-host exception
+	// for the one name, for three reasons — and NOT because a per-host order
+	// could not complete (an earlier draft of this comment claimed that and
+	// was wrong: autocert orders under context.Background() with a 5-minute
+	// budget, autocert.go:274, so a health checker hanging up on the
+	// handshake does not cancel the order it triggered):
+	//
+	//  1. the exception would have to breach the Allowed rule (PR #180) in
+	//     TWO places, not one: issuerHostPolicy's registry check, and the
+	//     mirror's m.allowed bound on the live HTTP-01 read-through
+	//     (certsync.go's challengeResponse). Allowed is deliberately
+	//     exact-registry-only, and it is what keeps an attacker-chosen name
+	//     from turning into an order or a bucket read;
+	//  2. once a deployment steers, the name resolves to EVERY armed edge, so
+	//     the CA reaches an arbitrary one and per-host issuance would hang on
+	//     the cross-box challenge mirror for a name that is deployment
+	//     infrastructure rather than a member's route;
+	//  3. every order attempt is paid for in live failed health checks (the
+	//     probe fails until the cert exists, and the records it gates are
+	//     withdrawn meanwhile) and in the shared ACME account's
+	//     failed-validation budget. The wildcard path spends neither: it
+	//     answers in our own zone, on its own schedule, and needs no A record
+	//     to exist first — which matters, because the record only appears
+	//     once the converger runs.
 	//
 	// Gated on the steering zone, not on the apps domain: both production
 	// deployments set an apps domain today and neither steers, and minting an
@@ -708,11 +724,16 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// entry, and a change to which cert their existing one-label hosts are
 	// served from) is not something a dormant feature gets to do.
 	//
-	// Read off the Edge rather than the environment a second time: New()
-	// derived it once (edge.go), so the name this box ANSWERS on and the
-	// parent it gets a certificate for cannot come from two different reads.
+	// The parent is derived from e.steeringHost, NOT from this function's own
+	// appsDomain read: New() normalized the environment once (edge.go,
+	// steeringProbeHostFromEnv — which trims a trailing dot, and the Getenv
+	// above does not). Two reads meant PLATFORM_APPS_DOMAIN "oncarlos.com."
+	// answered probes on edge.oncarlos.com while arming a parent
+	// "oncarlos.com." that certFor's CutSuffix could never match: no cert,
+	// every health check failing, on the one name the box promises to serve.
+	// One value, one normalization, both halves.
 	if e.steeringHost != "" {
-		static = append(static, appsDomain)
+		static = append(static, strings.TrimPrefix(e.steeringHost, "edge."))
 	}
 	dns, reason := dnsProviderFromEnv()
 	if dns == nil {

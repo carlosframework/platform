@@ -145,10 +145,14 @@ func domainGuidance(host string, t DNSTargets) string {
 // x/net), and the PSL is the only correct answer here: label counting calls
 // "example.co.uk" a subdomain and would hand an apex a CNAME it cannot use.
 //
-// An unknown suffix (a name whose TLD is not in the list — a test domain,
-// an internal name) is treated as an APEX: the conservative answer keeps
-// guidance to the A-record form, which always works, instead of proposing a
-// CNAME that might be refused by the member's registrar.
+// The error case — EffectiveTLDPlusOne returns one when the name IS a public
+// suffix ("com", "co.uk") or is empty — is treated as an APEX, which keeps
+// guidance on the A-record form for input no member should be attaching
+// anyway. Note what this does NOT do: an unlisted TLD is not an error case.
+// publicsuffix falls back to the implicit "*" rule, so "example.internal"
+// comes back as its own eTLD+1 and reads as an apex, while
+// "app.example.internal" reads as a subdomain and is offered the CNAME —
+// which is the right answer for both, and not extra conservatism.
 func isApexDomain(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(h)

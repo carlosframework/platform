@@ -40,6 +40,9 @@ func TestSteeringProbeHostFromEnv(t *testing.T) {
 		{"apps domain alone is NOT the gate", "", "oncarlos.com", ""},
 		{"malformed zone id stays dormant", "/hostedzone/Z123", "oncarlos.com", ""},
 		{"armed", "Z0ABCDEF1234", "oncarlos.com", "edge.oncarlos.com"},
+		// The dotted form is the two-reads trap: it must normalize ONCE, so
+		// that the probe host and the wildcard parent cannot disagree. Covered
+		// end-to-end by TestSteeringArmsTheAppsDomainWildcardParent.
 		{"armed, case and dot normalized", "Z0ABCDEF1234", " OnCarlos.com. ", "edge.oncarlos.com"},
 		{"armed with no apps domain: nothing to build from", "Z0ABCDEF1234", "", ""},
 	}
@@ -142,7 +145,12 @@ func TestSteeringProbeInertWithoutSteering(t *testing.T) {
 func TestSteeringArmsTheAppsDomainWildcardParent(t *testing.T) {
 	cache := autocert.DirCache(t.TempDir())
 	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
-	t.Setenv("PLATFORM_APPS_DOMAIN", "oncarlos.com")
+	// DOTTED on purpose: PLATFORM_APPS_DOMAIN with a trailing dot is legal
+	// input, newWildcardFromEnv's own Getenv does not trim it, and the parent
+	// must still come out as the name certFor can match. Two reads of the
+	// environment put the probe answer on edge.oncarlos.com and the parent on
+	// "oncarlos.com." — no cert, every health check failing.
+	t.Setenv("PLATFORM_APPS_DOMAIN", "oncarlos.com.")
 	t.Setenv("CARLOS_DNS_PROVIDER", "")
 	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "tok")
 
@@ -159,7 +167,13 @@ func TestSteeringArmsTheAppsDomainWildcardParent(t *testing.T) {
 		t.Fatalf("unsteered parents = %v, want none", got)
 	}
 
-	e.steeringHost = "edge.oncarlos.com"
+	// Armed through the SAME derivation production uses — not a hand-set
+	// field — so the normalization under test is the real one.
+	t.Setenv("CARLOS_STEERING_ZONE_ID", "Z0ABCDEF1234")
+	e.steeringHost = steeringProbeHostFromEnv()
+	if e.steeringHost != "edge.oncarlos.com" {
+		t.Fatalf("steeringHost = %q, want edge.oncarlos.com", e.steeringHost)
+	}
 	w = newWildcardFromEnv(e, cache)
 	if !reflect.DeepEqual(w.staticDomains, []string{"oncarlos.com"}) {
 		t.Fatalf("steered staticDomains = %v, want [oncarlos.com]", w.staticDomains)

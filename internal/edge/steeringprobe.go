@@ -15,12 +15,19 @@ package edge
 //     (*.<acct>.<apps-domain>). No cert covered the name, so the probe died
 //     at the handshake and every record looked dead. The fix is in
 //     wildcard.go: with steering armed, the apps domain itself joins the
-//     wildcard parent set, so *.<apps-domain> covers exactly this name —
-//     issued over DNS-01, which is the only issuance path that can work
-//     here. A per-host order cannot: the sole TLS client that ever sends
-//     this SNI is the health checker, and autocert orders LAZILY out of the
-//     handshake, so every order would be cancelled by the checker's
-//     few-second timeout before it could finish, forever.
+//     wildcard parent set, so *.<apps-domain> covers exactly this name,
+//     issued over DNS-01. The narrow alternative — a per-host exception for
+//     the single name — was rejected on three counts (the full argument is
+//     at the arming site in wildcard.go): it would have to breach the
+//     exact-registry Allowed rule (PR #180) in TWO places, issuerHostPolicy
+//     AND the mirror's m.allowed bound on the live challenge read-through;
+//     with the name resolving to every armed edge, the CA reaches an
+//     arbitrary one, so issuance would hang on the cross-box challenge
+//     mirror; and every attempt is paid for in failed health checks and in
+//     the shared ACME account's failed-validation budget. NOT because an
+//     order could not complete — autocert orders under context.Background()
+//     with a 5-minute budget (autocert.go:274), so a checker that hangs up
+//     on the handshake does not cancel the order it triggered.
 //
 //   - HTTP: the hostname is not a registry route, so it fell through to
 //     unknownHost — a 404, or on a -fallback edge (every flagship box) a
