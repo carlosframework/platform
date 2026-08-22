@@ -70,6 +70,65 @@ func assertNoChannelVocabulary(t *testing.T, body string) {
 	}
 }
 
+// TestOneChannelAppKeepsCanariesAndRollback pins the other half of "hide the
+// vocabulary": what must NOT be hidden with it. The one-channel guard wrapped
+// the whole details block on the Releases tab, so opting into the default
+// one-channel pipeline also took away the canary table, the create-canary
+// form and the rollback control — none of which is channel vocabulary.
+// canary/* is "always allowed" and lives outside the pipeline entirely (spec
+// §2), and a rollback is a pointer write every app can need; a one-channel
+// app is precisely the app with no promote step to fall back on if a bad
+// build lands. The ladder, the promote form and the channel table stay gone.
+func TestOneChannelAppKeepsCanariesAndRollback(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-solo-canary")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "solocan"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	shipVersion(t, fx, "solocan", "v1")
+	shipVersion(t, fx, "solocan", "v2")
+	// Two promotions onto the one channel: the second gives the pointer a
+	// history, which is what a rollback needs to exist at all.
+	seedChannel(t, fx, "solocan", "edge", "v1")
+	seedChannel(t, fx, "solocan", "edge", "v2")
+	seedChannel(t, fx, "solocan", "canary/rc1", "v1")
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/solocan/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("app page = %d", status)
+	}
+	_, main, ok := strings.Cut(body, "<main>")
+	if !ok {
+		t.Fatalf("page has no <main> to scope the check to:\n%s", body)
+	}
+	// The canary table, with the app's live canary in it.
+	if !strings.Contains(main, "canary/rc1") {
+		t.Errorf("one-channel app page hides its canary table:\n%s", main)
+	}
+	if !strings.Contains(main, `/apps/solocan/canary/retire"`) {
+		t.Errorf("one-channel app page hides the canary retire control:\n%s", main)
+	}
+	if !strings.Contains(main, `/apps/solocan/canary"`) {
+		t.Errorf("one-channel app page hides the create-canary form:\n%s", main)
+	}
+	// The rollback control.
+	if !strings.Contains(main, `/apps/solocan/rollback"`) {
+		t.Errorf("one-channel app page hides the rollback control:\n%s", main)
+	}
+	if !strings.Contains(main, "Roll back") {
+		t.Errorf("one-channel app page has no rollback button:\n%s", main)
+	}
+	// And still none of the vocabulary the one-channel rule hides: no ladder
+	// rungs, no promote form, no channel column.
+	for _, forbidden := range []string{"beta", "stable", "Promoting", "Promote", "ladder"} {
+		if strings.Contains(main, forbidden) {
+			t.Errorf("one-channel app page contains %q, want the vocabulary still hidden:\n%s", forbidden, main)
+		}
+	}
+}
+
 // TestOneChannelAppOverviewHidesFlowDiagram pins the CRITICAL finding from
 // the Task 9 review: the OVERVIEW page (/a/{sqid}/apps/{app}, what spec §5
 // calls "the app page") draws its own release-flow diagram
