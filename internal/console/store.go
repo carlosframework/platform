@@ -237,7 +237,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
-	return s.migrateStepUp()
+	if err := s.migrateStepUp(); err != nil {
+		return err
+	}
+	// Pending-change quorum's own tables (pending.go), for the same reason.
+	return s.migratePendingChanges()
 }
 
 // migrateAppsKey moves the apps table from PRIMARY KEY(app) — a GLOBAL name
