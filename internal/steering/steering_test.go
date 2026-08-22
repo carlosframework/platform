@@ -148,6 +148,25 @@ func TestDesiredState(t *testing.T) {
 				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
 			},
 		},
+		{
+			name:       "mixed-case host folds to one lowercase Name",
+			routes:     []registry.Route{steeredRoute("App.Example.COM")},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "blank apps domain skips only the synthetic edge hostname",
+			routes:     []registry.Route{steeredRoute("app.example.com")},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "",
+			want: []desiredRecord{
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -208,6 +227,50 @@ func TestDesiredStateLogsEachSkipReason(t *testing.T) {
 				t.Fatalf("log output =\n%s\nwant substring %q", buf.String(), tt.wantLog)
 			}
 		})
+	}
+}
+
+// TestDesiredStateCaseFoldDedupe pins the case-collision half of the
+// review's Important finding: two registry rows differing only by case
+// are two legitimate primary-key rows right up until fqdn folds them onto
+// one Route53 name, at which point desiredState must produce exactly ONE
+// record per armed edge for that name, not two, and must say so loudly.
+func TestDesiredStateCaseFoldDedupe(t *testing.T) {
+	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
+	buf := captureLog(t)
+
+	routes := []registry.Route{
+		steeredRoute("App.example.com"),
+		steeredRoute("app.example.com"),
+	}
+	got := desiredState(routes, []edgesFileView{dublin}, "example.com")
+
+	var matches int
+	for _, rec := range got {
+		if rec.Name == "app.example.com." {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("desiredState() produced %d records for the case-colliding name, want exactly 1 (got %#v)", matches, got)
+	}
+	// Total should be the edge.<apps-domain> record plus the ONE surviving
+	// per-host record — not two.
+	if len(got) != 2 {
+		t.Fatalf("desiredState() = %#v, want 2 records (1 synthetic + 1 deduped)", got)
+	}
+	if !strings.Contains(buf.String(), "steering: record app.example.com. (box dublin) dropped") {
+		t.Fatalf("log output =\n%s\nwant a dropped-record line naming the collision", buf.String())
+	}
+}
+
+func TestDesiredStateBlankAppsDomainLogged(t *testing.T) {
+	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
+	buf := captureLog(t)
+	desiredState([]registry.Route{steeredRoute("app.example.com")}, []edgesFileView{dublin}, "")
+	want := "steering: no apps domain configured"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("log output =\n%s\nwant substring %q", buf.String(), want)
 	}
 }
 
