@@ -74,8 +74,8 @@ in the plan's rollout notes, not code.
 | `releases/**` retention prune | every box | moves behind the **housekeeper lease** — five concurrent pruners racing a promote is a bug class we refuse to have. **Implemented, dormant** (`45a2ea6`..`aadd18e`) |
 | usage metering day objects | the (single) edge | **audit**: if day-object keys are not box-scoped, they become `…/<box>/…` in the same shape as snapshots. **Confirmed already box-scoped** (`usage/edge/<box>/days/`, bucket-writer audit) |
 | `control/certs/**` (new; carries HTTP-01 tokens as `<token>+http-01` and tls-alpn-01 token certs as `<host>+token` — no separate acme-challenges prefix) | housekeeper | Part 2 — **implemented, dormant** (`7eff14b`..`f7e67fe`) |
-| `control/edges/<box>.json` (new) | each box, own key only | Part 3 |
-| `control/edge-mesh-key` (new) | housekeeper mints if absent (create-only CAS) | Part 3 |
+| `control/edges/<box>.json` (new) | each box, own key only | Part 3 — **implemented, dormant** (`23a2b0c`..`e964df3`) |
+| `control/edge-mesh-key` (new) | housekeeper mints if absent (create-only CAS) | Part 3 — **implemented, dormant** (`fc2bad7`, `0c07490`) |
 
 Stage-1 audit deliverable: an enumerated list of EVERY bucket writer in
 the codebase with its ruling from the table above, checked into the spec's
@@ -173,7 +173,48 @@ over with identical machinery. Distributed certs keep every edge serving
 through the gap; a dead issuer costs nothing until the earliest renewal
 window ~30 days out.
 
+**The serving chain, and the last layer's boot-outage rationale.**
+`GetCertificate` on a non-issuer edge tries, in order: the wildcard
+handler, then this mirror, then the box's own local autocert manager,
+then — last — a direct read of that box's own on-disk autocert cache
+(`internal/edge/certsync.go`, `localCertificate`). That last layer exists
+because it is not redundant with the mirror: it is what a box serves when
+the bucket is unreachable at boot (an empty mirror) but its own disk
+still holds yesterday's certs, and what covers the ~20 minute window
+after a boot or a crash while the housekeeper election has not yet
+resolved. **Amendment (2026-08-22, T7):** that last-resort read is
+negatively memoized for `localCertTTL` (30s) — a name whose disk lookup
+comes back empty is not re-read from disk for 30s. Harmless in practice:
+the mirror is consulted first and answers ahead of this layer whenever it
+has anything, so a memoized nil here only matters in the narrow window
+where BOTH the mirror and this box's own disk have nothing for the name —
+it cannot cost a handshake the mirror could have served. Recorded because
+Task 6's two-edge e2e (`67de75f`) is the first thing to demonstrate the
+negative memoization directly (its P1 subtest), not because it changed
+behaviour.
+
 ## Part 3 — serving classes and backhaul
+
+**Implementation status (2026-08-22): implemented, dormant.** The per-box
+edges file (commits `23a2b0c`..`e964df3`) and the housekeeper-minted,
+dual-accept mesh key (`fc2bad7`, `0c07490`) are Part 1's writer-map rows
+above. The home-map mirror and one-hop request-path acceptance
+(`42844ae`..`67c2034`), backhaul dialing with a real TLS hop and a
+per-home-box cached transport (`bdcf6f6`..`0193912`), everywhere-class
+adoption for static/bake routes plus the paired `:80` remote-homed
+redirect (`15c3673`..`af006be`), and the two-edge e2e proving one
+marker-body backhaul, the poisoned-map 502, the stale-map 503 with no
+re-dial, and a tampered-auth hop degrading to an ordinary client
+(`67de75f`) are Part 3's own rows above. Single-box deployments: the home
+map holds only the local box, `Home()` never offers a backhaul target,
+the mesh key mints once and sits unused, and everywhere-class adoption
+outcomes are byte-identical to today's (see each task's single-box
+inertness note). Residual: nothing in this branch has run across two
+REAL boxes — the e2e is in-process with edges files written directly into
+a fake store — tracked as a rollout gate, not a blocker (see the plan's
+rollout notes). Egress attribution for backhauled bytes is an open
+ruling, not a defect: see the plan's rollout notes, T7 egress ruling
+request.
 
 | Class | Kinds | Behaviour on a non-home edge |
 |---|---|---|
