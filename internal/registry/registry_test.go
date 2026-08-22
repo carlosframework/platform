@@ -242,34 +242,40 @@ func TestSetSteeringErrorsOnUnmatchedHost(t *testing.T) {
 	}
 }
 
-// TestFingerprintSeesSteeringChange and TestSnapshotFingerprintSeesSteeringChange
-// are the plan's own demand: "Fingerprint AND SnapshotFingerprint change when
-// steering changes (pin, don't assume routeCols coverage)". SnapshotFingerprint
-// hashes routeCols generically (its own doc comment: "a column added to
-// routeCols is covered here automatically"), but Fingerprint's SELECT is a
-// hand-typed subset — nothing enforces that steering ever lands in it besides
-// this test.
-func TestFingerprintSeesSteeringChange(t *testing.T) {
+// TestFingerprintIgnoresSteering is the re-ruled pin (plan amendment
+// b485ec5, review finding 3): steering is deliberately OUT of Fingerprint,
+// the same idiom as caps/unit (Route.Steering's own doc comment) — it
+// changes what DNS answers, not what the edge serves, and the converger
+// that acts on it is a host housekeeper duty reading the registry directly,
+// never gated on the edge's reload poll. This task's own first pass hashed
+// it here; that was wrong, and this test is what would have caught it.
+func TestFingerprintIgnoresSteering(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
 		t.Fatal(err)
 	}
-	fp1, err := reg.Fingerprint()
+	before, err := reg.Fingerprint()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
 		t.Fatal(err)
 	}
-	fp2, err := reg.Fingerprint()
+	after, err := reg.Fingerprint()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fp1 == fp2 {
-		t.Fatal("steering change invisible to Fingerprint — the edge would never notice a steering opt-in move")
+	if after != before {
+		t.Fatalf("Fingerprint moved on a steering change (%s -> %s) — the edge would reload for a change that does not touch what it serves", before, after)
 	}
 }
 
+// TestSnapshotFingerprintSeesSteeringChange is UNCHANGED by the re-ruling:
+// SnapshotFingerprint hashes routeCols generically (its own doc comment: "a
+// column added to routeCols is covered here automatically"), and the
+// restore surface must reproduce steering even though the reload surface
+// (Fingerprint, above) deliberately ignores it — the two answer different
+// questions, per SnapshotFingerprint's own doc comment.
 func TestSnapshotFingerprintSeesSteeringChange(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {

@@ -309,10 +309,17 @@ func upstreamCols(rec Record) (addr, addrs, health string) {
 // record describes — the gate on adoption (design §4.2), and so the gate on
 // this pass acquiring removal authority over a row it did not mint.
 //
-// Channel, Environment and Hibernate are deliberately absent: those are the
-// columns the record is taking ownership OF, and a hand-added route on the
-// wrong channel is the whole reason to adopt one. Requiring them to agree
-// would make adoption impossible in exactly the case it exists for.
+// Channel, Environment, Hibernate and Steering are deliberately absent: those
+// are the columns the record is taking ownership OF, and a hand-added route
+// on the wrong channel is the whole reason to adopt one. Requiring them to
+// agree would make adoption impossible in exactly the case it exists for —
+// Steering named explicitly here because a record carrying
+// steering:"latency" over an unprovisioned row is a real deployment shape
+// (an operator hand-added the route before the console's steering PATCH
+// door existed to touch it), and refusing that adoption forever would buy
+// nothing: convergeOwned stamps Steering onto the row unconditionally the
+// moment adoption succeeds (ruled 2026-08-23, plan amendment b485ec5,
+// superseding this task's own first pass, which compared it here).
 //
 // Backing, Tunnel and Caps are deliberately required to be empty (unset) on
 // the existing row — registry.Route's own doc comments name these three as
@@ -388,8 +395,6 @@ func shapeMismatch(existing, want registry.Route) string {
 		return fmt.Sprintf("addrs %q/%q", existing.Addrs, want.Addrs)
 	case existing.Health != want.Health:
 		return fmt.Sprintf("health %q/%q", existing.Health, want.Health)
-	case existing.Steering != want.Steering:
-		return fmt.Sprintf("steering %q/%q", existing.Steering, want.Steering)
 	case existing.Unit != want.Unit:
 		return fmt.Sprintf("unit %q/%q", existing.Unit, want.Unit)
 	case existing.Slug != want.Slug:

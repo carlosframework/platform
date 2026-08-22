@@ -216,6 +216,13 @@ type Route struct {
 	// SINGLE-BOX INERT as of this column's introduction: nothing reads it
 	// yet. See provision.Record.Steering's doc comment for the task-by-task
 	// rollout that gives it effect.
+	//
+	// Deliberately NOT in Fingerprint(): steering changes what DNS answers,
+	// not what the edge serves; the converger is a host housekeeper duty
+	// reading the registry directly (Tasks 4-6), never gated on the edge's
+	// reload poll. SnapshotFingerprint still covers it, automatically, via
+	// routeCols — the restore surface and the reload surface answer
+	// different questions (SnapshotFingerprint's own doc comment).
 	Steering string
 
 	CreatedAt int64
@@ -711,12 +718,17 @@ func (r *Registry) Delete(host string) error {
 // by the caller instead of the ON CONFLICT clause.
 //
 // `steering` (multi-region ingress design Part 4) joins `addrs`/`health` as a
-// PLAIN overwrite, for the identical reason: provision.routeFor now carries
-// Record.Steering onto every route it mints, the owned-route branch converges
-// it through SetSteering rather than a full-row Upsert, and `carlos add`
-// carries no `-steering` flag at all — there is no caller that could reach
-// this Upsert with an unrelated Route literal and a stale zero value for a
-// column an operator meant to keep.
+// PLAIN overwrite: provision.routeFor carries Record.Steering onto every
+// route it mints, and the owned-route branch converges it through
+// SetSteering rather than a full-row Upsert. `carlos add` carries no
+// `-steering` flag, but it IS a caller that can reach this Upsert with an
+// unrelated Route literal — the same gap Addrs/Health had — so it is closed
+// the same way, at the CLI's own door: a re-add over an existing host copies
+// existing.Steering onto the literal before this call, beside Addrs/Health.
+// Without that copy, a bare re-add during the self-heal window after the
+// steering housekeeper duty (Task 6) is armed would silently clear a route's
+// Route53 latency records — a real incident this repo caught in review before
+// it shipped, not a hypothetical.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -1580,17 +1592,15 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 // "box-a"/"box-b"), which is precisely the blind spot hashing the values
 // closes.
 //
-// `steering` is hashed too (multi-region ingress design Part 4, plan Task 2):
-// it is a route's own member-facing routing opt-in, set through the same
-// console PATCH door channel/environment go through, and it must move the
-// digest for the identical reason those two do — a value that reaches the
-// bucket and the registry row but never trips the edge's own reload poll
-// stays invisible until an unrelated column happens to change too, exactly
-// the failure class db_path (#69) and addrs/health (#152) above were added
-// to close. Task 2 wires no edge consumer of this column yet — the field is
-// SINGLE-BOX INERT until Tasks 3-6 — but the reload signal is cheap to carry
-// now rather than teach Fingerprint about a column after something depends
-// on it moving.
+// `steering` (multi-region ingress design Part 4) is deliberately NOT hashed
+// here — see Route.Steering's own doc comment for the exclusion, stated in
+// the same place `unit`'s exclusion is (registry.go:93's rule, restated):
+// steering changes what DNS answers, not what the edge serves, and the
+// converger that acts on it is a host housekeeper duty reading the registry
+// directly, never gated on this poll (plan amendment b485ec5, re-ruling this
+// task's own first pass, which hashed it here on the wrong premise that
+// SnapshotFingerprint's routeCols-derived coverage extended to this function
+// too — it does not; this function's column list is hand-curated).
 //
 // The fleets and fleet_boxes tables are hashed into the SAME digest, each
 // under its own section marker so a value can never migrate across sections
@@ -1629,7 +1639,7 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box, addrs, health, steering
+       db_path, region, fleet_box, addrs, health
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -1639,14 +1649,14 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate int64
-		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, steering string
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &steering); err != nil {
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
 			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-			dbPath, region, fleetBox, addrs, health, steering)
+			dbPath, region, fleetBox, addrs, health)
 		n++
 	}
 	if err := rows.Err(); err != nil {

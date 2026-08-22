@@ -2248,17 +2248,28 @@ func TestRouteForCarriesSteering(t *testing.T) {
 	}
 }
 
-// TestShapeMismatchComparesSteering is the adopt-side proof for Steering, the
-// same guard TestShapeMismatchComparesAddrsAndHealth already applies to the
-// upstream columns: a hand-added route whose steering disagrees with what
-// the record describes must not be silently adopted.
-func TestShapeMismatchComparesSteering(t *testing.T) {
+// TestShapeMismatchIgnoresSteering is the re-ruled adopt-side proof (plan
+// amendment b485ec5, review finding 2): Steering is RECORD-OWNED, the same
+// category Channel/Environment/Hibernate are — a hand-added route whose
+// steering disagrees with what the record describes must still be ADOPTED,
+// not refused, because comparing it here would permanently block adoption
+// for exactly the case adoption exists to serve (an operator's hand-added
+// route predating the console's steering PATCH door). convergeOwned stamps
+// the record's Steering onto the row unconditionally once adoption succeeds
+// — this test's first assertion is what proves that stamp isn't blocked.
+func TestShapeMismatchIgnoresSteering(t *testing.T) {
 	a := registry.Route{Kind: "instance", Steering: "latency"}
 	b := registry.Route{Kind: "instance", Steering: ""}
-	if shapeMismatch(a, b) == "" {
-		t.Fatal("differing steering adopted silently")
+	if shapeMismatch(a, b) != "" {
+		t.Fatalf("differing steering blocked adoption: %q, want a match — steering is record-owned", shapeMismatch(a, b))
 	}
 	if shapeMismatch(a, registry.Route{Kind: "instance", Steering: "latency"}) != "" {
 		t.Fatal("equal steering must match")
+	}
+	// A steering-only difference must not mask a REAL mismatch on another
+	// column — shapeMismatch still has to walk past it to the next case.
+	c := registry.Route{Kind: "service", Steering: "latency"}
+	if reason := shapeMismatch(a, c); reason == "" {
+		t.Fatal("a genuine kind mismatch was hidden behind the ignored steering column")
 	}
 }
