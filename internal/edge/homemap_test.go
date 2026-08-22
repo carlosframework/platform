@@ -326,8 +326,13 @@ func TestVerifiedHopIsServedLocallyAndHonoursTheInboundXFF(t *testing.T) {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 	body := readBody(t, resp)
-	if !strings.HasPrefix(body, "xff=203.0.113.9, ") {
-		t.Fatalf("body = %q — a verified hop's inbound XFF must be kept and the sending edge appended to it", body)
+	// Verbatim, with NO element appended: the last element must still be the
+	// client. internal/console/authcli.go's clientIP takes the last element as
+	// the caller and every tenant framework's rightmost-public heuristic does
+	// the same, so appending this edge's peer (the sibling edge) would make a
+	// backhauled request look as though infrastructure called it.
+	if !strings.HasPrefix(body, "xff=203.0.113.9|") {
+		t.Fatalf("body = %q — a verified hop's inbound XFF must pass through verbatim, last element still the client", body)
 	}
 	// The hop's own trust headers are the edge's vocabulary, never the app's.
 	if !strings.Contains(body, "|hop=|auth=") {
@@ -430,6 +435,21 @@ func TestAcceptHopStripsEveryForwardedHeaderOnFailedVerification(t *testing.T) {
 	}
 	if hopVerified(r.Context()) {
 		t.Fatal("an unverified request must not carry the hop mark")
+	}
+
+	// The half-formed case: a signature with no X-Carlos-Hop beside it. It is
+	// not a hop and must not be treated as one — but the header is still this
+	// edge's vocabulary, and leaving it on the request would let an app that
+	// reflects its request headers launder it back onto the wire (the
+	// scrubInboundPurgeHeader precedent, purge_header.go).
+	stray := httptest.NewRequest("GET", "http://app.test/", nil)
+	stray.Header.Set(hopAuthHeader, "0:deadbeef")
+	stray, verified = e.acceptHop(stray, "app.test")
+	if verified {
+		t.Fatal("an auth header with no hop marker is not a hop")
+	}
+	if got := stray.Header.Get(hopAuthHeader); got != "" {
+		t.Fatalf("%s survived without a hop marker as %q — hop vocabulary must never reach the app", hopAuthHeader, got)
 	}
 }
 
