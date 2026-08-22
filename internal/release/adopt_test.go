@@ -3095,6 +3095,127 @@ func TestPassDeletedPipelineRatchetsDown(t *testing.T) {
 	}
 }
 
+// TestPassErroredPipelineHoldsWithoutProductionFlag: the memory floor is only
+// half a defence if the app's held head is then ADOPTED anyway. The bake
+// VERDICT ("does the window apply at all?") must ride on the same evidence
+// the WINDOWS do — the box's own ratchet memory — not on the production flag
+// the console co-writes. A co-write is a bucket write the box cannot verify
+// happened: an app pipelined before that co-write existed, an app whose flag
+// was deleted, a direct-bucket pipeline write — all leave a flagless app with
+// a live ratchet memory, and a legacy verdict would adopt its held head the
+// moment one GET of pipeline.json errored. NO production flag is set here.
+func TestPassErroredPipelineHoldsWithoutProductionFlag(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	if _, err := SetPipeline(ctx, s, priv, "bab", "myapp", []PipelineChannel{
+		{Name: "edge", Bake: "24h"},
+	}, "test"); err != nil {
+		t.Fatalf("SetPipeline: %v", err)
+	}
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "edge", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "e.example.com", "myapp", "edge", false)
+
+	// Pass 1, pipeline verified: edge's zero baseline tightens to 24h
+	// immediately (a tighten is never pending) — held, flag or no flag.
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want held — a pipelined app's window applies with no production flag at all", v)
+	}
+
+	// Corrupt the object in place: the next read ERRORS.
+	_, etag, err := s.Get(ctx, PipelineKey("bab", "myapp"))
+	if err != nil {
+		t.Fatalf("read pipeline etag: %v", err)
+	}
+	if _, err := s.Put(ctx, PipelineKey("bab", "myapp"), []byte("not a wrapper"), etag); err != nil {
+		t.Fatalf("corrupt the pipeline object: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want STILL held — the ratchet memory IS the evidence this app is pipelined; the verdict must not fall back to the production flag", v)
+	}
+	if mem := LoadFirstSeen(FirstSeenPath(opt)).Holds[channelClockKey("bab", "myapp", "edge")]; mem == nil || mem.Window != 24*time.Hour {
+		t.Fatalf("hold memory = %+v, want the 24h floor still remembered — otherwise this test proves nothing", mem)
+	}
+}
+
+// TestPassDeletedPipelineHoldsWithoutProductionFlag: same law on the
+// verified-absent path. Deleting pipeline.json is a plain bucket write; the
+// deletion ratchet keeps the 24h window enforced for one old-window cycle,
+// and the VERDICT must honour it without any production flag — otherwise
+// deleting one object adopts every held head of a flagless pipelined app in
+// the very next pass, which is precisely the collapse the ratchet exists to
+// prevent.
+func TestPassDeletedPipelineHoldsWithoutProductionFlag(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	if _, err := SetPipeline(ctx, s, priv, "bab", "myapp", []PipelineChannel{
+		{Name: "edge", Bake: "24h"},
+	}, "test"); err != nil {
+		t.Fatalf("SetPipeline: %v", err)
+	}
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "edge", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "e.example.com", "myapp", "edge", false)
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want held — the verified pipeline tightened edge to 24h", v)
+	}
+
+	if err := s.Delete(ctx, PipelineKey("bab", "myapp")); err != nil {
+		t.Fatalf("delete pipeline: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want STILL held — deletion ratchets the window down over a cycle, and the verdict must ride on that memory, not on a production flag nobody set", v)
+	}
+	key := channelClockKey("bab", "myapp", "edge")
+	if mem := LoadFirstSeen(FirstSeenPath(opt)).Holds[key]; mem == nil || mem.Window != 24*time.Hour || mem.PendingAt.IsZero() {
+		t.Fatalf("hold memory = %+v, want 24h enforced with the legacy 0 pending", mem)
+	}
+
+	// And the ratchet still LANDS: once the old window has elapsed on the
+	// box's own clock the app is legacy again — memory at the legacy default,
+	// no floor map, and the bare-DefaultHolds verdict adopts. The fix must not
+	// pin a once-pipelined app to a hold forever.
+	st := LoadFirstSeen(FirstSeenPath(opt))
+	st.Holds[key].PendingAt = st.Holds[key].PendingAt.Add(-31 * time.Hour)
+	if seen, ok := st.Channels[key]["v1"]; ok {
+		st.Channels[key]["v1"] = seen.Add(-31 * time.Hour)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save backdated clock: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want v1 — the old window elapsed, so legacy holds (edge 0) resume and the legacy verdict adopts", v)
+	}
+}
+
 // TestPassNoPipelineNoMemoryStaysLegacy pins the other half of the deletion
 // ratchet's contract: an app with NO pipeline and NO ratchet memory — every
 // legacy app on every pass — keeps the bare DefaultHolds path byte-identically.
