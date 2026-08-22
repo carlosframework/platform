@@ -2823,7 +2823,10 @@ func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, 
 	return s.requireFreshAuth(w, r, addr, raw)
 }
 
-// handleRollback swaps a channel back to its previous version.
+// handleRollback swaps a channel back to its previous version. On a pipelined
+// channel it meets that channel's own rules first (see the gate below the
+// confirm card): the same passkey and the same quorum a promotion onto it
+// would meet, because it is the same pointer and the same blast radius.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
@@ -2874,6 +2877,37 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	if pinned := strings.TrimSpace(r.FormValue("target")); pinned != "" && pinned != target {
 		back("err", "Channel "+channel+" changed while you were confirming — review the rollback again.")
 		return
+	}
+	// A pipelined channel's own rules gate a rollback exactly as they gate a
+	// promotion (release pipelines v2 §2): a rollback is a pointer write, and
+	// the build it puts in front of every user of the app is one the
+	// channel's rules exist to govern. requireFreshAuth stays LAST, after the
+	// confirm card and the pin — and a channel with no rules, or an app with
+	// no pipeline, behaves exactly as it did.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
+	if rules := channelRules(pipe, channel); rules.Passkey || rules.PromoteApprovals >= 1 {
+		if !s.requireFreshAuth(w, r, addr, raw) {
+			return
+		}
+		if rules.PromoteApprovals >= 1 {
+			// Pinned to the version this rollback lands on, and flagged
+			// hotfix: a rollback is out-of-order by nature, so the order
+			// re-check at execution is the one check it must not meet. The
+			// pointer ends up serving the pinned build either way; what
+			// differs from release.Rollback is the shape of the trail it
+			// leaves — a promotion of the older build, confirmed by a
+			// quorum, rather than a history pop.
+			kind, msg := s.proposeThenExecute(ctx, acct, app, kindPromote,
+				promotePayload{Version: target, Channel: channel, Hotfix: true},
+				rules.PromoteApprovals, addr)
+			back(kind, msg)
+			return
+		}
 	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)

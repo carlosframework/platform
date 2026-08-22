@@ -335,6 +335,227 @@ func TestPolicyEditPinsSetAt(t *testing.T) {
 	}
 }
 
+// TestHotfixOnlyReachesPipelineChannels closes the hole review found: on a
+// PIPELINED app, `stable` is not one of its channels, so it carried no rules
+// — and a hotfixed promote would have skipped the order check and written the
+// stable pointer from a bearer token, a target that has been an unconditional
+// 403 at this door since it existed. The flag now applies only INSIDE the
+// app's declared order; outside it there is no order to bypass, only a
+// pipeline to escape, and the sanctioned escape is a direct-bucket promote
+// with the root key (spec §6).
+func TestHotfixOnlyReachesPipelineChannels(t *testing.T) {
+	fx := newConsoleFixture(t)
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "beta"},
+		release.PipelineChannel{Name: "production"})
+	token := cliToken(t, fx, "paul@keymail.dev", "code-hotfix-scope")
+	promoteURL := fx.ts.URL + "/api/cli/apps/bab/widget/promote"
+
+	// The stable RUNG, which this pipeline does not name: the byte-identical
+	// legacy refusal, hotfix or no hotfix.
+	plain, plainBody := postRaw(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "stable"}, token)
+	hot, hotBody := postRaw(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "stable", "hotfix": true}, token)
+	if plain != http.StatusForbidden || hot != http.StatusForbidden {
+		t.Fatalf("stable on a pipelined app = plain %d, hotfixed %d, want both 403", plain, hot)
+	}
+	if plainBody != hotBody {
+		t.Fatalf("the hotfix flag changed the stable refusal:\nplain: %q\nhot:   %q", plainBody, hotBody)
+	}
+	if !strings.Contains(hotBody, "stable needs a passkey — finish in the console") {
+		t.Fatalf("stable refusal = %q, want today's exact sentence", hotBody)
+	}
+	channelAbsent(t, fx, "widget", "stable")
+
+	// Any other channel the pipeline does not name: refused, and the refusal
+	// names the channels it does.
+	status, out := postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "wip", "hotfix": true}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("hotfixed promote onto an out-of-pipeline channel = %d %v, want 409", status, out)
+	}
+	if !strings.Contains(str(t, out, "error"), "not one of this app's channels") {
+		t.Fatalf("out-of-pipeline refusal = %v, want it to name the pipeline's channels", out["error"])
+	}
+	channelAbsent(t, fx, "widget", "wip")
+
+	// canary/* is outside every pipeline BY DESIGN (spec §2) and stays
+	// always-allowed — the fleet runs on canary channels.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "canary/x"}, token)
+	if status != http.StatusOK || str(t, out, "result") != "promoted" {
+		t.Fatalf("canary promote on a pipelined app = %d %v, want it still allowed", status, out)
+	}
+
+	// And INSIDE the pipeline the flag does what it is for: abc1234 sits on
+	// edge, production is entered from beta, and the flag carries it there.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "production", "hotfix": true}, token)
+	if status != http.StatusOK || str(t, out, "result") != "promoted" {
+		t.Fatalf("hotfixed in-pipeline promote = %d %v, want 200 promoted", status, out)
+	}
+	if got := fx.channelVersion(t, "widget", "production"); got.Version != "abc1234" {
+		t.Fatalf("production serves %q, want abc1234", got.Version)
+	}
+}
+
+// TestRollbackMeetsChannelRules: a rollback is a pointer write, and what it
+// puts in front of every user of the app is a build the channel's rules exist
+// to govern. Review found a guarded channel could be rolled back by any
+// member or bearer token with no gate at all.
+func TestRollbackMeetsChannelRules(t *testing.T) {
+	t.Run("api", func(t *testing.T) {
+		fx := newConsoleFixture(t)
+		if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		shipVersion(t, fx, "widget", "v1")
+		shipVersion(t, fx, "widget", "v2")
+		seedChannel(t, fx, "widget", "production", "v1")
+		seedChannel(t, fx, "widget", "production", "v2")
+		setPipeline(t, fx, "widget",
+			release.PipelineChannel{Name: "production", Rules: release.ChannelRules{Passkey: true}})
+		token := cliToken(t, fx, "paul@keymail.dev", "code-rollback-rules")
+		rollbackURL := fx.ts.URL + "/api/cli/apps/bab/widget/rollback"
+
+		status, out := postJSON(t, rollbackURL, map[string]any{"channel": "production"}, token)
+		if status != http.StatusForbidden {
+			t.Fatalf("rollback of a passkey channel = %d %v, want 403", status, out)
+		}
+		if !strings.Contains(str(t, out, "error"), "production needs a passkey") {
+			t.Fatalf("rollback refusal = %v, want it to name the channel and the passkey", out["error"])
+		}
+		if got := fx.channelVersion(t, "widget", "production"); got.Version != "v2" {
+			t.Fatalf("production serves %q after a refused rollback, want v2", got.Version)
+		}
+
+		// Approvals instead: the door proposes, pinned to the version the
+		// rollback would land on.
+		setPipeline(t, fx, "widget",
+			release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 2}})
+		status, out = postJSON(t, rollbackURL, map[string]any{"channel": "production"}, token)
+		if status != http.StatusAccepted {
+			t.Fatalf("rollback of an approvals channel = %d %v, want 202", status, out)
+		}
+		if str(t, out, "result") != "proposed" || num(t, out, "needed") != 2 {
+			t.Fatalf("rollback proposal = %v, want a proposal needing 2", out)
+		}
+		if got := fx.channelVersion(t, "widget", "production"); got.Version != "v2" {
+			t.Fatalf("production serves %q after a proposal, want v2 — nothing moved", got.Version)
+		}
+		pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("pending = %v, %v, want one", pending, err)
+		}
+		if !strings.Contains(pendingSummary(pending[0]), "v1") {
+			t.Fatalf("summary %q does not pin the version the rollback lands on", pendingSummary(pending[0]))
+		}
+	})
+
+	t.Run("legacy apps unchanged", func(t *testing.T) {
+		fx := newConsoleFixture(t)
+		if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		shipVersion(t, fx, "titogo", "v1")
+		shipVersion(t, fx, "titogo", "v2")
+		seedChannel(t, fx, "titogo", "beta", "v1")
+		seedChannel(t, fx, "titogo", "beta", "v2")
+		token := cliToken(t, fx, "paul@keymail.dev", "code-rollback-legacy")
+
+		status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/rollback",
+			map[string]any{"channel": "beta"}, token)
+		if status != http.StatusOK {
+			t.Fatalf("legacy rollback = %d %v, want 200", status, out)
+		}
+		if got := fx.channelVersion(t, "titogo", "beta"); got.Version != "v1" {
+			t.Fatalf("beta serves %q after a legacy rollback, want v1", got.Version)
+		}
+	})
+
+	t.Run("browser proposes and quorum executes", func(t *testing.T) {
+		fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+		if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		shipVersion(t, fx, "widget", "v1")
+		shipVersion(t, fx, "widget", "v2")
+		seedChannel(t, fx, "widget", "production", "v1")
+		seedChannel(t, fx, "widget", "production", "v2")
+		setPipeline(t, fx, "widget",
+			release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 2}})
+
+		status, loc, body := postGated(t, fx, c, fx.u("/apps/widget/rollback"),
+			url.Values{"csrf": {csrf}, "channel": {"production"}, "confirmed": {"1"}})
+		if status != http.StatusSeeOther {
+			t.Fatalf("browser rollback proposal = %d -> %q:\n%s", status, loc, body)
+		}
+		if got := fx.channelVersion(t, "widget", "production"); got.Version != "v2" {
+			t.Fatalf("production serves %q after a proposal, want v2", got.Version)
+		}
+		pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+		if err != nil || len(pending) != 1 || len(pending[0].Confirms) != 1 {
+			t.Fatalf("pending = %v, %v, want one at 1 of 2", pending, err)
+		}
+
+		kim := newBrowser(t)
+		fx.setUser("kim@keymail.dev")
+		signUp(t, fx, kim, "code-kim-rollback")
+		kimCSRF := sessionToken(t, fx, kim)
+		status, loc, body = postGated(t, fx, kim,
+			fx.u("/apps/widget/pending/"+pending[0].ID+"/confirm"), url.Values{"csrf": {kimCSRF}})
+		if status != http.StatusSeeOther {
+			t.Fatalf("confirmation = %d -> %q:\n%s", status, loc, body)
+		}
+		if got := fx.channelVersion(t, "widget", "production"); got.Version != "v1" {
+			t.Fatalf("production serves %q after quorum, want the rolled-back v1", got.Version)
+		}
+	})
+}
+
+// TestExecutePendingRefusesItsOwnPreconditions: executePending is billed as
+// the one place a gated write happens, and Task 9 adds a caller. Neither an
+// under-confirmed change nor one belonging to another app may write, and
+// neither may panic — a bug in a caller has to refuse, not take the console
+// down or land an unapproved promotion.
+func TestExecutePendingRefusesItsOwnPreconditions(t *testing.T) {
+	fx := newConsoleFixture(t)
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production"})
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("account: %v, %v", acct, err)
+	}
+	payload := []byte(`{"version":"abc1234","channel":"production"}`)
+	ctx := context.Background()
+
+	short, err := fx.st.ProposeChange(OpsAccountID, "widget", "promote", payload, 2,
+		"paul@keymail.dev", true, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := fx.srv.executePending(ctx, acct, "widget", "paul@keymail.dev", short); err == nil {
+		t.Fatalf("executing a 1-of-2 change succeeded (%q), want a refusal", msg)
+	}
+	channelAbsent(t, fx, "widget", "production")
+
+	elsewhere, err := fx.st.ProposeChange(OpsAccountID, "kass", "promote", payload, 1,
+		"paul@keymail.dev", true, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := fx.srv.executePending(ctx, acct, "widget", "paul@keymail.dev", elsewhere); err == nil {
+		t.Fatalf("executing another app's change succeeded (%q), want a refusal", msg)
+	}
+	channelAbsent(t, fx, "widget", "production")
+}
+
 // TestFastTrackProposesWhenGuarded: change_approvals covers overriding a
 // bake as well as editing a channel's entry (spec §2), and the waiver it
 // gates is pinned to the build it was proposed for.

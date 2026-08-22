@@ -230,7 +230,24 @@ func policyProposal(cur *release.Pipeline, next []release.PipelineChannel) polic
 // An error return means nothing landed and the change is still pending: a
 // caller must not mark it executed, and the member who confirmed it is told
 // why rather than left believing it went through.
+//
+// The first two checks are this function's OWN preconditions, restated rather
+// than assumed. Every caller today establishes them — quorum via
+// ConfirmChange's `met`, the app via pendingScoped's 404 — but this is billed
+// as the one place a gated write happens, and a future caller (the console's
+// own pipeline page, Task 9) that got either wrong would otherwise turn a
+// mistake into an unapproved signed write. They are errors, never panics: a
+// bug here must refuse, not take the console down.
 func (s *Server) executePending(ctx context.Context, acct *Account, app, actor string, pc *PendingChange) (string, error) {
+	if pc.AccountID != acct.ID || pc.App != app {
+		log.Printf("console: execute %s %s: change belongs to %d/%q, not %d/%q",
+			pc.Kind, pc.ID, pc.AccountID, pc.App, acct.ID, app)
+		return "", errors.New("that change belongs to a different app")
+	}
+	if len(pc.Confirms) < pc.Quorum {
+		log.Printf("console: execute %s %s: %d of %d confirmations", pc.Kind, pc.ID, len(pc.Confirms), pc.Quorum)
+		return "", fmt.Errorf("that change has %d of %d confirmations", len(pc.Confirms), pc.Quorum)
+	}
 	if s.cfg.Key == nil {
 		return "", errors.New("no signing key on this host — the console is running read-only")
 	}
