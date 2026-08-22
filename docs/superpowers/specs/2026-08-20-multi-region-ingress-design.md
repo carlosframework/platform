@@ -182,11 +182,17 @@ window ~30 days out.
 | Home-boxed | exec, unit, socket-activated, tunnel-backed | backhaul to the home edge. The process exists on exactly one box — unchanged invariant |
 
 **Home resolution.** Each box maintains `control/edges/<box>.json`: its
-EIP and a map `host → {role}` for the routes it homes, written by its
-converge loop, serial-bumped on change. v1 writes only `role: "home"`.
-Every edge folds these files into a deployment-wide host→home map. The
-file doubles as the DR runbook's explicit statement of what a dead box
-was serving.
+EIP and a map `host → {role}` for the routes it homes. v1 writes only
+`role: "home"`. **Amendment (2026-08-22):** written by each box's own
+loop (the registry snapshot loop's arming site and cadence, 5min +
+jitter), change-gated — a same-content refresh with only a new
+timestamp writes nothing. Edge writes do NOT bump `control/serial` —
+the serial stays console-written per the writer map, matching Part 2's
+certs ruling; edges mirror the `control/edges/` prefix on their own
+30-second poll, the same cadence the certs mirror uses. Every edge
+folds these files into a deployment-wide host→home map. The file
+doubles as the DR runbook's explicit statement of what a dead box was
+serving.
 
 **The hop.** A remote edge dials `home-EIP:443` with ordinary SNI — the
 home edge presents the same bucket-distributed cert. Two headers make it

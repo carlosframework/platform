@@ -321,6 +321,7 @@ func RunAgent(args []string) {
 	stopHousekeeper := startHousekeeper()
 	go retentionLoop(reg)
 	go registrySnapshotLoop(reg)
+	go edgesFileLoop(reg)
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
