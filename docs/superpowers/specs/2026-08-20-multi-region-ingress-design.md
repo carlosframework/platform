@@ -253,6 +253,12 @@ forwarded headers stripped, normal serving rules. Timestamp skew bound
 ±30s (boxes run NTP). Key rotation: dual-accept window, old + new both
 verify until every edge converges the new key.
 
+**Amendment (2026-08-22):** Task 3 shipped verbatim-restore, not append —
+on a verified hop the receiving edge replaces its own computed
+`X-Forwarded-For` with the sending edge's inbound chain unchanged (the
+last element stays the client); the sending edge's own address is never
+appended (`internal/edge/homemap.go`'s `setForwarded`).
+
 **Hibernation** composes unchanged: the home edge owns wake (wake-once
 singleflight, #199), and a backhaul hop is just another first client.
 

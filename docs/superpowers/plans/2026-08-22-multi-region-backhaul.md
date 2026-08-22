@@ -477,6 +477,42 @@ armed by merging this branch — it is the checklist and the open-questions
 list for the rollout that follows, including the stage-5/6 arming this
 plan's own spec Part 4 describes.
 
+### Gates from the whole-branch final review (2026-08-22)
+
+The whole-branch final review (2026-08-22) marked two items
+MUST-FIX-BEFORE-STAGE-5. Recorded here as gates on the checklist below,
+not left to stand alone in the review record:
+
+a. **Seed the edges-file change-gate (`*last`) from the bucket at loop
+   arm.** `edgesFilePass`'s change-gate (`internal/host/edgesfile.go`,
+   Task 1) compares each pass's body against `*last`, but `*last` starts
+   nil at process start, in memory only. Two consequences follow from
+   that until it is seeded: a box that restarts during a transient
+   `readPublicIP()` miss (an IMDS blip) publishes `"eip":""` over its own
+   last-good file instead of falling back to it — the `eip == "" && *last
+   != nil` carry-forward this file already has only helps once `*last`
+   is populated, and right after a restart it never is — and separately,
+   every restart forces one gate-crossing write regardless of whether
+   anything about the box's routes actually changed, churning the
+   object's ETag on every box bounce. Seeding `*last` from the bucket's
+   current `control/edges/<box>.json` at loop arm (read-old-then-loop,
+   the same shape the loop already uses for its steady-state reads)
+   closes both. Land this as the FIRST commit of the stage-5 arming
+   branch, before anything else in the checklist below runs against a
+   real second box.
+b. **Visibility for the two stuck-state paths before steering sends
+   sustained traffic.** Both are silent today. `staleHopRefusal`
+   (`internal/edge/homemap.go:551`) answers a sender stuck dialing a home
+   box whose map has moved on with a correct 503, but nothing is LOGGED
+   on either end, so a sender looping into it during a stuck map
+   propagation produces zero signal. The backhaul 502 `ErrorHandler` is
+   unthrottled the other direction — one log line per failed dial, not a
+   throttled cadence (detail and cross-ref: item 14 below). Neither is a
+   correctness bug, but both need eyes before Part 4 (steering) can
+   legitimately point real, sustained traffic at this path — the
+   dormant/low-volume window this plan ships into is where to add the
+   logging, not after a stuck-move incident goes unseen in production.
+
 ### Stage-5 arming checklist (before flagship AU, before any real second box)
 
 1. **Per-box edges files verified present for every armed box, BEFORE
@@ -642,6 +678,28 @@ plan's own spec Part 4 describes.
    then eyeball each `addr` against `publiclyDialable`'s rule
    (`net.ParseIP` non-nil, `IsGlobalUnicast()`, not private/loopback/
    link-local) — any hit is a route to look at BEFORE arming, not after.
+
+   The same before-first-regions-apply window wants a second, adjacent
+   scan that the SQL above cannot reach: bucket **records**
+   (`apps/<sqid>/<app>/instances/<host>.json`, `Region` field —
+   `internal/provision/provision.go:40`) whose region does not match the
+   deployment's own single region. That mismatch is the only shape that
+   would make Task 5's widened everywhere-class adoption gate fire on the
+   very first roll, on a record no one has looked at since it was
+   written, since adoption reads the ROW's region, not the box's
+   assumption of it. Expect empty, same as the addr scan above, but
+   unverified — enumerate with a bucket-wide key scan in the spirit of
+   the bucket-writer audit's own enumeration method
+   (`docs/superpowers/specs/2026-08-20-bucket-writer-audit.md`):
+
+   ```bash
+   aws --profile <profile> s3 sync s3://<control-bucket>/apps/ /tmp/apps-scan/ \
+     --exclude "*" --include "*/instances/*.json"
+   grep -rl '"region"' /tmp/apps-scan | xargs -r grep -L '"region":"<deployment-region>"'
+   ```
+
+   Any file the second `grep` prints carries a region other than the
+   deployment's own — a record to look at BEFORE arming, not after.
 9. **Edges-file `role: "home"` over-claims for static hosts — wants a
    `"replica"` role before Part 4 leans on the map.** Task 5's own
    concern (report §4.1): once static routes are everywhere-class, EVERY

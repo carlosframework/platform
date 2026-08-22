@@ -33,9 +33,15 @@ package edge
 //     captured X-Carlos-Hop-Auth is good for at most 2×hopSkew against ONE
 //     host, and what it buys a replayer is a request to a route the edge
 //     already serves to the whole internet — no new reachability, no
-//     privilege. What it must NOT buy is the ability to state who the client
-//     was, which is why verification gates exactly one thing: whether the
-//     inbound X-Forwarded-For is believed.
+//     privilege — PLUS, for that one host and that one window, XFF belief:
+//     verification gates exactly one thing, whether the inbound
+//     X-Forwarded-For is believed, and a valid MAC is what grants that
+//     belief. What keeps the loose envelope affordable is not that XFF
+//     belief is withheld — it is that capturing a valid Hop-Auth in the
+//     first place requires breaking the hop's TLS or holding
+//     control/edge-mesh-key outright, either of which already hands an
+//     attacker strictly more than "who does this one host think the client
+//     was for 2×hopSkew seconds."
 //
 //   - XFF is trusted as an inbound chain to CARRY, never one to extend. On a
 //     verified hop the chain the sending edge built is passed through
@@ -538,8 +544,13 @@ func stripForwardedHeaders(r *http.Request) {
 
 // staleHopRefusal answers a VERIFIED hop that named a host this box does not
 // serve: the sending edge's home map is stale, mid-move. 503 + Retry-After: 2
-// is the same "come back shortly" answer a dark fleet gets (fleetProxy), and
-// converge heals it within a publish cycle.
+// is the same "come back shortly" answer a dark fleet gets (fleetProxy).
+// Retry-After: 2 is a keep-trying hint, not a heal estimate: there is no 2s
+// serial-converge path here (edges never bump control/serial), so what
+// actually heals a stale map is the edges-file cycle — the sending box's own
+// 5min+jitter publish loop (internal/host's edgesFileLoop) followed by this
+// box's 30s mirror poll — which can leave a sender retrying into this refusal
+// for minutes during a home move, not seconds.
 //
 // The body says nothing. It is reachable only by a party holding the mesh key
 // — an unauthenticated stranger asking for the same host gets the ordinary,
