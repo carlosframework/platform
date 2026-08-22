@@ -724,6 +724,18 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// entry, and a change to which cert their existing one-label hosts are
 	// served from) is not something a dormant feature gets to do.
 	//
+	// One posture change to state outright, because it is what this parent
+	// COSTS: a stranger's one-label unknown host under the apps domain
+	// (anything.<apps-domain>) now COMPLETES the TLS handshake — certFor
+	// serves the wildcard before HostPolicy is ever consulted — and reaches
+	// the ordinary unknown-host answer, a 404 or a -fallback 302. Before this
+	// parent existed it failed at the handshake instead, because autocert's
+	// policy refuses a name that is not a registry route. Nothing is
+	// disclosed that a routed host does not already disclose, and every
+	// per-ACCOUNT parent has had exactly this property since wildcards
+	// landed — but it is a real change on a steering deployment and belongs
+	// here beside the CT-log entry, not only in a review thread.
+	//
 	// The parent is derived from e.steeringHost, NOT from this function's own
 	// appsDomain read: New() normalized the environment once (edge.go,
 	// steeringProbeHostFromEnv — which trims a trailing dot, and the Getenv
