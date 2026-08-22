@@ -32,6 +32,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -65,9 +66,16 @@ type promotePayload struct {
 	// parses and simply renders as a promotion, exactly as it did before
 	// (Task 8 review: pendingSummary said "promote vX to Y" for a rollback,
 	// which is illegible to a confirmer who never asked for vX). Display
-	// only: both doors already pin the OLDER version as a promotion with
-	// Hotfix set, and execution (executePendingPromote) is unchanged by it.
+	// only for what lands: both doors already pin the OLDER version as a
+	// promotion with Hotfix set; execution reads it solely to voice the
+	// audit row and the flash as the rollback the confirmer approved.
 	Rollback bool `json:"rollback,omitempty"`
+	// ObservedHead is the target channel's version at PROPOSE time — spec
+	// §4's other pin: "a head that moved underneath a proposal invalidates
+	// it". Execution refuses when the channel no longer serves it. Additive:
+	// "" (an old row, or a channel with no pointer yet at propose time) pins
+	// nothing and keeps the pre-field behaviour.
+	ObservedHead string `json:"observed_head,omitempty"`
 }
 
 // policyPayload pins a pipeline edit: the full proposed channel list, plus
@@ -227,6 +235,21 @@ func (s *Server) proposeThenExecute(ctx context.Context, acct *Account, app, kin
 	return "ok", msg
 }
 
+// channelHead is the target channel's current version — read at a propose
+// site to pin promotePayload.ObservedHead, and again at execution to check
+// the pin. "" with a nil error means the channel has no pointer yet; any
+// real read/verify failure is the error, never folded into "".
+func (s *Server) channelHead(ctx context.Context, acct *Account, app, channel string) (string, error) {
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return cur.Version, nil
+}
+
 // policyProposal builds a policy payload against the pipeline it was composed
 // from. cur is nil for an app that has never had one, whose zero SetAt is
 // itself a legitimate pin: "there was nothing here when I proposed this".
@@ -321,6 +344,25 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 	if pipe == nil {
 		return "", staleProposal("this app no longer has a pipeline")
 	}
+	// The head pin (spec §4: "a head that moved underneath a proposal
+	// invalidates it"), checked for EVERY promote-kind proposal — hotfixes
+	// and rollbacks bypass the order re-check below, never this one. On a
+	// mismatch the proposal can never succeed, but it is refused rather than
+	// consumed — surfaced exactly as the policy pin's SetAt mismatch is: an
+	// error return, nothing written, the change still listed until someone
+	// rejects or re-proposes. An empty pin (an old row, or a channel that
+	// had no pointer at propose time) keeps the pre-field behaviour.
+	if p.ObservedHead != "" {
+		head, herr := s.channelHead(ctx, acct, app, p.Channel)
+		if herr != nil {
+			log.Printf("console: execute promote %s/%s: read channel %s: %v", acct.Sqid, app, p.Channel, herr)
+			return "", errors.New("could not read channel " + p.Channel)
+		}
+		if head != p.ObservedHead {
+			return "", errors.New("the channel moved underneath this proposal — re-propose (" +
+				p.Channel + " no longer serves " + p.ObservedHead + ")")
+		}
+	}
 	if !p.Hotfix {
 		stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, p.Version, pipe)
 		if serr != nil {
@@ -343,6 +385,15 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 		return p.Channel + " already serves " + p.Version + tagSuffix(res) + " — nothing to do.", nil
 	}
 	s.bumpSerial(ctx)
+	if p.Rollback {
+		// The card said "roll back" (pendingSummary); the trail and the
+		// flash must say what the confirmer approved, in the house voice the
+		// direct rollback door already uses — never "promoted vX" for a
+		// build nobody asked to promote.
+		s.audit(acct, app, actor, "rollback", fmt.Sprintf("rolled back %s to %s (proposed by %s, %d confirmations)",
+			p.Channel, p.Version, pc.Proposer, len(pc.Confirms)))
+		return "Rolled back " + p.Channel + " to " + p.Version + tagSuffix(res) + ".", nil
+	}
 	s.audit(acct, app, actor, "promote", fmt.Sprintf("promoted %s to %s (proposed by %s, %d confirmations)",
 		p.Version, p.Channel, pc.Proposer, len(pc.Confirms)))
 	return "Promoted " + p.Version + " to " + p.Channel + tagSuffix(res) + ".", nil

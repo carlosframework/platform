@@ -735,8 +735,18 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			// Pin the target channel's head at propose time (spec §4: a
+			// head that moved underneath a proposal invalidates it); ""
+			// when the channel has no pointer yet. An unreadable head
+			// refuses — a pin that cannot be read cannot be recorded.
+			head, herr := s.channelHead(ctx, acct, app, channel)
+			if herr != nil {
+				log.Printf("console: api promote %s/%s: read channel %s: %v", acct.Sqid, app, channel, herr)
+				jsonError(w, http.StatusBadGateway, "could not read channel "+channel)
+				return
+			}
 			s.proposeOverAPI(w, acct, app, kindPromote,
-				promotePayload{Version: version, Channel: channel, Hotfix: hotfix},
+				promotePayload{Version: version, Channel: channel, Hotfix: hotfix, ObservedHead: head},
 				rules.PromoteApprovals, addr)
 			return
 		case rules.Passkey:
@@ -922,7 +932,8 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	switch rules := channelRules(pipe, channel); {
 	case rules.PromoteApprovals >= 1:
 		s.proposeOverAPI(w, acct, app, kindPromote,
-			promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true},
+			promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true,
+				ObservedHead: cur.Version},
 			rules.PromoteApprovals, addr)
 		return
 	case rules.Passkey:
