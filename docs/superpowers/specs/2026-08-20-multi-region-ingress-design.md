@@ -430,9 +430,12 @@ the record) — see the plan's rollout notes.
   refused pass regardless — both safety refusals log loudly and return
   nil, deliberately, so a five-minute error cadence does not bury the
   one line that says what happened — so the operator surface for
-  steering health is the JOURNAL
-  (`journalctl -u carlos -g "^steering:"`), never the housekeeper's own
-  error log.
+  steering health is the JOURNAL (`journalctl -g steering` — unanchored:
+  the armed line is `agent: steering loop armed...` and a duty failure
+  is `agent: housekeeper: steering converge: ...`, so an anchored
+  `^steering:` grep matches neither; skip `-u <unit>` too, or confirm
+  the agent's actual unit name on the box first), never the
+  housekeeper's own error log.
 
 **Rollout.** Stages 1–4 land dormant on single-box deployments
 (one-candidate elections; per-box keys with one box; no steered routes):
