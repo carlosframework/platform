@@ -6,9 +6,12 @@ package steering
 // health-check ownership rule (ownedHealthChecks) before changing anything
 // here: everything else is bookkeeping around those two boundaries.
 //
-// SINGLE-BOX INERT as of this task: nothing calls Converge. Task 6 wires it
-// into the host housekeeper, where CARLOS_STEERING_ZONE_ID unset (every box
-// today) keeps the duty dormant — zero API calls, zero writes.
+// converge is UNEXPORTED: ConvergeDeployment (deployment.go) is this
+// package's only entry point, so no caller outside it can converge a desired
+// set the fold did not build. It is reached, from Task 6's housekeeper duty
+// (internal/host/steering_loop.go) — but only on a deployment that sets
+// CARLOS_STEERING_ZONE_ID, which no box does today: unset keeps the duty
+// dormant, zero API calls, zero writes.
 
 import (
 	"context"
@@ -125,7 +128,7 @@ type ownedCheck struct {
 	eip string
 }
 
-// Converge makes the zone's carlos-managed latency records match want.
+// converge makes the zone's carlos-managed latency records match want.
 //
 // The order is deliberate and is a safety property, not an implementation
 // detail:
@@ -146,7 +149,7 @@ type ownedCheck struct {
 // undone; the housekeeper's next tick re-runs the whole thing from a fresh
 // read. Every step is individually idempotent, so a half-applied pass is a
 // state this function converges from, not a state it gets stuck in.
-func Converge(ctx context.Context, client route53API, zoneID string, want []desiredRecord) error {
+func converge(ctx context.Context, client route53API, zoneID string, want []desiredRecord) error {
 	if !steeringZonePattern.MatchString(strings.TrimSpace(zoneID)) {
 		return fmt.Errorf("steering: refusing to converge: %q is not a bare hosted-zone id", zoneID)
 	}
@@ -563,7 +566,7 @@ func wantKey(rec desiredRecord) string {
 //   - it is bound to a health check WE own (tag-derived, ownedHealthChecks).
 //     This is the strongest of the five: every record this code writes is
 //     bound to one of our tagged checks, so the binding is a creation
-//     signature. It is what makes the answer to "can Converge delete a
+//     signature. It is what makes the answer to "can converge delete a
 //     record it did not create?" a structural no rather than a naming
 //     convention.
 //
@@ -755,7 +758,7 @@ func dropNames(want []desiredRecord, names map[string]bool) []desiredRecord {
 
 // partitionManaged counts the zone's carlos-managed records and collects the
 // ones no desired key wants — the pass's would-be deletions. It is separated
-// from recordChanges so Converge can weigh the deletions BEFORE it creates a
+// from recordChanges so converge can weigh the deletions BEFORE it creates a
 // single health check, which is what makes the shrink guard's refusal
 // genuinely zero-write.
 //
@@ -837,7 +840,7 @@ func recordChanges(want []desiredRecord, existing []r53types.ResourceRecordSet, 
 	for _, rec := range want {
 		checkID, ok := checkByEIP[rec.EIP]
 		if !ok || checkID == "" {
-			// Unreachable: Converge creates a check for every distinct EIP
+			// Unreachable: converge creates a check for every distinct EIP
 			// before calling this. Loud rather than silently minting a
 			// record with no health check, which would never withdraw.
 			return nil, fmt.Errorf("steering: no health check for %s (record %s / %s)", rec.EIP, rec.Name, rec.Box)
@@ -869,7 +872,7 @@ func recordChanges(want []desiredRecord, existing []r53types.ResourceRecordSet, 
 // independently valid — an UPSERT is idempotent and a DELETE is of a record
 // nothing wants — so the next housekeeper tick re-reads the zone and issues
 // exactly the changes still outstanding. The one thing that must NOT happen
-// after a failed batch is the health-check GC, and Converge returns before
+// after a failed batch is the health-check GC, and converge returns before
 // reaching it.
 func applyChanges(ctx context.Context, client route53API, zoneID string, changes []r53types.Change) error {
 	if len(changes) == 0 {

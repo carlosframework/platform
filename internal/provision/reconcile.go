@@ -927,6 +927,78 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 	return known, readFailed, nil
 }
 
+// ListAllRecords enumerates EVERY instance record in the deployment — the
+// same account-qualified walk Reconcile does (list accounts/ for the trusted
+// sqid set, list apps/, ParseRecordKey, Get, decode), exported for callers
+// that need deployment-GLOBAL route facts rather than one app's.
+//
+// It exists because the registry is not deployment-global truth. Routes are
+// provisioned per box: an everywhereClass record (exec/unit/socket kinds) is
+// homed to ONE box, so that host is simply absent from every other box's
+// registry. Any deployment-wide decision derived from one box's registry
+// therefore changes meaning when the work moves to a different box — which,
+// for DNS steering (internal/steering), meant a housekeeper lease migration
+// could delete a live steered host's records and NXDOMAIN it until the lease
+// came back. The records ARE the deployment's truth; this is how to read all
+// of them.
+//
+// FAIL-CLOSED, and that is the deliberate difference from Reconcile's own
+// walk. Reconcile tolerates a partial read (it logs, sets readFailed, and
+// vetoes only its removal phase) because it must still MINT on a degraded
+// pass. A caller deriving global state has no such split: a short list is
+// indistinguishable from records having been deleted, so every read failure
+// is an error and no records are returned —
+//
+//   - accounts/ listing fails, or ANY account manifest is unreadable,
+//     malformed, or disagrees with its own sqid: that account's records all
+//     fail ParseRecordKey's known-account guard and would vanish silently
+//     from the result. Fatal.
+//   - apps/ listing fails, or ANY record object will not Get. Fatal.
+//
+// A record that READS but does not decode — or whose body disagrees with its
+// own path — is the other class: a content problem in one object, which is
+// skipped and logged (Reconcile's `protect` treatment, minus the registry
+// bookkeeping). One malformed record must not blind a caller to every other.
+func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
+	known, readFailed, err := knownAccounts(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if readFailed {
+		return nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+	}
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return nil, fmt.Errorf("provision: list apps: %w", err)
+	}
+	// Sorted so the result — and anything folded from it — is stable
+	// call to call, whatever order the store lists in.
+	slices.Sort(keys)
+	var recs []Record
+	for _, key := range keys {
+		acct, app, host, ok := ParseRecordKey(key, known)
+		if !ok {
+			continue
+		}
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("provision: read record %s: %w", key, err)
+		}
+		var rec Record
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			log.Printf("provision: skipping record %s: malformed: %v", key, err)
+			continue
+		}
+		if rec.Host != host || rec.Account != acct || rec.App != app {
+			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+				key, rec.Host, rec.Account, rec.App)
+			continue
+		}
+		recs = append(recs, rec)
+	}
+	return recs, nil
+}
+
 // poolServed reports whether pool is one this box serves. An empty
 // cfg.Pools means the shared "" pool ONLY, never "every pool" — the same
 // convention domains.Config's AppsDomain=="" carries: unconfigured means the

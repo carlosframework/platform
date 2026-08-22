@@ -19,7 +19,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // fakeR53 is an in-memory Route53 that records every call and APPLIES the
-// changes it is handed, so a second Converge against the same fake sees the
+// changes it is handed, so a second converge against the same fake sees the
 // state the first one left. No network, ever — the whole point of route53API
 // being an interface.
 //
@@ -372,8 +372,8 @@ func find(t *testing.T, f *fakeR53, name, setID string) r53types.ResourceRecordS
 
 func mustConverge(t *testing.T, f *fakeR53, want []desiredRecord) {
 	t.Helper()
-	if err := Converge(context.Background(), f, testZone, want); err != nil {
-		t.Fatalf("Converge: %v", err)
+	if err := converge(context.Background(), f, testZone, want); err != nil {
+		t.Fatalf("converge: %v", err)
 	}
 }
 
@@ -598,7 +598,7 @@ func TestConvergeRemoveSteering(t *testing.T) {
 }
 
 // TestConvergeStaticRecordsUntouched is the deletion-safety test. The zone is
-// seeded with everything an operator's zone really holds; Converge must
+// seeded with everything an operator's zone really holds; converge must
 // submit no change that touches any of it.
 func TestConvergeStaticRecordsUntouched(t *testing.T) {
 	f := newFake()
@@ -992,7 +992,7 @@ func TestConvergeEmptyWantRefusesTeardown(t *testing.T) {
 	recs := len(f.records)
 
 	buf := captureLog(t)
-	if err := Converge(context.Background(), f, testZone, nil); err != nil {
+	if err := converge(context.Background(), f, testZone, nil); err != nil {
 		t.Fatalf("empty want should not error: %v", err)
 	}
 	if f.writes() != before {
@@ -1014,7 +1014,7 @@ func TestConvergeEmptyWantRefusesTeardown(t *testing.T) {
 func TestConvergeRejectsBadZoneID(t *testing.T) {
 	for _, zone := range []string{"", "  ", "z0abc", "/hostedzone/Z0ABC", "Z0abc", "NOTAZONE"} {
 		f := newFake()
-		err := Converge(context.Background(), f, zone, []desiredRecord{dublinRec})
+		err := converge(context.Background(), f, zone, []desiredRecord{dublinRec})
 		if err == nil {
 			t.Errorf("zone %q accepted", zone)
 		}
@@ -1064,7 +1064,7 @@ func TestConvergePagination(t *testing.T) {
 func TestConvergeTagFailureRemovesTheOrphan(t *testing.T) {
 	f := newFake()
 	f.failTags = errors.New("boom")
-	err := Converge(context.Background(), f, testZone, []desiredRecord{dublinRec})
+	err := converge(context.Background(), f, testZone, []desiredRecord{dublinRec})
 	if err == nil {
 		t.Fatalf("tagging failure did not fail the pass")
 	}
@@ -1081,7 +1081,7 @@ func TestConvergeTagFailureRemovesTheOrphan(t *testing.T) {
 func TestConvergeChangeFailureIsLoud(t *testing.T) {
 	f := newFake()
 	f.failChange = errors.New("InvalidChangeBatch")
-	err := Converge(context.Background(), f, testZone, []desiredRecord{dublinRec})
+	err := converge(context.Background(), f, testZone, []desiredRecord{dublinRec})
 	if err == nil {
 		t.Fatalf("a failed change batch did not fail the pass")
 	}

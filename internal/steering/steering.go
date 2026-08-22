@@ -8,10 +8,11 @@
 // Everything in this file is a PURE function: no AWS calls, no
 // release.Store I/O, no registry writes. desiredState is table-testable
 // with plain literals, by design — Task 5 (internal/steering/route53.go)
-// is the only place an AWS SDK call is allowed to appear, and Task 6 wires
-// this package into the host housekeeper. As of this task, nothing calls
-// desiredState: it is SINGLE-BOX INERT, exactly like every other stage of
-// this plan until its own wiring task lands.
+// is the only place an AWS SDK call is allowed to appear, and Task 6 wired
+// this package into the host housekeeper (internal/host/steering_loop.go).
+// desiredState is reached only through ConvergeDeployment, and only on a
+// deployment that sets CARLOS_STEERING_ZONE_ID — no box does today, so this
+// fold is still SINGLE-BOX DORMANT in production.
 package steering
 
 import (

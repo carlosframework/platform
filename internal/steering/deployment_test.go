@@ -103,7 +103,7 @@ func TestConvergeDeploymentSkipsUnparseableEdgesFiles(t *testing.T) {
 
 // TestConvergeDeploymentAllEdgesUnparseableRefusesTeardown is the composition
 // that matters most: every edges file unreadable-as-content folds to an EMPTY
-// desired set, and Converge's empty-set refusal must catch it. A pass that
+// desired set, and converge's empty-set refusal must catch it. A pass that
 // obeyed it would delete the deployment's entire managed record set because
 // of a schema problem.
 func TestConvergeDeploymentAllEdgesUnparseableRefusesTeardown(t *testing.T) {
@@ -132,7 +132,7 @@ func TestConvergeDeploymentAllEdgesUnparseableRefusesTeardown(t *testing.T) {
 	}
 }
 
-// TestConvergeDeploymentRefusesBadZoneID: the zone-id gate is Converge's, and
+// TestConvergeDeploymentRefusesBadZoneID: the zone-id gate is converge's, and
 // the entry point must not paper over it — a malformed id returns an error
 // (which the duty logs) rather than converging against something else.
 func TestConvergeDeploymentRefusesBadZoneID(t *testing.T) {

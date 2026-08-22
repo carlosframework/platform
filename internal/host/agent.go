@@ -333,7 +333,7 @@ func RunAgent(args []string) {
 	// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
 	// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
 	// nothing else, ever. See steering_loop.go.
-	go steeringLoop(reg)
+	go steeringLoop()
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })

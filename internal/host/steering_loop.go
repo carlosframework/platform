@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/steering"
@@ -67,24 +68,67 @@ func loadEdgesFileBodies(ctx context.Context, s release.Store) ([][]byte, error)
 	return out, nil
 }
 
-// steeringPass is one converge attempt: read both inputs, then converge.
+// steeredRoutesFromRecords reads the deployment's steered hosts from the
+// BUCKET RECORDS — provision.ListAllRecords — and never from this box's
+// registry.
 //
-// Both reads fail closed (see loadEdgesFileBodies) and BOTH must succeed
-// before converge is called even once — a routes query that failed is not
-// "no steered hosts" any more than a failed listing is "no edges". converge
-// is injected rather than called directly so this contract is testable
-// without an AWS client: the real one is the closure steeringLoop builds
-// around steering.ConvergeDeployment.
+// The registry is the wrong source and the bug is not theoretical (review
+// finding, 2026-08-23). Routes are NOT uniformly provisioned: an
+// everywhereClass record (exec/unit/socket kinds) is homed to ONE box, so
+// that host is absent from every other box's registry. This duty runs on
+// whichever box holds the housekeeper lease — so a steered, home-boxed host
+// read from the local registry would be present in the desired set while the
+// lease sat on its home box and ABSENT the moment the lease moved. Absent
+// means managed-but-unwanted, which means DELETED: a live host goes NXDOMAIN
+// until the lease comes back, and the shrink guard does not fire at 2-of-8.
+// DNS bound to housekeeper elections is not a system anyone can operate.
+// The records are the deployment's truth, identical from every box.
 //
-// listRoutes is the registry's List, injected for the same reason.
-func steeringPass(ctx context.Context, s release.Store, listRoutes func() ([]registry.Route, error), converge func(context.Context, []registry.Route, [][]byte) error) error {
+// The mapping is deliberately MINIMAL: desiredState (internal/steering)
+// reads exactly three fields off a registry.Route — Steering (the "latency"
+// opt-in), Host (the DNS name, and the wildcard check) and Pool (steering
+// requires the shared pool) — verified field by field against that fold, so
+// carrying more would be inventing agreement the fold does not need.
+//
+// Records with Steering == "" are dropped HERE rather than passed down: the
+// fold skips them SILENTLY anyway (steeredHosts' `case "": continue`), so
+// nothing an operator would see is lost. Every other value — including
+// invalid ones, wildcard hosts and pool-scoped rows — is passed through
+// untouched so the fold's own loud, documented refusals still fire. This
+// loader must not become a second, quieter policy gate.
+func steeredRoutesFromRecords(ctx context.Context, s release.Store) ([]registry.Route, error) {
+	recs, err := provision.ListAllRecords(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]registry.Route, 0, len(recs))
+	for _, rec := range recs {
+		if rec.Steering == "" {
+			continue
+		}
+		out = append(out, registry.Route{Host: rec.Host, Steering: rec.Steering, Pool: rec.Pool})
+	}
+	return out, nil
+}
+
+// steeringPass is one converge attempt: read both inputs from the STORE,
+// then converge. The registry is not consulted at all — see
+// steeredRoutesFromRecords.
+//
+// Both reads fail closed (see loadEdgesFileBodies and ListAllRecords) and
+// BOTH must succeed before converge is called even once — a records read
+// that failed is not "no steered hosts" any more than a failed edges listing
+// is "no edges". converge is injected rather than called directly so this
+// contract is testable without an AWS client: the real one is the closure
+// steeringLoop builds around steering.ConvergeDeployment.
+func steeringPass(ctx context.Context, s release.Store, converge func(context.Context, []registry.Route, [][]byte) error) error {
 	edges, err := loadEdgesFileBodies(ctx, s)
 	if err != nil {
 		return err
 	}
-	routes, err := listRoutes()
+	routes, err := steeredRoutesFromRecords(ctx, s)
 	if err != nil {
-		return fmt.Errorf("steering: list routes: %w", err)
+		return err
 	}
 	return converge(ctx, routes, edges)
 }
@@ -93,9 +137,9 @@ func steeringPass(ctx context.Context, s release.Store, listRoutes func() ([]reg
 //
 // DORMANCY (zoneID == "") is enforced here, at the top, and it is a
 // structural claim rather than a promise: pass is the closure holding the
-// store handle, the registry and the AWS client, so a dormant duty that never
-// calls it makes zero reads and zero API calls by construction. Every box in
-// production today is in exactly this state.
+// store handle and the AWS client — every read and every API call this duty
+// can make — so a dormant duty that never calls it does neither, by
+// construction. Every box in production today is in exactly this state.
 //
 // DUTY-STATUS HONESTY — read this before trusting a green tick. A nil return
 // from this duty does NOT mean the zone converged. internal/steering's two
@@ -115,9 +159,15 @@ func steeringPass(ctx context.Context, s release.Store, listRoutes func() ([]reg
 // duty was considered and left out of this task on purpose — it changes the
 // housekeeperDuty contract for every duty, and the journal already carries
 // the truth.
+// The pass == nil half of the guard is one token of totality on a path that
+// writes production DNS: steeringLoop leaves pass nil in exactly the branch
+// that leaves zoneID empty, so the two conditions are the same condition
+// today — but "today" is doing load-bearing work in that sentence, and the
+// failure mode if it ever stopped being true is a nil call that panics the
+// agent's goroutine rather than a duty that declines to run.
 func steeringDuty(zoneID string, pass func(context.Context) error) housekeeperDuty {
 	return housekeeperDuty{"steering converge", func(ctx context.Context) error {
-		if zoneID == "" {
+		if zoneID == "" || pass == nil {
 			return nil
 		}
 		return pass(ctx)
@@ -151,7 +201,7 @@ func steeringDuty(zoneID string, pass func(context.Context) error) housekeeperDu
 // plus one Route53 health check per EIP, which is what adds rung-2
 // withdrawal for steered hosts even single-box. Nothing about it needs a
 // second region to be correct.
-func steeringLoop(reg *registry.Registry) {
+func steeringLoop() {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
 		log.Printf("agent: steering loop is a platform-box job — skipped on a fleet box")
@@ -179,7 +229,7 @@ func steeringLoop(reg *registry.Registry) {
 		}
 		appsDomain := strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))
 		pass = func(ctx context.Context) error {
-			return steeringPass(ctx, store, reg.List, func(ctx context.Context, routes []registry.Route, edges [][]byte) error {
+			return steeringPass(ctx, store, func(ctx context.Context, routes []registry.Route, edges [][]byte) error {
 				return steering.ConvergeDeployment(ctx, client, zoneID, routes, edges, appsDomain)
 			})
 		}

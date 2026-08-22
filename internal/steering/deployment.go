@@ -3,9 +3,9 @@ package steering
 // deployment.go — this package's ONE exported converge entry point.
 //
 // Everything else here is unexported by design: desiredState is a pure fold
-// (steering.go) and Converge takes a set that only that fold can build
+// (steering.go) and converge takes a set that only that fold can build
 // (route53.go), so a caller outside this package cannot assemble the argument
-// Converge needs. ConvergeDeployment is the seam that closes that gap for the
+// converge needs. ConvergeDeployment is the seam that closes that gap for the
 // host housekeeper (internal/host/steering_loop.go) — it takes what a BOX has
 // (registry rows and raw edges-file bodies), folds, and converges, in one
 // call that cannot be told to converge a set the fold did not produce.
@@ -51,7 +51,7 @@ import (
 //
 // The distinction is not cosmetic. Both end in "one fewer edge in the fold",
 // but only the read failure means the deployment does not KNOW what it has —
-// and Converge's own guards (the empty-set refusal and the proportional
+// and converge's own guards (the empty-set refusal and the proportional
 // shrink limit) are the last line, not the first. This is the first.
 func ConvergeDeployment(ctx context.Context, client route53API, zoneID string, routes []registry.Route, edgesFiles [][]byte, appsDomain string) error {
 	edges := make([]edgesFileView, 0, len(edgesFiles))
@@ -69,5 +69,5 @@ func ConvergeDeployment(ctx context.Context, client route53API, zoneID string, r
 		}
 		edges = append(edges, f)
 	}
-	return Converge(ctx, client, zoneID, desiredState(routes, edges, appsDomain))
+	return converge(ctx, client, zoneID, desiredState(routes, edges, appsDomain))
 }
