@@ -536,10 +536,13 @@ func TestDoorNeverServesCertMaterial(t *testing.T) {
 
 	// The real Task 4/5 key shapes (certsync.go's certKey naming: bare host,
 	// the autocert account key, an HTTP-01 token response, a tls-alpn-01
-	// token cert, a wildcard account key) plus the two other control/
+	// token cert, a wildcard account key) plus the three other control/
 	// entries the multi-region design reserves for the housekeeper alone
-	// (bucket-writer-audit.md, "Not yet built" table): the mesh pairing key
-	// and the housekeeper's own election lock.
+	// (bucket-writer-audit.md, "Not yet built" table): the mesh key, its
+	// rotation successor (Task 2's dual-accept — control/edge-mesh-key.next,
+	// mirrored only while a rotation is in flight, but readable through this
+	// door at every other time too and refused just as hard), and the
+	// housekeeper's own election lock.
 	certKeys := []string{
 		"control/certs/example.com",
 		"control/certs/acme_account+key",
@@ -547,16 +550,20 @@ func TestDoorNeverServesCertMaterial(t *testing.T) {
 		"control/certs/tok+http-01",
 		"control/certs/example.com+token",
 		"control/edge-mesh-key",
+		"control/edge-mesh-key.next",
 		"control/housekeeper-lease/lock.json",
 	}
-	// Seed two of the seven with plausible-looking secret bytes: if the ACL
+	// Seed three of the eight with plausible-looking secret bytes: if the ACL
 	// ever let a Get through, these are the ones that would leak real
 	// material instead of a "not found" — and mixing seeded with unseeded
 	// keys through the identical-shape check below is what proves the door
 	// isn't just refusing absent keys, it's refusing to distinguish "exists"
-	// from "doesn't" at all for this whole prefix.
+	// from "doesn't" at all for this whole prefix. The mesh key and its
+	// rotation successor are seeded as a pair, same secret shape, since a
+	// leak of either is the same failure.
 	seedObject(t, store, "control/certs/example.com", "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----")
 	seedObject(t, store, "control/edge-mesh-key", "fake-mesh-shared-secret")
+	seedObject(t, store, "control/edge-mesh-key.next", "fake-mesh-shared-secret")
 
 	type shape struct {
 		code   int

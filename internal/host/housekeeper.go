@@ -58,10 +58,12 @@ import (
 	"context"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"os"
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
 )
 
@@ -420,5 +422,51 @@ func runHousekeeperDuties(gate func() (context.Context, bool), duties ...houseke
 		if err := d.run(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("agent: housekeeper: %s: %v", d.name, err)
 		}
+	}
+}
+
+// mintMeshKeyLoop mints the deployment's mesh key (multi-region backhaul
+// spec, Part 3 Task 2) — a housekeeper duty, but deliberately its OWN loop
+// rather than a duty folded into retentionLoop's runHousekeeperDuties call
+// (agent.go's retentionLoop, gated on prune's cadence).
+//
+// The plan first drafted the mint as riding retentionLoop's tick; review
+// caught the trap: retentionLoop returns early — never arming its loop at
+// all, so runHousekeeperDuties is never even called — on a box missing
+// CARLOS_RELEASE_PUBKEY (release-signature verification, something wholly
+// unrelated to the mesh key). Critically, a box in that state still WINS
+// the housekeeper election (newHousekeeper/hk.run don't consult
+// CARLOS_RELEASE_PUBKEY at all), so the one box holding the lease would
+// simply never mint, and no other box would ever try either — the mesh key
+// would silently never exist, and Tasks 3/4's hop auth would never arm,
+// fleet-wide, with no error anywhere. This loop is gated on nothing but
+// deployment-store presence (shouldSkipPublisherElection, openDeployStore),
+// mirroring edgesfile.go's edgesFileLoop shape exactly, so minting is
+// available on every housekeeper independent of every other loop's
+// preconditions.
+//
+// mintMeshKey itself is create-only and idempotent (mesh.go's own comment):
+// every tick after the deployment's first successful mint finds the key
+// already there and does nothing, silently.
+func mintMeshKeyLoop() {
+	ctx := context.Background()
+	if shouldSkipPublisherElection(os.Getenv) {
+		log.Printf("agent: mesh key mint loop is a platform-box job — skipped on a fleet box")
+		return
+	}
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: mesh key mint loop disabled: %v", err)
+		return
+	}
+	log.Printf("agent: mesh key mint loop armed (5min + jitter) — mints only while this box holds the housekeeper lease")
+	mint := housekeeperDuty{"mesh key mint", func(ctx context.Context) error {
+		return edge.MintMeshKey(ctx, store)
+	}}
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = 5*time.Minute + rand.N(time.Minute)
+		runHousekeeperDuties(housekeeperGate, mint)
 	}
 }

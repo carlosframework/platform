@@ -20,6 +20,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -168,6 +170,24 @@ type Edge struct {
 	// every single-box deployment's behaviour to date: mint as always.
 	// Serving is never gated by it.
 	issuer IssuerGate
+	// box is this box's own label — the SAME derivation its edges file is
+	// published under (internal/host's metricsBoxLabel), handed down through
+	// WithBoxLabel for the reason the issuer gate is: that package imports
+	// this one and never the reverse. It is what the home map excludes its own
+	// hosts by; "" (bare `carlos edge`) leaves the map offering nothing.
+	box string
+	// homes, when non-nil, is the mirror of control/edges/ plus the mesh keys
+	// (homemap.go): who homes a host this box does not serve, and what proves
+	// an inbound hop. Atomic because it is armed in RunWithActivatorReady after
+	// construction, and read on the request path while that is happening.
+	homes atomic.Pointer[homeMap]
+	// backhaulTransports caches the outbound TLS transport of each backhaul
+	// target, keyed by the home box's EIP — see backhaulTransport. Bounded by
+	// the number of BOXES in the deployment, never by hostnames: a catch-all
+	// row in another box's edges file makes every subdomain under it a
+	// backhaul target, and keying per host would let a stranger's stream of
+	// invented hostnames grow this map without limit.
+	backhaulTransports sync.Map
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -180,6 +200,14 @@ type RunOption func(*Edge)
 // the housekeeper's, in the agent role. Without it the edge issues exactly
 // as it always has. See IssuerGate (certsync.go).
 func WithIssuerGate(g IssuerGate) RunOption { return func(e *Edge) { e.issuer = g } }
+
+// WithBoxLabel hands the edge this box's own label, the one its edges file is
+// published under (internal/host's metricsBoxLabel — the same call the edges
+// publisher makes, so the two can never disagree about which file is ours).
+// Without it the home map excludes nothing and therefore offers nothing: an
+// edge that cannot recognise its own hosts must not hand out dial targets.
+// See homemap.go.
+func WithBoxLabel(label string) RunOption { return func(e *Edge) { e.box = label } }
 
 // upstream is one served host: the handler for its backend, plus — when the
 // activator manages it — the route itself, so a request can trigger the wake.
@@ -782,8 +810,38 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.tunnels.ServeHTTP(w, r)
 		return
 	}
+	// Backhaul hop acceptance (homemap.go). Deliberately placed HERE — after
+	// the reserved tunnel hostname's branch above, which stays byte-for-byte
+	// what it was (that hostname is not a registry route, so it can never
+	// appear in any box's edges file and can never be a hop's target), and
+	// before the route lookup, so that a verified hop naming a host we do not
+	// serve is answered by the stale-map refusal rather than the ordinary
+	// unknown-host answer.
+	//
+	// On a request carrying no X-Carlos-Hop this is one Header.Get and
+	// nothing else.
+	r, hopped := e.acceptHop(r, host)
+
 	up, ok := e.lookupUpstream(host)
 	if !ok {
+		if hopped {
+			// A PROVEN hop from a sibling edge, for a host that has moved (or
+			// never lived) here: its map is stale. 503 + Retry-After: 2, and
+			// this return is the structural half of "one hop, ever" — the
+			// backhaul dial below lives further down this same branch, so an
+			// accepted hop physically cannot reach it. (e.backhaul opens with
+			// the same refusal anyway, so moving this branch cannot open a
+			// forwarding loop either — see its doc.)
+			staleHopRefusal(w)
+			return
+		}
+		// Nothing here serves this host — but another box in the deployment
+		// may (backhaul, below). It answers false when no box homes the host,
+		// or when nothing could prove the hop, and today's unknown-host answer
+		// then follows exactly as it always has.
+		if e.backhaul(w, r, host) {
+			return
+		}
 		e.unknownHost(w, r)
 		return
 	}
@@ -1242,10 +1300,11 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 // fallback URL instead of a redirect into a doomed TLS handshake (no cert
 // will ever exist for them).
 //
-// This gate uses lookupUpstream, NOT Allowed: "does something answer this
-// host on 443?" is a ROUTING question (lookupUpstream's job, including its
-// one-label wildcard-alias fallback), not an issuance question (Allowed's
-// job, deliberately exact-only — see its own doc comment). A wildcard-alias
+// This gate uses lookupUpstream (and, since the backhaul, the home map), NOT
+// Allowed: "does something answer this host on 443?" is a ROUTING question
+// (lookupUpstream's job, including its one-label wildcard-alias fallback, plus
+// the deployment's other edges), not an issuance question (Allowed's job,
+// deliberately exact-only — see its own doc comment). A wildcard-alias
 // host like paul.woodstar.app resolves fine on 443 via the wildcard cert, so
 // plain http:// must redirect it rather than 404. This is safe to widen past
 // Allowed's exact match because a redirect grants nothing: it's a 302 to the
@@ -1270,6 +1329,20 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 		routable := e.tunnels != nil && host == e.tunnels.Host()
 		if !routable {
 			_, routable = e.lookupUpstream(host)
+		}
+		if !routable {
+			// A host this box does not serve but another box HOMES: 443
+			// backhauls it (the hop, edge.go's backhaul), so :80 must send the
+			// visitor there rather than 404 an app that is up — a first-time
+			// visitor typing a bare hostname lands on whichever edge DNS
+			// picked, which in a steered deployment is routinely not the home.
+			// Home() is the same wildcard-capable lookup the dial uses, is
+			// nil-safe (no deployment store ⇒ no answer), and excludes this
+			// box's own hosts, so a single-box deployment is untouched.
+			//
+			// No hop logic here on purpose: the hop dials 443, so a verified
+			// hop can never arrive on this handler at all.
+			_, _, routable = e.homes.Load().Home(host)
 		}
 		if !routable {
 			e.unknownHost(w, r)
@@ -1364,7 +1437,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 	dialer := &net.Dialer{}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "carlos" // placeholder; the unix dialer ignores it
 			pr.Out.Host = pr.In.Host   // backend sees the real hostname
@@ -1389,7 +1462,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 func tcpProxy(addr string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
 			pr.Out.Host = pr.In.Host // backend sees the real hostname
@@ -1476,7 +1549,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 	dialer := &net.Dialer{Timeout: multiDialTimeout}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = multiDialHost // placeholder; the dialer below ignores it
 			pr.Out.Host = pr.In.Host        // backend sees the real hostname
@@ -1561,7 +1634,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
@@ -1615,7 +1688,7 @@ func fleetChannelFor(fleet, boxLabel string, hub *TunnelHub) string {
 func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
@@ -1638,6 +1711,255 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 			// fleetChannelFor's check and the RoundTrip call) — same shape as
 			// httputil.ReverseProxy's own default handler: log and 502.
 			log.Printf("edge: fleet %s proxy error: %v", fleet, err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+}
+
+// ---- backhaul: the SENDING half of one-hop edge-to-edge forwarding ----------
+//
+// homemap.go holds the map (which OTHER box homes a host) and the RECEIVING
+// half (what proves an inbound hop, and what a stale one is answered with).
+// This is the other end: a request that landed on this edge for a host homed
+// elsewhere is forwarded to that box's edge — over ordinary, publicly-verified
+// TLS, exactly once — instead of dead-ending in the unknown-host answer.
+//
+// Three things are deliberately NOT done here, and each is a decision rather
+// than an omission:
+//
+//   - NO METERING. The one usage meter (ServeHTTP, above) sits BELOW a
+//     successful lookupUpstream, so a backhauled request misses it here by
+//     construction while the HOME edge — which does serve the route — records
+//     the request and its bytes exactly once. A second Record at this site
+//     would double-count every backhauled request against the tenant. What
+//     that leaves genuinely open is EGRESS ATTRIBUTION: the bytes cross the
+//     internet twice and the second leg is billed to this box's account while
+//     the meter runs on the home box's route. That is a unit-economics
+//     question — the plan's Task 7 ruling — and not one to guess at from
+//     inside a proxy.
+//
+//   - NO CACHING AND NO COMPRESSION. This branch returns before ServeHTTP's
+//     cache and gzip wrapping, so a backhauled response is neither stored nor
+//     re-encoded here. That is load-bearing, not lazy: a tenant's Carlos-Purge
+//     is honoured and stripped by the HOME edge's purgeModifier
+//     (purge_header.go), so a copy cached on THIS box could never be
+//     invalidated by the app that owns it. The home edge's own cache and
+//     compression still apply and reach the client through the hop — as does
+//     X-Carlos-Version, which the home edge stamps from the route's own row
+//     (versionHeader is per-route, and this box has no row for the host), so
+//     `carlos deploy`'s verification works through a backhaul with nothing
+//     added here.
+//
+//   - NO RETRY, AND NO SECOND TARGET. Home() answers with one box or none.
+//     A failed dial is a 502 (see backhaulProxy's ErrorHandler), not a
+//     scan for somewhere else to try: the process backing a home-boxed route
+//     exists on exactly ONE box, so there is no second copy a retry could
+//     reach.
+//
+// Single-box inertness: with one platform box Home() never offers a target
+// (own-box exclusion, homemap.go's foldHomes), so e.backhaul returns false on
+// every request and this whole path is dead code until a second box publishes
+// its edges file.
+
+// backhaulPort is the port a home edge answers on. Always 443 in production —
+// an edges file publishes a bare EIP (Task 1) and every edge's front door is
+// 443 — and a var only so a test can point the dial at an httptest server, the
+// same reason homeMapInterval is one.
+var backhaulPort = "443"
+
+// backhaulRootCAs is the trust anchor set the hop's TLS handshake verifies the
+// home edge's certificate against. nil — the system trust store, standard
+// verification — is the production answer and the only one: the home edge
+// presents the SAME publicly-trusted certificate it presents to any browser
+// (Part 2's bucket-distributed certs), so a hop needs no private CA, no
+// pinning, and above all no skipped verification. A var only so a test can
+// trust a fake home edge's self-signed cert.
+//
+// The bootstrap window this implies is stated rather than papered over: a box
+// that has just joined and whose cert for a host has not yet been distributed
+// presents something the dialer will not verify, so the hop fails the
+// handshake and the client gets a 502 until the cert mirror catches up. That
+// is the correct failure — the alternative, dialing without verification,
+// would make the hop's TLS decorative — and it heals on its own within a
+// mirror poll.
+var backhaulRootCAs *x509.CertPool
+
+// The hop's timeouts, per the plan. Deliberately no whole-body deadline: a
+// backhauled response may be a stream or an upgraded WebSocket that is
+// supposed to stay open for hours (the fleetapi client's ruling, same
+// reasoning), so the only bounds are on getting connected and on the home edge
+// beginning to answer.
+const (
+	backhaulDialTimeout   = 5 * time.Second
+	backhaulHeaderTimeout = 30 * time.Second
+)
+
+// backhaul forwards a request for a host this box does not serve to the box
+// that does, and reports whether it answered. false means "not mine to
+// forward" and the caller falls through to the unchanged unknown-host answer:
+// either no box homes the host, or nothing could prove the hop.
+//
+// The hopVerified guard is FIRST, before the map is even consulted. ServeHTTP
+// already refuses an arrived hop above this call (that is the structural half
+// of "one hop, ever"), so this line is unreachable today — which is exactly
+// why it is here: if this call is ever moved, or that branch reordered, a hop
+// that arrived from a sibling edge fails closed with the stale-map refusal
+// instead of being forwarded onward. A forwarding loop must take TWO mistakes,
+// not one.
+func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) bool {
+	if hopVerified(r.Context()) {
+		staleHopRefusal(w)
+		return true
+	}
+	m := e.homes.Load()
+	eip, box, ok := m.Home(host)
+	if !ok {
+		return false
+	}
+	// Sign with the mirror's cached pair, .next preferred (signingKey, mesh.go)
+	// — never a store read on the request path. NO KEY MEANS NO DIAL: signHop
+	// would happily HMAC under an empty key, the home edge would refuse the
+	// result, and the request would have crossed a region to be served as an
+	// ordinary client with its forwarding chain stripped. Falling through to
+	// the unknown-host answer is both cheaper and honest about the deployment
+	// being mid-bootstrap.
+	key := signingKey(m.meshKeys())
+	if len(key) == 0 {
+		e.logThrottled("backhaul-no-mesh-key", fmt.Sprintf("%s is homed on %s but no mesh key is mirrored — not dialling (the request gets the unknown-host answer until the key lands)", host, box))
+		return false
+	}
+	// The MAC is over the CONCRETE request host — never the wildcard map key
+	// that may have matched it — because the home edge verifies against its own
+	// literal request host (hopMAC canonicalizes both, mesh.go).
+	auth := signHop(key, host, time.Now())
+	backhaulProxy(host, eip, box, auth, e.backhaulTransport(eip)).ServeHTTP(w, r)
+	return true
+}
+
+// backhaulTransport is the cached outbound transport for one home box. The
+// TRANSPORT is what is cached and the ReverseProxy above is what is rebuilt
+// per request: a proxy value is two closures, while a transport owns the
+// connection pool, and a cross-region TCP+TLS handshake on every backhauled
+// page is a real, visible cost.
+//
+// Keyed by EIP and NOT by host, which is both the cheaper and the safer half
+// of that trade:
+//
+//   - Nothing about the connection is per-host. The dial goes to the box, and
+//     the TLS ServerName is derived per request from the outbound URL's
+//     authority — backhaulProxy sets it to the real hostname — so one
+//     transport serves every host homed on one box while each still gets its
+//     own SNI, its own certificate verification, and (the stdlib pools by that
+//     same authority) its own pooled connections.
+//   - Per host, this map would be unbounded. A catch-all row in another box's
+//     edges file homes every subdomain under it, so a stranger asking for a
+//     stream of invented hostnames would mint a transport apiece. Per box it
+//     is bounded by the deployment, and the pooled connections inside it are
+//     bounded by MaxIdleConns and IdleConnTimeout as usual.
+//
+// A host whose home MOVES therefore lands on the new box's transport, with the
+// old box's pooled connections left to idle out — no equivalent of the pinning
+// multiProxy pays DisableKeepAlives to avoid, because the authority a
+// connection is pooled under names the host and the transport it lives in
+// names the box.
+//
+// HTTP/2 is not attempted, and that is on purpose: ForceAttemptHTTP2 stays
+// false (the stdlib disables the automatic upgrade anyway once TLSClientConfig
+// or a custom dialer is set), so the hop speaks HTTP/1.1 and
+// httputil.ReverseProxy's protocol-switch path — the one that carries a
+// WebSocket through — works exactly as it does for every other proxy in this
+// file.
+func (e *Edge) backhaulTransport(eip string) *http.Transport {
+	if tr, ok := e.backhaulTransports.Load(eip); ok {
+		return tr.(*http.Transport)
+	}
+	dialer := &net.Dialer{Timeout: backhaulDialTimeout}
+	tr := &http.Transport{
+		// The address is ignored, multiProxy-style: it is the outbound URL's
+		// authority, which is the HOST (for SNI, verification and pooling) and
+		// never where the bytes go. The home edge is at its EIP.
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, net.JoinHostPort(eip, backhaulPort))
+		},
+		// No ServerName: the stdlib fills it from the outbound URL's authority,
+		// which is exactly the host being asked for. RootCAs nil is the system
+		// trust store — standard verification, see backhaulRootCAs.
+		TLSClientConfig: &tls.Config{
+			RootCAs:    backhaulRootCAs,
+			MinVersion: tls.VersionTLS12,
+		},
+		TLSHandshakeTimeout:   backhaulDialTimeout,
+		ResponseHeaderTimeout: backhaulHeaderTimeout,
+		// PER-HOST as well as in total, which is where this diverges from
+		// unixProxy/tcpProxy's bare MaxIdleConns: their pool key is one constant
+		// localhost authority, so the stdlib default of 2 idle conns per host is
+		// really 2 per BACKEND. Here the key is the hostname, so the default
+		// would cap each backhauled host at 2 — and the third concurrent request
+		// to a busy host would pay the cross-region TCP+TLS handshake this cache
+		// exists to avoid. Equal to MaxIdleConns so the total is the only bound.
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	// Two requests for a box nobody has dialled yet can both build one; the
+	// loser's transport is simply dropped, having opened nothing and started no
+	// goroutine.
+	if existing, loaded := e.backhaulTransports.LoadOrStore(eip, tr); loaded {
+		return existing.(*http.Transport)
+	}
+	return tr
+}
+
+// backhaulProxy is the hop itself: an ordinary reverse proxy to the home box,
+// carrying the client's Host through unchanged so the home edge routes on the
+// real hostname, and carrying the two hop headers that make it a hop rather
+// than an anonymous request from a stranger with a data-centre IP.
+//
+// The outbound URL names the HOST, not the EIP, and the transport's dialer is
+// what turns that into bytes at the home box (backhaulTransport). The
+// authority is therefore doing three jobs at once and all three want the
+// hostname: the TLS ServerName the home edge selects a certificate by, the
+// name that certificate is verified against, and the key the connection is
+// pooled under.
+//
+// It takes the signature ready-made instead of minting one inside Rewrite, so
+// that the "no key, no dial" decision (backhaul, above) and the signing happen
+// at the SAME read of the mirror's key pair — a Rewrite that signed for itself
+// could still reach for a key that had gone away since the guard.
+//
+// X-Forwarded-For is setForwarded's single-element chain and nothing more: the
+// client that dialled THIS edge, with neither this edge's own address nor the
+// home EIP appended. That is the contract homemap.go's setForwarded documents
+// from the receiving end — the home edge restores this chain verbatim on a
+// verified hop, so the app's last XFF element is the real client, exactly as
+// it would be if the request had landed on the home box directly. (The restore
+// branch cannot fire on THIS side: backhaul only runs when the request did not
+// arrive as a verified hop.)
+func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			setForwarded(pr)
+			pr.Out.URL.Scheme = "https"
+			pr.Out.URL.Host = host   // SNI + verification + pool key; the dial is the transport's
+			pr.Out.Host = pr.In.Host // the home edge routes on the real hostname
+			pr.Out.Header.Set(hopHeader, "1")
+			pr.Out.Header.Set(hopAuthHeader, auth)
+			// The same discipline every other Rewrite here keeps, and needed for
+			// the same reason one hop further along: the home edge scrubs it
+			// again before the app, but a header this edge forwards is a header
+			// this edge vouched for.
+			scrubInboundPurgeHeader(pr)
+		},
+		Transport: tr,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			// 502, not the 503 + Retry-After that multiProxy and fleetProxy
+			// answer with: those two KNOW nobody is home (an empty live set, no
+			// connected channel), while this one believed a specific box was
+			// there and could not reach it. A failed dial, a TLS handshake
+			// against a cert the mirror has not distributed yet, or a home edge
+			// that hung up mid-response are all genuinely bad gateways — and the
+			// cert case heals itself on the next mirror poll.
+			log.Printf("edge: backhaul %s → %s (%s): %v", host, box, eip, err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -1816,6 +2138,21 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			log.Printf("edge: first cert mirror refresh failed: %v — serving from this box's own cache until a later poll lands", err)
 		}
 		cancel()
+	}
+
+	// The home map and the mesh keys (homemap.go), armed beside the cert
+	// mirror and on the same terms: nil when there is no deployment store to
+	// mirror from, one synchronous refresh before anything listens so the
+	// first request does not meet an empty map, then the 30s loop. Stored
+	// before either listener binds, so ServeHTTP never sees a half-armed edge.
+	if hm := e.newHomeMap(); hm != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), homeMapBootTimeout)
+		if err := hm.Refresh(ctx); err != nil {
+			log.Printf("edge: first home map refresh failed: %v — hosts homed on another box are unreachable from here until a later poll lands", err)
+		}
+		cancel()
+		e.homes.Store(hm)
+		go hm.run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
 
 	m := &autocert.Manager{

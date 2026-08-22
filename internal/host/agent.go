@@ -321,6 +321,14 @@ func RunAgent(args []string) {
 	stopHousekeeper := startHousekeeper()
 	go retentionLoop(reg)
 	go registrySnapshotLoop(reg)
+	go edgesFileLoop(reg)
+	// The mesh key's own loop (multi-region backhaul spec, Part 3 Task 2) —
+	// deliberately NOT a duty riding retentionLoop's tick: that loop returns
+	// early, never arming at all, on a box missing CARLOS_RELEASE_PUBKEY,
+	// and such a box still WINS the housekeeper election. A mint duty living
+	// only inside retentionLoop would then silently never run fleet-wide.
+	// See mintMeshKeyLoop's own comment (housekeeper.go).
+	go mintMeshKeyLoop()
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
@@ -353,7 +361,14 @@ func RunAgent(args []string) {
 		// for seconds to minutes, and the context ends the instant this box
 		// stops being the housekeeper. Armed above, so this closure is live
 		// and correct by the time the edge reads it.
-		edge.WithIssuerGate(housekeeperGate))
+		edge.WithIssuerGate(housekeeperGate),
+		// This box's own label, for the home map's own-box exclusion
+		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
+		// edgesFileLoop publishes under, deliberately: the map excludes our
+		// hosts by matching the box field of the file we ourselves wrote, so
+		// the two derivations must be one derivation. Without it the edge
+		// would offer nothing (fail-closed), never dial itself.
+		edge.WithBoxLabel(metricsBoxLabel(os.Getenv, readMachineID())))
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
