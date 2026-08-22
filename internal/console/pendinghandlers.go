@@ -46,6 +46,11 @@ const (
 	kindPromote   = "promote"
 	kindPolicy    = "policy"
 	kindFastTrack = "fasttrack"
+	// kindRouteChannel moves one ROUTE between channels — not a release
+	// anywhere, which is why it is its own kind rather than a promote with a
+	// different payload: nothing is published, and what changes is which
+	// pointer one host follows.
+	kindRouteChannel = "route-channel"
 )
 
 // pendingTimeout bounds the store round trips an execution makes — the same
@@ -168,6 +173,14 @@ func pendingSummary(pc PendingChange) string {
 			return "skip the safety delay on " + pc.App
 		}
 		return "skip the safety delay for " + p.Version + " on " + p.Channel
+	case kindRouteChannel:
+		var p channelMovePayload
+		if err := json.Unmarshal(pc.Payload, &p); err != nil {
+			return "move a route of " + pc.App
+		}
+		// Both ends, because a confirmer judging this needs to know what the
+		// URL serves NOW as much as what it would serve after.
+		return "move " + p.Host + " from " + p.From + " to " + p.To
 	}
 	return pc.Kind + " on " + pc.App
 }
@@ -304,6 +317,8 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 		msg, err = s.executePendingPolicy(ctx, acct, app, actor, pc)
 	case kindFastTrack:
 		msg, err = s.executePendingFastTrack(ctx, acct, app, actor, pc)
+	case kindRouteChannel:
+		msg, err = s.executePendingRouteChannel(ctx, acct, app, actor, pc)
 	default:
 		return "", fmt.Errorf("this console does not know how to carry out a %q change", pc.Kind)
 	}

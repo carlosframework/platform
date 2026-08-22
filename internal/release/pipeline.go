@@ -97,6 +97,16 @@ func (p *Pipeline) ChannelNamed(name string) (PipelineChannel, bool) {
 	return PipelineChannel{}, false
 }
 
+// Names is the pipeline's channel names in promotion order — what a refusal
+// lists when it has to say which channels an app actually has.
+func (p *Pipeline) Names() []string {
+	out := make([]string, len(p.Channels))
+	for i, c := range p.Channels {
+		out[i] = c.Name
+	}
+	return out
+}
+
 // MaxApprovals is the largest quorum any channel demands — the console
 // refuses to store a pipeline whose MaxApprovals exceeds the account's
 // member count (spec §4).
