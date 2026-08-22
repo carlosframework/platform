@@ -1,0 +1,135 @@
+package release
+
+// The pipeline object (2026-08-20 release pipelines v2 spec §2): a
+// root-signed per-app ordered channel list with per-channel bake and
+// approval rules, replacing the implicit edge/beta/stable ladder assumption.
+// The properties tested here: validation catches the reserved/duplicate/
+// malformed-channel cases before anything is signed; the accessors read the
+// object the way later tasks will (Entry, Index, ChannelNamed,
+// MaxApprovals); the object round-trips through the same root-only signed
+// wrapper discipline as production.go, including monotonic SetAt and
+// refusal of a copied object at the wrong app.
+
+import (
+	"context"
+	"crypto/ed25519"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPipelineValidation(t *testing.T) {
+	good := []PipelineChannel{{Name: "edge"}, {Name: "production", Bake: "24h",
+		Rules: ChannelRules{Passkey: true, PromoteApprovals: 2, ChangeApprovals: 2}}}
+	for _, tc := range []struct {
+		name     string
+		channels []PipelineChannel
+		wantErr  string // "" = valid
+	}{
+		{"default single edge", DefaultPipelineChannels(), ""},
+		{"two channels with rules", good, ""},
+		{"empty list", nil, "at least one channel"},
+		{"reserved canary", []PipelineChannel{{Name: "canary"}}, "reserved"},
+		{"slash in name", []PipelineChannel{{Name: "canary/x"}}, "may not contain"},
+		{"duplicate names", []PipelineChannel{{Name: "edge"}, {Name: "edge"}}, "duplicate"},
+		{"bad duration", []PipelineChannel{{Name: "edge", Bake: "soon"}}, "bake"},
+		{"negative bake", []PipelineChannel{{Name: "edge", Bake: "-1h"}}, "bake"},
+		{"negative approvals", []PipelineChannel{{Name: "edge",
+			Rules: ChannelRules{PromoteApprovals: -1}}}, "approvals"},
+	} {
+		p := &Pipeline{Schema: 1, Account: "bae", App: "web", Channels: tc.channels, SetAt: time.Now()}
+		err := validatePipeline(p, "bae", "web")
+		if tc.wantErr == "" && err != nil {
+			t.Errorf("%s: unexpected error %v", tc.name, err)
+		}
+		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: err = %v, want mention of %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestPipelineAccessors(t *testing.T) {
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{
+		{Name: "edge"}, {Name: "staging", Bake: "1h"}, {Name: "production", Bake: "24h"}}}
+	if p.Entry() != "edge" {
+		t.Errorf("Entry() = %q, want edge", p.Entry())
+	}
+	if i := p.Index("staging"); i != 1 {
+		t.Errorf("Index(staging) = %d, want 1", i)
+	}
+	if i := p.Index("canary/x"); i != -1 {
+		t.Errorf("Index(canary/x) = %d, want -1 (canary is never a pipeline channel)", i)
+	}
+	if i := p.Index("nope"); i != -1 {
+		t.Errorf("Index(nope) = %d, want -1", i)
+	}
+	c, ok := p.ChannelNamed("production")
+	if !ok || c.Bake != "24h" {
+		t.Errorf("ChannelNamed(production) = %+v, %v", c, ok)
+	}
+	if d, err := c.BakeWindow(); err != nil || d != 24*time.Hour {
+		t.Errorf("BakeWindow() = %v, %v", d, err)
+	}
+	var zero PipelineChannel
+	if d, err := zero.BakeWindow(); err != nil || d != 0 {
+		t.Errorf("zero BakeWindow() = %v, %v; want 0, nil", d, err)
+	}
+}
+
+func TestSetGetPipelineRoundTrip(t *testing.T) {
+	// Mirror TestSetProductionMonotonicSetAtOnRapidFlip's harness:
+	// dir store + root key. Missing object reads as (nil, nil).
+	s, priv, pub := pipelineTestHarness(t)
+	ctx := context.Background()
+	if p, err := GetPipeline(ctx, s, pub, "bae", "web"); p != nil || err != nil {
+		t.Fatalf("missing pipeline = %v, %v; want nil, nil", p, err)
+	}
+	set, err := SetPipeline(ctx, s, priv, "bae", "web", DefaultPipelineChannels(), "paul@rslw.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetPipeline(ctx, s, pub, "bae", "web")
+	if err != nil || got == nil || got.Entry() != "edge" || got.Actor != "paul@rslw.com" {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+	// Monotonic SetAt: an immediate rewrite must stamp strictly later.
+	set2, err := SetPipeline(ctx, s, priv, "bae", "web",
+		[]PipelineChannel{{Name: "edge"}, {Name: "production", Bake: "24h"}}, "paul@rslw.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set2.SetAt.After(set.SetAt) {
+		t.Fatalf("SetAt not monotonic: %v then %v", set.SetAt, set2.SetAt)
+	}
+}
+
+func TestGetPipelineRefusesTamperAndWrongApp(t *testing.T) {
+	s, priv, pub := pipelineTestHarness(t)
+	ctx := context.Background()
+	if _, err := SetPipeline(ctx, s, priv, "bae", "web", DefaultPipelineChannels(), ""); err != nil {
+		t.Fatal(err)
+	}
+	// Copy the object to another app's key: signed payload names bae/web,
+	// so it must refuse at bae/other (same trap production.go documents).
+	raw, _, err := s.Get(ctx, PipelineKey("bae", "web"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, PipelineKey("bae", "other"), raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetPipeline(ctx, s, pub, "bae", "other"); err == nil {
+		t.Fatal("copied pipeline verified at the wrong app; want refusal")
+	}
+}
+
+// pipelineTestHarness builds a fresh store and root key pair, copying
+// exactly how production_test.go's tests build theirs (NewDirStore over a
+// temp dir, testKeys for the signing pair) — there is no in-memory store in
+// this package; NewDirStore(t.TempDir()) is the existing convention.
+func pipelineTestHarness(t *testing.T) (Store, ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	s := NewDirStore(t.TempDir())
+	priv, pub := testKeys(t)
+	return s, priv, pub
+}
