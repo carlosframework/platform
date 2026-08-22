@@ -2949,6 +2949,65 @@ func TestPassCorruptPipelineFailsTowardLegacyHolds(t *testing.T) {
 	}
 }
 
+// TestPassErroredPipelineReadKeepsTightenedWindows: the memory floor. A
+// verified pipeline tightened edge's window to 24h — and DefaultHolds gives
+// edge ZERO, so a plain fall-back to DefaultHolds on a later errored read
+// would adopt instantly: one transient GET or verify failure silently
+// defeating the exact window the bake exists to provide. Spec §3 is
+// binding: corruption must never loosen — on an errored read, every channel
+// the box's own ratchet remembers is enforced at max(its DefaultHolds
+// resolution, the remembered window).
+func TestPassErroredPipelineReadKeepsTightenedWindows(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	if _, err := SetPipeline(ctx, s, priv, "bab", "myapp", []PipelineChannel{
+		{Name: "edge", Bake: "24h"},
+	}, "test"); err != nil {
+		t.Fatalf("SetPipeline: %v", err)
+	}
+	// The flag the console co-writes with any nonzero-bake pipeline.
+	if err := SetProduction(ctx, s, priv, "bab", "myapp", true, "test"); err != nil {
+		t.Fatalf("SetProduction: %v", err)
+	}
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "edge", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "e.example.com", "myapp", "edge", false)
+
+	// Pass 1, pipeline verified: edge's zero baseline tightens to 24h
+	// immediately (a tighten is never pending), and v1's clock starts — held.
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want held — the verified pipeline tightened edge to 24h", v)
+	}
+	if mem := LoadFirstSeen(FirstSeenPath(opt)).Holds[channelClockKey("bab", "myapp", "edge")]; mem == nil || mem.Window != 24*time.Hour {
+		t.Fatalf("hold memory = %+v, want edge tightened to 24h", mem)
+	}
+
+	// Corrupt the object in place. The next read ERRORS (exists, won't
+	// verify) — and must not hand edge back its zero legacy window.
+	_, etag, err := s.Get(ctx, PipelineKey("bab", "myapp"))
+	if err != nil {
+		t.Fatalf("read pipeline etag: %v", err)
+	}
+	if _, err := s.Put(ctx, PipelineKey("bab", "myapp"), []byte("not a wrapper"), etag); err != nil {
+		t.Fatalf("corrupt the pipeline object: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want STILL held — an errored read must keep the ratcheted 24h floor on edge, never fall to its zero legacy window", v)
+	}
+}
+
 // The 2-3 SECOND canary fast loop must never pay a pipeline bucket read
 // either: canary/* is outside every pipeline, so no canary-only pass has a
 // verdict the object could change — the mirror of
