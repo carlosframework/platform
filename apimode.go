@@ -2212,6 +2212,32 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	return out, nil
 }
 
+// instanceSetChannel moves one route onto a different release channel —
+// `carlos instances set-channel`, the CLI front over
+// handleAPIInstanceChannel. A gated move comes back as a 202 the same way a
+// gated promote does, so the caller gets an *apiProposedError naming where
+// to finish rather than a refusal that reads like a failure.
+func (s *apiSession) instanceSetChannel(ctx context.Context, a apiAcct, app, host, channel string) (apiInstanceRecord, error) {
+	in := struct {
+		Channel string `json:"channel"`
+	}{channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)+"/channel"), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status == http.StatusAccepted {
+		return apiInstanceRecord{}, proposedFromBody(body)
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-channel: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // instanceSetUpstreams asks the console to repoint one instance's upstream
 // set and/or its probe — `carlos instances set-upstreams`, the CLI front
 // over handleAPIInstanceUpdate's PATCH (Task 7, issue #152).

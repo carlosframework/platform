@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -209,6 +210,7 @@ const instancesRecordsUsage = `usage: carlos instances create -app <a> -host <h>
        carlos instances delete        -app <a> -host <h>
        carlos instances set-upstreams -app <a> -host <h> [-addrs <a:p,...>]
                                        [-health-path <p>] [-health-status <n>]
+       carlos instances set-channel   -app <a> -host <h> -channel <c>
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
@@ -240,6 +242,12 @@ list-only flags:
   -match  <substr>  only hosts containing this substring
   -health <slug>    only this state: running, serving, setting-up, asleep,
                      no-readings, not-responding, failed
+
+set-channel moves ONE route onto a different release channel. The channel
+lives in the instance record, which the box converges the route from every
+pass — so this is the verb that changes it, not "carlos route -channel",
+which edits a row the next reconcile overwrites. A move that the app's
+pipeline gates is proposed and finished in the console, like a promote.
 
 set-upstreams-only flags:
 
@@ -590,4 +598,55 @@ func runSteering(args []string) {
 	}
 	mutedf(stdout, "  the record and its registry row update within seconds of the next converge tick;")
 	mutedf(stdout, "  the fleet only ACTS on this once a deployment arms its Route53 steering converger")
+}
+
+// runInstancesSetChannel is `carlos instances set-channel` — move one route
+// onto a different release channel, the door that did not exist when
+// hello.bdn landed on stable and could not be moved off it without a raw
+// bucket write.
+//
+// The record is where a route's channel LIVES (the provisioning reconciler
+// converges the registry row from it every pass), which is why this is an
+// instances verb and not `carlos route -channel`: that one edits a row the
+// next reconcile overwrites, and says so.
+func runInstancesSetChannel(args []string) {
+	fs := flag.NewFlagSet("instances set-channel", flag.ExitOnError)
+	app := fs.String("app", "", "app the instance belongs to")
+	host := fs.String("host", "", "instance host whose channel to change")
+	channel := fs.String("channel", "", "release channel the route should follow")
+	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	if *host == "" || *channel == "" {
+		log.Fatal(instancesRecordsUsage)
+	}
+	sess := requireAPISession("set-channel", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	rec, err := sess.instanceSetChannel(context.Background(), acct, app2,
+		strings.TrimSpace(*host), strings.TrimSpace(*channel))
+	if err != nil {
+		// A gated move is not a failure: the change is recorded and waiting
+		// for people, so this exits 0 naming where to finish — the shape
+		// `carlos deploy` uses for a proposed promote.
+		var prop *apiProposedError
+		if errors.As(err, &prop) {
+			fmt.Fprintf(stdout, "moving %s to %s is proposed and needs %d confirmation(s) at %s\n",
+				strings.TrimSpace(*host), strings.TrimSpace(*channel), prop.Needed, prop.ConsoleURL)
+			return
+		}
+		log.Fatalf("instances set-channel: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s %s to %s\n", colorFor(stdout).ok("moved"), rec.Host, rec.Channel)
+	if rec.Kind == "static" {
+		// The one wait worth naming: a static route trusts a resolved
+		// channel pointer for a while before re-reading it, so the URL can
+		// lag the record.
+		mutedf(stdout, "a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
+			int(staticRecheckWindow.Seconds()))
+	} else {
+		mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
+	}
 }

@@ -3778,3 +3778,55 @@ func TestAPISessionInstanceCreateSendsKind(t *testing.T) {
 		})
 	}
 }
+
+// TestAPISessionInstanceSetChannel pins the move client: the channel on the
+// wire, the record back on a 200, and — the case that must not read as a
+// failure — a 202 decoded as a PROPOSAL naming where to finish.
+func TestAPISessionInstanceSetChannel(t *testing.T) {
+	t.Run("lands", func(t *testing.T) {
+		var got map[string]any
+		var gotPath string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			io.WriteString(w, `{"host":"web.bab.oncarlos.test","channel":"edge","kind":"instance"}`)
+		}))
+		defer ts.Close()
+
+		rec, err := newTestSession(ts.URL).instanceSetChannel(context.Background(),
+			apiAcct{Seg: "bab"}, "mysite", "web.bab.oncarlos.test", "edge")
+		if err != nil {
+			t.Fatalf("instanceSetChannel: %v", err)
+		}
+		if got["channel"] != "edge" {
+			t.Fatalf("wire channel = %#v", got["channel"])
+		}
+		if !strings.HasSuffix(gotPath, "/instances/web.bab.oncarlos.test/channel") {
+			t.Fatalf("path = %q, want the per-host channel door", gotPath)
+		}
+		if rec.Channel != "edge" {
+			t.Fatalf("decoded Channel = %q", rec.Channel)
+		}
+	})
+
+	t.Run("gated move is a proposal, not a failure", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"result":"proposed","pending_id":"pc1","needed":2,"confirmed":0,`+
+				`"console_url":"https://console.example/a/bab/apps/mysite"}`)
+		}))
+		defer ts.Close()
+
+		_, err := newTestSession(ts.URL).instanceSetChannel(context.Background(),
+			apiAcct{Seg: "bab"}, "mysite", "web.bab.oncarlos.test", "edge")
+		var prop *apiProposedError
+		if !errors.As(err, &prop) {
+			t.Fatalf("err = %v, want an *apiProposedError", err)
+		}
+		if prop.Needed != 2 || prop.ConsoleURL == "" {
+			t.Fatalf("proposal = %+v, want the quorum and where to finish", prop)
+		}
+	})
+}

@@ -287,6 +287,9 @@ func runInstances(args []string) {
 		case "set-upstreams":
 			runInstancesSetUpstreams(args[1:])
 			return
+		case "set-channel":
+			runInstancesSetChannel(args[1:])
+			return
 		}
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
@@ -781,8 +784,11 @@ func runRoute(args []string) {
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vRecordOwned, note: fmt.Sprintf(
 					"provisioned route on %s — its channel is owned by the instance record at\n"+
 						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
-						"on every pass; a change here is reverted within seconds of the next serial bump.",
-					from, release.RouteAccount(rt), rt.App, rt.Host)}
+						"on every pass; a change here is reverted within seconds of the next serial bump.\n"+
+						"Change it where it lives:\n"+
+						"  carlos instances set-channel -app %s -host %s -channel %s",
+					from, release.RouteAccount(rt), rt.App, rt.Host,
+					rt.App, rt.Host, *channel)}
 			default:
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
 				anyNeedsCheck = true

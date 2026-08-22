@@ -134,6 +134,23 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatalf("record = %+v, want kind static", staticRec)
 	}
 
+	// --- set-channel: the record is where a route's channel lives ----------
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "edge"})
+	if want := "moved " + host + " to edge"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("set-channel stdout = %q, want %q", buf.String(), want)
+	}
+	moved, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", host)
+	if err != nil {
+		t.Fatalf("record after set-channel: %v", err)
+	}
+	if moved.Channel != "edge" {
+		t.Fatalf("record channel = %q, want edge", moved.Channel)
+	}
+	// And back, so the rest of this test still sees the channel it set up.
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "beta"})
+
 	// --- list ----------------------------------------------------------------
 	buf.Reset()
 	runInstancesList([]string{"-app", "titogo", "-account", "ops"})
