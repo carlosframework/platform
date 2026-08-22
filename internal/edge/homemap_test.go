@@ -386,6 +386,42 @@ func TestVerifiedHopForAnUnservedHostRefusesWithoutForwarding(t *testing.T) {
 	}
 }
 
+// Task 1: the refusal used to be silent. A home move stuck mid-way can leave
+// a sender retrying into this refusal for minutes (the loop cadences,
+// edgesfile.go/homemap.go's own docs), so it now logs — but first-and-
+// every-tenth, logPartialPoll's own cadence, or a stuck move would fill the
+// journal with one line per hop.
+func TestStaleHopRefusalLogsFirstAndEveryTenth(t *testing.T) {
+	e, m, key := hopEdge(t, "annie", "app.test")
+	putJSON(t, m.s, "control/edges/betty.json",
+		`{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"moved.test":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+
+	buf := captureLog(t)
+	for i := 0; i < 10; i++ {
+		resp := hopRequest(t, e, "moved.test", map[string]string{
+			hopHeader:     "1",
+			hopAuthHeader: signHop(key, "moved.test", time.Now()),
+		})
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("refusal #%d: status = %d, want 503", i+1, resp.StatusCode)
+		}
+	}
+	got := buf.String()
+	if n := strings.Count(got, "moved.test"); n != 2 {
+		t.Fatalf("log mentions the stale host %d time(s), want exactly 2 (occurrence #1 and #10, not one line per refusal): %s", n, got)
+	}
+	if !strings.Contains(got, "(#1)") {
+		t.Fatalf("log output = %q, want the first occurrence logged immediately", got)
+	}
+	if !strings.Contains(got, "(#10)") {
+		t.Fatalf("log output = %q, want the tenth occurrence logged", got)
+	}
+	if !strings.Contains(got, "box annie") {
+		t.Fatalf("log output = %q, want this box's own label named in the line", got)
+	}
+}
+
 // Verification failure is not an error path: it is "you are an ordinary
 // client", with every forwarding claim you made discarded.
 func TestUnverifiedHopIsServedAsAnOrdinaryClientWithForwardedHeadersStripped(t *testing.T) {
@@ -925,6 +961,53 @@ func TestBackhaulToAnUnreachableHomeIsA502(t *testing.T) {
 	}
 	if got := resp.Header.Get("Retry-After"); got != "" {
 		t.Fatalf("Retry-After = %q — 503 + Retry-After is reserved for knowing nobody is home", got)
+	}
+}
+
+// Task 1: an unreachable home used to log unthrottled, once per failed dial —
+// a home box down for any real stretch would fill the journal with one line
+// per request. It now goes through e.logThrottled, keyed "backhaul-error
+// "+box, so a run of failures against the SAME home box produces one line
+// (occurrence #1), not one per failure.
+func TestBackhaulErrorHandlerRoutesThroughLogThrottled(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie", "local.test")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	eip, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+	ln.Close()
+	old := backhaulPort
+	backhaulPort = port
+	t.Cleanup(func() { backhaulPort = old })
+	homedOn(t, m, "betty", eip, "example.com")
+
+	buf := captureLog(t)
+	for i := 0; i < 3; i++ {
+		resp := hopRequest(t, e, "example.com", nil)
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("attempt #%d: status = %d, want 502", i+1, resp.StatusCode)
+		}
+	}
+	got := buf.String()
+	// logThrottled's own format is "edge: <msg> (occurrence #N)" — it prints
+	// no key of its own, so the key's effect is observed as throttling: three
+	// failed dials against the SAME "backhaul-error "+box key must produce
+	// exactly one logged line (#1), not three.
+	if n := strings.Count(got, "backhaul"); n != 1 {
+		t.Fatalf("log mentions the backhaul failure %d time(s), want exactly 1 (logThrottled's first-and-every-300th, not one line per failed dial): %s", n, got)
+	}
+	if !strings.Contains(got, "occurrence #1") {
+		t.Fatalf("log output = %q, want the first occurrence logged (logThrottled's own format)", got)
+	}
+	if strings.Contains(got, "occurrence #2") || strings.Contains(got, "occurrence #3") {
+		t.Fatalf("log output = %q, want the second and third failures throttled, not logged again", got)
+	}
+	if !strings.Contains(got, "example.com") || !strings.Contains(got, "betty") {
+		t.Fatalf("log output = %q, want the host and the home box named", got)
 	}
 }
 

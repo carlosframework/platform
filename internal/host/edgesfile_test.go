@@ -49,7 +49,7 @@ func TestEdgesFilePublishesHomedHosts(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -80,7 +80,7 @@ func TestEdgesFilePublishesWithEmptyEIP(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -106,7 +106,7 @@ func TestEdgesFileSkipsWriteWhenUnchanged(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	if s.puts != 1 {
@@ -116,7 +116,7 @@ func TestEdgesFileSkipsWriteWhenUnchanged(t *testing.T) {
 	// Second pass, identical registry state: a fresh generation timestamp
 	// would differ from the first pass's, but the change-gate excludes
 	// Generation, so this must not write.
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	if s.puts != 1 {
@@ -125,7 +125,7 @@ func TestEdgesFileSkipsWriteWhenUnchanged(t *testing.T) {
 
 	// A registry change makes the next pass write again.
 	seedRoute(t, reg, "second.example.com")
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	if s.puts != 2 {
@@ -145,12 +145,12 @@ func TestEdgesFileHoldsLastKnownGoodEIPOnTransientBlank(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &last); err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate a transient IMDS blip: this tick's probe returns "".
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 
@@ -180,7 +180,7 @@ func TestEdgesFileExcludesNonReadyRows(t *testing.T) {
 	}
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -213,7 +213,7 @@ func TestEdgesFileWildcardRowPublishesVerbatim(t *testing.T) {
 	}
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -244,7 +244,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie-welding.json")
@@ -266,5 +266,229 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home"}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// FINDING 5 (task 1, 2026-08-22): region is additive to the pinned schema —
+// this extends FINDING 4's raw-body pin rather than replacing it. Two
+// bodies, byte for byte: CARLOS_REGION unset must produce the IDENTICAL
+// bytes FINDING 4 already pins (no "region" key at all, omitempty), and
+// CARLOS_REGION set must insert exactly `"region":"eu-west-1"` between
+// "eip" and "generation" — the struct field order — with nothing else
+// disturbed.
+func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+
+	genOf := func(t *testing.T, body []byte) string {
+		t.Helper()
+		var probe struct {
+			Generation string `json:"generation"`
+		}
+		if err := json.Unmarshal(body, &probe); err != nil {
+			t.Fatal(err)
+		}
+		return probe.Generation
+	}
+
+	t.Run("unset region is omitted entirely", func(t *testing.T) {
+		var last []byte
+		if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", "", &last); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := s.Get(context.Background(), "control/edges/annie-welding.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := genOf(t, got)
+		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
+			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+		if string(got) != want {
+			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	t.Run("set region is inserted between eip and generation", func(t *testing.T) {
+		s2, reg2 := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+		seedRoute(t, reg2, "app.example.com")
+		var last []byte
+		if err := edgesFilePass(context.Background(), s2, reg2, "annie-welding", "99.81.104.219", "eu-west-1", &last); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := s2.Get(context.Background(), "control/edges/annie-welding.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := genOf(t, got)
+		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"` +
+			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+		if string(got) != want {
+			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
+		}
+	})
+}
+
+// FINDING 6 (task 1, 2026-08-22, the plan-2 final review's Important 1): a
+// freshly ARMED loop must seed its change-gate from whatever this box last
+// published, or two bugs follow — see seedEdgesFileGate's doc. This test
+// pins the seed-then-pass contract directly: a process that primes its
+// *last from seedEdgesFileGate, then runs a pass against UNCHANGED registry
+// state, must write ZERO times. Before this task, edgesFileLoop always
+// started with a bare `var last []byte`, so the very first tick after any
+// restart always wrote — this is the regression that closes.
+func TestEdgesFileSeedGateSkipsWriteOnUnchangedBucketState(t *testing.T) {
+	real := release.NewDirStore(t.TempDir())
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+
+	// A prior process (or the prior pass of this one) already published.
+	var priming []byte
+	if err := edgesFilePass(context.Background(), real, reg, "annie", "1.2.3.4", "", &priming); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh process arms: seed the gate from the bucket, as edgesFileLoop
+	// now does at loop arm.
+	last := seedEdgesFileGate(context.Background(), real, "annie")
+	if last == nil {
+		t.Fatal("seedEdgesFileGate returned nil, want the prior file's gate body")
+	}
+
+	counting := &putCountingStore{Store: real}
+	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "", &last); err != nil {
+		t.Fatal(err)
+	}
+	if counting.puts != 0 {
+		t.Fatalf("puts = %d, want 0 — a seeded gate against unchanged state must not write", counting.puts)
+	}
+}
+
+// The restart-blip case named in the final review: a process restarts,
+// arms, and its very FIRST tick hits both a transient IMDS blank AND a real
+// registry change (so the pass must write). The write must still carry the
+// bucket's held EIP, not the blank probe — seedEdgesFileGate's dual
+// contract (gate AND EIP hold) has to survive an ACTUAL write, not just a
+// no-op pass, or the hold half of the fix is unverified.
+func TestEdgesFileSeedHoldsEIPThroughRestartBlip(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+
+	var priming []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &priming); err != nil {
+		t.Fatal(err)
+	}
+
+	last := seedEdgesFileGate(context.Background(), s, "annie")
+	if last == nil {
+		t.Fatal("seedEdgesFileGate returned nil, want the prior file's gate body")
+	}
+
+	// This tick both hits a transient IMDS blip AND sees a real registry
+	// change, so the pass must write.
+	seedRoute(t, reg, "second.example.com")
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", &last); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(got, &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.EIP != "1.2.3.4" {
+		t.Fatalf("eip after restart + blank probe = %q, want held %q", f.EIP, "1.2.3.4")
+	}
+	if _, ok := f.Hosts["second.example.com"]; !ok {
+		t.Fatalf("hosts = %+v, want second.example.com present — the write must carry the real registry change too", f.Hosts)
+	}
+}
+
+// Without the seed, a fresh *last is nil and edgesFilePass's own hold guard
+// (`*last != nil`) cannot fire — this pins that this really is the bug the
+// two tests above close, not a tautology of the hold logic that would pass
+// regardless of seeding.
+func TestEdgesFileUnseededLastPublishesBlankEIPOnFirstTickBlip(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+
+	var priming []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &priming); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pre-fix shape: a fresh process's *last starts nil (no seed read).
+	var unseeded []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", &unseeded); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(got, &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.EIP != "" {
+		t.Fatalf("eip = %q, want blank — demonstrating why the seed in the tests above is load-bearing, not incidental", f.EIP)
+	}
+}
+
+// Self-review: does the seed interact correctly with the change gate when
+// the bucket file PREDATES the region field? A box upgraded to this build
+// finds a bucket file an older build left with no "region" key at all.
+// Seeding *last from it must not treat this build's first pass — the one
+// that finally sets a real region — as unchanged: Region participates in
+// the change gate exactly like every other field (edgesFilePass's doc), so
+// a seeded pre-region gate and a fresh body WITH region differ in bytes and
+// must write exactly once, not zero and not on every tick after.
+func TestEdgesFileSeedPreRegionBucketWritesOnceWhenRegionArrives(t *testing.T) {
+	real := release.NewDirStore(t.TempDir())
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+
+	// Hand-written exactly as a pre-region build would have left it in the
+	// bucket: no "region" key present.
+	preRegion := []byte(`{"v":1,"box":"annie","eip":"1.2.3.4","generation":"2026-08-01T00:00:00Z","hosts":{"app.example.com":{"role":"home"}}}`)
+	if err := putReplacing(context.Background(), real, edgesFileKey("annie"), preRegion); err != nil {
+		t.Fatal(err)
+	}
+
+	last := seedEdgesFileGate(context.Background(), real, "annie")
+	if last == nil {
+		t.Fatal("seedEdgesFileGate returned nil")
+	}
+
+	// This build now has CARLOS_REGION set: the first pass must write, once.
+	counting := &putCountingStore{Store: real}
+	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "eu-west-1", &last); err != nil {
+		t.Fatal(err)
+	}
+	if counting.puts != 1 {
+		t.Fatalf("puts = %d, want 1 — a region arriving on a seeded pre-region body is a real change", counting.puts)
+	}
+	got, _, err := real.Get(context.Background(), edgesFileKey("annie"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(got, &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.Region != "eu-west-1" {
+		t.Fatalf("region = %q, want eu-west-1", f.Region)
+	}
+
+	// A second, identical-region pass must not write again — the gate now
+	// includes region on both sides.
+	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "eu-west-1", &last); err != nil {
+		t.Fatal(err)
+	}
+	if counting.puts != 1 {
+		t.Fatalf("puts after unchanged second pass = %d, want still 1", counting.puts)
 	}
 }

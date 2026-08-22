@@ -172,6 +172,12 @@ type homeMap struct {
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
 	partialPolls int
+	// staleHopN counts staleHopRefusal occurrences per "box host" key (box is
+	// always m.self — see staleHopRefusal's doc for why it is still named in
+	// the key and the log line), for the SAME first-and-every-tenth cadence
+	// partialPolls drives. Guarded by mu, following logPartialPoll's own
+	// choice to reuse the one lock rather than mint a second.
+	staleHopN map[string]int
 
 	// The mirrored mesh keys, read on the same refresh. Replaced only on a
 	// SUCCESSFUL load: a bucket blip leaves the last good key verifying hops,
@@ -559,9 +565,44 @@ func stripForwardedHeaders(r *http.Request) {
 // line for the ONE case where it could still leak: a peer whose key is valid
 // but whose map is wrong learns only "not here", never "here is where it
 // went".
-func staleHopRefusal(w http.ResponseWriter) {
+//
+// Silent until now was leaving a home move that gets stuck mid-way with
+// nothing on this box's OWN journal to show it — a sender can retry into
+// this refusal for minutes (see above) and the only visibility was on the
+// SENDING side. This logs first-and-every-tenth per (box, host), the same
+// cadence logPartialPoll (above) uses for its own standing condition; box is
+// always m.self (there is exactly one homeMap per process, and it never
+// learns the sending edge's identity — the hop MAC covers only host and
+// time, mesh.go), named in the key and the line anyway so a centrally
+// aggregated journal reads as "box X refused host Y" rather than an
+// anonymous host with no owner.
+//
+// A nil receiver (no deployment store — the no-mesh-at-all case) still
+// answers the refusal; it just cannot count or log one, the same "answer
+// first, degrade the bookkeeping" shape Home and meshKeys already have.
+func (m *homeMap) staleHopRefusal(w http.ResponseWriter, host string) {
 	w.Header().Set("Retry-After", "2")
 	http.Error(w, "not served here", http.StatusServiceUnavailable)
+	if m == nil {
+		return
+	}
+	m.logStaleHop(host)
+}
+
+// logStaleHop is staleHopRefusal's counting half, split out so the HTTP
+// response is written before anything touches mu.
+func (m *homeMap) logStaleHop(host string) {
+	key := m.self + " " + host
+	m.mu.Lock()
+	if m.staleHopN == nil {
+		m.staleHopN = make(map[string]int)
+	}
+	m.staleHopN[key]++
+	n := m.staleHopN[key]
+	m.mu.Unlock()
+	if n == 1 || n%10 == 0 {
+		log.Printf("edge: stale hop refusal on box %s for %s (#%d) — the sending edge's home map has not caught up yet", m.self, host, n)
+	}
 }
 
 // setForwarded is what every proxy Rewrite in this package calls in place of

@@ -832,7 +832,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// accepted hop physically cannot reach it. (e.backhaul opens with
 			// the same refusal anyway, so moving this branch cannot open a
 			// forwarding loop either — see its doc.)
-			staleHopRefusal(w)
+			e.homes.Load().staleHopRefusal(w, host)
 			return
 		}
 		// Nothing here serves this host — but another box in the deployment
@@ -1807,11 +1807,11 @@ const (
 // instead of being forwarded onward. A forwarding loop must take TWO mistakes,
 // not one.
 func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) bool {
+	m := e.homes.Load()
 	if hopVerified(r.Context()) {
-		staleHopRefusal(w)
+		m.staleHopRefusal(w, host)
 		return true
 	}
-	m := e.homes.Load()
 	eip, box, ok := m.Home(host)
 	if !ok {
 		return false
@@ -1832,7 +1832,7 @@ func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) boo
 	// that may have matched it — because the home edge verifies against its own
 	// literal request host (hopMAC canonicalizes both, mesh.go).
 	auth := signHop(key, host, time.Now())
-	backhaulProxy(host, eip, box, auth, e.backhaulTransport(eip)).ServeHTTP(w, r)
+	backhaulProxy(host, eip, box, auth, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(w, r)
 	return true
 }
 
@@ -1935,7 +1935,16 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 // it would be if the request had landed on the home box directly. (The restore
 // branch cannot fire on THIS side: backhaul only runs when the request did not
 // arrive as a verified hop.)
-func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper) *httputil.ReverseProxy {
+//
+// logThrottled is e.logThrottled, threaded through rather than closed over
+// directly: this is a free function (built fresh per request, unlike the
+// cached backhaulTransport) so it takes no *Edge, and a dial failure is a
+// STANDING condition for as long as a home box is unreachable — an
+// unthrottled log.Printf here would fill the journal with one line per
+// failed request for the whole outage. Keyed "backhaul-error "+box (per home
+// box, not per host — a wildcard home behind one unreachable box would
+// otherwise mint a fresh throttle bucket per invented hostname).
+func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottled func(key, msg string)) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -1959,7 +1968,7 @@ func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper) *httputil.
 			// against a cert the mirror has not distributed yet, or a home edge
 			// that hung up mid-response are all genuinely bad gateways — and the
 			// cert case heals itself on the next mirror poll.
-			log.Printf("edge: backhaul %s → %s (%s): %v", host, box, eip, err)
+			logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s → %s (%s): %v", host, box, eip, err))
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
