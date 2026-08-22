@@ -76,6 +76,13 @@ func moveGate(p *release.Pipeline, from, to string) (passkey bool, approvals int
 		// unconditional passkey on the stable rung — in both directions,
 		// since moving OFF stable changes what stable's URL serves just as
 		// surely as moving onto it.
+		//
+		// An EMPTY channel reaches here and is free, which is right rather
+		// than an oversight: the provisioning reconciler refuses to mint a
+		// route from a record with no channel at all (reconcile.go's
+		// "skipping record: empty channel"), so such a record serves no
+		// traffic to protect — and naming one is precisely the repair this
+		// door exists for.
 		if rung, ok := release.Rung(ch); ok && rung == release.RungStable {
 			passkey = true
 		}

@@ -2074,6 +2074,15 @@ func (e *enableError) Error() string { return e.msg }
 // instance domain an operator pinned elsewhere in store mode (409), which
 // this door refuses to speak for. Both mean "ask the member for a hostname
 // instead"; every other status is a real failure and must not be swallowed.
+//
+// The 409 is deliberately imprecise: the door also answers 409 for a lost
+// CAS race ("instance settings changed while this request was in flight"),
+// which is transient and would be better retried than fallen back from.
+// Telling the two apart needs the message, and reading English to make a
+// control-flow decision is the mistake this type exists to avoid — so both
+// take the fallback, and the caller PRINTS the door's own sentence, which
+// says "try again" in the transient case. A wrong branch here costs one
+// re-run, never a wrong record.
 func enableUnavailable(err error) bool {
 	var ee *enableError
 	return errors.As(err, &ee) &&
