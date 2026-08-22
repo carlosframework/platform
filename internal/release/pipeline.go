@@ -280,6 +280,36 @@ func validatePipeline(p *Pipeline, wantAcct, wantApp string) error {
 	return nil
 }
 
+// VersionStage is VersionRung for a pipeline: the highest-Index channel
+// among p.Channels that currently points at version — "how far along this
+// app's own pipeline is this build", answered from the pointers themselves.
+// "" means the version is on none of them; it may still be shipped, sitting
+// on a channel outside the pipeline (a canary, a hotfix target).
+//
+// A channel whose pointer cannot be read or verified is skipped rather than
+// fatal, mirroring VersionRung: an unreadable pointer can only LOWER the
+// answer, which makes the order gate stricter, never looser.
+func VersionStage(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, version string, p *Pipeline) (string, error) {
+	// Verification needs a real key: ed25519.Verify PANICS on a wrong-sized
+	// one, and a read-only console runs with none.
+	if len(pub) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("version stage: no usable release public key")
+	}
+	best := ""
+	bestIdx := -1
+	for _, c := range p.Channels {
+		if i := p.Index(c.Name); i > bestIdx {
+			ptr, err := Channel(ctx, s, pub, acct, app, c.Name)
+			if err != nil || ptr.Version != version {
+				continue
+			}
+			bestIdx = i
+			best = c.Name
+		}
+	}
+	return best, nil
+}
+
 // PipelinePromotionAllowed is PromotionAllowed for an app-defined pipeline:
 // order comes from the channel list, canary is unconditional, and every
 // refusal names -hotfix — which bypasses ORDER only, never a channel's

@@ -166,3 +166,69 @@ func pipelineTestHarness(t *testing.T) (Store, ed25519.PrivateKey, ed25519.Publi
 	priv, pub := testKeys(t)
 	return s, priv, pub
 }
+
+// VersionStage is VersionRung for a pipeline, and PromoteOnLadder must
+// consult it — order gate, entry, hotfix bypass, and canary staying
+// unconditional — the moment an app has one set (task 3, spec §3/§5).
+func TestVersionStageAndPipelinePromote(t *testing.T) {
+	s, priv, pub := pipelineTestHarness(t)
+	ctx := context.Background()
+	chans := []PipelineChannel{{Name: "edge"}, {Name: "production"}}
+	if _, err := SetPipeline(ctx, s, priv, "bae", "web", chans, ""); err != nil {
+		t.Fatal(err)
+	}
+	shipRelease(t, s, "bae", "web", "v1", "linux-arm64", []byte("bin v1"))
+	// Fresh build promotes onto the entry channel.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "edge", "v1", PromoteOptions{}); err != nil {
+		t.Fatalf("promote v1 onto entry: %v", err)
+	}
+	pipe, err := GetPipeline(ctx, s, pub, "bae", "web")
+	if err != nil || pipe == nil {
+		t.Fatalf("GetPipeline: %+v, %v", pipe, err)
+	}
+	if st, err := VersionStage(ctx, s, pub, "bae", "web", "v1", pipe); err != nil || st != "edge" {
+		t.Fatalf("VersionStage = %q, %v; want edge", st, err)
+	}
+	// edge -> production allowed; a second fresh promote onto production refused.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "production", "v1", PromoteOptions{}); err != nil {
+		t.Fatalf("edge->production: %v", err)
+	}
+	shipRelease(t, s, "bae", "web", "v2", "linux-arm64", []byte("bin v2"))
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "production", "v2", PromoteOptions{}); err == nil {
+		t.Fatal("v2 (on no channel) promoted straight onto production; want order refusal")
+	}
+	// Hotfix bypasses order.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "production", "v2", PromoteOptions{Hotfix: true}); err != nil {
+		t.Fatalf("hotfix: %v", err)
+	}
+	// Rung names outside the pipeline are refused for a pipelined app.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "stable", "v2", PromoteOptions{}); err == nil {
+		t.Fatal("stable promoted on a pipelined app whose pipeline has no stable")
+	}
+	// Canary stays unconditional.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "canary/x", "v2", PromoteOptions{}); err != nil {
+		t.Fatalf("canary on pipelined app: %v", err)
+	}
+}
+
+// A grant names frozen rungs only (grant.go), so "production" is
+// uncoverable: the scoped signer must refuse (spec §6), and -hotfix — which
+// bypasses only the ORDER gate — can never widen a delegation's reach.
+func TestScopedKeyCannotSignPipelineChannel(t *testing.T) {
+	s, priv, _ := pipelineTestHarness(t)
+	ctx := context.Background()
+	if _, err := SetPipeline(ctx, s, priv, "bae", "web",
+		[]PipelineChannel{{Name: "edge"}, {Name: "production"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	rootPub := priv.Public().(ed25519.PublicKey)
+	key, blob := mintGrant(t, priv, "builder", []string{RungEdge}, time.Hour)
+	sg, err := ScopedSigner(key, blob, rootPub)
+	if err != nil {
+		t.Fatalf("ScopedSigner: %v", err)
+	}
+	shipRelease(t, s, "bae", "web", "v1", "linux-arm64", []byte("bin v1"))
+	if _, err := sg.PromoteOnLadder(ctx, s, "bae", "web", "production", "v1", PromoteOptions{Hotfix: true}); err == nil {
+		t.Fatal("scoped key signed a pipeline channel pointer; want refusal even with -hotfix")
+	}
+}
