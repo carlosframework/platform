@@ -2499,6 +2499,16 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// account's own manifest is what the agent materializes, and minting
 	// already wrote it.
 	s.ensureAccountManifest(ctx, acct)
+	// Default pipeline (release pipelines v2 spec §2): every fresh claim
+	// gets the one-channel edge default up front, through the ONE place
+	// both doors funnel through — so neither can end up creating an app
+	// that skips it. Best-effort, like the placement write above and for
+	// the same reason: an app that ends up pipeline-less is not broken, it
+	// is the pre-pipelines world (spec §2, "absence means the legacy
+	// ladder") — exactly as safe as every app created before this existed.
+	if _, err := release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, name, release.DefaultPipelineChannels(), addr); err != nil {
+		log.Printf("console: claim %s/%s: set default pipeline: %v", acct.Sqid, name, err)
+	}
 	return claimOK, placed
 }
 

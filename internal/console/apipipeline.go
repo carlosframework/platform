@@ -1,0 +1,252 @@
+// The CLI's pipeline API: `carlos pipeline` reading and writing an app's
+// pipeline object through the console, the same door class as promote and
+// config — release pipelines v2
+// (docs/superpowers/specs/2026-08-20-release-pipelines-v2-design.md).
+//
+// GET is Publish-reachable like channels/releases: a pipeline is release
+// metadata, not a secret. PUT is admin-only for service credentials
+// (svcrole.Allow(svcrole.Admin) at registration) — it rewrites the policy
+// that governs every promotion into every channel of the app, including
+// whether one needs a passkey or a quorum of humans, which is account
+// authority in the same register as ledgers and object storage grants, not
+// day-to-day deploy work. A human member reaches it regardless of role: the
+// role gate in cliRoute only ever narrows a SERVICE credential.
+//
+// PUT is a stepping stone, not the finished gate. The real approval
+// machinery (spec §4's pending-change primitive: proposals, quorum,
+// passkey-confirmed counting) is Task 8. Until then, this door refuses
+// outright — 403, "finish in the console" — any edit that touches a channel
+// whose CURRENTLY STORED rules already demand change_approvals: a member
+// typing a bearer-token PUT must never be able to strip or reorder past a
+// rule that exists specifically to require more than one bearer token's
+// say-so. Tightening (raising a channel's own approvals, or adding a guard
+// where there was none) still goes straight through — only a channel the
+// stored pipeline ALREADY guards is closed off.
+package console
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// pipelineStoreTimeout bounds every store round trip these handlers make —
+// the same budget handleAPIChannels and the config doors give the bucket.
+const pipelineStoreTimeout = 15 * time.Second
+
+// handleAPIPipelineGet answers `carlos pipeline`: an app's declared
+// pipeline, or null when it has none. Absence is not an error — it is spec
+// §2's "no pipeline.json" case, meaning the legacy edge/beta/stable ladder
+// applies untouched — so it is a 200 with a null field, not a 404.
+//
+// GetPipeline's error return is NEVER treated as absence: an unreadable or
+// unverifiable object is a 502, distinct from the (nil, nil) genuinely-missing
+// case. Collapsing the two would tell a caller "this app has no pipeline"
+// when the truth is "the console could not tell you" — the exact trap
+// Task 1's review caught for this same function.
+func (s *Server) handleAPIPipelineGet(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), pipelineStoreTimeout)
+	defer cancel()
+	p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api pipeline get %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the pipeline")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pipeline": p})
+}
+
+// handleAPIPipelinePut answers `carlos pipeline set` (and the console's own
+// pipeline editor, once it exists): replace an app's channel list.
+//
+// Doors, in order, and why:
+//
+//	token + account/app 404 — apiAccountApp, same byte-identical refusal
+//	                          every other door in this family gives.
+//	write budget            — allowWrite, the same picker every other
+//	                          mutating CLI door here uses (promote,
+//	                          rollback, config, restart): a person keyed on
+//	                          their address, a service on its name.
+//	signing key             — SetPipeline signs root-only, like promote and
+//	                          production; a read-only console (no
+//	                          CARLOS_RELEASE_KEY) refuses with 503 before
+//	                          ever reading a body, the same shape
+//	                          handleAPIPromote gives.
+//	body + current read     — decoded and the CURRENT pipeline read (needed
+//	                          for the guarded-edit check below) before any
+//	                          refusal that depends on either.
+//	member-count ceiling    — spec §4: no channel's approvals may exceed
+//	                          the account's own member count, checked
+//	                          against the PROPOSED shape.
+//	guarded-edit refusal    — the interim gate this door's doc comment
+//	                          describes; Task 8 replaces it with the real
+//	                          quorum flow.
+//	SetPipeline             — validates shape internally (canary reserved,
+//	                          duplicate names, bad bake strings, negative
+//	                          approvals) and signs; its error becomes 422,
+//	                          the caller's to fix.
+//	production side-write   — spec §3's old-binary fallback, below.
+//	audit + bump            — after the write lands, never before or in
+//	                          place of a gate above.
+func (s *Server) handleAPIPipelinePut(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	principal, _ := principalFrom(r.Context())
+	if !s.allowWrite(principal, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Key == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no signing key on this host — the console is running read-only")
+		return
+	}
+	var in struct {
+		Channels []release.PipelineChannel `json:"channels"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), pipelineStoreTimeout)
+	defer cancel()
+	cur, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api pipeline put %s/%s: read current: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "cannot read the current pipeline")
+		return
+	}
+	proposed := &release.Pipeline{Schema: 1, Account: acct.Sqid, App: app, Channels: in.Channels}
+	members, err := s.store.Members(acct.ID)
+	if err != nil {
+		log.Printf("console: api pipeline put %s/%s: members: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError, "members lookup failed")
+		return
+	}
+	if n := proposed.MaxApprovals(); n > len(members) {
+		jsonError(w, http.StatusUnprocessableEntity, fmt.Sprintf(
+			"approvals of %d exceed the account's %d member(s) — add members first", n, len(members)))
+		return
+	}
+	if ch, n := guardedEdit(cur, in.Channels); n > 0 {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": fmt.Sprintf(
+				"channel %s needs %d-member confirmation to change — finish in the console", ch, n),
+			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
+		})
+		return
+	}
+	set, err := release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, in.Channels, addr)
+	if err != nil {
+		jsonError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	s.ensureProductionForBakes(ctx, acct.Sqid, app, set, addr)
+	s.audit(acct, app, addr, "pipeline", "set the pipeline (cli)")
+	// Box-consumed (carlos-deploy §3): boxes read pipeline.json on the same
+	// fast pass channel pointers and config already ride.
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{"pipeline": set})
+}
+
+// guardedEdit is the interim confirmation gate (this file's doc comment;
+// Task 8 replaces it with the real quorum flow). It reports the first
+// channel in cur whose CURRENTLY STORED rules demand change_approvals >= 1
+// and whose entry next does not preserve, plus that channel's quorum — or
+// ("", 0) when nothing guarded was touched.
+//
+// cur is nil for an app that has never had a pipeline (GetPipeline's
+// (nil, nil) case): nothing is guarded yet, so nothing can be touched.
+//
+// "Preserve" means: still present in next, at the SAME index, with an
+// IDENTICAL PipelineChannel value — name, bake and every rule, compared with
+// Go's struct ==. Removing the channel, reordering it, or changing anything
+// about it (including loosening or tightening its own approvals) all count
+// as touching it, matching spec §2's "removing the channel or moving its
+// position in the list counts as an edit to its entry — otherwise deletion
+// is the loophole around every rule it carries." Only a channel cur did NOT
+// already guard is free to be added, removed or reordered without
+// confirmation.
+func guardedEdit(cur *release.Pipeline, next []release.PipelineChannel) (string, int) {
+	if cur == nil {
+		return "", 0
+	}
+	for i, c := range cur.Channels {
+		if c.Rules.ChangeApprovals < 1 {
+			continue
+		}
+		if i >= len(next) || next[i] != c {
+			return c.Name, c.Rules.ChangeApprovals
+		}
+	}
+	return "", 0
+}
+
+// ensureProductionForBakes is spec §3's old-binary mitigation: enabling a
+// pipeline with ANY nonzero bake also sets production: true, so a box that
+// has not yet been updated to read pipeline.json — and therefore ignores it
+// entirely — falls back to its OWN fail-closed legacy holds (HoldFor's 72h
+// for a name it doesn't recognise) instead of adopting a held release
+// immediately.
+//
+// It only ever flips TOWARD true. A pipeline whose every channel bakes for
+// 0s is not a reason to turn a flag OFF — production may be true for a
+// reason that has nothing to do with this pipeline (spec's deletion
+// protection) — and an UNREADABLE flag is left alone rather than
+// re-declared: GetProduction's error already fails every reader toward
+// "treat as production" (adopt path, trash's delete gate), so writing over
+// it here would only risk losing whatever the existing object actually
+// says. Log-only on every failure: the pipeline write itself already
+// landed, and a box that never sees this flag flip is no worse off than a
+// pipeline-less app was yesterday.
+func (s *Server) ensureProductionForBakes(ctx context.Context, acct, app string, p *release.Pipeline, actor string) {
+	bakes := false
+	for _, c := range p.Channels {
+		if d, err := c.BakeWindow(); err == nil && d > 0 {
+			bakes = true
+			break
+		}
+	}
+	if !bakes {
+		return
+	}
+	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct, app)
+	if err != nil {
+		log.Printf("console: pipeline %s/%s: read production flag for bake fallback: %v", acct, app, err)
+		return
+	}
+	if flag != nil && flag.Production {
+		return // already true — never re-declared, never downgraded
+	}
+	if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct, app, true, actor); err != nil {
+		log.Printf("console: pipeline %s/%s: set production for bake fallback: %v", acct, app, err)
+	}
+}
+
+// holdWindow is the pipeline-aware form of release.HoldFor (bake.go), for
+// later tasks (adoption, promote) that need one channel's bake window
+// without first checking whether the app has opted into a pipeline at all.
+// A pipelined app's channel carries its OWN window — possibly zero, and for
+// a name the legacy ladder has never heard of. An app with no pipeline, or a
+// channel that sits outside a declared one (canary/*, a -hotfix target),
+// falls back to the legacy default table exactly as it does today.
+func holdWindow(p *release.Pipeline, channel string) time.Duration {
+	if p != nil {
+		if c, ok := p.ChannelNamed(channel); ok {
+			if d, err := c.BakeWindow(); err == nil {
+				return d
+			}
+		}
+	}
+	return release.HoldFor(release.DefaultHolds, channel)
+}

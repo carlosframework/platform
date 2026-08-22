@@ -436,6 +436,20 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/tags", svcrole.Allow(svcrole.Publish), s.handleAPITagsList)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/tags/{version}", svcrole.Allow(svcrole.Publish), s.handleAPITagGet)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/releases", svcrole.Allow(svcrole.Publish), s.handleAPIReleasesList)
+	// The pipeline API (apipipeline.go, release pipelines v2). GET is
+	// release metadata like channels/releases above — Publish reaches it.
+	// PUT rewrites the policy governing every promotion into every channel
+	// (bake, passkey, approval quorum), account authority in the same
+	// register as ledgers and store grants below — Admin-only for a
+	// SERVICE credential. svcrole.Allow() alone would be the WRONG way to
+	// say that: the empty Set is fully closed, Admin included
+	// (TestEmptySetPermitsNothingIncludingAdmin, internal/svcrole) — the
+	// same zero value svcrole.Set{} spells for the person-only doors
+	// below. Naming Admin explicitly is what actually opens the door to an
+	// admin-role service and closes it to every other role, exactly like
+	// the ledgers and store families.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/pipeline", svcrole.Allow(svcrole.Publish), s.handleAPIPipelineGet)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/pipeline", svcrole.Allow(svcrole.Admin), s.handleAPIPipelinePut)
 	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
 	// door and restore through the trashed-apps one, so each verb answers
 	// only for an app in the state it can act on — and both give a stranger
