@@ -234,7 +234,14 @@ func TestDesiredStateLogsEachSkipReason(t *testing.T) {
 // review's Important finding: two registry rows differing only by case
 // are two legitimate primary-key rows right up until fqdn folds them onto
 // one Route53 name, at which point desiredState must produce exactly ONE
-// record per armed edge for that name, not two, and must say so loudly.
+// record per armed edge for that name, not two — and the log must name
+// BOTH original (still mixed-case) Host values, not the already-folded
+// Name, because that is the only information an operator can act on:
+// which two registry rows to go fix. That naming has to happen where the
+// originals still exist — steeredHosts, via dedupeCaseCollisions — not
+// later at the desiredRecord level, where a same-edge collision has
+// identical Box/EIP on both sides and the log would just repeat the one
+// folded Name.
 func TestDesiredStateCaseFoldDedupe(t *testing.T) {
 	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
 	buf := captureLog(t)
@@ -259,8 +266,24 @@ func TestDesiredStateCaseFoldDedupe(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("desiredState() = %#v, want 2 records (1 synthetic + 1 deduped)", got)
 	}
-	if !strings.Contains(buf.String(), "steering: record app.example.com. (box dublin) dropped") {
-		t.Fatalf("log output =\n%s\nwant a dropped-record line naming the collision", buf.String())
+
+	logged := buf.String()
+	// Sorted-Host order (ASCII, uppercase < lowercase) keeps
+	// "App.example.com" and drops "app.example.com" — both original
+	// strings, plus the folded DNS name, must appear verbatim.
+	for _, want := range []string{`"App.example.com"`, `"app.example.com"`, `"app.example.com."`} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log output =\n%s\nwant substring %s naming the original colliding host/DNS name", logged, want)
+		}
+	}
+	if !strings.Contains(logged, "steering: case-collision:") {
+		t.Fatalf("log output =\n%s\nwant a case-collision line", logged)
+	}
+	// The record-level backstop (dedupeRecords) must NOT be the one that
+	// fired — the collision was already resolved at the route level, one
+	// layer earlier, where the log could still name both original hosts.
+	if strings.Contains(logged, "steering: record ") {
+		t.Fatalf("log output =\n%s\nwant no dedupeRecords line — the collision should be caught earlier, in steeredHosts", logged)
 	}
 }
 
