@@ -489,6 +489,56 @@ func TestReconcileConvergesEnvironment(t *testing.T) {
 	}
 }
 
+// TestReconcileConvergesSteering: a record's steering opt-in changing after
+// mint converges onto the owned row within one pass, exactly as Channel and
+// Environment do — the console's PATCH door (Task 3) writes the record, and
+// this is the pass that has to notice.
+func TestReconcileConvergesSteering(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	if before.Steering != "" {
+		t.Fatalf("minted Steering = %q, want empty", before.Steering)
+	}
+
+	rec.Steering = "latency"
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after.Steering != "latency" {
+		t.Errorf("steering = %q, want latency", after.Steering)
+	}
+	// The self-review question this test also answers: an edited record
+	// converges ONLY its steering column, through SetSteering's narrow
+	// UPDATE — not a full-row Upsert that could disturb anything else.
+	after.Steering = before.Steering
+	if after != before {
+		t.Errorf("converging steering touched another column:\n before %+v\n after  %+v", before, after)
+	}
+
+	// Clearing must reach the row too — same shape as Environment's clear:
+	// Upsert never runs on the owned branch, so only the narrow setter can
+	// move this column back to "".
+	rec.Steering = ""
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "acme.go.tito.io").Steering; got != "" {
+		t.Errorf("steering = %q, want it cleared", got)
+	}
+}
+
 // An explicit Hibernate converges; an absent one never does. Absent means
 // "the record does not speak to this", and a pass that stamped its
 // derivation over an operator's deliberate SetHibernate would be the silent
@@ -2182,5 +2232,33 @@ func TestShapeMismatchComparesAddrsAndHealth(t *testing.T) {
 	}
 	if shapeMismatch(a, registry.Route{Kind: "service", Addrs: "x:1,y:2"}) != "" {
 		t.Fatal("equal shapes must match")
+	}
+}
+
+// TestRouteForCarriesSteering: the mint renders the record's steering opt-in
+// onto the route, byte for byte — no derivation, unlike Hibernate/StatusNamed.
+func TestRouteForCarriesSteering(t *testing.T) {
+	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable", Steering: "latency"}
+	if got := routeFor(rec, "/data", "seed").Steering; got != "latency" {
+		t.Fatalf("Steering = %q, want latency", got)
+	}
+	unsteered := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable"}
+	if got := routeFor(unsteered, "/data", "seed").Steering; got != "" {
+		t.Fatalf("Steering = %q, want empty for a record that never mentioned it", got)
+	}
+}
+
+// TestShapeMismatchComparesSteering is the adopt-side proof for Steering, the
+// same guard TestShapeMismatchComparesAddrsAndHealth already applies to the
+// upstream columns: a hand-added route whose steering disagrees with what
+// the record describes must not be silently adopted.
+func TestShapeMismatchComparesSteering(t *testing.T) {
+	a := registry.Route{Kind: "instance", Steering: "latency"}
+	b := registry.Route{Kind: "instance", Steering: ""}
+	if shapeMismatch(a, b) == "" {
+		t.Fatal("differing steering adopted silently")
+	}
+	if shapeMismatch(a, registry.Route{Kind: "instance", Steering: "latency"}) != "" {
+		t.Fatal("equal steering must match")
 	}
 }

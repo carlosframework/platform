@@ -76,6 +76,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Environment: "demo", Caps: "host-role,port:25",
 		Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
+		Steering:  "latency",
 		CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
@@ -202,6 +203,91 @@ func TestSetUpstreamsErrorsOnUnmatchedHost(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.SetUpstreams("nope.example.com", "", "a:1", ""); err == nil {
 		t.Fatal("SetUpstreams on an unmatched host: want error, got nil")
+	}
+}
+
+// TestSetSteeringRoundTrips: the setter writes exactly the value given and
+// nothing else — a single-column UPDATE, unlike SetUpstreams' three.
+func TestSetSteeringRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Steering != "latency" {
+		t.Fatalf("Steering = %q, want latency", got.Steering)
+	}
+	// And clearing: "" is a legitimate write, the column's only "off" value.
+	if err := reg.SetSteering("m.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("m.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Steering != "" {
+		t.Fatalf("Steering = %q after clearing, want empty", got.Steering)
+	}
+}
+
+func TestSetSteeringErrorsOnUnmatchedHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetSteering("nope.example.com", "latency"); err == nil {
+		t.Fatal("SetSteering on an unmatched host: want error, got nil")
+	}
+}
+
+// TestFingerprintSeesSteeringChange and TestSnapshotFingerprintSeesSteeringChange
+// are the plan's own demand: "Fingerprint AND SnapshotFingerprint change when
+// steering changes (pin, don't assume routeCols coverage)". SnapshotFingerprint
+// hashes routeCols generically (its own doc comment: "a column added to
+// routeCols is covered here automatically"), but Fingerprint's SELECT is a
+// hand-typed subset — nothing enforces that steering ever lands in it besides
+// this test.
+func TestFingerprintSeesSteeringChange(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("steering change invisible to Fingerprint — the edge would never notice a steering opt-in move")
+	}
+}
+
+func TestSnapshotFingerprintSeesSteeringChange(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("steering change invisible to SnapshotFingerprint — a cold-standby restore would silently drop it")
 	}
 }
 

@@ -243,6 +243,7 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
+		Steering:    rec.Steering,
 		Provisioned: true, Seed: seed, Status: "ready",
 	}
 	if rec.DerivesPaths() {
@@ -387,6 +388,8 @@ func shapeMismatch(existing, want registry.Route) string {
 		return fmt.Sprintf("addrs %q/%q", existing.Addrs, want.Addrs)
 	case existing.Health != want.Health:
 		return fmt.Sprintf("health %q/%q", existing.Health, want.Health)
+	case existing.Steering != want.Steering:
+		return fmt.Sprintf("steering %q/%q", existing.Steering, want.Steering)
 	case existing.Unit != want.Unit:
 		return fmt.Sprintf("unit %q/%q", existing.Unit, want.Unit)
 	case existing.Slug != want.Slug:
@@ -404,12 +407,13 @@ func shapeMismatch(existing, want registry.Route) string {
 	}
 }
 
-// convergeOwned applies the record's Channel, Environment, StatusNamed and
-// UPSTREAM SET onto a route it owns — the columns the record is authoritative
-// for once it owns the row, whether ownership was just granted by adoption or
-// was already held by an earlier pass. Both the owned-route converge branch and
-// the adoption branch call this, so there is exactly one place these columns get
-// written from a record, never two copies drifting apart.
+// convergeOwned applies the record's Channel, Environment, StatusNamed,
+// UPSTREAM SET and Steering onto a route it owns — the columns the record is
+// authoritative for once it owns the row, whether ownership was just granted
+// by adoption or was already held by an earlier pass. Both the owned-route
+// converge branch and the adoption branch call this, so there is exactly one
+// place these columns get written from a record, never two copies drifting
+// apart.
 //
 // Addrs/Health converge UNCONDITIONALLY on divergence — no "only when the
 // record states one" guard of the kind Unit carries — and that difference is
@@ -421,6 +425,13 @@ func shapeMismatch(existing, want registry.Route) string {
 // the bucket and nothing else. Both values come from upstreamCols, the same
 // derivation the mint uses, so a route minted from a record cannot be
 // "converged" onto anything but what it already carries.
+//
+// Steering converges the same way, for the same reason: it has no supported
+// out-of-band writer either (Task 3's console door and CLI both write the
+// RECORD, never the row directly), so "" is as much an answer as "latency" —
+// a record that clears its steering opt-in must reach the row, or the
+// console's PATCH door would move the bucket and nothing else, the exact
+// silent-stomp shape the upstream-set paragraph above already documents.
 //
 // StatusNamed converges only when the record STATES it (design §3, the same
 // tri-state Hibernate carries): absent means "this record does not speak to
@@ -485,6 +496,15 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 		} else {
 			log.Printf("provision: converged %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
 				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
+		}
+	}
+	if existing.Steering != rec.Steering {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
+		} else if err := reg.SetSteering(rec.Host, rec.Steering); err != nil {
+			log.Printf("provision: converge steering on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
 		}
 	}
 }
