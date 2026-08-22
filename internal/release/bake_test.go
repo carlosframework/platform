@@ -607,3 +607,79 @@ func TestCorruptClockFailsTowardBakingNotAwayFromIt(t *testing.T) {
 		t.Fatal("an unreadable (directory-at-path) clock file did not fail toward baking")
 	}
 }
+
+func TestHoldMemoryRatchet(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	pipe := func(bake string, setAt time.Time) *Pipeline {
+		return &Pipeline{Schema: 1, Channels: []PipelineChannel{
+			{Name: "edge"}, {Name: "production", Bake: bake}}, SetAt: setAt}
+	}
+	// First sighting: production baselines at the fail-closed 72h, NOT its declared 24h.
+	f.ObservePipeline("bae", "web", pipe("24h", now), now)
+	holds := f.HoldsForApp("bae", "web", pipe("24h", now))
+	if holds["production"] != 72*time.Hour {
+		t.Fatalf("first-sighting window = %v; want fail-closed 72h baseline", holds["production"])
+	}
+	if holds["edge"] != 0 {
+		t.Fatalf("edge window = %v; want 0 (legacy baseline)", holds["edge"])
+	}
+	// After the old window elapses on the box's own clock, the pending 24h lands.
+	later := now.Add(72*time.Hour + time.Second)
+	f.ObservePipeline("bae", "web", pipe("24h", now), later)
+	if h := f.HoldsForApp("bae", "web", pipe("24h", now)); h["production"] != 24*time.Hour {
+		t.Fatalf("post-ratchet window = %v; want 24h", h["production"])
+	}
+	// Tightening is immediate.
+	f.ObservePipeline("bae", "web", pipe("96h", now.Add(80*time.Hour)), later.Add(time.Minute))
+	if h := f.HoldsForApp("bae", "web", nil); h != nil {
+		t.Fatalf("HoldsForApp(nil pipeline) = %v; want nil", h)
+	}
+	if h := f.HoldsForApp("bae", "web", pipe("96h", now)); h["production"] != 96*time.Hour {
+		t.Fatalf("tighten = %v; want 96h immediately", h["production"])
+	}
+}
+
+func TestHoldMemoryReplayFloorAndReReadKeepsClock(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	p1 := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "1h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p1, now)
+	// Re-reading the same object an hour later must NOT restart the pending clock…
+	f.ObservePipeline("bae", "web", p1, now.Add(time.Hour))
+	// …so the loosening lands 72h after the FIRST sighting, not the second.
+	f.ObservePipeline("bae", "web", p1, now.Add(72*time.Hour+time.Second))
+	if h := f.HoldsForApp("bae", "web", p1); h["stable"] != time.Hour {
+		t.Fatalf("window = %v; want 1h landed 72h after first sighting", h["stable"])
+	}
+	// A replayed OLDER SetAt can never loosen further.
+	old := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "0s"}}, SetAt: now.Add(-time.Hour)}
+	f.ObservePipeline("bae", "web", old, now.Add(73*time.Hour))
+	if h := f.HoldsForApp("bae", "web", p1); h["stable"] != time.Hour {
+		t.Fatalf("replayed old object loosened the window to %v", h["stable"])
+	}
+}
+
+func TestHoldMemorySurvivesSaveLoadAndOldBinaryDrop(t *testing.T) {
+	// Additive-field discipline: marshal a FirstSeen with Holds, unmarshal,
+	// memory intact; unmarshal a PRE-CHANGE JSON (no holds key) into the new
+	// struct — no error, nil map, and ObservePipeline re-latches from scratch
+	// (the closed direction: a restarted clock only ever delays loosening).
+	f := &FirstSeen{Jitter: 0, Holds: map[string]*holdMemory{
+		channelClockKey("bae", "web", "production"): {Window: 24 * time.Hour, SetAt: time.Now().UTC()}}}
+	b, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back FirstSeen
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Holds[channelClockKey("bae", "web", "production")].Window != 24*time.Hour {
+		t.Fatal("holds memory lost across marshal round trip")
+	}
+	var legacy FirstSeen
+	if err := json.Unmarshal([]byte(`{"jitter":0,"channels":{}}`), &legacy); err != nil || legacy.Holds != nil {
+		t.Fatalf("legacy clock parse = %v, holds %v", err, legacy.Holds)
+	}
+}
