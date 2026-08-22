@@ -94,6 +94,13 @@ func assertNoChannelVocabulary(t *testing.T, body string) {
 // templates escape it), and deliberately not a parser: a dependency-free
 // assertion helper that anybody can check by eye is worth more here than
 // fidelity to malformed markup.
+//
+// Known blind spot, named so it is a choice rather than an oversight: text
+// that reaches a reader THROUGH an attribute — aria-label, alt, title,
+// placeholder — is dropped with the rest of the tag, so vocabulary leaking
+// via one of those (most seriously to a screen reader, which is a reader) is
+// invisible to this check. If a one-channel surface ever grows such a label,
+// it wants asserting directly rather than trusting this projection.
 func visibleText(html string) string {
 	var b strings.Builder
 	inTag := false

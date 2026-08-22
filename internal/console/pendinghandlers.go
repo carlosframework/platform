@@ -366,12 +366,15 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 // gate that a fourth kind can be added without. A gated execution is a rare,
 // human-paced action; the read is not a cost worth trading the shape for.
 //
-// A policy edit is not re-checked here and does not need to be: its quorum is
-// derived from the channels its own edit TOUCHES (guardedEdit), and
-// executePendingPolicy already refuses outright unless the stored pipeline is
-// byte-for-byte the one the proposal was composed against (the SetAt pin). A
-// rule that moved at all invalidates the proposal before any quorum question
-// is asked, so max(stored, current) could only ever equal stored.
+// Every kind pays the read, INCLUDING a policy edit — the pipeline is fetched
+// before the kind is looked at, so an unreadable one fails the execution
+// closed whatever it is. What a policy edit does not do is raise its number
+// from a channel rule: its quorum comes from the channels its own edit
+// TOUCHES (guardedEdit), and executePendingPolicy refuses outright unless the
+// stored pipeline is byte-for-byte the one the proposal was composed against
+// (the SetAt pin). A rule that moved at all invalidates the proposal before
+// any quorum question is asked, so for that kind requiredQuorum returns the
+// stored number and max(stored, current) could only ever equal it.
 func (s *Server) currentQuorum(ctx context.Context, acct *Account, app string, pc *PendingChange) (int, error) {
 	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	if err != nil {

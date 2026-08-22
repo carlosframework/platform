@@ -3252,6 +3252,106 @@ func TestPassDeletedPipelineOnAppDefinedChannelHoldsWithoutFlag(t *testing.T) {
 	}
 }
 
+// TestPassReplayedSubsetPipelineCannotPoisonTheDeletionStamp: the re-review
+// probe (PR #258, IMPORTANT-1). The deletion stamp is what carries the bake
+// verdict across a DELETE for an app-defined channel, so anything that can
+// leave a STALE stamp standing — one that expires unnoticed and then blocks
+// its own re-arming — is a way to strip the app of every ratchet it has.
+//
+// The chain, all of it keyless bucket writes plus one historical SIGNED
+// object anybody who ever saw the bucket can keep a copy of:
+//
+//  1. DELETE pipeline.json — every remembered channel is stamped.
+//  2. PUT BACK an OLD, still-validly-signed pipeline that names only a SUBSET
+//     of the app's channels (here: edge, not production). There is no
+//     object-level replay floor — only a per-channel SetAt one — so this is
+//     accepted as a verified read.
+//  3. Dwell until the un-named channel's stale stamp has run out.
+//  4. DELETE again. A stamp is never restamped while non-zero, so production
+//     is left with window == legacy, nothing pending and a dead stamp: no
+//     live ratchet, no evidence, and the flagless legacy verdict adopts a
+//     build that is minutes old.
+//
+// The fix is that a verified read clears the stamp for EVERY remembered
+// channel of the app, not only the ones the object names — so step 2 can
+// only ever DISARM the machinery, never leave a fuse burning behind it, and
+// step 4 stamps afresh.
+func TestPassReplayedSubsetPipelineCannotPoisonTheDeletionStamp(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	// The historical object: a legitimately signed, edge-only pipeline from
+	// before production existed. Kept aside, exactly as an attacker with a
+	// copy of yesterday's bucket would.
+	if _, err := SetPipeline(ctx, s, priv, "bab", "myapp", []PipelineChannel{{Name: "edge"}}, "test"); err != nil {
+		t.Fatalf("SetPipeline (historical): %v", err)
+	}
+	historical, _, err := s.Get(ctx, PipelineKey("bab", "myapp"))
+	if err != nil {
+		t.Fatalf("read the historical pipeline: %v", err)
+	}
+	ratchetedProductionApp(t, s, ctx, priv, pub, opt, reg)
+
+	// 1. Delete: production is stamped, and its held head stays held.
+	if err := s.Delete(ctx, PipelineKey("bab", "myapp")); err != nil {
+		t.Fatalf("delete pipeline: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass after delete: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "p.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want still v1 after the delete", v)
+	}
+
+	// 2. Replay the historical edge-only object (create-only PUT: the key is
+	// absent after the delete, which is precisely the opening).
+	if _, err := s.Put(ctx, PipelineKey("bab", "myapp"), historical, ""); err != nil {
+		t.Fatalf("replay the historical pipeline: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass after the replay: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "p.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want still v1 — a verified pipeline is the app being pipelined, not a reason to adopt", v)
+	}
+	// The property that makes step 4 safe: the verified read left NO stamp
+	// standing anywhere under the app, including on the channel it never
+	// named.
+	st := LoadFirstSeen(FirstSeenPath(opt))
+	for _, name := range []string{"edge", "production"} {
+		if mem := st.Holds[channelClockKey("bab", "myapp", name)]; mem != nil && !mem.DeletedAt.IsZero() {
+			t.Fatalf("%s keeps a deletion stamp (%v) after a verified read — a stale stamp can expire unnoticed and then refuse to re-arm", name, mem.DeletedAt)
+		}
+	}
+
+	// 3. Dwell. Anything still stamped ages out; v2's own first sighting is
+	// deliberately NOT aged, so the only thing that can adopt it below is the
+	// verdict collapsing.
+	st = LoadFirstSeen(FirstSeenPath(opt))
+	for _, name := range []string{"edge", "production"} {
+		if mem := st.Holds[channelClockKey("bab", "myapp", name)]; mem != nil && !mem.DeletedAt.IsZero() {
+			mem.DeletedAt = mem.DeletedAt.Add(-91 * time.Hour)
+		}
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save dwelt clock: %v", err)
+	}
+
+	// 4. Delete again. The stamp re-arms, so the head is still held.
+	if err := s.Delete(ctx, PipelineKey("bab", "myapp")); err != nil {
+		t.Fatalf("second delete: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass after the second delete: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "p.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want STILL v1 — a replayed subset pipeline must not be able to strip the app of its deletion ratchet", v)
+	}
+}
+
 // TestPassErroredPipelineHoldsWithoutProductionFlag: the memory floor is only
 // half a defence if the app's held head is then ADOPTED anyway. The bake
 // VERDICT ("does the window apply at all?") must ride on the same evidence

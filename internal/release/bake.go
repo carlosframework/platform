@@ -120,13 +120,19 @@ type FirstSeen struct {
 	//
 	// ADDITIVE, but only one pass deep, same as Production above: an OLD
 	// binary's Save re-marshals a struct with no Holds field, which DELETES
-	// every app's ratchet memory from the shared file. That is not silently
-	// unsafe: the next new-binary pass re-latches every channel from
-	// HoldFor(DefaultHolds, name) — the fail-closed baseline — and any
-	// off-ratchet in flight simply restarts its clock from that pass's
-	// sighting. A restarted clock only ever DELAYS a loosening; it can
-	// never let one through early, so a mixed-version rollout costs at most
-	// one pass of this memory in the closed direction, same as Production.
+	// every app's ratchet memory from the shared file. For the WINDOW that
+	// is not silently unsafe: the next new-binary pass re-latches every
+	// channel from HoldFor(DefaultHolds, name) — the fail-closed baseline —
+	// and any off-ratchet in flight simply restarts its clock from that
+	// pass's sighting. A restarted clock only ever DELAYS a loosening; it
+	// can never let one through early.
+	//
+	// That closed-direction argument covers Window/Pending/PendingAt and NOT
+	// holdMemory.DeletedAt, which fails OPEN when dropped (a deleted-pipeline
+	// app loses the only evidence it was ever pipelined, and the flagless
+	// legacy verdict adopts). See that field's own comment — including why
+	// today's exposure is a rollback within this branch rather than a fleet
+	// property.
 	Holds map[string]*holdMemory `json:"holds,omitempty"`
 
 	path string // where Save persists; set by LoadFirstSeen
@@ -550,7 +556,32 @@ type holdMemory struct {
 	// adopt a build minutes old — collapsing the very protection the ratchet
 	// exists to give (spec §3: "deletion never collapses a window
 	// instantly"). Re-observing absence must not restart it, exactly as
-	// PendingAt must not; a verified pipeline clears it.
+	// PendingAt must not.
+	//
+	// It means "absence has been seen since the last VERIFIED read", which is
+	// a fact about the app, not about one channel: a verified pipeline clears
+	// it for every remembered channel under the app's prefix, including the
+	// ones that object does not name. Clearing only the named channels was
+	// poisonable — see the sweep in ObservePipeline's p != nil path.
+	//
+	// ADDITIVE, and one pass deep like every other field here — but NOT in
+	// the same direction, which is worth saying plainly. Holds's own caveat
+	// argues that a dropped ratchet memory restarts closed; that argument
+	// does not extend to this field. An old binary's Save drops DeletedAt
+	// along with the rest of Holds, and a dropped stamp does not delay a
+	// loosening — it removes the only evidence the adopt pass has that a
+	// deleted-pipeline app was ever pipelined, so floored comes up empty and
+	// the flagless legacy verdict adopts. That is FAIL OPEN, for the window
+	// between an old binary's Save and the next verified read (which, for a
+	// deleted pipeline, never comes).
+	//
+	// The exposure is bounded by deployment reality, not by the design:
+	// nothing in the fleet carries a Holds map at all yet — pipelines v2 has
+	// not shipped — so the only binary that could drop it is a rollback
+	// WITHIN this branch. If that stops being true before this ships, the
+	// mitigation is the same one spec §3 gives for the old-binary edge (the
+	// production: true co-write), and it wants saying in the spec rather
+	// than assumed here.
 	DeletedAt time.Time `json:"deleted_at,omitzero"`
 }
 
@@ -564,12 +595,26 @@ type holdMemory struct {
 //   - the enforced window differs from the name's legacy resolution, in
 //     EITHER direction: something other than the legacy ladder set it.
 //   - a pending loosening is waiting out its old window.
-//   - a deletion is still running its cycle: the window it re-declared has
-//     not yet elapsed on this box's own clock since the absence was first
-//     seen. The cycle is measured against the window now ENFORCED, which
-//     after a deletion is never shorter than the one it replaced — fail
-//     closed, and self-clearing: a landed deletion whose legacy window is
-//     zero is over the moment it lands.
+//   - a deletion is still running its cycle: the window now ENFORCED has not
+//     yet elapsed on this box's own clock since the absence was first seen.
+//
+// Measuring that last cycle against the CURRENTLY enforced window is exact,
+// not an approximation, because the two deletion shapes divide cleanly:
+//
+//   - the legacy default is LONGER (every app-defined name, whose legacy
+//     resolution is HoldFor's 72h fallback): it lands immediately, stamps no
+//     Pending, and the enforced window is now that longer one — so the cycle
+//     served here is at least the window it replaced.
+//   - the legacy default is SHORTER (edge, 0): it goes PENDING instead, and
+//     the pending machinery runs the FULL old window before landing. By the
+//     time the enforced window drops to the shorter value, the cycle this
+//     clause would ask for has already been served in full — which is why a
+//     landed deletion on a zero-window channel is over the moment it lands,
+//     and why that is not a hole.
+//
+// The first two conditions cover the whole of the pending case anyway
+// (Window != legacy, then PendingAt non-zero), so nothing is resting on this
+// clause while a pending is in flight.
 //
 // name is the channel's own name, jitter and now the pass's (FirstSeen.Jitter
 // and its single stamped instant), so every hold on the box answers the same
@@ -716,18 +761,34 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 		}
 		return changed
 	}
-	for _, ch := range p.Channels {
-		key := channelClockKey(acct, app, ch.Name)
-		mem := f.Holds[key]
-		// A verified pipeline naming the channel ends any deletion cycle:
-		// the app is pipelined, on the object's own word, and the stamp's
-		// only job was to carry the verdict across the gap. Cleared for a
-		// channel whose bake string does not parse too — the app is
-		// verifiably pipelined either way, which is all this stamp says.
-		if mem != nil && !mem.DeletedAt.IsZero() {
+	// A verified pipeline ends every deletion cycle this app is carrying —
+	// EVERY remembered channel under its prefix, not only the ones this
+	// object happens to name. The stamp means "absence has been seen since
+	// the last verified read", which is a fact about the APP, so it is
+	// cleared the same way the p == nil branch stamps it: by prefix.
+	//
+	// Per-channel clearing was poisonable (PR #258 re-review). There is no
+	// object-level replay floor — only a per-channel SetAt one — so a
+	// HISTORICAL signed pipeline naming a SUBSET of the app's channels can be
+	// PUT back: delete (every channel stamped), replay an old edge-only
+	// object (edge cleared, production's stamp left standing while the app
+	// reads as verifiably pipelined), dwell past production's cycle (the
+	// stale stamp expires unnoticed), delete again (already non-zero, so
+	// never restamped). The app then carries no live ratchet at all and its
+	// held heads adopt with no bake — a keyless bucket write reaching exactly
+	// the outcome the ratchet exists to prevent.
+	if prefix := holdKeyPrefix(acct, app); len(f.Holds) > 0 {
+		for key, mem := range f.Holds {
+			if mem == nil || !strings.HasPrefix(key, prefix) || mem.DeletedAt.IsZero() {
+				continue
+			}
 			mem.DeletedAt = time.Time{}
 			changed = true
 		}
+	}
+	for _, ch := range p.Channels {
+		key := channelClockKey(acct, app, ch.Name)
+		mem := f.Holds[key]
 		if w, err := ch.BakeWindow(); err == nil {
 			firstSighting := mem == nil
 			if firstSighting {
