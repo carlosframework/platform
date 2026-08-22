@@ -1626,11 +1626,20 @@ func retentionLoop(reg *registry.Registry) {
 	prune := housekeeperDuty{"retention pass", func(ctx context.Context) error {
 		return retentionPass(ctx, store, pub, reg)
 	}}
+	// The mesh key mint (multi-region backhaul spec, Part 3 Task 2) rides
+	// the same tick and the same store: it is a second deployment-global
+	// duty, so it belongs behind the same one election this loop already
+	// gates prune on, not a second loop contending for a second lock.
+	// mintMeshKey is create-only and idempotent — every tick after the
+	// first finds the key already minted and does nothing, quietly.
+	mintMesh := housekeeperDuty{"mesh key mint", func(ctx context.Context) error {
+		return edge.MintMeshKey(ctx, store)
+	}}
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		runHousekeeperDuties(housekeeperGate, prune)
+		runHousekeeperDuties(housekeeperGate, prune, mintMesh)
 	}
 }
 
