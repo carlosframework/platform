@@ -279,3 +279,38 @@ func validatePipeline(p *Pipeline, wantAcct, wantApp string) error {
 	}
 	return nil
 }
+
+// PipelinePromotionAllowed is PromotionAllowed for an app-defined pipeline:
+// order comes from the channel list, canary is unconditional, and every
+// refusal names -hotfix — which bypasses ORDER only, never a channel's
+// rules; those are the console's gates (spec §5).
+func PipelinePromotionAllowed(p *Pipeline, from, to string) error {
+	if r, ok := Rung(to); ok && r == RungCanary {
+		return nil
+	}
+	names := make([]string, len(p.Channels))
+	for i, c := range p.Channels {
+		names[i] = c.Name
+	}
+	i := p.Index(to)
+	if i < 0 {
+		if len(p.Channels) == 1 {
+			return fmt.Errorf("%q is not one of this app's channels — it has one channel (%s); `carlos pipeline` sets up more, or -hotfix points outside the pipeline",
+				to, p.Entry())
+		}
+		return fmt.Errorf("%q is not one of this app's channels (%s) — use -hotfix to point a channel outside the pipeline",
+			to, strings.Join(names, ", "))
+	}
+	if i == 0 {
+		if from == "" {
+			return nil // a fresh build entering the pipeline — deploys land here
+		}
+		return fmt.Errorf("nothing is promoted onto %s — deploys land there, and this build is already on %s; use -hotfix to override",
+			to, from)
+	}
+	if from == p.Channels[i-1].Name {
+		return nil
+	}
+	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use -hotfix to bypass the order",
+		to, p.Channels[i-1].Name, describeRung(from))
+}

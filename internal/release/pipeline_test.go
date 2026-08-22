@@ -123,6 +123,39 @@ func TestGetPipelineRefusesTamperAndWrongApp(t *testing.T) {
 	}
 }
 
+func TestPipelinePromotionAllowed(t *testing.T) {
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{
+		{Name: "edge"}, {Name: "staging"}, {Name: "production"}}}
+	for _, tc := range []struct {
+		name, from, to string
+		wantErr        string // substring; "" = allowed
+	}{
+		{"canary always", "production", "canary/x", ""},
+		{"fresh build enters at entry", "", "edge", ""},
+		{"nothing else enters at entry", "staging", "edge", "-hotfix"},
+		{"edge to staging", "edge", "staging", ""},
+		{"staging to production", "staging", "production", ""},
+		{"skip refused", "edge", "production", "staging"},
+		{"unknown target names the list", "edge", "beta", "edge, staging, production"},
+	} {
+		err := PipelinePromotionAllowed(p, tc.from, tc.to)
+		if tc.wantErr == "" && err != nil {
+			t.Errorf("%s: unexpected refusal %v", tc.name, err)
+		}
+		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: err = %v, want mention of %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestPipelineSingleChannelPromoteNamesSetup(t *testing.T) {
+	p := &Pipeline{Schema: 1, Channels: DefaultPipelineChannels()}
+	err := PipelinePromotionAllowed(p, "edge", "production")
+	if err == nil || !strings.Contains(err.Error(), "carlos pipeline") {
+		t.Fatalf("one-channel refusal = %v; want it to point at carlos pipeline setup (spec §5)", err)
+	}
+}
+
 // pipelineTestHarness builds a fresh store and root key pair, copying
 // exactly how production_test.go's tests build theirs (NewDirStore over a
 // temp dir, testKeys for the signing pair) — there is no in-memory store in
