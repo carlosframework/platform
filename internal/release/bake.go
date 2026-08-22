@@ -108,6 +108,27 @@ type FirstSeen struct {
 	// early, and never lets a deleted true downgrade anything either.
 	Production map[string]*prodMemory `json:"production,omitempty"`
 
+	// Holds is the pipeline bake-ratchet memory (release pipelines v2 spec
+	// §3), keyed by channelClockKey(acct, app, channel) — the same key
+	// shape and the same account-scoping argument as Channels (an app name
+	// never contains clockSep or "/", so the two shapes cannot collide).
+	// Each entry is the ENFORCED window for that channel, which only ever
+	// tightens instantly and only ever loosens after the OLD window has
+	// elapsed on this box's own clock — a declared window is a policy
+	// change an attacker with bucket write (but no key) could otherwise use
+	// to shrink a channel's bake to zero and ship through it immediately.
+	//
+	// ADDITIVE, but only one pass deep, same as Production above: an OLD
+	// binary's Save re-marshals a struct with no Holds field, which DELETES
+	// every app's ratchet memory from the shared file. That is not silently
+	// unsafe: the next new-binary pass re-latches every channel from
+	// HoldFor(DefaultHolds, name) — the fail-closed baseline — and any
+	// off-ratchet in flight simply restarts its clock from that pass's
+	// sighting. A restarted clock only ever DELAYS a loosening; it can
+	// never let one through early, so a mixed-version rollout costs at most
+	// one pass of this memory in the closed direction, same as Production.
+	Holds map[string]*holdMemory `json:"holds,omitempty"`
+
 	path string // where Save persists; set by LoadFirstSeen
 
 	// migrated marks a clock LoadFirstSeenMigrating built from its
@@ -194,6 +215,9 @@ func LoadFirstSeen(path string) *FirstSeen {
 	}
 	if st.Production == nil {
 		st.Production = map[string]*prodMemory{}
+	}
+	if st.Holds == nil {
+		st.Holds = map[string]*holdMemory{}
 	}
 	if st.Jitter < 0 || st.Jitter >= 0.25 {
 		st.Jitter = 0
@@ -474,4 +498,246 @@ func (st *FirstSeen) ProductionBake(acct, app string, flagErr error, hasBakeable
 	d := HoldFor(holds, RungStable)
 	eligible := mem.OffFirstSeen.Add(time.Duration(float64(d) * (1 + st.Jitter)))
 	return now.Before(eligible)
+}
+
+// ---- pipeline bake ratchet ---------------------------------------------------
+
+// holdMemory is one channel's bake-window ratchet memory: the box's own
+// record of what window is actually enforced, versus what the pipeline
+// object currently declares. It exists for the same reason prodMemory
+// exists — a bucket write alone (no signing key) must never be able to
+// shrink a channel's supply-chain window and have that apply immediately.
+//
+// DELETION is covered by the same ratchet, not by prodMemory's
+// deletion-is-not-a-downgrade latch: a deleted pipeline means the app is
+// legacy again, so each remembered channel treats its LEGACY default
+// (HoldFor(DefaultHolds, name)) as the newly-declared window and ratchets
+// toward it through the ordinary pending machinery (ObservePipeline's
+// p == nil branch) — the old window is enforced for one full cycle first,
+// never collapsed instantly, and never pinned forever.
+type holdMemory struct {
+	// Window is the ENFORCED window right now.
+	Window time.Duration `json:"window"`
+	// SetAt is the replay floor: the newest Pipeline.SetAt this box has
+	// folded into this channel's memory. Anything at or before it is
+	// either the same object re-read or an older replay — neither changes
+	// policy, though a pending promotion may still land on its own clock.
+	SetAt time.Time `json:"set_at"`
+	// Pending is a declared window narrower than Window, waiting for the
+	// OLD Window to run its full course (from PendingAt) before it takes
+	// effect. Zero (with PendingAt zero) means nothing is pending.
+	Pending time.Duration `json:"pending,omitempty"`
+	// PendingAt is THIS BOX's own sighting of the narrower declaration —
+	// never Pipeline.SetAt, same argument as OffFirstSeen above: an
+	// attacker controlling the feed controls every timestamp in it, but
+	// not what the box already saw. A re-read that leaves Pending
+	// unchanged must not push this forward, or the clock would never
+	// elapse against a fleet that polls faster than the window itself.
+	PendingAt time.Time `json:"pending_at,omitzero"`
+}
+
+// holdKeyPrefix is channelClockKey's key shape without the channel segment,
+// for enumerating an app's remembered channels when no Pipeline is at hand
+// (ObservePipeline's p == nil case). Mirrors channelClockKey's two shapes
+// exactly, including the ops-account bare form.
+func holdKeyPrefix(acct, app string) string {
+	if acct == "" || acct == OpsAccount {
+		return app + "/"
+	}
+	return acct + clockSep + app + clockSep
+}
+
+// checkHoldPromotion applies mem's pending promotion if the OLD window has
+// now elapsed on this box's own clock (mem.PendingAt), jittered the same
+// way EligibleAt jitters a hold. Reports whether it promoted. nil and
+// no-pending are both no-ops so callers can call it unconditionally.
+func (f *FirstSeen) checkHoldPromotion(mem *holdMemory, now time.Time) bool {
+	if mem == nil || mem.PendingAt.IsZero() {
+		return false
+	}
+	elapsed := time.Duration(float64(mem.Window) * (1 + f.Jitter))
+	if now.Before(mem.PendingAt.Add(elapsed)) {
+		return false
+	}
+	mem.Window = mem.Pending
+	mem.Pending = 0
+	mem.PendingAt = time.Time{}
+	return true
+}
+
+// ObservePipeline folds one verified pipeline read into this box's
+// per-channel bake-window ratchet memory (release pipelines v2 spec §3).
+// Returns whether anything changed; the caller persists via Save.
+//
+// A brand-new channel baselines at HoldFor(DefaultHolds, name) — the
+// fail-closed default — never its own declared window, so a narrower
+// window a brand-new channel declares ratchets in like any other tightening
+// move rather than applying on first sight. A declared window that is no
+// narrower than what's enforced tightens immediately; a narrower one goes
+// pending and only takes effect once the OLD window has run its course,
+// timed from this box's OWN sighting of the narrower declaration
+// (PendingAt), never the pipeline's SetAt — the same argument as the
+// production-flag ratchet and the channel clock itself: an attacker with
+// bucket write but no signing key controls every timestamp in the object,
+// but not what this box already saw. Pending promotion is checked on every
+// call, including replays and p == nil, so a fleet that only polls this
+// path occasionally still lands the promotion the pass after it elapses.
+//
+// p == nil (pipeline deleted, or absent this pass) is a policy declaration
+// of the LEGACY defaults, ratcheted like any other: for every channel this
+// app has memory of, HoldFor(DefaultHolds, name) goes through the same
+// compare a declared window gets — no narrower than what's enforced applies
+// immediately, narrower goes pending for one old-window cycle, and
+// re-observed absence never restarts that clock. Deletion therefore never
+// collapses a ratcheted window instantly (a bucket write alone can delete
+// the object) and never pins an app to a dead pipeline's windows forever.
+// An app with no memory at all — every legacy app, every pass — is a
+// strict no-op here. Pending promotions still get their chance to land.
+//
+// A channel whose BakeWindow() fails to parse is skipped: old memory is
+// kept (fail closed) and this never prevents any other channel in the same
+// pipeline from being observed.
+//
+// Never call this with a pipeline that failed verification — like Observe
+// and ObserveProduction, memory only ever ticks for a signed object. p ==
+// nil must mean genuinely, verifiably absent (the object deleted); a read
+// or verify FAILURE is a different thing and must fail toward the longest
+// window instead, never be handed to this function as nil — passing a
+// corrupt read as nil would let it cheaply masquerade as deletion and
+// inherit the calm "never loosens from absence" path above instead of
+// failing closed. (Enforcing that at the call site is Task 5's job; this
+// function's contract is documented here so that call site gets it right.)
+func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time) bool {
+	if f.Holds == nil {
+		f.Holds = map[string]*holdMemory{}
+	}
+	changed := false
+	if p == nil {
+		prefix := holdKeyPrefix(acct, app)
+		for key, mem := range f.Holds {
+			// mem == nil: {"holds":{"x":null}} parses cleanly into a nil
+			// entry — skip it, never dereference (same guard as the adopt
+			// pass's floor loops).
+			if mem == nil || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			name := key[len(prefix):]
+			if name == "" {
+				continue
+			}
+			// The legacy default is the newly-declared window, through the
+			// SAME compare as a declared pipeline. There is NO SetAt replay
+			// floor here: absence carries no SetAt to compare — and mem.SetAt
+			// is deliberately left standing, so a replayed pipeline object
+			// older than the one that was deleted still cannot tick the
+			// memory later.
+			w := HoldFor(DefaultHolds, name)
+			if w >= mem.Window {
+				if mem.Window != w || !mem.PendingAt.IsZero() {
+					mem.Window = w
+					mem.Pending = 0
+					mem.PendingAt = time.Time{}
+					changed = true
+				}
+			} else if mem.PendingAt.IsZero() || mem.Pending != w {
+				// Only a NEW pending value stamps the clock: re-observation
+				// of absence must not restart it — same rule as a re-read.
+				mem.Pending = w
+				mem.PendingAt = now
+				changed = true
+			}
+			if f.checkHoldPromotion(mem, now) {
+				changed = true
+			}
+		}
+		return changed
+	}
+	for _, ch := range p.Channels {
+		key := channelClockKey(acct, app, ch.Name)
+		mem := f.Holds[key]
+		if w, err := ch.BakeWindow(); err == nil {
+			firstSighting := mem == nil
+			if firstSighting {
+				mem = &holdMemory{Window: HoldFor(DefaultHolds, ch.Name)}
+				f.Holds[key] = mem
+				changed = true
+			}
+			// The replay floor: equal or older SetAt is either the same
+			// object re-read or a replay — no policy value change, though
+			// the pending-promotion check below still runs.
+			if firstSighting || p.SetAt.After(mem.SetAt) {
+				mem.SetAt = p.SetAt
+				changed = true
+				if w >= mem.Window {
+					mem.Window = w
+					mem.Pending = 0
+					mem.PendingAt = time.Time{}
+				} else if mem.PendingAt.IsZero() || mem.Pending != w {
+					// PendingAt.IsZero() must stand on its own here, not
+					// just mem.Pending != w: a declared window of exactly
+					// ZERO is a legal value, and Pending's own zero value
+					// is indistinguishable from "nothing pending" — without
+					// this, a fresh channel whose first-ever declared bake
+					// is 0 would never stamp PendingAt (mem.Pending, freshly
+					// zeroed, already equals w=0), so checkHoldPromotion's
+					// PendingAt.IsZero() guard would short-circuit forever
+					// and the channel would sit pinned at its fail-closed
+					// baseline for the life of the box.
+					mem.Pending = w
+					mem.PendingAt = now
+				}
+			}
+			// OUTSIDE the replay floor, on every verified observation: a
+			// pending NARROWER than the currently-declared window can only
+			// have been stamped by something that is no longer the live
+			// policy — absence (the deletion ratchet), whose pipeline has
+			// since been restored byte-identically (same SetAt, so the
+			// policy block above is skipped; a same-object pending always
+			// equals its declared w). Left standing, it would land the
+			// legacy default one old-window cycle later and STAY, enforcing
+			// less than a live verified pipeline declares on every later
+			// pass. Cancel it — the closed direction: cancelling a
+			// loosening can only delay a shortening, never hasten one.
+			if mem != nil && !mem.PendingAt.IsZero() && mem.Pending < w {
+				mem.Pending, mem.PendingAt = 0, time.Time{}
+				changed = true
+			}
+		}
+		if f.checkHoldPromotion(mem, now) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// HoldsForApp returns the ENFORCED per-channel bake window map for a
+// pipelined app: one entry per channel p declares, using this box's
+// ratchet memory where it has any and HoldFor(DefaultHolds, name) — the
+// exact same fail-closed baseline ObservePipeline would latch on that
+// channel's first sighting — for a channel not yet observed. The two
+// paths therefore always agree, including for a rung name like "edge"
+// whose baseline is 0: synthesizing it here (rather than leaving the
+// channel absent from the map) matters precisely because HoldFor's OWN
+// unknown-channel fallback is a hardcoded 72h, which would silently
+// contradict a 0 baseline if this function ever left it out. nil when p
+// == nil, so the caller falls back to DefaultHolds entirely — the
+// pre-pipeline behaviour for an app with no pipeline at all.
+//
+// Never call this with a pipeline that failed verification, same
+// prohibition as ObservePipeline: p == nil must mean genuinely absent, not
+// "read or verify failed" — a verify failure must fail toward the longest
+// window at the call site instead (Task 5), never reach here as nil.
+func (f *FirstSeen) HoldsForApp(acct, app string, p *Pipeline) map[string]time.Duration {
+	if p == nil {
+		return nil
+	}
+	out := map[string]time.Duration{}
+	for _, ch := range p.Channels {
+		w := HoldFor(DefaultHolds, ch.Name)
+		if mem := f.Holds[channelClockKey(acct, app, ch.Name)]; mem != nil {
+			w = mem.Window
+		}
+		out[ch.Name] = w
+	}
+	return out
 }

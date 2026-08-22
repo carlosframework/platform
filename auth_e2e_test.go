@@ -551,7 +551,7 @@ func TestE2ECLIThroughConsole(t *testing.T) {
 	// apiSession level instead: the exact call runPromote's API-mode branch
 	// makes, against the same real server, over the same credential.
 	sess := &apiSession{c: newConsoleClient(ts.URL, token), console: ts.URL, address: addr}
-	if _, err := sess.promote(context.Background(), apiAcct{Seg: "ops"}, "titogo", "abc1234", "stable"); err == nil {
+	if _, err := sess.promote(context.Background(), apiAcct{Seg: "ops"}, "titogo", "abc1234", "stable", false); err == nil {
 		t.Fatal("promote to stable must refuse")
 	} else {
 		if !strings.Contains(err.Error(), ts.URL) {

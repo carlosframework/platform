@@ -73,6 +73,8 @@ func main() {
 		runLogs(args)
 	case "channels":
 		runChannels(args)
+	case "pipeline":
+		runPipeline(args)
 	case "releases":
 		// One sub-verb, `retention` — the `carlos version target` judgment
 		// call: flags-only verbs stay flat until a word genuinely names a
@@ -155,6 +157,7 @@ Your apps — ship and run software on a CARLOS deployment
   store           object storage for an app: create | status | grant | rotate
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
+  pipeline        show or shape an app's release channels
   releases        every version shipped, newest first, with labels and tags
   version target  the semver ship counts iterations under: print it, or set
                    it — "carlos version target -app <a> 0.5.0"

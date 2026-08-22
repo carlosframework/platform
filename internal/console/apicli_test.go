@@ -261,6 +261,108 @@ func TestAPIChannelsErrorRow(t *testing.T) {
 	}
 }
 
+// TestAPIChannelsPipelineEnvelope pins the additive "pipeline_entry"/
+// "pipeline_channels" envelope keys (release pipelines v2, Task 11, review
+// fix round 1): a pipelined app's channels response carries the REDUCED view
+// as two flat top-level keys — "pipeline_entry" and "pipeline_channels":
+// [names in order] — sharing release.GetPipeline's read with
+// handleAPIPipelineGet (Task 6) so the two doors can never disagree. They
+// are deliberately NOT nested under a "pipeline" key: that JSON path already
+// names the full release.Pipeline object on the `/pipeline` door, and
+// reusing it here for a differently-shaped value would mean the same key
+// meaning two incompatible things depending on which door answered.
+//
+// A legacy app (no pipeline.json) gets BOTH keys OMITTED, never present as
+// null — this door does not attempt to distinguish "no pipeline" from "the
+// console could not read one" (see TestAPIChannelsPipelineUnreadableOmitsKey);
+// that distinction belongs to the dedicated `/pipeline` door alone. Old CLIs
+// decode "channels" and ignore the rest either way, so both shapes are
+// additive.
+func TestAPIChannelsPipelineEnvelope(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline")
+
+	// Pipelined app: created through the API door, which seeds the
+	// one-channel edge default (TestAPIPipelineRoundTripAndDefaults), then
+	// widened to two channels so entry != the app's only channel.
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "piped"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/pipeline",
+		map[string]any{"channels": []map[string]any{{"name": "edge"}, {"name": "production"}}}, token)
+	if status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+
+	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (pipelined) = %d %v", status, out)
+	}
+	if str(t, out, "pipeline_entry") != "edge" {
+		t.Fatalf("pipeline_entry = %v, want edge", out["pipeline_entry"])
+	}
+	names, _ := out["pipeline_channels"].([]any)
+	if len(names) != 2 || names[0] != "edge" || names[1] != "production" {
+		t.Fatalf("pipeline_channels = %v, want [edge production]", names)
+	}
+	// The channel-rows key is untouched: a fresh app with no promotions has
+	// none yet.
+	chans, _ := out["channels"].([]any)
+	if len(chans) != 0 {
+		t.Fatalf("channels (pipelined, unpromoted) = %v, want none yet", chans)
+	}
+
+	// Legacy app: created directly, bypassing the API create door's
+	// default-pipeline write — no pipeline.json exists at all, so BOTH keys
+	// must be absent, together, exactly as the unreadable case below.
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "legacyapp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/legacyapp/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (legacy) = %d %v", status, out)
+	}
+	if _, present := out["pipeline_entry"]; present {
+		t.Fatalf("channels (legacy) pipeline_entry = %v, want the key OMITTED", out["pipeline_entry"])
+	}
+	if _, present := out["pipeline_channels"]; present {
+		t.Fatalf("channels (legacy) pipeline_channels = %v, want the key OMITTED", out["pipeline_channels"])
+	}
+}
+
+// TestAPIChannelsPipelineUnreadableOmitsKey: an app whose pipeline.json
+// exists but fails verification gets the SAME wire shape as a legacy app —
+// both pipeline_entry/pipeline_channels OMITTED. Unlike the dedicated
+// `/pipeline` door (which answers a genuinely-missing pipeline with 200/null
+// and an unreadable one with 502, Task 6), this door does not attempt that
+// distinction at all (review fix round 1) — it is a convenience summary for
+// deploy resolution, and an absent entry channel is the correct conservative
+// answer whether the pipeline is missing or merely unreadable. The channels
+// listing itself is unharmed: it is read-only info this door must not fail
+// over a pipeline it doesn't strictly need.
+func TestAPIChannelsPipelineUnreadableOmitsKey(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), release.PipelineKey("bab", "widget"), []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline-unreadable")
+
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (unreadable pipeline) = %d %v, want 200 — the listing itself is fine", status, out)
+	}
+	if _, present := out["pipeline_entry"]; present {
+		t.Fatalf("channels (unreadable pipeline) pipeline_entry = %v, want the key OMITTED, not present (even as null)", out)
+	}
+	if _, present := out["pipeline_channels"]; present {
+		t.Fatalf("channels (unreadable pipeline) pipeline_channels = %v, want the key OMITTED, not present (even as null)", out)
+	}
+}
+
 // TestAPIChannelsRefusalMatrix: an unknown account, and an account you belong
 // to but an app it hasn't claimed, are the SAME 404 — byte-identical to
 // http.NotFound's own output, so a token holder learns nothing by probing.
@@ -616,34 +718,65 @@ func TestAPIPromoteUnshippedVersion(t *testing.T) {
 	}
 }
 
-// TestAPIPromoteNoHotfix: the request struct has no hotfix field at all —
-// encoding/json silently ignores the unknown key, and the ladder gate still
-// refuses a skip exactly as it would with no such key present. There is no
-// way, from this door, to bypass the ladder.
-func TestAPIPromoteNoHotfix(t *testing.T) {
+// TestAPIPromoteHotfixIsOrderOnly: `hotfix` became a real field on this door
+// with release pipelines v2 (§5, and the CLI's own client-side refusal of
+// -hotfix in API mode goes with it). It bypasses ORDER, and that is the whole
+// of what it does — the stable rule a pipeline-less app carries still refuses
+// it, byte for byte.
+//
+// It replaces TestAPIPromoteNoHotfix, which pinned the previous shape (the
+// request struct had no such field, so the key was silently ignored). The
+// change is deliberate: the flag is the sanctioned, recorded bypass of the
+// ladder's ORDER, and it was never the thing standing between a token and
+// stable — the rung gate is.
+func TestAPIPromoteHotfixIsOrderOnly(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
 	shipVersion(t, fx, "titogo", "abc1234")
-	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-nohotfix")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-hotfix")
+	promoteURL := fx.ts.URL + "/api/cli/apps/bab/titogo/promote"
 
 	// abc1234 is on no rung yet (nothing has promoted it there), so promoting
 	// straight to "beta" is the ladder-ORDERING refusal (beta is entered from
 	// edge only) — not the "not a rung" arm a nested non-canary segment like
-	// "beta/x" would hit instead. hotfix:true rides along and must be inert.
-	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
-		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
+	// "beta/x" would hit instead.
+	status, out := postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "beta"}, token)
 	if status != http.StatusConflict {
-		t.Fatalf("ladder-skip promote with hotfix:true = %d %v, want 409 (hotfix must be inert)", status, out)
+		t.Fatalf("ladder-skip promote = %d %v, want 409", status, out)
 	}
 	if !strings.Contains(str(t, out, "error"), "beta is entered from edge only") {
 		t.Fatalf("ladder-skip error = %q, want the ladder-ordering refusal text", str(t, out, "error"))
 	}
-	// And the pointer must not exist — the promotion truly never happened.
 	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "beta"); err == nil {
 		t.Fatalf("beta channel exists after a refused promotion, want it absent")
+	}
+
+	// The same request with the flag lands, and the pointer records it.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
+	if status != http.StatusOK || str(t, out, "result") != "promoted" {
+		t.Fatalf("hotfixed ladder-skip = %d %v, want 200 promoted", status, out)
+	}
+	p := fx.channelVersion(t, "titogo", "beta")
+	if p.Version != "abc1234" {
+		t.Fatalf("beta serves %q, want abc1234", p.Version)
+	}
+	if len(p.Audit) == 0 || !p.Audit[0].Hotfix {
+		t.Fatalf("beta's audit trail = %+v, want the bypass recorded on the pointer", p.Audit)
+	}
+
+	// And it buys nothing at stable, which is a RULE, not an order.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "stable", "hotfix": true}, token)
+	if status != http.StatusForbidden {
+		t.Fatalf("hotfixed stable promote = %d %v, want the 403 passkey refusal", status, out)
+	}
+	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "stable"); err == nil {
+		t.Fatalf("stable channel exists after a refused promotion, want it absent")
 	}
 }
 

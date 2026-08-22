@@ -10,6 +10,8 @@
   <tr><td><code>{{.Detail.App}}</code></td><td>{{.Account.Name}} <code>{{.Account.Sqid}}</code></td></tr>
 </table>
 </div>
+<p class="small"><a href="{{.Base}}/apps/{{.Detail.App}}/pipeline">Release pipeline</a> — the channels a
+release moves through, and what each one takes to promote onto.</p>
 {{if .IsOwner}}
 {{if .Settings.CanRename}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/rename" class="settings-row">
