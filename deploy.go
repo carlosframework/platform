@@ -177,7 +177,7 @@ func runDeploy(args []string) {
 		log.Fatalf("deploy: list instances: %v", err)
 	}
 	channel, hosts, staticDeploy, err := deployTargets(recs, *kind, *channelFlag, *hostFlag,
-		func() ([]apiChannel, error) { return sess.channels(ctx, acct, *app) })
+		func() (apiChannelsResult, error) { return sess.channels(ctx, acct, *app) })
 	if errors.Is(err, errAmbiguousChannel) && *channelFlag == "" && interactiveTerminal() {
 		// The refusal's own advice is "name one with -channel" — at a
 		// terminal, ask instead of quoting the flag back. Typed, never
@@ -185,7 +185,7 @@ func runDeploy(args []string) {
 		// answered this way (a no-instances refusal must stay a refusal).
 		if picked, ok := chooseDeployChannel(ctx, sess, acct, *app); ok {
 			channel, hosts, staticDeploy, err = deployTargets(recs, *kind, picked, *hostFlag,
-				func() ([]apiChannel, error) { return sess.channels(ctx, acct, *app) })
+				func() (apiChannelsResult, error) { return sess.channels(ctx, acct, *app) })
 		}
 	}
 	if err != nil {
@@ -207,6 +207,24 @@ func runDeploy(args []string) {
 	// order, so this is a plain false, never a refusal.
 	res, err := sess.promote(ctx, acct, *app, *ver, channel, false)
 	if err != nil {
+		// A guarded channel turns promote into a 202 proposal (release
+		// pipelines v2 §4) rather than a landed write — *apiProposedError,
+		// not a refusal (Task 10 controller ruling). The ship above already
+		// succeeded (and printed its own "shipped" confirmation) and its
+		// bytes are real; only the promote is pending, so this exits
+		// CLEANLY (return, not log.Fatal) with its own message naming what
+		// happened and what's still needed — never runPromote's bare
+		// "proposed" line, which on its own would not say the ship had
+		// already landed, and never a second "shipped" line repeating what
+		// was just printed. The watch loop below must NOT run: nothing
+		// converges anywhere until the proposal is confirmed, so there is
+		// nothing yet to watch for.
+		var prop *apiProposedError
+		if errors.As(err, &prop) {
+			fmt.Fprintf(stdout, "the ship succeeded; promoting %s to %s is proposed and needs %d confirmation(s) at %s\n",
+				*ver, channel, prop.Needed, prop.ConsoleURL)
+			return
+		}
 		log.Fatalf("deploy: promote: %v", err) // a stable 403's console_url surfaces in err
 	}
 	fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, *ver, channel)
@@ -431,12 +449,12 @@ func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noA
 // to the original refusal — the chooser must never invent an option the
 // flag could not have named.
 func chooseDeployChannel(ctx context.Context, sess *apiSession, acct apiAcct, app string) (string, bool) {
-	chans, err := sess.channels(ctx, acct, app)
+	res, err := sess.channels(ctx, acct, app)
 	if err != nil {
 		return "", false
 	}
-	names := make([]string, 0, len(chans))
-	for _, ch := range chans {
+	names := make([]string, 0, len(res.Channels))
+	for _, ch := range res.Channels {
 		if ch.Err == "" {
 			names = append(names, ch.Channel)
 		}
@@ -467,8 +485,12 @@ func (s *apiSession) accountName(acct apiAcct) string {
 // deployTargets decides what this deploy promotes to and what it then watches,
 // and reports whether it took the static path. It is a function, not a stretch
 // of runDeploy, so the decision can be tested without a console: `channels` is
-// called only where the static path actually needs it (a lazy closure over
-// apiSession.channels in the verb; a stub in tests).
+// called only where a resolution actually needs it (a lazy closure over
+// apiSession.channels in the verb; a stub in tests) — the static path's own
+// channel listing, as before, plus (release pipelines v2, Task 11) the
+// no-instances case on EITHER path, to ask whether the app has declared a
+// pipeline whose entry channel can stand in for a resolution that would
+// otherwise fail.
 //
 // Zero instance records mean different things per kind, and the split matters:
 //   - static: there are no records BY DESIGN — the edge serves the route off
@@ -488,7 +510,7 @@ func (s *apiSession) accountName(acct apiAcct) string {
 // targets; only a real instance/service record pulls a -kind static deploy
 // onto the instance path.
 func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
-	channels func() ([]apiChannel, error)) (channel string, hosts []string, static bool, err error) {
+	channels func() (apiChannelsResult, error)) (channel string, hosts []string, static bool, err error) {
 	if kind == "static" && staticOnlyRecords(recs) {
 		hosts, err := staticDeployHosts(hostFlag, recs)
 		if err != nil {
@@ -505,11 +527,21 @@ func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 		if ch := staticRecordChannel(recs, hostFlag); ch != "" {
 			return ch, hosts, true, nil
 		}
-		chans, err := channels()
+		res, err := channels()
 		if err != nil {
 			return "", nil, true, fmt.Errorf("list channels: %w", err)
 		}
-		channel, err := staticDeployChannel(chans)
+		// No channels at all AND a declared pipeline: this is spec §2's
+		// entry channel doing its job — a brand-new one-channel app's
+		// FIRST deploy just lands on it, rather than being refused for a
+		// channel that (being pipelined) was never going to be created any
+		// other way. A pipeline whose channels have ALREADY been promoted
+		// onto is not this case — staticDeployChannel below resolves it
+		// exactly as before, unambiguous or not.
+		if len(res.Channels) == 0 && res.PipelineEntry != "" {
+			return res.PipelineEntry, hosts, true, nil
+		}
+		channel, err := staticDeployChannel(res.Channels)
 		if err != nil {
 			return "", nil, true, err
 		}
@@ -529,7 +561,19 @@ func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 		}
 		return channelFlag, hosts, false, nil
 	}
-	channel, hosts, err = resolveDeployChannel(recs, hostFlag)
+	// The no-instances case is the only one a pipeline can rescue: every
+	// other refusal resolveDeployChannel can return (several channels among
+	// existing instances, an unknown -host) is a genuine ambiguity or typo a
+	// pipeline's entry channel has no business papering over. So the
+	// channels round trip only happens here, once, and only when there is
+	// nothing else to resolve from.
+	pipelineEntry := ""
+	if len(recs) == 0 {
+		if res, cerr := channels(); cerr == nil {
+			pipelineEntry = res.PipelineEntry
+		}
+	}
+	channel, hosts, err = resolveDeployChannel(recs, hostFlag, pipelineEntry)
 	return channel, hosts, false, err
 }
 
@@ -920,10 +964,20 @@ func gitShortHead() string {
 // left to resolve. With no host, every instance must already agree on one
 // channel — several distinct channels is treated as ambiguity for a human to
 // break with -channel or -host, not something this verb should guess at.
-// runDeploy no longer reaches this with zero records (that is the
-// no-instance/static path above), but the check stays as its own guard.
-func resolveDeployChannel(recs []apiInstanceRecord, hostFlag string) (channel string, hosts []string, err error) {
+//
+// pipelineEntry is deployTargets' pipeline-entry fallback (release pipelines
+// v2, Task 11): the zero-records case used to be an unconditional refusal —
+// it still is for a legacy app (pipelineEntry == "") — but a pipelined app's
+// entry channel is exactly where spec §2 says a fresh deploy lands, so a
+// brand-new one-channel app's first `carlos deploy` just works, no
+// -channel, no `carlos instances create` first. hosts stays nil either way:
+// there is nothing to watch until something is adopted onto the entry
+// channel.
+func resolveDeployChannel(recs []apiInstanceRecord, hostFlag, pipelineEntry string) (channel string, hosts []string, err error) {
 	if len(recs) == 0 {
+		if pipelineEntry != "" {
+			return pipelineEntry, nil, nil
+		}
 		return "", nil, errors.New("no instances — create one: carlos instances create -app <a> -host <h> -channel <ch>")
 	}
 	if hostFlag != "" {

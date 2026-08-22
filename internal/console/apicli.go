@@ -511,6 +511,9 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 // response — mirroring runChannels' per-row ERROR behaviour (cli.go), since
 // one bad pointer must not hide every other channel's answer from the
 // caller.
+//
+// The response also carries an ADDITIVE "pipeline" envelope key (release
+// pipelines v2, Task 11) — see the comment at its assignment below.
 func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -544,7 +547,38 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 			"rung":        rung,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"channels": out})
+	resp := map[string]any{"channels": out}
+	// pipeline: an ADDITIVE envelope key (release pipelines v2, Task 11) —
+	// old CLIs decode "channels" and ignore the rest. It is a REDUCED view
+	// of the pipeline — {"entry", "channels": [names in order]} — not the
+	// full signed release.Pipeline object `carlos pipeline` GETs (Task 6);
+	// this door answers "where does a deploy land and what's the order",
+	// nothing about bake/rules, so it need not carry the wider object over
+	// the wire a second time. The LOAD, though, is shared with
+	// handleAPIPipelineGet verbatim (release.GetPipeline) so the two doors
+	// can never disagree about what "this app's pipeline" is.
+	//
+	// A read failure here degrades to OMITTING the key rather than failing
+	// this otherwise-successful, read-only listing — the channel rows above
+	// already carry their own per-row errors, and `carlos pipeline` is one
+	// call away for a caller that needs to know why. Crucially this is not
+	// the same wire shape as "no pipeline.json": that confirmed-legacy case
+	// is `"pipeline": null` (p, err both nil, exactly as handleAPIPipelineGet
+	// answers it) — an errored read must never be presented as that, so it
+	// leaves the key out instead of forging a null a stale reader would take
+	// as "definitely legacy".
+	if p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app); err != nil {
+		log.Printf("console: api channels %s/%s: pipeline read: %v", acct.Sqid, app, err)
+	} else if p == nil {
+		resp["pipeline"] = nil
+	} else {
+		names := make([]string, len(p.Channels))
+		for i, c := range p.Channels {
+			names[i] = c.Name
+		}
+		resp["pipeline"] = map[string]any{"entry": p.Entry(), "channels": names}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleAPIPromote answers `carlos promote`: the CLI's write door onto the

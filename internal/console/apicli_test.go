@@ -261,6 +261,100 @@ func TestAPIChannelsErrorRow(t *testing.T) {
 	}
 }
 
+// TestAPIChannelsPipelineEnvelope pins the additive "pipeline" envelope key
+// (release pipelines v2, Task 11): a pipelined app's channels response
+// carries the REDUCED view {"entry": ..., "channels": [names in order]} —
+// sharing release.GetPipeline's read with handleAPIPipelineGet (Task 6) so
+// the two doors can never disagree — while a legacy app (no pipeline.json)
+// carries an explicit "pipeline": null. Old CLIs decode "channels" and
+// ignore the rest either way, so both shapes are additive.
+func TestAPIChannelsPipelineEnvelope(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline")
+
+	// Pipelined app: created through the API door, which seeds the
+	// one-channel edge default (TestAPIPipelineRoundTripAndDefaults), then
+	// widened to two channels so entry != the app's only channel.
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "piped"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/pipeline",
+		map[string]any{"channels": []map[string]any{{"name": "edge"}, {"name": "production"}}}, token)
+	if status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+
+	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (pipelined) = %d %v", status, out)
+	}
+	p, ok := out["pipeline"].(map[string]any)
+	if !ok {
+		t.Fatalf("channels (pipelined) pipeline = %v, want an object, not null/absent", out["pipeline"])
+	}
+	if str(t, p, "entry") != "edge" {
+		t.Fatalf("pipeline entry = %v, want edge", p["entry"])
+	}
+	names, _ := p["channels"].([]any)
+	if len(names) != 2 || names[0] != "edge" || names[1] != "production" {
+		t.Fatalf("pipeline channels = %v, want [edge production]", names)
+	}
+	// The channel-rows key is untouched: a fresh app with no promotions has
+	// none yet.
+	chans, _ := out["channels"].([]any)
+	if len(chans) != 0 {
+		t.Fatalf("channels (pipelined, unpromoted) = %v, want none yet", chans)
+	}
+
+	// Legacy app: created directly, bypassing the API create door's
+	// default-pipeline write — no pipeline.json exists at all, so the key
+	// must be an explicit null, never omitted (an omitted key is what an
+	// UNREADABLE pipeline gets, and this app's pipeline is genuinely
+	// absent, not unreadable).
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "legacyapp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/legacyapp/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (legacy) = %d %v", status, out)
+	}
+	pval, present := out["pipeline"]
+	if !present {
+		t.Fatalf("channels (legacy) omitted the pipeline key entirely, want an explicit null")
+	}
+	if pval != nil {
+		t.Fatalf("channels (legacy) pipeline = %v, want null", pval)
+	}
+}
+
+// TestAPIChannelsPipelineUnreadableOmitsKey: an app whose pipeline.json
+// exists but fails verification must not be told apart from a legacy app —
+// GetPipeline's error is a genuinely different state (spec-mandated 502 on
+// the dedicated `carlos pipeline` door), and forging "pipeline": null here
+// would tell a caller "definitely no pipeline" when the truth is "the
+// console could not read it". The channels listing itself is unharmed: it
+// is read-only info this door must not fail over a pipeline it doesn't
+// strictly need.
+func TestAPIChannelsPipelineUnreadableOmitsKey(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), release.PipelineKey("bab", "widget"), []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline-unreadable")
+
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (unreadable pipeline) = %d %v, want 200 — the listing itself is fine", status, out)
+	}
+	if _, present := out["pipeline"]; present {
+		t.Fatalf("channels (unreadable pipeline) = %v, want the pipeline key OMITTED, not present (even as null)", out)
+	}
+}
+
 // TestAPIChannelsRefusalMatrix: an unknown account, and an account you belong
 // to but an app it hasn't claimed, are the SAME 404 — byte-identical to
 // http.NotFound's own output, so a token holder learns nothing by probing.

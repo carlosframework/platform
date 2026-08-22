@@ -2144,10 +2144,11 @@ func runChannels(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		chans, err := sess.channels(context.Background(), acct, app2)
+		chansRes, err := sess.channels(context.Background(), acct, app2)
 		if err != nil {
 			log.Fatal(err)
 		}
+		chans := chansRes.Channels
 		// A separate read rather than a new field on the channels response:
 		// the channels endpoint is what the box-facing world already parses,
 		// and a display join belongs on the display side. A tag read that

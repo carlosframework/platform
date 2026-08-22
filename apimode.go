@@ -320,6 +320,24 @@ type apiChannel struct {
 	Err        string
 }
 
+// apiChannelsResult is what `channels` returns: the channel rows plus the
+// app's declared pipeline (release pipelines v2, Task 11), folded down to
+// the two facts a deploy-side caller actually needs — where a release
+// enters and the full order — rather than re-exposing release.Pipeline's
+// whole shape over the wire a second time.
+//
+// PipelineEntry == "" means "no pipeline" — a legacy app on the implicit
+// edge/beta/stable ladder, OR a console the pipeline read failed against
+// (handleAPIChannels degrades a read failure to omitting the key rather
+// than failing the listing; this client-side type does not need to tell
+// the two apart, since either way there is no entry channel to fall back
+// to and the caller's existing no-pipeline behaviour is exactly right).
+type apiChannelsResult struct {
+	Channels         []apiChannel
+	PipelineEntry    string
+	PipelineChannels []string
+}
+
 // apiPromoteResult and apiShipResult carry the one fact Task 5 needs to
 // print a parity message: whether the console did nothing because the
 // request already matched what's live (a promote of a version already on
@@ -1044,14 +1062,15 @@ func decodeRetention(status int, body []byte, err error) (apiRetentionResult, er
 	return res, nil
 }
 
-// channels reads one app's channel ladder through the console.
-func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
+// channels reads one app's channel ladder — and its pipeline envelope, when
+// the console carries one — through the console.
+func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiChannelsResult, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))
 	if err != nil {
-		return nil, err
+		return apiChannelsResult{}, err
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return apiChannelsResult{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Channels []struct {
@@ -1061,16 +1080,30 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]api
 			Rung       string `json:"rung"`
 			Error      string `json:"error"`
 		} `json:"channels"`
+		// Pipeline is nil for both "no pipeline key at all" (an older
+		// console) and an explicit JSON null (a confirmed-legacy app) —
+		// this client has no need to tell those two apart; see
+		// apiChannelsResult's doc comment. Its shape is the REDUCED view
+		// handleAPIChannels sends (apicli.go), not the full release.Pipeline
+		// object `carlos pipeline` reads.
+		Pipeline *struct {
+			Entry    string   `json:"entry"`
+			Channels []string `json:"channels"`
+		} `json:"pipeline"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("channels: unreadable response: %w", err)
+		return apiChannelsResult{}, fmt.Errorf("channels: unreadable response: %w", err)
 	}
-	out := make([]apiChannel, len(res.Channels))
+	out := apiChannelsResult{Channels: make([]apiChannel, len(res.Channels))}
 	for i, ch := range res.Channels {
-		out[i] = apiChannel{
+		out.Channels[i] = apiChannel{
 			Channel: ch.Channel, Version: ch.Version,
 			PromotedAt: ch.PromotedAt, Rung: ch.Rung, Err: ch.Error,
 		}
+	}
+	if res.Pipeline != nil {
+		out.PipelineEntry = res.Pipeline.Entry
+		out.PipelineChannels = res.Pipeline.Channels
 	}
 	return out, nil
 }
