@@ -142,7 +142,7 @@ var gates = map[string]string{
 // section exists to stop being invisible.
 func assembleLadder(channels []ChannelView, routes []RouteView, pipeline *release.Pipeline, now time.Time) []LadderRung {
 	if pipeline != nil {
-		return assemblePipelineLadder(pipeline, channels, routes, now)
+		return assemblePipelineLadder(pipeline, channels, routes)
 	}
 	prod := prodWiredCanaryHosts(routes)
 	expiredFor := canaryExpiry(channels, now)
@@ -237,7 +237,7 @@ func stepUp(from, to string, chans []LadderChannel) *LadderStep {
 // AppView.OneChannelPipeline() and skip the ladder card, the promote form
 // and the channel table outright — this function simply never hands them
 // anything to draw in that case.
-func assemblePipelineLadder(p *release.Pipeline, channels []ChannelView, routes []RouteView, now time.Time) []LadderRung {
+func assemblePipelineLadder(p *release.Pipeline, channels []ChannelView, routes []RouteView) []LadderRung {
 	if len(p.Channels) < 2 {
 		return nil
 	}
@@ -257,26 +257,21 @@ func assemblePipelineLadder(p *release.Pipeline, channels []ChannelView, routes 
 	for i, c := range p.Channels {
 		var chans []LadderChannel
 		if cv, ok := byChannel[c.Name]; ok {
-			lc := LadderChannel{
+			// BakedUntil is copied verbatim from cv, exactly as the legacy
+			// branch above does — it is NOT recomputed here. The caller
+			// (applyPipelineView, server.go) is the one place a pipelined
+			// app's Channels get their BakedUntil corrected to THIS
+			// channel's own window (holdWindow) in place of the legacy
+			// per-app table, precisely so this card and the Channels table
+			// reading the same Channels slice can never disagree (Task 9
+			// review) — recomputing it again here would be a second
+			// implementation of the same answer, free to drift from the
+			// first.
+			chans = []LadderChannel{{
 				Channel: cv.Name, Version: cv.Version, PromotedAt: cv.PromotedAt,
 				Actor: cv.Actor, Hotfix: cv.Hotfix, Err: cv.Err,
-				FastTrack: cv.FastTrack, Routes: byRoute[c.Name],
-			}
-			// The window is THIS channel's own (holdWindow, apipipeline.go) —
-			// never the legacy per-app BakedUntil the shared ChannelView
-			// slice may already carry, which was computed from the legacy
-			// production flag and the frozen HoldFor table (view.go's
-			// assembleChannels) and means nothing for a name the legacy
-			// table has never heard of (spec §3: a pipelined app's bake
-			// policy comes solely from its own pipeline).
-			if cv.Err == "" && !cv.FastTrack {
-				if d := holdWindow(p, c.Name); d > 0 {
-					if until := cv.PromotedAt.Add(d); now.Before(until) {
-						lc.BakedUntil = until
-					}
-				}
-			}
-			chans = []LadderChannel{lc}
+				FastTrack: cv.FastTrack, BakedUntil: cv.BakedUntil, Routes: byRoute[c.Name],
+			}}
 		} else if rts := byRoute[c.Name]; len(rts) > 0 {
 			chans = []LadderChannel{{Channel: c.Name, Routes: rts,
 				Err: "nothing has been published here yet — these addresses are waiting for a version"}}
@@ -300,8 +295,12 @@ func gateSentence(rules release.ChannelRules) string {
 	if rules.Passkey {
 		parts = append(parts, "Needs a passkey.")
 	}
-	if rules.PromoteApprovals > 0 {
-		parts = append(parts, fmt.Sprintf("Needs %d members to confirm.", rules.PromoteApprovals))
+	if n := rules.PromoteApprovals; n > 0 {
+		member := "members"
+		if n == 1 {
+			member = "member"
+		}
+		parts = append(parts, fmt.Sprintf("Needs %d %s to confirm.", n, member))
 	}
 	if len(parts) == 0 {
 		return "Anyone on the team promotes here."

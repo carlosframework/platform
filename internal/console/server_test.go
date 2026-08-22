@@ -983,16 +983,31 @@ func TestLegacyStableRollbackGatedByOwnerAndStepUp(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	// A member: the byte-identical 404, same as a promotion onto stable.
+	// A member: the byte-identical 404, same as a promotion onto stable —
+	// and never the confirm card first (IMPORTANT 1, Task 9 review): the
+	// owner gate must fire BEFORE confirmRollback, not after a card that
+	// already conceded the action would otherwise proceed.
 	fx.setUser("sam@keymail.dev")
 	cm := newBrowser(t)
 	signUp(t, fx, cm, "code-sam-rollback-stable")
+	csrfSam := sessionToken(t, fx, cm)
+	if status, _, body := postForm(t, cm, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrfSam}, "channel": {"stable"}}); status != http.StatusNotFound {
+		t.Fatalf("member stable rollback (unconfirmed) = %d, want 404", status)
+	} else if body != "404 page not found\n" {
+		t.Fatalf("member stable rollback body = %q, want the stdlib http.NotFound output — not a confirm card", body)
+	}
 	if status, _, _ := postForm(t, cm, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {sessionToken(t, fx, cm)}, "channel": {"stable"}, "confirmed": {"1"}}); status != http.StatusNotFound {
-		t.Fatalf("member stable rollback = %d, want 404", status)
+		url.Values{"csrf": {csrfSam}, "channel": {"stable"}, "confirmed": {"1"}}); status != http.StatusNotFound {
+		t.Fatalf("member stable rollback (confirmed) = %d, want 404", status)
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
 		t.Fatalf("stable moved to %s on a refused member rollback", p.Version)
+	}
+	// The button itself is hidden from a member on the releases page — not
+	// merely refused on click.
+	if _, _, mbody := get(t, cm, fx.u("/apps/kass/releases")); strings.Contains(mbody, `name="channel" value="stable"`) {
+		t.Fatalf("member sees a Roll back control for stable, want it hidden:\n%s", mbody)
 	}
 
 	// The owner: a plain POST with no step-up does not move the pointer — it

@@ -6,7 +6,7 @@ withdraw it. A change nobody acts on expires on its own after 7 days.</p>
 <ul class="feed">
   {{range .Pending}}
   <li>
-    <p>{{.Summary}} <span class="small">— {{.Confirmed}}/{{.Needed}} confirmed</span></p>
+    <p><span class="chip chip-env">{{.Kind}}</span> {{.Summary}} <span class="small">— {{.Confirmed}}/{{.Needed}} confirmed</span></p>
     <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/confirm" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <button type="submit" class="btn-sm">Confirm</button>

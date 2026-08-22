@@ -67,6 +67,12 @@
   </a>
 </section>
 {{end}}
+{{/* The legacy safety-delay flag: legacy-path-only, exactly as ladder.html
+     skips this same block in pipeline mode. A pipelined app's bake story is
+     its own per-channel windows (spec §3) — this global on/off line would
+     dangle or actively mislead once ladder.html stopped offering the
+     control it points at. */}}
+{{if not .Detail.Pipeline}}
 {{with .Detail.Production}}
 {{if .Err}}
 <p class="small error">Safety delay: this app's setting can't be read right now, so the delay stays on. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a> tab.</p>
@@ -76,6 +82,7 @@
 <p class="small">Safety delay: <strong>turning off</strong> — in effect until ~{{fmtTime .EffectiveAt}}.</p>
 {{else}}
 <p class="small">Safety delay: off — new versions go live as soon as they're promoted.{{if .Nudge}} {{icon "triangle-alert"}} This app looks like it's serving real users — consider turning it on, on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a>.{{end}}</p>
+{{end}}
 {{end}}
 {{end}}
 {{template "pending" .}}

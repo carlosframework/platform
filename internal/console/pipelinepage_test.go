@@ -10,11 +10,14 @@ package console
 // pending-changes card shows real quorum progress with working controls.
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func TestOneChannelAppHidesChannelVocabulary(t *testing.T) {
@@ -63,6 +66,144 @@ func assertNoChannelVocabulary(t *testing.T, body string) {
 	for _, forbidden := range []string{"Promote", "edge", "ladder"} {
 		if strings.Contains(main, forbidden) {
 			t.Errorf("one-channel app page contains %q, want the vocabulary hidden entirely:\n%s", forbidden, main)
+		}
+	}
+}
+
+// TestOneChannelAppOverviewHidesFlowDiagram pins the CRITICAL finding from
+// the Task 9 review: the OVERVIEW page (/a/{sqid}/apps/{app}, what spec §5
+// calls "the app page") draws its own release-flow diagram
+// (app_overview.html's {{template "flow" .}}, flow.go), completely
+// independent of the Releases tab's ladder card — and flow.go hardcoded the
+// legacy edge/beta/live path unconditionally. A one-channel pipeline must
+// hide it exactly as it hides the ladder card, and with real content on the
+// entry channel (a fresh, truly empty app never shows the diagram at all,
+// legacy or not — Show only goes true once something is actually held or
+// addressed — so this only proves the fix with something to leak).
+func TestOneChannelAppOverviewHidesFlowDiagram(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-hide-flow")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "soloflow"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	shipVersion(t, fx, "soloflow", "v1")
+	seedChannel(t, fx, "soloflow", "edge", "v1")
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/soloflow"))
+	if status != http.StatusOK {
+		t.Fatalf("app overview page = %d", status)
+	}
+	assertNoChannelVocabulary(t, body)
+	if strings.Contains(body, "Promoting is what moves it") {
+		t.Errorf("one-channel app overview page still draws the flow diagram:\n%s", body)
+	}
+}
+
+// TestMultiChannelFlowDrawsPipelineChannels pins the other half of the same
+// CRITICAL finding: a MULTI-channel pipelined app's flow diagram must draw
+// the app's OWN declared channels, in order — not the frozen edge/beta/live
+// path, which a pipeline named edge/production simply does not have.
+func TestMultiChannelFlowDrawsPipelineChannels(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-flow-multi")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "multiflow"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	if status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/multiflow/pipeline",
+		map[string]any{"channels": []map[string]any{
+			{"name": "edge"},
+			{"name": "production", "bake": "24h"},
+		}}, token); status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+	shipVersion(t, fx, "multiflow", "v1")
+	seedChannel(t, fx, "multiflow", "edge", "v1")
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/multiflow"))
+	edgeLabel, prodLabel := `<p class="flow-label">edge</p>`, `<p class="flow-label">production</p>`
+	if !strings.Contains(body, edgeLabel) {
+		t.Fatalf("flow diagram does not draw the entry channel:\n%s", body)
+	}
+	if !strings.Contains(body, prodLabel) {
+		t.Fatalf("flow diagram does not draw the app's own second channel:\n%s", body)
+	}
+	if strings.Contains(body, `<p class="flow-label">beta</p>`) || strings.Contains(body, `<p class="flow-label">live</p>`) {
+		t.Fatalf("flow diagram still draws the legacy edge/beta/live path for a pipelined app:\n%s", body)
+	}
+	if i, j := strings.Index(body, edgeLabel), strings.Index(body, prodLabel); i < 0 || j < 0 || i > j {
+		t.Fatalf("channels are not drawn in pipeline order (edge before production):\n%s", body)
+	}
+}
+
+// TestChannelsTableAndPipelineCardAgreeOnBakeWindow pins IMPORTANT 2 from
+// the Task 9 review: the Channels table and the pipeline card read the SAME
+// AppView.Channels slice, and used to disagree about how long an
+// app-defined channel bakes for — the table read the legacy 72h fallback
+// (release.HoldFor(DefaultHolds, "production") — an unrecognized name gets
+// the longest standard window, fail closed), the card read the pipeline's
+// own declared window via holdWindow. A 1h bake makes the two answers
+// impossible to confuse in their rendered form: the correct one is
+// minutes-scale ("~59m", no "d"), the legacy-table bug would show a
+// multi-day figure ("~2d23h...").
+func TestChannelsTableAndPipelineCardAgreeOnBakeWindow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-bake-agree")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "bakeapp"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	if status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/bakeapp/pipeline",
+		map[string]any{"channels": []map[string]any{
+			{"name": "edge"},
+			{"name": "production", "bake": "1h"},
+		}}, token); status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+	shipVersion(t, fx, "bakeapp", "v1")
+	seedChannel(t, fx, "bakeapp", "edge", "v1")
+	seedChannel(t, fx, "bakeapp", "production", "v1")
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/bakeapp/releases"))
+
+	// The Channels table's own "Goes live" cell for production.
+	_, after, ok := strings.Cut(body, "<td>production</td>")
+	if !ok {
+		t.Fatalf("no Channels-table row for production:\n%s", body)
+	}
+	rowEnd := strings.Index(after, "</tr>")
+	if rowEnd < 0 {
+		t.Fatalf("malformed Channels table row:\n%s", after)
+	}
+	row := after[:rowEnd]
+	i := strings.Index(row, "in ~")
+	if i < 0 {
+		t.Fatalf("Channels table shows no live bake countdown for production:\n%s", row)
+	}
+	cell := row[i:]
+	if k := strings.Index(cell, "<"); k >= 0 {
+		cell = cell[:k]
+	}
+	if strings.Contains(cell, "d") {
+		t.Errorf("Channels table shows a multi-day bake window for a 1h pipeline channel — it read the legacy 72h table, not the pipeline's own window: %q", cell)
+	}
+
+	// The pipeline card's own rung for production tells the same story.
+	prodBlock := rungBlock(t, body, "production")
+	if !strings.Contains(prodBlock, "goes live ~") {
+		t.Fatalf("pipeline card shows no live bake countdown for production:\n%s", prodBlock)
+	}
+	if i := strings.Index(prodBlock, "goes live ~"); i >= 0 {
+		line := prodBlock[i:]
+		if j := strings.Index(line, "<"); j >= 0 {
+			line = line[:j]
+		}
+		if strings.Contains(line, "d") {
+			t.Errorf("pipeline card shows a multi-day bake window for a 1h pipeline channel:\n%s", line)
 		}
 	}
 }
@@ -208,4 +349,98 @@ func pendingIDFromBody(t *testing.T, body string) string {
 		t.Fatalf("malformed pending action url in body:\n%s", body)
 	}
 	return rest[:j]
+}
+
+// TestPipelineSettingsSavePOST is IMPORTANT 5 from the Task 9 review: the
+// settings page's own write door had no test. Three properties, in the
+// order they'd hurt if lost:
+//   - requireFreshAuth is enforced even for an ordinary, unguarded edit —
+//     a plain POST with no step-up redirects into Keymail rather than
+//     landing anything (postGated walks the round trip that DOES land it).
+//   - An unguarded save writes the pipeline directly once stepped up.
+//   - A GUARDED edit (touching a channel the STORED pipeline already
+//     protects with change_approvals) becomes a pending change instead of
+//     landing — the same propose flow the API PUT takes, reused rather
+//     than duplicated (pipelinepage.go's own doc comment).
+func TestPipelineSettingsSavePOST(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-settings-post")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "settle"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	saveForm := url.Values{
+		"csrf": {csrf}, "action": {"save"},
+		"ch.0.name": {"edge"},
+		"ch.1.name": {"production"}, "ch.1.bake": {"24h"},
+	}
+
+	// Un-stepped-up: the request is redirected into Keymail, and nothing
+	// changes yet — the fixture's default pipeline (one channel, "edge")
+	// is still exactly what it was.
+	status, loc, _ := postForm(t, c, fx.u("/apps/settle/pipeline"), saveForm)
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up pipeline save = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if pipe, err := release.GetPipeline(context.Background(), fx.rel, fx.pub, release.OpsAccount, "settle"); err != nil {
+		t.Fatal(err)
+	} else if pipe == nil || len(pipe.Channels) != 1 {
+		t.Fatalf("pipeline changed before step-up completed: %+v", pipe)
+	}
+
+	// Completing the step-up carries the unguarded edit straight through.
+	if status, _, body := completeStepUp(t, fx, c, loc); status != http.StatusSeeOther {
+		t.Fatalf("resumed pipeline save = %d:\n%s", status, body)
+	}
+	pipe, err := release.GetPipeline(context.Background(), fx.rel, fx.pub, release.OpsAccount, "settle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pipe == nil || len(pipe.Channels) != 2 || pipe.Channels[1].Name != "production" || pipe.Channels[1].Bake != "24h" {
+		t.Fatalf("pipeline = %+v, want edge+production(24h)", pipe)
+	}
+
+	// Guard production with change_approvals: 2 — via the API PUT, standing
+	// in for a previous, separately-confirmed console edit — so the NEXT
+	// edit that touches it must propose rather than land. 2, not 1: a
+	// quorum of 1 is met by the proposer's own step-up alone (spec §4 — it
+	// degenerates to a passkey rule and executes in the same request), which
+	// would prove nothing about the propose PATH specifically; a second
+	// member (sam) makes 2 a real quorum this account can still reach.
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/settle/pipeline",
+		map[string]any{"channels": []map[string]any{
+			{"name": "edge"},
+			{"name": "production", "bake": "24h", "rules": map[string]any{"change_approvals": 2}},
+		}}, token); status != http.StatusOK {
+		t.Fatalf("pipeline put (add change_approvals) = %d %v", status, out)
+	}
+
+	guardedForm := url.Values{
+		"csrf": {csrf}, "action": {"save"},
+		"ch.0.name": {"edge"},
+		"ch.1.name": {"production"}, "ch.1.bake": {"48h"}, "ch.1.change_approvals": {"2"},
+	}
+	status, _, body := postGated(t, fx, c, fx.u("/apps/settle/pipeline"), guardedForm)
+	if status != http.StatusSeeOther {
+		t.Fatalf("guarded save = %d:\n%s", status, body)
+	}
+	// Nothing landed — the STORED pipeline still says 24h.
+	if pipe, err := release.GetPipeline(context.Background(), fx.rel, fx.pub, release.OpsAccount, "settle"); err != nil {
+		t.Fatal(err)
+	} else if pipe == nil || pipe.Channels[1].Bake != "24h" {
+		t.Fatalf("pipeline = %+v, want the guarded edit to have PROPOSED, not landed", pipe)
+	}
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "settle", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Kind != kindPolicy {
+		t.Fatalf("pending changes = %+v, want exactly one policy proposal", pending)
+	}
 }

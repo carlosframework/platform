@@ -116,7 +116,7 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .BakedUntil.IsZero}}live now{{else}}in {{until .BakedUntil}}{{end}}{{if .FastTrack}} · delay skipped{{end}}</td>
     {{end}}
-    <td>{{if and $.CanPromote .HasHistory (not .Err)}}
+    <td>{{if and $.CanPromote .HasHistory (not .Err) (or $.Detail.Pipeline $.IsOwner (ne .Name "stable"))}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="channel" value="{{.Name}}">

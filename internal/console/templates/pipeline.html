@@ -26,6 +26,10 @@ from scratch with the row below. Nothing is written until you press Save.</p>
 
 <form method="post" action="{{.Base}}/apps/{{.AppName}}/pipeline">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
+  {{/* First submit button in tree order, so pressing Enter in a row's text
+       field submits Save — implicit form submission uses the first submit
+       button, and without this a row's own "Remove" button would be it. */}}
+  <button type="submit" name="action" value="save" class="visually-hidden" tabindex="-1" aria-hidden="true"></button>
   <div class="tablewrap">
   <table>
     <tr><th>Channel</th><th>Bake</th><th>Passkey</th><th>Promote approvals</th><th>Change approvals</th><th></th></tr>

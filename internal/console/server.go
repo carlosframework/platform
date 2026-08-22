@@ -2096,7 +2096,50 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	s.applyPipelineView(r.Context(), p.Detail, acct)
 	return p, acct, true
+}
+
+// applyPipelineView is the one place a single app's view becomes
+// pipeline-aware (release pipelines v2 §2, §5) — deliberately not inside
+// Assemble (AppView.Pipeline's own doc comment: the account home page calls
+// Assemble for a whole app list and never reads Ladder or Pipeline, so a
+// pipeline GET per app there would be a bucket read nobody looks at; appPage
+// is the one place every app-scoped handler funnels through).
+//
+// It corrects each ChannelView's BakedUntil from the pipeline's OWN window
+// (holdWindow) in place of the legacy per-app table Assemble already
+// computed — the fix for the Task 9 review's disagreement between the
+// Channels table and the pipeline card, both of which read Channels — and
+// then rebuilds Ladder from those corrected channels, so the two can never
+// disagree again by construction. Best-effort and view-only, like every
+// other read in this family: an unreadable pipeline degrades the render to
+// the legacy ladder rather than failing the page.
+func (s *Server) applyPipelineView(ctx context.Context, view *AppView, acct *Account) {
+	ctx, cancel := context.WithTimeout(ctx, pipelineStoreTimeout)
+	defer cancel()
+	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, view.App)
+	if err != nil {
+		log.Printf("console: app page %s/%s: read pipeline: %v", acct.Sqid, view.App, err)
+		return
+	}
+	if pipe == nil {
+		return
+	}
+	view.Pipeline = pipe
+	now := time.Now()
+	for i := range view.Channels {
+		view.Channels[i].BakedUntil = time.Time{}
+		if view.Channels[i].Err != "" || view.Channels[i].FastTrack {
+			continue
+		}
+		if d := holdWindow(pipe, view.Channels[i].Name); d > 0 {
+			if until := view.Channels[i].PromotedAt.Add(d); now.Before(until) {
+				view.Channels[i].BakedUntil = until
+			}
+		}
+	}
+	view.Ladder = assembleLadder(view.Channels, view.Routes, pipe, now)
 }
 
 // appResourceMetrics sweeps the app's own instances only. The allowlist is
@@ -2882,6 +2925,26 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	// Which gate this rollback meets is the pipeline's answer, so it is read
+	// before the confirm card — the same reasoning, and the same order, as
+	// handlePromote.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
+	// The stable rung's owner gate fires BEFORE the confirm card (Task 9
+	// review, IMPORTANT 1 — mirroring handlePromote's own comment on this
+	// exact point): a non-owner member probing a legacy stable rollback must
+	// meet the byte-identical 404, never a card that concedes the action
+	// would otherwise proceed. Legacy path only — a PIPELINED app's channel
+	// named "stable" is governed by its own declared rules below, not this
+	// rung table (pre-existing gap fix, Task 8/9 review).
+	if rung, _ := release.Rung(channel); pipe == nil && rung == release.RungStable && role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
 	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
 	if err != nil {
 		back("err", "Could not read channel "+channel+".")
@@ -2910,12 +2973,6 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	// channel's rules exist to govern. requireFreshAuth stays LAST, after the
 	// confirm card and the pin — and a channel with no rules, or an app with
 	// no pipeline, behaves exactly as it did.
-	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
-	if perr != nil {
-		log.Printf("console: rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
-		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
-		return
-	}
 	if rules := channelRules(pipe, channel); rules.Passkey || rules.PromoteApprovals >= 1 {
 		if !s.requireFreshAuth(w, r, addr, raw) {
 			return
@@ -2940,13 +2997,14 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		// owner+passkey for a PROMOTION onto it and the API door 403s a
 		// rollback of it outright — a rollback lands the same pointer write
 		// in front of the same users. Mirror promoteGate's legacy-path shape
-		// exactly: byte-identical 404 for a non-owner, requireFreshAuth last.
-		// Every other legacy rung is unchanged — membership alone, as before.
+		// exactly: byte-identical 404 for a non-owner (already refused
+		// above, before the confirm card), requireFreshAuth last here — the
+		// re-check below is deliberate duplication of the owner condition
+		// (handlePromote's own comment: the confirm step must sit strictly
+		// between owner 404 and requireFreshAuth without weakening either),
+		// not a second gate. Every other legacy rung is unchanged —
+		// membership alone, as before.
 		if rung, _ := release.Rung(channel); rung == release.RungStable {
-			if role != RoleOwner {
-				http.NotFound(w, r)
-				return
-			}
 			if !s.requireFreshAuth(w, r, addr, raw) {
 				return
 			}

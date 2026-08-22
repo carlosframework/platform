@@ -53,6 +53,17 @@ type AppView struct {
 	// degrades to the legacy ladder rather than failing outright; a WRITE
 	// door such as handlePromote reads its own copy and refuses on error
 	// instead, which is the place that distinction is load-bearing).
+	//
+	// Deliberately NOT populated by Assemble (view.go's own tagByRelease
+	// precedent: VersionView.Tag is never read there either — every caller
+	// that wants it joins separately). Assemble builds a whole account's app
+	// list for the account home page, which never renders Ladder or
+	// Pipeline at all; a pipeline read per app there would be a bucket GET
+	// nobody looks at. appPage (server.go) is the one place every APP page
+	// funnels through, so it is the one place that reads this, and rebuilds
+	// Ladder — and corrects each ChannelView's BakedUntil, which the legacy
+	// per-app table below computes and which means nothing for a pipelined
+	// channel's own window (Task 9 review) — once it has one.
 	Pipeline *release.Pipeline
 }
 
@@ -460,16 +471,6 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		}
 		seen[app] = true
 		channels := assembleChannels(ctx, s, pub, acct, app, now)
-		// Best-effort, view-only (see AppView.Pipeline's doc comment): an
-		// unreadable pipeline degrades this render to the legacy ladder
-		// rather than failing the whole page, matching every other
-		// best-effort read in this loop (ensureAccountManifest's sibling
-		// posture, assembleProduction's own Err-carrying fallback).
-		pipe, perr := release.GetPipeline(ctx, s, pub, acct, app)
-		if perr != nil {
-			log.Printf("console: assemble %s/%s: read pipeline: %v", acct, app, perr)
-			pipe = nil
-		}
 		mm := mismatchedByApp[app]
 		mismatch := ""
 		if len(mm) > 0 {
@@ -489,17 +490,21 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			}
 		}
 		out = append(out, AppView{
-			App:           app,
-			Routes:        byApp[app], // List orders by host already
-			Domains:       domainsByApp[app],
-			Channels:      channels,
-			Canaries:      assembleCanaries(channels, byApp[app]),
-			Ladder:        assembleLadder(channels, byApp[app], pipe, now),
+			App:      app,
+			Routes:   byApp[app], // List orders by host already
+			Domains:  domainsByApp[app],
+			Channels: channels,
+			Canaries: assembleCanaries(channels, byApp[app]),
+			// nil pipeline here, always: this Ladder is the legacy shape.
+			// Pipeline itself is deliberately NOT read here — see
+			// AppView.Pipeline's doc comment — so appPage (server.go) is
+			// where a single app's view gets pipeline-aware, and rebuilds
+			// Ladder from the corrected Channels once it has one.
+			Ladder:        assembleLadder(channels, byApp[app], nil, now),
 			Production:    pv,
 			RouteAccount:  mismatch,
 			Mismatched:    mm,
 			AllMismatched: len(mm) > 0 && len(mm) == routableByApp[app],
-			Pipeline:      pipe,
 		})
 	}
 	return out, nil
