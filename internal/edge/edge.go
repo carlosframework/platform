@@ -168,6 +168,17 @@ type Edge struct {
 	// every single-box deployment's behaviour to date: mint as always.
 	// Serving is never gated by it.
 	issuer IssuerGate
+	// box is this box's own label — the SAME derivation its edges file is
+	// published under (internal/host's metricsBoxLabel), handed down through
+	// WithBoxLabel for the reason the issuer gate is: that package imports
+	// this one and never the reverse. It is what the home map excludes its own
+	// hosts by; "" (bare `carlos edge`) leaves the map offering nothing.
+	box string
+	// homes, when non-nil, is the mirror of control/edges/ plus the mesh keys
+	// (homemap.go): who homes a host this box does not serve, and what proves
+	// an inbound hop. Atomic because it is armed in RunWithActivatorReady after
+	// construction, and read on the request path while that is happening.
+	homes atomic.Pointer[homeMap]
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -180,6 +191,14 @@ type RunOption func(*Edge)
 // the housekeeper's, in the agent role. Without it the edge issues exactly
 // as it always has. See IssuerGate (certsync.go).
 func WithIssuerGate(g IssuerGate) RunOption { return func(e *Edge) { e.issuer = g } }
+
+// WithBoxLabel hands the edge this box's own label, the one its edges file is
+// published under (internal/host's metricsBoxLabel — the same call the edges
+// publisher makes, so the two can never disagree about which file is ours).
+// Without it the home map excludes nothing and therefore offers nothing: an
+// edge that cannot recognise its own hosts must not hand out dial targets.
+// See homemap.go.
+func WithBoxLabel(label string) RunOption { return func(e *Edge) { e.box = label } }
 
 // upstream is one served host: the handler for its backend, plus — when the
 // activator manages it — the route itself, so a request can trigger the wake.
@@ -782,8 +801,29 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.tunnels.ServeHTTP(w, r)
 		return
 	}
+	// Backhaul hop acceptance (homemap.go). Deliberately placed HERE — after
+	// the reserved tunnel hostname's branch above, which stays byte-for-byte
+	// what it was (that hostname is not a registry route, so it can never
+	// appear in any box's edges file and can never be a hop's target), and
+	// before the route lookup, so that a verified hop naming a host we do not
+	// serve is answered by the stale-map refusal rather than the ordinary
+	// unknown-host answer.
+	//
+	// On a request carrying no X-Carlos-Hop this is one Header.Get and
+	// nothing else.
+	r, hopped := e.acceptHop(r, host)
+
 	up, ok := e.lookupUpstream(host)
 	if !ok {
+		if hopped {
+			// A PROVEN hop from a sibling edge, for a host that has moved (or
+			// never lived) here: its map is stale. 503 + Retry-After: 2, and
+			// this return is the structural half of "one hop, ever" — the
+			// backhaul dial Task 4 adds lives further down this same branch,
+			// so an accepted hop physically cannot reach it.
+			staleHopRefusal(w)
+			return
+		}
 		e.unknownHost(w, r)
 		return
 	}
@@ -1364,7 +1404,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 	dialer := &net.Dialer{}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "carlos" // placeholder; the unix dialer ignores it
 			pr.Out.Host = pr.In.Host   // backend sees the real hostname
@@ -1389,7 +1429,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 func tcpProxy(addr string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
 			pr.Out.Host = pr.In.Host // backend sees the real hostname
@@ -1476,7 +1516,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 	dialer := &net.Dialer{Timeout: multiDialTimeout}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = multiDialHost // placeholder; the dialer below ignores it
 			pr.Out.Host = pr.In.Host        // backend sees the real hostname
@@ -1561,7 +1601,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
@@ -1615,7 +1655,7 @@ func fleetChannelFor(fleet, boxLabel string, hub *TunnelHub) string {
 func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
+			setForwarded(pr)
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
@@ -1816,6 +1856,21 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			log.Printf("edge: first cert mirror refresh failed: %v — serving from this box's own cache until a later poll lands", err)
 		}
 		cancel()
+	}
+
+	// The home map and the mesh keys (homemap.go), armed beside the cert
+	// mirror and on the same terms: nil when there is no deployment store to
+	// mirror from, one synchronous refresh before anything listens so the
+	// first request does not meet an empty map, then the 30s loop. Stored
+	// before either listener binds, so ServeHTTP never sees a half-armed edge.
+	if hm := e.newHomeMap(); hm != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), homeMapBootTimeout)
+		if err := hm.Refresh(ctx); err != nil {
+			log.Printf("edge: first home map refresh failed: %v — hosts homed on another box are unreachable from here until a later poll lands", err)
+		}
+		cancel()
+		e.homes.Store(hm)
+		go hm.run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
 
 	m := &autocert.Manager{

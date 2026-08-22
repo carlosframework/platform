@@ -1,0 +1,564 @@
+package edge
+
+// The home map, and the RECEIVING half of edge-to-edge backhaul (spec
+// docs/superpowers/specs/2026-08-20-multi-region-ingress-design.md, Part 3,
+// Task 3).
+//
+// Two things live here because they are read on the same poll and used in the
+// same breath:
+//
+//   - homeMap mirrors control/edges/ — the per-box files internal/host's
+//     edgesFilePass publishes (its edgesFile shape, parsed here as
+//     edgesFileView) — and folds them into one deployment-wide host→home
+//     answer, Home(host). It is the same 30s list-then-get, carry-forward,
+//     last-good mirror certsync.go's certMirror is; that shape survived heavy
+//     review and is copied rather than reinvented. It NEVER writes: the
+//     writer map gives control/edges/<box>.json to that box's own loop, and
+//     nothing in this package bumps control/serial.
+//
+//   - the mesh keys ride the SAME refresh (loadMeshKeys, mesh.go), so a
+//     request path never reads the store: who homes a host and what key
+//     proves a hop are answered from one poll's view of the bucket rather
+//     than two.
+//
+// acceptHop is where a hop lands on the request path. The trust reasoning it
+// rests on — why the MAC binds the concrete host, why ±hopSkew is the replay
+// bound, and why dual-accept rotation means the request path must call
+// verifyHopEitherKey and never the single-key verifyHop — is written out in
+// mesh.go's file header; read that, this code does not re-derive it. Two
+// consequences of it are worth naming HERE because they are this file's
+// decisions rather than mesh.go's:
+//
+//   - The replay envelope is deliberately loose and that is affordable. A
+//     captured X-Carlos-Hop-Auth is good for at most 2×hopSkew against ONE
+//     host, and what it buys a replayer is a request to a route the edge
+//     already serves to the whole internet — no new reachability, no
+//     privilege. What it must NOT buy is the ability to state who the client
+//     was, which is why verification gates exactly one thing: whether the
+//     inbound X-Forwarded-For is believed.
+//
+//   - XFF is trusted as an APPENDED element, never as a replacement. On a
+//     verified hop the inbound chain is carried onto the outbound request and
+//     the sending edge's own address is appended to it (setForwarded, below),
+//     so the app sees "<client>, <sending edge>" — the same shape a
+//     single-region app already sees, with one more hop in it. On anything
+//     else the chain is discarded outright: an unverified sender is an
+//     ordinary client, and an ordinary client has never been allowed to state
+//     its own address here.
+//
+// One hop, ever, is STRUCTURAL and not a policy check: a verified hop that
+// names a host this box does not serve leaves through staleHopRefusal (503 +
+// Retry-After: 2) from inside the lookupUpstream-miss branch, BEFORE the point
+// where Task 4 adds the backhaul dial. There is no path from an accepted hop
+// to Home() at all, so a re-forward cannot be introduced by adding a branch —
+// only by deleting one.
+//
+// Single-box inertness: with one platform box the only edges file is this
+// box's own, own-box exclusion drops it, and Home() therefore never offers a
+// target. Nothing signs hops either (Task 4 is the only signer, and it needs a
+// target), so acceptHop's verified branch is unreachable on a single-box
+// deployment — this task ships the receiving half, dormant.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// edgesPrefix is where every box publishes what it homes — one flat object
+// per box, control/edges/<box>.json (internal/host's edgesFileKey).
+const edgesPrefix = "control/edges/"
+
+// The hop's two headers, verbatim from the spec's Part 3. Task 2 left them
+// prose-only; this file is their first consumer, and Task 4's signer imports
+// these constants rather than spelling the strings a second time.
+const (
+	hopHeader     = "X-Carlos-Hop"
+	hopAuthHeader = "X-Carlos-Hop-Auth"
+)
+
+// edgeRoleHome is the only role v1 writes, and the only one that routes.
+// Unknown roles (the spec's read-local anticipation) are IGNORED rather than
+// refused: a newer box publishing a role this build has never heard of must
+// not take its whole file — or the poll — down with it.
+const edgeRoleHome = "home"
+
+// homeMapInterval / homeMapTimeout / homeMapBootTimeout mirror the cert
+// mirror's cadence and budgets exactly (certsync.go), for the same reasons: a
+// home move is a placement event that converge heals, the poll runs on its own
+// goroutine and blocks nothing, and the ONE boot refresh must delay the front
+// door by seconds rather than minutes. Vars so tests can shorten them.
+var (
+	homeMapInterval    = 30 * time.Second
+	homeMapTimeout     = 2 * time.Minute
+	homeMapBootTimeout = 20 * time.Second
+)
+
+// edgesFileView is the READER's half of internal/host's edgesFile wire shape
+// (edgesfile.go). Deliberately a separate declaration rather than a shared
+// type: internal/host imports this package and never the reverse, and the
+// fields this side needs are the stable three (box, eip, hosts) plus the
+// version. Additive growth on the writer's side lands here as fields this
+// decoder ignores, which is the point.
+type edgesFileView struct {
+	V     int                      `json:"v"`
+	Box   string                   `json:"box"`
+	EIP   string                   `json:"eip"`
+	Hosts map[string]edgesHostView `json:"hosts"`
+}
+
+// edgesHostView is the per-host object. An object rather than a bare string is
+// what makes the role field addable without a wire break — see edgeRoleHome.
+type edgesHostView struct {
+	Role string `json:"role"`
+}
+
+// homeEntry is one folded answer: where to dial, and which box that is.
+type homeEntry struct {
+	eip string
+	box string
+}
+
+// homeSnapshot is one poll's result, swapped in whole and immutable once
+// published, so a reader holds no lock past the pointer read.
+type homeSnapshot struct {
+	// files is the parsed per-box file, keyed by its BUCKET key. This is the
+	// carry-forward unit: an object that could not be read (or could not be
+	// parsed) this poll keeps its previous parse, per box, so one bad file
+	// never costs the deployment its whole map.
+	files map[string]edgesFileView
+	// hosts is the fold: host → home, own box already excluded.
+	hosts map[string]homeEntry
+}
+
+var emptyHomeSnapshot = &homeSnapshot{files: map[string]edgesFileView{}, hosts: map[string]homeEntry{}}
+
+type homeMap struct {
+	s release.Store
+	// self is THIS box's label — the same derivation the box's own edges file
+	// is published under (internal/host's metricsBoxLabel), handed down at
+	// edge construction through WithBoxLabel. "" means this process does not
+	// know which box it is, and Home then offers nothing at all: see its doc.
+	self string
+
+	// refreshMu serializes Refresh's whole body, for the reason certMirror's
+	// does — two overlapping polls could otherwise publish out of order, the
+	// slower one clobbering the fresher.
+	refreshMu sync.Mutex
+
+	mu   sync.RWMutex
+	snap *homeSnapshot
+	// partialPolls counts polls that could not read (or parse) every object,
+	// for the first-and-every-tenth log cadence.
+	partialPolls int
+
+	// The mirrored mesh keys, read on the same refresh. Replaced only on a
+	// SUCCESSFUL load: a bucket blip leaves the last good key verifying hops,
+	// exactly as a blip leaves the last good host map routing them.
+	keyMu      sync.RWMutex
+	keyCurrent []byte
+	keyNext    []byte
+}
+
+func newHomeMap(s release.Store, self string) *homeMap {
+	return &homeMap{s: s, self: self, snap: emptyHomeSnapshot}
+}
+
+// newHomeMap is the Edge's map, or nil when there is nothing to mirror FROM —
+// the same no-deployment-store case that leaves the cert mirror nil. A box
+// with no deployment bucket is not part of any mesh: it offers no backhaul
+// target AND verifies no inbound hop (no key to verify against), which is the
+// fail-closed answer either way.
+func (e *Edge) newHomeMap() *homeMap {
+	if e.staticStore == nil {
+		return nil
+	}
+	return newHomeMap(e.staticStore, e.box)
+}
+
+// Refresh rebuilds the host fold and re-reads the mesh keys. The two halves
+// fail INDEPENDENTLY — a bucket that answered the edges list but not the key
+// object should still land the fold — so both run and their errors join.
+// Whatever fails leaves its own last-good in place; the caller logs.
+func (m *homeMap) Refresh(ctx context.Context) error {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	return errors.Join(m.refreshHosts(ctx), m.refreshKeys(ctx))
+}
+
+// refreshHosts rebuilds the whole map from one list plus a get per key — no
+// delta cleverness, for certMirror.Refresh's reason: a full rebuild is what
+// makes a RETIRED box's hosts actually leave the map.
+//
+// An error leaves the last-good snapshot in place. That matters as much here
+// as it does for certs: an empty map on a bucket blip would stop every
+// backhaul in the deployment at once, turning a blip into a regional outage
+// for every host homed elsewhere.
+func (m *homeMap) refreshHosts(ctx context.Context) error {
+	keys, err := m.s.List(ctx, edgesPrefix)
+	if err != nil {
+		return fmt.Errorf("list %s: %w", edgesPrefix, err)
+	}
+	prev := m.snapshot()
+	next := make(map[string]edgesFileView, len(keys))
+	// failed counts both fault classes; unread counts only the objects the
+	// BUCKET would not hand over, which is the one that says "this is not an
+	// object fault at all" when it covers everything (see below).
+	var tried, failed, unread int
+	var lastErr error
+	for _, key := range keys {
+		// The prefix is flat and every member is <box>.json. Anything else
+		// under it was not written by this deployment's edges loop.
+		name, ok := strings.CutPrefix(key, edgesPrefix)
+		if !ok || !strings.HasSuffix(name, ".json") || strings.Contains(name, "/") {
+			continue
+		}
+		tried++
+		body, _, err := m.s.Get(ctx, key)
+		if errors.Is(err, os.ErrNotExist) {
+			// Raced a delete between the list and the get — the box was
+			// retired mid-poll. Not a fault; it is simply gone.
+			continue
+		}
+		// ONE bad object is not a bad poll, whichever way it went bad.
+		// Aborting would discard every other box's file that landed this tick,
+		// and a permanently unreadable (or permanently corrupt) key would
+		// freeze the map forever. Carry this box's previous parse forward and
+		// keep going.
+		if err != nil {
+			unread++
+		} else if f, perr := parseEdgesFile(key, body); perr != nil {
+			err = perr
+		} else {
+			next[key] = f
+			continue
+		}
+		failed++
+		lastErr = err
+		if old, ok := prev.files[key]; ok {
+			next[key] = old
+		}
+	}
+	if tried > 0 && unread == tried {
+		// Nothing at all could be READ: a bucket fault, not an object fault,
+		// reported like a failed List — last-good stands. Note the bound is
+		// unread and not failed: a deployment whose only edges file is a
+		// corrupt one has a bucket that answered perfectly well, and calling
+		// that a bucket fault would report a blip that is not happening.
+		return fmt.Errorf("get %s*: every one of %d object(s) was unreadable, last: %w", edgesPrefix, tried, lastErr)
+	}
+	if failed > 0 {
+		m.logPartialPoll(failed, tried, lastErr)
+	}
+	snap := &homeSnapshot{files: next, hosts: foldHomes(next, m.self)}
+	m.mu.Lock()
+	m.snap = snap
+	m.mu.Unlock()
+	return nil
+}
+
+// parseEdgesFile decodes one box's file. A parse failure gets the same
+// treatment an unreadable object gets — carry the last good parse forward —
+// because a half-written body is no more usable than a body that never
+// arrived, and the fix for both is the publisher's next pass.
+func parseEdgesFile(key string, body []byte) (edgesFileView, error) {
+	var f edgesFileView
+	if err := json.Unmarshal(body, &f); err != nil {
+		return edgesFileView{}, fmt.Errorf("%s: %w", key, err)
+	}
+	if f.V < 1 {
+		// No version at all: not a file this reader wrote a decoder for. A
+		// HIGHER version is accepted on purpose — the schema grows additively
+		// (the plan's global constraint), so a newer box's file still carries
+		// the box/eip/hosts this reader needs, and refusing it would black out
+		// backhaul to every box that upgraded first.
+		return edgesFileView{}, fmt.Errorf("%s: unversioned edges file", key)
+	}
+	return f, nil
+}
+
+// logPartialPoll reports unreadable or unparseable files on the loop's own
+// first-and-every-tenth cadence: a permanently bad object would otherwise say
+// the same thing every 30 seconds forever.
+func (m *homeMap) logPartialPoll(failed, tried int, err error) {
+	m.mu.Lock()
+	m.partialPolls++
+	n := m.partialPolls
+	m.mu.Unlock()
+	if n == 1 || n%10 == 0 {
+		log.Printf("edge: %d of %d object(s) under %s unreadable this poll (#%d, last: %v) — the previous copy of each is carried forward", failed, tried, edgesPrefix, n, err)
+	}
+}
+
+// foldHomes turns the per-box files into one host→home map.
+//
+// Three exclusions, each of which is a request this box must never make:
+//
+//   - OWN BOX. A host homed here is SERVED here; offering it as a backhaul
+//     target would have the edge dial itself. Excluded by the file's own box
+//     field rather than by its object name, because the field is what the
+//     publisher stamps and what self is derived to match.
+//   - NO EIP. Task 1 publishes a box with no discoverable public IP as
+//     eip:"" so the DR runbook still gets its hosts list. There is nothing to
+//     dial, so it is not a target.
+//   - A ROLE THIS BUILD DOES NOT KNOW. Only "home" routes. The role field
+//     exists so read-local roles can be added later; a reader that treated
+//     every role as a home would send traffic to a box that had declared it
+//     serves only reads.
+//
+// Iteration is over SORTED file keys so a duplicate claim — two boxes both
+// saying they home one host, which is a placement bug mid-move — resolves the
+// same way on every edge in the deployment. Convergent-but-wrong beats
+// split-and-wrong: the whole fleet aiming at one box is a condition that heals
+// on the next publish, where half the fleet aiming at each is a condition that
+// looks fine from any single box.
+func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry {
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	hosts := make(map[string]homeEntry)
+	for _, k := range keys {
+		f := files[k]
+		if f.Box == "" || f.Box == self || f.EIP == "" {
+			continue
+		}
+		for host, h := range f.Hosts {
+			if host == "" || h.Role != edgeRoleHome {
+				continue
+			}
+			if _, dup := hosts[host]; dup {
+				continue // first box in sorted order wins, everywhere
+			}
+			hosts[host] = homeEntry{eip: f.EIP, box: f.Box}
+		}
+	}
+	return hosts
+}
+
+func (m *homeMap) snapshot() *homeSnapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snap
+}
+
+// Home answers "which OTHER box homes this host, and where do I dial it?".
+//
+// The lookup is lookupUpstream's, rule for rule, and that is load-bearing
+// rather than tidy: Task 1 publishes registry row hosts VERBATIM, catch-all
+// "*.<parent>" rows included, so an exact match wins and a miss retries with
+// the leading dot of the FIRST label swapped for "*" — one label, never two,
+// and never the parent matching its own wildcard. Deliberately NOT
+// case-folded, for the same reason: a host lookupUpstream would miss on case
+// must miss here too, or this edge would backhaul a request the home edge
+// would then refuse with a 503.
+//
+// A nil map (no deployment store) and a map with no self label both answer
+// "nothing". The self case is fail-closed on purpose: without knowing which
+// box it is, this edge cannot exclude its own hosts, and an edge that cannot
+// exclude itself must not be handing out dial targets at all.
+func (m *homeMap) Home(host string) (eip, box string, ok bool) {
+	if m == nil || m.self == "" {
+		return "", "", false
+	}
+	hosts := m.snapshot().hosts
+	if h, ok := hosts[host]; ok {
+		return h.eip, h.box, true
+	}
+	if i := strings.IndexByte(host, '.'); i > 0 {
+		if h, ok := hosts["*"+host[i:]]; ok {
+			return h.eip, h.box, true
+		}
+	}
+	return "", "", false
+}
+
+// refreshKeys re-reads the mesh key pair. loadMeshKeys is already tolerant of
+// a malformed .next and fail-closed on the current key (mesh.go); this only
+// adds the mirror's own posture on top — the pair is replaced ONLY on a clean
+// read, so a bucket blip leaves the last good key verifying hops.
+//
+// A clean read that finds NOTHING does replace the pair with nil, and that is
+// not a blip: an absent control/edge-mesh-key means no hop can be proven, and
+// refusing every hop (they degrade to ordinary clients) is the only safe
+// reading of "the deployment has no mesh key".
+func (m *homeMap) refreshKeys(ctx context.Context) error {
+	current, next, err := loadMeshKeys(ctx, m.s)
+	if err != nil {
+		return err
+	}
+	m.keyMu.Lock()
+	m.keyCurrent, m.keyNext = current, next
+	m.keyMu.Unlock()
+	return nil
+}
+
+// meshKeys is the request path's cached view of the key pair — never a store
+// read per request. Both may be nil (nothing minted yet, or nothing mirrored
+// yet), which verifyHopEitherKey answers as "no".
+func (m *homeMap) meshKeys() (current, next []byte) {
+	if m == nil {
+		return nil, nil
+	}
+	m.keyMu.RLock()
+	defer m.keyMu.RUnlock()
+	return m.keyCurrent, m.keyNext
+}
+
+// run polls until stop closes — the edge's standing background-loop shape,
+// the same one certMirror.run uses: fixed ticker, errors counted and logged at
+// the first and then every tenth, recovery logged once.
+func (m *homeMap) run(stop <-chan struct{}) {
+	log.Printf("edge: home map armed (%s poll of %s*, this box is %q) — hosts homed on another box are reachable through it", homeMapInterval, edgesPrefix, m.self)
+	tick := time.NewTicker(homeMapInterval)
+	defer tick.Stop()
+	errs := 0
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), homeMapTimeout)
+		err := m.Refresh(ctx)
+		cancel()
+		if err != nil {
+			errs++
+			if errs == 1 || errs%10 == 0 {
+				log.Printf("edge: home map refresh failed (#%d): %v — serving the last good map and key", errs, err)
+			}
+			continue
+		}
+		if errs > 0 {
+			log.Printf("edge: home map refresh recovered after %d failure(s)", errs)
+			errs = 0
+		}
+	}
+}
+
+// ---- hop acceptance on the request path -------------------------------------
+
+// hopVerifiedKey marks a request that arrived as a PROVEN hop from another
+// edge in this deployment's mesh. A context value rather than a header,
+// because a header is something a client can send: nothing outside this file
+// can put this mark on a request, which is exactly the property the XFF trust
+// below rests on.
+type hopVerifiedKey struct{}
+
+// hopVerified reports whether this request arrived as a verified hop. Task 4's
+// forwarding decision reads it too — a request that ARRIVED as a hop never
+// consults the home map.
+func hopVerified(ctx context.Context) bool {
+	v, _ := ctx.Value(hopVerifiedKey{}).(bool)
+	return v
+}
+
+// acceptHop is the whole of hop handling on the request path, and it runs
+// before the route lookup so that BOTH of its outcomes are decided ahead of
+// anything that serves:
+//
+//	no hop header      → nothing happens at all (the overwhelming case: one
+//	                     Header.Get on a request that is not a hop).
+//	verified hop       → the mark goes on the context, the inbound
+//	                     X-Forwarded-For is believed, and the caller serves
+//	                     the route locally or refuses (staleHopRefusal).
+//	unverified hop     → every forwarded header is stripped and the sender is
+//	                     an ordinary client from here on.
+//
+// The hop headers themselves are deleted in ALL hop cases, verified included:
+// they are the edge's vocabulary between boxes and have no business reaching a
+// tenant's app, and a stripped header cannot be laundered back out by an app
+// that reflects what it was sent (scrubInboundPurgeHeader, purge_header.go,
+// records what that class of bug already cost this package).
+//
+// host is the caller's already-port-stripped request host; canonicalization
+// into the exact bytes the MAC covers is hopMAC's job, in one place, so a
+// signer and a verifier can never disagree (mesh.go).
+func (e *Edge) acceptHop(r *http.Request, host string) (*http.Request, bool) {
+	if r.Header.Get(hopHeader) == "" {
+		return r, false
+	}
+	auth := r.Header.Get(hopAuthHeader)
+	r.Header.Del(hopHeader)
+	r.Header.Del(hopAuthHeader)
+
+	// verifyHopEitherKey, never verifyHop: the single-key form cannot accept a
+	// signer that has already moved to .next, and a rotation is precisely when
+	// refusing hops would hurt. Keys come from the mirror's cache — a hop must
+	// never cost a bucket read.
+	current, next := e.homes.Load().meshKeys()
+	if auth == "" || !verifyHopEitherKey(current, next, host, auth, time.Now()) {
+		stripForwardedHeaders(r)
+		return r, false
+	}
+	return r.WithContext(context.WithValue(r.Context(), hopVerifiedKey{}, true)), true
+}
+
+// stripForwardedHeaders discards every claim a request makes about who sent
+// it. httputil.ReverseProxy's Rewrite path already deletes these from the
+// OUTBOUND request, so for a proxied route this is belt and braces — but the
+// edge serves plenty that is not a ReverseProxy (static trees, the status
+// host, cached replays, the activator's dispatch), and all of them read this
+// same inbound request.
+func stripForwardedHeaders(r *http.Request) {
+	r.Header.Del("Forwarded")
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Del("X-Forwarded-Host")
+	r.Header.Del("X-Forwarded-Proto")
+}
+
+// staleHopRefusal answers a VERIFIED hop that named a host this box does not
+// serve: the sending edge's home map is stale, mid-move. 503 + Retry-After: 2
+// is the same "come back shortly" answer a dark fleet gets (fleetProxy), and
+// converge heals it within a publish cycle.
+//
+// The body says nothing. It is reachable only by a party holding the mesh key
+// — an unauthenticated stranger asking for the same host gets the ordinary,
+// unchanged unknownHost answer — so it cannot tell an outsider that a host
+// exists somewhere else in the deployment. Keeping it contentless holds that
+// line for the ONE case where it could still leak: a peer whose key is valid
+// but whose map is wrong learns only "not here", never "here is where it
+// went".
+func staleHopRefusal(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "2")
+	http.Error(w, "not served here", http.StatusServiceUnavailable)
+}
+
+// setForwarded is what every proxy Rewrite in this package calls in place of
+// pr.SetXForwarded(), and it exists for one narrow case.
+//
+// ReverseProxy's Rewrite path deletes Forwarded and X-Forwarded-* from the
+// outbound request before Rewrite runs, so SetXForwarded's documented "append
+// to an existing value" behaviour never fires: an app behind this edge sees
+// exactly one address, the peer that dialled us. That is right for a client
+// and wrong for a verified hop, where the peer that dialled us is a sibling
+// edge and the address the app actually wants is the one that edge recorded.
+//
+// So on a verified hop — and only there — the inbound chain is copied onto the
+// outbound request first, and SetXForwarded then appends the sending edge to
+// it. Multiple inbound X-Forwarded-For lines are joined, which is what
+// list-valued header semantics already say they mean (RFC 9110 §5.3).
+//
+// X-Forwarded-Host and X-Forwarded-Proto need no such restore: the hop carries
+// the original Host header and is itself TLS, so SetXForwarded recomputes both
+// correctly at this edge.
+func setForwarded(pr *httputil.ProxyRequest) {
+	if hopVerified(pr.In.Context()) {
+		if chain := pr.In.Header.Values("X-Forwarded-For"); len(chain) > 0 {
+			pr.Out.Header.Set("X-Forwarded-For", strings.Join(chain, ", "))
+		}
+	}
+	pr.SetXForwarded()
+}

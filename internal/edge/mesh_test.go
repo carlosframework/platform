@@ -308,3 +308,82 @@ func TestLoadMeshKeysToleratesAnUnreadableNext(t *testing.T) {
 		t.Fatal("hop auth must keep working off the current key despite the malformed .next")
 	}
 }
+
+// ---- the key half of the home-map mirror ------------------------------------
+//
+// Task 3 folds the mesh-key read into the home map's 30s poll rather than
+// giving it a loop of its own: one list-and-get pass keeps both halves of a
+// hop's answer (who homes this host, and what key proves the hop) from ever
+// being read from two different moments in the bucket's life.
+
+func TestHomeMapRefreshMirrorsTheMeshKeys(t *testing.T) {
+	ctx := context.Background()
+	s := meshTestStore(t)
+	m := newHomeMap(s, "annie")
+
+	// Before the housekeeper's first tick: no key, and every hop fails
+	// closed — refreshing is still not an error.
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatalf("refresh before minting: %v", err)
+	}
+	if cur, next := m.meshKeys(); cur != nil || next != nil {
+		t.Fatalf("keys before minting = (%x, %x), want (nil, nil)", cur, next)
+	}
+
+	if err := mintMeshKey(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatalf("refresh after minting: %v", err)
+	}
+	cur, next := m.meshKeys()
+	if len(cur) != meshKeyBytes || next != nil {
+		t.Fatalf("keys after minting = (%d bytes, %v), want the current key alone", len(cur), next)
+	}
+
+	// A rotation in flight: dual-accept means a signature under EITHER key is
+	// good, which is what the request path calls (verifyHopEitherKey, never
+	// the single-key verifyHop).
+	nextBody := []byte(hex.EncodeToString(bytes.Repeat([]byte{0xcd}, meshKeyBytes)))
+	if _, err := s.Put(ctx, meshKeyNextKey, nextBody, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatalf("refresh during rotation: %v", err)
+	}
+	cur, next = m.meshKeys()
+	if len(cur) != meshKeyBytes || len(next) != meshKeyBytes {
+		t.Fatalf("keys during rotation = (%d, %d), want both mirrored", len(cur), len(next))
+	}
+	now := time.Now()
+	for _, k := range [][]byte{cur, next} {
+		if !verifyHopEitherKey(cur, next, "app.example.com", signHop(k, "app.example.com", now), now) {
+			t.Fatal("a hop signed under either mirrored key must verify while both are mirrored")
+		}
+	}
+}
+
+// The keys ride the same last-good posture as the host fold: a bucket blip
+// must not disarm hop verification fleet-wide.
+func TestHomeMapKeepsLastGoodMeshKeysWhenTheBucketIsDown(t *testing.T) {
+	ctx := context.Background()
+	inner := meshTestStore(t)
+	s := &listFailingStore{Store: inner}
+	if err := mintMeshKey(ctx, inner); err != nil {
+		t.Fatal(err)
+	}
+	m := newHomeMap(s, "annie")
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	good, _ := m.meshKeys()
+
+	s.setFail(true)
+	if err := m.Refresh(ctx); err == nil {
+		t.Fatal("a bucket blip must be reported, not swallowed")
+	}
+	cur, _ := m.meshKeys()
+	if !bytes.Equal(cur, good) {
+		t.Fatal("the last good mesh key must stand through a bucket blip")
+	}
+}
