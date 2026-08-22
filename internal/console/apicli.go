@@ -512,8 +512,9 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 // one bad pointer must not hide every other channel's answer from the
 // caller.
 //
-// The response also carries an ADDITIVE "pipeline" envelope key (release
-// pipelines v2, Task 11) — see the comment at its assignment below.
+// The response also carries two ADDITIVE "pipeline_entry"/"pipeline_channels"
+// keys (release pipelines v2, Task 11) — see the comment at their assignment
+// below.
 func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -548,35 +549,42 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	resp := map[string]any{"channels": out}
-	// pipeline: an ADDITIVE envelope key (release pipelines v2, Task 11) —
-	// old CLIs decode "channels" and ignore the rest. It is a REDUCED view
-	// of the pipeline — {"entry", "channels": [names in order]} — not the
-	// full signed release.Pipeline object `carlos pipeline` GETs (Task 6);
-	// this door answers "where does a deploy land and what's the order",
-	// nothing about bake/rules, so it need not carry the wider object over
-	// the wire a second time. The LOAD, though, is shared with
-	// handleAPIPipelineGet verbatim (release.GetPipeline) so the two doors
-	// can never disagree about what "this app's pipeline" is.
+	// pipeline_entry/pipeline_channels: two ADDITIVE top-level keys (release
+	// pipelines v2, Task 11 — review fix round 1) — old CLIs decode
+	// "channels" and ignore the rest. They are a REDUCED view of the
+	// pipeline — the entry channel and the full order, nothing about
+	// bake/rules — not the full signed release.Pipeline object `carlos
+	// pipeline` GETs (Task 6). Deliberately NOT nested under a "pipeline"
+	// key: the `/pipeline` door already uses that JSON path name for the
+	// full object, and reusing it here for a differently-shaped value (an
+	// object there, these two flat fields here) would be the same key
+	// meaning two incompatible things depending on which door answered it —
+	// a trap for any future consumer, and one that freezes the moment a
+	// released CLI starts decoding it. Two new key NAMES sidestep the
+	// collision entirely. The LOAD is shared with handleAPIPipelineGet
+	// verbatim (release.GetPipeline) so the two doors can never disagree
+	// about what "this app's pipeline" is.
 	//
-	// A read failure here degrades to OMITTING the key rather than failing
-	// this otherwise-successful, read-only listing — the channel rows above
-	// already carry their own per-row errors, and `carlos pipeline` is one
-	// call away for a caller that needs to know why. Crucially this is not
-	// the same wire shape as "no pipeline.json": that confirmed-legacy case
-	// is `"pipeline": null` (p, err both nil, exactly as handleAPIPipelineGet
-	// answers it) — an errored read must never be presented as that, so it
-	// leaves the key out instead of forging a null a stale reader would take
-	// as "definitely legacy".
+	// Both keys are OMITTED — together, never one without the other — for
+	// BOTH a legacy app (no pipeline.json) AND a pipeline read failure.
+	// This channels door is a convenience summary for deploy resolution,
+	// not the authority on why a pipeline is absent: a caller that needs to
+	// tell "definitely no pipeline" apart from "the console could not read
+	// it" has the dedicated `/pipeline` door for that (its null-vs-502
+	// distinction, Task 6). Collapsing the two here costs nothing a caller
+	// of THIS door needs: deployTargets' entry-channel fallback treats an
+	// absent PipelineEntry as "no fallback" either way, which is the
+	// correct conservative behaviour for a read failure as much as for a
+	// genuinely legacy app.
 	if p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app); err != nil {
 		log.Printf("console: api channels %s/%s: pipeline read: %v", acct.Sqid, app, err)
-	} else if p == nil {
-		resp["pipeline"] = nil
-	} else {
+	} else if p != nil {
 		names := make([]string, len(p.Channels))
 		for i, c := range p.Channels {
 			names[i] = c.Name
 		}
-		resp["pipeline"] = map[string]any{"entry": p.Entry(), "channels": names}
+		resp["pipeline_entry"] = p.Entry()
+		resp["pipeline_channels"] = names
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

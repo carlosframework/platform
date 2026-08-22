@@ -327,8 +327,8 @@ type apiChannel struct {
 // whole shape over the wire a second time.
 //
 // PipelineEntry == "" means "no pipeline" — a legacy app on the implicit
-// edge/beta/stable ladder, OR a console the pipeline read failed against
-// (handleAPIChannels degrades a read failure to omitting the key rather
+// edge/beta/stable ladder, OR a console whose pipeline read failed
+// (handleAPIChannels omits both pipeline_entry/pipeline_channels rather
 // than failing the listing; this client-side type does not need to tell
 // the two apart, since either way there is no entry channel to fall back
 // to and the caller's existing no-pipeline behaviour is exactly right).
@@ -1080,30 +1080,32 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiCh
 			Rung       string `json:"rung"`
 			Error      string `json:"error"`
 		} `json:"channels"`
-		// Pipeline is nil for both "no pipeline key at all" (an older
-		// console) and an explicit JSON null (a confirmed-legacy app) —
-		// this client has no need to tell those two apart; see
-		// apiChannelsResult's doc comment. Its shape is the REDUCED view
-		// handleAPIChannels sends (apicli.go), not the full release.Pipeline
-		// object `carlos pipeline` reads.
-		Pipeline *struct {
-			Entry    string   `json:"entry"`
-			Channels []string `json:"channels"`
-		} `json:"pipeline"`
+		// PipelineEntry/PipelineChannels are two flat, top-level keys — NOT
+		// nested under a "pipeline" object — deliberately distinct from the
+		// full release.Pipeline object `carlos pipeline` reads under that
+		// name (review fix round 1: the same JSON key meaning an object on
+		// one door and a string on another was a trap for any future
+		// consumer). Both are absent together for BOTH "no pipeline key at
+		// all" (an older console) and "this app has no pipeline" (a
+		// confirmed-legacy app) AND a pipeline read failure server-side —
+		// this client has no need to tell those apart; see
+		// apiChannelsResult's doc comment.
+		PipelineEntry    string   `json:"pipeline_entry"`
+		PipelineChannels []string `json:"pipeline_channels"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		return apiChannelsResult{}, fmt.Errorf("channels: unreadable response: %w", err)
 	}
-	out := apiChannelsResult{Channels: make([]apiChannel, len(res.Channels))}
+	out := apiChannelsResult{
+		Channels:         make([]apiChannel, len(res.Channels)),
+		PipelineEntry:    res.PipelineEntry,
+		PipelineChannels: res.PipelineChannels,
+	}
 	for i, ch := range res.Channels {
 		out.Channels[i] = apiChannel{
 			Channel: ch.Channel, Version: ch.Version,
 			PromotedAt: ch.PromotedAt, Rung: ch.Rung, Err: ch.Error,
 		}
-	}
-	if res.Pipeline != nil {
-		out.PipelineEntry = res.Pipeline.Entry
-		out.PipelineChannels = res.Pipeline.Channels
 	}
 	return out, nil
 }

@@ -261,13 +261,23 @@ func TestAPIChannelsErrorRow(t *testing.T) {
 	}
 }
 
-// TestAPIChannelsPipelineEnvelope pins the additive "pipeline" envelope key
-// (release pipelines v2, Task 11): a pipelined app's channels response
-// carries the REDUCED view {"entry": ..., "channels": [names in order]} —
-// sharing release.GetPipeline's read with handleAPIPipelineGet (Task 6) so
-// the two doors can never disagree — while a legacy app (no pipeline.json)
-// carries an explicit "pipeline": null. Old CLIs decode "channels" and
-// ignore the rest either way, so both shapes are additive.
+// TestAPIChannelsPipelineEnvelope pins the additive "pipeline_entry"/
+// "pipeline_channels" envelope keys (release pipelines v2, Task 11, review
+// fix round 1): a pipelined app's channels response carries the REDUCED view
+// as two flat top-level keys — "pipeline_entry" and "pipeline_channels":
+// [names in order] — sharing release.GetPipeline's read with
+// handleAPIPipelineGet (Task 6) so the two doors can never disagree. They
+// are deliberately NOT nested under a "pipeline" key: that JSON path already
+// names the full release.Pipeline object on the `/pipeline` door, and
+// reusing it here for a differently-shaped value would mean the same key
+// meaning two incompatible things depending on which door answered.
+//
+// A legacy app (no pipeline.json) gets BOTH keys OMITTED, never present as
+// null — this door does not attempt to distinguish "no pipeline" from "the
+// console could not read one" (see TestAPIChannelsPipelineUnreadableOmitsKey);
+// that distinction belongs to the dedicated `/pipeline` door alone. Old CLIs
+// decode "channels" and ignore the rest either way, so both shapes are
+// additive.
 func TestAPIChannelsPipelineEnvelope(t *testing.T) {
 	fx := newConsoleFixture(t)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline")
@@ -289,16 +299,12 @@ func TestAPIChannelsPipelineEnvelope(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("channels (pipelined) = %d %v", status, out)
 	}
-	p, ok := out["pipeline"].(map[string]any)
-	if !ok {
-		t.Fatalf("channels (pipelined) pipeline = %v, want an object, not null/absent", out["pipeline"])
+	if str(t, out, "pipeline_entry") != "edge" {
+		t.Fatalf("pipeline_entry = %v, want edge", out["pipeline_entry"])
 	}
-	if str(t, p, "entry") != "edge" {
-		t.Fatalf("pipeline entry = %v, want edge", p["entry"])
-	}
-	names, _ := p["channels"].([]any)
+	names, _ := out["pipeline_channels"].([]any)
 	if len(names) != 2 || names[0] != "edge" || names[1] != "production" {
-		t.Fatalf("pipeline channels = %v, want [edge production]", names)
+		t.Fatalf("pipeline_channels = %v, want [edge production]", names)
 	}
 	// The channel-rows key is untouched: a fresh app with no promotions has
 	// none yet.
@@ -308,10 +314,8 @@ func TestAPIChannelsPipelineEnvelope(t *testing.T) {
 	}
 
 	// Legacy app: created directly, bypassing the API create door's
-	// default-pipeline write — no pipeline.json exists at all, so the key
-	// must be an explicit null, never omitted (an omitted key is what an
-	// UNREADABLE pipeline gets, and this app's pipeline is genuinely
-	// absent, not unreadable).
+	// default-pipeline write — no pipeline.json exists at all, so BOTH keys
+	// must be absent, together, exactly as the unreadable case below.
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "legacyapp", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -319,23 +323,24 @@ func TestAPIChannelsPipelineEnvelope(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("channels (legacy) = %d %v", status, out)
 	}
-	pval, present := out["pipeline"]
-	if !present {
-		t.Fatalf("channels (legacy) omitted the pipeline key entirely, want an explicit null")
+	if _, present := out["pipeline_entry"]; present {
+		t.Fatalf("channels (legacy) pipeline_entry = %v, want the key OMITTED", out["pipeline_entry"])
 	}
-	if pval != nil {
-		t.Fatalf("channels (legacy) pipeline = %v, want null", pval)
+	if _, present := out["pipeline_channels"]; present {
+		t.Fatalf("channels (legacy) pipeline_channels = %v, want the key OMITTED", out["pipeline_channels"])
 	}
 }
 
 // TestAPIChannelsPipelineUnreadableOmitsKey: an app whose pipeline.json
-// exists but fails verification must not be told apart from a legacy app —
-// GetPipeline's error is a genuinely different state (spec-mandated 502 on
-// the dedicated `carlos pipeline` door), and forging "pipeline": null here
-// would tell a caller "definitely no pipeline" when the truth is "the
-// console could not read it". The channels listing itself is unharmed: it
-// is read-only info this door must not fail over a pipeline it doesn't
-// strictly need.
+// exists but fails verification gets the SAME wire shape as a legacy app —
+// both pipeline_entry/pipeline_channels OMITTED. Unlike the dedicated
+// `/pipeline` door (which answers a genuinely-missing pipeline with 200/null
+// and an unreadable one with 502, Task 6), this door does not attempt that
+// distinction at all (review fix round 1) — it is a convenience summary for
+// deploy resolution, and an absent entry channel is the correct conservative
+// answer whether the pipeline is missing or merely unreadable. The channels
+// listing itself is unharmed: it is read-only info this door must not fail
+// over a pipeline it doesn't strictly need.
 func TestAPIChannelsPipelineUnreadableOmitsKey(t *testing.T) {
 	fx := newConsoleFixture(t)
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
@@ -350,8 +355,11 @@ func TestAPIChannelsPipelineUnreadableOmitsKey(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("channels (unreadable pipeline) = %d %v, want 200 — the listing itself is fine", status, out)
 	}
-	if _, present := out["pipeline"]; present {
-		t.Fatalf("channels (unreadable pipeline) = %v, want the pipeline key OMITTED, not present (even as null)", out)
+	if _, present := out["pipeline_entry"]; present {
+		t.Fatalf("channels (unreadable pipeline) pipeline_entry = %v, want the key OMITTED, not present (even as null)", out)
+	}
+	if _, present := out["pipeline_channels"]; present {
+		t.Fatalf("channels (unreadable pipeline) pipeline_channels = %v, want the key OMITTED, not present (even as null)", out)
 	}
 }
 

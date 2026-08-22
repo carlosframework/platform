@@ -608,29 +608,30 @@ func TestAPISessionChannels(t *testing.T) {
 	if chans[1].Channel != "broken" || chans[1].Err != "signature mismatch" {
 		t.Fatalf("row 1 = %+v", chans[1])
 	}
-	// No "pipeline" key at all (an older console, or handleAPIChannels'
-	// own degrade-on-read-failure branch): PipelineEntry stays "" — the
-	// same zero value a confirmed-legacy null decodes to, since this
-	// client has no need to tell the two apart (apiChannelsResult's doc
-	// comment).
+	// Neither "pipeline_entry" nor "pipeline_channels" present at all (an
+	// older console, a legacy app, or handleAPIChannels' own
+	// degrade-on-read-failure branch — this client has no need to tell
+	// those apart, apiChannelsResult's doc comment): both decode to their
+	// zero value.
 	if res.PipelineEntry != "" || len(res.PipelineChannels) != 0 {
-		t.Fatalf("no pipeline key = %+v, want a zero-value pipeline", res)
+		t.Fatalf("no pipeline keys = %+v, want a zero-value pipeline", res)
 	}
 }
 
 // TestAPISessionChannelsPipelineEnvelope pins the client-side decode of the
-// additive "pipeline" envelope key (release pipelines v2, Task 11):
-// PipelineEntry is the pipeline's first channel, PipelineChannels is every
-// channel in order — and an explicit JSON null (the confirmed-legacy shape
-// handleAPIChannels answers) decodes to the same zero value as the key
-// being absent altogether.
+// additive "pipeline_entry"/"pipeline_channels" flat top-level keys (release
+// pipelines v2, Task 11, review fix round 1 — NOT nested under a "pipeline"
+// key, since that JSON path already names the full release.Pipeline object
+// on the `/pipeline` door): PipelineEntry/PipelineChannels decode from the
+// two flat fields when present, and — both keys absent, the shape a legacy
+// app OR an unreadable-pipeline app both get, this client has no need to
+// tell them apart — decode to the same zero value.
 func TestAPISessionChannelsPipelineEnvelope(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
-			"channels": []map[string]any{},
-			"pipeline": map[string]any{
-				"entry": "edge", "channels": []string{"edge", "production"},
-			},
+			"channels":          []map[string]any{},
+			"pipeline_entry":    "edge",
+			"pipeline_channels": []string{"edge", "production"},
 		})
 	}))
 	defer ts.Close()
@@ -648,7 +649,7 @@ func TestAPISessionChannelsPipelineEnvelope(t *testing.T) {
 	}
 
 	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{"channels": []map[string]any{}, "pipeline": nil})
+		json.NewEncoder(w).Encode(map[string]any{"channels": []map[string]any{}})
 	}))
 	defer ts2.Close()
 	s2 := newTestSession(ts2.URL)
@@ -657,7 +658,7 @@ func TestAPISessionChannelsPipelineEnvelope(t *testing.T) {
 		t.Fatalf("channels: %v", err)
 	}
 	if res2.PipelineEntry != "" || len(res2.PipelineChannels) != 0 {
-		t.Fatalf("explicit null pipeline = %+v, want the zero value", res2)
+		t.Fatalf("both keys absent = %+v, want the zero value", res2)
 	}
 }
 
