@@ -95,6 +95,11 @@ change. A *longer* bake is honoured immediately. A channel the box has no
 memory of starts from its fail-closed legacy window (`HoldFor` semantics:
 the rung's default, 72h for an unknown name), so a brand-new channel's
 narrower window also ratchets in rather than applying instantly.
+*(Amended 2026-08-22, final review:)* deleting `pipeline.json` outright — a
+bucket write, no key — ratchets the same way: each channel the box remembers
+treats its legacy default as the newly-declared window, so the app returns
+to legacy holds over one old-window cycle; deletion never collapses a window
+instantly, and never pins the app to a dead pipeline's windows forever.
 
 *(Amended 2026-08-20 during planning:)* a **fast-track of one specific held
 release** stays honoured immediately, exactly as shipped today

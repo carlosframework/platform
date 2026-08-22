@@ -3008,6 +3008,176 @@ func TestPassErroredPipelineReadKeepsTightenedWindows(t *testing.T) {
 	}
 }
 
+// TestPassDeletedPipelineRatchetsDown: deleting pipeline.json is a plain
+// bucket write — no signing key — so verified absence must never collapse a
+// ratcheted window instantly. Deletion ratchets DOWN to the legacy defaults
+// instead: each remembered channel keeps its enforced window for one full
+// old-window cycle, then lands at HoldFor(DefaultHolds, name) and the app
+// resumes a legacy-shaped pass.
+func TestPassDeletedPipelineRatchetsDown(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	if _, err := SetPipeline(ctx, s, priv, "bab", "myapp", []PipelineChannel{
+		{Name: "edge", Bake: "24h"},
+	}, "test"); err != nil {
+		t.Fatalf("SetPipeline: %v", err)
+	}
+	// The flag the console co-writes with any nonzero-bake pipeline.
+	if err := SetProduction(ctx, s, priv, "bab", "myapp", true, "test"); err != nil {
+		t.Fatalf("SetProduction: %v", err)
+	}
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "edge", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "e.example.com", "myapp", "edge", false)
+
+	// Pass 1, pipeline verified: edge tightens to 24h immediately — held.
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want held — the verified pipeline tightened edge to 24h", v)
+	}
+
+	// The attack: delete the object outright.
+	if err := s.Delete(ctx, PipelineKey("bab", "myapp")); err != nil {
+		t.Fatalf("delete pipeline: %v", err)
+	}
+
+	// Pass 2: STILL held. Bare DefaultHolds would hand edge its zero legacy
+	// window back and adopt v1 in this very pass.
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "" {
+		t.Fatalf("live = %q, want STILL held — deletion must ratchet the 24h window down, never collapse it", v)
+	}
+	key := channelClockKey("bab", "myapp", "edge")
+	st := LoadFirstSeen(FirstSeenPath(opt))
+	mem := st.Holds[key]
+	if mem == nil || mem.Window != 24*time.Hour || mem.Pending != 0 || mem.PendingAt.IsZero() {
+		t.Fatalf("hold memory = %+v, want 24h enforced with the legacy 0 pending", mem)
+	}
+	pendingAt := mem.PendingAt
+
+	// Pass 3, absence re-observed: the pending clock must NOT restart.
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if mem := LoadFirstSeen(FirstSeenPath(opt)).Holds[key]; mem == nil || !mem.PendingAt.Equal(pendingAt) {
+		t.Fatalf("re-observed absence restarted the pending clock: %+v, want PendingAt %v", mem, pendingAt)
+	}
+
+	// Elapse the OLD window on the box's own clock (24h jittered < 30h <
+	// 31h). Next pass: the legacy default lands, edge is back at zero, and a
+	// legacy-shaped pass adopts v1.
+	st = LoadFirstSeen(FirstSeenPath(opt))
+	st.Holds[key].PendingAt = st.Holds[key].PendingAt.Add(-31 * time.Hour)
+	if seen, ok := st.Channels[key]["v1"]; ok {
+		st.Channels[key]["v1"] = seen.Add(-31 * time.Hour)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save backdated clock: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want v1 — the old window elapsed, so legacy holds (edge 0) resume", v)
+	}
+	if mem := LoadFirstSeen(FirstSeenPath(opt)).Holds[key]; mem == nil || mem.Window != 0 || !mem.PendingAt.IsZero() {
+		t.Fatalf("persisted hold memory = %+v, want the landed legacy 0", mem)
+	}
+}
+
+// TestPassNoPipelineNoMemoryStaysLegacy pins the other half of the deletion
+// ratchet's contract: an app with NO pipeline and NO ratchet memory — every
+// legacy app on every pass — keeps the bare DefaultHolds path byte-identically.
+// Edge adopts in the first pass, and no holds memory is minted from nothing.
+func TestPassNoPipelineNoMemoryStaysLegacy(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "edge", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "e.example.com", "myapp", "edge", false)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "e.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want v1 — a legacy app's edge adopts immediately, untouched", v)
+	}
+	if holds := LoadFirstSeen(FirstSeenPath(opt)).Holds; len(holds) != 0 {
+		t.Fatalf("holds memory = %v, want none — no pipeline was ever observed", holds)
+	}
+}
+
+// TestPassNullHoldsEntryDoesNotPanic: {"holds":{"x":null}} parses cleanly
+// into a nil *holdMemory, and the adopt pass's floor loops iterate the map.
+// An unguarded mem.Window dereference panics the whole pass — fleet blast
+// radius — on both the errored-read and the verified-absent path.
+func TestPassNullHoldsEntryDoesNotPanic(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	if _, err := SetPipeline(ctx, s, priv, "bab", "myapp", []PipelineChannel{
+		{Name: "edge", Bake: "24h"},
+	}, "test"); err != nil {
+		t.Fatalf("SetPipeline: %v", err)
+	}
+	if err := SetProduction(ctx, s, priv, "bab", "myapp", true, "test"); err != nil {
+		t.Fatalf("SetProduction: %v", err)
+	}
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "edge", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "e.example.com", "myapp", "edge", false)
+
+	// A clock file whose holds map carries a null entry — legal JSON, loads
+	// clean, nil pointer in the map.
+	blob := `{"jitter":0,"channels":{},"holds":{"` + channelClockKey("bab", "myapp", "edge") + `":null}}`
+	if err := os.WriteFile(FirstSeenPath(opt), []byte(blob), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Errored read: corrupt the pipeline object so the memory-floor loop runs.
+	_, etag, err := s.Get(ctx, PipelineKey("bab", "myapp"))
+	if err != nil {
+		t.Fatalf("read pipeline etag: %v", err)
+	}
+	if _, err := s.Put(ctx, PipelineKey("bab", "myapp"), []byte("not a wrapper"), etag); err != nil {
+		t.Fatalf("corrupt the pipeline object: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass over a null holds entry (errored read): %v", err)
+	}
+
+	// Verified absence: same clock shape, object deleted outright.
+	if err := os.WriteFile(FirstSeenPath(opt), []byte(blob), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, PipelineKey("bab", "myapp")); err != nil {
+		t.Fatalf("delete pipeline: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass over a null holds entry (verified absent): %v", err)
+	}
+}
+
 // The 2-3 SECOND canary fast loop must never pay a pipeline bucket read
 // either: canary/* is outside every pipeline, so no canary-only pass has a
 // verdict the object could change — the mirror of

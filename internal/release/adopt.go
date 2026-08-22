@@ -352,7 +352,10 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// flag machinery still applies to an errored app exactly as to any
 	// legacy app. The error is NEVER folded into the ratchet as a nil: nil
 	// means verified-absent only (ObservePipeline's contract), and a
-	// corrupt object must not masquerade as a deletion.
+	// corrupt object must not masquerade as a deletion — a deletion RATCHETS
+	// each remembered channel down to its legacy default over one old-window
+	// cycle (ObservePipeline's p == nil branch), where an error holds every
+	// remembered window exactly where it is.
 	type pipeState struct {
 		p   *Pipeline
 		err error // non-nil: the object exists but would not read or verify
@@ -415,8 +418,10 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// resolves through the box's ratchet memory (HoldsForApp); an ERRORED
 	// read keeps DefaultHolds floored by that same memory (never looser
 	// than what this box already enforced — see the pipes comment above);
-	// an app with no pipeline at all keeps DefaultHolds, today's behaviour
-	// byte-for-byte. canary/* is stitched back in at zero on the verified
+	// a VERIFIED-ABSENT pipeline takes the same memory floor, which is what
+	// enforces the deletion ratchet-down for as long as the memory rides
+	// above legacy; an app with no pipeline AND no memory keeps bare
+	// DefaultHolds, today's behaviour byte-for-byte. canary/* is stitched back in at zero on the verified
 	// path: it lives outside the pipeline (spec §2), so HoldsForApp's map
 	// cannot carry it, and HoldFor's fallback for a name missing from the
 	// map is the 72h fail-closed default — which would silently freeze
@@ -431,8 +436,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			h := bake.HoldsForApp(ak.acct, ak.app, ps.p)
 			h["canary/*"] = 0
 			appHolds[ak] = h
-		case ps.err != nil:
-			// The memory floor. Overrides overlay a COPY of DefaultHolds,
+		default:
+			// The memory floor — for an ERRORED read and for VERIFIED
+			// ABSENCE alike. Overrides overlay a COPY of DefaultHolds,
 			// so a remembered channel is only ever RAISED above its legacy
 			// resolution, an unremembered one resolves exactly as legacy
 			// (HoldFor's 72h unknown-name fallback included), and canary/*
@@ -442,9 +448,30 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			// itself. The prefix match is exact by construction: neither an
 			// account, an app name nor a non-canary channel can contain
 			// clockSep or "/" (channelClockKey's own injectivity argument).
+			//
+			// For verified absence the floor is what makes the deletion
+			// ratchet (ObservePipeline's p == nil branch, folded above)
+			// ENFORCED: during the ratchet-down cycle a remembered channel's
+			// window still exceeds its legacy default, so deleting the
+			// object cannot adopt a held head this pass. Once the cycle
+			// lands the memory at legacy, nothing exceeds the default, no
+			// map is built, and the app is back on the bare-DefaultHolds
+			// path. An app with no memory at all — every legacy app, every
+			// pass — takes that bare path byte-identically, and the len
+			// check keeps the fleet-wide no-pipeline case allocation-free.
+			if len(bake.Holds) == 0 {
+				break
+			}
 			var h map[string]time.Duration
 			prefix := holdKeyPrefix(ak.acct, ak.app)
 			for key, mem := range bake.Holds {
+				// mem == nil: {"holds":{"x":null}} parses cleanly into a
+				// nil entry — skip it, never dereference; a panic here
+				// takes down the adopt pass on every box that loads the
+				// file.
+				if mem == nil {
+					continue
+				}
 				name := strings.TrimPrefix(key, prefix)
 				if name == key || name == "" {
 					continue

@@ -507,6 +507,14 @@ func (st *FirstSeen) ProductionBake(acct, app string, flagErr error, hasBakeable
 // object currently declares. It exists for the same reason prodMemory
 // exists — a bucket write alone (no signing key) must never be able to
 // shrink a channel's supply-chain window and have that apply immediately.
+//
+// DELETION is covered by the same ratchet, not by prodMemory's
+// deletion-is-not-a-downgrade latch: a deleted pipeline means the app is
+// legacy again, so each remembered channel treats its LEGACY default
+// (HoldFor(DefaultHolds, name)) as the newly-declared window and ratchets
+// toward it through the ordinary pending machinery (ObservePipeline's
+// p == nil branch) — the old window is enforced for one full cycle first,
+// never collapsed instantly, and never pinned forever.
 type holdMemory struct {
 	// Window is the ENFORCED window right now.
 	Window time.Duration `json:"window"`
@@ -575,10 +583,16 @@ func (f *FirstSeen) checkHoldPromotion(mem *holdMemory, now time.Time) bool {
 // call, including replays and p == nil, so a fleet that only polls this
 // path occasionally still lands the promotion the pass after it elapses.
 //
-// p == nil (pipeline deleted, or absent this pass) never loosens anything
-// from absence — existing memory persists exactly as ObserveProduction
-// leaves Production alone on a missing flag — but pending promotions for
-// this app's already-remembered channels still get their chance to land.
+// p == nil (pipeline deleted, or absent this pass) is a policy declaration
+// of the LEGACY defaults, ratcheted like any other: for every channel this
+// app has memory of, HoldFor(DefaultHolds, name) goes through the same
+// compare a declared window gets — no narrower than what's enforced applies
+// immediately, narrower goes pending for one old-window cycle, and
+// re-observed absence never restarts that clock. Deletion therefore never
+// collapses a ratcheted window instantly (a bucket write alone can delete
+// the object) and never pins an app to a dead pipeline's windows forever.
+// An app with no memory at all — every legacy app, every pass — is a
+// strict no-op here. Pending promotions still get their chance to land.
 //
 // A channel whose BakeWindow() fails to parse is skipped: old memory is
 // kept (fail closed) and this never prevents any other channel in the same
@@ -601,7 +615,38 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 	if p == nil {
 		prefix := holdKeyPrefix(acct, app)
 		for key, mem := range f.Holds {
-			if strings.HasPrefix(key, prefix) && f.checkHoldPromotion(mem, now) {
+			// mem == nil: {"holds":{"x":null}} parses cleanly into a nil
+			// entry — skip it, never dereference (same guard as the adopt
+			// pass's floor loops).
+			if mem == nil || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			name := key[len(prefix):]
+			if name == "" {
+				continue
+			}
+			// The legacy default is the newly-declared window, through the
+			// SAME compare as a declared pipeline. There is NO SetAt replay
+			// floor here: absence carries no SetAt to compare — and mem.SetAt
+			// is deliberately left standing, so a replayed pipeline object
+			// older than the one that was deleted still cannot tick the
+			// memory later.
+			w := HoldFor(DefaultHolds, name)
+			if w >= mem.Window {
+				if mem.Window != w || !mem.PendingAt.IsZero() {
+					mem.Window = w
+					mem.Pending = 0
+					mem.PendingAt = time.Time{}
+					changed = true
+				}
+			} else if mem.PendingAt.IsZero() || mem.Pending != w {
+				// Only a NEW pending value stamps the clock: re-observation
+				// of absence must not restart it — same rule as a re-read.
+				mem.Pending = w
+				mem.PendingAt = now
+				changed = true
+			}
+			if f.checkHoldPromotion(mem, now) {
 				changed = true
 			}
 		}
