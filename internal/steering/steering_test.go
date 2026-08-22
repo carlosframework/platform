@@ -1,0 +1,271 @@
+package steering
+
+import (
+	"bytes"
+	"log"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	flags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+	return &buf
+}
+
+func steeredRoute(host string) registry.Route {
+	return registry.Route{Host: host, Steering: "latency"}
+}
+
+func edge(box, eip, region string) edgesFileView {
+	return edgesFileView{V: 1, Box: box, EIP: eip, Region: region}
+}
+
+// TestDesiredState is the brief's table: one steered host x two armed
+// edges = two records; unsteered host absent; edge.<apps-domain> present
+// whenever >=1 edge is armed, absent at zero.
+func TestDesiredState(t *testing.T) {
+	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
+	oregon := edge("oregon", "5.6.7.8", "us-west-2")
+
+	tests := []struct {
+		name       string
+		routes     []registry.Route
+		edges      []edgesFileView
+		appsDomain string
+		want       []desiredRecord
+	}{
+		{
+			name:       "one steered host x two armed edges",
+			routes:     []registry.Route{steeredRoute("app.example.com")},
+			edges:      []edgesFileView{dublin, oregon},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "edge.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "app.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
+			},
+		},
+		{
+			name: "unsteered host absent",
+			routes: []registry.Route{
+				{Host: "app.example.com", Steering: ""},
+				steeredRoute("steered.example.com"),
+			},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "steered.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "zero armed edges yields nothing, no edge.<apps-domain>",
+			routes:     []registry.Route{steeredRoute("app.example.com")},
+			edges:      nil,
+			appsDomain: "example.com",
+			want:       nil,
+		},
+		{
+			name:       "edge with empty EIP skipped",
+			routes:     []registry.Route{steeredRoute("app.example.com")},
+			edges:      []edgesFileView{dublin, edge("noeip", "", "us-west-2")},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "edge with empty region skipped",
+			routes:     []registry.Route{steeredRoute("app.example.com")},
+			edges:      []edgesFileView{dublin, edge("noregion", "9.9.9.9", "")},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "edge region carrying a placement code (not an AWS region) skipped",
+			routes:     []registry.Route{steeredRoute("app.example.com")},
+			edges:      []edgesFileView{dublin, edge("tito", "9.9.9.9", "ie")},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name: "pool-carrying steered route excluded",
+			routes: []registry.Route{
+				{Host: "pooled.example.com", Steering: "latency", Pool: "reserved"},
+			},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name: "wildcard registry row with steering set never produces a record",
+			routes: []registry.Route{
+				{Host: "*.example.com", Steering: "latency"},
+			},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name: "invalid steering value skipped, never guessed",
+			routes: []registry.Route{
+				{Host: "hand-written.example.com", Steering: "geo"},
+			},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "trailing-dot input normalizes to a single trailing dot",
+			routes:     []registry.Route{steeredRoute("app.example.com.")},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com.",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captureLog(t) // silence + isolate log output from test noise
+			got := desiredState(tt.routes, tt.edges, tt.appsDomain)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("desiredState() =\n%#v\nwant\n%#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDesiredStateLogsEachSkipReason(t *testing.T) {
+	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
+
+	tests := []struct {
+		name    string
+		routes  []registry.Route
+		edges   []edgesFileView
+		wantLog string
+	}{
+		{
+			name:    "edge with no EIP is named in the log",
+			edges:   []edgesFileView{edge("noeip", "", "eu-west-1")},
+			wantLog: "steering: edge noeip unarmed: no EIP",
+		},
+		{
+			name:    "edge with a placement code names the bad value",
+			edges:   []edgesFileView{edge("tito", "9.9.9.9", "ie")},
+			wantLog: `steering: edge tito unarmed: region "ie" is not an AWS region`,
+		},
+		{
+			name:    "pool-carrying route is named",
+			edges:   []edgesFileView{dublin},
+			routes:  []registry.Route{{Host: "pooled.example.com", Steering: "latency", Pool: "reserved"}},
+			wantLog: `steering: route pooled.example.com excluded: pool "reserved" set`,
+		},
+		{
+			name:    "wildcard route is named",
+			edges:   []edgesFileView{dublin},
+			routes:  []registry.Route{{Host: "*.example.com", Steering: "latency"}},
+			wantLog: "steering: route *.example.com excluded: wildcard host",
+		},
+		{
+			name:    "invalid steering value is named verbatim",
+			edges:   []edgesFileView{dublin},
+			routes:  []registry.Route{{Host: "hand.example.com", Steering: "geo"}},
+			wantLog: `steering: route hand.example.com excluded: invalid steering value "geo"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := captureLog(t)
+			desiredState(tt.routes, tt.edges, "example.com")
+			if !strings.Contains(buf.String(), tt.wantLog) {
+				t.Fatalf("log output =\n%s\nwant substring %q", buf.String(), tt.wantLog)
+			}
+		})
+	}
+}
+
+func TestParseEdgesFileView(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		want    edgesFileView
+		wantErr bool
+	}{
+		{
+			name: "v1 body with region",
+			body: `{"v":1,"box":"dublin","eip":"1.2.3.4","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}`,
+			want: edgesFileView{V: 1, Box: "dublin", EIP: "1.2.3.4", Region: "eu-west-1"},
+		},
+		{
+			name: "v1 body without region (pre-region writer)",
+			body: `{"v":1,"box":"dublin","eip":"1.2.3.4","generation":"2026-08-22T09:00:00Z","hosts":{}}`,
+			want: edgesFileView{V: 1, Box: "dublin", EIP: "1.2.3.4", Region: ""},
+		},
+		{
+			name:    "unversioned body refused",
+			body:    `{"box":"dublin","eip":"1.2.3.4"}`,
+			wantErr: true,
+		},
+		{
+			name:    "garbage body refused",
+			body:    `not json`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseEdgesFileView([]byte(tt.body))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseEdgesFileView(%q) = %+v, nil; want error", tt.body, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseEdgesFileView(%q) unexpected error: %v", tt.body, err)
+			}
+			if got != tt.want {
+				t.Fatalf("parseEdgesFileView(%q) = %+v, want %+v", tt.body, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestArmedEdgesSortedByBox(t *testing.T) {
+	edges := []edgesFileView{
+		edge("oregon", "5.6.7.8", "us-west-2"),
+		edge("dublin", "1.2.3.4", "eu-west-1"),
+	}
+	got := armedEdges(edges)
+	if len(got) != 2 || got[0].Box != "dublin" || got[1].Box != "oregon" {
+		t.Fatalf("armedEdges() = %+v, want dublin then oregon", got)
+	}
+}
