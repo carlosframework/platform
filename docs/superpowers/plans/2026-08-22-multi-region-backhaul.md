@@ -177,8 +177,18 @@ git commit -m "host: per-box edges file — what this box homes, for the fleet's
 **Files:**
 - Create: `internal/edge/mesh.go`
 - Test: `internal/edge/mesh_test.go`
-- Modify: `internal/host/agent.go` (the `runHousekeeperDuties` call at
-  ~:1632 gains the mint duty beside `prune`)
+- Modify: `internal/host/housekeeper.go` (a standalone `mintMeshKeyLoop`,
+  armed beside `edgesFileLoop` in `RunAgent` — **Amendment (2026-08-22,
+  review):** the line above originally read "the `runHousekeeperDuties`
+  call at ~:1632 gains the mint duty beside `prune`", i.e. folded into
+  `retentionLoop`'s tick; that is wrong and this File Structure section's
+  own `internal/host/housekeeper.go` entry ("mesh-key mint duty, T2,
+  additive") was the plan's real intent all along. `retentionLoop` returns
+  early — never arming at all — on a box without `CARLOS_RELEASE_PUBKEY`,
+  and such a box still wins the housekeeper election, so a mint duty living
+  only inside it would silently never run fleet-wide. The mint needs its
+  own loop, gated on nothing but deployment-store presence, mirroring
+  `edgesFileLoop`'s shape.)
 - Modify: `internal/host/housekeeper_test.go` (duty-count expectations,
   if any assert exact duty sets)
 
@@ -241,15 +251,22 @@ func TestHopSignatureRoundTripsAndBoundsSkew(t *testing.T) {
 ```
 
 - [ ] **Step 2: verify failure. Step 3: implement** per the interfaces
-  above; wire the host-side duty:
+  above; wire the host-side duty as its own loop (**Amendment
+  (2026-08-22, review):** NOT folded into `retentionLoop`'s
+  `runHousekeeperDuties(housekeeperGate, prune, mintMesh)` call as this
+  step originally showed — see the Files section above for why):
 
 ```go
-runHousekeeperDuties(housekeeperGate, prune, mintMesh)
+runHousekeeperDuties(housekeeperGate, mint)
 ```
 
-  where `mintMesh` closes over the deployment store and calls
-  `edge.MintMeshKey`; a mint error logs and does not fail the tick
-  (idempotent next tick). Single-box inertness: key mints once, nothing
+  called from `mintMeshKeyLoop`'s own `for { sleep; ... }`, armed
+  unconditionally on store presence (mirroring `edgesFileLoop`) rather
+  than riding `retentionLoop`'s `CARLOS_RELEASE_PUBKEY` gate.
+
+  `mint` closes over the deployment store and calls `edge.MintMeshKey`;
+  a mint error logs and does not fail the tick (idempotent next tick).
+  Single-box inertness: key mints once, nothing
   reads it until Tasks 3-4.
 - [ ] **Step 4:** package gates both packages. **Step 5: Commit**
   `edge+host: mesh key — housekeeper mints create-only, HMAC hop vocabulary`.

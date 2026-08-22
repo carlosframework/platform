@@ -4,11 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// captureLog redirects the standard logger for the duration of a test —
+// synchronous callers only (mintMeshKey, loadMeshKeys direct calls here are
+// never run concurrently with the read), same shape certsync_test.go uses.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
+}
 
 // meshTestStore is a fresh directory-backed store, the same DirStore every
 // other edge test in this package uses in place of live S3.
@@ -45,6 +59,28 @@ func TestMintMeshKeyExportedWrapperMintsTheSameKey(t *testing.T) {
 	}
 	if len(body) != meshKeyBytes*2 { // hex-encoded
 		t.Fatalf("mesh key body length = %d, want %d (hex of %d random bytes)", len(body), meshKeyBytes*2, meshKeyBytes)
+	}
+}
+
+// A lost race is the steady state of every tick but the first, forever — it
+// must not log anything, matching housekeeper.go's own silence on election
+// contention. Only the first, real mint gets a line.
+func TestMintMeshKeySecondMintIsSilent(t *testing.T) {
+	buf := captureLog(t)
+	s := meshTestStore(t)
+	if err := mintMeshKey(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	first := buf.String()
+	if !strings.Contains(first, "minted") {
+		t.Fatalf("first mint log = %q, want it to mention minting", first)
+	}
+	buf.Reset()
+	if err := mintMeshKey(context.Background(), s); err != nil {
+		t.Fatalf("second mint must be success-by-other: %v", err)
+	}
+	if got := buf.String(); got != "" {
+		t.Fatalf("second mint (a lost CAS race) logged %q, want silence", got)
 	}
 }
 
@@ -96,6 +132,50 @@ func TestVerifyHopRefusesMalformedHeaders(t *testing.T) {
 		if verifyHop(key, "app.example.com", header, now) {
 			t.Fatalf("verifyHop(%q) = true, want false", header)
 		}
+	}
+}
+
+// The MAC is over the CANONICAL host, so a signer's and a verifier's
+// differing-but-equivalent forms of the same host must both verify against
+// the same signature: Task 4 signs one form (e.g. a home-map lookup key,
+// unlikely to carry a port), Task 3 verifies a literal net/http request Host
+// (may carry a port, whatever case and trailing dot the client sent) —
+// divergence here would be spurious refusals presenting as regional
+// flakiness, not a security property either side intends.
+func TestHopMACCanonicalizesHost(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Unix(1_766_000_000, 0)
+	canonical := signHop(key, "app.example.com", now)
+
+	// A signature made for the canonical host verifies against every
+	// equivalent form a verifier might see the request host in.
+	for _, host := range []string{
+		"app.example.com",
+		"APP.EXAMPLE.COM",
+		"App.Example.Com",
+		"app.example.com.",
+		"app.example.com:443",
+		"app.example.com.:8443",
+		"APP.EXAMPLE.COM.:443",
+	} {
+		if !verifyHop(key, host, canonical, now) {
+			t.Fatalf("verifyHop(%q) against a signature made for the canonical host = false, want true", host)
+		}
+	}
+
+	// And signing under any of those same equivalent forms produces a
+	// signature that verifies against the canonical form too — the
+	// canonicalization is symmetric, not a one-sided allowance.
+	for _, host := range []string{"APP.EXAMPLE.COM", "app.example.com.", "app.example.com:9443"} {
+		h := signHop(key, host, now)
+		if !verifyHop(key, "app.example.com", h, now) {
+			t.Fatalf("a signature made for host %q must verify against the canonical form", host)
+		}
+	}
+
+	// A genuinely different host must still refuse.
+	if verifyHop(key, "other.example.com", canonical, now) {
+		t.Fatal("a different host must still refuse — canonicalization must not collapse distinct hosts")
 	}
 }
 
@@ -187,5 +267,44 @@ func TestLoadMeshKeysReadsBothMirroredObjects(t *testing.T) {
 	}
 	if len(current) != meshKeyBytes || len(next) != meshKeyBytes {
 		t.Fatalf("key lengths = (%d, %d), want both %d", len(current), len(next), meshKeyBytes)
+	}
+}
+
+// A malformed .next — hand-written during a rotation, so a bad upload is a
+// real possibility — must not take the live current key down with it: the
+// safe response is to treat it as no rotation in flight (loudly logged),
+// never to refuse every hop fleet-wide over one bad object.
+func TestLoadMeshKeysToleratesAnUnreadableNext(t *testing.T) {
+	ctx := context.Background()
+	s := meshTestStore(t)
+	if err := mintMeshKey(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, meshKeyNextKey, []byte("not-valid-hex-zzzz"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureLog(t)
+	current, next, err := loadMeshKeys(ctx, s)
+	if err != nil {
+		t.Fatalf("loadMeshKeys with a malformed .next must not fail: %v", err)
+	}
+	if len(current) != meshKeyBytes {
+		t.Fatalf("current key length = %d, want %d — a malformed .next took the live key down with it", len(current), meshKeyBytes)
+	}
+	if next != nil {
+		t.Fatal("a malformed .next must be treated as absent (no rotation in flight), not surfaced")
+	}
+	if got := buf.String(); !strings.Contains(got, meshKeyNextKey) {
+		t.Fatalf("log = %q, want a loud mention of %s — this is an operator mistake worth paging on", got, meshKeyNextKey)
+	}
+
+	// And a signature made under the still-good current key verifies fine —
+	// the tolerance is not merely "does not error", it's "hop auth keeps
+	// working".
+	now := time.Unix(1_766_000_000, 0)
+	h := signHop(current, "app.example.com", now)
+	if !verifyHopEitherKey(current, next, "app.example.com", h, now) {
+		t.Fatal("hop auth must keep working off the current key despite the malformed .next")
 	}
 }

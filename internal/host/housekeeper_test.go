@@ -511,3 +511,52 @@ func TestHousekeeperHeldIsFalseBeforeAnyElectionIsArmed(t *testing.T) {
 		t.Fatal("housekeeperGate() reports held with no housekeeper armed")
 	}
 }
+
+// ---- mintMeshKeyLoop (multi-region backhaul spec, Part 3 Task 2's review
+// fix): the mesh key's own arming loop, independent of retentionLoop -------
+
+// Mirrors TestRetentionLoopIsAPlatformBoxJob's shape (agent_test.go): a
+// fleet box must skip before ever opening a store.
+func TestMintMeshKeyLoopIsAPlatformBoxJob(t *testing.T) {
+	const skipLine = "agent: mesh key mint loop is a platform-box job — skipped on a fleet box"
+
+	logs := captureLog(t)
+	door := newDoorFake(t)
+	for k, v := range fleetDoorEnv(door.url) {
+		t.Setenv(k, v)
+	}
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
+
+	mintMeshKeyLoop() // must return; a fleet box never reaches the loop
+
+	if got := logs(); !strings.Contains(got, skipLine) {
+		t.Fatalf("log = %q, want the skip line verbatim", got)
+	}
+	if hits := door.seen(); len(hits) != 0 {
+		t.Fatalf("door saw %+v, want zero — the skip must land BEFORE the store opens", hits)
+	}
+}
+
+// The regression guard for the Critical review finding: the mint must NOT be
+// gated on CARLOS_RELEASE_PUBKEY (retentionLoop's own gate, unrelated to the
+// mesh key) — a box missing that var still wins the housekeeper election, so
+// a mint duty tied to retentionLoop's arming would silently never run
+// fleet-wide. Proven by explicitly leaving CARLOS_RELEASE_PUBKEY unset and
+// confirming the loop still arms.
+func TestMintMeshKeyLoopArmsWithoutReleasePubkey(t *testing.T) {
+	t.Setenv("CARLOS_FLEET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
+	t.Setenv("CARLOS_RELEASE_PUBKEY", "") // deliberately unset — the whole point
+
+	buf := captureRacyLog(t)
+	// mintMeshKeyLoop never returns once armed: run it in its own goroutine
+	// (it parks in a time.Sleep for a minute, long past this test's end) and
+	// wait for the arming log line against a synchronized sink.
+	go mintMeshKeyLoop()
+
+	waitFor(t, "the mint loop to arm despite no CARLOS_RELEASE_PUBKEY", func() bool {
+		return strings.Contains(buf.String(), "agent: mesh key mint loop armed")
+	})
+}
