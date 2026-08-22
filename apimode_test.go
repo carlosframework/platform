@@ -443,7 +443,7 @@ func TestAPISessionStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary", false)
 	if err == nil {
 		t.Fatal("promote against a stable refusal must error")
 	}
@@ -490,7 +490,7 @@ func TestAPISessionPromoteSuccess(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestAPISessionPromoteNoOp(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -535,7 +535,7 @@ func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a", false)
 	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
 		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
 	}
@@ -555,7 +555,7 @@ func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a", false)
 	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
 		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
 	}

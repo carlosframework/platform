@@ -203,7 +203,9 @@ func runDeploy(args []string) {
 	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false); err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
-	res, err := sess.promote(ctx, acct, *app, *ver, channel)
+	// `carlos deploy` carries no -hotfix flag of its own — it always ships in
+	// order, so this is a plain false, never a refusal.
+	res, err := sess.promote(ctx, acct, *app, *ver, channel, false)
 	if err != nil {
 		log.Fatalf("deploy: promote: %v", err) // a stable 403's console_url surfaces in err
 	}
