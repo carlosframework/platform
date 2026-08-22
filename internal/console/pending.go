@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -26,6 +27,21 @@ import (
 // PendingChangeTTL bounds how long a proposed change waits for quorum before
 // it can no longer be confirmed or executed.
 const PendingChangeTTL = 7 * 24 * time.Hour
+
+// ConfirmChange's three refusals, as values. The console maps them onto the
+// wire (refuseConfirm: 404 / 410 / 409), and it does so with errors.Is — the
+// substring matching this replaced meant a reworded message silently became a
+// 500 telling a member to "try again" about a change that can never succeed.
+// A refusal that has to be recognised by another package's grep is not a
+// contract; these are.
+//
+// Each is wrapped with the change's id at the raise site, so the log and the
+// operator keep the detail while callers keep the value.
+var (
+	ErrNoPendingChange       = errors.New("console: no such pending change")
+	ErrPendingChangeExpired  = errors.New("console: pending change has expired")
+	ErrPendingChangeExecuted = errors.New("console: pending change has already been executed")
+)
 
 // PendingChange is one proposed, quorum-gated action.
 type PendingChange struct {
@@ -152,13 +168,13 @@ func (s *Store) ConfirmChange(id, address string, now time.Time) (*PendingChange
 		return nil, false, err
 	}
 	if pc == nil {
-		return nil, false, fmt.Errorf("console: no such pending change %q", id)
+		return nil, false, fmt.Errorf("%w %q", ErrNoPendingChange, id)
 	}
 	if now.Unix() >= pc.ExpiresAt.Unix() {
-		return nil, false, fmt.Errorf("console: pending change %q has expired", id)
+		return nil, false, fmt.Errorf("%w: %q", ErrPendingChangeExpired, id)
 	}
 	if !executedAtZero(tx, id) {
-		return nil, false, fmt.Errorf("console: pending change %q has already been executed", id)
+		return nil, false, fmt.Errorf("%w: %q", ErrPendingChangeExecuted, id)
 	}
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO pending_confirms (change_id, address, confirmed_at) VALUES (?, ?, ?)`,
 		id, address, now.Unix()); err != nil {

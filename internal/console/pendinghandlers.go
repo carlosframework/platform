@@ -636,15 +636,20 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 
 // refuseConfirm maps ConfirmChange's own refusals onto the wire. See
 // handlePendingConfirm's doc comment for why this cannot be an oracle.
+//
+// errors.Is, never the message text: these are sentinel values (pending.go)
+// precisely so that rewording a refusal cannot silently turn a 410 or a 409
+// into the 500 fallback — "please try again" is the wrong thing to tell
+// somebody about a change that expired, and a wrong status is the kind of
+// regression no test catches unless the mapping is pinned to values.
 func (s *Server) refuseConfirm(w http.ResponseWriter, r *http.Request, err error) {
-	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "no such pending change"):
+	case errors.Is(err, ErrNoPendingChange):
 		http.NotFound(w, r)
-	case strings.Contains(msg, "has expired"):
+	case errors.Is(err, ErrPendingChangeExpired):
 		s.renderMessage(w, r, http.StatusGone, "Expired",
 			"That change expired before it collected enough confirmations. Nothing has been changed — propose it again.")
-	case strings.Contains(msg, "already been executed"):
+	case errors.Is(err, ErrPendingChangeExecuted):
 		s.renderMessage(w, r, http.StatusConflict, "Already done",
 			"That change was carried out while you were confirming it. Nothing else has been changed.")
 	default:
