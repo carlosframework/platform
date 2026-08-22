@@ -847,7 +847,11 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
 		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
 			res.NoOp = true
-			res.From, _ = Rung(channel)
+			// The same fallback res.To takes above, for the same reason: the
+			// build IS on this channel (that is what makes this a repeat), so
+			// an app-defined channel names itself here too rather than
+			// reporting "" for where the build already sits.
+			res.From = res.To
 			// A repeat still reports the tag — and cuts it if a previous
 			// attempt's write failed, so re-running the same command heals a
 			// stable release that ended up nameless.

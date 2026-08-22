@@ -322,6 +322,12 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 			pc.Kind, pc.ID, len(counted), required, len(pc.Confirms), pc.Quorum)
 		return "", fmt.Errorf("that change has %d of %d confirmations", len(counted), required)
 	}
+	// From the gate onwards, this change's confirmations ARE the counted
+	// ones: every audit row below reports "%d confirmations" from here, and a
+	// trail that credited a departed member's row would record a quorum that
+	// was never met (PR #258 review, I3). The rows themselves are untouched
+	// in the database — this narrows only what the EXECUTION claims it had.
+	pc.Confirms = counted
 	if s.cfg.Key == nil {
 		return "", errors.New("no signing key on this host — the console is running read-only")
 	}
@@ -367,6 +373,25 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 // rule that moved at all invalidates the proposal before any quorum question
 // is asked, so max(stored, current) could only ever equal stored.
 func (s *Server) currentQuorum(ctx context.Context, acct *Account, app string, pc *PendingChange) (int, error) {
+	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if err != nil {
+		// Fail closed, like every other unreadable-pipeline path: a proposal
+		// whose governing rules cannot be read is not executable.
+		log.Printf("console: execute %s %s/%s: read pipeline: %v", pc.Kind, acct.Sqid, app, err)
+		return 0, errors.New("could not read the pipeline")
+	}
+	return requiredQuorum(pc, pipe)
+}
+
+// requiredQuorum is currentQuorum's pure half: max(the number stored on the
+// proposal, the target channel's rule in pipe). Shared with the DISPLAY
+// surfaces (pendingChangeViews, handleAPIPending) so a card can never promise
+// a quorum execution will not accept — one rule, one place.
+//
+// A nil pipe (legacy app, or a display caller whose best-effort read failed)
+// carries no rules, so the answer is the stored quorum: the pre-existing
+// behaviour, and the safe direction for a display.
+func requiredQuorum(pc *PendingChange, pipe *release.Pipeline) (int, error) {
 	var channel string
 	var rule func(release.ChannelRules) int
 	switch pc.Kind {
@@ -388,17 +413,45 @@ func (s *Server) currentQuorum(ctx context.Context, acct *Account, app string, p
 	default:
 		return pc.Quorum, nil
 	}
-	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
-	if err != nil {
-		// Fail closed, like every other unreadable-pipeline path: a proposal
-		// whose governing rules cannot be read is not executable.
-		log.Printf("console: execute %s %s/%s: read pipeline: %v", pc.Kind, acct.Sqid, app, err)
-		return 0, errors.New("could not read the pipeline")
-	}
 	if n := rule(channelRules(pipe, channel)); n > pc.Quorum {
 		return n, nil
 	}
 	return pc.Quorum, nil
+}
+
+// pendingTally is the two numbers every SURFACE shows for one pending change
+// — the card, the CLI list, the confirm flash and the audit row — computed
+// the way execution counts them: confirmations from current members, against
+// max(stored quorum, current rule). Best-effort by construction: a failed
+// membership read or an unreadable payload degrades to the raw row rather
+// than costing the page, and execution re-checks both for real anyway.
+//
+// The gap between this and len(pc.Confirms) is deliberately not hidden: a
+// change stuck because someone left the account shows fewer confirmations
+// than it has rows, which is the honest explanation for why it is stuck.
+func (s *Server) pendingTally(pc PendingChange, pipe *release.Pipeline) (confirmed, needed int) {
+	confirmed, needed = len(pc.Confirms), pc.Quorum
+	if counted, err := s.store.MemberConfirms(pc.AccountID, pc.ID); err != nil {
+		log.Printf("console: pending tally %s: member confirms: %v", pc.ID, err)
+	} else {
+		confirmed = len(counted)
+	}
+	if n, err := requiredQuorum(&pc, pipe); err == nil && n > needed {
+		needed = n
+	}
+	return confirmed, needed
+}
+
+// pendingPipeline is the display surfaces' best-effort pipeline read: one per
+// listing, never fatal. A WRITE door reads its own copy and refuses on error
+// (currentQuorum); a card that cannot read the pipeline still renders.
+func (s *Server) pendingPipeline(ctx context.Context, acct *Account, app string) *release.Pipeline {
+	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: pending tally %s/%s: read pipeline: %v", acct.Sqid, app, err)
+		return nil
+	}
+	return pipe
 }
 
 // staleProposal is the one refusal every kind shares: the world the proposal
@@ -612,20 +665,29 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, appPath(acct, app), http.StatusSeeOther)
 	}
-	pc, met, err := s.store.ConfirmChange(pc.ID, addr, time.Now())
+	pc, _, err := s.store.ConfirmChange(pc.ID, addr, time.Now())
 	if err != nil {
 		s.refuseConfirm(w, r, err)
 		return
 	}
-	if !met {
-		s.audit(acct, app, addr, "confirmed", fmt.Sprintf("%s (%d of %d confirmations)",
-			pendingSummary(*pc), len(pc.Confirms), pc.Quorum))
-		back("ok", fmt.Sprintf("Confirmed: %s. %d of %d confirmations.",
-			pendingSummary(*pc), len(pc.Confirms), pc.Quorum))
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), pendingTimeout)
 	defer cancel()
+	// ConfirmChange's own `met` counts ROWS against the STORED quorum, which
+	// is not what execution requires (see executePending): a change whose
+	// rule was raised, or whose confirmations include somebody who has since
+	// left the account, is not met however many rows it carries. The tally
+	// shown and audited here is the one that decides, so the flash a member
+	// gets and the row the trail keeps say the same thing the gate does.
+	// Deciding on it also keeps the not-met path a plain progress message
+	// rather than an execution that refuses a beat later.
+	confirmed, needed := s.pendingTally(*pc, s.pendingPipeline(ctx, acct, app))
+	if confirmed < needed {
+		s.audit(acct, app, addr, "confirmed", fmt.Sprintf("%s (%d of %d confirmations)",
+			pendingSummary(*pc), confirmed, needed))
+		back("ok", fmt.Sprintf("Confirmed: %s. %d of %d confirmations.",
+			pendingSummary(*pc), confirmed, needed))
+		return
+	}
 	msg, err := s.executePending(ctx, acct, app, addr, pc)
 	if err != nil {
 		back("err", "Could not carry that out: "+err.Error())
@@ -712,14 +774,23 @@ func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not read pending changes")
 		return
 	}
+	// The same tally the card shows, from one pipeline read: "confirmed" and
+	// "needed" are what EXECUTION will count, so `carlos pipeline` cannot
+	// print a change as ready when confirming it would refuse (PR #258
+	// review, I3).
+	var pipe *release.Pipeline
+	if len(list) > 0 {
+		pipe = s.pendingPipeline(r.Context(), acct, app)
+	}
 	out := make([]map[string]any, 0, len(list))
 	for _, pc := range list {
+		confirmed, needed := s.pendingTally(pc, pipe)
 		out = append(out, map[string]any{
 			"id":        pc.ID,
 			"kind":      pc.Kind,
 			"summary":   pendingSummary(pc),
-			"confirmed": len(pc.Confirms),
-			"needed":    pc.Quorum,
+			"confirmed": confirmed,
+			"needed":    needed,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"pending": out})

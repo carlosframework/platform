@@ -168,7 +168,7 @@ func (s *Store) ConfirmChange(id, address string, now time.Time) (*PendingChange
 		return nil, false, err
 	}
 	if pc == nil {
-		return nil, false, fmt.Errorf("%w %q", ErrNoPendingChange, id)
+		return nil, false, fmt.Errorf("%w: %q", ErrNoPendingChange, id)
 	}
 	if now.Unix() >= pc.ExpiresAt.Unix() {
 		return nil, false, fmt.Errorf("%w: %q", ErrPendingChangeExpired, id)

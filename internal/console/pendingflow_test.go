@@ -1017,6 +1017,103 @@ func TestExecutionMeetsTheCURRENTQuorum(t *testing.T) {
 	}
 }
 
+// TestPendingTalliesShowWhatExecutionRequires: the card, the CLI list and the
+// confirm flash must not promise a quorum execution will refuse. With the
+// rule raised from 2 to 3 underneath a live proposal, every surface has to
+// read 2 of 3 — a change sitting at "2 of 2" beside a Confirm button that
+// refuses every time it is pressed is worse than no card at all (PR #258
+// review, I3). And a confirmation from a departed member has to stop counting
+// on those same surfaces, for the same reason.
+func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
+	fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 2}})
+
+	if status, loc, body := postGated(t, fx, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
+		t.Fatalf("owner proposal = %d -> %q:\n%s", status, loc, body)
+	}
+	// Before the tightening the card reads 1/2 — pending.html's own format,
+	// asserted here so the checks after the tightening are known to be
+	// looking at the card and not at some flash that happens to say "of".
+	_, _, body := get(t, c, fx.u("/apps/widget"))
+	if !strings.Contains(body, "1/2 confirmed") {
+		t.Fatalf("card does not show 1/2 confirmed before the tightening:\n%s", body)
+	}
+
+	setPipeline(t, fx, "widget",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 3}})
+
+	// The card.
+	_, _, body = get(t, c, fx.u("/apps/widget"))
+	if !strings.Contains(body, "1/3 confirmed") {
+		t.Errorf("card shows the stored quorum, not the one execution now requires:\n%s", body)
+	}
+	if strings.Contains(body, "1/2 confirmed") {
+		t.Errorf("card still shows the superseded 1/2:\n%s", body)
+	}
+	// The CLI list.
+	token := cliToken(t, fx, "paul@keymail.dev", "code-tally-list")
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pending", token)
+	if status != http.StatusOK {
+		t.Fatalf("pending list = %d %v", status, out)
+	}
+	list, _ := out["pending"].([]any)
+	if len(list) != 1 {
+		t.Fatalf("pending list = %v, want one row", out["pending"])
+	}
+	row, _ := list[0].(map[string]any)
+	if num(t, row, "needed") != 3 || num(t, row, "confirmed") != 1 {
+		t.Errorf("CLI row = %v, want 1 of 3", row)
+	}
+
+	// The confirm flash, and the audit row behind it: kim's confirmation
+	// takes it to 2 of 3, not "2 of 2, executed".
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kim := newBrowser(t)
+	fx.setUser("kim@keymail.dev")
+	signUp(t, fx, kim, "code-kim-tally")
+	kimCSRF := sessionToken(t, fx, kim)
+	if status, loc, body := postGated(t, fx, kim,
+		fx.u("/apps/widget/pending/"+pending[0].ID+"/confirm"), url.Values{"csrf": {kimCSRF}}); status != http.StatusSeeOther {
+		t.Fatalf("second confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+	_, _, kimBody := get(t, kim, fx.u("/apps/widget"))
+	if !strings.Contains(kimBody, "2/3 confirmed") {
+		t.Errorf("after the second confirmation the card does not read 2/3:\n%s", kimBody)
+	}
+	events, err := fx.st.Events(OpsAccountID, "widget", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range events {
+		if e.Action == "confirmed" && strings.Contains(e.Detail, "2 of 3 confirmations") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no audit row recording 2 of 3 confirmations: %+v", events)
+	}
+
+	// And a departed member's row stops counting on the surfaces too.
+	if err := fx.st.RemoveMember(OpsAccountID, "kim@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/widget"))
+	if !strings.Contains(body, "1/3 confirmed") {
+		t.Errorf("card counts a departed member's confirmation:\n%s", body)
+	}
+}
+
 // TestLoosenedRuleDoesNotLowerAStoredQuorum: the ratchet only goes one way.
 // A proposal made at 3 approvals is not executable at 2 because somebody
 // lowered the rule afterwards — the confirmers agreed to a change that needed

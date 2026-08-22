@@ -272,6 +272,20 @@ func TestPipelinePromoteNamesTheChannelAsTo(t *testing.T) {
 	if got := p.Audit[len(p.Audit)-1]; got.To != "production" || got.From != "edge" {
 		t.Errorf("promotion record = %+v, want from edge to production", got)
 	}
+
+	// The repeat (a no-op) names the channel on BOTH sides: the build is on
+	// production, which is exactly what makes this a repeat, so reporting ""
+	// for where it sits would be the same empty answer one rung down.
+	again, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "production", "v1", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("repeat promote: %v", err)
+	}
+	if !again.NoOp {
+		t.Errorf("repeat promote = %+v, want NoOp", again)
+	}
+	if again.From != "production" || again.To != "production" {
+		t.Errorf("repeat promote from/to = %q/%q, want production/production", again.From, again.To)
+	}
 }
 
 // The frozen rungs are untouched: a legacy promote still reports the RUNG,
