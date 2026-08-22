@@ -976,6 +976,46 @@ func TestBackhaulSharesOneTransportAcrossAWildcardHome(t *testing.T) {
 	}
 }
 
+// The :80 half of the backhaul, carried from Task 4's review. A host homed on
+// another box is answered on 443 (the hop), so plain http:// must redirect it
+// there like any other routable host — otherwise a first-time visitor typing a
+// bare hostname in the wrong region gets a 404 for an app that is up.
+//
+// The redirect grants nothing that the 443 answer does not: it is a 302 to the
+// SAME host, never an ACME order (httpFallbackHandler's own doc records why
+// this gate is wider than Allowed's). And a verified hop can never arrive
+// here — the sending edge dials 443 — so there is no hop logic on this path.
+func TestHTTPFallbackRedirectsARemoteHomedHost(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie") // serves nothing itself
+	homedOn(t, m, "betty", "2.2.2.2", "remote.test", "*.wild.test")
+	h := e.httpFallbackHandler()
+
+	for _, host := range []string{"remote.test", "paul.wild.test"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/deep?q=1", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s: status = %d, want 302 — the host is homed on another box and 443 backhauls it", host, rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "https://"+host+"/deep?q=1" {
+			t.Fatalf("%s: Location = %q", host, loc)
+		}
+	}
+
+	// A host nothing in the deployment homes keeps today's answer exactly.
+	req := httptest.NewRequest(http.MethodGet, "http://nowhere.test/", nil)
+	req.Host = "nowhere.test"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("nowhere.test: status = %d, want the unchanged 404", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("nowhere.test: Location = %q, want none", loc)
+	}
+}
+
 // oneKeyFailingStore fails Get for one named key — a single unreadable object
 // mid-poll, the case the carry-forward exists for.
 type oneKeyFailingStore struct {

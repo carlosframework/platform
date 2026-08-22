@@ -1300,10 +1300,11 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 // fallback URL instead of a redirect into a doomed TLS handshake (no cert
 // will ever exist for them).
 //
-// This gate uses lookupUpstream, NOT Allowed: "does something answer this
-// host on 443?" is a ROUTING question (lookupUpstream's job, including its
-// one-label wildcard-alias fallback), not an issuance question (Allowed's
-// job, deliberately exact-only — see its own doc comment). A wildcard-alias
+// This gate uses lookupUpstream (and, since the backhaul, the home map), NOT
+// Allowed: "does something answer this host on 443?" is a ROUTING question
+// (lookupUpstream's job, including its one-label wildcard-alias fallback, plus
+// the deployment's other edges), not an issuance question (Allowed's job,
+// deliberately exact-only — see its own doc comment). A wildcard-alias
 // host like paul.woodstar.app resolves fine on 443 via the wildcard cert, so
 // plain http:// must redirect it rather than 404. This is safe to widen past
 // Allowed's exact match because a redirect grants nothing: it's a 302 to the
@@ -1328,6 +1329,20 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 		routable := e.tunnels != nil && host == e.tunnels.Host()
 		if !routable {
 			_, routable = e.lookupUpstream(host)
+		}
+		if !routable {
+			// A host this box does not serve but another box HOMES: 443
+			// backhauls it (the hop, edge.go's backhaul), so :80 must send the
+			// visitor there rather than 404 an app that is up — a first-time
+			// visitor typing a bare hostname lands on whichever edge DNS
+			// picked, which in a steered deployment is routinely not the home.
+			// Home() is the same wildcard-capable lookup the dial uses, is
+			// nil-safe (no deployment store ⇒ no answer), and excludes this
+			// box's own hosts, so a single-box deployment is untouched.
+			//
+			// No hop logic here on purpose: the hop dials 443, so a verified
+			// hop can never arrive on this handler at all.
+			_, _, routable = e.homes.Load().Home(host)
 		}
 		if !routable {
 			e.unknownHost(w, r)
