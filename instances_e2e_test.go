@@ -119,6 +119,21 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatalf("record = %+v, want beta/titogo created by %s", rec, addr)
 	}
 
+	// --- create -kind static: the flag reaches the record ------------------
+	// The shape `carlos deploy` mints for a static app's platform host. Here
+	// only to prove the FLAG is wired to the wire field the door has always
+	// read; the door's own acceptance of it is pinned console-side.
+	staticHost := "site." + domain
+	buf.Reset()
+	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", staticHost, "-kind", "static"})
+	staticRec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", staticHost)
+	if err != nil {
+		t.Fatalf("record after create -kind static: %v", err)
+	}
+	if staticRec.Kind != "static" {
+		t.Fatalf("record = %+v, want kind static", staticRec)
+	}
+
 	// --- list ----------------------------------------------------------------
 	buf.Reset()
 	runInstancesList([]string{"-app", "titogo", "-account", "ops"})

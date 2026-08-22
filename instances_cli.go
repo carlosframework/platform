@@ -203,6 +203,7 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 }
 
 const instancesRecordsUsage = `usage: carlos instances create -app <a> -host <h> [-region <r>] [-channel <c>]
+                                [-kind instance|service|static]
                                 [-addr <a:p,...>] [-health-path <p>] [-health-status <n>]
        carlos instances list          -app <a> [-match <substr>] [-health <slug>]
        carlos instances delete        -app <a> -host <h>
@@ -219,6 +220,11 @@ box's reconcile pass materializes the route. Common flags:
 
 create-only flags:
 
+  -kind          <k>        route class: instance (default) | service | static.
+                             A static record serves a file tree straight off
+                             its channel pointer — no process, no upstream —
+                             which is what "carlos deploy -kind static" mints
+                             for an app's platform host
   -addr          <a:p,...>  comma-separated TCP upstream set, host:port each
                              (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means
                              the platform's own default upstream
@@ -282,6 +288,7 @@ func runInstancesCreate(args []string) {
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
 	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
+	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
 	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
@@ -301,7 +308,8 @@ func runInstancesCreate(args []string) {
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
-		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel), addrs, probe)
+		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
+		strings.TrimSpace(*kind), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}

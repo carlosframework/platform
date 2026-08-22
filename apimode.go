@@ -2164,14 +2164,15 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
 		Host    string            `json:"host"`
 		Region  string            `json:"region,omitempty"`
 		Channel string            `json:"channel,omitempty"`
+		Kind    string            `json:"kind,omitempty"`
 		Addrs   []string          `json:"addrs,omitempty"`
 		Probe   *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, addrs, probe}
+	}{host, region, channel, kind, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
