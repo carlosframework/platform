@@ -20,7 +20,15 @@ import (
 // the fleet's per-box files into a deployment-wide host→home map. v1 writes
 // only `role: "home"` — the anticipated read-local role values are Task 3's
 // concern, not this file's.
-func edgesFileKey(box string) string { return "control/edges/" + box + ".json" }
+//
+// edgesFilePrefix is the flat prefix those files live under. It is named
+// rather than spelled twice because there is now a READER on this side too —
+// steering_loop.go lists it to fold the fleet's files (internal/edge's
+// homeMap has its own copy, on the far side of an import boundary this
+// package does not cross).
+const edgesFilePrefix = "control/edges/"
+
+func edgesFileKey(box string) string { return edgesFilePrefix + box + ".json" }
 
 // edgeHost is the per-host entry in edgesFile.Hosts. An object, not a bare
 // string, is deliberately load-bearing: it is read-local anticipation —

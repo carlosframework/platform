@@ -329,6 +329,11 @@ func RunAgent(args []string) {
 	// only inside retentionLoop would then silently never run fleet-wide.
 	// See mintMeshKeyLoop's own comment (housekeeper.go).
 	go mintMeshKeyLoop()
+	// The DNS steering converger (multi-region ingress spec, Part 4) — its
+	// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
+	// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
+	// nothing else, ever. See steering_loop.go.
+	go steeringLoop(reg)
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
