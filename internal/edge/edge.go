@@ -96,6 +96,12 @@ type Edge struct {
 	// because HostPolicy refuses to mint certs for unknown hosts (anything else
 	// would let strangers burn the ACME rate limit). The :80 path always works.
 	fallbackURL string
+	// steeringHost is this deployment's DNS-steering hostname
+	// (edge.<apps-domain>), or "" when the deployment does not steer — which
+	// is every deployment today. Set once at construction from the
+	// environment; see steeringprobe.go for why it is a serving concern at
+	// all.
+	steeringHost string
 	// Static serving config (EnableStatic): the deployment store the site
 	// tars are fetched from, the release pubkey channel pointers must verify
 	// against, and the on-box cache the trees are extracted into. staticStore
@@ -229,7 +235,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled()}
+	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -786,6 +792,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	// The deployment's steering health check (steeringprobe.go), answered
+	// FIRST — ahead of the tunnel hub, the hop, routing and, decisively, the
+	// unknown-host fallback. A -fallback edge redirects an unknown host with
+	// a 302, which Route53 scores as healthy: reached in that order, the one
+	// mechanism that withdraws a dead edge would report every edge alive
+	// forever. Inert (one comparison against "") unless this deployment
+	// steers.
+	if e.steeringProbe(w, r, host) {
+		return
+	}
 	// The reserved tunnel hostname is answered by the hub itself — before the
 	// route lookup, so registration cannot be intercepted by a route, and
 	// after the host:port split, so a dialer sending "tunnel.host:443" still
@@ -1320,6 +1336,14 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
+		}
+		// The steering hostname answers here too (ServeHTTP's own first
+		// branch, and the same reasoning): the health check is HTTPS today,
+		// but a :80 probe — or an operator's curl — must not be handed this
+		// edge's fallback redirect for a name that is deployment
+		// infrastructure.
+		if e.steeringProbe(w, r, host) {
+			return
 		}
 		// The reserved tunnel hostname is answered by the hub itself on 443
 		// (ServeHTTP, and Allowed's same check for issuance) but is not a

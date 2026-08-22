@@ -349,3 +349,31 @@ func desiredState(routes []registry.Route, edges []edgesFileView, appsDomain str
 ## Rollout notes (filled by Task 8 at execution)
 
 - (filled at execution)
+
+Pre-filled by Task 7 (fold into the list above at Task 8):
+
+- **A dead box is never retired by anything but the health check.** A box
+  writes `control/edges/<box>.json` and nothing ever deletes it: an
+  instance that is terminated, or simply stops running the agent, keeps
+  contributing its EIP to `desiredState` forever, so the converger keeps
+  writing a latency record for an address nobody answers on. The Route53
+  health check is the ONLY withdrawal — which is why the probe has to
+  actually pass on a live box (Task 7's edge half) — and it withdraws the
+  ANSWER, not the record. Retiring a region is therefore a two-step
+  operator action: stop the box, then delete its edges file from the
+  control bucket. Until that second step, the zone still names it.
+- **The steering env has THREE consumers on a box, not one.**
+  `CARLOS_STEERING_ZONE_ID` gates (a) the converger duty in the agent,
+  (b) the edge's steering-probe answer AND its `*.<apps-domain>` wildcard
+  parent — the cert the health check handshake needs, which no per-host
+  order can ever produce — and (c) the console's custom-domain guidance,
+  which only offers the CNAME to `edge.<apps-domain>` where the value is
+  set. All three read the same variable and validate it identically; a box
+  whose edge/console did not get it stays on the old behaviour silently
+  (dormant, not broken). The edge additionally needs a DNS provider
+  configured (`CARLOS_DNS_PROVIDER`) — without one the apps-domain
+  wildcard is never issued and every health check fails at the handshake.
+- **`PLATFORM_EDGE_IPS` must list every armed edge's EIP once steering is
+  armed**, not just the local box's: the DNS check that stamps a custom
+  domain `pointing` compares the resolved address against that list, and a
+  steered name resolves to whichever edge the resolver is nearest.

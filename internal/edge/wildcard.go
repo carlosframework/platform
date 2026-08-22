@@ -683,6 +683,37 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	if len(static) == 0 && appsDomain == "" {
 		return nil
 	}
+	// Steering (spec Part 4, steeringprobe.go): the deployment's Route53
+	// health checks handshake with SNI edge.<apps-domain>, which is one label
+	// under the apps domain — one label SHALLOWER than the per-account
+	// parents this manager derives, so nothing here covered it and every
+	// check failed at the handshake, withdrawing every record it was meant to
+	// protect. Adding the apps domain itself as a parent is the whole fix,
+	// and it is exactly what a static parent IS (CARLOS_WILDCARD_DOMAINS
+	// carries go.tito.io for the same reason: a domain whose one-label-deep
+	// hosts need certs).
+	//
+	// DNS-01 is not merely convenient here, it is the only path that works:
+	// the sole client that ever sends that SNI is the health checker, and a
+	// per-host order is triggered lazily BY a handshake and cancelled with
+	// it, so no checker-driven order could ever outlive the checker's own
+	// few-second timeout. This manager's loop orders on its own schedule,
+	// answers the challenge in our own zone, and needs no A record to exist
+	// first — which matters, because the record only appears once the
+	// converger runs.
+	//
+	// Gated on the steering zone, not on the apps domain: both production
+	// deployments set an apps domain today and neither steers, and minting an
+	// unasked-for *.<apps-domain> on them (a real ACME order, a real CT log
+	// entry, and a change to which cert their existing one-label hosts are
+	// served from) is not something a dormant feature gets to do.
+	//
+	// Read off the Edge rather than the environment a second time: New()
+	// derived it once (edge.go), so the name this box ANSWERS on and the
+	// parent it gets a certificate for cannot come from two different reads.
+	if e.steeringHost != "" {
+		static = append(static, appsDomain)
+	}
 	dns, reason := dnsProviderFromEnv()
 	if dns == nil {
 		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
