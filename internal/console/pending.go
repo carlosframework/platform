@@ -254,6 +254,39 @@ func (s *Store) PendingChange(id string, now time.Time) (*PendingChange, error) 
 	return pc, nil
 }
 
+// MemberConfirms is a change's confirming addresses filtered to those that
+// are STILL members of the account — the tally EXECUTION must count (spec §4:
+// "quorum is N distinct MEMBERS"). A confirmation is an act of standing
+// authority, and an address that has left the account has none: without this
+// filter, removing somebody from an account would leave their approvals
+// working on their way out, and an account could be brought to quorum by
+// people who are no longer in it.
+//
+// The rows are KEPT, not deleted. Who confirmed what is a true fact about the
+// past and the trail says so; what changes is only whether it still counts.
+// Confirms (the display tally on the card and the CLI list) deliberately
+// keeps showing every row — the gap between the two numbers is the honest
+// picture, and a card that quietly dropped a name would make a stuck change
+// unexplainable.
+func (s *Store) MemberConfirms(accountID int64, id string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT c.address FROM pending_confirms c
+JOIN memberships m ON m.address = c.address AND m.account_id = ?
+WHERE c.change_id = ? ORDER BY c.confirmed_at, c.address`, accountID, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // MarkExecuted stamps a change as carried out, so it stops appearing as
 // pending and can no longer be confirmed.
 func (s *Store) MarkExecuted(id string, now time.Time) error {
