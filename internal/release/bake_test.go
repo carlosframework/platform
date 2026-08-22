@@ -878,6 +878,47 @@ func TestHoldMemoryDeletionTightensBelowLegacyImmediately(t *testing.T) {
 	}
 }
 
+// TestHoldMemoryRestoredPipelineCancelsAbsencePending: the re-review probe.
+// Delete the pipeline (absence stamps the legacy default pending), then
+// restore the object BYTE-IDENTICALLY — same SetAt: a bucket-versioning
+// restore, an undo, a replay. The replay floor rightly skips the policy
+// block, but the absence-stamped pending must not survive a live verified
+// pipeline declaring more: unlanded it is cancelled, and one old-window
+// cycle later the enforced window is still the declared 24h, never the
+// legacy 0 the deletion briefly put in flight.
+func TestHoldMemoryRestoredPipelineCancelsAbsencePending(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "edge", Bake: "24h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p, now)
+	key := channelClockKey("bae", "web", "edge")
+
+	// The deletion: legacy 0 goes pending under the enforced 24h.
+	del := now.Add(time.Hour)
+	f.ObservePipeline("bae", "web", nil, del)
+	if mem := f.Holds[key]; mem.Pending != 0 || !mem.PendingAt.Equal(del) {
+		t.Fatalf("absence did not stamp the legacy pending: %+v", mem)
+	}
+
+	// The restore, byte-identical (same SetAt). The pending is no longer
+	// the live policy — it must be cancelled, and that is a change.
+	if !f.ObservePipeline("bae", "web", p, del.Add(time.Hour)) {
+		t.Fatal("cancelling the absence pending did not report changed — it would never persist")
+	}
+	if mem := f.Holds[key]; mem.Window != 24*time.Hour || mem.Pending != 0 || !mem.PendingAt.IsZero() {
+		t.Fatalf("memory after the restore = %+v, want 24h enforced with nothing pending", mem)
+	}
+
+	// Past the old window, still observing the restored pipeline: the
+	// declared 24h holds — the legacy 0 never lands.
+	if f.ObservePipeline("bae", "web", p, del.Add(25*time.Hour)) {
+		t.Fatal("a quiescent restored pipeline reported changed")
+	}
+	if mem := f.Holds[key]; mem.Window != 24*time.Hour || !mem.PendingAt.IsZero() {
+		t.Fatalf("memory past the old window = %+v, want the declared 24h still enforced", mem)
+	}
+}
+
 // TestObservePipelineNullHoldsEntryDoesNotPanic: {"holds":{"x":null}} parses
 // cleanly into a nil *holdMemory. Every loop over Holds must skip it, never
 // dereference it — a panic here takes down the adopt pass fleet-wide.

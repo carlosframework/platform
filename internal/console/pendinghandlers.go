@@ -141,8 +141,10 @@ func pendingSummary(pc PendingChange) string {
 			// "roll back Y to vX", not "promote vX to Y" — the same pin, read
 			// the way a confirmer who never asked for vX can actually judge
 			// it (Task 8 review): a rollback proposal pins the OLDER version
-			// as a promotion (Hotfix, order bypassed), and this is display
-			// only — execution is untouched.
+			// as a promotion (Hotfix, order bypassed). What lands is
+			// unchanged by the flag; execution reads it only to voice the
+			// audit row and the flash in this same rollback wording
+			// (executePendingPromote).
 			return "roll back " + p.Channel + " to " + p.Version
 		}
 		out := "promote " + p.Version + " to " + p.Channel

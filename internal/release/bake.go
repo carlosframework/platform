@@ -687,6 +687,21 @@ func (f *FirstSeen) ObservePipeline(acct, app string, p *Pipeline, now time.Time
 					mem.PendingAt = now
 				}
 			}
+			// OUTSIDE the replay floor, on every verified observation: a
+			// pending NARROWER than the currently-declared window can only
+			// have been stamped by something that is no longer the live
+			// policy — absence (the deletion ratchet), whose pipeline has
+			// since been restored byte-identically (same SetAt, so the
+			// policy block above is skipped; a same-object pending always
+			// equals its declared w). Left standing, it would land the
+			// legacy default one old-window cycle later and STAY, enforcing
+			// less than a live verified pipeline declares on every later
+			// pass. Cancel it — the closed direction: cancelling a
+			// loosening can only delay a shortening, never hasten one.
+			if mem != nil && !mem.PendingAt.IsZero() && mem.Pending < w {
+				mem.Pending, mem.PendingAt = 0, time.Time{}
+				changed = true
+			}
 		}
 		if f.checkHoldPromotion(mem, now) {
 			changed = true
