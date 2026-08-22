@@ -159,12 +159,42 @@ func TestDesiredState(t *testing.T) {
 			},
 		},
 		{
-			name:       "blank apps domain skips only the synthetic edge hostname",
+			name:       "blank apps domain skips the synthetic edge hostname AND every per-host record",
 			routes:     []registry.Route{steeredRoute("app.example.com")},
 			edges:      []edgesFileView{dublin},
 			appsDomain: "",
+			want:       nil,
+		},
+		{
+			name: "out-of-zone steered host excluded, in-zone host still lands",
+			routes: []registry.Route{
+				steeredRoute("app.example.com"),
+				steeredRoute("console.carloku.com"),
+			},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
 			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
 				{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "steered host equal to the apps domain itself (apex) lands",
+			routes:     []registry.Route{steeredRoute("example.com")},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+				{Name: "example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+			},
+		},
+		{
+			name:       "steered host merely sharing a suffix (not a subdomain) is excluded",
+			routes:     []registry.Route{steeredRoute("notexample.com")},
+			edges:      []edgesFileView{dublin},
+			appsDomain: "example.com",
+			want: []desiredRecord{
+				{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
 			},
 		},
 	}
@@ -217,6 +247,12 @@ func TestDesiredStateLogsEachSkipReason(t *testing.T) {
 			routes:  []registry.Route{{Host: "hand.example.com", Steering: "geo"}},
 			wantLog: `steering: route hand.example.com excluded: invalid steering value "geo"`,
 		},
+		{
+			name:    "out-of-zone steered host is named, with the CNAME guidance",
+			edges:   []edgesFileView{dublin},
+			routes:  []registry.Route{steeredRoute("console.carloku.com")},
+			wantLog: `steering: route console.carloku.com excluded: host is not under the apps domain "example.com" — custom domains steer via CNAME to edge.<apps-domain>`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -227,6 +263,37 @@ func TestDesiredStateLogsEachSkipReason(t *testing.T) {
 				t.Fatalf("log output =\n%s\nwant substring %q", buf.String(), tt.wantLog)
 			}
 		})
+	}
+}
+
+// TestDesiredStateBlankAppsDomainExcludesEveryPerHostRecord pins the second
+// half of the Important review finding: appsDomain == "" is not just "no
+// synthetic edge.<apps-domain> record" — with no domain there is no zone a
+// per-host route can be proven to lie under, so EVERY steered route is
+// excluded too (steeredHosts' own appsDomain == "" branch), loudly, one
+// line per route, same log family as the out-of-zone case.
+func TestDesiredStateBlankAppsDomainExcludesEveryPerHostRecord(t *testing.T) {
+	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
+	buf := captureLog(t)
+
+	got := desiredState(
+		[]registry.Route{steeredRoute("app.example.com"), steeredRoute("other.example.com")},
+		[]edgesFileView{dublin},
+		"",
+	)
+	if got != nil {
+		t.Fatalf("desiredState() = %#v, want nil (no domain, no synthetic hostname, no per-host record)", got)
+	}
+
+	logged := buf.String()
+	for _, want := range []string{
+		`steering: route app.example.com excluded: no apps domain configured`,
+		`steering: route other.example.com excluded: no apps domain configured`,
+		"custom domains steer via CNAME to edge.<apps-domain>",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log output =\n%s\nwant substring %q", logged, want)
+		}
 	}
 }
 

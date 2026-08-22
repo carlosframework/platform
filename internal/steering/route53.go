@@ -931,6 +931,16 @@ func distinctEIPs(want []desiredRecord) []string {
 // converger only ever sees one such name and needs no special case: whether
 // it came from the synthetic mint or from a real route, it is the same record
 // and the same SNI name.
+//
+// The prefix-only match here relies on steeredHosts' in-zone check
+// (steering.go): every per-host record in want already lies under
+// appsDomain, so an "edge."-prefixed Name reaching this function can only
+// ever be the one true edge.<apps-domain> hostname, never some other
+// zone's "edge.something-else.com" riding along by coincidence of prefix.
+// That in-zone filter is what makes this match order-independent; it was
+// added for a different reason (a steered host outside the zone wedges
+// Route53's whole batch) but closes this hostname's own would-be
+// ambiguity as a side effect.
 func steeringHostname(want []desiredRecord) string {
 	for _, rec := range want {
 		if strings.HasPrefix(rec.Name, "edge.") {
