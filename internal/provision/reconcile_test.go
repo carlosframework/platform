@@ -1826,6 +1826,219 @@ func TestReconcileRefusesAdoptInstanceRouteForStaticRecord(t *testing.T) {
 	}
 }
 
+// ---- serving classes (multi-region ingress design, Part 3's table) ---------
+//
+// The same deployment seen from two PLATFORM boxes: the record's home region
+// ("ie") and another one ("us"), both serving the tito pool. Everything below
+// asks the same question of one record — "does the far box materialize it?" —
+// and the answer is the record's serving class.
+
+func homeBoxCfg() ReconcileConfig {
+	return ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+}
+
+func farBoxCfg() ReconcileConfig {
+	return ReconcileConfig{Region: "us", Pools: []string{"tito"}, DataDir: "/data"}
+}
+
+// titoRecord is the tito-app fixture every serving-class case below mutates:
+// homed in "ie", in the "tito" pool, on the stable channel.
+func titoRecord(sqid, host string) Record {
+	return Record{Schema: 1, Host: host + ".go.tito.io", Slug: host, App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()}
+}
+
+// A static (bake-served) record is materialized by EVERY platform box in the
+// deployment, not only its home: the edge resolves the app's channel pointer
+// out of the same bucket every box already reads, so no box needs the home box
+// to serve it. Spec Part 3, class "Everywhere".
+func TestReconcileStaticIsMaterializedOnEveryPlatformBox(t *testing.T) {
+	s, sqid := setup(t)
+	rec := titoRecord(sqid, "site")
+	rec.Kind = "static"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, farBoxCfg()); err != nil {
+		t.Fatal(err)
+	}
+	got := mustGet(t, reg, "site.go.tito.io")
+	if !got.Provisioned || got.Kind != "static" {
+		t.Fatalf("far box did not materialize the static record: %+v", *got)
+	}
+	// The row still carries the RECORD's region — the record is the desired
+	// state and routeFor is its one renderer, so a far box's copy and the home
+	// box's copy are the same route, byte for byte.
+	if got.Region != "ie" {
+		t.Errorf("Region = %q, want the record's own %q", got.Region, "ie")
+	}
+	if got.Socket != "" || got.DBPath != "" || got.Hibernate {
+		t.Errorf("a static route grew a process shape on the far box: %+v", *got)
+	}
+}
+
+// An addr route whose upstreams are all publicly dialable is materialized
+// everywhere too — every edge probes and dials the same public backends. Spec
+// Part 3, class "Everywhere, probed".
+func TestReconcilePublicAddrIsMaterializedOnEveryPlatformBox(t *testing.T) {
+	s, sqid := setup(t)
+	one := titoRecord(sqid, "pub")
+	one.Kind = "service"
+	one.Addr = "203.0.113.10:443"
+	many := titoRecord(sqid, "pubs")
+	many.Kind = "service"
+	many.Addrs = []string{"203.0.113.11:443", "198.51.100.7:443"}
+	for _, rec := range []Record{one, many} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, farBoxCfg()); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"pub.go.tito.io", "pubs.go.tito.io"} {
+		if got := mustGet(t, reg, host); !got.Provisioned {
+			t.Errorf("%s: far box did not materialize a public-upstream record: %+v", host, *got)
+		}
+	}
+}
+
+// The home-boxed classes, unchanged: the process backing them exists on
+// exactly ONE box, so a far box must still refuse every one of them. This is
+// the refusal test the class change is only safe with.
+func TestReconcileHomeBoxedClassesStayHomeBoxed(t *testing.T) {
+	s, sqid := setup(t)
+	socketed := titoRecord(sqid, "exec") // no kind, no addr: the socket/exec shape
+	loopback := titoRecord(sqid, "loop")
+	loopback.Kind = "service"
+	loopback.Addr = "127.0.0.1:8090"
+	private := titoRecord(sqid, "priv")
+	private.Kind = "service"
+	private.Addrs = []string{"10.0.0.5:3000"}
+	unitOwned := titoRecord(sqid, "unit")
+	unitOwned.Addr = "203.0.113.20:8090"
+	unitOwned.Unit = "console.service"
+	named := titoRecord(sqid, "named")
+	named.Kind = "service"
+	named.Addr = "backend.example.com:443"
+	for _, rec := range []Record{socketed, loopback, private, unitOwned, named} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, farBoxCfg()); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"exec.go.tito.io", "loop.go.tito.io", "priv.go.tito.io",
+		"unit.go.tito.io", "named.go.tito.io"} {
+		if rt, err := reg.Get(host); err != nil || rt != nil {
+			t.Errorf("%s: a home-boxed record materialized on a foreign box: %+v %v", host, rt, err)
+		}
+	}
+	// ...and every one of them still materializes on its OWN box.
+	if err := Reconcile(ctx, s, reg, homeBoxCfg()); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"exec.go.tito.io", "loop.go.tito.io", "priv.go.tito.io",
+		"unit.go.tito.io", "named.go.tito.io"} {
+		mustGet(t, reg, host)
+	}
+}
+
+// Pool is a TENANCY boundary, not a geography: widening the region half of the
+// gate must not widen the pool half. A static record in the tito pool stays
+// off a box that does not serve that pool, however far it travels.
+func TestReconcileEverywhereClassStillRespectsThePool(t *testing.T) {
+	s, sqid := setup(t)
+	rec := titoRecord(sqid, "site")
+	rec.Kind = "static"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	// A far box serving only the shared "" pool (nil Pools), and one serving
+	// somebody else's pool.
+	for _, cfg := range []ReconcileConfig{
+		{Region: "us", DataDir: "/data"},
+		{Region: "us", Pools: []string{"eleven"}, DataDir: "/data"},
+	} {
+		if err := Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if rt, err := reg.Get("site.go.tito.io"); err != nil || rt != nil {
+			t.Fatalf("pools %v: a static record crossed a pool boundary: %+v %v", cfg.Pools, rt, err)
+		}
+	}
+}
+
+// Fleet placement is the other tenancy boundary, and it is refused from BOTH
+// sides: a customer fleet's static site is not served by the platform's boxes,
+// and a customer's fleet box does not pick up the platform's static records.
+// (registry.FleetPlacement is the grammar — "fleet/<name>" in the Region.)
+func TestReconcileFleetPlacementIsNeverEverywhere(t *testing.T) {
+	s, sqid := setup(t)
+	onFleet := titoRecord(sqid, "pisite")
+	onFleet.Kind = "static"
+	onFleet.Region = "fleet/pi"
+	platform := titoRecord(sqid, "site")
+	platform.Kind = "static"
+	for _, rec := range []Record{onFleet, platform} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+
+	// A platform box must not serve the fleet's site...
+	if err := Reconcile(ctx, s, reg, farBoxCfg()); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("pisite.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("a fleet-placed static record materialized on a platform box: %+v %v", rt, err)
+	}
+	// ...and the fleet's own box must not pick up the platform's.
+	fleetReg := regWith(t)
+	if err := Reconcile(ctx, s, fleetReg, ReconcileConfig{Region: "fleet/pi", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := fleetReg.Get("site.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("a platform static record materialized on a customer fleet box: %+v %v", rt, err)
+	}
+	mustGet(t, fleetReg, "pisite.go.tito.io") // its own placement, unchanged
+}
+
+// The other half of adopting everywhere: retiring everywhere. A far box that
+// mints an everywhere-class route from a record must remove it when that
+// record goes, or the widened mint gate leaves an immortal route serving a
+// retired site on every box but its home.
+func TestReconcileRemovesEverywhereRouteWhenItsRecordGoes(t *testing.T) {
+	s, sqid := setup(t)
+	rec := titoRecord(sqid, "site")
+	rec.Kind = "static"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := farBoxCfg()
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "site.go.tito.io")
+
+	if err := DeleteRecord(ctx, s, sqid, "tito", "site.go.tito.io"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("site.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("a far box's everywhere-class route outlived its record: %+v %v", rt, err)
+	}
+}
+
 // TestRouteForCarriesAddrsAndHealth is Task 3's mint-side proof: a record
 // with an explicit multi-upstream Addrs set mints a route whose Addrs is the
 // comma-joined string and whose Health carries a fully-materialized default
