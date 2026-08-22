@@ -6,7 +6,7 @@
 // full verb (flag parsing, printing) against the same kind of fake console,
 // credentials written straight to disk. Usage-error paths (log.Fatal, would
 // kill an in-process test binary) run as a real subprocess, carlosTestEnv +
-// scratch cmd.Dir per CLAUDE.md's rule.
+// scratch cmd.Dir per AGENTS.md's rule.
 package main
 
 import (
@@ -529,7 +529,7 @@ func TestRunDomainsAttachWildcardFlagSentOnlyWhenNamed(t *testing.T) {
 // malshaped arguments as a real subprocess (buildCarlos) — the only way to
 // observe a log.Fatal/os.Exit refusal without killing the test binary.
 // carlosTestEnv masks CARLOS_CREDENTIALS/HOME/CARLOS_CONSOLE and cmd.Dir is
-// a scratch dir (CLAUDE.md's rule), so a case that DID try to dial out would
+// a scratch dir (AGENTS.md's rule), so a case that DID try to dial out would
 // fail on "not logged in", not silently succeed.
 func TestDomainsCLIUsageErrors(t *testing.T) {
 	bin := buildCarlos(t)

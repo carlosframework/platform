@@ -11,7 +11,7 @@ import (
 // and msg is omitempty, and a record written by a future revision with keys
 // this one has never heard of still parses. Live chunks exist in production
 // buckets from the moment this ships — anything written before a change
-// must still parse (CLAUDE.md wire-shape rule).
+// must still parse (AGENTS.md wire-shape rule).
 func TestRecordWireShapeIsAdditive(t *testing.T) {
 	r := Record{
 		TS:  time.Date(2026, 8, 10, 14, 3, 11, 482913000, time.UTC),

@@ -184,7 +184,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 				// A value THIS binary doesn't understand, in a bundle that
 				// does state one: a statement, so it decides — treated as
 				// not opted in, loudly, once per bundle per pass, never a
-				// hard failure (additive discipline, CLAUDE.md).
+				// hard failure (additive discipline, AGENTS.md).
 				fmt.Printf("  %s/%s: config: exec_delivery %q in environment %q is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, eb.m.ExecDelivery, env)
 				c, decided = optedInRes{v: false, known: true}, true
 			}
@@ -233,7 +233,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		default:
 			// A manifest a NEWER carlos wrote with a value THIS binary
 			// doesn't understand must not brick this box's sync (additive
-			// discipline, CLAUDE.md) — ignore it, loudly, once, and treat
+			// discipline, AGENTS.md) — ignore it, loudly, once, and treat
 			// the app as not opted in rather than refusing the whole pass.
 			fmt.Printf("  %s/%s: config: exec_delivery %q in the default bundle is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, def.m.ExecDelivery)
 			c = optedInRes{v: false, known: true}

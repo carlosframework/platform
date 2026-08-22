@@ -706,7 +706,7 @@ func TestSyncExecUnoptedAddrRouteIsSkipped(t *testing.T) {
 }
 
 // TestSyncExecUnrecognizedExecDeliveryValueIgnoredNotFatal covers additive
-// discipline (CLAUDE.md): a manifest a NEWER carlos wrote, carrying an
+// discipline (AGENTS.md): a manifest a NEWER carlos wrote, carrying an
 // exec_delivery value this binary doesn't understand, must not brick this
 // box's sync — the whole pass must still succeed, the unknown value must
 // be treated as "not opted in" (not a fatal error, not silently treated

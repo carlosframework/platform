@@ -452,7 +452,7 @@ func TestLadderEnvironmentAndProdWiredVisibleToNonOwner(t *testing.T) {
 
 // A canary promoted moments ago — exactly what every real promotion through
 // this console produces, Promote always stamping "now" — must carry no
-// expired badge. This is the case CLAUDE.md's own console route is in on
+// expired badge. This is the case AGENTS.md's own console route is in on
 // every deploy (canary/console, re-promoted each time): a false positive
 // here would badge the console's own production traffic as neglected.
 func TestLadderFreshCanaryCarriesNoExpiredBadge(t *testing.T) {
