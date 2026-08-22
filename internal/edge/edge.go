@@ -1875,8 +1875,16 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 		},
 		TLSHandshakeTimeout:   backhaulDialTimeout,
 		ResponseHeaderTimeout: backhaulHeaderTimeout,
-		MaxIdleConns:          32,
-		IdleConnTimeout:       90 * time.Second,
+		// PER-HOST as well as in total, which is where this diverges from
+		// unixProxy/tcpProxy's bare MaxIdleConns: their pool key is one constant
+		// localhost authority, so the stdlib default of 2 idle conns per host is
+		// really 2 per BACKEND. Here the key is the hostname, so the default
+		// would cap each backhauled host at 2 — and the third concurrent request
+		// to a busy host would pay the cross-region TCP+TLS handshake this cache
+		// exists to avoid. Equal to MaxIdleConns so the total is the only bound.
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	// Two requests for a box nobody has dialled yet can both build one; the
 	// loser's transport is simply dropped, having opened nothing and started no
