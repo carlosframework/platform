@@ -1518,6 +1518,74 @@ func TestBounceStopsAwakeInstanceOnly(t *testing.T) {
 	}
 }
 
+// BounceIfStale is the root→agent bounce relay's adjudicator (internal/host's
+// marker files): a marker is a request to LOOK, never an instruction to cycle,
+// so the whole cycle decision is re-derived here from live state — awake AND
+// execed build no longer matching the live symlink — with ZERO grace, because
+// the marker names a committed adoption rather than drift of unknown cause.
+// The refusals below are the stale-marker safety property this feature hangs
+// on: a marker orphaned by an agent crash, a box reboot, or a rolled-back
+// repoint meets a child that matches its symlink, and must never cost a cycle.
+func TestBounceIfStaleCyclesOnlyADriftedAwakeChild(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour) // idle far away — isolate the relay path
+	var ver atomic.Value                      // the modeled live/<host> symlink target
+	ver.Store("v1")
+	a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+	b.execVerFn = func() string { return ver.Load().(string) }
+
+	release, err := a.beginRequest(context.Background(), testRoute("relay.example.com"))
+	if err != nil {
+		t.Fatalf("beginRequest: %v", err)
+	}
+	release()
+
+	// Awake and converged — the stale-marker case: no cycle, still awake.
+	if a.BounceIfStale("relay.example.com") {
+		t.Fatal("BounceIfStale cycled a child already on the live build — a stale marker would cost a spurious cycle")
+	}
+	a.mu.Lock()
+	st := a.entries["relay.example.com"].state
+	a.mu.Unlock()
+	if st != actAwake {
+		t.Fatalf("state after refused BounceIfStale = %v, want actAwake", st)
+	}
+
+	// A host that was never woken: nothing to cycle — and nothing to START.
+	if a.BounceIfStale("never-woken.example.com") {
+		t.Fatal("BounceIfStale(unknown host) = true, want false")
+	}
+
+	// Symlink unreadable: unknown is not stale (ConvergeDecision's rule).
+	a.liveVer = func(string) (string, error) { return "", errors.New("readlink boom") }
+	if a.BounceIfStale("relay.example.com") {
+		t.Fatal("BounceIfStale cycled on a symlink read error")
+	}
+	a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+
+	// The repoint lands: cycle NOW — no ConvergeGrace, no second look.
+	ver.Store("v2")
+	if !a.BounceIfStale("relay.example.com") {
+		t.Fatal("BounceIfStale refused a genuinely drifted awake child")
+	}
+	a.mu.Lock()
+	st = a.entries["relay.example.com"].state
+	a.mu.Unlock()
+	if st != actStopping {
+		t.Fatalf("state after BounceIfStale = %v, want actStopping", st)
+	}
+	// Mid-stop: refused — a marker consumed twice can only cycle once.
+	if a.BounceIfStale("relay.example.com") {
+		t.Fatal("BounceIfStale(already stopping) = true, want false")
+	}
+	waitFor(t, "relay cycle", func() bool { return a.entryCount() == 0 })
+	if !b.lastProc().isStopped() {
+		t.Fatal("drifted instance's process was not stopped")
+	}
+	if !b.lastRep().isClosed() {
+		t.Fatal("relay cycle skipped the final checkpoint / lease release")
+	}
+}
+
 // Owns is the external-socket advisory's predicate (issue #17): a live entry
 // in ANY state means whatever serves the host's socket is this activator's own
 // child, so a host draining its SIGTERM must still read as owned — otherwise

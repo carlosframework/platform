@@ -495,14 +495,18 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 		// when this sandboxed process cannot write the version store, and all
 		// it does is ask the root pass to do the part this one cannot.
 		//
-		// RestartHibernating, by contrast again, belongs HERE and not in
-		// RunAdopt: this process owns the exec children, so it is the only one
-		// whose restart callback can reach a warm hibernator at all. Without
-		// it the pass would split on the Hibernate FLAG and hand every exec
-		// instance the pure repoint — the flag says "may sleep", and a busy
-		// instance would go on serving the binary its symlink no longer names
-		// until it happened to go idle. Safe because makeRestartRoute cannot
-		// start a process on either of its paths; see release.RestartHibernating.
+		// RestartHibernating belongs HERE above all: this process owns the
+		// exec children, so it is the only one whose restart callback can
+		// reach a warm hibernator DIRECTLY. Without it the pass would split
+		// on the Hibernate FLAG and hand every exec instance the pure
+		// repoint — the flag says "may sleep", and a busy instance would go
+		// on serving the binary its symlink no longer names until it
+		// happened to go idle. Safe because makeRestartRoute cannot start a
+		// process on any of its paths; see release.RestartHibernating.
+		// (RunAdopt sets the option too, since the bounce relay — its exec
+		// arm can only ASK this process, via the relay marker, but on a
+		// hardened box where every stage relays to root that ask is the one
+		// path that reaches a warm exec child at all; see rootPassOpts.)
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart)); err != nil {
@@ -966,6 +970,7 @@ type fastDeps struct {
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
+	bounceLeg    func()                    // the root→agent bounce relay's consumer (bounce_relay.go), or a test hook
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1114,6 +1119,17 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     the sweep, members still unstaged back off; staged members clear
 //     their backoff state.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
+	// The root→agent bounce relay (bounce_relay.go), consumed on EVERY tick
+	// rather than riding the serial like the restart leg does: the root pass
+	// that writes these markers is started by carlos-stage.path or the hourly
+	// timer, so its repoint — and its marker — land AFTER the serial move
+	// this loop already consumed, and gating on the NEXT move would sit on
+	// the request until something unrelated bumped it. Local disk only (one
+	// ReadDir of the data dir), so the idle budget stays one serial GET per
+	// tick and no store reads.
+	if d.bounceLeg != nil {
+		d.bounceLeg()
+	}
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
 	case err != nil:
@@ -1248,6 +1264,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 			}
 			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 		},
+		// The root→agent bounce relay's consumer: root's adopt pass repoints
+		// symlinks this process's children exec'd, and asks — per host, via
+		// <dataDir>/<host>.bounce-requested — for the cycle only their parent
+		// can perform. BounceIfStale, not Bounce: the marker is a request to
+		// look, and the cycle decision is re-derived against the live symlink
+		// so a stale marker can never cost a spurious cycle.
+		bounceLeg: func() { bounceRequestPass(dd, bounceIfStaleFn(svc)) },
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
 	for {
@@ -2163,22 +2186,29 @@ func systemctlTryRestartUnit(unit string) error {
 }
 
 // rootRestartRoute is the root adopt pass's restart callback (RunAdopt, out of
-// carlos-adopt.service): no bounce. That process has no activator and no
-// children of its own — the exec instances belong to the agent, and another
-// process's children are not its to stop. With bounce nil the dispatch's arm
-// 3 is unreachable and every route it used to try-restart by host still is,
-// byte-identically; what it gains is arm 1.
+// carlos-adopt.service): no bounce OF ITS OWN. That process has no activator
+// and no children — the exec instances belong to the agent, and another
+// process's children are not its to stop. What its exec arm holds instead is
+// requestAgentBounce (bounce_relay.go): a marker write asking the agent to
+// cycle the child, adjudicated over there against live state. The requester
+// always answers false — a request is not a bounce — so every route this
+// callback used to try-restart by host still is, byte-identically (including
+// issue #14's unstamped unit tenant, which that fallthrough alone cycles);
+// what changed is that the repoint no longer strands a warm exec child on its
+// old binary for ConvergeGrace. Arm 1 it keeps as before.
 //
-// Arm 1 has to be HERE, not only on the agent's in-process loops, and the
-// reason is the sandbox. carlos-edge.service runs as User=carlos with
+// Both arms have to be HERE, not only on the agent's in-process loops, and
+// the reason is the sandbox. carlos-edge.service runs as User=carlos with
 // ProtectSystem=strict and ReadWritePaths=/data /run/carlos, so the agent
 // cannot write /opt/carlos: on a real box its pass reports the stage as
 // blocked and relays to this verb (carlos-stage.path), which does the
-// staging, the repoint, the restart and the version stamp. A restart arm
-// wired only into the agent would therefore be a restart arm the consoles
-// never reach.
-func rootRestartRoute(reg *registry.Registry) func(host string) error {
-	return makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, nil)
+// staging, the repoint, the restart and the version stamp — after which the
+// agent's own pass short-circuits on cur == ver and never consults its
+// restart callback at all. A restart arm wired only into the agent would
+// therefore be a restart arm a hardened box never reaches — for the consoles
+// (arm 1) and for every warm exec child (the relay) alike.
+func rootRestartRoute(reg *registry.Registry, dd string) func(host string) error {
+	return makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, requestAgentBounce(dd))
 }
 
 // bounceFn adapts an activator to makeRestartRoute's bounce parameter,
@@ -2190,6 +2220,33 @@ func bounceFn(svc *activator.Service) func(host string) bool {
 		return nil
 	}
 	return svc.Bounce
+}
+
+// rootPassOpts is the option set RunAdopt's release pass carries — minus the
+// hourly-only canary nag, which the caller appends for the modes that want it
+// — split out, like fastPassOpts, so a test can exercise the real builder
+// (TestRootPassAsksAgentToBounceHibernatingExecRoute).
+//
+// WithCapabilities and BakeDir are the two this verb always had. What the
+// bounce relay adds is RestartHibernating, and without it the relay would be
+// dead code for almost every exec instance on the box: provision MINTS exec
+// instances hibernate-flagged, and a hibernate-flagged route on a pass
+// without this option gets the pure symlink repoint — the restart callback,
+// and therefore requestAgentBounce's marker, is never consulted for it. The
+// option's contract ("only a callback that cannot start a process") holds
+// for rootRestartRoute's callback on every arm: try-restart is a no-op on a
+// stopped or absent unit, and the exec arm's marker is a file write the
+// agent adjudicates against an AWAKE child only (activator.BounceIfStale) —
+// so "an adopt pass never wakes a sleeping host" survives unchanged. The
+// cost for a genuinely sleeping exec host is one marker the agent clears as
+// a no-op plus one try-restart of an absent unit, per version change per
+// host — the same shape the agent's own loops have always paid.
+func rootPassOpts(dd string, restart func(host string) error) []release.PassOption {
+	return []release.PassOption{
+		release.WithCapabilities(caps.Ops{}),
+		release.BakeDir(dd),
+		release.RestartHibernating(restart),
+	}
 }
 
 // openDeployStore opens the release store the box adopts from:
@@ -2388,12 +2445,16 @@ func RunAdopt(args []string) {
 	// -unit` refuses to stamp — so config sync sees no unit-named route by
 	// construction. It is handed the same callback anyway because there should
 	// be ONE restart dispatch on this pass, not two that could drift.
-	restart := rootRestartRoute(reg)
+	restart := rootRestartRoute(reg, dataDir())
 	// The restart-request half, and the ONE place it dispatches from —
 	// including for exec-backed routes, whose children belong to the agent:
 	// rootRestartRoute's try-restart arm reaches a carlos-app@ unit, and an
 	// exec child that this pass cannot cycle is cycled by nothing else, which
-	// is a real limit of the -restart-only path recorded in restartPass.
+	// is a real limit of the -restart-only path recorded in restartPass. The
+	// bounce relay does NOT lift it, deliberately: the exec arm's marker asks
+	// the agent to converge the child onto its live symlink, and a restart
+	// request moves no symlink, so the agent clears those markers as the
+	// no-ops they are rather than cycling on a request it cannot verify.
 	//
 	// -restart-only returns here: no config sync, no capability converge, no
 	// release.Pass, no nag, and — above all — no release public key, which is
@@ -2502,7 +2563,7 @@ func RunAdopt(args []string) {
 	// config sync stay: both are jobs only this root pass can do, and a
 	// newly staged version wants its unit shape and env file converged with
 	// it, not an hour later.
-	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir())}
+	passOpts := rootPassOpts(dataDir(), restart)
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}

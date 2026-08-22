@@ -177,12 +177,19 @@ func OnStageBlocked(fn func(host, ver string, err error)) PassOption {
 // running. Nothing on either path can start a process. A callback that could
 // start one belongs on the awake loop only.
 //
-// DO NOT pass this from RunAdopt (carlos-adopt.service). That process is not
-// the activator's parent: the exec children belong to the agent, so its only
-// available restart is systemctl, which cannot reach them — offering it
-// sleepers would buy nothing and cost a try-restart per sleeping host per
-// version change. Set by the agent's in-process adoptLoop/fastConvergeLoop
-// alone, the two loops that run inside the process owning the children.
+// Root's makeRestartRoute (host.rootRestartRoute) qualifies the same way
+// since the bounce relay: its exec arm writes a marker file asking the agent
+// to cycle the child — a write starts nothing, and the agent acts on it only
+// for a child that is already awake (activator.BounceIfStale). That is what
+// made it correct for RunAdopt (carlos-adopt.service) to set this option,
+// which it now does. Before the relay it deliberately did not: root is not
+// the activator's parent, so its only reach was systemctl, which cannot
+// touch the agent's children — offering it sleepers bought nothing and cost
+// a try-restart per sleeping host per version change. With the relay it buys
+// the one restart a hardened box was missing (the agent's own pass
+// short-circuits on cur == ver after root stages and repoints, so ROOT's
+// callback is the only one consulted there), and the try-restart-per-sleeper
+// cost is unchanged from what the agent's loops have always paid.
 //
 // Sleepers are still adopted AFTER every awake host and still poison a bad
 // build the same way, both unchanged: the option decides who the callback
@@ -858,10 +865,13 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	//
 	// A hibernating route converges here too: a drop-in is unit text, not a
 	// wake, and nothing below starts it. (It reaches this with restart == nil
-	// on an ordinary pass, or with the RestartHibernating callback on the
-	// agent's loops — which cannot start anything either. In practice this
-	// branch is root-only regardless: cfg.capsOps is set by RunAdopt alone,
-	// and RunAdopt does not set RestartHibernating.)
+	// on a bare-option pass, or with the RestartHibernating callback — which
+	// cannot start anything either. Since the bounce relay, RunAdopt sets
+	// RestartHibernating too, so on the root pass — the only one with
+	// cfg.capsOps armed — a hibernating route arrives with restart != nil
+	// and capabilityPlan therefore arms DeferRestart for it. That changes
+	// nothing in practice: caps.Converge refuses Daemon+Hibernate outright,
+	// and every DeferRestart suppression is daemon-gated.)
 	var (
 		prev      caps.Snapshot
 		plan      caps.Plan
@@ -1012,14 +1022,17 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if rt.Hibernate {
 		// Two different facts, one grep. With no restart callback this pass
 		// genuinely only moved a symlink, and the next wake is when the new
-		// version runs. With one (RestartHibernating, the agent's loops) the
-		// callback has ALREADY been consulted above: a warm exec child was
-		// bounced onto ver a few lines ago, and a sleeping one was a no-op.
-		// Which of the two happened is makeRestartRoute's to log — it prints
-		// the bounce — so this line stops claiming the sleeping case for
-		// both, rather than growing a third state to track.
+		// version runs. With one (RestartHibernating — the agent's loops, and
+		// RunAdopt since the bounce relay) the callback has ALREADY been
+		// consulted above: a warm exec child was bounced onto ver a few lines
+		// ago (or, on the root pass, the agent was asked to bounce it), and a
+		// sleeping one was a no-op. Which of those happened is the callback's
+		// to log — makeRestartRoute prints the bounce, requestAgentBounce
+		// prints the ask — so this line only says the callback was consulted,
+		// rather than claiming a cycle this pass may not have performed or
+		// growing a third state to track.
 		if restart != nil {
-			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — bounced if awake, else runs it on next wake)\n", rt.Host, cur, ver, channel)
+			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — restart callback consulted; runs it on next wake if asleep)\n", rt.Host, cur, ver, channel)
 		} else {
 			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — runs it on next wake)\n", rt.Host, cur, ver, channel)
 		}

@@ -712,7 +712,7 @@ func TestRootRestartRouteCarriesTheNamedUnitArm(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if err := rootRestartRoute(reg)("console.carloku.com"); err != nil {
+	if err := rootRestartRoute(reg, t.TempDir())("console.carloku.com"); err != nil {
 		t.Fatalf("root restart: %v", err)
 	}
 	got, err := os.ReadFile(callLog)
@@ -830,7 +830,7 @@ func TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart(t *testing.T) {
 	log.SetOutput(&journal)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	restart := rootRestartRoute(reg)
+	restart := rootRestartRoute(reg, t.TempDir())
 	if err := release.Pass(ctx, reg, s, pub, optDir, restart); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
