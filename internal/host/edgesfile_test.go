@@ -271,11 +271,14 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 
 // FINDING 5 (task 1, 2026-08-22): region is additive to the pinned schema —
 // this extends FINDING 4's raw-body pin rather than replacing it. Two
-// bodies, byte for byte: CARLOS_REGION unset must produce the IDENTICAL
-// bytes FINDING 4 already pins (no "region" key at all, omitempty), and
-// CARLOS_REGION set must insert exactly `"region":"eu-west-1"` between
-// "eip" and "generation" — the struct field order — with nothing else
-// disturbed.
+// bodies, byte for byte: an unresolved region (edgesFileRegion's "" case —
+// off EC2, no CARLOS_AWS_REGION override) must produce the IDENTICAL bytes
+// FINDING 4 already pins (no "region" key at all, omitempty), and a
+// resolved region must insert exactly `"region":"eu-west-1"` between "eip"
+// and "generation" — the struct field order — with nothing else disturbed.
+// This test drives edgesFilePass directly with the resolved value; the
+// resolution contract itself (override wins, IMDS otherwise, trimmed) is
+// pinned separately in TestEdgesFileRegionResolution.
 func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
@@ -326,6 +329,77 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
 		}
 	})
+}
+
+// Plan re-ruling (2026-08-23, review catch): CARLOS_REGION is the CARLOS
+// placement code ("ie"), NOT an AWS region — Task 5's
+// ChangeResourceRecordSets would reject it batch-wide, so the field's
+// value must come from CARLOS_AWS_REGION / IMDS instead, never
+// CARLOS_REGION. edgesFileRegion is the pure half of that contract
+// (getenv/probe-injectable, domainsTickConfig's own shape) — this pins
+// override-wins, unset-and-no-probe-answer → "", and trimming on both
+// inputs, all without a live IMDS server.
+func TestEdgesFileRegionResolution(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	cases := []struct {
+		name   string
+		env    map[string]string
+		probed string
+		want   string
+	}{
+		{
+			name:   "override set wins over the probed value",
+			env:    map[string]string{"CARLOS_AWS_REGION": "eu-west-1"},
+			probed: "us-east-1",
+			want:   "eu-west-1",
+		},
+		{
+			name:   "override set, untrimmed, wins and is trimmed",
+			env:    map[string]string{"CARLOS_AWS_REGION": "  eu-west-1  "},
+			probed: "us-east-1",
+			want:   "eu-west-1",
+		},
+		{
+			name:   "override unset falls back to the probed value",
+			env:    map[string]string{},
+			probed: "eu-west-1",
+			want:   "eu-west-1",
+		},
+		{
+			name:   "override unset, probed value untrimmed, is trimmed",
+			env:    map[string]string{},
+			probed: "  eu-west-1  ",
+			want:   "eu-west-1",
+		},
+		{
+			name:   "CARLOS_REGION (the placement code) is never consulted",
+			env:    map[string]string{"CARLOS_REGION": "ie"},
+			probed: "",
+			want:   "",
+		},
+		{
+			name:   "unset override and no probe answer (off EC2) is empty, not an error",
+			env:    map[string]string{},
+			probed: "",
+			want:   "",
+		},
+		{
+			name:   "blank override (set but empty) does not shadow the probed value",
+			env:    map[string]string{"CARLOS_AWS_REGION": ""},
+			probed: "eu-west-1",
+			want:   "eu-west-1",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := edgesFileRegion(env(c.env), c.probed); got != c.want {
+				t.Fatalf("edgesFileRegion() = %q, want %q", got, c.want)
+			}
+		})
+	}
 }
 
 // FINDING 6 (task 1, 2026-08-22, the plan-2 final review's Important 1): a

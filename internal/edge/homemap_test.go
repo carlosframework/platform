@@ -422,6 +422,45 @@ func TestStaleHopRefusalLogsFirstAndEveryTenth(t *testing.T) {
 	}
 }
 
+// Review catch on this task: host is client-controlled (a wildcard-homed
+// route lets a sending box mint a signed hop for any invented subdomain,
+// staleHopN's own doc), so staleHopN must not grow without bound. Drives
+// logStaleHop directly rather than through HTTP, so cap-plus-a-few distinct
+// hosts stays a cheap, focused test of the invariant: the map's key count
+// stops at cap+1 (every tracked key plus the one shared overflow bucket),
+// and hosts past the cap accumulate under that bucket instead of growing
+// the map further.
+func TestStaleHopNIsCappedWithAnOverflowBucket(t *testing.T) {
+	_, m, _ := hopEdge(t, "annie", "local.test")
+
+	for i := 0; i < staleHopKeyCap; i++ {
+		m.logStaleHop(fmt.Sprintf("host-%d.example.com", i))
+	}
+	if got := len(m.staleHopN); got != staleHopKeyCap {
+		t.Fatalf("staleHopN has %d key(s) at the cap, want exactly %d", got, staleHopKeyCap)
+	}
+
+	// Three MORE distinct hosts, past the cap.
+	for i := 0; i < 3; i++ {
+		m.logStaleHop(fmt.Sprintf("overflow-%d.example.com", i))
+	}
+	if got, want := len(m.staleHopN), staleHopKeyCap+1; got != want {
+		t.Fatalf("staleHopN has %d key(s) past the cap, want %d (cap distinct keys + one overflow bucket, not %d+3)", got, want, staleHopKeyCap)
+	}
+	const overflowKey = "annie (other)"
+	if n := m.staleHopN[overflowKey]; n != 3 {
+		t.Fatalf("overflow key %q count = %d, want 3 — each new host past the cap must fold into the shared bucket, not mint its own", overflowKey, n)
+	}
+
+	// A key that was already tracked BEFORE the cap keeps its own identity
+	// and cadence — the cap only refuses NEW keys, never demotes an
+	// existing one.
+	m.logStaleHop("host-0.example.com")
+	if n := m.staleHopN["annie host-0.example.com"]; n != 2 {
+		t.Fatalf("a pre-cap key's count = %d, want 2 — it must keep incrementing under its own key, not fold into overflow", n)
+	}
+}
+
 // Verification failure is not an error path: it is "you are an ordinary
 // client", with every forwarding claim you made discarded.
 func TestUnverifiedHopIsServedAsAnOrdinaryClientWithForwardedHeadersStripped(t *testing.T) {

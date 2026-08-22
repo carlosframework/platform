@@ -35,10 +35,16 @@ type edgeHost struct {
 //	{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}
 //
 // Region is additive (Part 3, Task 4's steering converger needs it for
-// latency records): omitempty, value = CARLOS_REGION verbatim, absent
-// entirely when the env is unset — a pre-region body written by an older
-// build still parses, and this build's own body for an unset-region box is
-// byte-identical to what it always published.
+// latency records): omitempty, absent entirely when it could not be
+// resolved (see edgesFileRegion) — a pre-region body written by an older
+// build still parses, and this build's own body for an unresolved-region
+// box is byte-identical to what it always published.
+//
+// The value is the AWS region (e.g. "eu-west-1"), NOT CARLOS_REGION — that
+// env var is the CARLOS placement code ("ie", "fleet/<name>"), a DIFFERENT
+// vocabulary that Task 5's ChangeResourceRecordSets calls would reject
+// batch-wide if it ever reached here (plan review catch, 2026-08-23).
+// edgesFileRegion resolves the real thing.
 type edgesFile struct {
 	V          int                 `json:"v"`
 	Box        string              `json:"box"`
@@ -72,10 +78,11 @@ type edgesFile struct {
 // NEVER had a discoverable IP — the DR runbook's hosts list still gets
 // published in that case, just without a dial address.
 //
-// region is CARLOS_REGION verbatim (read once at loop arm, the domains
-// loop's precedent — see edgesFileLoop) and is part of the change gate like
-// every other field except Generation: a region relabel is a real change and
-// must write, not be swallowed as a timestamp-only refresh would be.
+// region is the AWS region resolved once at loop arm by edgesFileRegion
+// (the domains loop's read-once precedent — see edgesFileLoop) and is part
+// of the change gate like every other field except Generation: a region
+// relabel is a real change and must write, not be swallowed as a
+// timestamp-only refresh would be.
 func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip, region string, last *[]byte) error {
 	routes, err := reg.List()
 	if err != nil {
@@ -171,6 +178,27 @@ func seedEdgesFileGate(ctx context.Context, s release.Store, box string) []byte 
 	return gate
 }
 
+// edgesFileRegion resolves this box's AWS region, pure and getenv/probe-
+// injectable — domainsTickConfig's own shape (agent.go): the network probe
+// (readPlacementRegion, an IMDS call) is read ONCE by the caller and handed
+// in as probedRegion, so this function itself never touches the network and
+// its override/unset/trim contract is unit-pinned without a live IMDS
+// server in the test.
+//
+// CARLOS_AWS_REGION, when set, wins outright — the escape hatch for testing
+// and for any box this build ever runs on OFF EC2. Otherwise the IMDS
+// probe's answer stands, trimmed. Neither set means "" — a box that is
+// off EC2 with no override is correctly UNARMED for steering (Task 4's
+// converger gates on this field parsing as an AWS region, never just
+// non-empty), not an error: DNS health checks target EIPs, which never
+// depended on this.
+func edgesFileRegion(getenv func(string) string, probedRegion string) string {
+	if override := strings.TrimSpace(getenv("CARLOS_AWS_REGION")); override != "" {
+		return override
+	}
+	return strings.TrimSpace(probedRegion)
+}
+
 // edgesFileLoop publishes this box's edges file every 5 minutes + jitter —
 // the same cadence and arming site as registrySnapshotLoop. Home moves ARE
 // placement events, not per-request events, but the comment this replaces
@@ -195,10 +223,12 @@ func edgesFileLoop(reg *registry.Registry) {
 		return
 	}
 	box := metricsBoxLabel(os.Getenv, readMachineID())
-	// CARLOS_REGION, read once here at arm — the domains loop's read-once
+	// Region resolved once here at arm — the domains loop's read-once
 	// precedent (domainsLoop reads its env once before the loop and threads
-	// the result through every tick via cfg, never re-reading per pass).
-	region := strings.TrimSpace(os.Getenv("CARLOS_REGION"))
+	// the result through every tick via cfg, never re-reading or re-probing
+	// per pass). readPlacementRegion is the one IMDS call; edgesFileRegion
+	// applies the CARLOS_AWS_REGION override on top, pure.
+	region := edgesFileRegion(os.Getenv, readPlacementRegion())
 	log.Printf("agent: edges file loop armed (5min + jitter, %s)", edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
 	delay := time.Minute
