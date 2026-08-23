@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -815,6 +817,67 @@ func TestStoreDestroyDestroysTheEstateAndAnnounces(t *testing.T) {
 	auditedBy(t, fx, "kass", "store-destroy", "paul@keymail.dev", bucket)
 	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, bucket) {
 		t.Fatalf("the destroy flash does not name what was destroyed:\n%s", page)
+	}
+}
+
+// TestStoreDestroyLeavesTheEmailEstateAlone: R3, review follow-up. A
+// previous fix wave wired mail.Teardown into THIS door — but this door's
+// confirm word is the bucket name, its button says "Destroy store", and its
+// success flash (asserted above) names only the object store. Nothing here
+// ever told the owner that confirming would also destroy the SES identity,
+// the IAM principal, delivered credentials, published DNS and — globally,
+// irreversibly — the domain claim. Consent for the store is not consent for
+// email; ownership.go's handlePurgeApp (the whole-app delete) is the door
+// that destroys both, and says so.
+//
+// The proof is the claim's own semantics (mirroring
+// TestPurgeReleasesTheDomainClaim in deletion_test.go), not an internal peek
+// at bucket keys: a SECOND, unrelated account trying to claim the SAME
+// domain is refused with ErrDomainClaimed both before and after the store
+// destroy — if this door released it, the second account's EnsureDomain
+// would start succeeding.
+func TestStoreDestroyLeavesTheEmailEstateAlone(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+
+	mfake := mail.NewMemProvisioner("1")
+	writer := dnsrec.NewMemWriter()
+	fx.srv.cfg.MailProvisioner = mfake
+	fx.srv.cfg.DNSWriter = writer
+	dep := mail.Deployment{Region: "eu-west-1"} // no PlatformSuffix, matching
+	// TestPurgeReleasesTheDomainClaim: keeps this about the claim gate
+	// alone, not the separate platform-name-ownership gate.
+	ctx := context.Background()
+	now := time.Now()
+	domain := "store-destroy-claim.example.com"
+	// Deliberately no mail.Declare/Enable — kass has a domain record (and
+	// the claim it holds) but no Provisioned credential, exactly the shape
+	// `carlos email domains add` alone leaves. If this door's old
+	// mail.Teardown wiring were still here, it would find and release this
+	// claim too — mail.Teardown traces the domain-referrer set, not just a
+	// delivered credential.
+	if _, _, err := mail.EnsureDomain(ctx, fx.rel, mfake, writer, dep, fx.sqid, "kass", domain, now); err != nil {
+		t.Fatalf("EnsureDomain for kass: %v", err)
+	}
+	if _, _, err := mail.EnsureDomain(ctx, fx.rel, mfake, writer, dep, "zzzz", "other", domain, now); !errors.Is(err, mail.ErrDomainClaimed) {
+		t.Fatalf("a second account's EnsureDomain before the destroy = %v, want ErrDomainClaimed", err)
+	}
+
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {bucket}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("store destroy = %d -> %q:\n%s", status, loc, body)
+	}
+	estateGone(t, fake, "a store destroy that must leave email alone")
+	if rec := storedRecord(t, fx, "kass"); rec != nil {
+		t.Fatalf("the store record survived its own destruction: %+v", rec)
+	}
+
+	if _, _, err := mail.EnsureDomain(ctx, fx.rel, mfake, writer, dep, "zzzz", "other", domain, now); !errors.Is(err, mail.ErrDomainClaimed) {
+		t.Fatalf("the domain claim was released by a store destroy: err = %v, want it still ErrDomainClaimed", err)
 	}
 }
 

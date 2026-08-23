@@ -28,8 +28,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -520,6 +522,30 @@ type Config struct {
 	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
 	// construction, same as RedirectHosts is normalized into `redirects`.
 	DelegationZone string
+	// MailProvisioner is the backend the email doors provision against. nil
+	// disables every email door — a deployment with no SES estate is a valid
+	// deployment, and the doors must 404 rather than panic.
+	MailProvisioner mail.Provisioner
+	// DNSWriter publishes durable records for platform sending domains. nil
+	// means platform domains behave like custom ones: records are emitted for
+	// the member instead of published.
+	DNSWriter dnsrec.Writer
+	// MailDeployment carries the region, the platform suffix, the DMARC rua
+	// and the SNS topic.
+	MailDeployment mail.Deployment
+	// MailOperators are the addresses allowed to drive the email pause/cap
+	// door (CARLOS_MAIL_OPERATORS, apimail.go): pausing or resuming a
+	// tenant's sending, and raising its daily cap above what its tier
+	// grants automatically. Its own list rather than StoreOperators' or
+	// console ownership, for the same reason StoreOperators is its own
+	// list (that field's doc comment): the authority here is specific to
+	// this deployment's shared SENDING REPUTATION, not to spending its
+	// cloud bill, and the two should be grantable to different people.
+	// Empty is fail-closed — nobody may pause, resume or raise a cap
+	// through this door. Automatic abuse enforcement (mailcounts.go) is
+	// unaffected either way: it calls mail.SetPaused directly, never
+	// through this door.
+	MailOperators []string
 }
 
 // Server is the console's http.Handler.
@@ -606,6 +632,17 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// snsVerify is the SES ingest door's test seam (sesevents.go) — nil
+	// means "do the real signature verification", which fetches the signing
+	// certificate over the network. The seam covers signature verification
+	// ONLY: it never substitutes for the TopicArn or SigningCertURL checks,
+	// which every caller — production and test alike — runs for real.
+	snsVerify func(snsEnvelope) error
+	// snsCerts caches a verified signing certificate's RSA public key by URL
+	// (sesevents.go) — otherwise every request bearing the deployment's
+	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
+	// and full chain verification. Zero value is ready to use.
+	snsCerts snsCertCache
 }
 
 // normalizeDelegationZone lowercases, trims, and shape-validates raw (from
@@ -719,6 +756,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
+	// The email API's nine doors (apimail.go, tenant-email task 17) —
+	// registered separately from registerCLIRoutes because this task's file
+	// scope is server.go and apimail.go only.
+	s.registerEmailRoutes()
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
@@ -805,6 +846,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	// SES event ingest (sesevents.go, tenant-email spec §9): UNAUTHENTICATED,
+	// like healthz above — SNS is not a signed-in member, so there is no
+	// session, no CSRF and no owner check ahead of it. Its whole security
+	// model lives inside handleSESEvents: a TopicArn allowlist, a
+	// label-aware SigningCertURL host check, and a verified signature,
+	// all run before any field of the message is trusted.
+	s.mux.HandleFunc("POST /api/ses/events", s.handleSESEvents)
 	// Catch up on accounts minted outside this database — `carlos accounts
 	// create` writes the bucket manifest and the registry row and never opens
 	// console state. Startup is the natural place: the account switcher, the

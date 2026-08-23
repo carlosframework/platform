@@ -69,6 +69,8 @@ func main() {
 		runEconomics(args)
 	case "store":
 		runStore(args)
+	case "email":
+		runEmail(args)
 	case "logs":
 		runLogs(args)
 	case "channels":
@@ -155,6 +157,8 @@ Your apps — ship and run software on a CARLOS deployment
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
   store           object storage for an app: create | status | grant | rotate
+  email           tenant email sending: enable | domains add | status | test |
+                   credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
   pipeline        show or shape an app's release channels

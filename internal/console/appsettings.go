@@ -602,6 +602,14 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
+	// R3 (review follow-up): this door tears down ONLY the object store.
+	// It used to also tear down the app's email estate — the SES identity,
+	// the IAM principal, delivered credentials, published DNS and,
+	// irreversibly and globally, the domain claim — but consent for THAT
+	// was never obtained here: the confirm word is the bucket name, the
+	// button says "Destroy store", and the success flash below names only
+	// the object store. Email teardown belongs to ownership.go's
+	// handlePurgeApp, which destroys the whole app and says so.
 	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
 		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
 		if errors.Is(err, release.ErrCASConflict) {
