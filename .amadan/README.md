@@ -9,7 +9,7 @@ here.
 | workflow job | here | |
 |---|---|---|
 | `gate` | `10-gate` | build · vet · `go test ./... -count=1` |
-| `cross` | `20-cross@3` | one target per shard |
+| `cross` | `20-cross@5` | one target per shard, all five |
 | `minio-contract` | **not ported** | see below |
 | `gofmt` | **not ported** | see below |
 
