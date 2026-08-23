@@ -205,15 +205,15 @@ func runScheduleRun(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	appName := resolvedApp(sess, acct, *app, scheduleRunUsage)
-	if err := sess.scheduleRun(context.Background(), acct, appName, scheduleName); err != nil {
+	res, err := sess.scheduleRun(context.Background(), acct, appName, scheduleName)
+	if err != nil {
 		log.Fatalf("schedule run: %v", err)
 	}
-	// scheduleRun's wire shape (unlike ls/set/rm) answers with no canonical
-	// account/app to echo — see apimode.go's client method comment — so
-	// this line reports the SEGMENT this terminal resolved and sent, the
-	// same value the request itself carried.
+	// The CANONICAL account/app the console echoed back, ls/set/rm's own
+	// rule — the segment this terminal resolved and sent may have been a
+	// name, not the sqid the console actually stores.
 	fmt.Fprintf(stdout, "%s for %s on %s/%s — fires on every instance within ~15s; watch it with carlos logs -app %s -f\n",
-		colorFor(stdout).ok("run requested"), scheduleName, acct.Seg, appName, appName)
+		colorFor(stdout).ok("run requested"), res.Name, res.Account, res.App, res.App)
 }
 
 // relFire renders one fire time (unix seconds, 0 meaning "never" — no run

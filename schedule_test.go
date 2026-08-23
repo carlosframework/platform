@@ -120,9 +120,12 @@ func TestAPISessionScheduleRemoveWireShape(t *testing.T) {
 }
 
 // TestAPISessionScheduleRunWireShape pins handleAPIScheduleRun's shape: a
-// bearer POST at /schedules/{name}/run. scheduleRun is error-only — the
-// response's canonical account/app/name are read by the console side, not
-// by this client — so this test asserts on the wire, not on a return value.
+// bearer POST at /schedules/{name}/run, with the account segment carried
+// verbatim (restart's own rule — the console resolves it, not this
+// client). The typed segment ("keymail-team") deliberately differs from
+// what the fake server answers ("bab"), so a passing canonical-name
+// assertion proves the response was actually decoded and returned, not
+// just echoed from the request.
 func TestAPISessionScheduleRunWireShape(t *testing.T) {
 	var gotPath, gotMethod, gotAuth string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -131,17 +134,23 @@ func TestAPISessionScheduleRunWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if err := newTestSession(ts.URL).scheduleRun(context.Background(), apiAcct{Seg: "bab"}, "keymail", "sync"); err != nil {
+	res, err := newTestSession(ts.URL).scheduleRun(context.Background(), apiAcct{Seg: "keymail-team"}, "keymail", "sync")
+	if err != nil {
 		t.Fatalf("scheduleRun: %v", err)
 	}
 	if gotMethod != http.MethodPost {
 		t.Fatalf("method = %s, want POST", gotMethod)
 	}
-	if gotPath != "/api/cli/apps/bab/keymail/schedules/sync/run" {
+	if gotPath != "/api/cli/apps/keymail-team/keymail/schedules/sync/run" {
 		t.Fatalf("path = %s", gotPath)
 	}
 	if gotAuth != "Bearer cli-token" {
 		t.Fatalf("auth = %q", gotAuth)
+	}
+	// The CANONICAL names come back from the console, not from what was
+	// typed — restart's own assertion (TestAPISessionRestartWireShape).
+	if !res.Requested || res.Account != "bab" || res.App != "keymail" || res.Name != "sync" {
+		t.Fatalf("result = %+v, want the console's canonical bab/keymail/sync", res)
 	}
 }
 
@@ -362,14 +371,20 @@ func TestScheduleVerbRefusals(t *testing.T) {
 		t.Fatalf("schedule set both = %q, want the give-one-or-the-other refusal", out)
 	}
 
-	// The usage line lands under "Your apps", after restart — carlos help
-	// is the one place a member finds a verb exists at all.
+	// The usage line lands under "Your apps", after restart, and reads
+	// EXACTLY the spec's mandated string (spec §9) — carlos help is the
+	// one place a member finds a verb exists at all, and a paraphrase
+	// there is a spec violation even if every word in it is true.
 	out, err = run(nil, "help")
 	if err != nil {
 		t.Fatalf("carlos help exited nonzero:\n%s", out)
 	}
+	const wantLine = "  schedule        recurring or one-shot work per app: ls | set | rm | run"
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("carlos help does not carry the exact spec usage line %q:\n%s", wantLine, out)
+	}
 	restartAt := strings.Index(out, "\n  restart ")
-	scheduleAt := strings.Index(out, "\n  schedule ")
+	scheduleAt := strings.Index(out, "\n"+wantLine)
 	if restartAt == -1 || scheduleAt == -1 || scheduleAt < restartAt {
 		t.Fatalf("carlos help does not list schedule after restart:\n%s", out)
 	}

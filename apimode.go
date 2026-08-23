@@ -1111,25 +1111,42 @@ func (s *apiSession) scheduleRemove(ctx context.Context, a apiAcct, app, name st
 	return res, nil
 }
 
+// apiScheduleRunResult is handleAPIScheduleRun's answer:
+// {"requested":true,"account","app","name"} — the console's CANONICAL
+// account sqid and app name, since the segment the caller typed may have
+// been a name resolved server-side (restart's apiRestartResult, verbatim
+// reasoning; review finding on 23966c9: printing the locally-resolved
+// segment here diverged from ls/set/rm, which all print what the console
+// echoed back).
+type apiScheduleRunResult struct {
+	Requested bool   `json:"requested"`
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	Name      string `json:"name"`
+}
+
 // scheduleRun asks the console to touch name's run signal
 // (handleAPIScheduleRun) — TouchRun's etag movement, never its content, is
 // the signal every box's converge pass acts on, restart-gen's own
-// mechanism. The response carries the console's canonical account/app/name
-// too, but there is nothing more for a caller to learn from them than the
-// request already knew — this returns error-only, unlike ls/set/rm, which
-// return the fuller shape because their caller needs the FULL declaration.
-func (s *apiSession) scheduleRun(ctx context.Context, a apiAcct, app, name string) error {
+// mechanism. The response's canonical account/app/name are decoded and
+// returned so the caller prints the SAME kind of canonical value
+// ls/set/rm do, never the segment this terminal happened to resolve.
+func (s *apiSession) scheduleRun(ctx context.Context, a apiAcct, app, name string) (apiScheduleRunResult, error) {
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules/"+url.PathEscape(name)+"/run"), struct{}{})
 	if err != nil {
-		return err
+		return apiScheduleRunResult{}, err
 	}
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
-			return scheduleNameNotFoundErr()
+			return apiScheduleRunResult{}, scheduleNameNotFoundErr()
 		}
-		return apiErrorFromBody(status, body)
+		return apiScheduleRunResult{}, apiErrorFromBody(status, body)
 	}
-	return nil
+	var res apiScheduleRunResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleRunResult{}, fmt.Errorf("schedule run: unreadable response: %w", err)
+	}
+	return res, nil
 }
 
 // apiRetentionResult mirrors the console's retention answer: the policy as

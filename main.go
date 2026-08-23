@@ -160,9 +160,7 @@ Your apps — ship and run software on a CARLOS deployment
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
-  schedule        recurring work on an app's own instances: ls | set | rm |
-                   run — a schedule POSTs to a path the app itself serves,
-                   on every instance, pull-based like restart
+  schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
   email           tenant email sending: enable | domains add | status | test |
                    credentials create/list/revoke | rotate | pause | resume
