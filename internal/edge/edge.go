@@ -871,10 +871,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// returns above (edge.go:531-544) — that hostname isn't a registry
 	// route, so up.route isn't defined yet there, and neither one is
 	// billable traffic.
+	//
+	// hopped is the ATTRIBUTION half of the backhaul egress ruling
+	// (2026-08-24): a request that arrived over a verified hop is metered
+	// here exactly once, as it always was, and additionally annotated into
+	// the row's subset hop counters — so every backhauled byte is attributed
+	// to the route, account and app that caused it, on the box that holds
+	// the authoritative row. The sending edge stays meterless by design: it
+	// has no route row for the host and so no identity to bill. Nothing
+	// about the wrapper stack moves for this — recorder above the
+	// compressor, this counter below it — because the annotation changes
+	// WHAT is written at drain, never WHERE the bytes are counted.
 	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
 		var bytes int64
 		w = &countingWriter{ResponseWriter: w, n: &bytes}
-		defer func() { m.Record(up.route, 1, bytes) }()
+		defer func() { m.Record(up.route, 1, bytes, hopped) }()
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
