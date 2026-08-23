@@ -3,7 +3,6 @@
 package activator
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/schedule"
 )
 
 // spawnHealthTimeout bounds how long a spawned instance may take to bind its
@@ -60,9 +60,11 @@ type ExecBackend struct {
 	// but a carlos app is a separate binary from the release store — there is
 	// nothing sensible to invent here, and the adopt pass owns the symlinks.
 	Materialize func(ctx context.Context, host string) error
-	// Cache, when non-nil, gets a purge listener started for each spawned
-	// instance so it can invalidate its own cached responses right after a
-	// write. Nil disables this — no purge listener, no error.
+	// Cache, when non-nil, adds the purge verb to each spawned instance's
+	// control socket so it can invalidate its own cached responses right
+	// after a write. Nil disables that ONE verb, not the socket: the control
+	// channel is bound for every exec child either way (§7.2), because the
+	// scheduled-work verbs need it on boxes with no edge cache too.
 	Cache *edge.Cache
 	// Cgroups, when non-nil, places every spawned child — instance, sidecar,
 	// seed — in a per-host cgroup under the agent's delegated subtree so the
@@ -74,6 +76,13 @@ type ExecBackend struct {
 	// byte it got before. Nil (tests, a box without the shipping loop)
 	// spawns exactly as before: fd passthrough, no pipes.
 	Logs EventSink
+	// Timers, when non-nil, mounts the scheduled-work verbs on each spawned
+	// instance's control socket so an app can set and clear its own one-shot
+	// timers (spec 2026-08-23-scheduled-work-design.md §7.2). The box wiring
+	// passes the registry. Nil — tests, and any box whose agent predates the
+	// feature — binds the control socket without those verbs, so an app that
+	// asks gets 404 rather than a socket that isn't there.
+	Timers schedule.TimerStore
 }
 
 // execLogLineMax caps one teed log line (spec §5): longer is truncated with
@@ -271,6 +280,13 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	if err := b.ensureLiveLink(ctx, host); err != nil {
 		return err
 	}
+	// Mint before the env is read, exactly as Start does — a seed is the FIRST
+	// thing a fresh instance runs, so this is usually where the token comes
+	// into existence, and instanceEnv's contract is that a seed sees the same
+	// environment the instance will.
+	if err := ensureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+		return fmt.Errorf("admin token for %s: %w", host, err)
+	}
 	fileEnv, err := b.instanceEnv(host)
 	if err != nil {
 		return err
@@ -297,13 +313,15 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	// start's sweep) removes it.
 	cmd, err := b.Cgroups.Start(host, func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
-		// The purge-channel vars are agent-owned in BOTH directions here too
-		// (Start's discipline, see withoutVars): fileEnv is tenant-supplied, so
-		// without this a tenant's own env file could hand its seed a
-		// CARLOS_CONTROL_SOCKET the agent never opened and a CARLOS_PURGE for a
-		// channel that does not exist — and the seed has no serving cache to
-		// purge in any case. This is what makes the contract above true rather
-		// than merely intended.
+		// The control-channel vars are agent-owned in BOTH directions here too
+		// (Start's discipline, see withoutVars), and here they are always
+		// STRIPPED: the seed gets no control listener of its own, so fileEnv is
+		// tenant-supplied and without this a tenant's own env file could hand
+		// its seed a CARLOS_CONTROL_SOCKET the agent never opened and a
+		// CARLOS_PURGE for a channel that does not exist — and the seed has no
+		// serving cache to purge, nor any business setting timers, in any case.
+		// This is what makes the contract above true rather than merely
+		// intended.
 		cmd.Env = childEnv(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"))
 		// Like the instance child, the seed logs through the agent's own streams
 		// (journald under systemd) — and its stderr is ALSO teed into a bounded
@@ -488,6 +506,17 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", err
 	}
 
+	// Mint the instance's admin token BEFORE the env is read for the spawn, so
+	// the child is handed the same secret the agent will present back to it
+	// (NextDue, the scheduled-work tick) and the same one its control socket
+	// checks bearers against. A failure here fails the wake on purpose: an
+	// instance with no token can neither answer /api/next-due nor accept a
+	// tick, and a wake that quietly skipped it would report a healthy instance
+	// that silently never runs its scheduled work — the #110 kind of lie.
+	if err := ensureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
+	}
+
 	fileEnv, err := b.instanceEnv(host)
 	if err != nil {
 		return nil, "", err
@@ -499,14 +528,46 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// passing --control-socket would refuse to start every app that hasn't
 	// also shipped support for it, a fleet-wide outage on agent upgrade. An
 	// environment variable a binary doesn't know about is simply ignored.
-	// Only set when there's actually a purge listener to talk to, so the
-	// child's environment stays honest about what exists.
 	controlSocket := rt.Socket + ".control"
-	// Both purge-channel vars are AGENT-OWNED in BOTH directions: set when the
+	// Bind the control channel BEFORE the spawn, so CARLOS_CONTROL_SOCKET can
+	// follow the OUTCOME rather than the intention. It used to be set from
+	// "b.Cache != nil" and the listener started afterwards; now that the
+	// channel exists for every exec child, the only thing that can make the
+	// variable a lie is a bind that failed (windows has no secureUnixListen at
+	// all, and a stale path can refuse), and binding first is what lets the
+	// else-branch below strip the name in exactly that case.
+	//
+	// A bind failure is still NOT fatal to the wake — same reasoning as before,
+	// the instance serves requests either way; it just goes without its control
+	// verbs until the next restart, a stuck-stale cache self-heals via the
+	// safety-net TTL, and a missed tick is retried by the runner.
+	envPath := filepath.Join(b.DataDir, host+".env")
+	// Read on EVERY call, never captured: the env file can be rewritten under a
+	// running instance (`carlos env`, a re-mint on a later spawn), and a token
+	// cached at bind time would keep authorising the old secret.
+	tokenReader := func() (string, error) {
+		env, err := readEnvFile(envPath)
+		if err != nil {
+			return "", err
+		}
+		return env["CARLOS_ADMIN_TOKEN"], nil
+	}
+	var mount func(*http.ServeMux)
+	if b.Timers != nil {
+		mount = func(mux *http.ServeMux) {
+			schedule.Mount(mux, rt.Host, b.Timers, tokenReader, time.Now)
+		}
+	}
+	ctl, err := edge.ListenControl(controlSocket, rt.Host, b.Cache, mount)
+	if err != nil {
+		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
+		ctl = nil
+	}
+	// Both control-channel vars are AGENT-OWNED in BOTH directions: set when the
 	// channel exists, and REMOVED when it does not. The removal half is not
 	// decoration. fileEnv is tenant-supplied — <host>.config.env comes from the
 	// bucket via `carlos env`, <host>.env is the instance's own file — so
-	// without the else branch a tenant could put CARLOS_PURGE=header (or worse,
+	// without the else branches a tenant could put CARLOS_PURGE=header (or worse,
 	// CARLOS_CONTROL_SOCKET=/some/path) in its own config and have it survive
 	// into the child on a box with NO cache. The app would then be told a purge
 	// channel exists when none does: an app that trusts the var skips its own
@@ -514,7 +575,14 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// chose is a name the agent never vouched for.
 	//
 	// "A variable naming a channel must not be set where that channel does
-	// nothing" only holds if the agent is the sole author of those names.
+	// nothing" still holds — the two names just answer to different channels
+	// now. CARLOS_CONTROL_SOCKET names the SOCKET, which exists for every exec
+	// child once the bind above succeeded (the purge verb is only one of the
+	// things served on it; the scheduled-work verbs are served there on a box
+	// with no cache at all). CARLOS_PURGE names the PURGE channel, which still
+	// exists only where there is a cache to purge. Both are set from what was
+	// actually created, and stripped otherwise; neither is set from a tenant's
+	// say-so.
 	//
 	// CARLOS_PURGE is ADVISORY: it tells the app that this box's edge reads the
 	// Carlos-Purge response header (internal/edge/purge_header.go), so the app
@@ -525,11 +593,15 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// both are live for exec-backed instances, and converging them is deferred
 	// (spec §10.3).
 	childVars := fileEnv
-	if b.Cache != nil {
+	if ctl != nil {
 		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", controlSocket)
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET")
+	}
+	if b.Cache != nil {
 		childVars = withVar(childVars, "CARLOS_PURGE", "header")
 	} else {
-		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE")
+		childVars = withoutVars(childVars, "CARLOS_PURGE")
 	}
 	// Record the build we're about to exec — read the symlink immediately before
 	// the start so it names the version the kernel will resolve. Reading it here,
@@ -559,10 +631,16 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return cmd
 	})
 	if err != nil {
+		// The listener was bound before the spawn; nothing will ever answer on
+		// it now, so unbind it rather than leaving a live socket for a process
+		// that does not exist.
+		if ctl != nil {
+			ctl.Close()
+		}
 		return nil, "", err
 	}
 
-	p := &childProc{cmd: cmd, done: make(chan struct{})}
+	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
 	if b.Cache != nil {
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect: a deploy/redeploy means new code and
@@ -571,15 +649,6 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		// process serves its first request.
 		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
 			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)
-		}
-		pl, err := edge.ListenPurge(controlSocket, rt.Host, b.Cache)
-		if err != nil {
-			// Not fatal to the wake — the instance still serves requests, it
-			// just can't purge its own cache until the next restart. A
-			// stuck-stale cache self-heals via the safety-net TTL anyway.
-			log.Printf("activator: purge listener for %s: %v (continuing without it)", rt.Host, err)
-		} else {
-			p.purge = pl
 		}
 	}
 	go func() {
@@ -641,8 +710,10 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // see mergeEnv. Shared by Start and Seed precisely so a seed sees the SAME
 // environment the instance will: a seed that read different credentials, or a
 // different database URL, than the process it initializes would be a trap.
-// (Start layers its agent-owned purge vars on top of this; those belong to a
-// serving process, not to a one-shot init.)
+// (Start layers its agent-owned control-channel vars on top of this; those
+// belong to a serving process, not to a one-shot init. Both callers mint the
+// instance's CARLOS_ADMIN_TOKEN into <host>.env first, so "the same
+// environment" includes the same secret.)
 func (b *ExecBackend) instanceEnv(host string) (map[string]string, error) {
 	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
 	if err != nil && !os.IsNotExist(err) {
@@ -692,7 +763,7 @@ func withVar(env map[string]string, key, value string) map[string]string {
 // default. Same copy discipline as withVar: the caller's map is never mutated.
 //
 // This package keeps its own agent-owned list inline (the two names above,
-// at the b.Cache != nil branch) rather than sharing one with
+// at Start's control-channel branches) rather than sharing one with
 // internal/appconfig's agentOwned (agentvars.go), which the unit-tenant sync
 // path uses for the same purpose — the two lists must not drift apart.
 func withoutVars(env map[string]string, keys ...string) map[string]string {
@@ -825,32 +896,20 @@ func waitHealthyCtx(ctx context.Context, socket string, timeout time.Duration) e
 // readEnvFile parses a KEY=value EnvironmentFile (blank lines and #comments
 // ignored).
 func readEnvFile(path string) (map[string]string, error) {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	m := map[string]string{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return m, sc.Err()
+	return parseEnvBytes(raw), nil
 }
 
 // childProc is a spawned child: SIGTERM starts the instance's own graceful
 // drain; SIGKILL only if it overstays.
 type childProc struct {
-	cmd   *exec.Cmd
-	done  chan struct{}
-	err   error
-	purge *edge.PurgeListener // nil if b.Cache was nil or ListenPurge failed
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error
+	ctl  *edge.ControlListener // nil only if the pre-spawn bind failed
 }
 
 func (p *childProc) Exited() bool {
@@ -863,8 +922,8 @@ func (p *childProc) Exited() bool {
 }
 
 func (p *childProc) Stop(ctx context.Context) error {
-	if p.purge != nil {
-		p.purge.Close()
+	if p.ctl != nil {
+		p.ctl.Close()
 	}
 	if p.Exited() {
 		return nil

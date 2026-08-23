@@ -2412,8 +2412,9 @@ func waitForFile(t *testing.T, path string, within time.Duration) string {
 }
 
 // Start hands the spawned instance its control socket through the ENVIRONMENT
-// (CARLOS_CONTROL_SOCKET), never as a CLI flag, and starts a purge listener
-// bound to it whenever ExecBackend.Cache is set.
+// (CARLOS_CONTROL_SOCKET), never as a CLI flag, and binds a listener on it.
+// This is the WITH-CACHE case, where that listener also serves the purge
+// verb; the nil-cache sibling below covers the socket existing anyway.
 //
 // The argv assertion is the regression guard: a --control-socket flag makes
 // every app binary that predates this feature exit 2 at startup (Go's flag
@@ -2486,31 +2487,208 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 	}
 }
 
-// A nil ExecBackend.Cache disables the purge listener entirely — no control
-// socket, no CARLOS_CONTROL_SOCKET in the child's environment (there is
-// nothing for it to talk to), no error.
-func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
+// The control channel is no longer the purge channel. It is bound for EVERY
+// exec-backed child, cache or no cache (spec 2026-08-23-scheduled-work-design
+// §7.2 — the scheduled-work verbs are served on it, and a box with no edge
+// cache still runs scheduled work), so a nil ExecBackend.Cache no longer means
+// "no control socket". What it does still mean is no CARLOS_PURGE: nothing on
+// this box can purge anything, and the rule that a variable naming a channel
+// must not be set where that channel does nothing is exactly what makes the
+// two names diverge here.
+//
+// The same spawn now also mints the instance's CARLOS_ADMIN_TOKEN before it
+// reads the env, so the child is handed the same secret the agent presents
+// back to it (NextDue, the tick) and the control socket checks bearers
+// against — nothing minted it before this, which is why the next-due probe
+// silently failed for every console-created instance.
+func TestExecBackendStartWithNilCacheStillBindsControlSocket(t *testing.T) {
 	b := testExecBackend(t) // b.Cache left nil
-	_, envPath := stageRecordingLive(t, b, "no-cache.example.com", "v1")
+	host := "no-cache.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
 
 	rt := registry.Route{
-		Host:   "no-cache.example.com",
+		Host:   host,
 		Kind:   "instance",
 		Socket: filepath.Join(t.TempDir(), "instance.sock"),
 	}
+	wantControlSocket := rt.Socket + ".control"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	proc, _, _ := b.Start(ctx, rt)
+
+	// Same shape as the cached case above: poll for the socket WHILE Start's
+	// health-wait is still running, because the fake binary never binds
+	// rt.Socket and Start's failure path Stops the child, which unlinks the
+	// control socket before Start returns.
+	done := make(chan struct{})
+	var proc Proc
+	go func() {
+		proc, _, _ = b.Start(ctx, rt) // health-wait error from the fake binary is expected here
+		close(done)
+	}()
+
+	found := false
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(wantControlSocket); err == nil {
+			found = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+
+	<-done
 	if proc != nil {
 		defer proc.Stop(context.Background())
 	}
 
-	if _, err := os.Stat(rt.Socket + ".control"); err == nil {
-		t.Fatal("expected no control socket when ExecBackend.Cache is nil")
+	if !found {
+		t.Fatalf("expected control socket %s while Start's health-wait ran — it is bound for every exec child now, cache or not", wantControlSocket)
 	}
-	if got := strings.TrimSpace(waitForFile(t, envPath, time.Second)); got != "<unset>" {
-		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want it unset when there is no cache", got)
+	if got := child["CARLOS_CONTROL_SOCKET"]; got != wantControlSocket {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q", got, wantControlSocket)
+	}
+	if got, ok := child["CARLOS_PURGE"]; ok {
+		t.Fatalf("child CARLOS_PURGE = %q, want it unset when there is no cache to purge", got)
+	}
+
+	minted, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	if err != nil {
+		t.Fatalf("read the instance env file the spawn should have minted into: %v", err)
+	}
+	if len(minted["CARLOS_ADMIN_TOKEN"]) != 64 {
+		t.Fatalf("minted CARLOS_ADMIN_TOKEN = %q, want 64 hex chars", minted["CARLOS_ADMIN_TOKEN"])
+	}
+	if got := child["CARLOS_ADMIN_TOKEN"]; got != minted["CARLOS_ADMIN_TOKEN"] {
+		t.Fatalf("child CARLOS_ADMIN_TOKEN = %q, want the minted %q — the child must hold the same secret the agent presents back to it", got, minted["CARLOS_ADMIN_TOKEN"])
+	}
+}
+
+// fakeTimerStore is the registry subset schedule.Mount needs, stubbed: these
+// tests are about the WIRING (are the verbs mounted, is the bearer the
+// instance's minted token), not about timer semantics — internal/schedule
+// owns those.
+type fakeTimerStore struct{ rows []registry.Timer }
+
+func (f *fakeTimerStore) UpsertTimer(t registry.Timer) error  { f.rows = append(f.rows, t); return nil }
+func (f *fakeTimerStore) DeleteTimer(host, name string) error { return nil }
+func (f *fakeTimerStore) GetTimer(host, name string) (*registry.Timer, error) {
+	return nil, os.ErrNotExist
+}
+func (f *fakeTimerStore) TimersFor(host string) ([]registry.Timer, error) { return f.rows, nil }
+func (f *fakeTimerStore) CountTimers(host, kind string) (int, error)      { return len(f.rows), nil }
+
+// startAndReachControlSocket spawns host through the real Start path and hands
+// the test the control socket's path plus the token that spawn minted, while
+// Start's health-wait is STILL RUNNING — the fake binary never binds rt.Socket,
+// so once Start returns its failure path has already Stopped the child and
+// unlinked the control socket. Returns a stop func the caller must defer.
+func startAndReachControlSocket(t *testing.T, b *ExecBackend, host string) (controlSocket, token string, stop func()) {
+	t.Helper()
+	stageRecordingLiveFullEnv(t, b, host, "v1")
+	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
+	controlSocket = rt.Socket + ".control"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan struct{})
+	var proc Proc
+	go func() {
+		proc, _, _ = b.Start(ctx, rt)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(controlSocket); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	env, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("read minted env file: %v", err)
+	}
+	return controlSocket, env["CARLOS_ADMIN_TOKEN"], func() {
+		cancel()
+		<-done
+		if proc != nil {
+			proc.Stop(context.Background())
+		}
+	}
+}
+
+// The whole point of the generalised control channel: with ExecBackend.Timers
+// set, the scheduled-work verbs are served on the spawned instance's control
+// socket, gated on the token THIS spawn minted into <host>.env. The wrong
+// bearer is a 401, which is what closes the same-uid-sibling gap purge.go
+// documents — a sibling can compute this socket's path, but it cannot read
+// another instance's 0600 env file to learn its token.
+func TestExecBackendStartMountsScheduleVerbsOnControlSocket(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil — the schedule verbs do not need one
+	b.Timers = &fakeTimerStore{}
+	ctl, token, stop := startAndReachControlSocket(t, b, "timers.example.com")
+	defer stop()
+
+	if len(token) != 64 {
+		t.Fatalf("minted CARLOS_ADMIN_TOKEN = %q, want 64 hex chars", token)
+	}
+
+	get := func(bearer string) int {
+		req, err := http.NewRequest("GET", "http://carlos/schedule", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := socketClient(ctl).Do(req)
+		if err != nil {
+			t.Fatalf("dial control socket %s: %v", ctl, err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := get(token); got != http.StatusOK {
+		t.Fatalf("GET /schedule with the minted token = %d, want 200 — the verbs are not mounted", got)
+	}
+	if got := get("not-the-token"); got != http.StatusUnauthorized {
+		t.Fatalf("GET /schedule with a wrong bearer = %d, want 401 — a same-uid sibling could reach this socket", got)
+	}
+	if got := get(""); got != http.StatusUnauthorized {
+		t.Fatalf("GET /schedule with no bearer = %d, want 401", got)
+	}
+}
+
+// Timers is nil-tolerant, and honestly so: the socket is still bound (the
+// channel is per-child now, not per-feature) but nothing answers /schedule.
+// A 404 is the truth for an agent that predates the feature; a socket that
+// wasn't there at all would make the child's CARLOS_CONTROL_SOCKET a lie.
+func TestExecBackendStartWithNilTimersMountsNoScheduleVerbs(t *testing.T) {
+	b := testExecBackend(t) // b.Timers and b.Cache both nil
+	ctl, token, stop := startAndReachControlSocket(t, b, "no-timers.example.com")
+	defer stop()
+
+	req, err := http.NewRequest("GET", "http://carlos/schedule", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := socketClient(ctl).Do(req)
+	if err != nil {
+		t.Fatalf("dial control socket %s: %v — it must exist even with no verbs mounted", ctl, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /schedule with nil Timers = %d, want 404", resp.StatusCode)
 	}
 }
 
@@ -2656,10 +2834,14 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 // gating only on "does the agent SET the var" left a tenant free to set it
 // itself. On a box with no cache the child would then be told a purge channel
 // exists when none does, and an app that trusts CARLOS_PURGE would skip its
-// own invalidation and serve stale content indefinitely.
+// own invalidation and serve stale content indefinitely. CARLOS_PURGE is
+// therefore REMOVED here.
 //
-// CARLOS_CONTROL_SOCKET is the same hole and a worse one: a tenant-chosen
-// socket path is a name the agent never vouched for. Both are removed.
+// CARLOS_CONTROL_SOCKET is the same hole and a worse one — a tenant-chosen
+// socket path is a name the agent never vouched for — but its channel now
+// exists on this box (bound for every exec child, §7.2), so the fix is
+// OVERRIDE rather than removal: the child must be pointed at the socket the
+// agent actually bound, never at /tmp/attacker.sock.
 func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	b := testExecBackend(t) // b.Cache left nil — no purge channel on this box
 	host := "liar.example.com"
@@ -2693,8 +2875,9 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	if got, ok := child["CARLOS_PURGE"]; ok {
 		t.Fatalf("tenant-supplied CARLOS_PURGE=%q survived onto a box with no cache", got)
 	}
-	if got, ok := child["CARLOS_CONTROL_SOCKET"]; ok {
-		t.Fatalf("tenant-supplied CARLOS_CONTROL_SOCKET=%q survived onto a box with no cache", got)
+	if want := rt.Socket + ".control"; child["CARLOS_CONTROL_SOCKET"] != want {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — a tenant must not redirect the control socket, cache or no cache",
+			child["CARLOS_CONTROL_SOCKET"], want)
 	}
 	// Only the agent-owned names are stripped; ordinary tenant config is
 	// untouched.

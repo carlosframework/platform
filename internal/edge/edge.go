@@ -1454,6 +1454,12 @@ func versionHeader(ver string, next http.Handler) http.Handler {
 	})
 }
 
+// UnixProxy is unixProxy for callers outside this package — the scheduled-work
+// runner in internal/host, which delivers a tick to a route's own socket and
+// must NOT take it through the edge's cache, compression or usage layers: a
+// tick is platform traffic, not a visitor's request.
+func UnixProxy(socketPath string) http.Handler { return unixProxy(socketPath) }
+
 // unixProxy reverse-proxies to a backend listening on a unix socket,
 // preserving the client's Host header (so the backend sees the real hostname)
 // and passing WebSocket upgrades straight through.
