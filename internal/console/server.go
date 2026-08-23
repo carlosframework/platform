@@ -522,6 +522,16 @@ type Config struct {
 	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
 	// construction, same as RedirectHosts is normalized into `redirects`.
 	DelegationZone string
+	// SteeringHost is the deployment's DNS-steering hostname — the
+	// edge.<apps-domain> name the steering converger keeps one latency A
+	// record per armed edge on (multi-region ingress spec, Part 4). Set only
+	// where the deployment actually steers: cmd/console derives it from
+	// CARLOS_STEERING_ZONE_ID (the same variable the converger reads, so the
+	// console cannot advertise a hostname no pass maintains) plus
+	// PLATFORM_APPS_DOMAIN. "" — every deployment today — leaves custom-domain
+	// guidance byte-for-byte what it has always been. Normalized (lowercase,
+	// trimmed, no trailing dot) into Server.steeringHost at construction.
+	SteeringHost string
 	// MailProvisioner is the backend the email doors provision against. nil
 	// disables every email door — a deployment with no SES estate is a valid
 	// deployment, and the doors must 404 rather than panic.
@@ -632,6 +642,34 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// steeringHost is cfg.SteeringHost, normalized once here — see
+	// dnsTargets, the one reader.
+	steeringHost string
+}
+
+// dnsTargets is what every custom-domain guidance string in this console is
+// built from (view.go's domainGuidance): the deployment's edge addresses and
+// its steering hostname, read from ONE place so the app page, the Settings
+// page and the /domains API can never disagree about where a member should
+// point DNS.
+func (s *Server) dnsTargets() DNSTargets {
+	return DNSTargets{EdgeIPs: s.cfg.EdgeIPs, SteeringHost: s.steeringHost}
+}
+
+// normalizeSteeringHost lowercases, trims and shape-validates the steering
+// hostname (Config.SteeringHost). Same posture as normalizeDelegationZone
+// below and for the same reason: a value that is not a legal hostname
+// degrades to "" — guidance keeps the A-record form, which always works —
+// rather than being pasted verbatim into a sentence every member of this
+// deployment is shown. Loud, because a deployment that armed steering and
+// typo'd the variable would otherwise mislead silently.
+func normalizeSteeringHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), ".")))
+	if h != "" && !provision.ValidHostShape(h) {
+		log.Printf("console: steering hostname %q is not a valid domain — custom-domain guidance keeps the A-record form", raw)
+		return ""
+	}
+	return h
 	// snsVerify is the SES ingest door's test seam (sesevents.go) — nil
 	// means "do the real signature verification", which fetches the signing
 	// certificate over the network. The seam covers signature verification
@@ -716,6 +754,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// goroutines and buffers without bound.
 		shipSem:        make(chan struct{}, 2),
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
+		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
 	}
 	if s.km != nil {
@@ -1997,7 +2036,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.cfg.EdgeIPs)
+		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.dnsTargets())
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -2132,7 +2171,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
 	// another chance. Best-effort — a page view never fails on it.
 	s.ensureAccountManifest(r.Context(), acct)
-	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.cfg.EdgeIPs)
+	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.dnsTargets())
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")

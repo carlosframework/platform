@@ -1987,6 +1987,11 @@ type apiInstanceRecord struct {
 	// list-only best-effort read of the fleet's own snapshots, not something
 	// either write path computes.
 	Upstreams []apiUpstreamState `json:"upstreams,omitempty"`
+	// Steering is the record's DNS steering opt-in (multi-region-steering
+	// plan, Task 3): "" (today's static per-host answer) or "latency". Empty
+	// on a pre-steering console's response too — the field predates it, not
+	// a proof steering is off.
+	Steering string `json:"steering"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -2076,6 +2081,30 @@ func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, h
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("instances set-upstreams: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetSteering asks the console to repoint one instance's DNS
+// steering opt-in — `carlos steering`, the CLI front over
+// handleAPIInstanceUpdate's PATCH (Task 3, multi-region-steering plan).
+// steering is always sent (never omitted): unlike addrs/probe there is no
+// "leave it alone" spelling this verb needs — every invocation states the
+// value the caller wants, "latency" or "" (off).
+func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, host, steering string) (apiInstanceRecord, error) {
+	in := struct {
+		Steering string `json:"steering"`
+	}{steering}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("steering: unreadable response: %w", err)
 	}
 	return out, nil
 }

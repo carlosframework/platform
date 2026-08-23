@@ -87,6 +87,7 @@ import (
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/steering"
 )
 
 func main() {
@@ -268,6 +269,7 @@ func serve() {
 		EdgeIPs:          edgeIPs(),
 		SecretsPub:       secretsPub(),
 		AppsDomain:       appsDomain(),
+		SteeringHost:     steeringHost(),
 		RedirectHosts:    redirectHosts(),
 		DenyDomains:      denyDomains(),
 		StoreProvisioner: storeProvisioner,
@@ -410,6 +412,29 @@ func secretsPub() string {
 // DNS record would produce records the reconcile pass skips — and protects
 // — forever. Unset is a legal deployment: the door answers 503 naming the
 // store-mode operator act.
+// steeringHost derives this deployment's DNS-steering hostname —
+// edge.<apps-domain>, the name the steering converger keeps one latency A
+// record per armed edge on (multi-region ingress spec, Part 4) — for the
+// console's custom-domain guidance.
+//
+// The armed test is steering.SteeringZoneID(): the SAME read, with the same
+// validation, that the converger itself performs on the box
+// (internal/host/steering_loop.go). That is deliberate — it is what stops
+// this console advertising a CNAME target no pass maintains. Unset (every
+// deployment today) or malformed leaves this "" and every guidance string
+// stays byte-for-byte the A-record sentence it has always been.
+func steeringHost() string {
+	if steering.SteeringZoneID() == "" {
+		return ""
+	}
+	d := appsDomain()
+	if d == "" {
+		log.Print("console: CARLOS_STEERING_ZONE_ID is set but PLATFORM_APPS_DOMAIN is not — no steering hostname to advertise; custom-domain guidance keeps the A-record form")
+		return ""
+	}
+	return "edge." + d
+}
+
 func appsDomain() string {
 	d := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
 	if d == "" {

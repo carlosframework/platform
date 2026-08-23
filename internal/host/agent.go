@@ -329,6 +329,11 @@ func RunAgent(args []string) {
 	// only inside retentionLoop would then silently never run fleet-wide.
 	// See mintMeshKeyLoop's own comment (housekeeper.go).
 	go mintMeshKeyLoop()
+	// The DNS steering converger (multi-region ingress spec, Part 4) — its
+	// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
+	// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
+	// nothing else, ever. See steering_loop.go.
+	go steeringLoop()
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
@@ -1433,13 +1438,12 @@ func resolveHost(host string) ([]string, error) {
 	return net.DefaultResolver.LookupHost(ctx, host)
 }
 
-// readPublicIP best-effort reads this box's public IPv4 from EC2 IMDSv2
-// (token PUT, then the public-ipv4 leaf). Any failure — not on EC2, IMDS
-// disabled, no public address — returns "", and the caller treats that as
-// "unknown", never as an error: a box without a discoverable public IP is a
-// valid deployment whose DNS checks simply stand down.
-func readPublicIP() string {
-	client := &http.Client{Timeout: 2 * time.Second}
+// imdsToken fetches an EC2 IMDSv2 session token (60s TTL) — the shared
+// first step of every IMDS read in this file. Any failure (not on EC2,
+// IMDS disabled, a transient metadata-endpoint hiccup) returns "", and
+// every caller already treats a blank token as "no answer", never an
+// error.
+func imdsToken(client *http.Client) string {
 	req, err := http.NewRequest(http.MethodPut, "http://169.254.169.254/latest/api/token", nil)
 	if err != nil {
 		return ""
@@ -1449,30 +1453,71 @@ func readPublicIP() string {
 	if err != nil {
 		return ""
 	}
-	token, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}
-	req, err = http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/public-ipv4", nil)
+	body, _ := io.ReadAll(resp.Body)
+	return strings.TrimSpace(string(body))
+}
+
+// imdsLeaf reads one IMDS leaf under the given token, trimmed. The status
+// code travels back with the body so a caller can tell "empty leaf" from
+// "leaf did not answer 200" without a second round trip.
+func imdsLeaf(client *http.Client, token, path string) (string, int) {
+	req, err := http.NewRequest(http.MethodGet, "http://169.254.169.254"+path, nil)
 	if err != nil {
-		return ""
+		return "", 0
 	}
-	req.Header.Set("X-aws-ec2-metadata-token", strings.TrimSpace(string(token)))
-	resp, err = client.Do(req)
+	req.Header.Set("X-aws-ec2-metadata-token", token)
+	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", 0
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
+	return strings.TrimSpace(string(body)), resp.StatusCode
+}
+
+// readPublicIP best-effort reads this box's public IPv4 from EC2 IMDSv2
+// (token PUT, then the public-ipv4 leaf). Any failure — not on EC2, IMDS
+// disabled, no public address — returns "", and the caller treats that as
+// "unknown", never as an error: a box without a discoverable public IP is a
+// valid deployment whose DNS checks simply stand down.
+func readPublicIP() string {
+	client := &http.Client{Timeout: 2 * time.Second}
+	token := imdsToken(client)
+	if token == "" {
 		return ""
 	}
-	ip := strings.TrimSpace(string(body))
+	ip, status := imdsLeaf(client, token, "/latest/meta-data/public-ipv4")
+	if status != http.StatusOK {
+		return ""
+	}
 	if net.ParseIP(ip) == nil {
 		return ""
 	}
 	return ip
+}
+
+// readPlacementRegion best-effort reads this box's AWS region from EC2
+// IMDSv2 (token PUT, then the placement/region leaf) — the same idiom and
+// the same "" on any failure contract as readPublicIP: not on EC2, IMDS
+// disabled, or a metadata-endpoint hiccup all read as "unknown" here, and
+// the caller (edgesFileRegion) treats that identically to an unset
+// CARLOS_AWS_REGION override — an edge with neither is simply unarmed for
+// steering, not an error.
+func readPlacementRegion() string {
+	client := &http.Client{Timeout: 2 * time.Second}
+	token := imdsToken(client)
+	if token == "" {
+		return ""
+	}
+	region, status := imdsLeaf(client, token, "/latest/meta-data/placement/region")
+	if status != http.StatusOK {
+		return ""
+	}
+	return region
 }
 
 // domainsLoop runs the domains reconcile pass forever on the STATUS tick's

@@ -593,7 +593,7 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 			item.CertExpiresAt = reading.CertExpiresAt
 		}
 		if item.DNSStatus != "pointing" {
-			item.Guidance = domainGuidance(c.Host, s.cfg.EdgeIPs)
+			item.Guidance = domainGuidance(c.Host, s.dnsTargets())
 		}
 		// Each stamp is a live, sequential, uncancellable-per-call DNS round
 		// trip on the request path (lookupCNAME) — capped at

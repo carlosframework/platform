@@ -378,7 +378,7 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 			out[i].Claimed = true
 			continue
 		}
-		out = append(out, claimDomainView(c.Host, s.cfg.EdgeIPs))
+		out = append(out, claimDomainView(c.Host, s.dnsTargets()))
 	}
 	return out
 }

@@ -683,6 +683,70 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	if len(static) == 0 && appsDomain == "" {
 		return nil
 	}
+	// Steering (spec Part 4, steeringprobe.go): the deployment's Route53
+	// health checks handshake with SNI edge.<apps-domain>, which is one label
+	// under the apps domain — one label SHALLOWER than the per-account
+	// parents this manager derives, so nothing here covered it and every
+	// check failed at the handshake, withdrawing every record it was meant to
+	// protect. Adding the apps domain itself as a parent is the whole fix,
+	// and it is exactly what a static parent IS (CARLOS_WILDCARD_DOMAINS
+	// carries go.tito.io for the same reason: a domain whose one-label-deep
+	// hosts need certs).
+	//
+	// DNS-01 through this manager, rather than a narrow per-host exception
+	// for the one name, for three reasons — and NOT because a per-host order
+	// could not complete (an earlier draft of this comment claimed that and
+	// was wrong: autocert orders under context.Background() with a 5-minute
+	// budget, autocert.go:274, so a health checker hanging up on the
+	// handshake does not cancel the order it triggered):
+	//
+	//  1. the exception would have to breach the Allowed rule (PR #180) in
+	//     TWO places, not one: issuerHostPolicy's registry check, and the
+	//     mirror's m.allowed bound on the live HTTP-01 read-through
+	//     (certsync.go's challengeResponse). Allowed is deliberately
+	//     exact-registry-only, and it is what keeps an attacker-chosen name
+	//     from turning into an order or a bucket read;
+	//  2. once a deployment steers, the name resolves to EVERY armed edge, so
+	//     the CA reaches an arbitrary one and per-host issuance would hang on
+	//     the cross-box challenge mirror for a name that is deployment
+	//     infrastructure rather than a member's route;
+	//  3. every order attempt is paid for in live failed health checks (the
+	//     probe fails until the cert exists, and the records it gates are
+	//     withdrawn meanwhile) and in the shared ACME account's
+	//     failed-validation budget. The wildcard path spends neither: it
+	//     answers in our own zone, on its own schedule, and needs no A record
+	//     to exist first — which matters, because the record only appears
+	//     once the converger runs.
+	//
+	// Gated on the steering zone, not on the apps domain: both production
+	// deployments set an apps domain today and neither steers, and minting an
+	// unasked-for *.<apps-domain> on them (a real ACME order, a real CT log
+	// entry, and a change to which cert their existing one-label hosts are
+	// served from) is not something a dormant feature gets to do.
+	//
+	// One posture change to state outright, because it is what this parent
+	// COSTS: a stranger's one-label unknown host under the apps domain
+	// (anything.<apps-domain>) now COMPLETES the TLS handshake — certFor
+	// serves the wildcard before HostPolicy is ever consulted — and reaches
+	// the ordinary unknown-host answer, a 404 or a -fallback 302. Before this
+	// parent existed it failed at the handshake instead, because autocert's
+	// policy refuses a name that is not a registry route. Nothing is
+	// disclosed that a routed host does not already disclose, and every
+	// per-ACCOUNT parent has had exactly this property since wildcards
+	// landed — but it is a real change on a steering deployment and belongs
+	// here beside the CT-log entry, not only in a review thread.
+	//
+	// The parent is derived from e.steeringHost, NOT from this function's own
+	// appsDomain read: New() normalized the environment once (edge.go,
+	// steeringProbeHostFromEnv — which trims a trailing dot, and the Getenv
+	// above does not). Two reads meant PLATFORM_APPS_DOMAIN "oncarlos.com."
+	// answered probes on edge.oncarlos.com while arming a parent
+	// "oncarlos.com." that certFor's CutSuffix could never match: no cert,
+	// every health check failing, on the one name the box promises to serve.
+	// One value, one normalization, both halves.
+	if e.steeringHost != "" {
+		static = append(static, strings.TrimPrefix(e.steeringHost, "edge."))
+	}
 	dns, reason := dnsProviderFromEnv()
 	if dns == nil {
 		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)

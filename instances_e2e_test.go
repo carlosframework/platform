@@ -195,6 +195,49 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	// TestInstanceSetUpstreamsSurfacesRefusalVerbatim (apimode_test.go)
 	// proves instanceSetUpstreams returns the door's error text unmodified.
 
+	// --- steering (Task 3): a top-level verb, not an "instances" sub-verb --
+	// haHost's record lives under this manifest's shared pool (Pool == ""
+	// per the assertion at line 103-105 above), so it may opt into latency
+	// steering and back off.
+	buf.Reset()
+	runSteering([]string{"-app", "titogo", "-account", "ops", "-host", haHost, "latency"})
+	if want := "steering set to latency for " + haHost; !strings.Contains(buf.String(), want) {
+		t.Fatalf("steering stdout = %q, want %q", buf.String(), want)
+	}
+	haRec, err = provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
+	if err != nil {
+		t.Fatalf("record after steering latency: %v", err)
+	}
+	if haRec.Steering != "latency" {
+		t.Fatalf("record.Steering after steering latency = %q, want latency", haRec.Steering)
+	}
+	// Everything set-upstreams already wrote onto this record is undisturbed
+	// by a steering-only patch.
+	if len(haRec.Addrs) != 1 || haRec.Addrs[0] != "10.0.0.3:8090" {
+		t.Fatalf("steering patch moved addrs: %v", haRec.Addrs)
+	}
+
+	buf.Reset()
+	runSteering([]string{"-app", "titogo", "-account", "ops", "-host", haHost, "off"})
+	if want := "steering turned off for " + haHost; !strings.Contains(buf.String(), want) {
+		t.Fatalf("steering off stdout = %q, want %q", buf.String(), want)
+	}
+	haRec, err = provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
+	if err != nil {
+		t.Fatalf("record after steering off: %v", err)
+	}
+	if haRec.Steering != "" {
+		t.Fatalf("record.Steering after steering off = %q, want empty", haRec.Steering)
+	}
+
+	// The pool-conflict 409 (a record whose Pool != "") is a log.Fatal path
+	// through this verb, same as set-upstreams' own refusal above — no argv
+	// test harness exists here for os.Exit paths. It is proven at the console
+	// door (TestAPIInstanceUpdateSteeringPoolConflict, internal/console) and
+	// at this client's own layer (TestInstanceSetSteeringSurfacesRefusalVerbatim,
+	// apimode_test.go), which is where the request/response round trip is
+	// actually observable.
+
 	// The whole flow ran through the console: nothing here may have touched
 	// a local registry.
 	checkNoRegistry()

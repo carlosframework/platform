@@ -172,6 +172,24 @@ type homeMap struct {
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
 	partialPolls int
+	// staleHopN counts staleHopRefusal occurrences per "box host" key (box is
+	// always m.self — despite the name this is a PER-HOST counter in
+	// practice, not cross-sender isolation; see staleHopRefusal's doc for
+	// why box is still named in the key and the log line), for the SAME
+	// first-and-every-tenth cadence partialPolls drives. Guarded by mu,
+	// following logPartialPoll's own choice to reuse the one lock rather
+	// than mint a second.
+	//
+	// Capped at staleHopKeyCap distinct keys — host here is CLIENT-
+	// CONTROLLED (Home()'s one-label wildcard match means a single
+	// catch-all edges-file entry lets a sending box mint a signed hop for
+	// any invented subdomain, edge.go's backhaul doc), so an unbounded map
+	// would be unbounded memory for the life of the process. Review catch
+	// on this same commit: the identical reasoning already gated the
+	// backhaul-error logThrottled key (edge.go) and is logThrottled's own
+	// documented rule (never key from remote input) — this map just has no
+	// logThrottled to inherit the cap from, so it gets its own.
+	staleHopN map[string]int
 
 	// The mirrored mesh keys, read on the same refresh. Replaced only on a
 	// SUCCESSFUL load: a bucket blip leaves the last good key verifying hops,
@@ -559,9 +577,57 @@ func stripForwardedHeaders(r *http.Request) {
 // line for the ONE case where it could still leak: a peer whose key is valid
 // but whose map is wrong learns only "not here", never "here is where it
 // went".
-func staleHopRefusal(w http.ResponseWriter) {
+//
+// Silent until now was leaving a home move that gets stuck mid-way with
+// nothing on this box's OWN journal to show it — a sender can retry into
+// this refusal for minutes (see above) and the only visibility was on the
+// SENDING side. This logs first-and-every-tenth per (box, host), the same
+// cadence logPartialPoll (above) uses for its own standing condition; box is
+// always m.self (there is exactly one homeMap per process, and it never
+// learns the sending edge's identity — the hop MAC covers only host and
+// time, mesh.go), named in the key and the line anyway so a centrally
+// aggregated journal reads as "box X refused host Y" rather than an
+// anonymous host with no owner.
+//
+// A nil receiver (no deployment store — the no-mesh-at-all case) still
+// answers the refusal; it just cannot count or log one, the same "answer
+// first, degrade the bookkeeping" shape Home and meshKeys already have.
+func (m *homeMap) staleHopRefusal(w http.ResponseWriter, host string) {
 	w.Header().Set("Retry-After", "2")
 	http.Error(w, "not served here", http.StatusServiceUnavailable)
+	if m == nil {
+		return
+	}
+	m.logStaleHop(host)
+}
+
+// staleHopKeyCap bounds staleHopN's key set (review catch, 2026-08-23):
+// host is client-controlled (staleHopN's doc, above — a wildcard-homed
+// route lets a sending box mint a signed hop for any invented subdomain),
+// so an uncapped map would be unbounded memory, and an unbounded run of
+// distinct first-time log lines, for the life of the process. Once the cap
+// is reached, every NEW key folds into one "<box> (other)" overflow bucket
+// instead of growing the map further; keys already tracked keep their own
+// counts and cadence.
+const staleHopKeyCap = 1024
+
+// logStaleHop is staleHopRefusal's counting half, split out so the HTTP
+// response is written before anything touches mu.
+func (m *homeMap) logStaleHop(host string) {
+	key := m.self + " " + host
+	m.mu.Lock()
+	if m.staleHopN == nil {
+		m.staleHopN = make(map[string]int)
+	}
+	if _, tracked := m.staleHopN[key]; !tracked && len(m.staleHopN) >= staleHopKeyCap {
+		key = m.self + " (other)"
+	}
+	m.staleHopN[key]++
+	n := m.staleHopN[key]
+	m.mu.Unlock()
+	if n == 1 || n%10 == 0 {
+		log.Printf("edge: stale hop refusal on box %s for %s (#%d) — the sending edge's home map has not caught up yet", m.self, host, n)
+	}
 }
 
 // setForwarded is what every proxy Rewrite in this package calls in place of

@@ -96,6 +96,25 @@ type Record struct {
 	// instanceListRecord.Health) that a deployed CLI parses — that surface
 	// is shipped and keeps the name, this field is new and yields it.
 	Health *Health `json:"probe,omitempty"`
+
+	// --- steering fields (2026-08-23, multi-region ingress design Part 4) --
+
+	// Steering is this route's DNS steering opt-in: "" (default — today's
+	// static per-host answer, and what every record written before this
+	// field existed reads as) or "latency" (a Route53 latency record per
+	// armed edge, converged by the steering housekeeper duty — Tasks 4-6 of
+	// the multi-region-steering plan). A STRING, deliberately, not a bool:
+	// Part 4 names other steering policies as future work, and a string
+	// leaves room for a new value to land without another wire-shape break.
+	// ValidSteering is the door.
+	//
+	// SINGLE-BOX INERT as of this field's introduction (plan Task 2):
+	// nothing reads it yet. It reaches the registry row (routeFor,
+	// convergeOwned) and nothing further — the console door (Task 3) is
+	// what lets a member set it, and the desired-state builder and Route53
+	// converger (Tasks 4-6) are what give a non-empty value any effect, and
+	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
+	Steering string `json:"steering,omitempty"`
 }
 
 // Health is the per-route probe config (HA spec Part II). Zero value =
@@ -323,6 +342,21 @@ func ValidKind(kind string) bool {
 	return false
 }
 
+// ValidSteering pins the record's DNS-steering vocabulary (multi-region
+// ingress design Part 4): "" (no opinion — a route's host resolves exactly
+// as it does today) or "latency" (opt into a Route53 latency record per
+// armed edge). Case-sensitive and closed, the same discipline ValidKind
+// applies to its own vocabulary — "Latency" or "geo" are refused at this
+// door rather than discovered as a steering record the Route53 converger
+// (Tasks 4-6) silently ignores.
+func ValidSteering(s string) bool {
+	switch s {
+	case "", "latency":
+		return true
+	}
+	return false
+}
+
 // MaxUpstreams caps the Addrs set one record may name. The prober probes a
 // host's upstreams SEQUENTIALLY once per interval (internal/edge/prober.go),
 // and every scale figure the multi-upstream design rests on — probe traffic,
@@ -340,6 +374,9 @@ const MaxUpstreams = 16
 func ValidateShape(rec Record) error {
 	if !ValidKind(rec.Kind) {
 		return fmt.Errorf("kind %q: want instance, service or static (empty means instance)", rec.Kind)
+	}
+	if !ValidSteering(rec.Steering) {
+		return fmt.Errorf("steering %q: want \"\" or \"latency\"", rec.Steering)
 	}
 	if rec.Addr != "" {
 		if err := validAddr(rec.Addr); err != nil {

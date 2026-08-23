@@ -243,6 +243,7 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
+		Steering:    rec.Steering,
 		Provisioned: true, Seed: seed, Status: "ready",
 	}
 	if rec.DerivesPaths() {
@@ -308,10 +309,17 @@ func upstreamCols(rec Record) (addr, addrs, health string) {
 // record describes — the gate on adoption (design §4.2), and so the gate on
 // this pass acquiring removal authority over a row it did not mint.
 //
-// Channel, Environment and Hibernate are deliberately absent: those are the
-// columns the record is taking ownership OF, and a hand-added route on the
-// wrong channel is the whole reason to adopt one. Requiring them to agree
-// would make adoption impossible in exactly the case it exists for.
+// Channel, Environment, Hibernate and Steering are deliberately absent: those
+// are the columns the record is taking ownership OF, and a hand-added route
+// on the wrong channel is the whole reason to adopt one. Requiring them to
+// agree would make adoption impossible in exactly the case it exists for —
+// Steering named explicitly here because a record carrying
+// steering:"latency" over an unprovisioned row is a real deployment shape
+// (an operator hand-added the route before the console's steering PATCH
+// door existed to touch it), and refusing that adoption forever would buy
+// nothing: convergeOwned stamps Steering onto the row unconditionally the
+// moment adoption succeeds (ruled 2026-08-23, plan amendment b485ec5,
+// superseding this task's own first pass, which compared it here).
 //
 // Backing, Tunnel and Caps are deliberately required to be empty (unset) on
 // the existing row — registry.Route's own doc comments name these three as
@@ -404,12 +412,13 @@ func shapeMismatch(existing, want registry.Route) string {
 	}
 }
 
-// convergeOwned applies the record's Channel, Environment, StatusNamed and
-// UPSTREAM SET onto a route it owns — the columns the record is authoritative
-// for once it owns the row, whether ownership was just granted by adoption or
-// was already held by an earlier pass. Both the owned-route converge branch and
-// the adoption branch call this, so there is exactly one place these columns get
-// written from a record, never two copies drifting apart.
+// convergeOwned applies the record's Channel, Environment, StatusNamed,
+// UPSTREAM SET and Steering onto a route it owns — the columns the record is
+// authoritative for once it owns the row, whether ownership was just granted
+// by adoption or was already held by an earlier pass. Both the owned-route
+// converge branch and the adoption branch call this, so there is exactly one
+// place these columns get written from a record, never two copies drifting
+// apart.
 //
 // Addrs/Health converge UNCONDITIONALLY on divergence — no "only when the
 // record states one" guard of the kind Unit carries — and that difference is
@@ -421,6 +430,13 @@ func shapeMismatch(existing, want registry.Route) string {
 // the bucket and nothing else. Both values come from upstreamCols, the same
 // derivation the mint uses, so a route minted from a record cannot be
 // "converged" onto anything but what it already carries.
+//
+// Steering converges the same way, for the same reason: it has no supported
+// out-of-band writer either (Task 3's console door and CLI both write the
+// RECORD, never the row directly), so "" is as much an answer as "latency" —
+// a record that clears its steering opt-in must reach the row, or the
+// console's PATCH door would move the bucket and nothing else, the exact
+// silent-stomp shape the upstream-set paragraph above already documents.
 //
 // StatusNamed converges only when the record STATES it (design §3, the same
 // tri-state Hibernate carries): absent means "this record does not speak to
@@ -485,6 +501,15 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 		} else {
 			log.Printf("provision: converged %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
 				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
+		}
+	}
+	if existing.Steering != rec.Steering {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
+		} else if err := reg.SetSteering(rec.Host, rec.Steering); err != nil {
+			log.Printf("provision: converge steering on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
 		}
 	}
 }
@@ -900,6 +925,78 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 		known[sqid] = true
 	}
 	return known, readFailed, nil
+}
+
+// ListAllRecords enumerates EVERY instance record in the deployment — the
+// same account-qualified walk Reconcile does (list accounts/ for the trusted
+// sqid set, list apps/, ParseRecordKey, Get, decode), exported for callers
+// that need deployment-GLOBAL route facts rather than one app's.
+//
+// It exists because the registry is not deployment-global truth. Routes are
+// provisioned per box: an everywhereClass record (exec/unit/socket kinds) is
+// homed to ONE box, so that host is simply absent from every other box's
+// registry. Any deployment-wide decision derived from one box's registry
+// therefore changes meaning when the work moves to a different box — which,
+// for DNS steering (internal/steering), meant a housekeeper lease migration
+// could delete a live steered host's records and NXDOMAIN it until the lease
+// came back. The records ARE the deployment's truth; this is how to read all
+// of them.
+//
+// FAIL-CLOSED, and that is the deliberate difference from Reconcile's own
+// walk. Reconcile tolerates a partial read (it logs, sets readFailed, and
+// vetoes only its removal phase) because it must still MINT on a degraded
+// pass. A caller deriving global state has no such split: a short list is
+// indistinguishable from records having been deleted, so every read failure
+// is an error and no records are returned —
+//
+//   - accounts/ listing fails, or ANY account manifest is unreadable,
+//     malformed, or disagrees with its own sqid: that account's records all
+//     fail ParseRecordKey's known-account guard and would vanish silently
+//     from the result. Fatal.
+//   - apps/ listing fails, or ANY record object will not Get. Fatal.
+//
+// A record that READS but does not decode — or whose body disagrees with its
+// own path — is the other class: a content problem in one object, which is
+// skipped and logged (Reconcile's `protect` treatment, minus the registry
+// bookkeeping). One malformed record must not blind a caller to every other.
+func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
+	known, readFailed, err := knownAccounts(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if readFailed {
+		return nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+	}
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return nil, fmt.Errorf("provision: list apps: %w", err)
+	}
+	// Sorted so the result — and anything folded from it — is stable
+	// call to call, whatever order the store lists in.
+	slices.Sort(keys)
+	var recs []Record
+	for _, key := range keys {
+		acct, app, host, ok := ParseRecordKey(key, known)
+		if !ok {
+			continue
+		}
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("provision: read record %s: %w", key, err)
+		}
+		var rec Record
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			log.Printf("provision: skipping record %s: malformed: %v", key, err)
+			continue
+		}
+		if rec.Host != host || rec.Account != acct || rec.App != app {
+			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+				key, rec.Host, rec.Account, rec.App)
+			continue
+		}
+		recs = append(recs, rec)
+	}
+	return recs, nil
 }
 
 // poolServed reports whether pool is one this box serves. An empty

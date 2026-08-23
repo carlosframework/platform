@@ -96,6 +96,12 @@ type Edge struct {
 	// because HostPolicy refuses to mint certs for unknown hosts (anything else
 	// would let strangers burn the ACME rate limit). The :80 path always works.
 	fallbackURL string
+	// steeringHost is this deployment's DNS-steering hostname
+	// (edge.<apps-domain>), or "" when the deployment does not steer — which
+	// is every deployment today. Set once at construction from the
+	// environment; see steeringprobe.go for why it is a serving concern at
+	// all.
+	steeringHost string
 	// Static serving config (EnableStatic): the deployment store the site
 	// tars are fetched from, the release pubkey channel pointers must verify
 	// against, and the on-box cache the trees are extracted into. staticStore
@@ -229,7 +235,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled()}
+	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -786,6 +792,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	// The deployment's steering health check (steeringprobe.go), answered
+	// FIRST — ahead of the tunnel hub, the hop, routing and, decisively, the
+	// unknown-host fallback. A -fallback edge redirects an unknown host with
+	// a 302, which Route53 scores as healthy: reached in that order, the one
+	// mechanism that withdraws a dead edge would report every edge alive
+	// forever. Inert (one comparison against "") unless this deployment
+	// steers.
+	if e.steeringProbe(w, r, host) {
+		return
+	}
 	// The reserved tunnel hostname is answered by the hub itself — before the
 	// route lookup, so registration cannot be intercepted by a route, and
 	// after the host:port split, so a dialer sending "tunnel.host:443" still
@@ -832,7 +848,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// accepted hop physically cannot reach it. (e.backhaul opens with
 			// the same refusal anyway, so moving this branch cannot open a
 			// forwarding loop either — see its doc.)
-			staleHopRefusal(w)
+			e.homes.Load().staleHopRefusal(w, host)
 			return
 		}
 		// Nothing here serves this host — but another box in the deployment
@@ -1321,6 +1337,14 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
+		// The steering hostname answers here too (ServeHTTP's own first
+		// branch, and the same reasoning): the health check is HTTPS today,
+		// but a :80 probe — or an operator's curl — must not be handed this
+		// edge's fallback redirect for a name that is deployment
+		// infrastructure.
+		if e.steeringProbe(w, r, host) {
+			return
+		}
 		// The reserved tunnel hostname is answered by the hub itself on 443
 		// (ServeHTTP, and Allowed's same check for issuance) but is not a
 		// registry route, so lookupUpstream alone never sees it — without this,
@@ -1807,11 +1831,11 @@ const (
 // instead of being forwarded onward. A forwarding loop must take TWO mistakes,
 // not one.
 func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) bool {
+	m := e.homes.Load()
 	if hopVerified(r.Context()) {
-		staleHopRefusal(w)
+		m.staleHopRefusal(w, host)
 		return true
 	}
-	m := e.homes.Load()
 	eip, box, ok := m.Home(host)
 	if !ok {
 		return false
@@ -1832,7 +1856,7 @@ func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) boo
 	// that may have matched it — because the home edge verifies against its own
 	// literal request host (hopMAC canonicalizes both, mesh.go).
 	auth := signHop(key, host, time.Now())
-	backhaulProxy(host, eip, box, auth, e.backhaulTransport(eip)).ServeHTTP(w, r)
+	backhaulProxy(host, eip, box, auth, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(w, r)
 	return true
 }
 
@@ -1935,7 +1959,16 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 // it would be if the request had landed on the home box directly. (The restore
 // branch cannot fire on THIS side: backhaul only runs when the request did not
 // arrive as a verified hop.)
-func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper) *httputil.ReverseProxy {
+//
+// logThrottled is e.logThrottled, threaded through rather than closed over
+// directly: this is a free function (built fresh per request, unlike the
+// cached backhaulTransport) so it takes no *Edge, and a dial failure is a
+// STANDING condition for as long as a home box is unreachable — an
+// unthrottled log.Printf here would fill the journal with one line per
+// failed request for the whole outage. Keyed "backhaul-error "+box (per home
+// box, not per host — a wildcard home behind one unreachable box would
+// otherwise mint a fresh throttle bucket per invented hostname).
+func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottled func(key, msg string)) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -1959,7 +1992,7 @@ func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper) *httputil.
 			// against a cert the mirror has not distributed yet, or a home edge
 			// that hung up mid-response are all genuinely bad gateways — and the
 			// cert case heals itself on the next mirror poll.
-			log.Printf("edge: backhaul %s → %s (%s): %v", host, box, eip, err)
+			logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s → %s (%s): %v", host, box, eip, err))
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}

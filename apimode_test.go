@@ -903,6 +903,75 @@ func TestInstanceSetUpstreamsSurfacesRefusalVerbatim(t *testing.T) {
 	}
 }
 
+// TestInstanceSetSteeringPatches pins instanceSetSteering's whole contract
+// (Task 3, multi-region-steering plan): the HTTP method, the path (the same
+// /instances/<host> door set-upstreams uses), and — unlike addrs/probe —
+// that steering is ALWAYS sent on the wire, "" included, since this verb has
+// no "leave it alone" spelling: every invocation states the value the
+// caller wants.
+func TestInstanceSetSteeringPatches(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"host": "a.example.com", "steering": "latency"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	rec, err := s.instanceSetSteering(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", "latency")
+	if err != nil {
+		t.Fatalf("instanceSetSteering: %v", err)
+	}
+	if rec.Host != "a.example.com" || rec.Steering != "latency" {
+		t.Fatalf("rec = %+v", rec)
+	}
+	if gotMethod != http.MethodPatch {
+		t.Fatalf("method = %s, want PATCH", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/bah/app/instances/a.example.com" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if gotBody != `{"steering":"latency"}` {
+		t.Fatalf("request body = %q, want a bare steering key", gotBody)
+	}
+
+	// Turning it off: the wire must still carry the key, `"steering":""`, not
+	// omit it — an omitted key means "leave it alone" to the door, which
+	// would silently do nothing for `carlos steering off`.
+	gotBody = ""
+	if _, err := s.instanceSetSteering(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", ""); err != nil {
+		t.Fatalf("instanceSetSteering (off): %v", err)
+	}
+	if gotBody != `{"steering":""}` {
+		t.Fatalf("request body = %q, want an explicit empty steering key", gotBody)
+	}
+}
+
+// TestInstanceSetSteeringSurfacesRefusalVerbatim pins the same self-review
+// rule set-upstreams carries: the door's own refusal — the pool 409 or
+// ValidateShape's 400 — reaches the caller byte-for-byte, since it names
+// the only thing an operator can act on and paraphrasing it here would
+// throw that away.
+func TestInstanceSetSteeringSurfacesRefusalVerbatim(t *testing.T) {
+	const wantMsg = "steering requires the shared pool — pool-scoped steering is a recorded future"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]any{"error": wantMsg})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.instanceSetSteering(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", "latency")
+	if err == nil {
+		t.Fatal("instanceSetSteering: want an error, got nil")
+	}
+	if err.Error() != wantMsg {
+		t.Fatalf("error = %q, want the door's own message %q verbatim", err.Error(), wantMsg)
+	}
+}
+
 // ---- Task 5: the four verbs wired to resolveMode --------------------------
 
 // loginTo saves one live credential for origin/address and returns it, so a

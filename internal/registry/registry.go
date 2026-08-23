@@ -204,6 +204,27 @@ type Route struct {
 	// the built-in "ops" account.
 	Account string
 
+	// Steering is this route's DNS steering opt-in (multi-region ingress
+	// design Part 4): "" (default — today's static per-host answer) or
+	// "latency" (a Route53 latency record per armed edge, converged by the
+	// steering housekeeper duty). A route's own value, set from
+	// provision.Record.Steering via routeFor's mint and SetSteering's
+	// converge — provision.ValidSteering is the rail; this column validates
+	// nothing, the same discipline every other provision-owned column
+	// follows (SetCaps's rule: the rails live at the door).
+	//
+	// SINGLE-BOX INERT as of this column's introduction: nothing reads it
+	// yet. See provision.Record.Steering's doc comment for the task-by-task
+	// rollout that gives it effect.
+	//
+	// Deliberately NOT in Fingerprint(): steering changes what DNS answers,
+	// not what the edge serves; the converger is a host housekeeper duty
+	// reading the registry directly (Tasks 4-6), never gated on the edge's
+	// reload poll. SnapshotFingerprint still covers it, automatically, via
+	// routeCols — the restore surface and the reload surface answer
+	// different questions (SnapshotFingerprint's own doc comment).
+	Steering string
+
 	CreatedAt int64
 }
 
@@ -362,6 +383,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN fleet_box TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN addrs TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN health TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN steering TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -557,7 +579,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 35 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 36 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -566,7 +588,7 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, unit, fleet_box, addrs, health, created_at`
+provisioned, seed, unit, fleet_box, addrs, health, steering, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -576,7 +598,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
-		&t.Addrs, &t.Health, &t.CreatedAt)
+		&t.Addrs, &t.Health, &t.Steering, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -694,6 +716,19 @@ func (r *Registry) Delete(host string) error {
 // own) are copied onto the literal before this call, the same
 // preserve-what-you-don't-manage shape as the CASE columns above, just done
 // by the caller instead of the ON CONFLICT clause.
+//
+// `steering` (multi-region ingress design Part 4) joins `addrs`/`health` as a
+// PLAIN overwrite: provision.routeFor carries Record.Steering onto every
+// route it mints, and the owned-route branch converges it through
+// SetSteering rather than a full-row Upsert. `carlos add` carries no
+// `-steering` flag, but it IS a caller that can reach this Upsert with an
+// unrelated Route literal — the same gap Addrs/Health had — so it is closed
+// the same way, at the CLI's own door: a re-add over an existing host copies
+// existing.Steering onto the literal before this call, beside Addrs/Health.
+// Without that copy, a bare re-add during the self-heal window after the
+// steering housekeeper duty (Task 6) is armed would silently clear a route's
+// Route53 latency records — a real incident this repo caught in review before
+// it shipped, not a hypothetical.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -712,7 +747,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -732,13 +767,14 @@ ON CONFLICT(host) DO UPDATE SET
   seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END,
   unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
   fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END,
-  addrs=excluded.addrs, health=excluded.health`,
+  addrs=excluded.addrs, health=excluded.health, steering=excluded.steering`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
-		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health, t.CreatedAt)
+		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
+		t.Steering, t.CreatedAt)
 	return err
 }
 
@@ -979,6 +1015,38 @@ func (r *Registry) SetUnit(host, unit string) error {
 func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET addr = ?, addrs = ?, health = ? WHERE host = ?`,
 		addr, addrs, health, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetSteering repoints a route's DNS steering opt-in ("" or "latency") as a
+// narrow UPDATE — same rationale as SetUpstreams: a read-modify-write Upsert
+// racing a deploy's SetVersions or the activator's SetNextDue would clobber
+// other columns, and this is how the provision reconcile pass converges
+// steering independently of everything else a full-row Upsert would touch.
+// Unlike SetUpstreams this column is single — steering is one fact, not
+// three columns describing one — so there is nothing here for a second
+// argument to move together with.
+//
+// Value validation is NOT this door's job: the rail is
+// provision.ValidSteering, run before a value ever reaches a record, the
+// same discipline SetUpstreams follows for its own columns (the rails live
+// at the provision pass's door, per SetCaps's rule).
+//
+// Errors on an unmatched host, the SetChannel/SetUpstreams contract: a
+// reconcile pass that has just read the row must notice it vanishing
+// underneath, not silently do nothing.
+func (r *Registry) SetSteering(host, steering string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ?`, steering, host)
 	if err != nil {
 		return err
 	}
@@ -1523,6 +1591,16 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 // overwhelmingly the same length as each other ("pi-1"/"pi-2",
 // "box-a"/"box-b"), which is precisely the blind spot hashing the values
 // closes.
+//
+// `steering` (multi-region ingress design Part 4) is deliberately NOT hashed
+// here — see Route.Steering's own doc comment for the exclusion, stated in
+// the same place `unit`'s exclusion is (registry.go:93's rule, restated):
+// steering changes what DNS answers, not what the edge serves, and the
+// converger that acts on it is a host housekeeper duty reading the registry
+// directly, never gated on this poll (plan amendment b485ec5, re-ruling this
+// task's own first pass, which hashed it here on the wrong premise that
+// SnapshotFingerprint's routeCols-derived coverage extended to this function
+// too — it does not; this function's column list is hand-curated).
 //
 // The fleets and fleet_boxes tables are hashed into the SAME digest, each
 // under its own section marker so a value can never migrate across sections

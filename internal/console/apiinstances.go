@@ -632,24 +632,41 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, rec)
 }
 
-// handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET and probe
-// config — the two fields of a record that are meant to change while the
-// instance keeps serving (HA design, issue #152). Everything else about a
-// record stays where it is: identity (host/app/account) is checked at create
-// and never touched again, policy (pool, domain) is the manifest's, and
-// region has its own writer in placement.
+// handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET, probe
+// config and (Task 3, multi-region-steering plan) DNS STEERING opt-in — the
+// fields of a record that are meant to change while the instance keeps
+// serving (HA design, issue #152; steering, 2026-08-20 multi-region ingress
+// design Part 4). Everything else about a record stays where it is: identity
+// (host/app/account) is checked at create and never touched again, policy
+// (pool, domain) is the manifest's, and region has its own writer in
+// placement.
 //
-// It is a PATCH, and the body's two fields are independently optional, because
+// It is a PATCH, and the body's fields are independently optional, because
 // "leave the probe alone while I add an upstream" is the ordinary request. A
-// body carrying NEITHER is refused rather than treated as a no-op write: it
-// would cost a bucket round trip and a fleet-wide serial bump to change
+// body carrying NONE of them is refused rather than treated as a no-op write:
+// it would cost a bucket round trip and a fleet-wide serial bump to change
 // nothing.
 //
 // The write is guarded by the etag the record was READ under
-// (provision.UpdateRecord): the caller decided this upstream set given the
-// record they were shown, so a concurrent writer means the decision was made
-// about bytes that no longer exist, and the honest answer is 409 — the same
-// answer the enable door gives for the same reason.
+// (provision.UpdateRecord): the caller decided this upstream set (or this
+// steering opt-in) given the record they were shown, so a concurrent writer
+// means the decision was made about bytes that no longer exist, and the
+// honest answer is 409 — the same answer the enable door gives for the same
+// reason.
+//
+// Steering carries its own two rails, beyond the CAS guard every field here
+// shares: an invalid value is ValidateShape's own 400 (ValidSteering is
+// already one of its checks, so a bad vocabulary word needs no extra code
+// here), and asking to turn latency ON for a record whose Pool != "" is a
+// 409 naming the v1 constraint verbatim (plan-2 ledger: a steered
+// pool-scoped route would get latency records pointing at edges that
+// structurally cannot serve it — the per-pool-record-scoping alternative is
+// a recorded future, not v1). The rail reads the FETCHED RECORD's Pool —
+// stamped once at create and never touched by this door — not the app's
+// manifest, which may have moved to a different pool since; the record is
+// the source of truth this door edits, and the manifest's current value is
+// not it. Turning steering OFF is never blocked by this rail: only the
+// latency-on request needs the shared pool.
 //
 // Every refusal before the principal is proven is the family's byte-identical
 // 404 (instanceGate), including a host that names no record: a record's
@@ -684,16 +701,23 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// and therefore means "leave the upstream set alone". Clearing the set is
 	// spelled `"addrs":[]`, which is also the only spelling that says what it
 	// means.
+	//
+	// Steering is a *string, plainer than either: it is one scalar fact, not
+	// a set or a block, so there is no empty-vs-null distinction to carry.
+	// Absent (nil) leaves the record's steering alone; `"steering":""` turns
+	// it off; `"steering":"latency"` turns it on (subject to the pool rail
+	// below).
 	var req struct {
-		Addrs *[]string       `json:"addrs"`
-		Probe json.RawMessage `json:"probe"`
+		Addrs    *[]string       `json:"addrs"`
+		Probe    json.RawMessage `json:"probe"`
+		Steering *string         `json:"steering"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.Addrs == nil && req.Probe == nil {
+	if req.Addrs == nil && req.Probe == nil && req.Steering == nil {
 		jsonError(w, http.StatusBadRequest,
-			"nothing to update — send addrs, probe, or both")
+			"nothing to update — send addrs, probe, steering, or a combination")
 		return
 	}
 	var probe *provision.Health
@@ -734,12 +758,39 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if req.Probe != nil {
 		rec.Health = probe
 	}
+	if req.Steering != nil {
+		rec.Steering = *req.Steering
+	}
 	// The same door the create path and the box's reconcile pass check
 	// against, so a shape that could not have been created cannot be patched
 	// into existence either — and the caller gets ValidateShape's own
-	// sentence, which names the offending upstream.
+	// sentence, which names the offending upstream. It is also this
+	// door's own invalid-value 400 for steering: ValidSteering is already
+	// one of ValidateShape's checks, so "geo" or "Latency" is refused here
+	// with no code of this handler's own.
 	if err := provision.ValidateShape(*rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// v1's pool guardrail (multi-region-steering plan, plan-2 ledger):
+	// latency steering needs the SHARED pool, because a pool's own edges are
+	// the only ones that can serve a pool-scoped route — a steered
+	// non-shared-pool route would advertise latency records pointing at
+	// edges that structurally cannot answer for it. The per-pool-record
+	// alternative is a recorded future, not v1.
+	//
+	// rec.Pool is read straight off the bytes GetRecordETag fetched moments
+	// ago — this door never writes Pool and never re-derives it from the
+	// app's manifest, which may have moved to a different pool since the
+	// record was created. The record is the source of truth this door
+	// edits; the manifest's CURRENT value is not it, and using it here would
+	// let an operator's later `instances enable` silently flip what an
+	// already-provisioned route is allowed to do. Turning steering OFF is
+	// never blocked: only a request that leaves this record at "latency"
+	// needs the shared pool.
+	if rec.Steering == "latency" && rec.Pool != "" {
+		jsonError(w, http.StatusConflict,
+			"steering requires the shared pool — pool-scoped steering is a recorded future")
 		return
 	}
 	// The rail this door needs beyond ValidateShape: a patch may repoint a
@@ -775,7 +826,26 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not update the instance — try again")
 		return
 	}
-	s.audit(acct, app, principal, "instance-update", "updated instance "+host+" upstreams (cli)")
+	// "upstreams" no longer names the whole of what this door can change
+	// (steering joined it in Task 3), so the audit line names exactly the
+	// fields THIS request carried rather than either overclaiming ("upstreams"
+	// on a steering-only patch) or going field-agnostic ("updated instance
+	// <host> (cli)" alone) — this is a security surface, and "did anyone turn
+	// on steering for this host last week?" has to stay answerable from the
+	// audit log. Built from the same req.* nil checks the mutation above
+	// already made, so it can never drift from what was actually applied.
+	var changed []string
+	if req.Addrs != nil {
+		changed = append(changed, "addrs")
+	}
+	if req.Probe != nil {
+		changed = append(changed, "probe")
+	}
+	if req.Steering != nil {
+		changed = append(changed, "steering")
+	}
+	s.audit(acct, app, principal, "instance-update",
+		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")
 	// Strictly after the write landed, and exactly once: the record is what a
 	// box's reconcile leg converges upstreams from (provision.convergeOwned),
 	// so this announcement is what makes the new set live in seconds instead

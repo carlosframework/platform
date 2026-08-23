@@ -1511,12 +1511,12 @@ func TestAppPageBackfillsAccountManifest(t *testing.T) {
 // type from the platform flag, unknown DNS as "" (rendered em-dash),
 // guidance ONLY for non-pointing custom domains, canary labeling preserved.
 func TestDomainViewStates(t *testing.T) {
-	edge := []string{"203.0.113.7", "198.51.100.9"}
+	edge := DNSTargets{EdgeIPs: []string{"203.0.113.7", "198.51.100.9"}}
 	renew := time.Date(2026, 10, 12, 3, 0, 0, 0, time.UTC).Unix()
 	cases := []struct {
 		name string
 		rt   registry.Route
-		ips  []string
+		dns  DNSTargets
 		want DomainView
 	}{
 		{"platform pointing ready with cert",
@@ -1550,16 +1550,75 @@ func TestDomainViewStates(t *testing.T) {
 			DomainView{Domain: "rc.kass.bab.oncarlos.com", Type: "platform · canary/rc", DNS: "pointing", TLS: "ready"}},
 		{"no known edge IPs: guidance still helps, without inventing an address",
 			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "elsewhere"},
-			nil,
+			DNSTargets{},
 			DomainView{Domain: "kass.training", Type: "custom", DNS: "elsewhere", TLS: "ready",
 				Guidance: "Point an A record for kass.training at this deployment's edge IP. Checks run every few minutes."}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := domainView(c.rt, c.ips); got != c.want {
+			if got := domainView(c.rt, c.dns); got != c.want {
 				t.Errorf("domainView:\n got  %+v\n want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+// TestDomainGuidanceSteering pins the custom-domain attach guidance across
+// the steering axis (multi-region ingress spec, Part 4):
+//
+//   - no steering hostname (every deployment today): byte-for-byte the
+//     sentence this console has always shown — the whole inertness claim;
+//   - steering armed + a subdomain: the CNAME to edge.<apps-domain> is the
+//     recommended form, with the A record still offered;
+//   - steering armed + an APEX: no CNAME is offered at all (it is illegal
+//     there) and the round-robin-without-latency-bias truth is stated —
+//     the spec's honesty rule. Apex-ness comes from the public suffix list,
+//     so a three-label apex (example.co.uk) is an apex and a three-label
+//     subdomain (app.example.com) is not.
+func TestDomainGuidanceSteering(t *testing.T) {
+	ips := []string{"203.0.113.7", "198.51.100.9"}
+	steered := DNSTargets{EdgeIPs: ips, SteeringHost: "edge.oncarlos.com"}
+	cases := []struct {
+		name, host string
+		dns        DNSTargets
+		want       string
+	}{
+		{"unsteered deployment is untouched", "kass.training", DNSTargets{EdgeIPs: ips},
+			"Point an A record for kass.training at 203.0.113.7, 198.51.100.9. Checks run every few minutes."},
+		{"unsteered, no edge IPs", "kass.training", DNSTargets{},
+			"Point an A record for kass.training at this deployment's edge IP. Checks run every few minutes."},
+		{"steered subdomain is offered the CNAME", "www.kass.training", steered,
+			"Point a CNAME for www.kass.training at edge.oncarlos.com — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically. An A record at 203.0.113.7, 198.51.100.9 works too, but round-robins without latency bias. Checks run every few minutes."},
+		{"steered apex keeps A records, honestly", "kass.training", steered,
+			"Point an A record for kass.training at 203.0.113.7, 198.51.100.9. kass.training is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias. Checks run every few minutes."},
+		{"multi-label public suffix is still an apex", "kass.co.uk", steered,
+			"Point an A record for kass.co.uk at 203.0.113.7, 198.51.100.9. kass.co.uk is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias. Checks run every few minutes."},
+		{"three labels under a plain TLD is a subdomain", "app.kass.co.uk", steered,
+			"Point a CNAME for app.kass.co.uk at edge.oncarlos.com — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically. An A record at 203.0.113.7, 198.51.100.9 works too, but round-robins without latency bias. Checks run every few minutes."},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := domainGuidance(c.host, c.dns); got != c.want {
+				t.Errorf("domainGuidance(%q):\n got  %q\n want %q", c.host, got, c.want)
+			}
+		})
+	}
+}
+
+// TestSteeringHostNormalization: the console never pastes an unusable
+// steering hostname into member-facing guidance — a malformed value degrades
+// to the A-record form rather than into the sentence.
+func TestSteeringHostNormalization(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                     "",
+		"  Edge.OnCarlos.com ": "edge.oncarlos.com",
+		"edge.oncarlos.com.":   "edge.oncarlos.com",
+		"*.oncarlos.com":       "",
+		"not a host":           "",
+	} {
+		if got := normalizeSteeringHost(raw); got != want {
+			t.Errorf("normalizeSteeringHost(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 

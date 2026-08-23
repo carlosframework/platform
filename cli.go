@@ -228,6 +228,13 @@ func runAdd(args []string) {
 		if *addr == "" {
 			route.Addr = existing.Addr
 		}
+		// Steering (multi-region ingress design Part 4) carries no -steering
+		// flag on this box verb either, and Upsert overwrites it exactly like
+		// Addrs/Health (registry.go's Upsert doc comment) — so the same gap
+		// applies: a bare re-add would silently clear a route's Route53
+		// steering opt-in the moment the steering housekeeper duty (Task 6)
+		// starts converging DNS from it. Preserve it the same way.
+		route.Steering = existing.Steering
 	}
 	if err := r.Upsert(route); err != nil {
 		log.Fatal(err)
