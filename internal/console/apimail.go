@@ -62,6 +62,7 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 // mailTimeout bounds a single round trip: declare, status, and a domain
@@ -441,21 +442,59 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 	writeJSON(w, http.StatusOK, out)
 }
 
-// registerEmailRoutes wires this file's nine doors onto s.mux. Every other
-// CLI route in the console registers centrally in registerCLIRoutes
-// (authcli.go); this one is separate because this task's file scope is
-// server.go (which calls it, beside registerCLIRoutes) and apimail.go —
-// not authcli.go.
+// registerEmailRoutes wires this file's nine doors onto s.mux, through the
+// role gate (cliRoute) like every other /api/cli/ door. It stays a separate
+// function from registerCLIRoutes only so the email family's reasoning lives
+// beside the handlers it describes; svcroutes_test's AST pass is
+// package-wide precisely so a second registration site is still covered.
+//
+// THE ROLE TABLE, and why each door reads as it does.
+//
+// The six OPEN doors take Allow(Admin), matching the store family verb for
+// verb — declare, ensure, verify, enable, rotate all move an account's
+// backend estate, and `enable` mints a path-scoped IAM user exactly as
+// `store grant` does. Admin is the union role, so Publish/Instance/Operate
+// are refused: a credential that may deploy an app must not thereby be able
+// to give it a sending identity on a domain the account owns.
+//
+// GET .../email is Admin rather than a read role for the same reason GET
+// .../store is: the status reply names the IAM user, the key id and the
+// verified domains — the estate, not just the app.
+//
+// The three CLOSED doors (svcrole.Set{} — closed to every role, admin
+// included) are each closed for their own reason:
+//
+//   - credentials create is the ONLY door in either family that hands a
+//     plaintext sending secret back to its caller. Store never does: its
+//     secret goes into sealed config and the console keeps no key to open
+//     it. This one must, because the whole point of a standalone credential
+//     is a human copying it into an off-platform MTA (spec §6b). An
+//     on-platform app never needs this door — it is delivered its own
+//     credentials as env by `enable`. So the one caller this door exists
+//     for is a person, and a service credential reaching it would turn
+//     "may deploy" into "may send as this domain, indefinitely".
+//   - credentials revoke is closed with it. Nothing a service could have
+//     minted here exists for it to clean up, and the services family closes
+//     create and revoke together for the same symmetry.
+//   - pause already resolves an ADDRESS against CARLOS_MAIL_OPERATORS
+//     (mailOperator), which no service principal can ever hold. Naming a
+//     role here would be a registration that lies about who gets in — the
+//     objection authcli.go raises against exactly that shape. It also
+//     RAISES THE CAP, which is an authority grant, not a runtime toggle.
+//
+// All three are pinned at the intent level too (mintDoors, policyDoors in
+// svcroutes_test.go), so reopening one takes an edit that argues with the
+// words next to it, not just a line moved in closedDoors.
 func (s *Server) registerEmailRoutes() {
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email", s.handleAPIEmailDeclare)
-	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/email", s.handleAPIEmailStatus)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/domains", s.handleAPIEmailDomainEnsure)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", s.handleAPIEmailDomainVerify)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/enable", s.handleAPIEmailEnable)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/rotate", s.handleAPIEmailRotate)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/credentials", s.handleAPIEmailCredentialsCreate)
-	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", s.handleAPIEmailCredentialsRevoke)
-	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/email/pause", s.handleAPIEmailPause)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDeclare)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/email", svcrole.Allow(svcrole.Admin), s.handleAPIEmailStatus)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainEnsure)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainVerify)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/enable", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEnable)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIEmailRotate)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/credentials", svcrole.Set{}, s.handleAPIEmailCredentialsCreate)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", svcrole.Set{}, s.handleAPIEmailCredentialsRevoke)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/pause", svcrole.Set{}, s.handleAPIEmailPause)
 }
 
 // ---- declare ------------------------------------------------------------
