@@ -63,7 +63,7 @@ type Provisioner interface {
 	// EnsureUser creates the principal if absent and writes its inline
 	// policy wholesale. It MUST refuse an empty grant rather than create a
 	// principal with no policy.
-	EnsureUser(ctx context.Context, name, path string, identityARNs, domains []string) (arn string, err error)
+	EnsureUser(ctx context.Context, name, path string, identityARNs, configSetARNs, domains []string) (arn string, err error)
 	MintKey(ctx context.Context, user string) (id, secret string, err error)
 	// SetKeyActive is the pause (spec §9): instant, reversible, and it
 	// needs no policy rewrite.

@@ -53,7 +53,7 @@ func TestMemDeleteIsIdempotent(t *testing.T) {
 // assert a paused credential really is inactive.
 func TestMemSetKeyActiveTogglesTheKey(t *testing.T) {
 	ctx, p := context.Background(), NewMemProvisioner("1")
-	if _, err := p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, []string{"x.com"}); err != nil {
+	if _, err := p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, nil, []string{"x.com"}); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 	id, _, err := p.MintKey(ctx, "u")
@@ -75,7 +75,7 @@ func TestMemSetKeyActiveTogglesTheKey(t *testing.T) {
 // no record names it, so only list-and-delete can.
 func TestMemReapKeysKeepsOnlyTheNamedOnes(t *testing.T) {
 	ctx, p := context.Background(), NewMemProvisioner("1")
-	p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, []string{"x.com"})
+	p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, nil, []string{"x.com"})
 	keep, _, _ := p.MintKey(ctx, "u")
 	stranded, _, _ := p.MintKey(ctx, "u")
 	if err := p.ReapKeys(ctx, "u", []string{keep}); err != nil {
@@ -97,7 +97,7 @@ func TestMemReapKeysKeepsOnlyTheNamedOnes(t *testing.T) {
 // would break ordinary rotation), and only the third must fail.
 func TestMemMintKeyEnforcesTheTwoKeyCap(t *testing.T) {
 	ctx, p := context.Background(), NewMemProvisioner("1")
-	if _, err := p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, []string{"x.com"}); err != nil {
+	if _, err := p.EnsureUser(ctx, "u", UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, nil, []string{"x.com"}); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 	if _, _, err := p.MintKey(ctx, "u"); err != nil {
@@ -115,7 +115,7 @@ func TestMemMintKeyEnforcesTheTwoKeyCap(t *testing.T) {
 // no policy — an unscoped sending user is the failure this package exists to
 // prevent.
 func TestMemEnsureUserRefusesAnEmptyGrant(t *testing.T) {
-	if _, err := NewMemProvisioner("1").EnsureUser(context.Background(), "u", UserPath, nil, nil); err == nil {
+	if _, err := NewMemProvisioner("1").EnsureUser(context.Background(), "u", UserPath, nil, nil, nil); err == nil {
 		t.Fatal("EnsureUser with no ARNs returned success")
 	}
 }

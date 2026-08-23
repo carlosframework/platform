@@ -152,6 +152,20 @@ rails and needs both:
   not part of it.)
 - `Condition: StringLike { ses:FromAddress: ["*@<domain>", …] }` over the
   same domain set.
+- **`Resource:` ALSO carries the configuration-set ARNs those identities
+  send through** — `arn:aws:ses:<region>:<account>:configuration-set/<name>`,
+  one per verified `(domain, region)` pair that has a set bound. Corrected
+  2026-08-23 (issue #271) after the omission took production sending down.
+  SES authorises a configuration set as a resource in its OWN right, so the
+  instant §9's event destination is bound to an identity, a policy naming
+  only the identity refuses every send with a 554. This is not a
+  retrofit-only hazard: the binding happens inside `EnsureDomain` whenever
+  the deployment has an SNS topic, so without this resource **any**
+  deployment with event ingest configured mints tenants that cannot send
+  at all — which is why §9's counts, cap and automatic pause had never been
+  reachable. An empty set is the ordinary shape and not an error: a
+  deployment with no SNS topic binds nothing, and event ingest must never
+  become a precondition for sending.
 
 `Resource` alone is insufficient: it authorises sending *as that identity*,
 and a subdomain identity covers `From:` addresses the app should not be

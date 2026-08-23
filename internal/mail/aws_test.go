@@ -155,7 +155,7 @@ func TestEnsureIdentityAlreadyExistsReadsBackTokensAndComposesTheARN(t *testing.
 	// flows straight into EnsureUser -> SendPolicyJSON in production. A
 	// composed ARN that validator rejects would make every send fail with
 	// no way to notice until Task 12.
-	if _, err := SendPolicyJSON([]string{got.ARN}, []string{"example.com"}); err != nil {
+	if _, err := SendPolicyJSON([]string{got.ARN}, nil, []string{"example.com"}); err != nil {
 		t.Fatalf("composed ARN %q was rejected by SendPolicyJSON: %v", got.ARN, err)
 	}
 }

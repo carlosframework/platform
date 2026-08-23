@@ -344,11 +344,11 @@ func (p *awsProvisioner) DeleteIdentity(ctx context.Context, region, domain stri
 
 // ---- IAM --------------------------------------------------------------
 
-func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path string, identityARNs, domains []string) (string, error) {
+func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path string, identityARNs, configSetARNs, domains []string) (string, error) {
 	// Render the policy FIRST. SendPolicyJSON refuses an empty grant, and
 	// refusing before CreateUser is what stops a principal existing with no
 	// policy at all — an unscoped sending user, briefly, is still one.
-	doc, err := SendPolicyJSON(identityARNs, domains)
+	doc, err := SendPolicyJSON(identityARNs, configSetARNs, domains)
 	if err != nil {
 		return "", err
 	}

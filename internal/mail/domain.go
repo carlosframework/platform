@@ -152,6 +152,31 @@ func (r *DomainRecord) VerifiedARNs() []string {
 	return out
 }
 
+// VerifiedConfigSetARNs is every configuration-set ARN this domain
+// contributes to a credential's policy (issue #271). Only a verified region
+// that actually HAS a set bound contributes one — a pending region's
+// identity is not usable yet, and a verified region with no set is the
+// ordinary shape on a deployment with no SNS topic.
+//
+// The region and account are taken from the region's own IdentityARN rather
+// than passed in, so the config-set ARN cannot name a different account or
+// region from the identity it pairs with.
+func (r *DomainRecord) VerifiedConfigSetARNs() []string {
+	var out []string
+	for _, st := range r.Regions {
+		if st == nil || st.Status != StatusVerified || st.ConfigSet == "" || st.IdentityARN == "" {
+			continue
+		}
+		parts := strings.Split(st.IdentityARN, ":")
+		if len(parts) != 6 {
+			continue
+		}
+		out = append(out, strings.Join(parts[:5], ":")+":configuration-set/"+st.ConfigSet)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // AddApp records an app as a referrer. Reports whether it changed anything.
 func (r *DomainRecord) AddApp(app string) bool {
 	for _, a := range r.Apps {

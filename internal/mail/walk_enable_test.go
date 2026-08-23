@@ -142,6 +142,65 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 // A healthy provisioned app makes a re-run a no-op: no fresh key, no
 // rewrite. Minting on every pass would burn IAM's two-key ceiling and
 // churn every instance's config.
+// TestEnableGrantsTheConfigSetToTheDeliveredUser is the WALK half of issue
+// #271, and it exists because mutation testing showed the policy-level tests
+// could not see this: deleting the line in Enable that gathers config-set
+// ARNs left every test in this package green while reproducing the exact
+// outage — an identity bound to a configuration set, and a delivered
+// credential whose policy does not mention it, which SES refuses with a 554.
+//
+// The assertion is deliberately taken from the RECORD rather than from a
+// hardcoded name, and it fails when the record contributes none, so it
+// cannot pass vacuously the day EnsureDomain stops binding a set.
+func TestEnableGrantsTheConfigSetToTheDeliveredUser(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	if err != nil {
+		t.Fatalf("GetDomain: %v", err)
+	}
+	want := dom.VerifiedConfigSetARNs()
+	if len(want) == 0 {
+		t.Fatal("the fixture bound no configuration set, so this test proves nothing — testDeployment() must carry an SNS topic")
+	}
+	policy := p.Users[UserName("bag", "seapointish")].Policy
+	for _, arn := range want {
+		if !strings.Contains(policy, arn) {
+			t.Errorf("delivered user's policy does not grant %s\npolicy = %s\n"+
+				"SES authorises a configuration set as its own resource: without this every send is a 554", arn, policy)
+		}
+	}
+}
+
+// TestCreateStandaloneGrantsTheConfigSetToo: the standalone credential is a
+// SEPARATE IAM user with its own policy, minted by its own walk, so it can
+// regress independently of the delivered one.
+func TestCreateStandaloneGrantsTheConfigSetToo(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish", "smoke", "paul@rslw.com", now); err != nil {
+		t.Fatalf("CreateStandalone: %v", err)
+	}
+	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	if err != nil {
+		t.Fatalf("GetDomain: %v", err)
+	}
+	want := dom.VerifiedConfigSetARNs()
+	if len(want) == 0 {
+		t.Fatal("the fixture bound no configuration set, so this test proves nothing")
+	}
+	policy := p.Users[StandaloneUserName("bag", "seapointish", "smoke")].Policy
+	for _, arn := range want {
+		if !strings.Contains(policy, arn) {
+			t.Errorf("standalone user's policy does not grant %s\npolicy = %s", arn, policy)
+		}
+	}
+}
+
 func TestEnableIsIdempotent(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
 	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
