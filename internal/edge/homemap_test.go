@@ -235,8 +235,68 @@ func TestNilHomeMapIsInert(t *testing.T) {
 	if _, _, ok := m.Home("b.test"); ok {
 		t.Fatal("a nil home map must offer nothing")
 	}
+	if m.KnownHost("b.test") {
+		t.Fatal("a nil home map knows no host")
+	}
 	if cur, next := m.meshKeys(); cur != nil || next != nil {
 		t.Fatal("a nil home map holds no mesh keys")
+	}
+}
+
+// KnownHost is the membership question the three cert gates ask through
+// Edge.deploymentHost (#277), and it is EXACT-only where Home is not. Home's
+// one-label fallback is what makes an invented subdomain under a remote
+// catch-all DIALABLE; letting the same fallback into a cert gate would let
+// that invented label drive an ACME order and spend a read-through budget,
+// which is precisely what PR #180's Allowed rule refuses. The two answers
+// diverging on the same map, in the same test, is the pin.
+func TestKnownHostExactOnly(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json",
+		`{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"own.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json",
+		`{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.apps.test":{"role":"home"},"exact.apps.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+
+	if !m.KnownHost("exact.apps.test") {
+		t.Fatal("an exactly-named remote-homed host is the whole point of the predicate")
+	}
+	// Precondition: the fallback Home applies is live on this very map — so
+	// the refusal below is KnownHost's own, not an empty map's.
+	if _, _, ok := m.Home("invented.apps.test"); !ok {
+		t.Fatal("test bug: the one-label wildcard rule did not apply")
+	}
+	if m.KnownHost("invented.apps.test") {
+		t.Fatal("a label under a mirrored catch-all must never be admitted — that is #180's rule")
+	}
+	if m.KnownHost("*.apps.test") {
+		t.Fatal("the catch-all key itself is not a certifiable name")
+	}
+	if m.KnownHost("stranger.example") {
+		t.Fatal("a host no box in the deployment homes is a stranger")
+	}
+	// Own-box rows are excluded by the fold and stay excluded here. Harmless:
+	// deploymentHost's other half (Allowed) is what admits this box's routes.
+	if m.KnownHost("own.test") {
+		t.Fatal("the fold excludes this box's own file, so KnownHost inherits that exclusion")
+	}
+	// Nothing polled yet: no membership, and no panic on the gate's path.
+	if newHomeMap(s, "annie").KnownHost("exact.apps.test") {
+		t.Fatal("a map that has never polled knows no host")
+	}
+}
+
+// A box publishing eip:"" is in the fold's no-dial exclusion, and KnownHost
+// inherits it: there is no DNS answer pointing at such a box, so a validation
+// for its hosts has nowhere legitimate to land.
+func TestKnownHostSkipsBoxesWithNoEIP(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"","hosts":{"b.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	if m.KnownHost("b.test") {
+		t.Fatal("a box with no public IP offers no validation target")
 	}
 }
 
