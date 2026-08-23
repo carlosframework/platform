@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,5 +232,119 @@ func TestConvergeDropsScheduleRowsOnUnitFlip(t *testing.T) {
 	}
 	if got == nil || got.Unsupported == "" {
 		t.Fatalf("no unsupported report for the flipped host: %+v", reports)
+	}
+}
+
+// gateStore blocks every Get until open is closed, recording the keys it was
+// asked for. It is how the two tests below observe whether a second Pass got
+// past the lock while the first one was parked mid-pass in the store.
+type gateStore struct {
+	release.Store
+	entered chan string
+	open    chan struct{}
+}
+
+func (g *gateStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	g.entered <- key
+	<-g.open
+	return g.Store.Get(ctx, key)
+}
+
+// TestConvergePassHoldsTheLockForTheWholePass pins the serialization the agent
+// depends on: fastConvergeLoop (seed + serial leg) and adoptLoop (hourly floor)
+// call Pass on ONE shared Converger from two goroutines, and they genuinely
+// overlap. Without the lock the etag maps take a concurrent read and write —
+// a runtime throw that kills the agent and the activator with it — and two
+// interleaved passes can fire the same manual run twice.
+//
+// The store parks the first pass inside its very first Get, still holding the
+// lock; a second Pass must not reach the store at all until it is released.
+func TestConvergePassHoldsTheLockForTheWholePass(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	gate := &gateStore{Store: st, entered: make(chan string, 64), open: make(chan struct{})}
+	c := NewConverger(reg, gate, "box1", nil)
+	c.Now = func() time.Time { return now }
+
+	first := make(chan error, 1)
+	go func() { first <- c.Pass(ctx) }()
+	<-gate.entered // pass 1 is inside a Get, holding the lock
+
+	second := make(chan error, 1)
+	go func() { second <- c.Pass(ctx) }()
+	select {
+	case k := <-gate.entered:
+		// Only pass 2 can be here: pass 1 is parked inside its Get and cannot
+		// issue another until open closes.
+		t.Fatalf("a second Pass reached the store (%s) while the first held the lock", k)
+	case <-time.After(100 * time.Millisecond):
+		// Blocked, as it must be. A slow machine can only weaken this check,
+		// never fail it spuriously.
+	}
+	close(gate.open)
+	if err := <-first; err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if len(gate.entered) == 0 {
+		t.Fatal("the gate store was never consulted — this test pinned nothing")
+	}
+}
+
+// TestConvergePassIsSafeUnderConcurrentCallers is the -race half of the same
+// finding, and the exactly-once half of it: four passes racing on one
+// Converger must leave the manual run fired ONCE, with the etag recorded so a
+// later pass does not replay it. The Report closure appends to a plain slice
+// on purpose — Pass calls it under the lock, so a caller's ordinary,
+// non-thread-safe callback is safe, and this would flag under -race if that
+// ever stopped being true.
+func TestConvergePassIsSafeUnderConcurrentCallers(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	var reports []Status
+	c := NewConverger(reg, st, "box1", func(_ registry.Route, s Status) { reports = append(reports, s) })
+	c.Now = func() time.Time { return now }
+	if err := c.Pass(ctx); err != nil { // seed: a run signal older than the converger is history
+		t.Fatal(err)
+	}
+	TouchRun(ctx, st, "bab", "app", "sync", now)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Pass(ctx); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Pass: %v", err)
+	}
+	for _, h := range []string{"a.bab.oncarlos.com", "b.bab.oncarlos.com"} {
+		if tm, _ := reg.GetTimer(h, "sync"); tm.NextAt != now.Unix() {
+			t.Fatalf("%s: run signal not fired: %+v", h, tm)
+		}
+	}
+	// Exactly-once: the etag was recorded, so the next pass is a no-op.
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777)
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync"); tm.NextAt != 777 {
+		t.Fatal("the run signal replayed after the concurrent passes")
+	}
+	if len(reports) == 0 {
+		t.Fatal("no reports at all — the fixture converged nothing")
 	}
 }

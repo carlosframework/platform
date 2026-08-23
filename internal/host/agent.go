@@ -317,7 +317,10 @@ func RunAgent(args []string) {
 	// hourly leg in adoptLoop, and the runner started here. One converger is a
 	// correctness requirement, not tidiness — its etag memory is what makes a
 	// declaration change cheap and a run signal exactly-once, and a second
-	// instance elsewhere would replay or swallow one.
+	// instance elsewhere would replay or swallow one. The three legs run in
+	// two different goroutines and do overlap (an hourly pass mid-flight when
+	// a console bump fires the fast one); Converger.Pass serializes itself on
+	// its own mutex, so no call site here needs one.
 	//
 	// A box with no deploy store simply has no scheduled work: schedules live
 	// in the bucket, so there is nothing to converge and nowhere to report.

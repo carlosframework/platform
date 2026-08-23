@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -22,6 +23,11 @@ import (
 // exactly-once: an unchanged declaration is one GET and no writes; a run
 // signal fires when its etag MOVES, and the first sighting only seeds
 // (a signal older than this process is history — restart-gen's rule).
+//
+// One instance, but THREE callers, and they are separate goroutines: the
+// agent's fast converge loop runs Pass at arming and on every serial move,
+// and its adopt loop runs Pass hourly. Pass is therefore serialized on mu —
+// see the field.
 type Converger struct {
 	Reg    *registry.Registry
 	Store  release.Store
@@ -36,6 +42,27 @@ type Converger struct {
 	// reportedUnsupported tracks which unit-backed hosts have already had
 	// their one report — Report fires for them once, not every pass.
 	reportedUnsupported map[string]bool
+
+	// mu serializes Pass, and is held for the WHOLE of it. Two reasons, and
+	// the first one alone is fatal:
+	//
+	//  1. The four maps above are plain maps written on every pass. The agent
+	//     calls Pass from two goroutines (fastConvergeLoop's seed and serial
+	//     leg; adoptLoop's hourly floor), and they genuinely overlap — an
+	//     hourly pass mid-flight when a console bump fires the fast one. A
+	//     concurrent map read and write is a runtime THROW, not a data race
+	//     you find later: it would kill the agent, and the activator and every
+	//     exec child with it.
+	//  2. The etag memory IS the exactly-once mechanism for a manual run. Two
+	//     interleaved passes can both read runEtag[k] before either writes it,
+	//     both see movement, and both fire the same `carlos schedule run` —
+	//     the one promise this struct's comment makes, broken.
+	//
+	// The lock lives HERE rather than at the agent's call sites (the shape
+	// configSyncMu/reconcileMu use in host/agent.go) because a Converger is a
+	// stateful object with an exported method: a future caller cannot forget a
+	// lock it never has to take.
+	mu sync.Mutex
 }
 
 const onceRetention = 7 * 24 * time.Hour
@@ -51,7 +78,14 @@ func NewConverger(reg *registry.Registry, store release.Store, box string, repor
 // Pass is die-free per app: one app's unreadable declaration is logged and
 // its rows left exactly as they were (a baseline with holes manufactures
 // deletions), and every other app still converges.
+//
+// Serialized end to end (see mu): concurrent callers queue rather than
+// interleave. A pass is store-bound, so a queued caller can wait on a slow
+// bucket — that is the intended cost, and cheaper than the alternative for
+// both reasons mu documents.
 func (c *Converger) Pass(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	routes, err := c.Reg.List()
 	if err != nil {
 		return err
