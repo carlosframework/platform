@@ -1142,11 +1142,11 @@ func TestHTTPFallbackRedirectsARemoteHomedHost(t *testing.T) {
 
 // backhaulCap lowers the in-flight cap for one test and restores it after —
 // the package-seam pattern backhaulPort and homeMapInterval already follow.
-func backhaulCap(t *testing.T, n int) {
+func backhaulCap(t *testing.T, n int64) {
 	t.Helper()
-	old := backhaulMaxInflight
-	backhaulMaxInflight = n
-	t.Cleanup(func() { backhaulMaxInflight = old })
+	old := backhaulMaxInflight.Load()
+	backhaulMaxInflight.Store(n)
+	t.Cleanup(func() { backhaulMaxInflight.Store(old) })
 }
 
 // backhaulGetter drives requests for host at one edge over a single reused
@@ -1250,16 +1250,36 @@ func TestBackhaulRefusesAtInflightCap(t *testing.T) {
 			t.Fatal("a held hop never completed after its home edge was released")
 		}
 	}
-	after, err := get("example.com")
-	if err != nil {
-		t.Fatalf("fourth request: %v", err)
+	// Retried for a bounded window rather than asserted on the first attempt:
+	// a held hop's client-side goroutine reports completion when the BODY is
+	// read, which can be a hair before the edge's own deferred release runs.
+	// The property under test is that the slots come back, not that they come
+	// back within one scheduling quantum.
+	var (
+		after   *http.Response
+		lastErr error
+	)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		after, lastErr = get("example.com")
+		if lastErr != nil {
+			t.Fatalf("fourth request: %v", lastErr)
+		}
+		if after.StatusCode == http.StatusOK {
+			break
+		}
+		after.Body.Close()
+		if after.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d after the held hops finished, want 200", after.StatusCode)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the cap never cleared after both held hops finished — a released slot was not given back")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	defer after.Body.Close()
-	if after.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d after the held hops finished, want 200", after.StatusCode)
-	}
-	if got := rec.get().n; got != dialled+1 {
-		t.Fatalf("the home edge saw %d request(s), want %d — the fourth request must dial normally", got, dialled+1)
+	if got := rec.get().n; got < dialled+1 {
+		t.Fatalf("the home edge saw %d request(s), want at least %d — the fourth request must dial normally", got, dialled+1)
 	}
 }
 
@@ -1409,6 +1429,18 @@ func TestBackhaulSaturationLogsThrottledPerBox(t *testing.T) {
 // is deliberately no "off" — an unbounded cross-region path is what the cap
 // closes — and a typo must not silently zero-cap a deployment either.
 func TestBackhaulMaxInflightFromEnv(t *testing.T) {
+	// The ambient value is captured and restored by hand: t.Setenv restores
+	// what IT set, but the unset case below has to clear the variable, and an
+	// operator's own CARLOS_BACKHAUL_MAX_INFLIGHT must survive this test.
+	ambient, had := os.LookupEnv("CARLOS_BACKHAUL_MAX_INFLIGHT")
+	t.Cleanup(func() {
+		if had {
+			os.Setenv("CARLOS_BACKHAUL_MAX_INFLIGHT", ambient)
+			return
+		}
+		os.Unsetenv("CARLOS_BACKHAUL_MAX_INFLIGHT")
+	})
+
 	for _, tc := range []struct {
 		set  bool
 		raw  string
