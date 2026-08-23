@@ -189,7 +189,7 @@ func (p *MemProvisioner) DeleteIdentity(_ context.Context, region, domain string
 	return nil
 }
 
-func (p *MemProvisioner) EnsureUser(_ context.Context, name, path string, identityARNs, domains []string) (string, error) {
+func (p *MemProvisioner) EnsureUser(_ context.Context, name, path string, identityARNs, configSetARNs, domains []string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("EnsureUser"); err != nil {
@@ -197,7 +197,7 @@ func (p *MemProvisioner) EnsureUser(_ context.Context, name, path string, identi
 	}
 	// The refusal is modelled because the real backend must refuse too: a
 	// principal with no policy is an unscoped sending user.
-	doc, err := SendPolicyJSON(identityARNs, domains)
+	doc, err := SendPolicyJSON(identityARNs, configSetARNs, domains)
 	if err != nil {
 		return "", err
 	}

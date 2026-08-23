@@ -498,12 +498,14 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	if len(domains) == 0 {
 		return nil, ErrNoDomains
 	}
-	var arns, names []string
+	var arns, configSets, names []string
 	for _, dom := range domains {
 		arns = append(arns, dom.VerifiedARNs()...)
+		configSets = append(configSets, dom.VerifiedConfigSetARNs()...)
 		names = append(names, dom.Domain)
 	}
 	sort.Strings(arns)
+	sort.Strings(configSets)
 	sort.Strings(names)
 
 	// The From address must be at a granted domain, or the policy's
@@ -532,7 +534,7 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	// and mint below that spend IAM's two-key ceiling, and THOSE are what
 	// the short-circuit still has to gate.
 	user := UserName(acct, app)
-	arn, err := p.EnsureUser(ctx, user, UserPath, arns, names)
+	arn, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names)
 	if err != nil {
 		return nil, fmt.Errorf("mail: ensure user %s: %w", user, err)
 	}
@@ -884,16 +886,18 @@ func CreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Dep
 	if len(domains) == 0 {
 		return StandaloneCreds{}, ErrNoDomains
 	}
-	var arns, names []string
+	var arns, configSets, names []string
 	for _, dom := range domains {
 		arns = append(arns, dom.VerifiedARNs()...)
+		configSets = append(configSets, dom.VerifiedConfigSetARNs()...)
 		names = append(names, dom.Domain)
 	}
 	sort.Strings(arns)
+	sort.Strings(configSets)
 	sort.Strings(names)
 
 	user := StandaloneUserName(acct, app, name)
-	if _, err := p.EnsureUser(ctx, user, UserPath, arns, names); err != nil {
+	if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
 		return StandaloneCreds{}, err
 	}
 	// A re-mint for the same name replaces the credential rather than

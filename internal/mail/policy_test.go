@@ -31,6 +31,7 @@ func parsePolicy(t *testing.T, s string) policyDoc {
 func TestPolicyCarriesBothIsolationRails(t *testing.T) {
 	got, err := SendPolicyJSON(
 		[]string{"arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com"},
+		nil,
 		[]string{"seapointish.bag.oncarlos.com"})
 	if err != nil {
 		t.Fatalf("SendPolicyJSON: %v", err)
@@ -60,7 +61,7 @@ func TestPolicyListsEveryVerifiedARN(t *testing.T) {
 	got, err := SendPolicyJSON([]string{
 		"arn:aws:ses:eu-west-1:1:identity/x.com",
 		"arn:aws:ses:us-east-1:1:identity/x.com",
-	}, []string{"x.com"})
+	}, nil, []string{"x.com"})
 	if err != nil {
 		t.Fatalf("SendPolicyJSON: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestPolicyWithMultipleDomainsAndARNs(t *testing.T) {
 	got, err := SendPolicyJSON([]string{
 		"arn:aws:ses:eu-west-1:1:identity/platform.com",
 		"arn:aws:ses:us-east-1:1:identity/custom.app",
-	}, []string{"platform.com", "custom.app"})
+	}, nil, []string{"platform.com", "custom.app"})
 	if err != nil {
 		t.Fatalf("SendPolicyJSON: %v", err)
 	}
@@ -117,14 +118,131 @@ func TestPolicyWithMultipleDomainsAndARNs(t *testing.T) {
 // An empty grant must not render a policy that permits everything. Refusing
 // is the only safe direction: a wildcard here would let one app send as any
 // identity in the estate.
+// TestPolicyGrantsTheConfigSetItSendsThrough is issue #271, and it is the
+// difference between a primitive that can emit events and one that can send
+// mail — before this, it could not do both.
+//
+// SES authorises a configuration set as a SEPARATE resource. The moment
+// SetIdentityConfigSet binds one to an identity, every send through that
+// identity needs ses:SendRawEmail on the config-set ARN too, and a policy
+// naming only the identity is refused with a 554:
+//
+//	Access denied: User '...' is not authorized to perform 'ses:SendRawEmail'
+//	on resource 'arn:aws:ses:eu-west-1:...:configuration-set/carlos-bag'
+//
+// That is not hypothetical and it is not retrofit-specific: EnsureDomain
+// binds a config set whenever SNSTopicARN is set, so on any deployment with
+// event ingest configured a freshly enabled tenant could not send at all.
+// Proven in production on 2026-08-23, at the cost of a short outage.
+func TestPolicyGrantsTheConfigSetItSendsThrough(t *testing.T) {
+	doc, err := SendPolicyJSON(
+		[]string{"arn:aws:ses:eu-west-1:1234:identity/a.example.com"},
+		[]string{"arn:aws:ses:eu-west-1:1234:configuration-set/carlos-bag"},
+		[]string{"a.example.com"},
+	)
+	if err != nil {
+		t.Fatalf("SendPolicyJSON: %v", err)
+	}
+	res := policyResources(t, doc)
+	if !res["arn:aws:ses:eu-west-1:1234:identity/a.example.com"] {
+		t.Error("the identity ARN is missing from Resource")
+	}
+	if !res["arn:aws:ses:eu-west-1:1234:configuration-set/carlos-bag"] {
+		t.Error("the configuration-set ARN is missing from Resource — every send through a bound identity 554s without it")
+	}
+}
+
+// TestPolicyWithNoConfigSetIsUnchanged: a deployment with no SNS topic binds
+// no configuration set, and its policy must stay exactly what it was. The
+// fix must not make event ingest a precondition for sending.
+func TestPolicyWithNoConfigSetIsUnchanged(t *testing.T) {
+	doc, err := SendPolicyJSON(
+		[]string{"arn:aws:ses:eu-west-1:1234:identity/a.example.com"},
+		nil,
+		[]string{"a.example.com"},
+	)
+	if err != nil {
+		t.Fatalf("SendPolicyJSON: %v", err)
+	}
+	res := policyResources(t, doc)
+	if len(res) != 1 || !res["arn:aws:ses:eu-west-1:1234:identity/a.example.com"] {
+		t.Fatalf("Resource = %v, want the identity ARN alone", res)
+	}
+}
+
+// TestPolicyRefusesABadConfigSetARN: the config-set ARN reaches IAM as a
+// resource pattern exactly as the identity ARN does, so it gets the same
+// scrutiny. A wildcard would widen the grant to every configuration set in
+// the estate; a wrong resource type would be a silently ineffective grant.
+func TestPolicyRefusesABadConfigSetARN(t *testing.T) {
+	for _, bad := range []string{
+		"arn:aws:ses:eu-west-1:1234:configuration-set/*",
+		"arn:aws:ses:eu-west-1:1234:configuration-set/carlos-?ag",
+		"arn:aws:ses:eu-west-1:1234:identity/a.example.com",
+		"arn:aws:sns:eu-west-1:1234:configuration-set/carlos-bag",
+		"arn:aws:ses::1234:configuration-set/carlos-bag",
+		"arn:aws:ses:eu-west-1::configuration-set/carlos-bag",
+		"not-an-arn",
+	} {
+		if _, err := SendPolicyJSON(
+			[]string{"arn:aws:ses:eu-west-1:1234:identity/a.example.com"},
+			[]string{bad},
+			[]string{"a.example.com"},
+		); err == nil {
+			t.Errorf("config-set ARN %q was accepted", bad)
+		}
+	}
+}
+
+// TestVerifiedConfigSetARNsSkipsWhatItShould: only a VERIFIED region with a
+// config set contributes one. A pending region, or a verified region that
+// has no set bound, must contribute nothing — the first because its identity
+// is not usable yet, the second because that is the ordinary no-SNS shape.
+func TestVerifiedConfigSetARNsSkipsWhatItShould(t *testing.T) {
+	rec := &DomainRecord{Domain: "a.example.com", Regions: map[string]*RegionState{
+		"eu-west-1": {IdentityARN: "arn:aws:ses:eu-west-1:1234:identity/a.example.com",
+			ConfigSet: "carlos-bag", Status: StatusVerified},
+		"us-east-1": {IdentityARN: "arn:aws:ses:us-east-1:1234:identity/a.example.com",
+			ConfigSet: "carlos-bag", Status: StatusPending},
+		"eu-west-2": {IdentityARN: "arn:aws:ses:eu-west-2:1234:identity/a.example.com",
+			ConfigSet: "", Status: StatusVerified},
+	}}
+	got := rec.VerifiedConfigSetARNs()
+	want := []string{"arn:aws:ses:eu-west-1:1234:configuration-set/carlos-bag"}
+	if len(got) != len(want) || (len(got) == 1 && got[0] != want[0]) {
+		t.Fatalf("VerifiedConfigSetARNs = %v, want %v", got, want)
+	}
+}
+
+// policyResources pulls the Resource list out of a rendered policy.
+func policyResources(t *testing.T, doc string) map[string]bool {
+	t.Helper()
+	var parsed struct {
+		Statement []struct {
+			Resource []string `json:"Resource"`
+		} `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
+		t.Fatalf("policy is not JSON: %v", err)
+	}
+	if len(parsed.Statement) != 1 {
+		t.Fatalf("statements = %d, want 1", len(parsed.Statement))
+	}
+	out := map[string]bool{}
+	for _, r := range parsed.Statement[0].Resource {
+		out[r] = true
+	}
+	return out
+}
+
 func TestPolicyRefusesAnEmptyGrant(t *testing.T) {
-	if _, err := SendPolicyJSON(nil, nil); err == nil {
+	if _, err := SendPolicyJSON(nil, nil, nil); err == nil {
 		t.Fatal("SendPolicyJSON with no ARNs and no domains returned a policy, want an error")
 	}
-	if _, err := SendPolicyJSON([]string{"arn:x"}, nil); err == nil {
+	if _, err := SendPolicyJSON([]string{"arn:x"}, nil, nil); err == nil {
 		t.Fatal("SendPolicyJSON with no domains returned a policy, want an error")
 	}
-	if _, err := SendPolicyJSON(nil, []string{"x.com"}); err == nil {
+	if _, err := SendPolicyJSON(nil, nil, []string{"x.com"}); err == nil {
 		t.Fatal("SendPolicyJSON with no ARNs returned a policy, want an error")
 	}
 }
@@ -132,7 +250,7 @@ func TestPolicyRefusesAnEmptyGrant(t *testing.T) {
 // A domain that reached this far unvalidated could inject a wildcard into
 // the condition ("*" would match every address). Refuse rather than render.
 func TestPolicyRefusesAnInvalidDomain(t *testing.T) {
-	if _, err := SendPolicyJSON([]string{"arn:x"}, []string{"*"}); err == nil {
+	if _, err := SendPolicyJSON([]string{"arn:x"}, nil, []string{"*"}); err == nil {
 		t.Fatal("SendPolicyJSON accepted a wildcard domain")
 	}
 }
@@ -160,7 +278,7 @@ func TestPolicyRefusesARNWildcards(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := SendPolicyJSON([]string{tt.arn}, []string{"example.com"})
+			_, err := SendPolicyJSON([]string{tt.arn}, nil, []string{"example.com"})
 			if err == nil {
 				t.Fatalf("SendPolicyJSON accepted invalid ARN: %s", tt.arn)
 			}
@@ -172,6 +290,7 @@ func TestPolicyRefusesARNWildcards(t *testing.T) {
 func TestPolicyAcceptsLegitimateARN(t *testing.T) {
 	_, err := SendPolicyJSON(
 		[]string{"arn:aws:ses:eu-west-1:123456789012:identity/seapointish.bag.oncarlos.com"},
+		nil,
 		[]string{"seapointish.bag.oncarlos.com"})
 	if err != nil {
 		t.Fatalf("SendPolicyJSON rejected legitimate ARN: %v", err)

@@ -72,7 +72,7 @@ func mailFixture(t *testing.T) (*consoleFixture, time.Time) {
 		t.Fatal(err)
 	}
 	p := fx.srv.cfg.MailProvisioner.(*mail.MemProvisioner)
-	p.EnsureUser(context.Background(), "u", mail.UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, []string{"x.com"})
+	p.EnsureUser(context.Background(), "u", mail.UserPath, []string{"arn:aws:ses:eu-west-1:1:identity/x.com"}, nil, []string{"x.com"})
 	return fx, now
 }
 
