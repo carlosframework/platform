@@ -250,7 +250,7 @@ func TestCollectBoxOmitsMetricsWhenAllUnknown(t *testing.T) {
 
 // TestBoxBackCompatParse: yesterday's Box shape (no metrics key) must parse
 // today, and a FUTURE box's unknown keys (inside or alongside metrics) must
-// not break today's parse either — additive wire shape, per CLAUDE.md's
+// not break today's parse either — additive wire shape, per AGENTS.md's
 // "consumer = everything that PARSES the shape" rule.
 func TestBoxBackCompatParse(t *testing.T) {
 	yesterday := []byte(`{"generated_at":"2026-08-03T10:00:00Z","label":"ada-stargazing",

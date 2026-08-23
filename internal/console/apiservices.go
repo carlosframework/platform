@@ -118,7 +118,7 @@ func (s *Server) apiOwnerAccount(w http.ResponseWriter, r *http.Request) (Princi
 // actually be admitted to. A hand-written list in a help string would be
 // right on the day it was written and wrong on the day a door moved.
 //
-// This exists because of CLAUDE.md's no-infra rule read as a rule about
+// This exists because of AGENTS.md's no-infra rule read as a rule about
 // comprehension rather than only about access: an operator must be able to
 // see what they granted without reading a spec.
 func (s *Server) doorsFor(role svcrole.Role) []string {

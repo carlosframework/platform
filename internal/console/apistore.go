@@ -105,7 +105,7 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // it is here because without it `status` cannot answer the question a waiting
 // member actually has: is my declaration queued behind an operator, or does
 // this deployment have no object storage at all and never will? The
-// no-infra-access rule (CLAUDE.md) says the command alone must complete the
+// no-infra-access rule (AGENTS.md) says the command alone must complete the
 // job, and "declared, nothing happening" with no way to tell those apart
 // fails it. Disclosure-wise it is the same class as secrets_pubkey and the
 // apps domain: a deployment-wide fact about the platform, carrying nothing
