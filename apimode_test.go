@@ -443,7 +443,7 @@ func TestAPISessionStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary", false)
 	if err == nil {
 		t.Fatal("promote against a stable refusal must error")
 	}
@@ -490,7 +490,7 @@ func TestAPISessionPromoteSuccess(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestAPISessionPromoteNoOp(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -535,7 +535,7 @@ func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a", false)
 	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
 		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
 	}
@@ -555,7 +555,7 @@ func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a", false)
 	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
 		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
 	}
@@ -594,10 +594,11 @@ func TestAPISessionChannels(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	chans, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
+	res, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
 	if err != nil {
 		t.Fatalf("channels: %v", err)
 	}
+	chans := res.Channels
 	if len(chans) != 2 {
 		t.Fatalf("channels = %+v, want 2 rows", chans)
 	}
@@ -607,6 +608,70 @@ func TestAPISessionChannels(t *testing.T) {
 	if chans[1].Channel != "broken" || chans[1].Err != "signature mismatch" {
 		t.Fatalf("row 1 = %+v", chans[1])
 	}
+	// Neither "pipeline_entry" nor "pipeline_channels" present at all (an
+	// older console, a legacy app, or handleAPIChannels' own
+	// degrade-on-read-failure branch — this client has no need to tell
+	// those apart, apiChannelsResult's doc comment): both decode to their
+	// zero value.
+	if res.PipelineEntry != "" || len(res.PipelineChannels) != 0 {
+		t.Fatalf("no pipeline keys = %+v, want a zero-value pipeline", res)
+	}
+}
+
+// TestAPISessionChannelsPipelineEnvelope pins the client-side decode of the
+// additive "pipeline_entry"/"pipeline_channels" flat top-level keys (release
+// pipelines v2, Task 11, review fix round 1 — NOT nested under a "pipeline"
+// key, since that JSON path already names the full release.Pipeline object
+// on the `/pipeline` door): PipelineEntry/PipelineChannels decode from the
+// two flat fields when present, and — both keys absent, the shape a legacy
+// app OR an unreadable-pipeline app both get, this client has no need to
+// tell them apart — decode to the same zero value.
+func TestAPISessionChannelsPipelineEnvelope(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"channels":          []map[string]any{},
+			"pipeline_entry":    "edge",
+			"pipeline_channels": []string{"edge", "production"},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if res.PipelineEntry != "edge" {
+		t.Fatalf("PipelineEntry = %q, want edge", res.PipelineEntry)
+	}
+	if want := []string{"edge", "production"}; !equalStrings(res.PipelineChannels, want) {
+		t.Fatalf("PipelineChannels = %v, want %v", res.PipelineChannels, want)
+	}
+
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"channels": []map[string]any{}})
+	}))
+	defer ts2.Close()
+	s2 := newTestSession(ts2.URL)
+	res2, err := s2.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if res2.PipelineEntry != "" || len(res2.PipelineChannels) != 0 {
+		t.Fatalf("both keys absent = %+v, want the zero value", res2)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestInstanceListSendsFilters pins two things at once (Task 10): instanceList's

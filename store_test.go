@@ -499,7 +499,7 @@ func TestPrintStoreStatusDeclaredNotProvisioned(t *testing.T) {
 // ---- runStore dispatch / refusals (real binary) -----------------------------
 
 // TestStoreVerbDispatchAndRefusals drives the real binary through
-// carlosTestEnv with a scratch cmd.Dir — the repo rule (CLAUDE.md) — so a
+// carlosTestEnv with a scratch cmd.Dir — the repo rule (AGENTS.md) — so a
 // logged-in laptop's real credential and console can never be what this test
 // exercises: unknown sub-verb, missing -app on each sub-verb, and direct
 // bucket mode refused with store's own sentence.

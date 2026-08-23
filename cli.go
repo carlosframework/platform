@@ -2060,20 +2060,21 @@ func runPromote(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		if *hotfix {
-			// A hotfix bypasses the signed ladder's ordering check entirely —
-			// an operator act, recorded as such (spec §3). The console's own
-			// promote door (handleAPIPromote) has no hotfix field at all, so
-			// there is no way to express this through the API even in
-			// principle; refuse before ever dialing out, rather than let the
-			// flag silently do nothing.
-			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
-		}
+		// -hotfix now travels over the wire (release pipelines v2, Task 10):
+		// handleAPIPromote reads it strictly after its own rules decision
+		// (its doc comment), so this is never itself a way past a channel's
+		// declared rules — only past the ladder's ORDER check, exactly as it
+		// is in direct mode below.
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		res, err := sess.promote(context.Background(), acct, app2, version, channel)
+		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix)
 		if err != nil {
+			var prop *apiProposedError
+			if errors.As(err, &prop) {
+				printProposed(stdout, prop)
+				return
+			}
 			log.Fatal(err)
 		}
 		if res.NoOp {
@@ -2150,10 +2151,11 @@ func runChannels(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		chans, err := sess.channels(context.Background(), acct, app2)
+		chansRes, err := sess.channels(context.Background(), acct, app2)
 		if err != nil {
 			log.Fatal(err)
 		}
+		chans := chansRes.Channels
 		// A separate read rather than a new field on the channels response:
 		// the channels endpoint is what the box-facing world already parses,
 		// and a display join belongs on the display side. A tag read that
@@ -2457,6 +2459,11 @@ func runRollback(args []string) {
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
 		if err := sess.rollback(context.Background(), acct, app2, fs.Arg(0)); err != nil {
+			var prop *apiProposedError
+			if errors.As(err, &prop) {
+				printProposed(stdout, prop)
+				return
+			}
 			log.Fatal(err)
 		}
 		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), app2, fs.Arg(0))

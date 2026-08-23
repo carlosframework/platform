@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -64,6 +65,12 @@ type SettingsView struct {
 	// and a zero card when there is genuinely no store, which is what the
 	// "ask for one" line renders from.
 	Store *StoreCard
+
+	// Mail is the app's tenant email as this page sees it (issue #240) —
+	// object storage's sibling primitive, same declare -> provision ->
+	// deliver -> rotate shape, and the same error discipline as Store: nil
+	// on a read failure, a zero card when there is genuinely no record.
+	Mail *MailCard
 
 	// Domains is this page's OWN Domains & TLS rows (settingsDomains): a
 	// copy of AppView.Domains with a placeholder row appended for any of
@@ -118,6 +125,62 @@ type StoreCard struct {
 	CanDestroy    bool
 }
 
+// MailCard is the Settings tab's view of apps/<acct>/<app>/email.json (issue
+// #240, mail.Record): tenant email's Settings card, mirroring StoreCard verb
+// for verb — same declare -> provision -> deliver -> rotate shape, same
+// read-only presentation, same error discipline (mailCard's doc comment).
+//
+// Available is NOT about this app's record at all — it answers whether this
+// DEPLOYMENT has email configured (s.cfg.MailProvisioner != nil), the same
+// class of question StoreCard.CanDestroy asks of s.cfg.StoreProvisioner.
+// Every email API door 404s when it is false (mailProvisionerGate,
+// apimail.go), so it decides which empty-state sentence the zero card gets:
+// "ask for one" only when the command being suggested could actually run.
+//
+// KeyAge carries StoreCard.KeyAge's exact rule: it is Provisioned.At's age,
+// labelled as the KEY's age everywhere, never as "provisioned" — a rotation
+// moves that timestamp forward without changing when email was first turned
+// on for this app.
+//
+// Domains is deliberately Grant.Domains, not a second read of
+// mail.ListDomains + VerifiedARNs. The email API's own enable door
+// (apimail.go's handleAPIEmailEnable) computes exactly this app's granted
+// domain set with mail.ApplyGrant BEFORE mail.Enable runs and stores it as
+// Grant.Domains — so Grant.Domains already IS "the verified domains granted
+// to this app", sitting on the record this function is reading anyway.
+// Re-deriving it from ListDomains would cost a second bucket listing and a
+// scan for Apps-contains-this-app to show a set no more true than the one
+// already on the record.
+type MailCard struct {
+	Available bool
+
+	Declared  bool
+	EnvPrefix string
+	From      string
+
+	Granted  bool
+	Domains  []string
+	DailyCap int
+
+	Provisioned   bool
+	KeyID         string
+	KeyAge        string
+	PendingFinish bool
+	Paused        bool
+	PauseKind     string
+
+	Standalone []MailStandaloneView
+}
+
+// MailStandaloneView is one displayed-credential row (mail.Standalone).
+// Never carries a password — there is none on the record, and the card must
+// not invent a place to show one.
+type MailStandaloneView struct {
+	Name  string
+	KeyID string
+	Age   string
+}
+
 // assembleSettings fills the Settings tab's view. Best-effort by design: a
 // bucket hiccup here blocks the rename form (fail closed — an unverifiable
 // emptiness claim must not enable an identity change) and never the page.
@@ -170,6 +233,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
+	sv.Mail = s.mailCard(ctx, acct, p.AppName)
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -225,6 +289,64 @@ func (s *Server) storeCard(ctx context.Context, acct *Account, app string) *Stor
 		card.CanDestroy = s.cfg.StoreProvisioner != nil
 	} else {
 		card.CanDestroy = true // a declaration: nothing outside the bucket to tear down
+	}
+	return card
+}
+
+// mailCard folds the tenant-email record into the Settings card. Wears
+// storeCard's exact error discipline: a read failure returns nil — the page
+// says nothing about email at all rather than guessing — and an absent
+// record is a zero card, the shape the empty-state line renders from.
+//
+// Available is set FIRST, unconditionally, because it must be correct
+// whether or not there turns out to be a record: it is what the template
+// uses to choose between the two empty-state sentences the brief calls for
+// (one names a command, the other says this deployment has no email at
+// all), and a bucket read failure must not be allowed to hide which one
+// applies — hence it is read straight off s.cfg.MailProvisioner before the
+// record read even starts, and is the one field a nil return also throws
+// away, same as every other field storeCard discards on its own read error.
+func (s *Server) mailCard(ctx context.Context, acct *Account, app string) *MailCard {
+	available := s.cfg.MailProvisioner != nil
+	rec, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings mail read %s/%s: %v", acct.Sqid, app, err)
+		return nil
+	}
+	if rec == nil {
+		return &MailCard{Available: available}
+	}
+	card := &MailCard{Available: available}
+	if d := rec.Declared; d != nil {
+		card.Declared = true
+		card.EnvPrefix = d.EnvPrefix
+		card.From = d.From
+	}
+	if g := rec.Grant; g != nil {
+		card.Granted = true
+		card.Domains = g.Domains
+		card.DailyCap = g.DailyCap
+	}
+	if pr := rec.Provisioned; pr != nil {
+		card.Provisioned = true
+		card.KeyID = pr.KeyID
+		if !pr.At.IsZero() {
+			card.KeyAge = humanAge(time.Since(pr.At)) + " ago"
+		}
+		card.PendingFinish = pr.PrevKeyID != ""
+		// Active is the SENDING state, not the record's completeness — a
+		// provisioned-but-paused app has a credential, just one that must
+		// send nothing right now, which is exactly the sentence the page
+		// has to make impossible to miss.
+		card.Paused = !pr.Active
+		card.PauseKind = pr.PauseKind
+	}
+	for _, sa := range rec.Standalone {
+		row := MailStandaloneView{Name: sa.Name, KeyID: sa.KeyID}
+		if !sa.At.IsZero() {
+			row.Age = humanAge(time.Since(sa.At)) + " ago"
+		}
+		card.Standalone = append(card.Standalone, row)
 	}
 	return card
 }
@@ -602,6 +724,14 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
+	// R3 (review follow-up): this door tears down ONLY the object store.
+	// It used to also tear down the app's email estate — the SES identity,
+	// the IAM principal, delivered credentials, published DNS and,
+	// irreversibly and globally, the domain claim — but consent for THAT
+	// was never obtained here: the confirm word is the bucket name, the
+	// button says "Destroy store", and the success flash below names only
+	// the object store. Email teardown belongs to ownership.go's
+	// handlePurgeApp, which destroys the whole app and says so.
 	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
 		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
 		if errors.Is(err, release.ErrCASConflict) {

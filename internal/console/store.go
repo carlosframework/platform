@@ -180,6 +180,23 @@ func (s *Store) migrate() error {
   firing  INTEGER NOT NULL,
   PRIMARY KEY (box, rule, address)
 );`,
+		// Per-tenant SES send/bounce/complaint/reject counts, one row per
+		// (account, app, day) — the abuse signal and the only source of a
+		// per-tenant send count (tenant-email spec §9, Task 16). Keyed by
+		// account (the sqid, matching mail.Record's own acct string), not
+		// account_id: this table is written from handleSESEvents, which
+		// resolves straight off mail.ListDomains and never looks up a
+		// console account row to get one.
+		`CREATE TABLE IF NOT EXISTS mail_counts (
+  account    TEXT NOT NULL,
+  app        TEXT NOT NULL,
+  day        TEXT NOT NULL,   -- UTC YYYY-MM-DD
+  sends      INTEGER NOT NULL DEFAULT 0,
+  bounces    INTEGER NOT NULL DEFAULT 0,
+  complaints INTEGER NOT NULL DEFAULT 0,
+  rejects    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, app, day)
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -237,7 +254,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
-	return s.migrateStepUp()
+	if err := s.migrateStepUp(); err != nil {
+		return err
+	}
+	// Pending-change quorum's own tables (pending.go), for the same reason.
+	return s.migratePendingChanges()
 }
 
 // migrateAppsKey moves the apps table from PRIMARY KEY(app) — a GLOBAL name

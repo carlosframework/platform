@@ -101,10 +101,33 @@ refusals (bad channel, bad version, unknown release), then the rung gate:
   different secret — account membership — which the 404 above already
   covers.)
 
-Rate limits: reuse the `cliLimits` family. Uploads get their own bucket-of-
-tokens (small: ships are rare) keyed by token hash, not IP — a shared NAT
-must not let one developer starve another, and a token is the natural
-principal here.
+Rate limits: reuse the `cliLimits` family. Uploads get their own budget keyed
+by token hash, not IP — a shared NAT must not let one developer starve
+another, and a token is the natural principal here.
+
+**Amended 2026-08-23 — ships are not rare.** The original budget was 10 an
+hour per token, on the premise above that "ships are rare". That premise held
+for a person cutting a release by hand and does not hold for the caller doing
+most of the shipping now: an agent iterating ship → verify → ship. Worse, a
+fixed-window counter turns the hour into the refusal itself — spend the ten in
+five minutes and the token is dead for the remaining fifty-five, answered
+"wait a while", which a script cannot distinguish from an outage.
+
+The window is now a MINUTE (`cliShipWindow`), at 2 per token
+(`cliShipBurst`) and 10 per service principal (`svcShipBurst`). Three
+consequences, all deliberate:
+
+- The hourly ceiling rises 10 → 120 (person) and 60 → 600 (service). What
+  bounds the storage those buy is the release retention sweep, not this
+  counter — the counter's job is to make a stolen token useless for
+  flooding, and 2-a-minute does that.
+- The instantaneous rate gets TIGHTER, not looser: the old budget permitted
+  ten uploads back to back; this one permits two.
+- The worst wait a refused caller can be asked for is 60 seconds, and it is
+  told the number — `Retry-After`, plus the same figure in the message body,
+  which the CLI already surfaces verbatim (`apiErrorFromBody`). A refusal a
+  caller can sleep on is the point of the change; the raised ceiling is the
+  smaller half of it.
 
 ## §4 Upload handling
 

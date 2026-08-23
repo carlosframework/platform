@@ -511,6 +511,10 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 // response — mirroring runChannels' per-row ERROR behaviour (cli.go), since
 // one bad pointer must not hide every other channel's answer from the
 // caller.
+//
+// The response also carries two ADDITIVE "pipeline_entry"/"pipeline_channels"
+// keys (release pipelines v2, Task 11) — see the comment at their assignment
+// below.
 func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -544,7 +548,45 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 			"rung":        rung,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"channels": out})
+	resp := map[string]any{"channels": out}
+	// pipeline_entry/pipeline_channels: two ADDITIVE top-level keys (release
+	// pipelines v2, Task 11 — review fix round 1) — old CLIs decode
+	// "channels" and ignore the rest. They are a REDUCED view of the
+	// pipeline — the entry channel and the full order, nothing about
+	// bake/rules — not the full signed release.Pipeline object `carlos
+	// pipeline` GETs (Task 6). Deliberately NOT nested under a "pipeline"
+	// key: the `/pipeline` door already uses that JSON path name for the
+	// full object, and reusing it here for a differently-shaped value (an
+	// object there, these two flat fields here) would be the same key
+	// meaning two incompatible things depending on which door answered it —
+	// a trap for any future consumer, and one that freezes the moment a
+	// released CLI starts decoding it. Two new key NAMES sidestep the
+	// collision entirely. The LOAD is shared with handleAPIPipelineGet
+	// verbatim (release.GetPipeline) so the two doors can never disagree
+	// about what "this app's pipeline" is.
+	//
+	// Both keys are OMITTED — together, never one without the other — for
+	// BOTH a legacy app (no pipeline.json) AND a pipeline read failure.
+	// This channels door is a convenience summary for deploy resolution,
+	// not the authority on why a pipeline is absent: a caller that needs to
+	// tell "definitely no pipeline" apart from "the console could not read
+	// it" has the dedicated `/pipeline` door for that (its null-vs-502
+	// distinction, Task 6). Collapsing the two here costs nothing a caller
+	// of THIS door needs: deployTargets' entry-channel fallback treats an
+	// absent PipelineEntry as "no fallback" either way, which is the
+	// correct conservative behaviour for a read failure as much as for a
+	// genuinely legacy app.
+	if p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app); err != nil {
+		log.Printf("console: api channels %s/%s: pipeline read: %v", acct.Sqid, app, err)
+	} else if p != nil {
+		names := make([]string, len(p.Channels))
+		for i, c := range p.Channels {
+			names[i] = c.Name
+		}
+		resp["pipeline_entry"] = p.Entry()
+		resp["pipeline_channels"] = names
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleAPIPromote answers `carlos promote`: the CLI's write door onto the
@@ -561,10 +603,16 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 // byte-identical: a token holder must not learn their own role, let alone
 // anyone else's, from a door that isn't the one stable actually goes through.
 //
-// The request struct below has no hotfix field, and nowhere in this handler
-// is PromoteOptions.Hotfix ever set — encoding/json ignores an unknown
-// "hotfix" key rather than erroring on it, so there is no way to bypass the
-// ladder from this door at all.
+// Which gate applies is the PIPELINE's answer (release pipelines v2 §5). An
+// app that has none meets the legacy stable refusal above, byte for byte, as
+// it always has. A pipelined app meets the target channel's own declared
+// rules instead: a passkey rule refuses here (there is no passkey at a bearer
+// token), an approvals rule turns the request into a PROPOSAL, and a channel
+// with neither promotes exactly as before.
+//
+// `hotfix` is read strictly AFTER that decision, never before it: -hotfix
+// bypasses ORDER only, never rules (spec §5), and reading the flag first is
+// precisely how a bypass of one quietly becomes a bypass of the other.
 func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -603,6 +651,9 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
+		// Hotfix is spec §5's order bypass, and it is read nowhere above the
+		// rules decision below — see this handler's doc comment.
+		Hotfix bool `json:"hotfix"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -623,21 +674,114 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
-	// The rung's own gate, LAST — after auth, after the account/app 404, after
-	// the key check, and after every refusal that costs nothing to answer.
-	// Same load-bearing order handlePromote's comment explains: a non-member
-	// meets the byte-identical 404 in apiAccountApp before stable is ever
-	// mentioned. Below stable, membership (already proved) is the gate;
-	// PromoteOnLadder enforces the ladder itself.
-	if rung, _ := release.Rung(channel); rung == release.RungStable {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error":       "stable needs a passkey — finish in the console",
-			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
-		})
+	// The pipeline is read ONCE, for the gate below and for the held answer
+	// further down. An unreadable one refuses outright: GetPipeline's error
+	// means "not safely nil", and treating it as "no pipeline" would drop
+	// this door back to the legacy ladder under exactly the app that opted
+	// out of it — the same line PromoteOnLadder itself takes.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: api promote %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
 		return
 	}
+	// The channel's own gate, LAST — after auth, after the account/app 404,
+	// after the key check, and after every refusal that costs nothing to
+	// answer. Same load-bearing order handlePromote's comment explains: a
+	// non-member meets the byte-identical 404 in apiAccountApp before any of
+	// this is mentioned. Below it, membership (already proved) is the gate;
+	// PromoteOnLadder enforces the order itself.
+	//
+	// hotfix is honoured only where the pipeline can judge what it bypasses:
+	// a target INSIDE the app's declared order. Cleared for anything outside
+	// one, and the reason is a hole this door had for exactly one commit: a
+	// pipelined app's `stable` is not in its pipeline, so it carried no
+	// rules, and a hotfixed promote onto it would have skipped the order
+	// check and written the stable pointer FROM A BEARER TOKEN — a target
+	// that has been an unconditional 403 here since this door existed.
+	// Bypassing an order the pipeline never declared is not a bypass, it is
+	// an escape from the pipeline; the sanctioned escape hatch is a
+	// direct-bucket promote with the root key in hand (spec §6).
+	hotfix := req.Hotfix
+	rung, _ := release.Rung(channel)
+	switch {
+	case pipe == nil:
+		if rung == release.RungStable {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":       "stable needs a passkey — finish in the console",
+				"console_url": s.appConsoleURL(acct, app),
+			})
+			return
+		}
+	case pipe.Index(channel) >= 0:
+		switch rules := channelRules(pipe, channel); {
+		case rules.PromoteApprovals >= 1:
+			// Order is checked HERE, before a proposal that could never
+			// execute goes out for signatures — the same refusal, at the
+			// same 409, PromoteOnLadder would give below. This is the first
+			// line in the handler that acts on the hotfix flag, and it is
+			// strictly after the rules decision this switch is making.
+			// pipe is non-nil in this arm by construction, which matters
+			// because VersionStage dereferences the pipeline it is handed.
+			if !hotfix {
+				stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version, pipe)
+				if serr != nil {
+					log.Printf("console: api promote %s/%s: stage: %v", acct.Sqid, app, serr)
+					jsonError(w, http.StatusBadGateway, "could not work out where this build sits in the pipeline")
+					return
+				}
+				if aerr := release.PipelinePromotionAllowed(pipe, stage, channel); aerr != nil {
+					jsonError(w, http.StatusConflict, aerr.Error())
+					return
+				}
+			}
+			// Pin the target channel's head at propose time (spec §4: a
+			// head that moved underneath a proposal invalidates it); ""
+			// when the channel has no pointer yet. An unreadable head
+			// refuses — a pin that cannot be read cannot be recorded.
+			head, herr := s.channelHead(ctx, acct, app, channel)
+			if herr != nil {
+				log.Printf("console: api promote %s/%s: read channel %s: %v", acct.Sqid, app, channel, herr)
+				jsonError(w, http.StatusBadGateway, "could not read channel "+channel)
+				return
+			}
+			s.proposeOverAPI(w, acct, app, kindPromote,
+				promotePayload{Version: version, Channel: channel, Hotfix: hotfix, ObservedHead: head},
+				rules.PromoteApprovals, addr)
+			return
+		case rules.Passkey:
+			// A passkey rule with no approvals alongside it: there is nothing
+			// to propose — one person's presence IS the whole gate — so this
+			// door refuses and names the one that can ask for it. (An
+			// approvals rule above subsumes this: every confirmation counted
+			// toward a quorum is passkey-backed by construction.)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":       channel + " needs a passkey — finish in the console",
+				"console_url": s.appConsoleURL(acct, app),
+			})
+			return
+		}
+	default:
+		// A pipelined app, aimed at a channel its pipeline does not name.
+		// The stable RUNG keeps the byte-identical legacy refusal it has
+		// always had here — an app-defined pipeline is a reason to govern
+		// its own channels, never a way to reach one it left out. Everything
+		// else falls through with hotfix cleared, so
+		// PipelinePromotionAllowed's own refusal (409, naming the app's
+		// channels) answers it. canary/* lands here too and is deliberately
+		// NOT refused: spec §2 keeps it outside every pipeline and always
+		// allowed, and PipelinePromotionAllowed waves it through below.
+		if rung == release.RungStable {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":       "stable needs a passkey — finish in the console",
+				"console_url": s.appConsoleURL(acct, app),
+			})
+			return
+		}
+		hotfix = false
+	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
-		release.PromoteOptions{Actor: addr})
+		release.PromoteOptions{Actor: addr, Hotfix: hotfix})
 	if err != nil {
 		log.Printf("console: api promote %s %s -> %s: %v", app, version, channel, err)
 		// The ladder's own refusal text names the rungs — as useful over the
@@ -654,7 +798,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		// exactly the false failure this field exists to prevent. Nothing is
 		// announced here (no bump): the pointer did not move.
 		writeJSON(w, http.StatusOK, map[string]any{
-			"result": "noop", "held": s.channelHeld(ctx, acct.Sqid, app, channel),
+			"result": "noop", "held": s.channelHeld(ctx, pipe, acct.Sqid, app, channel),
 		})
 		return
 	}
@@ -662,7 +806,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
-		"held": s.channelHeld(ctx, acct.Sqid, app, channel),
+		"held": s.channelHeld(ctx, pipe, acct.Sqid, app, channel),
 	})
 }
 
@@ -673,14 +817,24 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 // and the APP has declared production — a non-production app's boxes adopt a
 // held channel immediately, so a hold claim would be a lie.
 //
-// Only beta can be both on the promote door: canary/* and edge have
+// The window comes from holdWindow, not HoldFor: a pipelined channel carries
+// its own, possibly for a name the legacy table has never heard of. And a
+// PIPELINED app never consults the production flag at all — its bake policy
+// is the pipeline's alone (spec §3), which is exactly what the boxes do
+// (adopt.go's bakeIgnore returns false for a verified pipeline), so consulting
+// the flag here would answer a question the fleet no longer asks.
+//
+// On the legacy path only beta can be both: canary/* and edge have
 // zero-length windows, and stable never reaches it (the rung gate 403s it).
 // An UNREADABLE flag reports held, matching what the boxes will actually do —
 // the adopt path fails TOWARD baking (spec §4), so reporting "not held" there
 // would be the one wrong answer.
-func (s *Server) channelHeld(ctx context.Context, acct, app, channel string) bool {
-	if release.HoldFor(release.DefaultHolds, channel) == 0 {
+func (s *Server) channelHeld(ctx context.Context, p *release.Pipeline, acct, app, channel string) bool {
+	if holdWindow(p, channel) == 0 {
 		return false
+	}
+	if p != nil {
+		return true
 	}
 	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct, app)
 	if err != nil {
@@ -703,6 +857,16 @@ func (s *Server) channelHeld(ctx context.Context, acct, app, channel string) boo
 // SAME byte-identical 403 handleAPIPromote gives stable — before
 // release.Rollback is ever called, and before the channel's current pointer
 // is even read, so the refusal cannot vary with what that pointer contains.
+// That refusal stays UNCONDITIONAL, pipeline or no pipeline: this door only
+// ever adds gates below, never removes the one it already had.
+//
+// A PIPELINED channel's own rules gate it too (release pipelines v2 §2), for
+// the reason above stated the other way round: a rollback is a pointer write,
+// and what it puts in front of every user of the app is a build the channel's
+// rules exist to govern. A channel demanding a passkey refuses here; one
+// demanding approvals proposes, pinned to the version this rollback would
+// land on and flagged hotfix — a rollback is out-of-order by nature, so the
+// order re-check at execution is the one check it must not meet.
 func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -739,12 +903,18 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	if rung, _ := release.Rung(channel); rung == release.RungStable {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error":       "stable needs a passkey — finish in the console",
-			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
+			"console_url": s.appConsoleURL(acct, app),
 		})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: api rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
+		return
+	}
 	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
 	if err != nil {
 		jsonError(w, http.StatusNotFound, "could not read channel "+channel)
@@ -755,6 +925,24 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	// The channel's declared rules, applied to the version this would land
+	// on. Read after the pointer because a proposal must PIN that version;
+	// nothing above it varies with what the pointer contains, so the
+	// stable refusal is still answered before the bucket is touched.
+	switch rules := channelRules(pipe, channel); {
+	case rules.PromoteApprovals >= 1:
+		s.proposeOverAPI(w, acct, app, kindPromote,
+			promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true,
+				ObservedHead: cur.Version},
+			rules.PromoteApprovals, addr)
+		return
+	case rules.Passkey:
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":       channel + " needs a passkey — finish in the console",
+			"console_url": s.appConsoleURL(acct, app),
+		})
+		return
+	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: api rollback %s %s: %v", app, channel, err)
 		jsonError(w, http.StatusConflict, err.Error())
@@ -1225,15 +1413,26 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := principalFrom(r.Context())
 	// allowShip picks the budget: a person stays keyed on the TOKEN, not the
-	// address — ships are rare and heavy (bytes on the wire, an object
-	// written per artifact), so a token is the natural principal for an
-	// upload, unlike a write budget. Keying by address instead would make a
-	// laptop and a CI runner sharing one human's identity share one
-	// shipping budget between them, which is the limit doing less than it
-	// should, not more. A service gets its own budget, keyed on its NAME
+	// address — a ship is heavy (bytes on the wire, an object written per
+	// artifact), so a token is the natural principal for an upload, unlike
+	// a write budget. (The other half of that reasoning, "ships are rare",
+	// no longer holds and is no longer load-bearing here: see
+	// cliShipWindow.) Keying by address instead would make a laptop and a
+	// CI runner sharing one human's identity share one shipping budget
+	// between them, which is the limit doing less than it should, not
+	// more. A service gets its own budget, keyed on its NAME
 	// (svcprincipal.go), separate from the operator who minted it.
-	if !s.allowShip(p, r, time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many uploads — wait a while and try again")
+	//
+	// The refusal names the wait and stamps Retry-After. "Wait a while",
+	// which is what this said while the window was an hour, is the answer
+	// that wedges the caller who meets this budget most: an agent shipping
+	// in a loop cannot tell a two-second pause from an hour-long lockout,
+	// so it reports that shipping is broken. cliShipWindow's move to a
+	// minute is what makes the number worth printing at all.
+	if ok, wait := s.allowShip(p, r, time.Now()); !ok {
+		retryAfter(w, wait)
+		jsonError(w, http.StatusTooManyRequests, fmt.Sprintf(
+			"too many uploads — try again in %ds", max(int(wait/time.Second), 1)))
 		return
 	}
 	// The rate limiter bounds requests over TIME; it says nothing about how
@@ -1247,6 +1446,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	case s.shipSem <- struct{}{}:
 		defer func() { <-s.shipSem }()
 	default:
+		// Seconds, not the budget window: this refusal clears as soon as an
+		// upload in flight finishes, which is a different and much shorter
+		// wait than the rate limiter's. Stamped for the same reason —
+		// "shortly" is not a number a script can sleep on.
+		retryAfter(w, 2*time.Second)
 		jsonError(w, http.StatusTooManyRequests, "another ship is in progress — try again shortly")
 		return
 	}
