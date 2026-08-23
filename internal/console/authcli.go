@@ -482,6 +482,17 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
+	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
+	// recurring work, take it back, and make it fire now. The RESTART class,
+	// not the publish one — operating a running app rather than moving a
+	// version pointer — so the same Operate role reaches all four. `delete`
+	// and `run` are literal segments after the {name} wildcard, so a schedule
+	// named "delete" is still just a name; the mux prefers the literal
+	// regardless of registration order.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/schedules", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleSet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules/{name}/delete", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleRemove)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules/{name}/run", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleRun)
 	// `carlos releases retention` (issue #136): a member's ambient-prune
 	// policy — read, set, clear, preview. Same identity gates as every
 	// door here; the safety list in release.PruneEligible is what keeps a
