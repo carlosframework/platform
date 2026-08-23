@@ -10,32 +10,47 @@ here.
 |---|---|---|
 | `gate` | `10-gate` | build · vet · `go test ./... -count=1` |
 | `cross` | `20-cross@5` | one target per shard, all five |
-| `minio-contract` | **not ported** | see below |
-| `gofmt` | **not ported** | see below |
+| `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
+| `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-## What is deliberately missing, and why
+## `gofmt`: ported by widening it, not by reproducing it
 
-Two jobs are absent. Writing that down is the point of this file: a
-`ci.d/` directory that quietly covers less than the workflow next to it
-is worth less than no `ci.d/` at all, because it invites people to read
-a green run as meaning more than it does.
+Nothing is missing now. Writing that down is still the point of this
+file: a `ci.d/` directory that quietly covers less than the workflow
+next to it is worth less than no `ci.d/` at all, because it invites
+people to read a green run as meaning more than it does. This file is
+the check on that, so it has to stay true.
 
-**`minio-contract`** starts a MinIO server in Docker and runs
-`TestDeliveredContractMinio` against it. amadan CI jobs run under
-bubblewrap with the host filesystem read-only and no container runtime;
-`-isolate oci` is designed but unbuilt, precisely because "what
-container access does a job get, and does that leave any isolation at
-all" is unresolved. So this job stays on GitHub, where a service
-container is free. It is the only place that S3 contract runs live.
+**`gofmt`** was the last gap, and it closed by widening rather than by
+imitation. The workflow checks only the files a PR changed, because it
+needs a **base SHA** — a GitHub concept. amadan CI hands a job its
+commit and its branch and has no notion of what it is a pull request
+against, so that job cannot be reproduced faithfully here.
 
-**`gofmt`** checks only the files a PR changed, deliberately — three
-pre-existing unformatted files elsewhere are left alone, and a
-repo-wide check would fail on arrival and teach everyone to ignore the
-job. That needs the PR's **base SHA**, which is a GitHub concept. amadan
-CI hands a job its commit and its branch and has no notion of what it
-is a pull request against, so the job cannot be reproduced faithfully
-here. Reproducing it *unfaithfully* — repo-wide, or diffed against a
-guessed base — is worse than not running it.
+It does not need to be. The scoping existed to protect three
+pre-existing unformatted files, and those are gone: `gofmt -l .` over
+the whole tree is clean today. So `10-gate` runs `make test`, whose
+recipe already contains a **repo-wide** gofmt check — which is stricter
+than the job it replaces, and one definition shared with what a
+developer runs locally rather than a second list that can drift.
 
-Both are gaps in this runner, not in the gate. The gate is still whole
-on GitHub.
+The rule that survives from the old scoping is the one worth keeping:
+if a repo-wide check ever starts failing on arrival, fix the tree
+rather than narrowing the check, because a gate people learn to ignore
+is not a gate.
+
+## `minio-contract`, and why it turned out to be portable
+
+It was listed here as impossible: it starts MinIO in Docker, and amadan
+jobs get no container runtime. That conflated the job with its
+packaging. MinIO and `mc` are single static Go binaries, and
+`TestDeliveredContractMinio` only wants an endpoint and credentials over
+HTTP — it has no opinion about what is serving. So `30-minio-contract`
+downloads both binaries at pinned versions, verifies them against pinned
+sha256 digests, and runs the server on loopback inside the job's
+existing bubblewrap sandbox. Nothing persists on the box.
+
+The test **skips itself** unless `CARLOS_MINIO_TEST=1`, and a skipped
+test exits 0. The step therefore requires the parent's `--- PASS:` line
+to appear in the output and fails without it, so a dropped env var
+cannot turn this into a green step that exercised nothing.
