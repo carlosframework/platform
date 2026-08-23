@@ -13,12 +13,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -799,6 +801,171 @@ func TestRunEmailTestFlowRevokesOnFailureToo(t *testing.T) {
 	}
 	if !fc.credRevoked {
 		t.Fatal("a failed send must still revoke the temporary credential")
+	}
+}
+
+// TestSendTestMessageMarksA535AsAnAuthFailure pins the link the whole #265
+// fix hangs from: the real sendTestMessage must return an error the retry
+// loop can RECOGNISE. The retry tests above substitute sendTestMessageFn, so
+// they cannot see this — mutation-testing them proved it, by reverting the
+// sentinel to a plain fmt.Errorf and watching every one of them stay green.
+//
+// So this one drives the real function against a fake SMTP server that
+// refuses AUTH with 535, exactly as SES does for a key it cannot see yet.
+// The server deliberately does NOT advertise STARTTLS: sendTestMessage only
+// upgrades when the extension is offered, and Go's PlainAuth permits
+// unencrypted credentials to a loopback host, which is what makes an
+// in-process server possible at all.
+func TestSendTestMessageMarksA535AsAnAuthFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		fmt.Fprint(c, "220 fake ESMTP\r\n")
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			switch {
+			case strings.HasPrefix(line, "EHLO"), strings.HasPrefix(line, "HELO"):
+				fmt.Fprint(c, "250-fake\r\n250 AUTH PLAIN\r\n")
+			case strings.HasPrefix(line, "AUTH"):
+				fmt.Fprint(c, "535 Authentication Credentials Invalid\r\n")
+			case strings.HasPrefix(line, "QUIT"):
+				fmt.Fprint(c, "221 bye\r\n")
+				return
+			default:
+				fmt.Fprint(c, "250 ok\r\n")
+			}
+		}
+	}()
+
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+	creds := apiEmailCredsReply{
+		Host: host, Port: port,
+		Username: "AKIAEXAMPLE", Password: "not-the-right-one",
+		From: "noreply@example.com",
+	}
+	_, err = sendTestMessage(creds, "friend@example.com")
+	if err == nil {
+		t.Fatal("want an error from a 535")
+	}
+	var authErr *smtpAuthError
+	if !errors.As(err, &authErr) {
+		t.Fatalf("a 535 must be recognisable as an auth failure, got %T: %v — "+
+			"the retry loop keys on this, so an unmarked 535 makes carlos email test "+
+			"fail on the first attempt again (#265)", err, err)
+	}
+}
+
+// TestRunEmailTestFlowRetriesTheAuthWindow is issue #265. SES's SMTP
+// endpoint does not see a just-minted IAM access key for a minute or two, so
+// the FIRST auth attempt against a fresh credential fails with 535. Because
+// this flow mints a new credential every run, a human retrying the command
+// never gets past it either — every retry is another zero-second-old key.
+// The flow must therefore be patient itself.
+func TestRunEmailTestFlowRetriesTheAuthWindow(t *testing.T) {
+	fc := newFakeEmailConsole(t, 1)
+	sess := newTestSession(fc.ts.URL)
+	origSend, origSleep := sendTestMessageFn, sleepFn
+	calls := 0
+	sendTestMessageFn = func(apiEmailCredsReply, string) (string, error) {
+		calls++
+		if calls < 3 {
+			return "", &smtpAuthError{fmt.Errorf("535 %q", "Authentication Credentials Invalid")}
+		}
+		return "accepted for delivery", nil
+	}
+	slept := 0
+	sleepFn = func(context.Context, time.Duration) error { slept++; return nil }
+	t.Cleanup(func() { sendTestMessageFn, sleepFn = origSend, origSleep })
+
+	var buf bytes.Buffer
+	res, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com")
+	if err != nil {
+		t.Fatalf("runEmailTestFlow: %v", err)
+	}
+	if res.detail == "" {
+		t.Fatal("result detail is empty")
+	}
+	if calls != 3 {
+		t.Fatalf("send attempts = %d, want 3 (two refusals then success)", calls)
+	}
+	if slept != 2 {
+		t.Fatalf("slept %d times, want 2 — one wait between each attempt", slept)
+	}
+	// The wait is long enough to look like a hang; saying so is part of the
+	// fix, not decoration.
+	if !strings.Contains(buf.String(), "waiting") {
+		t.Fatalf("nothing told the user why it is waiting; output = %q", buf.String())
+	}
+	if !fc.credRevoked {
+		t.Fatal("the temporary standalone credential was never revoked")
+	}
+}
+
+// TestRunEmailTestFlowGivesUpAndStillRevokes: patience is bounded. An auth
+// failure that outlasts the window is a real failure and must surface as
+// one — and the credential must still not be left behind.
+func TestRunEmailTestFlowGivesUpAndStillRevokes(t *testing.T) {
+	fc := newFakeEmailConsole(t, 1)
+	sess := newTestSession(fc.ts.URL)
+	origSend, origSleep := sendTestMessageFn, sleepFn
+	calls := 0
+	sendTestMessageFn = func(apiEmailCredsReply, string) (string, error) {
+		calls++
+		return "", &smtpAuthError{fmt.Errorf("535 %q", "Authentication Credentials Invalid")}
+	}
+	sleepFn = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { sendTestMessageFn, sleepFn = origSend, origSleep })
+
+	var buf bytes.Buffer
+	_, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com")
+	if err == nil {
+		t.Fatal("want an error when auth never succeeds")
+	}
+	if calls != emailTestAuthAttempts {
+		t.Fatalf("send attempts = %d, want emailTestAuthAttempts = %d", calls, emailTestAuthAttempts)
+	}
+	if !fc.credRevoked {
+		t.Fatal("giving up must still revoke the temporary credential")
+	}
+}
+
+// TestRunEmailTestFlowDoesNotRetryANonAuthFailure: the retry exists for one
+// specific transient. A refused connection, or a message SES rejects, must
+// fail on the FIRST attempt — retrying those for two minutes would turn a
+// clear error into a hang.
+func TestRunEmailTestFlowDoesNotRetryANonAuthFailure(t *testing.T) {
+	fc := newFakeEmailConsole(t, 1)
+	sess := newTestSession(fc.ts.URL)
+	origSend, origSleep := sendTestMessageFn, sleepFn
+	calls := 0
+	sendTestMessageFn = func(apiEmailCredsReply, string) (string, error) {
+		calls++
+		return "", fmt.Errorf("connection refused")
+	}
+	sleepFn = func(context.Context, time.Duration) error { t.Fatal("slept on a non-auth failure"); return nil }
+	t.Cleanup(func() { sendTestMessageFn, sleepFn = origSend, origSleep })
+
+	var buf bytes.Buffer
+	if _, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com"); err == nil {
+		t.Fatal("want an error")
+	}
+	if calls != 1 {
+		t.Fatalf("send attempts = %d, want 1 — a non-auth failure is not retried", calls)
 	}
 }
 

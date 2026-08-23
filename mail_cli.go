@@ -943,6 +943,41 @@ type emailTestResult struct {
 // endpoint on the far end.
 var sendTestMessageFn = sendTestMessage
 
+// sleepFn is the second seam, and it exists so the retry window below can be
+// asserted without a test that actually waits two minutes.
+var sleepFn = func(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// smtpAuthError marks the ONE failure this command must be patient about, so
+// the retry below can tell it from every other way a send can fail.
+type smtpAuthError struct{ err error }
+
+func (e *smtpAuthError) Error() string { return "smtp auth: " + e.err.Error() }
+func (e *smtpAuthError) Unwrap() error { return e.err }
+
+// The auth-retry window (issue #265). SES's SMTP endpoint does not recognise
+// a just-minted IAM access key for up to a minute or two; until it does,
+// every attempt is refused with 535 "Authentication Credentials Invalid",
+// which reads exactly like a wrong password and is not one.
+//
+// Retrying is not a nicety here, it is the difference between a command that
+// works and one that never does. This flow mints a FRESH credential on every
+// invocation, so a human who reruns it after a failure is not giving the key
+// more time — they are testing a brand-new zero-second-old key. The patience
+// has to live inside the run that minted it.
+const (
+	emailTestAuthAttempts = 13
+	emailTestAuthPause    = 10 * time.Second
+)
+
 // runEmailTestFlow mints a throwaway standalone credential, sends through
 // it, and revokes it — success or failure, always. This CLI has no other
 // way to prove sending actually works: the delivered credential's password
@@ -962,9 +997,27 @@ func runEmailTestFlow(ctx context.Context, w io.Writer, sess *apiSession, acct a
 		}
 	}()
 
-	detail, err := sendTestMessageFn(creds, to)
-	if err != nil {
-		return emailTestResult{}, fmt.Errorf("sending through %s: %w", creds.Host, err)
+	var detail string
+	for attempt := 1; ; attempt++ {
+		detail, err = sendTestMessageFn(creds, to)
+		if err == nil {
+			break
+		}
+		// Only the auth refusal is retried. A refused connection or a
+		// message SES rejects is a real answer, and spending two minutes
+		// re-asking would turn a clear error into a hang.
+		var authErr *smtpAuthError
+		if !errors.As(err, &authErr) || attempt >= emailTestAuthAttempts {
+			return emailTestResult{}, fmt.Errorf("sending through %s: %w", creds.Host, err)
+		}
+		if attempt == 1 {
+			fmt.Fprintf(w, "waiting for the new credential to reach %s — SES does not see a "+
+				"fresh key for a minute or two (up to %s)\n",
+				creds.Host, (emailTestAuthAttempts-1)*emailTestAuthPause)
+		}
+		if serr := sleepFn(ctx, emailTestAuthPause); serr != nil {
+			return emailTestResult{}, serr
+		}
 	}
 	return emailTestResult{host: creds.Host, from: creds.From, detail: detail}, nil
 }
@@ -996,7 +1049,7 @@ func sendTestMessage(creds apiEmailCredsReply, to string) (string, error) {
 	}
 	auth := smtp.PlainAuth("", creds.Username, creds.Password, creds.Host)
 	if err := c.Auth(auth); err != nil {
-		return "", fmt.Errorf("smtp auth: %w", err)
+		return "", &smtpAuthError{err}
 	}
 	if err := c.Mail(creds.From); err != nil {
 		return "", fmt.Errorf("mail from: %w", err)
