@@ -72,10 +72,27 @@ type purgeRequest struct {
 // today does it with a bare POST, an auth requirement would break all of
 // them at once, and the blast radius above is bounded to a re-fetch. The
 // verbs mount adds do NOT inherit that: schedule.Mount bearer-gates every
-// one of them on the host's own CARLOS_ADMIN_TOKEN, which a sibling that
-// can compute this path cannot read out of another instance's 0600 env
-// file. The sibling gap is closed for the new verbs and knowingly left
-// open for the old one.
+// one of them on the host's own CARLOS_ADMIN_TOKEN.
+//
+// Be precise about what that bearer buys, because the obvious reading is
+// wrong. It closes the channel against OTHER UNIX users on the box (who the
+// 0600 socket mode already stops) and against any unauthenticated dialer:
+// reaching the socket is no longer enough, you must also present a secret.
+// It does NOT close the same-uid sibling gap described above. The token
+// lives in <DataDir>/<host>.env, mode 0600 — and 0600 means OWNER-only, with
+// the owner being the one uid every exec child shares with the agent (no
+// SysProcAttr.Credential is ever set, and the data dir is that same user's).
+// A misbehaving exec-backed app can therefore read another host's env file,
+// take its token, and drive that host's schedule verbs. The gap is narrowed,
+// not closed.
+//
+// What bounds the residual: a sibling holding host B's token could ALREADY
+// dial B's own instance socket directly and send it any request it liked
+// with that token. The schedule verbs add REACH — a platform-delivered wake
+// plus a POST at a time and path of the attacker's choosing — but no
+// privilege a same-uid sibling did not already have. The real fix is
+// per-instance uids, which is the unit-backed/DynamicUser story below, and
+// it is out of scope for this channel.
 //
 // Unit-backed tenants (carlos-app@<host>.service, backend_unit.go) do NOT
 // share this gap, or any control socket at all, because they don't share a

@@ -4,8 +4,13 @@ package activator
 // instance for the things only the platform may ask (GET /api/next-due, and
 // now the scheduled-work tick — spec 2026-08-23-scheduled-work-design.md
 // §6.4) and what the instance presents back on its control socket, where it
-// is the bearer that closes the same-uid-sibling gap internal/edge/purge.go
-// documents. Until this file nothing on the platform minted it: Eleven's own
+// is the bearer on the schedule verbs. That bearer keeps out other UNIX users
+// on the box and any unauthenticated dialer; it does NOT close the same-uid
+// sibling gap internal/edge/purge.go documents, because 0600 on this file is
+// owner-only and every exec child shares the agent's uid — a sibling can read
+// this file and present the token. Read purge.go for why that residual is
+// bounded (no privilege a sibling lacked already) and why per-instance uids
+// are the actual fix. Until this file nothing on the platform minted it: Eleven's own
 // tooling wrote it by hand, console-created instances never had one at all,
 // and the next-due probe failed silently for every one of them. Minted here,
 // once, on the first spawn (or seed) that finds it missing; never rotated by

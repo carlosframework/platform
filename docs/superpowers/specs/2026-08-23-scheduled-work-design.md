@@ -414,11 +414,26 @@ keeps its "only when true" rule).
 
 **Auth (decision):** every request carries `Authorization: Bearer
 <CARLOS_ADMIN_TOKEN>` — the same token the tick presents, so the app already
-has it. This is what closes the gap `purge.go`'s comment documents (a
-same-uid exec sibling can compute another host's control socket path): a
-sibling does not hold the other host's token. `POST /purge` keeps its
-existing unauthenticated behaviour — changing it would break every app
-purging today, and its blast radius is already bounded.
+has it. Be precise about what that buys. The bearer closes the channel
+against **other UNIX users on the box** (already stopped by the 0600 socket
+mode) and against **any unauthenticated dialer**: reaching the socket is no
+longer sufficient, a secret is also required. It does **not** close the
+same-uid sibling gap `purge.go`'s comment documents. The token lives in
+`/data/<host>.env` at mode 0600, and 0600 is *owner*-only — the owner being
+the single uid every exec child shares with the agent (no
+`SysProcAttr.Credential` is ever set). A misbehaving exec-backed app can read
+another host's env file, take its token and drive that host's schedule verbs.
+
+What bounds that residual: a sibling holding host B's token could already
+dial B's own instance socket directly and send it any request with that
+token. The schedule verbs add *reach* — a platform-delivered wake plus a POST
+at a time and path of the attacker's choosing — but no privilege a same-uid
+sibling did not already have. The real fix is per-instance uids, i.e. the
+unit-backed/`DynamicUser` story, and it is out of scope here.
+
+`POST /purge` keeps its existing unauthenticated behaviour — changing it
+would break every app purging today, and its blast radius is already
+bounded.
 
 The listener is constructed with the host and a token reader (closure over
 `<host>.env`), so the host is fixed at construction and never taken from a
@@ -488,6 +503,15 @@ Usage printer gains one line under *Your apps*:
 - **Nothing new crosses a trust boundary.** The tick is the agent calling the
   instance it already spawns, authenticated with a secret only those two
   hold. The control socket gets *stricter* (bearer auth on the new verbs).
+- **The bearer does not close the same-uid sibling gap** (§7.2). "A secret
+  only those two hold" is true against other UNIX users on the box, not
+  against a fellow exec child: `/data/<host>.env` is 0600 and every exec
+  child shares the agent's uid, so a sibling can read another host's token
+  and use its schedule verbs. Bounded because that sibling could already
+  drive the other instance's own socket with the same token — the verbs add
+  reach (a wake at a chosen time and path), not privilege. Per-instance uids
+  are the fix, and they are the unit-backed/`DynamicUser` story, not this
+  one.
 - **A forged `schedules.json`** (a bucket writer gone bad) can POST to an
   app's declared paths at most 20 schedules × once a minute. A bucket writer
   can already promote arbitrary releases to that app; this adds nothing.

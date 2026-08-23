@@ -2628,9 +2628,11 @@ func startAndReachControlSocket(t *testing.T, b *ExecBackend, host string) (cont
 // The whole point of the generalised control channel: with ExecBackend.Timers
 // set, the scheduled-work verbs are served on the spawned instance's control
 // socket, gated on the token THIS spawn minted into <host>.env. The wrong
-// bearer is a 401, which is what closes the same-uid-sibling gap purge.go
-// documents — a sibling can compute this socket's path, but it cannot read
-// another instance's 0600 env file to learn its token.
+// bearer is a 401 — which keeps out other UNIX users on the box and any
+// unauthenticated dialer, and is all this test claims. It does NOT close the
+// same-uid-sibling gap purge.go documents: a sibling shares the agent's uid,
+// so it can read another instance's 0600 env file and present that token.
+// Per-instance uids are the fix; see purge.go for why the residual is bounded.
 func TestExecBackendStartMountsScheduleVerbsOnControlSocket(t *testing.T) {
 	b := testExecBackend(t) // b.Cache left nil — the schedule verbs do not need one
 	b.Timers = &fakeTimerStore{}
