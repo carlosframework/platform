@@ -21,9 +21,14 @@ in the estate and cannot be bought back.
 ## 1. Scope and v1 success criterion
 
 **v1 is done when `seapointish` sends its real sign-in mail through the
-primitive on a custom domain**, with DKIM passing, SPF passing, DMARC
-aligned, and the message landing in a Gmail inbox — with **zero seapointish
-code changes**.
+primitive on a custom domain**, with DKIM passing *and aligned*, SPF
+passing, DMARC therefore passing, and the message landing in a Gmail inbox
+— with **zero seapointish code changes**.
+
+(SPF authenticates but never *aligns* under the mandatory `aspf=s`; DMARC
+rides on DKIM alone. §7 says why, and why that is the right trade rather
+than a defect to fix. The platform-domain half of this criterion was met on
+2026-08-23.)
 
 That app is the criterion because it already fits the contract without
 being asked to. `internal/app/signinflow.go` reads
@@ -397,6 +402,40 @@ unable to authenticate another tenant's From address on a shared
 registrable domain. On a custom domain it is merely good hygiene; on
 `oncarlos.com` it is the tenant boundary.
 
+**Which means DMARC passes on the DKIM rail ALONE — corrected 2026-08-23,
+from the first live send.** §1's criterion says "DKIM passing, SPF passing,
+DMARC aligned", and that phrasing invites the reading that both rails
+align. They do not, and cannot. `aspf=s` requires the envelope sender's
+domain to match the `From:` domain EXACTLY, but the envelope sender is the
+region-qualified MAIL FROM subdomain (`mail-eu-west-1.<host>`) that the
+paragraph below makes mandatory. Strict SPF alignment therefore fails by
+construction, permanently, for every sender this primitive provisions. SPF
+still *authenticates* — the `include:amazonses.com` record is published and
+passes — it just never *aligns*.
+
+DMARC passes because it needs only one aligned rail, and DKIM aligns
+exactly (SES signs with `d=` the identity domain, which is the `From:`
+domain). Verified on the first production send: `seapointish.bag.oncarlos.com`
+delivered with DKIM aligned and SPF authenticated-but-unaligned.
+
+Two consequences worth stating where the design is read, because both are
+easy to get wrong later:
+
+- **DKIM is the only rail holding the tenant boundary.** Disabling DKIM
+  signing on an identity does not degrade to SPF — it drops DMARC to a
+  failure. Nothing in the code should offer that as an option.
+- **`p=reject` is safe but unforgiving.** A tenant moved to `p=reject`
+  survives entirely on DKIM, so a DKIM CNAME lost from a customer's zone
+  becomes total delivery failure rather than a downgrade. Raising the
+  policy is a decision to take with the DNS in view.
+
+Relaxing to `aspf=r` would make SPF align (the MAIL FROM subdomain shares
+an organizational domain with the `From:`), and is exactly the wrong
+trade: on `oncarlos.com`, relaxed alignment is what lets one tenant
+authenticate another's From address, which is the hole `adkim=s` exists to
+close. The strictness stays; the honest statement of what it costs is this
+paragraph.
+
 **The MAIL FROM subdomain carries the region, from the first domain ever
 verified.** The MX target is region-specific, and one subdomain cannot hold
 two regions' MX records without ambiguity. `mail-eu-west-1.<host>` — the
@@ -716,4 +755,5 @@ before.
   `SetKeyActive(false)` fires, audit and console surface record it, resume
   restores.
 - **e2e — the criterion**: seapointish sends a real sign-in link from a
-  custom domain that lands with DKIM and SPF passing and DMARC aligned.
+  custom domain that lands with DKIM passing and aligned, SPF passing
+  (authenticated, not aligned — see §7), and DMARC therefore passing.
