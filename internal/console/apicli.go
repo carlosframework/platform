@@ -1413,15 +1413,26 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := principalFrom(r.Context())
 	// allowShip picks the budget: a person stays keyed on the TOKEN, not the
-	// address — ships are rare and heavy (bytes on the wire, an object
-	// written per artifact), so a token is the natural principal for an
-	// upload, unlike a write budget. Keying by address instead would make a
-	// laptop and a CI runner sharing one human's identity share one
-	// shipping budget between them, which is the limit doing less than it
-	// should, not more. A service gets its own budget, keyed on its NAME
+	// address — a ship is heavy (bytes on the wire, an object written per
+	// artifact), so a token is the natural principal for an upload, unlike
+	// a write budget. (The other half of that reasoning, "ships are rare",
+	// no longer holds and is no longer load-bearing here: see
+	// cliShipWindow.) Keying by address instead would make a laptop and a
+	// CI runner sharing one human's identity share one shipping budget
+	// between them, which is the limit doing less than it should, not
+	// more. A service gets its own budget, keyed on its NAME
 	// (svcprincipal.go), separate from the operator who minted it.
-	if !s.allowShip(p, r, time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many uploads — wait a while and try again")
+	//
+	// The refusal names the wait and stamps Retry-After. "Wait a while",
+	// which is what this said while the window was an hour, is the answer
+	// that wedges the caller who meets this budget most: an agent shipping
+	// in a loop cannot tell a two-second pause from an hour-long lockout,
+	// so it reports that shipping is broken. cliShipWindow's move to a
+	// minute is what makes the number worth printing at all.
+	if ok, wait := s.allowShip(p, r, time.Now()); !ok {
+		retryAfter(w, wait)
+		jsonError(w, http.StatusTooManyRequests, fmt.Sprintf(
+			"too many uploads — try again in %ds", max(int(wait/time.Second), 1)))
 		return
 	}
 	// The rate limiter bounds requests over TIME; it says nothing about how
@@ -1435,6 +1446,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	case s.shipSem <- struct{}{}:
 		defer func() { <-s.shipSem }()
 	default:
+		// Seconds, not the budget window: this refusal clears as soon as an
+		// upload in flight finishes, which is a different and much shorter
+		// wait than the rate limiter's. Stamped for the same reason —
+		// "shortly" is not a number a script can sleep on.
+		retryAfter(w, 2*time.Second)
 		jsonError(w, http.StatusTooManyRequests, "another ship is in progress — try again shortly")
 		return
 	}

@@ -67,17 +67,27 @@ const (
 	// cliPollInterval is the wait the console asks the CLI to keep, seconds.
 	cliPollInterval = 2
 
-	// cliShipWindow is ship's own budget window — an hour, not the minute
-	// every other CLI limiter uses: a ship is a deliberate release cut, not
-	// a poll or a login guess, so the window matches how often a human (or
-	// a CI job) actually does this.
-	cliShipWindow = time.Hour
+	// cliShipWindow is the minute window every other CLI limiter uses. It
+	// was an HOUR until 2026-08-23, on the premise that "a ship is a
+	// deliberate release cut, not a poll" — a premise a fixed-window
+	// counter turns into the worst refusal on this surface. Spend the hour
+	// budget in five minutes and the token is dead for the remaining
+	// fifty-five, with nothing in the answer to say so; the caller that
+	// actually does this is an agent iterating ship-test-ship, and what it
+	// learns is that shipping stopped working. A minute window bounds the
+	// same burst (see cliShipBurst) and bounds the WAIT too: the worst a
+	// refused caller can be asked for is one minute, which is a sleep, not
+	// an outage.
+	cliShipWindow = time.Minute
 	// cliShipBurst bounds ship uploads per TOKEN (see handleAPIShip) within
-	// that hour. Ships are rare: a build-and-ship is a deliberate act run a
-	// handful of times a day at most, so ten in an hour is roomy for
-	// legitimate use while making a stolen token's usefulness for flooding
-	// storage negligible.
-	cliShipBurst = 10
+	// that minute. Two, deliberately: a build-and-ship takes longer than
+	// half a minute to produce anything worth shipping, so two a minute is
+	// past what an honest iterating caller can generate — while a stolen
+	// token bursting flat out is held to a TIGHTER instantaneous rate than
+	// the old ten-in-an-hour allowed (which permitted ten back to back).
+	// The hourly ceiling rises 10 -> 120; the release retention sweep, not
+	// this counter, is what bounds what those 120 cost in storage.
+	cliShipBurst = 2
 
 	// cliInstanceBurst bounds the instance verbs (apiinstances.go) per
 	// TOKEN within the ordinary minute window. Keyed by token hash, not by
@@ -128,11 +138,13 @@ const (
 	// for a CI fleet's shared credential running many promotes, rollbacks
 	// and restarts back to back.
 	svcWriteBurst = 120 // per minute, the cliRateWindow
-	// svcShipBurst: one ship roughly every minute sustained for a full
-	// hour — six times cliShipBurst's per-token ceiling, for a busy CI
-	// fleet cutting many releases in a burst rather than one human's
-	// occasional deploy.
-	svcShipBurst = 60 // per hour, the cliShipWindow
+	// svcShipBurst: ten ships a minute sustained — five times
+	// cliShipBurst's per-token ceiling, for a busy CI fleet cutting many
+	// releases at once rather than one human's occasional deploy. It kept
+	// its multiple over the person budget when cliShipWindow went from an
+	// hour to a minute; the number moved (60 -> 10) only because the window
+	// under it did.
+	svcShipBurst = 10 // per minute, the cliShipWindow
 
 	// wildFailBurst bounds FAILED wildcard enables per principal per
 	// minute — PEEKED before the DNS round trip and CONSUMED only after it
@@ -255,6 +267,55 @@ func (l *rateLimiter) tripped(key string, now time.Time) bool {
 		return false
 	}
 	return w.n >= l.max
+}
+
+// resetIn reports how much of key's CURRENT window is left, so a refusal can
+// say WHEN instead of "wait a while". It is meaningful only immediately
+// after allow returned false for the same key: a key with no window, or one
+// whose window has already run out, has nothing to wait for and answers 0.
+//
+// Read-only like tripped, and — unlike both allow and tripped — it does NOT
+// sweep. The caller it exists for has just been through allow, which swept a
+// moment ago; a second walk of the map under the same mutex, on the path
+// that is by definition being hit hardest, is the stall allow's own comment
+// is at pains to avoid.
+//
+// Rounded UP to a whole second, and never below one: Retry-After's unit is
+// seconds, and a truthful "0" or "0.4" is an invitation to retry straight
+// back into the same refusal.
+func (l *rateLimiter) resetIn(key string, now time.Time) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.hits[key]
+	if w == nil {
+		return 0
+	}
+	left := w.start.Add(l.window).Sub(now)
+	if left <= 0 {
+		return 0
+	}
+	secs := left / time.Second
+	if left%time.Second != 0 {
+		secs++
+	}
+	return secs * time.Second
+}
+
+// retryAfter stamps the one part of a 429 a caller can act on without
+// reading prose. The message beside it says the same thing in words for a
+// human; this is for the script, the CI step and the agent, all of which
+// otherwise have to choose between retrying immediately (into the same
+// refusal) and giving up. Called BEFORE jsonError, which writes the status
+// line and so closes the header map.
+//
+// A zero or negative wait is stamped as one second rather than omitted: the
+// caller reaching this has been refused, and "retry whenever" is the answer
+// that produced the spin.
+func retryAfter(w http.ResponseWriter, d time.Duration) {
+	if d < time.Second {
+		d = time.Second
+	}
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", d/time.Second))
 }
 
 // cliLimits is the set of limiters the CLI endpoints share, hung off the

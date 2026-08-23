@@ -926,12 +926,41 @@ func randomBytes(t *testing.T, n int) []byte {
 	return b
 }
 
+// liftShipBudget takes the ship rate limiter out of a test's way.
+//
+// cliShipBurst is 2 a minute (authcli.go) — deliberately small, because the
+// caller it bounds is a release upload. A test that ships three or more
+// times is almost always testing something else entirely (immutability,
+// minting, the capability vocabulary, the concurrency semaphore) and would
+// otherwise be refused 429 partway through by a gate it is not about. Worse
+// for the semaphore test: the rate limiter sits IN FRONT of the semaphore,
+// so without this the 429 it asserts on would be the wrong 429 and the test
+// would prove nothing.
+//
+// The budget itself is pinned elsewhere and stays pinned:
+// TestPersonShipBudgetStaysKeyedByToken and
+// TestServiceShipBudgetIsOwnAndKeyedByName (authcli_test.go) run against the
+// real constants and must never call this.
+func liftShipBudget(fx *consoleFixture) {
+	fx.srv.cli.ship = newRateLimiter(1<<20, time.Minute)
+	fx.srv.cli.svcShip = newRateLimiter(1<<20, time.Minute)
+}
+
 // postShip POSTs a multipart/form-data ship request built from parts, in
 // the order given, and decodes whatever JSON comes back (a refusal that
 // never reaches the handler's own JSON responses — e.g. a body cut short by
 // MaxBytesReader — decodes to an empty map, which the caller only inspects
 // via the status code).
 func postShip(t *testing.T, u, bearer string, parts []shipPart) (int, map[string]any) {
+	t.Helper()
+	status, _, out := postShipRaw(t, u, bearer, parts)
+	return status, out
+}
+
+// postShipRaw is postShip with the response HEADERS kept — the refusal that
+// needs them is the 429, whose Retry-After is the whole point of the answer
+// for a non-human caller and is invisible in the JSON body.
+func postShipRaw(t *testing.T, u, bearer string, parts []shipPart) (int, http.Header, map[string]any) {
 	t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -966,7 +995,7 @@ func postShip(t *testing.T, u, bearer string, parts []shipPart) (int, map[string
 	}
 	out := map[string]any{}
 	_ = json.Unmarshal(raw, &out)
-	return res.StatusCode, out
+	return res.StatusCode, res.Header, out
 }
 
 // TestAPIShipHappy: a fresh binary release ships through the multipart
@@ -1074,6 +1103,7 @@ func TestAPIShipRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-refusals")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 128)
 
 	cases := []struct {
@@ -1208,6 +1238,7 @@ func TestAPIShipTraversalRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-traversal")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 64)
 
 	cases := []struct {
@@ -1251,6 +1282,7 @@ func TestAPIShipImmutableConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-immutable")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 256)
 
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
@@ -1292,6 +1324,7 @@ func TestAPIShipConcurrencyLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-concurrency")
+	liftShipBudget(fx)
 
 	// A hook (same shape as cliNotified): signalled once a request has
 	// actually acquired shipSem, so this test waits on a real fact instead
@@ -1462,11 +1495,13 @@ func TestAPIShipRefusesABadCapabilityBlock(t *testing.T) {
 		{"db name with a separator", "cap10009", `{"v":1,"data":{"replicate":"platform","dbs":["a/b.db"]}}`, "a/b.db"},
 		{"explicit null", "cap10010", `null`, "null"},
 	}
-	// One token, and the table is kept at or under cliShipBurst (10 ships per
-	// token per hour) on purpose — an eleventh case would be answered 429 and
-	// would pin nothing. The non-object shapes live in their own test below,
-	// with their own token, for exactly that reason.
+	// One token, with the ship budget lifted: this table is about the
+	// capability vocabulary, and every case has to reach the decoder to pin
+	// anything. It used to be capped at cliShipBurst cases instead, which
+	// silently made the table's length a function of a rate limit that has
+	// since moved.
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-badcaps")
+	liftShipBudget(fx)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
@@ -1505,6 +1540,7 @@ func TestAPIShipRefusesANonObjectCapabilityBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-nonobject")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 128)
 
 	for _, c := range []struct{ name, version, block string }{
@@ -1550,6 +1586,7 @@ func TestAPIShipRefusesARecapabilitiedReship(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-recaps")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 256)
 	u := fx.ts.URL + "/api/cli/apps/bab/keymail/releases"
 
@@ -1738,6 +1775,7 @@ func TestAPIShipMintsFromTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-mint")
+	liftShipBudget(fx)
 
 	// 1. No target set: an empty version is refused, naming the fix.
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token,
@@ -1795,6 +1833,7 @@ func TestAPIShipLabelLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-labellimits")
+	liftShipBudget(fx)
 
 	cases := []struct {
 		name    string
