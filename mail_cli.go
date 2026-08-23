@@ -823,11 +823,44 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 		}
 		sort.Strings(regions)
 		var parts []string
+		// Regions whose identity is verified but carries NO configuration
+		// set. See the eventless warning below for why only those count.
+		var eventless []string
 		for _, region := range regions {
 			st := d.Regions[region]
+			if st == nil {
+				continue
+			}
 			parts = append(parts, fmt.Sprintf("%s:%s", region, st.Status))
+			if st.Status == "verified" && st.ConfigSet == "" {
+				eventless = append(eventless, region)
+			}
 		}
 		fmt.Fprintf(w, "  domain %s (%s): %s\n", d.Domain, d.Kind, strings.Join(parts, ", "))
+		// A VERIFIED region with an empty config_set sends mail perfectly
+		// well and emits no SES events at all — so every count below stays
+		// zero forever, and "today: 0/50 sends" is indistinguishable from a
+		// quiet day. That silence is the whole of spec §9 not working: no
+		// daily cap, no bounce/complaint threshold, no automatic pause.
+		//
+		// It is not a hypothetical state. A deployment binds a configuration
+		// set only inside mail.EnsureDomain's `SNSTopicARN != ""` branch, so
+		// every identity verified BEFORE the deployment's
+		// CARLOS_MAIL_SNS_TOPIC_ARN was set stays unbound permanently —
+		// setting the variable later binds nothing retroactively, and
+		// nothing re-walks existing domains on its own.
+		//
+		// Only VERIFIED regions are named. A pending or failed region has no
+		// configuration set either, but the reason is that it has not
+		// finished verifying, which the status line above already says;
+		// warning there would put a second, misleading diagnosis on a state
+		// the member is already acting on.
+		if len(eventless) > 0 {
+			warnf(w, "    no SES event destination in %s — sends, bounces and complaints are never counted for this domain, so the daily cap and the automatic pause cannot fire",
+				strings.Join(eventless, ", "))
+			mutedf(w, "    re-run `carlos email domains add -app %s %s` to bind one — it is idempotent and leaves a verified identity verified",
+				res.App, d.Domain)
+		}
 	}
 
 	if res.Provisioned != nil {
