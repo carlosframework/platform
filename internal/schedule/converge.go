@@ -146,9 +146,21 @@ func (c *Converger) convergeApp(ctx context.Context, acct, app string, rts []reg
 // the host is unsupported and should be reported so).
 func (c *Converger) convergeHost(rt registry.Route, decl Declaration, fireName string, now time.Time) (bool, error) {
 	if rt.Backing == registry.BackingUnit {
+		// A host can flip exec -> unit mid-lifetime (the app-capabilities
+		// migration door, registry.SetBacking): drop any schedule rows it
+		// still carries from before the flip, so "no rows" stays true for
+		// every unit-backed host, not just ones that were always unit-backed.
+		n, err := c.Reg.DeleteTimersExcept(rt.Host, KindSchedule, map[string]bool{})
+		if err != nil {
+			return false, err
+		}
+		changed := n > 0
 		// Reported once per host, and only when there is something to warn
 		// about — an undeclared app on a unit-backed host is silent.
-		return len(decl.Schedules) > 0 && c.unsupportedUnreported(rt.Host), nil
+		if len(decl.Schedules) > 0 && c.unsupportedUnreported(rt.Host) {
+			changed = true
+		}
+		return changed, nil
 	}
 	before, err := c.Reg.TimersFor(rt.Host)
 	if err != nil {
@@ -163,19 +175,28 @@ func (c *Converger) convergeHost(rt registry.Route, decl Declaration, fireName s
 			continue
 		}
 		keep[sc.Name] = true
+		// prev is the ONLY-schedule-kind baseline: a same-named once-row
+		// (the instance's own, off its control socket) is never "previous
+		// state" for this comparison — a kind collision decides itself
+		// below, at the write, not here.
+		prev := findTimer(before, sc.Name, KindSchedule)
+		wouldChange := prev == nil || prev.Spec != sp.String() || prev.Path != sc.Path
 		var next int64
-		prev := findTimer(before, sc.Name)
-		if prev == nil || prev.Spec != sp.String() || prev.Path != sc.Path {
+		if wouldChange {
 			next = sp.Next(now).Unix()
-			changed = true
 		}
 		err = c.Reg.UpsertTimer(registry.Timer{Host: rt.Host, Name: sc.Name, Kind: KindSchedule, Spec: sp.String(), Path: sc.Path, NextAt: next, CreatedAt: now.Unix()})
 		if errors.Is(err, registry.ErrTimerKind) {
+			// Nothing was written — a collision must not pin `changed`,
+			// or a permanently-colliding name reports every single pass.
 			log.Printf("schedule: %s: %q is a once-timer the instance registered; the declared schedule of that name is skipped", rt.Host, sc.Name)
 			continue
 		}
 		if err != nil {
 			return changed, err
+		}
+		if wouldChange {
+			changed = true
 		}
 	}
 	n, err := c.Reg.DeleteTimersExcept(rt.Host, KindSchedule, keep)
@@ -208,9 +229,15 @@ func (c *Converger) unsupportedUnreported(host string) bool {
 	return true
 }
 
-func findTimer(rows []registry.Timer, name string) *registry.Timer {
+// findTimer returns the row named name with the given kind, or nil. Kind
+// matters: a once-row and a declared schedule can share a name (the
+// once-row is the instance's own, registered off its control socket), and
+// only a same-kind row is ever "previous state" for the change comparison
+// below — a kind collision is a skip (ErrTimerKind, at the UpsertTimer
+// call), never a manufactured "changed".
+func findTimer(rows []registry.Timer, name, kind string) *registry.Timer {
 	for i := range rows {
-		if rows[i].Name == name {
+		if rows[i].Name == name && rows[i].Kind == kind {
 			return &rows[i]
 		}
 	}

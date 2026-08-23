@@ -152,3 +152,84 @@ func TestConvergePrunesRemovedHosts(t *testing.T) {
 		t.Fatal("orphan rows survived")
 	}
 }
+
+// TestConvergeNameCollisionWithOnceRowSkippedSilently pins the fix for a
+// found bug: a declared schedule sharing a name with an existing once-row
+// (the instance's own, registered off its control socket) must never be
+// treated as "previous state" for the changed comparison — the once-row's
+// spec text ("at ...") always differs from the declared schedule's, and
+// comparing against it pinned `changed` (and hence a Report) on every
+// single pass forever, never converging quiet even though nothing was
+// ever actually written.
+func TestConvergeNameCollisionWithOnceRowSkippedSilently(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	if err := reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "sync", Kind: KindOnce, Spec: "at 99999999999", Path: "/r", NextAt: 99999999999}); err != nil {
+		t.Fatal(err)
+	}
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	var reports []Status
+	c := NewConverger(reg, st, "box1", func(_ registry.Route, s Status) { reports = append(reports, s) })
+	c.Now = func() time.Time { return now }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := reg.TimersFor("a.bab.oncarlos.com"); len(rows) != 1 || rows[0].Kind != KindOnce || rows[0].NextAt != 99999999999 {
+		t.Fatalf("once row not left untouched / a schedule row was created: %+v", rows)
+	}
+
+	reports = nil
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := reg.TimersFor("a.bab.oncarlos.com"); len(rows) != 1 || rows[0].Kind != KindOnce {
+		t.Fatalf("once row disturbed on the second pass: %+v", rows)
+	}
+	for _, r := range reports {
+		if r.Host == "a.bab.oncarlos.com" {
+			t.Fatalf("second pass reported the colliding host: %+v", r)
+		}
+	}
+}
+
+// TestConvergeDropsScheduleRowsOnUnitFlip pins the fix for a found bug: the
+// unit-backed early return skipped TimersFor/DeleteTimersExcept entirely,
+// so a host that flips from exec-backed to unit-backed (registry.SetBacking
+// — the app-capabilities migration door) kept its old schedule rows
+// forever, violating "a unit-backed host has no rows".
+func TestConvergeDropsScheduleRowsOnUnitFlip(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	c := NewConverger(reg, st, "box1", nil)
+	c.Now = func() time.Time { return now }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := reg.TimersFor("a.bab.oncarlos.com"); len(rows) != 1 {
+		t.Fatalf("setup: expected one schedule row before the flip, got %+v", rows)
+	}
+
+	if err := reg.SetBacking("a.bab.oncarlos.com", registry.BackingUnit); err != nil {
+		t.Fatal(err)
+	}
+	var reports []Status
+	c.Report = func(_ registry.Route, s Status) { reports = append(reports, s) }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := reg.TimersFor("a.bab.oncarlos.com"); len(rows) != 0 {
+		t.Fatalf("schedule rows survived a flip to unit-backed: %+v", rows)
+	}
+	var got *Status
+	for i := range reports {
+		if reports[i].Host == "a.bab.oncarlos.com" {
+			got = &reports[i]
+		}
+	}
+	if got == nil || got.Unsupported == "" {
+		t.Fatalf("no unsupported report for the flipped host: %+v", reports)
+	}
+}
