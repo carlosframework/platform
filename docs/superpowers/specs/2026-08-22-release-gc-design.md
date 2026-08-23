@@ -146,8 +146,25 @@ positioned to notice.
 
 ## 5. Where it runs
 
-Inside `RunAdopt`'s **full pass only**, after `release.Pass` returns — so the
-hourly `carlos-adopt.timer` and the `carlos-adopt.path` trigger.
+Inside `RunAdopt`'s **full pass only** — so the hourly `carlos-adopt.timer`
+and the `carlos-adopt.path` trigger — and **immediately BEFORE `release.Pass`**,
+not after it.
+
+The ordering is load-bearing, and the repo has already paid for the rule once:
+`release.Pass` ends in `log.Fatalf`, so nothing after it runs on a box whose
+adoption fails. `restartPass` sits before it for exactly this reason ("a box
+with an unstageable release would otherwise never reach this line — and a
+wedged instance is most worth cycling precisely on a box where something else
+is already wrong"). GC inherits the argument in a stronger form: **a full disk
+is itself a cause of staging failure**, so collecting after the pass would skip
+the sweep precisely on the boxes that need it most — the failure mode this
+whole design exists to end.
+
+Running first also means the pass downloads into reclaimed space rather than
+competing with the graveyard for it. Nothing is lost by the earlier registry
+read: a version adoption is about to stage does not exist on disk yet, and one
+staged by an earlier pass is already protected by `live/`, by a registry pin,
+or by the grace window.
 
 Explicitly **not** on `-stage-only` (agent-requested, sits on a cold wake's
 critical path), `-config-only`, or `-restart-only`. Those flags exist because
