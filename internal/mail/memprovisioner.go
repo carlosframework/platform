@@ -166,7 +166,16 @@ func (p *MemProvisioner) IdentityStatus(_ context.Context, region, domain string
 		// the same input, would not error at all.
 		return Status{DKIM: "NOT_STARTED", MailFrom: "NOT_STARTED", Sending: "NOT_STARTED"}, nil
 	}
-	return got.Status, nil
+	// ConfigSet comes off the identity, not off Status, because that is how
+	// the real backend answers: GetEmailIdentity returns the binding
+	// alongside the verification axes, and awsProvisioner reads both from
+	// the one call. Returning got.Status alone would make the fake report an
+	// empty binding forever, and a reconciliation test could pass against
+	// that while production saw something else — the exact divergence the
+	// NOT_STARTED branch above exists to avoid.
+	st := got.Status
+	st.ConfigSet = got.ConfigSet
+	return st, nil
 }
 
 // SetIdentityStatus is a test seam: drive an identity to verified the way

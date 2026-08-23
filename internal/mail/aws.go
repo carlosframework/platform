@@ -326,6 +326,7 @@ func (p *awsProvisioner) IdentityStatus(ctx context.Context, region, domain stri
 	if got.MailFromAttributes != nil {
 		st.MailFrom = string(got.MailFromAttributes.MailFromDomainStatus)
 	}
+	st.ConfigSet = aws.ToString(got.ConfigurationSetName)
 	return st, nil
 }
 

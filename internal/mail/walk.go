@@ -294,7 +294,7 @@ func ConfigSetName(acct string) string { return "carlos-" + acct }
 // The status is recomputed from scratch each call rather than latched, so a
 // domain that SES later reports FAILED leaves verified, and one that
 // recovers leaves failed.
-func VerifyDomain(ctx context.Context, s release.Store, p Provisioner,
+func VerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	acct, domain, region string, now time.Time) (*DomainRecord, error) {
 
 	rec, etag, err := GetDomain(ctx, s, acct, domain)
@@ -326,8 +326,48 @@ func VerifyDomain(ctx context.Context, s release.Store, p Provisioner,
 	}
 	st.CheckedAt = now
 
+	// RECONCILE THE CONFIGURATION SET (#272). Neither the record nor SES is
+	// the source of truth here — deployment INTENT is: a deployment with an
+	// SNS topic wants every identity bound to its account's set, and one
+	// without wants none bound. Both stores are projections of that, and
+	// either can drift from it.
+	//
+	// Done here rather than on every status read because IdentityStatus has
+	// already asked SES about this identity: the drift check costs nothing
+	// extra. Reconciling on read would put an API call per domain on a path
+	// that answers from the bucket alone today, and would turn a working
+	// read into a failure whenever AWS is unreachable.
+	//
+	// The unbind direction is not symmetry for its own sake: a deployment
+	// that turns event ingest off, or whose set was deleted, leaves
+	// identities pointing at a destination that no longer exists, and a
+	// send through a missing configuration set fails outright.
+	want := ""
+	if d.SNSTopicARN != "" {
+		want = ConfigSetName(acct)
+	}
+	rebound := false
+	if got.ConfigSet != want {
+		if err := p.SetIdentityConfigSet(ctx, region, domain, want); err != nil {
+			return nil, fmt.Errorf("mail: rebind identity %s in %s: %w", domain, region, err)
+		}
+		rebound = true
+	}
+	st.ConfigSet = want
+
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, err
+	}
+
+	// Grant after rebind, for #279's reason seen from the other side: a
+	// repair that fixes SES and the record but leaves the IAM policy naming
+	// no configuration set converts silent-no-events into a 554 on every
+	// send — strictly worse than the drift it repaired. Only on an actual
+	// rebind, so the ordinary verify stays the cheap read it was.
+	if rebound {
+		if err := RefreshPolicies(ctx, s, p, acct, rec.Apps); err != nil {
+			return nil, err
+		}
 	}
 	return rec, nil
 }
