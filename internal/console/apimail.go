@@ -424,6 +424,7 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		"counts": map[string]any{
 			"sends": counts.Sends, "bounces": counts.Bounces,
 			"complaints": counts.Complaints, "rejects": counts.Rejects,
+			"deliveries": counts.Deliveries,
 		},
 	}, nil
 }
