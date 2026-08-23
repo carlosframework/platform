@@ -1,0 +1,147 @@
+package schedule
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// TimerStore is the registry subset the control channel needs.
+type TimerStore interface {
+	UpsertTimer(registry.Timer) error
+	DeleteTimer(host, name string) error
+	GetTimer(host, name string) (*registry.Timer, error)
+	TimersFor(host string) ([]registry.Timer, error)
+	CountTimers(host, kind string) (int, error)
+}
+
+// Mount adds the once-timer verbs to an instance's control socket (spec
+// §7.2). host is fixed here and never read from a request — the
+// confused-deputy guarantee edge.ListenPurge gives — and every verb needs
+// the host's own CARLOS_ADMIN_TOKEN as a bearer, which is what closes the
+// same-uid-sibling gap purge.go documents: a sibling can compute this
+// socket's path, but not this instance's token.
+func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (string, error), now func() time.Time) {
+	authed := func(fn http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			want, err := token()
+			if err != nil || want == "" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+			exp := sha256.Sum256([]byte("Bearer " + want))
+			if subtle.ConstantTimeCompare(got[:], exp[:]) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			fn(w, r)
+		}
+	}
+
+	mux.HandleFunc("PUT /schedule/{name}", authed(func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if !ValidName(name) {
+			http.Error(w, "name: want [a-z0-9][a-z0-9-]{0,31}", http.StatusBadRequest)
+			return
+		}
+		var body struct {
+			At   string `json:"at"`
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		atT, err := time.Parse(time.RFC3339, body.At)
+		if err != nil {
+			http.Error(w, "at: want RFC3339, e.g. 2026-09-01T08:00:00Z", http.StatusBadRequest)
+			return
+		}
+		if atT.After(now().Add(MaxOnceAhead)) {
+			http.Error(w, "at: more than 400 days ahead", http.StatusBadRequest)
+			return
+		}
+		if err := ValidPath(body.Path); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		existing, err := store.GetTimer(host, name)
+		switch {
+		case err == nil && existing.Kind != KindOnce:
+			http.Error(w, "name is a declared schedule", http.StatusConflict)
+			return
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			http.Error(w, "registry error", http.StatusInternalServerError)
+			return
+		case err != nil:
+			n, cerr := store.CountTimers(host, KindOnce)
+			if cerr != nil {
+				http.Error(w, "registry error", http.StatusInternalServerError)
+				return
+			}
+			if n >= MaxOncePerHost {
+				http.Error(w, "too many one-shot timers (limit 1000) — delete finished ones or use a schedule", http.StatusTooManyRequests)
+				return
+			}
+		}
+		sp := Spec{Kind: KindOnce, At: atT.UTC()}
+		t := registry.Timer{Host: host, Name: name, Kind: KindOnce, Spec: sp.String(), Path: body.Path, NextAt: atT.Unix(), CreatedAt: now().Unix()}
+		if err := store.UpsertTimer(t); err != nil {
+			http.Error(w, "registry error", http.StatusInternalServerError)
+			return
+		}
+		row, err := store.GetTimer(host, name)
+		if err != nil {
+			http.Error(w, "registry error", http.StatusInternalServerError)
+			return
+		}
+		writeTimer(w, *row)
+	}))
+
+	mux.HandleFunc("DELETE /schedule/{name}", authed(func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if !ValidName(name) {
+			http.Error(w, "bad name", http.StatusBadRequest)
+			return
+		}
+		if row, err := store.GetTimer(host, name); err == nil && row.Kind != KindOnce {
+			http.Error(w, "name is a declared schedule — remove it with carlos schedule rm", http.StatusConflict)
+			return
+		}
+		if err := store.DeleteTimer(host, name); err != nil {
+			http.Error(w, "registry error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	mux.HandleFunc("GET /schedule", authed(func(w http.ResponseWriter, r *http.Request) {
+		rows, err := store.TimersFor(host)
+		if err != nil {
+			http.Error(w, "registry error", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Timers []TimerStatus `json:"timers"`
+		}{Timers: []TimerStatus{}}
+		for _, row := range rows {
+			out.Timers = append(out.Timers, toStatus(row))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	}))
+}
+
+// writeTimer writes one registry row as its wire TimerStatus (toStatus is
+// converge.go's — one row-to-status mapping for the whole package).
+func writeTimer(w http.ResponseWriter, r registry.Timer) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(toStatus(r))
+}
