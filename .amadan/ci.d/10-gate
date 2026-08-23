@@ -8,13 +8,20 @@
 # definition of green; where the two disagree, the workflow is the one
 # that gates a merge and the difference is a bug in this file.
 #
-# -count=1 is the same rule for the same reason it is there: never
-# satisfy the gate from a cached pass. The 30m timeout is above Go's
-# 10m default because the root package's e2e tests compile the carlos
-# binary many times over — copied from the workflow rather than
-# re-derived, so a change there is a change in one place.
+# One definition, not two. Everything past the build is `make test` — the
+# same target a maintainer runs on a laptop — so CI and the local gate
+# cannot drift apart, and a check added to one is a check added to both.
+# That is how the gofmt check gets here at all: `make test` runs vet, a
+# repo-wide `gofmt -l .`, then the tests, and this file no longer restates
+# any of it.
+#
+# `go build ./...` stays spelled out because `make test` does not do it —
+# the Makefile's test target starts at vet.
+#
+# -count=1 and -timeout 30m moved to the Makefile's go test line along with
+# the reasoning for them; they are still in force here, just no longer
+# written down twice.
 set -eu
 
 go build ./...
-go vet ./...
-go test ./... -count=1 -timeout 30m
+exec make test
