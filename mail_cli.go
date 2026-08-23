@@ -858,7 +858,8 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 		if len(eventless) > 0 {
 			warnf(w, "    no SES event destination in %s — sends, bounces and complaints are never counted for this domain, so the daily cap and the automatic pause cannot fire",
 				strings.Join(eventless, ", "))
-			mutedf(w, "    re-run `carlos email domains add -app %s %s` to bind one — it is idempotent and leaves a verified identity verified",
+			mutedf(w, "    re-run `carlos email domains add -app %s %s` to bind one — it binds the event "+
+				"destination and refreshes this app's sending policy together, and leaves a verified identity verified",
 				res.App, d.Domain)
 		}
 	}

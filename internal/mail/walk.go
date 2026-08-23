@@ -227,9 +227,15 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 		// (this function's own doc comment on Deployment), and calling
 		// this with an empty name would either error at a real backend or
 		// silently bind to nothing.
-		if err := p.SetIdentityConfigSet(ctx, d.Region, domain, configSet); err != nil {
-			return nil, nil, fmt.Errorf("mail: bind identity %s to config set %s: %w", domain, configSet, err)
-		}
+		//
+		// THE BIND ITSELF HAPPENS AT THE END OF THIS FUNCTION, not here,
+		// and the gap is the whole point. SES authorises a configuration
+		// set as a resource in its own right (#271), so an identity bound
+		// to a set that the app's IAM policy does not name refuses every
+		// send with a 554. Creating the set is harmless; binding it is not
+		// — so the order has to be create, record, GRANT, then bind. Bind
+		// here and there is a window, however short, in which this app
+		// cannot send at all.
 	}
 
 	records := RecordSet(domain, d.Region, ident.DKIMTokens, d.DMARCRua)
@@ -274,7 +280,94 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, nil, err
 	}
+
+	// GRANT BEFORE BIND. Every app that sends on this domain — and every
+	// standalone credential those apps hold — gets its policy recomputed
+	// from the record just written, so the configuration-set ARN is in
+	// place before anything is bound to it.
+	//
+	// This is not an optimisation, it is the difference between a repair
+	// and an outage. EnsureUser is the only place a policy is written, and
+	// it runs in Enable and CreateStandalone — never here. So before this,
+	// an app enabled BEFORE a config set existed (every app on a
+	// deployment that arms SNS later) got the set bound underneath it with
+	// a policy that never mentioned it: 554 on every send. `carlos email
+	// domains add` was the documented repair for missing events, and it
+	// was also the thing that broke sending.
+	if err := RefreshPolicies(ctx, s, p, acct, rec.Apps); err != nil {
+		return nil, nil, err
+	}
+	if configSet != "" {
+		if err := p.SetIdentityConfigSet(ctx, d.Region, domain, configSet); err != nil {
+			return nil, nil, fmt.Errorf("mail: bind identity %s to config set %s: %w", domain, configSet, err)
+		}
+	}
 	return rec, pending, nil
+}
+
+// RefreshPolicies rewrites the inline policy of every principal belonging to
+// each of apps, from the CURRENT granted domain set — the delivered
+// credential and every standalone one alike.
+//
+// It exists because the grant is a function of state that changes OUTSIDE
+// the walks that write it. Enable and CreateStandalone each recompute it for
+// one app at the moment they mint a key; nothing recomputed it when a
+// DOMAIN changed underneath an app that was already provisioned. Binding a
+// configuration set is exactly that kind of change, and so is a domain
+// joining or leaving the granted set.
+//
+// Silent on an app with nothing to grant: no record, no declaration, no
+// granted domains, or nothing provisioned yet all mean there is no principal
+// whose policy could be stale. An app that IS provisioned and whose grant
+// cannot be computed is an error, not a skip — that is a policy this
+// function was asked to refresh and could not.
+func RefreshPolicies(ctx context.Context, s release.Store, p Provisioner, acct string, apps []string) error {
+	for _, app := range apps {
+		rec, _, err := Get(ctx, s, acct, app)
+		if err != nil {
+			return err
+		}
+		if rec == nil || rec.Declared == nil {
+			continue
+		}
+		if rec.Provisioned == nil && len(rec.Standalone) == 0 {
+			continue
+		}
+		domains, err := grantedDomains(ctx, s, acct, app)
+		if err != nil {
+			return err
+		}
+		if len(domains) == 0 {
+			continue
+		}
+		var arns, configSets, names []string
+		for _, dom := range domains {
+			arns = append(arns, dom.VerifiedARNs()...)
+			configSets = append(configSets, dom.VerifiedConfigSetARNs()...)
+			names = append(names, dom.Domain)
+		}
+		sort.Strings(arns)
+		sort.Strings(configSets)
+		sort.Strings(names)
+		if len(arns) == 0 {
+			// Granted domains exist but none is verified in any region, so
+			// SendPolicyJSON would refuse anyway. Nothing to write.
+			continue
+		}
+		if rec.Provisioned != nil {
+			user := UserName(acct, app)
+			if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
+				return fmt.Errorf("mail: refresh policy for %s: %w", user, err)
+			}
+		}
+		for _, sa := range rec.Standalone {
+			user := StandaloneUserName(acct, app, sa.Name)
+			if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
+				return fmt.Errorf("mail: refresh policy for %s: %w", user, err)
+			}
+		}
+	}
+	return nil
 }
 
 // ConfigSetName is the per-account SES configuration set that carries the

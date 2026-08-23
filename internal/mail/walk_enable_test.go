@@ -142,6 +142,90 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 // A healthy provisioned app makes a re-run a no-op: no fresh key, no
 // rewrite. Minting on every pass would burn IAM's two-key ceiling and
 // churn every instance's config.
+// TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet is the trap that
+// shipped in v0.12.0 and that #268's own advice walks a member straight into.
+//
+// EnsureDomain binds the identity to a configuration set. EnsureUser — the
+// only place a credential's policy is written — runs in Enable and
+// CreateStandalone, NOT here. So for an app enabled BEFORE a config set
+// existed (every app on a deployment that arms SNS later), `carlos email
+// domains add` bound the set and left the policy naming only the identity,
+// which SES answers with a 554 on every send. That is the #271 shape
+// arriving through the repair path instead of the provisioning one, and it
+// is strictly worse than the drift it was meant to fix: silent-no-events
+// becomes silent-no-sending.
+//
+// The fix is that binding and granting happen together. This test pins the
+// pairing rather than either half.
+func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
+
+	_, pubB64, err := appconfig.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pub, err := appconfig.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+
+	// A deployment with NO SNS topic: the domain verifies and the app is
+	// enabled with no configuration set anywhere — the ordinary shape
+	// before event ingest is armed.
+	noSNS := Deployment{Region: "eu-west-1", PlatformSuffix: "oncarlos.com"}
+	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
+		"noreply@seapointish.bag.oncarlos.com", "paul@rslw.com", now); err != nil {
+		t.Fatalf("Declare: %v", err)
+	}
+	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), noSNS,
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("EnsureDomain: %v", err)
+	}
+	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
+	if _, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
+		t.Fatalf("VerifyDomain: %v", err)
+	}
+	if _, err := Enable(ctx, s, p, pub, noSNS, "bag", "seapointish", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if _, err := CreateStandalone(ctx, s, p, noSNS, "bag", "seapointish", "smoke", "paul@rslw.com", now); err != nil {
+		t.Fatalf("CreateStandalone: %v", err)
+	}
+
+	// Now the deployment arms SNS and the member follows the advice the
+	// status warning prints.
+	withSNS := testDeployment()
+	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), withSNS,
+		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("EnsureDomain (with SNS): %v", err)
+	}
+
+	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	if err != nil {
+		t.Fatalf("GetDomain: %v", err)
+	}
+	want := dom.VerifiedConfigSetARNs()
+	if len(want) == 0 {
+		t.Fatal("no configuration set was bound, so this test proves nothing")
+	}
+	for _, u := range []string{UserName("bag", "seapointish"), StandaloneUserName("bag", "seapointish", "smoke")} {
+		mu, ok := p.Users[u]
+		if !ok {
+			t.Fatalf("user %s does not exist", u)
+		}
+		for _, arn := range want {
+			if !strings.Contains(mu.Policy, arn) {
+				t.Errorf("%s: policy does not grant %s after the set was bound\n"+
+					"binding without refreshing the policy is a 554 on every send — worse than the drift it repairs\npolicy = %s",
+					u, arn, mu.Policy)
+			}
+		}
+	}
+}
+
 // TestEnableGrantsTheConfigSetToTheDeliveredUser is the WALK half of issue
 // #271, and it exists because mutation testing showed the policy-level tests
 // could not see this: deleting the line in Enable that gathers config-set
