@@ -418,6 +418,23 @@ CREATE TABLE IF NOT EXISTS wildcard_domains (
 );`); err != nil {
 		return err
 	}
+	if _, err := r.sql.Exec(`CREATE TABLE IF NOT EXISTS timers (
+  host        TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  spec        TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  next_at     INTEGER NOT NULL,
+  last_at     INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT NOT NULL DEFAULT '',
+  last_ms     INTEGER NOT NULL DEFAULT 0,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (host, name)
+);
+CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); err != nil {
+		return err
+	}
 	if err := r.migrateAccounts(); err != nil {
 		return err
 	}
