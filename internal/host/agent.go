@@ -266,6 +266,13 @@ func RunAgent(args []string) {
 			Cache:       cache,
 			Materialize: materializeHook(reg, dd),
 			Cgroups:     cgm,
+			// The scheduled-work verbs on every spawned instance's control
+			// socket write to the SAME registry this agent's converger and
+			// runner read (schedule spec §7.2): an app that asks for a
+			// once-timer from inside itself is asking this box's timer table,
+			// so the row is due-indexed by the next tick with nothing in
+			// between. reg satisfies schedule.TimerStore directly.
+			Timers: reg,
 		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
@@ -305,8 +312,34 @@ func RunAgent(args []string) {
 		go publishResidentFleetBindings(fleetStore, identity.Fleet, identity.Label, reg)
 	}
 
-	go adoptLoop(reg, svc)
-	go fastConvergeLoop(reg, svc)
+	// Scheduled work (schedule spec §6.2/§6.3), built ONCE here and shared by
+	// all three legs below: the seed and the fast leg in fastConvergeLoop, the
+	// hourly leg in adoptLoop, and the runner started here. One converger is a
+	// correctness requirement, not tidiness — its etag memory is what makes a
+	// declaration change cheap and a run signal exactly-once, and a second
+	// instance elsewhere would replay or swallow one.
+	//
+	// A box with no deploy store simply has no scheduled work: schedules live
+	// in the bucket, so there is nothing to converge and nowhere to report.
+	// One line, like every other optional loop.
+	var sd *scheduleDeps
+	if schedStore, err := openDeployStore(context.Background()); err != nil {
+		log.Printf("agent: scheduled work disabled: %v", err)
+	} else {
+		// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
+		// a nil one handed to an interface parameter is NOT a nil interface —
+		// the same trap the activator's Logs assignment above avoids.
+		var sink activator.EventSink
+		if logSink != nil {
+			sink = logSink
+		}
+		sd = newScheduleDeps(reg, schedStore, svc, sink, dd)
+		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
+		log.Printf("agent: scheduled work armed (converge on serial + hourly; runner every 15s)")
+	}
+
+	go adoptLoop(reg, svc, sd)
+	go fastConvergeLoop(reg, svc, sd)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
@@ -459,7 +492,11 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 // The activator is taken so the pass can cycle exec-backed instances the way
 // only this process can (see makeRestartRoute); nil is fine — a box with no
 // hibernation armed simply has no children to bounce.
-func adoptLoop(reg *registry.Registry, svc *activator.Service) {
+//
+// sd carries the scheduled-work converger; this loop is its HOURLY floor (the
+// fast one rides the serial in fastConvergeLoop). Nil when the box has no
+// deploy store — the agent logged that once at arming.
+func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -512,6 +549,15 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart)); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
+		}
+		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
+		// release pass: an app whose schedules.json arrived with a new version
+		// gets its rows against the version that is actually staged. Die-free
+		// per app inside Pass — the joined error is one log line, never fatal.
+		if sd != nil {
+			if err := sd.conv.Pass(ctx); err != nil {
+				log.Printf("agent: schedule converge (hourly): %v", err)
+			}
 		}
 	}
 }
@@ -971,6 +1017,7 @@ type fastDeps struct {
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
+	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1114,6 +1161,8 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     fullPass because it is not release convergence — it restarts what is
 //     already correct — and because it must still run on a box with no
 //     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
+//     The schedule converge (schedule spec §6.2) is a third leg on that same
+//     move, last, for both of the same reasons — see the call site.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -1143,6 +1192,16 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			d.fullPass(ctx)
 			if d.restartLeg != nil {
 				d.restartLeg(ctx)
+			}
+			// The schedule converge rides the same move, after the pass set for
+			// the same reason the restart leg does: a bump can carry a promote
+			// and a `carlos schedule set` at once, and converging schedules
+			// before the version they belong to has staged would write rows
+			// against the outgoing build. Also a separate leg rather than a
+			// member of fullPass — it is not release convergence, and it must
+			// still run on a box with no CARLOS_SECRETS_KEY.
+			if d.scheduleLeg != nil {
+				d.scheduleLeg(ctx)
 			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
@@ -1190,7 +1249,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -1219,6 +1278,18 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restartCache := map[[2]string]string{}
 	restartSeed(ctx, reg, store, dd, restartCache)
 	restartBounce := bounceFn(svc)
+	// The schedule converge's own seed, on restartSeed's precedent and for the
+	// same shape of reason: the leg below runs only on a serial MOVE, so
+	// without one pass here a box that booted after the bump would carry no
+	// timer rows (and report no status) until the hourly floor in adoptLoop —
+	// up to an hour of a schedule silently not running. It also seeds the
+	// converger's etag memory, which is what makes a run signal older than this
+	// process read as history rather than as a fresh request to run.
+	if sd != nil {
+		if err := sd.conv.Pass(ctx); err != nil {
+			log.Printf("agent: schedule converge (start): %v", err)
+		}
+	}
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
@@ -1253,6 +1324,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 			}
 			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 		},
+		// The schedule leg: converge this box's timer rows from the apps'
+		// declarations. Nil when the box has no scheduled work armed, which
+		// fastTick tolerates.
+		scheduleLeg: scheduleLegFor(sd),
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
 	for {
