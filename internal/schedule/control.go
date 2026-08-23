@@ -111,8 +111,12 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 			http.Error(w, "bad name", http.StatusBadRequest)
 			return
 		}
-		if row, err := store.GetTimer(host, name); err == nil && row.Kind != KindOnce {
+		switch row, err := store.GetTimer(host, name); {
+		case err == nil && row.Kind != KindOnce:
 			http.Error(w, "name is a declared schedule — remove it with carlos schedule rm", http.StatusConflict)
+			return
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			http.Error(w, "registry error", http.StatusInternalServerError)
 			return
 		}
 		if err := store.DeleteTimer(host, name); err != nil {

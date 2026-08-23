@@ -110,6 +110,18 @@ func TestControlRefusals(t *testing.T) {
 	}
 }
 
+func TestControlDeleteRefusesDeclaredSchedule(t *testing.T) {
+	reg, mux := controlFixture(t)
+	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "sync", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/s", NextAt: 1})
+	if rec := do(mux, "DELETE", "/schedule/sync", "Bearer tok", ""); rec.Code != http.StatusConflict {
+		t.Fatalf("delete declared schedule = %d, want 409 (%s)", rec.Code, rec.Body)
+	}
+	tm, err := reg.GetTimer("a.bab.oncarlos.com", "sync")
+	if err != nil || tm == nil || tm.Kind != KindSchedule {
+		t.Fatalf("row did not survive the refused delete: %v, err=%v", tm, err)
+	}
+}
+
 func TestControlCapsOncePerHost(t *testing.T) {
 	reg, mux := controlFixture(t)
 	for i := 0; i < MaxOncePerHost; i++ {
