@@ -5,14 +5,22 @@
 // the whole authorization; the agent's domains pass turns it into an alias
 // row, on the box that actually owns the route.
 //
-// The gate is the instance family's, verbatim (instanceGate, apiinstances.go):
-// the SAME two bearer shapes reach it — a member's user token, or an APP
-// token bound to one account and one app at mint time — and every refusal
-// before that proof is the same byte-identical 404. That reuse is deliberate:
-// titogo's router calls this door with its CARLOS_INSTANCE_TOKEN, the very
-// credential it already holds for instances, and a second hand-rolled gate
-// here would be a second place for the ordering (principal, budget,
-// readiness) to drift.
+// Attach and detach go through domainsGate, below — the instance family's
+// principal, binding and readiness checks, but with the instance-verb
+// WORKLOAD budget swapped for a CONVERGENCE-RATE ceiling (domainsCeilingBurst,
+// spec §4a): a Pages hub with wildcard DNS makes no per-repo hostname call at
+// all, so gating attach/detach on the per-minute instance budget would uplift
+// a call that isn't the workload that budget was sized for. The exemption
+// applies to every principal, person and service alike — it was never about
+// who is calling, only about what the door is. A debugging session chasing a
+// 429 here wants domainsCeilingBurst, not cliInstanceBurst.
+//
+// The rest of the gate IS the instance family's, verbatim: the same bearer
+// shapes reach it, and every refusal before the ceiling is the same
+// byte-identical 404. That reuse is deliberate: titogo's router calls this
+// door with its CARLOS_INSTANCE_TOKEN, the very credential it already holds
+// for instances, and a second hand-rolled gate here would be a second place
+// for the ordering (principal, budget, readiness) to drift.
 //
 // Two neutralities this file exists to keep:
 //   - a hostname another account holds answers 409 "hostname unavailable" and
@@ -135,6 +143,49 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 	return "", false
 }
 
+// domainsGate is instanceGate's principal, binding and readiness checks with
+// the instance-verb WORKLOAD budget step replaced by a CONVERGENCE-RATE
+// ceiling (spec §4a, sharpened by Task 5 review C34). Wildcard DNS changes
+// the WORKLOAD question: a Pages hub with wildcard DNS makes NO per-repo
+// hostname call at all — one claim on the hub host with both flags, and
+// every repo's subdomain serves off the catchall — so gating attach and
+// detach on the instance family's per-minute request budget would uplift a
+// call that makes no per-repo call at all. That is the whole of what the
+// exemption establishes: the legitimate workload does not NEED a budget. It
+// does not establish that no budget is safe — every EFFECTIVE attach or
+// detach audits and bumps control/serial, which every box polls at 2s and
+// reacts to with a full pass, so an unlimited exempt door would let one
+// authenticated credential drive fleet-wide convergence at request rate.
+// allowDomains (domainsCeilingBurst, svcprincipal.go) is that ceiling: high
+// enough that no real caller — including the exempt wildcard workload
+// itself — ever notices it, low enough that it still caps how fast one
+// credential can make every box look at the world again.
+//
+// The other thing bounded on this path is the FAILING half of a wildcard
+// enable, bounded separately, inside setDomainCapabilities (wildFailBurst)
+// — a live, sequential DNS round trip on the request path is a hazard
+// whether or not this ceiling would eventually have caught it too.
+func (s *Server) domainsGate(w http.ResponseWriter, r *http.Request) (Principal, *Account, string, bool) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return Principal{}, nil, "", false
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowDomains(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return Principal{}, nil, "", false
+	}
+	// A console with no deployment bucket configured can answer none of
+	// these — instanceGate's own check, kept here since this gate stops
+	// short of calling it.
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — the console is running without one")
+		return Principal{}, nil, "", false
+	}
+	return p, acct, app, true
+}
+
 // handleAPIDomainAttach is the point of the feature: one claim written to the
 // bucket, in the spec's refusal order — gate, body, hostname, deny list,
 // route, write. Idempotent by design (the titogo contract): re-attaching a
@@ -151,10 +202,11 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 // route. route and kind together are refused: an alias target and a
 // first-route mint are two different instructions.
 func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, ok := s.instanceGate(w, r)
+	p, acct, app, ok := s.domainsGate(w, r)
 	if !ok {
 		return
 	}
+	principal := auditActor(p, acct)
 	var in struct {
 		Host    string `json:"host"`
 		Route   string `json:"route"`
@@ -268,12 +320,18 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	// the same "absent means unchanged" contract the CLI's fs.Visit-gated
 	// flags rely on.
 	if in.Wildcard != nil || in.Catchall != nil {
-		if !s.setDomainCapabilities(w, r, ctx, acct, app, principal, host, in.Wildcard, in.Catchall) {
+		if !s.setDomainCapabilities(w, r, ctx, acct, app, p, host, in.Wildcard, in.Catchall) {
 			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
 }
+
+// wildFailMsg is the ONE 429 body both the peek (wildFailTripped) and the
+// consume (allowWildFail) refusals in setDomainCapabilities answer with — a
+// caller must not be able to tell which of the two turned it away, since
+// both mean exactly the same thing to them: stop retrying for a minute.
+const wildFailMsg = "too many wildcard attempts with no _acme-challenge CNAME in place — wait a minute and retry"
 
 // setDomainCapabilities applies an attach body's optional wildcard/catchall
 // flip AFTER the underlying claim attach above has already succeeded and
@@ -284,7 +342,8 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 // capabilities as the baseline and overrides only the field(s) the caller
 // actually named, so a caller flipping catchall alone cannot accidentally
 // clear an already-enabled wildcard, and vice versa.
-func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app, principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
+func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string, p Principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
+	principal := auditActor(p, acct)
 	cur, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if err != nil {
 		log.Printf("console: api domains capabilities %s/%s %s: read after attach: %v", acct.Sqid, app, host, err)
@@ -324,7 +383,29 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 			jsonError(w, http.StatusUnprocessableEntity, "deployment has no delegation zone configured")
 			return false
 		}
+		// PEEKED before the DNS round trip (C33 review): once a principal
+		// has already tripped wildFail, running the lookup again buys the
+		// caller nothing but costs the console another live, sequential
+		// outbound DNS call. A caller who has never failed never trips
+		// this — wildFailTripped only ever reads TRUE from a count that
+		// CONSUMED (below) put there — so this can never turn away a
+		// legitimate, exempt caller.
+		if s.wildFailTripped(p, time.Now()) {
+			jsonError(w, http.StatusTooManyRequests, wildFailMsg)
+			return false
+		}
 		if !s.delegationCNAMEDelegated(ctx, host) {
+			// CONSUMED only here, on an ACTUAL failure (spec §4a). A
+			// succeeding enable is once-per-domain and exempt (domainsGate
+			// carries only the convergence ceiling, not a workload budget);
+			// a failure is what the peek above exists to eventually stop
+			// paying for. Counted AFTER the lookup, so the bound is on
+			// FAILURES rather than on attempts — a caller whose CNAME is
+			// correct never meets it at all.
+			if !s.allowWildFail(p, time.Now()) {
+				jsonError(w, http.StatusTooManyRequests, wildFailMsg)
+				return false
+			}
 			jsonError(w, http.StatusUnprocessableEntity,
 				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
 			return false
@@ -388,10 +469,11 @@ func (s *Server) delegationCNAMEDelegated(ctx context.Context, host string) bool
 // nothing for a box to converge onto, and an audit row per probe would let a
 // prober write to someone else's account log.
 func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
-	principal, acct, app, ok := s.instanceGate(w, r)
+	p, acct, app, ok := s.domainsGate(w, r)
 	if !ok {
 		return
 	}
+	principal := auditActor(p, acct)
 	// Shape-checked before the key builder, not after: a {host} segment
 	// arrives percent-decoded, so "..%2f..%2finstances.json" reaches this
 	// handler as a path with separators in it, and ClaimKey would happily

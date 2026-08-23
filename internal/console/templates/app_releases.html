@@ -60,7 +60,7 @@
 <summary>All versions ({{len .Versions}})</summary>
 <div class="tablewrap">
 <table>
-  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
+  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if and .CanPromote (not .Detail.OneChannelPipeline)}}<th>Promote</th>{{end}}</tr>
   {{range .Versions}}
   <tr>
     <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
@@ -73,7 +73,7 @@
     <td>{{.Kind}}</td>
     <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
     {{end}}
-    {{if $.CanPromote}}<td>
+    {{if and $.CanPromote (not $.Detail.OneChannelPipeline)}}<td>
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="version" value="{{.Version}}">
@@ -96,6 +96,7 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
 {{end}}
 
+{{if not .Detail.OneChannelPipeline}}
 <details class="reveal">
 <summary>Release pipeline — channels, test versions, and the promotion ladder</summary>
 {{template "ladder" .}}
@@ -115,7 +116,7 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .BakedUntil.IsZero}}live now{{else}}in {{until .BakedUntil}}{{end}}{{if .FastTrack}} · delay skipped{{end}}</td>
     {{end}}
-    <td>{{if and $.CanPromote .HasHistory (not .Err)}}
+    <td>{{if and $.CanPromote .HasHistory (not .Err) (or $.Detail.Pipeline $.IsOwner (ne .Name "stable"))}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="channel" value="{{.Name}}">
@@ -188,5 +189,11 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 {{end}}
 {{end}}
 </details>
+{{end}}
+{{if .Detail.OneChannelPipeline}}
+<p class="small">This app has one channel — <code>carlos deploy</code> ships straight to it, with no
+promotion step in between. <a href="{{.Nav}}/apps/{{.Detail.App}}/pipeline">Set up a pipeline</a> to
+add more.</p>
+{{end}}
 {{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
 {{template "bottom" .}}{{end}}

@@ -649,7 +649,7 @@ func TestRunAppsPlaceHitsRightPathAndClears(t *testing.T) {
 // a log.Fatal/os.Exit refusal without killing the test binary. Every case
 // here must exit nonzero without ever reaching the network: carlosTestEnv
 // masks CARLOS_CREDENTIALS/HOME/CARLOS_CONSOLE and cmd.Dir is a scratch dir
-// (CLAUDE.md's rule — a subprocess that inherited a real login has minted
+// (AGENTS.md's rule — a subprocess that inherited a real login has minted
 // real accounts on the flagship before), so a case that DID try to dial out
 // would fail on "not logged in", not silently succeed.
 func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {

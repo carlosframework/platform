@@ -157,6 +157,48 @@ func TestConfirmStablePromoteOffersBakeAndHidesFromMembers(t *testing.T) {
 	}
 }
 
+// TestConfirmPromoteCardIsPipelineAware: the HoldFor sweep (release
+// pipelines v2, Task 12) — the confirm card must never tell a member
+// something the boxes will not do. A pipelined channel's bake comes from
+// ITS OWN window, on a name the legacy rung table has never heard of; the
+// legacy enable_bake checkbox — which only ever flips the production flag a
+// pipelined app's boxes ignore (spec §3) — has nothing to offer here and
+// must not appear; and the passkey note follows the channel's OWN rule
+// rather than the legacy "stable" name.
+func TestConfirmPromoteCardIsPipelineAware(t *testing.T) {
+	fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Bake: "24h", Rules: release.ChannelRules{Passkey: true}})
+
+	// Any member — not just the owner — reaches the card: the pipeline's own
+	// rules govern this channel, not the legacy stable-is-owner-only gate.
+	status, _, body := postForm(t, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}})
+	card := confirmCard(t, status, body, "Promote abc1234 to production?", csrf)
+	if !strings.Contains(card, "waits ~24h on production") {
+		t.Fatalf("card does not carry the pipeline's OWN 24h window:\n%s", card)
+	}
+	if strings.Contains(card, `name="enable_bake"`) {
+		t.Fatalf("a pipelined channel's card offered the legacy enable_bake checkbox, which its boxes ignore:\n%s", card)
+	}
+	if !strings.Contains(card, "really you with your passkey") {
+		t.Fatalf("channel production carries a passkey rule but the card said nothing about it:\n%s", card)
+	}
+
+	// An unruled channel of the same pipeline (edge: no bake, no rules)
+	// carries neither line — nothing to wait for, nothing to confirm.
+	status, _, body = postForm(t, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"edge"}, "version": {"abc1234"}})
+	card = confirmCard(t, status, body, "Promote abc1234 to edge?", csrf)
+	if strings.Contains(card, "safety delay") {
+		t.Fatalf("edge has no bake window in this pipeline, but the card mentions one:\n%s", card)
+	}
+	if strings.Contains(card, "your passkey") {
+		t.Fatalf("edge carries no passkey rule, but the card promised one:\n%s", card)
+	}
+}
+
 // The rollback card names BOTH versions — a rollback card that cannot say
 // where it is going has no business asking anyone to confirm it — and the
 // confirmed post re-points the channel.
@@ -181,7 +223,9 @@ func TestConfirmRollbackCardShowsBothVersions(t *testing.T) {
 	}
 
 	form.Set("confirmed", "1")
-	if status, _, body := postForm(t, c, fx.u("/apps/kass/rollback"), form); status != http.StatusSeeOther {
+	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
+	// — Task 8/9 review), so the confirmed post walks the passkey round trip.
+	if status, _, body := postGated(t, fx, c, fx.u("/apps/kass/rollback"), form); status != http.StatusSeeOther {
 		t.Fatalf("confirmed rollback = %d:\n%s", status, body)
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {

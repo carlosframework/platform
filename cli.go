@@ -299,14 +299,24 @@ func runInstances(args []string) {
 	// cycled by that unit on adoption, whatever BACKING says (and BACKING is
 	// empty for every such route, which is the shape that made issue #110
 	// invisible from this listing).
-	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB\tBACKING\tUNIT")
+	//
+	// ENV is the named config bundle the route is bound to (issue #64). It
+	// decides which secrets this route's process is delivered, and reading
+	// it used to mean sqlite3 against the registry — the one step of
+	// titogo's secrets procedure that still needed box access. It sits
+	// beside CHANNEL because the two are the same kind of fact about a
+	// route and are set by the same verb (`carlos route`). Empty means the
+	// app's default bundle, which is a real answer, so it prints blank
+	// rather than being singled out. Off-box, `carlos routes` answers the
+	// same question through the console.
+	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tENV\tSTATUS\tVERSION\tHIB\tBACKING\tUNIT")
 	for _, t := range routes {
 		hib := ""
 		if t.Hibernate {
 			hib = "yes"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Host, t.App, t.Kind, t.Channel, t.Status, t.Version, hib, t.Backing, t.Unit)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Host, t.App, t.Kind, t.Channel, t.Environment, t.Status, t.Version, hib, t.Backing, t.Unit)
 	}
 	w.Flush()
 }
@@ -2043,20 +2053,21 @@ func runPromote(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		if *hotfix {
-			// A hotfix bypasses the signed ladder's ordering check entirely —
-			// an operator act, recorded as such (spec §3). The console's own
-			// promote door (handleAPIPromote) has no hotfix field at all, so
-			// there is no way to express this through the API even in
-			// principle; refuse before ever dialing out, rather than let the
-			// flag silently do nothing.
-			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
-		}
+		// -hotfix now travels over the wire (release pipelines v2, Task 10):
+		// handleAPIPromote reads it strictly after its own rules decision
+		// (its doc comment), so this is never itself a way past a channel's
+		// declared rules — only past the ladder's ORDER check, exactly as it
+		// is in direct mode below.
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		res, err := sess.promote(context.Background(), acct, app2, version, channel)
+		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix)
 		if err != nil {
+			var prop *apiProposedError
+			if errors.As(err, &prop) {
+				printProposed(stdout, prop)
+				return
+			}
 			log.Fatal(err)
 		}
 		if res.NoOp {
@@ -2133,10 +2144,11 @@ func runChannels(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		chans, err := sess.channels(context.Background(), acct, app2)
+		chansRes, err := sess.channels(context.Background(), acct, app2)
 		if err != nil {
 			log.Fatal(err)
 		}
+		chans := chansRes.Channels
 		// A separate read rather than a new field on the channels response:
 		// the channels endpoint is what the box-facing world already parses,
 		// and a display join belongs on the display side. A tag read that
@@ -2440,6 +2452,11 @@ func runRollback(args []string) {
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
 		if err := sess.rollback(context.Background(), acct, app2, fs.Arg(0)); err != nil {
+			var prop *apiProposedError
+			if errors.As(err, &prop) {
+				printProposed(stdout, prop)
+				return
+			}
 			log.Fatal(err)
 		}
 		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), app2, fs.Arg(0))

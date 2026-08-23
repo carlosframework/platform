@@ -53,6 +53,8 @@ func main() {
 		runRoute(args)
 	case "instances":
 		runInstances(args)
+	case "routes":
+		runRoutes(args)
 	case "domains":
 		runDomains(args)
 	case "ship":
@@ -73,6 +75,8 @@ func main() {
 		runLogs(args)
 	case "channels":
 		runChannels(args)
+	case "pipeline":
+		runPipeline(args)
 	case "releases":
 		// One sub-verb, `retention` — the `carlos version target` judgment
 		// call: flags-only verbs stay flat until a word genuinely names a
@@ -94,6 +98,8 @@ func main() {
 		RunApps(args)
 	case "fleets":
 		RunFleets(args)
+	case "services":
+		RunServices(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -155,6 +161,7 @@ Your apps — ship and run software on a CARLOS deployment
                    credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
+  pipeline        show or shape an app's release channels
   releases        every version shipped, newest first, with labels and tags
   version target  the semver ship counts iterations under: print it, or set
                    it — "carlos version target -app <a> 0.5.0"
@@ -162,6 +169,8 @@ Your apps — ship and run software on a CARLOS deployment
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
                    set-upstreams
+  routes          an app's routes and what each is bound to: upstream,
+                   channel, config environment, status
   domains         a customer's own hostname attached to an app's route:
                    attach | detach | list
   logs            an app's merged log timeline: its own output plus platform
@@ -180,6 +189,10 @@ Your deployment — stand up and administer boxes, routes and accounts
                    detach-box | ls — box tokens print exactly once, at mint
                    or rotate, and a compromised box needs detach-box, not
                    rotate-token
+  services        credentials a SERVER holds, not a person: create | ls |
+                   rotate | revoke, owner-only and closed to service
+                   credentials themselves — secrets print exactly once, and
+                   a compromised one needs revoke, not rotate
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

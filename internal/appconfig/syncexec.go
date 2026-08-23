@@ -9,16 +9,21 @@
 // 2026-08-02-exec-config-delivery-design.md.
 //
 // A third eligibility case (issue #18): a TCP-addr exec route (Backing ==
-// "", Socket == "", Addr != "") whose app has opted in via its default
-// bundle's additive "exec_delivery": "file" manifest field
-// (Manifest.ExecDelivery) gets the identical file, materialized with the
-// same layering guarantees, environments-awareness, reap discipline, and
-// mass-removal/path-traversal guards as a socket-exec route — but is
-// NEVER bounced (see syncExecHost and execAddrCandidate): carlos routes
-// to these processes without spawning or owning them, so the restart half
-// belongs to the app's own supervisor. An un-opted TCP-addr route is
-// skipped exactly as before this case existed — see execAddrCandidate and
-// SyncExec's checkOptedIn closure.
+// "", Socket == "", Addr != "") whose BOUND BUNDLE has opted in via the
+// additive "exec_delivery": "file" manifest field (Manifest.ExecDelivery)
+// gets the identical file, materialized with the same layering guarantees,
+// environments-awareness, reap discipline, and mass-removal/path-traversal
+// guards as a socket-exec route — but is NEVER bounced (see syncExecHost
+// and execAddrCandidate): carlos routes to these processes without
+// spawning or owning them, so the restart half belongs to the app's own
+// supervisor. An un-opted TCP-addr route is skipped exactly as before this
+// case existed — see execAddrCandidate and SyncExec's checkOptedIn closure.
+//
+// "Bound bundle" is issue #195: the flag is read from the route's named
+// environment when that bundle STATES a value, and from the app's default
+// bundle otherwise. Before that it was app-level only, so opting one
+// relay route in wrote a file for every other TCP-addr route of the same
+// app — a fleet-wide switch thrown to deliver one service's credential.
 //
 // Resolution mirrors sync.go's exactly — the group is (Account, App,
 // Environment) and a route's bound environment is an overlay on the app's
@@ -119,20 +124,81 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		v     bool
 		known bool
 	}
-	// optedIn caches the app-level exec_delivery decision so a box with
-	// many TCP-addr routes on one app doesn't cost more than one manifest
-	// read for it (loadDefault's own cache already dedupes the fetch; this
-	// dedupes the value-interpretation, including the two logs below,
-	// which must fire at most once per (acct, app) per pass, not once per
-	// route).
-	optedIn := map[appKey]optedInRes{}
-	checkOptedIn := func(acct, app string) optedInRes {
-		ak := appKey{acct, app}
-		if c, done := optedIn[ak]; done {
+	// optKey keys the opt-in decision on the BUNDLE a route's config
+	// actually resolves through, not on the app alone (issue #195). Two
+	// routes of one app bound to different environments can now differ, so
+	// the cache — and the once-per-pass logs below — must too.
+	type optKey struct{ acct, app, env string }
+	// optedIn caches the exec_delivery decision so a box with many TCP-addr
+	// routes on one bundle doesn't cost more than one manifest read for it
+	// (loadDefault/loadEnvBundle already dedupe the fetches; this dedupes
+	// the value-interpretation, including the logs below, which must fire
+	// at most once per (acct, app, env) per pass, not once per route).
+	optedIn := map[optKey]optedInRes{}
+	// envBundles caches the named-bundle read the same way loadDefault
+	// caches the default's, and for the same reason.
+	type envRes struct {
+		m     *Manifest
+		found bool
+		err   error
+	}
+	envBundles := map[optKey]envRes{}
+	loadEnvBundle := func(acct, app, env string) envRes {
+		k := optKey{acct, app, env}
+		if e, done := envBundles[k]; done {
+			return e
+		}
+		m, found, err := getIfExistsAt(ctx, s, EnvironmentKey(acct, app, env))
+		if err != nil {
+			err = fmt.Errorf("%s/%s (environment %q): config fetch failed: %w", acct, app, env, err)
+		}
+		e := envRes{m: m, found: found, err: err}
+		envBundles[k] = e
+		return e
+	}
+	checkOptedIn := func(acct, app, env string) optedInRes {
+		k := optKey{acct, app, env}
+		if c, done := optedIn[k]; done {
+			return c
+		}
+		var c optedInRes
+		// The route's OWN bundle first, and only when it STATES something:
+		// a named bundle silent on the field inherits the app default,
+		// exactly as a key it does not set inherits the default bundle's
+		// value. Absence is inheritance, never "off" — an operator who has
+		// never mentioned exec_delivery in a bundle has not asked for
+		// delivery to stop.
+		decided := false
+		if env != "" {
+			eb := loadEnvBundle(acct, app, env)
+			switch {
+			case eb.err != nil:
+				// NOT a determination — the same contract the default
+				// bundle's fetch-failure branch below gives: say so loudly,
+				// leave every file alone, retry next pass.
+				fmt.Printf("  %s/%s: exec_delivery unresolved for environment %q (config fetch failed), leaving this bundle's TCP-addr route file(s) as-is: %v\n", acct, app, env, eb.err)
+				c, decided = optedInRes{v: false, known: false}, true
+			case eb.found && eb.m.ExecDelivery == ExecDeliveryFile:
+				c, decided = optedInRes{v: true, known: true}, true
+			case eb.found && eb.m.ExecDelivery != "":
+				// A value THIS binary doesn't understand, in a bundle that
+				// does state one: a statement, so it decides — treated as
+				// not opted in, loudly, once per bundle per pass, never a
+				// hard failure (additive discipline, AGENTS.md).
+				fmt.Printf("  %s/%s: config: exec_delivery %q in environment %q is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, eb.m.ExecDelivery, env)
+				c, decided = optedInRes{v: false, known: true}, true
+			}
+			// found-but-silent, and absent, both fall through to the app
+			// default. A bundle bound but MISSING is a defect the route's
+			// own resolution reports (LoadMerged refuses it) and its file is
+			// left as-is there — the verdict reached here never gets to a
+			// write in that case.
+		}
+		if decided {
+			optedIn[k] = c
 			return c
 		}
 		def := loadDefault(acct, app)
-		var c optedInRes
 		switch {
 		case def.err != nil:
 			// NOT a determination: this app may well be opted in and this
@@ -167,12 +233,12 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		default:
 			// A manifest a NEWER carlos wrote with a value THIS binary
 			// doesn't understand must not brick this box's sync (additive
-			// discipline, CLAUDE.md) — ignore it, loudly, once, and treat
+			// discipline, AGENTS.md) — ignore it, loudly, once, and treat
 			// the app as not opted in rather than refusing the whole pass.
 			fmt.Printf("  %s/%s: config: exec_delivery %q in the default bundle is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, def.m.ExecDelivery)
 			c = optedInRes{v: false, known: true}
 		}
-		optedIn[ak] = c
+		optedIn[k] = c
 		return c
 	}
 	// inScope is the single door both loops below use to decide whether a
@@ -185,7 +251,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if execSyncable(rt) {
 			return true, false
 		}
-		if execAddrCandidate(rt) && checkOptedIn(release.RouteAccount(rt), rt.App).v {
+		if execAddrCandidate(rt) && checkOptedIn(release.RouteAccount(rt), rt.App, rt.Environment).v {
 			return true, true
 		}
 		return false, false
@@ -375,7 +441,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if !execAddrCandidate(rt) {
 			continue
 		}
-		c := checkOptedIn(release.RouteAccount(rt), rt.App)
+		c := checkOptedIn(release.RouteAccount(rt), rt.App, rt.Environment)
 		if c.v || !c.known {
 			continue
 		}

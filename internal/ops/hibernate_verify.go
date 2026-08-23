@@ -30,15 +30,24 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
+// HibernatingRoute is one instance this drill owns: the host names its replica
+// prefix, and DBPath is the live database the replica is supposed to be
+// tracking — carried because "restores clean" and "is current" are two
+// different questions and the second one needs the source.
+type HibernatingRoute struct {
+	Host   string
+	DBPath string
+}
+
 // HibernatingHosts lists the routes whose replication the activator owns —
 // exactly the set FleetDBs filters out, derived with the SAME conditions so
 // the two cannot drift into a gap that belongs to neither pass.
-func HibernatingHosts(reg *registry.Registry) ([]string, error) {
+func HibernatingHosts(reg *registry.Registry) ([]HibernatingRoute, error) {
 	routes, err := reg.List()
 	if err != nil {
 		return nil, err
 	}
-	var hosts []string
+	var hosts []HibernatingRoute
 	for _, r := range routes {
 		// BackingUnit tenants are the box-wide replicator's job (their wake is
 		// systemctl and the activator never replicates them) — FleetDBs adds
@@ -47,10 +56,10 @@ func HibernatingHosts(reg *registry.Registry) ([]string, error) {
 			continue
 		}
 		if r.Hibernate && r.DBPath != "" {
-			hosts = append(hosts, r.Host)
+			hosts = append(hosts, HibernatingRoute{Host: r.Host, DBPath: r.DBPath})
 		}
 	}
-	sort.Strings(hosts)
+	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Host < hosts[j].Host })
 	return hosts, nil
 }
 
@@ -69,16 +78,26 @@ var verifyOne = lease.VerifyReplica
 // set LeaseTTL. Each verification is a full restore: in-region S3→EC2
 // transfer is free, but the GETs and the restore CPU are not, and an
 // unbounded nightly drill over a growing fleet is a bill that grows with it.
-func VerifyHibernating(ctx context.Context, cfg *activator.Config, hosts []string, max int, now time.Time, tmpDir string) map[string]dbverify.Verdict {
+func VerifyHibernating(ctx context.Context, cfg *activator.Config, hosts []HibernatingRoute, max int, now time.Time, tmpDir string) map[string]dbverify.Verdict {
 	out := map[string]dbverify.Verdict{}
-	for i, host := range hosts {
+	for i, rt := range hosts {
 		if max > 0 && i >= max {
 			break
 		}
+		host := rt.Host
 		prefix := activator.HibernatePrefix(cfg.Prefix, host)
-		err := verifyOne(ctx, cfg.Bucket, prefix, cfg.Region, tmpDir)
+		counter, err := verifyOne(ctx, cfg.Bucket, prefix, cfg.Region, tmpDir)
 		switch {
 		case err == nil:
+			// Restores clean — now the second question: is it CURRENT? A
+			// hibernating instance's replica has a live owner (the activator's
+			// embedded replicator, under the lease), and an owner that has
+			// stopped writing leaves a replica that still restores perfectly.
+			if f, detail := hibernateFreshness(rt.DBPath, counter); f == freshnessStale || f == freshnessNoSource {
+				out[host] = dbverify.Verdict{VerifiedAt: now.UTC(), Detail: detail}
+				fmt.Printf("STALE      %s: %s\n", host, detail)
+				continue
+			}
 			out[host] = dbverify.Verdict{OK: true, VerifiedAt: now.UTC()}
 			fmt.Printf("ok         %s\n", host)
 		case errors.Is(err, lease.ErrNoReplica):
@@ -105,26 +124,40 @@ func VerifyHibernating(ctx context.Context, cfg *activator.Config, hosts []strin
 	return out
 }
 
+// hibernateFreshness asks whether this replica is still tracking its source.
+//
+// A route with no recorded DBPath yields "ok": there is nothing to compare
+// against, and mistaking "we do not know where the source lives" for "the
+// source is gone" would raise a false alarm on a healthy instance.
+// HibernatingHosts only yields routes with a DBPath, so this is a guard rather
+// than a path production takes.
+func hibernateFreshness(dbPath string, restoredCounter uint32) (freshness, string) {
+	if dbPath == "" {
+		return freshnessOK, ""
+	}
+	return replicaFreshnessCounter(dbPath, restoredCounter, sourceModTime(dbPath))
+}
+
 // OldestFirst orders hosts by how long ago they were last verified, most
 // stale first, so a capped run works through the fleet instead of drilling
 // the same alphabetical prefix every night. Hosts with no verdict at all sort
 // first — never verified is staler than any timestamp.
-func OldestFirst(hosts []string, prior *dbverify.Record) []string {
+func OldestFirst(hosts []HibernatingRoute, prior *dbverify.Record) []HibernatingRoute {
 	stamp := map[string]time.Time{}
 	if prior != nil {
 		for h, v := range prior.Hosts {
 			stamp[h] = v.VerifiedAt
 		}
 	}
-	ordered := append([]string(nil), hosts...)
+	ordered := append([]HibernatingRoute(nil), hosts...)
 	sort.SliceStable(ordered, func(i, j int) bool {
-		a, aok := stamp[ordered[i]]
-		b, bok := stamp[ordered[j]]
+		a, aok := stamp[ordered[i].Host]
+		b, bok := stamp[ordered[j].Host]
 		if aok != bok {
 			return !aok // never-verified first
 		}
 		if a.Equal(b) {
-			return ordered[i] < ordered[j] // stable, and deterministic in tests
+			return ordered[i].Host < ordered[j].Host // stable, deterministic in tests
 		}
 		return a.Before(b)
 	})

@@ -144,6 +144,41 @@
     padding: 0.6rem 0.9rem; margin: 0 0 1.5rem; max-width: 40rem;
   }
   .tablewrap { overflow-x: auto; }
+  /* The Logs tab (logsview.go): the pane reads as the terminal it mirrors —
+     the same line `carlos logs` prints, monospaced, one line per record, no
+     wrapping. A table wrapped every message across three rows and put the
+     eye back at the left margin for each one, which is precisely what a log
+     reader is scanning past.
+
+     Ground is the shell-command <pre>'s own fill rather than a terminal's
+     black: this page is a light document in light mode, and a black
+     rectangle down the middle of it would read as a foreign object, not as
+     the console's own output. The pane is a scrolled region in BOTH axes —
+     sideways because lines do not wrap, and down because 200 lines must not
+     turn the page itself into the scrollbar. */
+  .term {
+    background: var(--accent-soft); border-radius: 0.5rem;
+    padding: 0.8rem 0 0.8rem 1rem; margin: 0 0 1rem;
+    max-height: 70vh; overflow: auto;
+    font-family: var(--mono); font-size: 0.8rem; line-height: 1.55;
+  }
+  /* white-space:pre belongs to the LINE, not the pane: on the pane it would
+     render the newlines BETWEEN these divs as blank lines. width:max-content
+     with min-width:100% makes each line as wide as its own text, so the
+     pane's horizontal scroll reaches the end of the longest one — and the
+     right-hand gutter is the LINE's padding, not the pane's, because a
+     scrolled-away pane padding leaves the longest line hard against the
+     edge. */
+  .tl { white-space: pre; width: max-content; min-width: 100%; padding-right: 1rem; }
+  /* Time, host and trailing k=v fields are the line's furniture; the message
+     is what the reader came for, so it alone gets full-strength ink. */
+  .tl-t, .tl-h, .tl-f { color: var(--muted); }
+  .tl-s { color: var(--accent); }
+  /* The CLI colours a level rather than printing its name (logs.go's
+     printLogRecords); the pane says it the same way, in the same two tones
+     the rest of this console uses for warn and bad. */
+  .tl-warn .tl-m { color: var(--warn, #a6790f); }
+  .tl-error .tl-m { color: var(--bad); font-weight: 600; }
   table { border-collapse: collapse; width: 100%; margin: 0 0 1rem; font-size: 0.95rem; }
   .tiles { display: flex; flex-wrap: wrap; gap: 1rem; margin: 0 0 1.5rem; }
   .tile { flex: 1 1 10rem; background: var(--accent-soft); border-radius: 0.6rem; padding: 1rem 1.1rem; }

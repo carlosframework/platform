@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 func domainsURL(fx *consoleFixture, acct, app string) string {
@@ -1087,5 +1088,197 @@ func TestDelegationZoneInvalidAtConstruction(t *testing.T) {
 	}
 	if !strings.Contains(out, "no delegation zone") {
 		t.Fatalf("422 body = %s, want it to mention no delegation zone", out)
+	}
+}
+
+// ---- wildcard exemption from the write/instance budgets (Task 5, spec §4a)
+
+// TestWildcardEnableIsNotRateLimited: a Pages hub with wildcard DNS makes no
+// per-repo hostname call at all — one claim on the hub host with both flags,
+// every repo's subdomain serves off the catchall. So the domains doors are
+// EXEMPT from the write/instance WORKLOAD budgets rather than uplifted.
+//
+// attempts is deliberately ABOVE both cliInstanceBurst (the instance workload
+// budget this door must be exempt from) and svcWriteBurst (the write budget
+// it must equally be exempt from) and BELOW domainsCeilingBurst (the
+// convergence-rate ceiling that still applies, see
+// TestDomainsCeilingBoundsConvergenceRate below): a pass here means BOTH
+// workload budgets are genuinely gone, not that the loop merely stayed under
+// one of them. domainsCeilingBurst is kept deliberately clear of
+// svcWriteBurst (see its comment, authcli.go) so that a volume satisfying
+// this inequality can exist at all — when the two constants were equal, no
+// attempts count could sit strictly between them, and a regression that put
+// the write budget back onto this door would have refused at the same
+// threshold this ceiling does, so this test would have kept passing anyway.
+// Derived from all three constants, not a literal, so the claim cannot
+// quietly stop being true if any of them moves — the assertion just below
+// catches that instead of the test silently starting to prove nothing
+// (Task 5 review, round 3; sharpened in the fix wave).
+func TestWildcardEnableIsNotRateLimited(t *testing.T) {
+	const zone = "acme.example"
+	const floor = max(cliInstanceBurst, svcWriteBurst)
+	const attempts = (floor + domainsCeilingBurst) / 2
+	if !(cliInstanceBurst < attempts && svcWriteBurst < attempts && attempts < domainsCeilingBurst) {
+		t.Fatalf("attempts (%d) must sit strictly above cliInstanceBurst (%d) and svcWriteBurst (%d) and strictly below domainsCeilingBurst (%d) — as written, this test would no longer prove the exemption it is named for",
+			attempts, cliInstanceBurst, svcWriteBurst, domainsCeilingBurst)
+	}
+	fx, _ := instanceFixture(t, "code-wc-exempt")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone, nil
+	}
+	for i := 0; i < attempts; i++ {
+		host := fmt.Sprintf("r%d.pages.example", i)
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+		if code == http.StatusTooManyRequests {
+			t.Fatalf("attach %d = 429: %s", i, out)
+		}
+		if code != http.StatusOK {
+			t.Fatalf("attach %d = %d: %s", i, code, out)
+		}
+	}
+}
+
+// TestDomainsCeilingBoundsConvergenceRate is C34's correction: the
+// exemption above establishes that the legitimate wildcard workload does
+// not NEED a budget, not that no budget is safe. Every effective attach
+// audits and bumps control/serial, which every box polls at 2s and reacts
+// to with a full pass, so domainsGate keeps a convergence-rate ceiling
+// (domainsCeilingBurst, keyed on the principal) even though it dropped the
+// write/instance budgets. Plain, non-wildcard attaches are enough to show
+// it — the ceiling applies to the door, not to the wildcard flags.
+func TestDomainsCeilingBoundsConvergenceRate(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-wc-ceiling")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	var saw429 bool
+	for i := 0; i < domainsCeilingBurst+5; i++ {
+		host := fmt.Sprintf("c%d.pages.example", i)
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example"}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusOK {
+			t.Fatalf("attach %d = %d: %s", i, code, out)
+		}
+	}
+	if !saw429 {
+		t.Error("unbounded attaches from one credential; want a 429 after domainsCeilingBurst")
+	}
+}
+
+// TestFailedWildcardEnableIsBounded is the hazard the exemption has to
+// survive: the CNAME check is a live, sequential DNS round trip on the
+// request path, and a caller whose CNAME is not there yet can retry
+// forever. A SUCCEEDING enable is once-per-domain and exempt (the test
+// above); a FAILING one is bounded at wildFailBurst per principal per
+// minute.
+func TestFailedWildcardEnableIsBounded(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-bounded")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("not found") // no _acme-challenge CNAME anywhere
+	}
+	var saw429 bool
+	for i := 0; i < wildFailBurst+5; i++ {
+		code, _, _ := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"retry.pages.example","route":"hub.pages.example","wildcard":true}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("failing attach %d = %d, want 422 (until the bound trips)", i, code)
+		}
+	}
+	if !saw429 {
+		t.Error("unbounded failing wildcard enables; want a 429 after wildFailBurst")
+	}
+}
+
+// TestIdempotentReattachTouchesNeitherBudget: titogo's router re-attaches
+// every hostname with its capability flags on every reload pass. `enabling`
+// is a false->true transition, so a re-send of wildcard:true on an
+// already-wildcard claim skips the DNS lookup entirely — it must skip the
+// failure bound with it, even once the resolver goes dark.
+func TestIdempotentReattachTouchesNeitherBudget(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-idempotent")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Instance)
+	fx.srv.delegationZone = zone
+	const host = "one.pages.example"
+	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone, nil
+	}
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+		`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("first attach = %d: %s", code, out)
+	}
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("resolver is dark") // a re-attach must not care
+	}
+	for i := 0; i < wildFailBurst*2; i++ {
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+		if code != http.StatusOK {
+			t.Fatalf("re-attach %d = %d: %s", i, code, out)
+		}
+	}
+}
+
+// TestLegacyAppTokensHaveSeparateWildFailBudgets is C32's fix, made
+// concrete: titogo's routers each hold their OWN app token (kind='app',
+// Name==""), often bound to different apps in the same account. Before the
+// fix, principalKey collapsed every one of them onto "service:<id>/" —
+// whichever app it was bound to — so one router's mistyped CNAME could 429
+// every other router's wildcard enable in the account. auditActor already
+// keys this exact row on App for the same reason; principalKey must agree.
+func TestLegacyAppTokensHaveSeparateWildFailBudgets(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-legacy-sep")
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "widgets", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	tokTitogo, err := fx.st.NewAppToken(OpsAccountID, "titogo", "paul@keymail.dev", "router-titogo", now)
+	if err != nil {
+		t.Fatalf("NewAppToken(titogo): %v", err)
+	}
+	tokWidgets, err := fx.st.NewAppToken(OpsAccountID, "widgets", "paul@keymail.dev", "router-widgets", now)
+	if err != nil {
+		t.Fatalf("NewAppToken(widgets): %v", err)
+	}
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("not found") // no _acme-challenge CNAME anywhere
+	}
+	// Exhaust titogo's app token's wildFail budget.
+	var saw429 bool
+	for i := 0; i < wildFailBurst+5; i++ {
+		code, _, _ := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), tokTitogo,
+			`{"host":"retry.pages.example","route":"hub.pages.example","wildcard":true}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("titogo failing attach %d = %d, want 422 (until the bound trips)", i, code)
+		}
+	}
+	if !saw429 {
+		t.Fatal("titogo's app token never tripped wildFail — the setup is broken, not the fix")
+	}
+	// widgets' app token — a DIFFERENT app, same account — must be
+	// untouched: a single failure answers 422, never 429.
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "widgets"), tokWidgets,
+		`{"host":"retry2.pages.example","route":"hub.pages.example","wildcard":true}`)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("widgets' app token after titogo's exhausted its budget = %d: %s, want 422 (separate budget)", code, out)
 	}
 }

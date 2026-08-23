@@ -160,7 +160,7 @@ func TestVerifyReplicaCleansUpEvenOnFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { restoreForVerify = prev })
 
-	if err := VerifyReplica(context.Background(), "bucket", "hib/x.example.com", "", dir); err == nil {
+	if _, err := VerifyReplica(context.Background(), "bucket", "hib/x.example.com", "", dir); err == nil {
 		t.Fatal("VerifyReplica accepted a corrupt restore")
 	}
 	left, err := os.ReadDir(dir)
@@ -185,8 +185,39 @@ func TestVerifyReplicaReportsNoReplica(t *testing.T) {
 	}
 	t.Cleanup(func() { restoreForVerify = prev })
 
-	err := VerifyReplica(context.Background(), "bucket", "hib/new.example.com", "", t.TempDir())
+	_, err := VerifyReplica(context.Background(), "bucket", "hib/new.example.com", "", t.TempDir())
 	if !errors.Is(err, ErrNoReplica) {
 		t.Fatalf("VerifyReplica on a never-replicated prefix = %v, want ErrNoReplica", err)
+	}
+}
+
+// VerifyReplica hands back the restored copy's change counter, which is what
+// lets the hibernation drill ask the second question — is this replica still
+// TRACKING its source? — after the throwaway copy has been swept.
+func TestVerifyReplicaReturnsTheRestoredChangeCounter(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(t.TempDir(), "source.db")
+	seedDB(t, src)
+	want, err := ChangeCounter(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prev := restoreForVerify
+	restoreForVerify = func(_ context.Context, out, _, _, _ string) (bool, error) {
+		body, err := os.ReadFile(src)
+		if err != nil {
+			return false, err
+		}
+		return true, os.WriteFile(out, body, 0o600)
+	}
+	t.Cleanup(func() { restoreForVerify = prev })
+
+	got, err := VerifyReplica(context.Background(), "bucket", "hib/x.example.com", "", dir)
+	if err != nil {
+		t.Fatalf("VerifyReplica: %v", err)
+	}
+	if got != want {
+		t.Fatalf("restored change counter = %d, want %d", got, want)
 	}
 }

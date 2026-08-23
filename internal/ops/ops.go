@@ -96,6 +96,7 @@ func runLitestream(args []string) {
 	region := fs.String("region", "", "S3 region for the replica stanza")
 	out := fs.String("out", defaultConfigPath, "config file to write")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary to check the snapshot policy against (pinned release "+litestreamVersion+")")
+	allowShrink := fs.Bool("allow-shrink", false, "permit a config that replicates FEWER databases than the one it replaces")
 	_ = fs.Parse(args)
 
 	if *bucket == "" || *prefix == "" {
@@ -110,12 +111,36 @@ func runLitestream(args []string) {
 	if err != nil {
 		log.Fatalf("litestream: open registry %s: %v", rp, err)
 	}
-	dbs, err := FleetDBs(reg, dir)
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir)
 	if err != nil {
 		log.Fatalf("litestream: %v", err)
 	}
 	if len(dbs) == 0 {
 		log.Fatalf("litestream: no non-empty *.db files under %s — wrong box?", dir)
+	}
+	if len(skipped) > 0 {
+		// Named, never silent: these are files under the data dir that no route
+		// claims. Usually leftovers (a purge backup, a restore scratch); if one
+		// is a database someone still wants, the fix is a route that says so.
+		fmt.Fprintf(os.Stderr, "litestream: %d file(s) under %s are claimed by no route and will NOT be replicated:\n  %s\n",
+			len(skipped), dir, strings.Join(skipped, "\n  "))
+	}
+
+	// Never quietly replicate less than the file being replaced — see
+	// CoverageShortfall. This is what makes a cutover from a hand-maintained
+	// config to a generated one safe to do unattended.
+	if prior, err := os.ReadFile(*out); err == nil {
+		if missing := CoverageShortfall(string(prior), dbs); len(missing) > 0 && !*allowShrink {
+			log.Fatalf(`litestream: REFUSING to write %s — it would stop replicating %d database(s) that %s names today:
+  %s
+Nothing has been changed. Either make the registry describe them (a route with
+-db, or a unit tenant's state directory), or pass -allow-shrink if they really
+should no longer be replicated.`,
+				*out, len(missing), *out, strings.Join(missing, "\n  "))
+		} else if len(missing) > 0 {
+			fmt.Fprintf(os.Stderr, "litestream: -allow-shrink: dropping %d database(s) from replication:\n  %s\n",
+				len(missing), strings.Join(missing, "\n  "))
+		}
 	}
 
 	cfg := LitestreamConfig(dbs, *bucket, *prefix, *region)
@@ -249,7 +274,11 @@ func runHibernateVerify(args []string) {
 
 	now := time.Now()
 	results := VerifyHibernating(ctx, cfg, OldestFirst(hosts, prior), *max, now, tmp)
-	rec := dbverify.Merge(prior, boxLabel(), now, hosts, results)
+	fleet := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		fleet = append(fleet, h.Host)
+	}
+	rec := dbverify.Merge(prior, boxLabel(), now, fleet, results)
 
 	// Publication is best-effort and LOUD when it fails: the drill's value is
 	// that someone can read the result without a session on this box, so a

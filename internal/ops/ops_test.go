@@ -349,8 +349,16 @@ func TestSnapshotPolicySupported(t *testing.T) {
 // at the LARGEST SINGLE database instead of their sum.
 func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
 	tmp := t.TempDir()
+	srcDir := t.TempDir()
 	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
-	dbs := []string{"/data/a.db", "/data/b.db", "/data/c.db"}
+	// Real source databases: the freshness check reads their headers, and a
+	// config naming files that do not exist is itself a finding now.
+	var dbs []string
+	for _, name := range []string{"a.db", "b.db", "c.db"} {
+		p := filepath.Join(srcDir, name)
+		writeCounterDB(t, p, 3)
+		dbs = append(dbs, p)
+	}
 	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig(dbs, "b", "p", "eu-west-1")), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +366,13 @@ func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
 	maxSeen := 0
 	prev := restoreAndCheckFn
 	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
-		// Stand in for a restore: leave a file behind, like the real one does.
-		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), []byte("restored"), 0o600); err != nil {
+		// Stand in for a restore of a CURRENT replica: a byte copy of the
+		// source, so its change counter matches and freshness passes.
+		body, err := os.ReadFile(dbPath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), body, 0o600); err != nil {
 			return err
 		}
 		ents, err := os.ReadDir(tmpDir)
@@ -385,5 +398,359 @@ func TestRestoreVerifyHoldsOneRestoreAtATime(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Fatalf("RestoreVerify left %d file(s) behind", len(left))
+	}
+}
+
+// --- replica freshness ---------------------------------------------------
+//
+// The drill proves a replica RESTORES. It has never proved the replica is
+// CURRENT — and those come apart exactly when it matters. On 2026-08-11 the
+// flagship's litestream died with "permission denied" writing its shadow WAL
+// into a DynamicUser tenant's state dir; had nobody noticed by hand, the daily
+// drill would have gone on passing indefinitely, restoring a replica frozen at
+// the moment of death. A valid backup of last week is not a backup.
+
+func writeCounterDB(t *testing.T, path string, writes int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// DELETE journalling: the header change counter advances per commit
+	// without needing a checkpoint, which keeps the fixture honest about what
+	// it is testing.
+	if _, err := db.Exec("PRAGMA journal_mode=DELETE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < writes; i++ {
+		// A fresh rowid each call, so re-seeding an existing file adds
+		// transactions rather than colliding on the primary key.
+		if _, err := db.Exec("INSERT INTO t (id) VALUES (NULL)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestChangeCounterAdvancesWithWrites(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.db")
+	writeCounterDB(t, a, 1)
+	first, err := ChangeCounter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, a, 5)
+	second, err := ChangeCounter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second <= first {
+		t.Fatalf("change counter did not advance across writes: %d then %d", first, second)
+	}
+
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ChangeCounter(junk); err == nil {
+		t.Fatal("ChangeCounter accepted a file that is not a SQLite database")
+	}
+}
+
+func TestReplicaFreshness(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "local.db")
+	behind := filepath.Join(dir, "behind.db")
+	writeCounterDB(t, behind, 1) // the replica, frozen early
+	writeCounterDB(t, local, 9)  // the source, written since
+
+	long := time.Now().Add(-2 * time.Hour)
+	recent := time.Now()
+
+	// Quiet since well before the drill, replica still behind: the replicator
+	// has had every chance to catch up and has not. That is the alarm.
+	if v, detail := replicaFreshness(local, behind, long); v != freshnessStale {
+		t.Fatalf("a replica behind a long-quiet source = %v (%s), want stale", v, detail)
+	}
+	// Written moments ago: the replica being a transaction or two behind is
+	// ordinary lag, not a fault. Never cry wolf here — a drill that goes red
+	// on healthy churn is a drill people stop reading.
+	if v, _ := replicaFreshness(local, behind, recent); v != freshnessOK {
+		t.Fatalf("a replica behind a just-written source = %v, want ok (still catching up)", v)
+	}
+	// Caught up.
+	if v, _ := replicaFreshness(local, local, long); v != freshnessOK {
+		t.Fatalf("an up-to-date replica = %v, want ok", v)
+	}
+	// The source is gone: a config naming a database that no longer exists is
+	// its own finding — the replica can never advance again.
+	if v, _ := replicaFreshness(filepath.Join(dir, "absent.db"), behind, long); v != freshnessNoSource {
+		t.Fatalf("a missing source = %v, want no-source", v)
+	}
+	// Unreadable header: say nothing rather than invent a verdict.
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := replicaFreshness(junk, behind, long); v != freshnessUnknown {
+		t.Fatalf("an unreadable source = %v, want unknown", v)
+	}
+}
+
+// The whole point, end to end: a replica that restores perfectly but has
+// stopped tracking its source must FAIL the run. Before this, such a replica
+// was reported "ok" every night for as long as the replicator stayed dead.
+func TestRestoreVerifyFailsOnAStaleReplica(t *testing.T) {
+	srcDir, replicaDir := t.TempDir(), t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "litestream.yml")
+
+	live := filepath.Join(srcDir, "live.db")
+	writeCounterDB(t, live, 2)
+	// Snapshot the replica HERE — this stands for the moment the replicator
+	// died — then let the source move on without it.
+	frozen, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, live, 20)
+	// And make the source quiet for longer than the grace window, so this is
+	// unambiguously "replication stopped" rather than "still catching up".
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(live, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(cfgPath, []byte(LitestreamConfig([]string{live}, "b", "p", "eu-west-1")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := restoreAndCheckFn
+	restoreAndCheckFn = func(_, _, dbPath, tmpDir string) error {
+		return os.WriteFile(filepath.Join(tmpDir, filepath.Base(dbPath)), frozen, 0o600)
+	}
+	t.Cleanup(func() { restoreAndCheckFn = prev })
+
+	err = RestoreVerify("litestream", cfgPath, replicaDir)
+	if err == nil {
+		t.Fatal("a replica frozen at the moment its replicator died passed the drill")
+	}
+	if !strings.Contains(err.Error(), "STOPPED TRACKING") {
+		t.Fatalf("error does not name the failure: %v", err)
+	}
+}
+
+// A unit tenant whose app manages its OWN sub-instances keeps a TREE of
+// databases, not one file: kass on the flagship has registry.db plus an
+// instances/ directory that grows as the tenant creates instances. Naming a
+// single -db path cannot express that, which is why the flagship's config is
+// still hand-maintained ("carlos ops litestream takes over once nested layouts
+// are supported") — and why it had already drifted, missing one instance
+// database that the tenant created after the list was written.
+//
+// So: a BackingUnit route whose -db names a DIRECTORY replicates every *.db
+// beneath it. Exec routes are untouched by this — the activator consumes their
+// DBPath verbatim (Restore, Seed, the --db flag), so a directory there would
+// be meaningless.
+func TestFleetDBsWalksAUnitTenantDirectory(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	nested := filepath.Join(state, "instances")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	top := filepath.Join(state, "registry.db")
+	inst1 := filepath.Join(nested, "5vepbveytb8y.db")
+	inst2 := filepath.Join(nested, "eafu5brhjs26.db")
+	for _, p := range []string{top, inst1, inst2} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Litestream's own shadow-WAL directory sits beside each database and is
+	// full of files that are not databases. Replicating a replicator's
+	// bookkeeping would be absurd, and dot-directories are its convention.
+	meta := filepath.Join(state, ".registry.db-litestream", "generations", "abc", "wal")
+	if err := os.MkdirAll(meta, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(meta, "00000000.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Sidecars and empty placeholders are not databases either.
+	for _, p := range []string{top + "-wal", top + "-shm", filepath.Join(state, "empty.db")} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := reg.Upsert(registry.Route{Host: "home.kass.training", Backing: registry.BackingUnit, DBPath: state}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{top, inst1, inst2} {
+		if !slices.Contains(dbs, want) {
+			t.Fatalf("tree database %s missing: %v", want, dbs)
+		}
+	}
+	for _, unwanted := range []string{meta, top + "-wal", top + "-shm", filepath.Join(state, "empty.db")} {
+		if slices.Contains(dbs, unwanted) {
+			t.Fatalf("FleetDBs swept up %s: %v", unwanted, dbs)
+		}
+	}
+	for _, got := range dbs {
+		if strings.Contains(got, "-litestream") {
+			t.Fatalf("FleetDBs descended into a litestream meta directory: %s", got)
+		}
+	}
+}
+
+// The tree rule must not leak to exec routes: their DBPath is consumed
+// verbatim by the activator, so a directory there is a mistake, not a tree.
+func TestFleetDBsDoesNotWalkExecRouteDBPath(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "inner.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "exec.example.com", DBPath: state}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(dbs, filepath.Join(state, "inner.db")) {
+		t.Fatalf("an exec route's directory DBPath was walked: %v", dbs)
+	}
+}
+
+// Cutting a box over from a hand-maintained config to a generated one is the
+// moment a database can silently stop being replicated: the new list is
+// derived from the registry, and anything the registry does not know about
+// simply is not in it. Nobody would notice — replication of a dropped database
+// just stops, and the drill only checks what the config names.
+//
+// So the generator refuses to shrink the set unless told to.
+func TestCoverageShortfall(t *testing.T) {
+	existing := LitestreamConfig([]string{"/data/a.db", "/data/b.db", "/data/registry.db"}, "b", "p", "eu-west-1")
+
+	// A superset is fine — that is the ordinary case (console.db arriving).
+	if missing := CoverageShortfall(existing, []string{"/data/a.db", "/data/b.db", "/data/registry.db", "/data/console/console.db"}); len(missing) != 0 {
+		t.Fatalf("a superset was reported as a shortfall: %v", missing)
+	}
+	// Identical is fine.
+	if missing := CoverageShortfall(existing, []string{"/data/registry.db", "/data/b.db", "/data/a.db"}); len(missing) != 0 {
+		t.Fatalf("an identical set was reported as a shortfall: %v", missing)
+	}
+	// Dropping one is the thing to catch, and the caller must be told WHICH.
+	missing := CoverageShortfall(existing, []string{"/data/a.db", "/data/registry.db"})
+	if len(missing) != 1 || missing[0] != "/data/b.db" {
+		t.Fatalf("CoverageShortfall = %v, want [/data/b.db]", missing)
+	}
+	// No existing config (a fresh box) can never be a shortfall.
+	if missing := CoverageShortfall("", []string{"/data/a.db"}); len(missing) != 0 {
+		t.Fatalf("a fresh box reported a shortfall: %v", missing)
+	}
+}
+
+// Two databases with the same basename must not replicate to the same place.
+//
+// Every SQLite-backed tenant on the fleet names its database registry.db or
+// data.db; the box's own registry is /data/registry.db. Deriving the replica
+// URL from filepath.Base collapses all of them onto one S3 key, and two
+// litestream replicators writing one prefix interleave their WAL into a
+// replica that restores as neither database. Tree discovery makes the
+// collision the normal case rather than a curiosity: every tenant tree has a
+// registry.db in it.
+func TestReplicaURLsAreUniquePerPath(t *testing.T) {
+	cfg := LitestreamConfig([]string{
+		"/data/registry.db",
+		"/var/lib/carlos-app/home.kass.training/registry.db",
+		"/var/lib/carlos-app/other.example.com/registry.db",
+	}, "bucket-x", "fleet", "eu-west-1")
+
+	var urls []string
+	for _, line := range strings.Split(cfg, "\n") {
+		if u, ok := strings.CutPrefix(strings.TrimSpace(line), "- url: "); ok {
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) != 3 {
+		t.Fatalf("expected 3 replica urls, got %d:\n%s", len(urls), cfg)
+	}
+	seen := map[string]bool{}
+	for _, u := range urls {
+		if seen[u] {
+			t.Fatalf("two databases share the replica url %q — their WALs would interleave:\n%s", u, cfg)
+		}
+		seen[u] = true
+	}
+	// And the key should still be legible to whoever is doing the restore.
+	if !strings.Contains(cfg, "home.kass.training") {
+		t.Fatalf("replica keys lost the path that identifies them:\n%s", cfg)
+	}
+}
+
+// The dataDir glob takes every *.db it finds, which means the box-wide
+// replicator will happily stream anything that lands there — including things
+// that are not tenant databases at all. The flagship has a 410M
+// seapointish-purge-backup.db sitting in /data: a leftover from a purge, owned
+// by root, matching the glob exactly. Today it is not replicated only because
+// that box's config is hand-written; the moment the generator takes over it
+// would join the replication set and start costing storage forever.
+//
+// So the glob proposes and the REGISTRY disposes: a file under dataDir is
+// replicated when some route claims it (or it is the box's own registry or
+// console). Anything else is skipped and NAMED — never silently, because a
+// skipped database that someone did want is exactly the failure this whole
+// area keeps producing.
+func TestFleetDBsSkipsUnclaimedFilesAndSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := filepath.Join(dir, "app.example.com.db")
+	stray := filepath.Join(dir, "seapointish-purge-backup.db")
+	for _, p := range []string{claimed, stray} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{Host: "app.example.com", DBPath: claimed}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, claimed) {
+		t.Fatalf("a route's own database was skipped: %v", dbs)
+	}
+	if !slices.Contains(dbs, filepath.Join(dir, "registry.db")) {
+		t.Fatalf("the box registry was skipped: %v", dbs)
+	}
+	if slices.Contains(dbs, stray) {
+		t.Fatalf("an unclaimed file joined the replication set: %v", dbs)
+	}
+	if !slices.Contains(skipped, stray) {
+		t.Fatalf("the unclaimed file was dropped SILENTLY — skipped = %v", skipped)
 	}
 }

@@ -30,24 +30,13 @@ import (
 	"github.com/carlosframework/platform/internal/version"
 )
 
-// apiAccountApp resolves and authorizes one CLI API request. The account
-// segment accepts a sqid or a name, resolved against the caller's OWN
-// memberships — resolution and membership proof are deliberately the same
-// lookup, so an unknown account and someone else's account are the same 404.
-//
-// Resolution is SYMMETRIC (matchAccounts, resolve.go): the segment matches
-// as a sqid or as a name — case-insensitively — with no precedence between
-// the two spaces, exactly as the browser's /a/{seg} resolves it. A sqid
-// match no longer wins outright over a name match, because precedence is how
-// a reference silently changes meaning the day a colliding account appears:
-// the caller who typed a name would start acting on someone else's tenant
-// without the wording of their command changing at all. Two candidates are
-// refused (409) rather than guessed at.
-//
-// `?exact=sqid` is the transport for the CLI's -account-id flag: it matches
-// the segment as a sqid ONLY, so the reference a person reaches for to
-// settle an ambiguity can never itself be ambiguous. It never widens access
-// — a non-member's probe meets the same 404 either way.
+// apiAccountApp resolves and authorizes one CLI API request, for either kind
+// of caller. For a PERSON the account segment accepts a sqid or a name,
+// resolved against the caller's OWN memberships — resolution and membership
+// proof are deliberately the same lookup, so an unknown account and someone
+// else's account are the same 404. For a SERVICE it is the credential's own
+// binding, matched as a sqid only. apiPrincipalAccount holds both rules and
+// the reasoning behind them; apiAccountAppBy adds the app half.
 func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	return s.apiAccountAppBy(w, r, s.store.HasAppIn)
 }
@@ -63,15 +52,25 @@ func (s *Server) apiTrashedApp(w http.ResponseWriter, r *http.Request) (string, 
 	return s.apiAccountAppBy(w, r, s.store.HasTrashedAppIn)
 }
 
-// apiAccountAppBy is the shared body of the two resolvers above: apiAccount
-// resolves the account half, then `has` — the last gate and the only
-// variable — says whether THIS door's subject exists.
+// apiAccountAppBy is the shared body of the two resolvers above: the account
+// half resolves first, then `has` — the last gate and the only variable —
+// says whether THIS door's subject exists.
 func (s *Server) apiAccountAppBy(w http.ResponseWriter, r *http.Request, has func(int64, string) (bool, error)) (string, *Account, string, bool) {
-	addr, acct, ok := s.apiAccount(w, r)
+	p, acct, ok := s.apiPrincipalAccount(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
 	app := r.PathValue("app")
+	// An app-scoped service reaches exactly one app. Checked BEFORE the
+	// existence lookup, so that "not your app" and "no such app" stay the
+	// same 404 rather than differing by which branch produced it — and an
+	// empty binding is never a wildcard, which apiPrincipalAccount has
+	// already refused outright for the one credential shape that can carry
+	// one (see serviceBinding).
+	if p.Kind == PrincipalService && p.App != "" && p.App != app {
+		http.NotFound(w, r)
+		return "", nil, "", false
+	}
 	found, err := has(acct.ID, app)
 	if err != nil {
 		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
@@ -80,24 +79,136 @@ func (s *Server) apiAccountAppBy(w http.ResponseWriter, r *http.Request, has fun
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
-	return addr, acct, app, true
+	return auditActor(p, acct), acct, app, true
 }
 
-// apiAccount is the account half of apiAccountAppBy: bearer → address, then
-// the {account} segment resolved against the caller's OWN memberships.
-// Split out for the one route that has no app to check — create, where the
-// app is what's being made — so its unknown-account and someone-else's-
-// account refusals stay byte-identical with every other route's.
-func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Account, bool) {
-	addr, ok := s.cliUser(w, r)
+// auditActor renders a principal for the audit trail, for the log lines that
+// name a caller, and for the rate-limit key an address used to serve as. A
+// service is deliberately NOT a bare address: a row written by a machine
+// must never read as a row written by the human who minted its token.
+func auditActor(p Principal, acct *Account) string {
+	if p.Kind == PrincipalUser {
+		return p.Address
+	}
+	if p.Name == "" {
+		// A legacy kind='app' row has no name; keep the string the audit
+		// trail has always written for it, so old rows and new rows about
+		// the same credential still read as the same actor.
+		return "app:" + acct.Sqid + "/" + p.App
+	}
+	return "service:" + acct.Sqid + "/" + p.Name
+}
+
+// serviceBinding resolves the account a SERVICE principal is bound to. ok is
+// false for a binding this console cannot honour, and every one of those is
+// the family's 404 at the doors and an empty answer at the one door that
+// enumerates (handleAPIApps) — never a widening.
+//
+// Two of the three refusals guard the same failure mode, which is worth
+// naming because it is the one a collapse of two resolvers into one could
+// introduce: a credential bound to NOTHING must never read as a credential
+// bound to EVERYTHING. An unset account id is one shape of it. The other is
+// a legacy kind='app' row whose app column is empty — for that row the app
+// IS the whole scope, so an empty one is not an account-scoped credential,
+// it is a broken one. apiInstancePrincipal refused exactly this row and so
+// does this. A NAMED service principal, by contrast, may legitimately carry
+// an empty app: account-scoped is a scope its minter chose.
+//
+// The third is an account deleted out from under a live binding, which is a
+// 404 rather than an error for the same reason every other missing account
+// is.
+func (s *Server) serviceBinding(p Principal) (*Account, bool) {
+	if p.AccountID == 0 || (p.Name == "" && p.App == "") {
+		return nil, false
+	}
+	acct, err := s.store.AccountByID(p.AccountID)
+	if err != nil {
+		log.Printf("console: api principal account %d: %v", p.AccountID, err)
+		return nil, false
+	}
+	if acct == nil {
+		return nil, false
+	}
+	return acct, true
+}
+
+// apiPrincipalAccount is the account half of apiAccountAppBy: the principal
+// cliRoute already resolved, and the account the {account} segment names for
+// THAT principal.
+//
+// It is the SHARED BODY, not a convenience for some future constituency.
+// Three callers today: apiAccountAppBy and handleAPICreateApp, which both
+// need the typed principal to check an app binding, and apiAccount, which
+// renders the audit actor for everyone else. Task 5's rate limiters
+// (allowCreate/allowWrite/allowShip, svcprincipal.go's principalKey) are the
+// budget-key constituency this shape was built for — they read the
+// principal back via principalFrom on the request context instead of
+// calling this a fourth time, the same principal cliRoute already resolved,
+// cheaper than resolving the account segment all over again.
+//
+// A SERVICE's scope is a BINDING, not a membership set, so the segment is
+// matched as a sqid ONLY. It holds no memberships, so there is no set within
+// which to resolve a name; resolving globally and then comparing would be a
+// name-collision oracle for a credential that never needed names. The
+// binding is exact or it is a 404. This is apiInstancePrincipal's rule,
+// moved here rather than deleted, because this is now the only place it is
+// written down.
+//
+// Nothing in the service branch consults AccountsFor. That is the whole
+// point of issue #220: the reach is a property of the credential, fixed at
+// mint, and the memberships of the human who minted it are irrelevant —
+// including the ones that human gains next month.
+//
+// A PERSON's path below is unchanged. Resolution is SYMMETRIC
+// (matchAccounts, resolve.go): the segment matches as a sqid or as a name —
+// case-insensitively — with no precedence between the two spaces, exactly as
+// the browser's /a/{seg} resolves it. A sqid match no longer wins outright
+// over a name match, because precedence is how a reference silently changes
+// meaning the day a colliding account appears: the caller who typed a name
+// would start acting on someone else's tenant without the wording of their
+// command changing at all. Two candidates are refused (409) rather than
+// guessed at.
+//
+// `?exact=sqid` is the transport for the CLI's -account-id flag: it matches
+// the segment as a sqid ONLY, so the reference a person reaches for to
+// settle an ambiguity can never itself be ambiguous. It never widens access
+// — a non-member's probe meets the same 404 either way.
+func (s *Server) apiPrincipalAccount(w http.ResponseWriter, r *http.Request) (Principal, *Account, bool) {
+	p, ok := principalFrom(r.Context())
 	if !ok {
-		return "", nil, false
+		// Only reachable from a door that skipped cliRoute, which
+		// TestEveryCLIDoorNamesItsRoles says cannot happen under
+		// /api/cli/. Refuse rather than fall back to a second resolver: a
+		// silent fallback here would be the one path on which the role gate
+		// does not run.
+		http.NotFound(w, r)
+		return Principal{}, nil, false
 	}
 	seg := r.PathValue("account")
+
+	// Dispatched as a closed switch rather than an if/else, so a kind added
+	// later fails shut. An `else` here would send any third kind down the
+	// person path, where it would read as a member with an empty address —
+	// the one shape of bug this package's whole thesis is against.
+	var addr string
+	switch p.Kind {
+	case PrincipalService:
+		acct, ok := s.serviceBinding(p)
+		if !ok || seg != acct.Sqid {
+			http.NotFound(w, r)
+			return Principal{}, nil, false
+		}
+		return p, acct, true
+	case PrincipalUser:
+		addr = p.Address
+	default:
+		http.NotFound(w, r)
+		return Principal{}, nil, false
+	}
 	accts, err := s.store.AccountsFor(addr)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "could not load accounts")
-		return "", nil, false
+		return Principal{}, nil, false
 	}
 	var matches []*Account
 	if r.URL.Query().Get("exact") == "sqid" {
@@ -126,13 +237,71 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 		}
 		jsonError(w, http.StatusConflict,
 			fmt.Sprintf("account %q is ambiguous — pass -account-id with one of: %s", seg, strings.Join(alts, ", ")))
-		return "", nil, false
+		return Principal{}, nil, false
 	}
 	if acct == nil {
 		http.NotFound(w, r)
+		return Principal{}, nil, false
+	}
+	return p, acct, true
+}
+
+// apiAccount is apiPrincipalAccount for the callers that need only the audit
+// actor and the account — every existing one, which is why the three-value
+// signature stays exactly as it was. The first return is WHO TO AUDIT AS
+// (auditActor), which for a service is deliberately not a bare address.
+func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Account, bool) {
+	p, acct, ok := s.apiPrincipalAccount(w, r)
+	if !ok {
 		return "", nil, false
 	}
-	return addr, acct, true
+	return auditActor(p, acct), acct, true
+}
+
+// apiPerson refuses any caller that is not a PERSON, with the byte-identical
+// 401 cliUser has always given — before any account segment is resolved, so
+// the answer stays a constant function of the credential rather than telling
+// a service whether the path it named is its own.
+//
+// It is the INNER of two walls at the doors whose subject is a human act:
+// minting a credential (a credential may never mint a credential) and
+// enabling instances (the manifest is standing policy about what may be
+// brought into existence). Both are registered with the zero Set, so no role
+// reaches either — and THAT registration is the load-bearing wall. The role
+// table is the single source of truth for what a service credential may
+// reach, and a caller refused there never arrives here at all.
+//
+// This second wall is not redundancy. Before service principals, those
+// handlers refused a non-person IMPLICITLY: they resolved through
+// apiAccountApp, which resolved through cliUser, which answers for nobody but
+// a person. Collapsing that resolution into the principal-aware path removed
+// the refusal, and an invariant a handler relies on should not be left
+// depending solely on a line in another file staying right. So the
+// person-only semantics are stated where the handler is, not only where it
+// is registered.
+//
+// TWO DOORS AND NOT TWELVE, deliberately. The six fleets/* doors and the
+// four services/* doors are just as person-only and just as closed, and they
+// do NOT call this: adding a second wall to a door no request can reach is
+// ceremony, and ceremony is what gets pattern-matched into the next handler
+// that should not have it. They rely on the registration plus the end-to-end
+// pin (TestEveryClosedDoorRefusesAServiceCredential). These two get the extra
+// line because their handler semantics are person-only in a way a reader
+// editing them must not miss — one mints a credential, the other rewrites
+// the bounds an app runs inside. Recorded as a choice, not left as an
+// asymmetry to be read as an oversight.
+//
+// It reads the principal cliRoute already resolved, so it costs no second
+// lookup. Pinned directly by TestApiPersonIsTheInnerWall, because the closed
+// registrations mean no request can ever deliver a service principal to it
+// through the mux.
+func (s *Server) apiPerson(w http.ResponseWriter, r *http.Request) bool {
+	p, ok := principalFrom(r.Context())
+	if !ok || p.Kind != PrincipalUser {
+		s.cliNotSignedIn(w)
+		return false
+	}
+	return true
 }
 
 // handleAPICreateApp answers `carlos apps create`: the CLI door onto the
@@ -159,13 +328,30 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 // invalid place must not be a weaker gate than `carlos apps place` run
 // straight after create — this is what keeps the two equal.
 func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
-	addr, acct, ok := s.apiAccount(w, r)
+	p, acct, ok := s.apiPrincipalAccount(w, r)
 	if !ok {
 		return
 	}
-	// Keyed on the ADDRESS, like every write budget here: a token-keyed
-	// counter is one the holder of several tokens resets at will.
-	if !s.cli.create.allow(addr, time.Now()) {
+	// An app-scoped credential's subject is its app. Claiming a NEW one is
+	// ACCOUNT authority it was deliberately not given — name-squatting
+	// inside the account, quota and billing surface, and a row the operator
+	// never authorised. This door has no {app} segment, so apiAccountAppBy's
+	// binding check never runs for it and the guard has to be here.
+	//
+	// The byte-identical 404, not a 403: this is a scope refusal like every
+	// other binding mismatch, not a role refusal. The door is Allow(publish)
+	// and stays that way — it is designed for an ACCOUNT-scoped hub (amadan
+	// Pages), which is exactly the credential it still serves.
+	if p.Kind == PrincipalService && p.App != "" {
+		http.NotFound(w, r)
+		return
+	}
+	addr := auditActor(p, acct)
+	// allowCreate picks the person or the service create budget from the
+	// principal (svcprincipal.go) — a person keyed on the ADDRESS as before
+	// (a token-keyed counter is one the holder of several tokens resets at
+	// will), a service on its NAME, own budget from the operator's.
+	if !s.allowCreate(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests,
 			"app creation limit reached for today — use the console's New app form")
 		return
@@ -240,19 +426,53 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleAPIApps answers `carlos apps`: every account the token's holder
-// belongs to, and the app names each one has claimed. Scoped to the caller's
-// OWN memberships — there is no "list every account" verb here, on the same
+// handleAPIApps answers `carlos apps`: every account the caller can see, and
+// the app names each one has claimed. Scoped to the caller's OWN
+// memberships — there is no "list every account" verb here, on the same
 // principle apiAccountApp enforces one call at a time.
+//
+// This is the ONE door with no {account} segment, and therefore the one door
+// whose ANSWER is scoped rather than whose ACCESS is gated (spec §3a-i). A
+// service principal has no membership set to enumerate: it answers with
+// EXACTLY its own scope — the one account it is bound to, or the single app
+// if it is app-scoped — and never enumerates anything else. Readable by
+// every role, because a credential seeing the thing it is already bound to
+// discloses nothing it does not already hold.
+//
+// The `role` field is the MEMBERSHIP role (owner/member) that AccountsFor's
+// join populates. A service holds no membership, so its account row carries
+// the empty string, which is the right answer and not a gap to fill: v1 adds
+// no field here, because the CLI in the field parses this response and the
+// wire shape stays byte-compatible.
 func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
-	addr, ok := s.cliUser(w, r)
+	p, ok := principalFrom(r.Context())
 	if !ok {
+		http.NotFound(w, r)
 		return
 	}
-	accts, err := s.store.AccountsFor(addr)
-	if err != nil {
-		log.Printf("console: api apps for %s: %v", addr, err)
-		jsonError(w, http.StatusInternalServerError, "could not load accounts")
+	// A closed switch, for apiPrincipalAccount's reason: a kind added later
+	// must not fall through to AccountsFor and enumerate a person's whole
+	// membership set on behalf of something nobody has classified yet.
+	var accts []Account
+	switch p.Kind {
+	case PrincipalService:
+		// A binding this console cannot honour enumerates NOTHING. It is not
+		// an error — the credential's scope is simply empty — and above all
+		// it is not a fall-through to every account, which is the failure
+		// mode serviceBinding exists to refuse.
+		if acct, ok := s.serviceBinding(p); ok {
+			accts = []Account{*acct}
+		}
+	case PrincipalUser:
+		var err error
+		accts, err = s.store.AccountsFor(p.Address)
+		if err != nil {
+			log.Printf("console: api apps for %s: %v", p.Address, err)
+			jsonError(w, http.StatusInternalServerError, "could not load accounts")
+			return
+		}
+	default:
+		http.NotFound(w, r)
 		return
 	}
 	out := make([]map[string]any, 0, len(accts))
@@ -262,6 +482,18 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 			log.Printf("console: api apps in %s: %v", a.Sqid, err)
 			jsonError(w, http.StatusInternalServerError, "could not load apps")
 			return
+		}
+		if p.Kind == PrincipalService && p.App != "" {
+			// App-scoped: exactly its own app, and only if that app is still
+			// claimed. Filtering the real list rather than answering with
+			// the binding keeps a deleted app out of the answer.
+			var mine []string
+			for _, app := range apps {
+				if app == p.App {
+					mine = append(mine, app)
+				}
+			}
+			apps = mine
 		}
 		if apps == nil {
 			apps = []string{}
@@ -279,6 +511,10 @@ func (s *Server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
 // response — mirroring runChannels' per-row ERROR behaviour (cli.go), since
 // one bad pointer must not hide every other channel's answer from the
 // caller.
+//
+// The response also carries two ADDITIVE "pipeline_entry"/"pipeline_channels"
+// keys (release pipelines v2, Task 11) — see the comment at their assignment
+// below.
 func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -312,7 +548,45 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 			"rung":        rung,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"channels": out})
+	resp := map[string]any{"channels": out}
+	// pipeline_entry/pipeline_channels: two ADDITIVE top-level keys (release
+	// pipelines v2, Task 11 — review fix round 1) — old CLIs decode
+	// "channels" and ignore the rest. They are a REDUCED view of the
+	// pipeline — the entry channel and the full order, nothing about
+	// bake/rules — not the full signed release.Pipeline object `carlos
+	// pipeline` GETs (Task 6). Deliberately NOT nested under a "pipeline"
+	// key: the `/pipeline` door already uses that JSON path name for the
+	// full object, and reusing it here for a differently-shaped value (an
+	// object there, these two flat fields here) would be the same key
+	// meaning two incompatible things depending on which door answered it —
+	// a trap for any future consumer, and one that freezes the moment a
+	// released CLI starts decoding it. Two new key NAMES sidestep the
+	// collision entirely. The LOAD is shared with handleAPIPipelineGet
+	// verbatim (release.GetPipeline) so the two doors can never disagree
+	// about what "this app's pipeline" is.
+	//
+	// Both keys are OMITTED — together, never one without the other — for
+	// BOTH a legacy app (no pipeline.json) AND a pipeline read failure.
+	// This channels door is a convenience summary for deploy resolution,
+	// not the authority on why a pipeline is absent: a caller that needs to
+	// tell "definitely no pipeline" apart from "the console could not read
+	// it" has the dedicated `/pipeline` door for that (its null-vs-502
+	// distinction, Task 6). Collapsing the two here costs nothing a caller
+	// of THIS door needs: deployTargets' entry-channel fallback treats an
+	// absent PipelineEntry as "no fallback" either way, which is the
+	// correct conservative behaviour for a read failure as much as for a
+	// genuinely legacy app.
+	if p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app); err != nil {
+		log.Printf("console: api channels %s/%s: pipeline read: %v", acct.Sqid, app, err)
+	} else if p != nil {
+		names := make([]string, len(p.Channels))
+		for i, c := range p.Channels {
+			names[i] = c.Name
+		}
+		resp["pipeline_entry"] = p.Entry()
+		resp["pipeline_channels"] = names
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleAPIPromote answers `carlos promote`: the CLI's write door onto the
@@ -329,22 +603,43 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 // byte-identical: a token holder must not learn their own role, let alone
 // anyone else's, from a door that isn't the one stable actually goes through.
 //
-// The request struct below has no hotfix field, and nowhere in this handler
-// is PromoteOptions.Hotfix ever set — encoding/json ignores an unknown
-// "hotfix" key rather than erroring on it, so there is no way to bypass the
-// ladder from this door at all.
+// Which gate applies is the PIPELINE's answer (release pipelines v2 §5). An
+// app that has none meets the legacy stable refusal above, byte for byte, as
+// it always has. A pipelined app meets the target channel's own declared
+// rules instead: a passkey rule refuses here (there is no passkey at a bearer
+// token), an approvals rule turns the request into a PROPOSAL, and a channel
+// with neither promotes exactly as before.
+//
+// `hotfix` is read strictly AFTER that decision, never before it: -hotfix
+// bypasses ORDER only, never rules (spec §5), and reading the flag first is
+// precisely how a bypass of one quietly becomes a bypass of the other.
 func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
 	}
-	// Keyed on the ADDRESS, not the token: the principal a write budget
-	// belongs to is the PERSON, not the terminal they happen to be typing on
-	// — the same key handleCLINewAccount already uses on this limiter.
-	// Keying by token instead would give someone with several live tokens an
-	// independent budget per token, which is the limit doing less than it
-	// should, not more.
-	if !s.cli.write.allow(addr, time.Now()) {
+	// ok discarded here, and at every other write/create/ship/domains call
+	// site in this package that reads a principal back off the context:
+	// apiAccountApp/apiAccount/apiFleet above already ran, and cliRoute —
+	// the ONLY writer of the context key — stashed the principal on the
+	// context before the handler ever started, so ok is already true by
+	// the time this line runs (Task 5 review, Risk A). apiPrincipalAccount
+	// is a reader, not the writer: it 404s if the key is ever absent,
+	// which cannot happen for a door that went through cliRoute.
+	// If that ordering were ever broken, the zero Principal reads as
+	// PrincipalUser with Address "", which keys the PERSON limiter on the
+	// empty string for every caller alike — turning, say, the create
+	// door's 10-a-day-per-address budget into ONE shared bucket of 10
+	// creates a day for the entire deployment, not a per-caller refusal.
+	p, _ := principalFrom(r.Context())
+	// allowWrite picks the person or the service write budget from the
+	// principal (svcprincipal.go). A person is keyed on the ADDRESS, not the
+	// token — the same key handleCLINewAccount already uses on this
+	// limiter: keying by token instead would give someone with several live
+	// tokens an independent budget per token, which is the limit doing less
+	// than it should, not more. A service is keyed on its NAME, its own
+	// budget separate from the operator who minted it (issue #220).
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -356,6 +651,9 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
+		// Hotfix is spec §5's order bypass, and it is read nowhere above the
+		// rules decision below — see this handler's doc comment.
+		Hotfix bool `json:"hotfix"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -376,21 +674,114 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
-	// The rung's own gate, LAST — after auth, after the account/app 404, after
-	// the key check, and after every refusal that costs nothing to answer.
-	// Same load-bearing order handlePromote's comment explains: a non-member
-	// meets the byte-identical 404 in apiAccountApp before stable is ever
-	// mentioned. Below stable, membership (already proved) is the gate;
-	// PromoteOnLadder enforces the ladder itself.
-	if rung, _ := release.Rung(channel); rung == release.RungStable {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error":       "stable needs a passkey — finish in the console",
-			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
-		})
+	// The pipeline is read ONCE, for the gate below and for the held answer
+	// further down. An unreadable one refuses outright: GetPipeline's error
+	// means "not safely nil", and treating it as "no pipeline" would drop
+	// this door back to the legacy ladder under exactly the app that opted
+	// out of it — the same line PromoteOnLadder itself takes.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: api promote %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
 		return
 	}
+	// The channel's own gate, LAST — after auth, after the account/app 404,
+	// after the key check, and after every refusal that costs nothing to
+	// answer. Same load-bearing order handlePromote's comment explains: a
+	// non-member meets the byte-identical 404 in apiAccountApp before any of
+	// this is mentioned. Below it, membership (already proved) is the gate;
+	// PromoteOnLadder enforces the order itself.
+	//
+	// hotfix is honoured only where the pipeline can judge what it bypasses:
+	// a target INSIDE the app's declared order. Cleared for anything outside
+	// one, and the reason is a hole this door had for exactly one commit: a
+	// pipelined app's `stable` is not in its pipeline, so it carried no
+	// rules, and a hotfixed promote onto it would have skipped the order
+	// check and written the stable pointer FROM A BEARER TOKEN — a target
+	// that has been an unconditional 403 here since this door existed.
+	// Bypassing an order the pipeline never declared is not a bypass, it is
+	// an escape from the pipeline; the sanctioned escape hatch is a
+	// direct-bucket promote with the root key in hand (spec §6).
+	hotfix := req.Hotfix
+	rung, _ := release.Rung(channel)
+	switch {
+	case pipe == nil:
+		if rung == release.RungStable {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":       "stable needs a passkey — finish in the console",
+				"console_url": s.appConsoleURL(acct, app),
+			})
+			return
+		}
+	case pipe.Index(channel) >= 0:
+		switch rules := channelRules(pipe, channel); {
+		case rules.PromoteApprovals >= 1:
+			// Order is checked HERE, before a proposal that could never
+			// execute goes out for signatures — the same refusal, at the
+			// same 409, PromoteOnLadder would give below. This is the first
+			// line in the handler that acts on the hotfix flag, and it is
+			// strictly after the rules decision this switch is making.
+			// pipe is non-nil in this arm by construction, which matters
+			// because VersionStage dereferences the pipeline it is handed.
+			if !hotfix {
+				stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version, pipe)
+				if serr != nil {
+					log.Printf("console: api promote %s/%s: stage: %v", acct.Sqid, app, serr)
+					jsonError(w, http.StatusBadGateway, "could not work out where this build sits in the pipeline")
+					return
+				}
+				if aerr := release.PipelinePromotionAllowed(pipe, stage, channel); aerr != nil {
+					jsonError(w, http.StatusConflict, aerr.Error())
+					return
+				}
+			}
+			// Pin the target channel's head at propose time (spec §4: a
+			// head that moved underneath a proposal invalidates it); ""
+			// when the channel has no pointer yet. An unreadable head
+			// refuses — a pin that cannot be read cannot be recorded.
+			head, herr := s.channelHead(ctx, acct, app, channel)
+			if herr != nil {
+				log.Printf("console: api promote %s/%s: read channel %s: %v", acct.Sqid, app, channel, herr)
+				jsonError(w, http.StatusBadGateway, "could not read channel "+channel)
+				return
+			}
+			s.proposeOverAPI(w, acct, app, kindPromote,
+				promotePayload{Version: version, Channel: channel, Hotfix: hotfix, ObservedHead: head},
+				rules.PromoteApprovals, addr)
+			return
+		case rules.Passkey:
+			// A passkey rule with no approvals alongside it: there is nothing
+			// to propose — one person's presence IS the whole gate — so this
+			// door refuses and names the one that can ask for it. (An
+			// approvals rule above subsumes this: every confirmation counted
+			// toward a quorum is passkey-backed by construction.)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":       channel + " needs a passkey — finish in the console",
+				"console_url": s.appConsoleURL(acct, app),
+			})
+			return
+		}
+	default:
+		// A pipelined app, aimed at a channel its pipeline does not name.
+		// The stable RUNG keeps the byte-identical legacy refusal it has
+		// always had here — an app-defined pipeline is a reason to govern
+		// its own channels, never a way to reach one it left out. Everything
+		// else falls through with hotfix cleared, so
+		// PipelinePromotionAllowed's own refusal (409, naming the app's
+		// channels) answers it. canary/* lands here too and is deliberately
+		// NOT refused: spec §2 keeps it outside every pipeline and always
+		// allowed, and PipelinePromotionAllowed waves it through below.
+		if rung == release.RungStable {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":       "stable needs a passkey — finish in the console",
+				"console_url": s.appConsoleURL(acct, app),
+			})
+			return
+		}
+		hotfix = false
+	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
-		release.PromoteOptions{Actor: addr})
+		release.PromoteOptions{Actor: addr, Hotfix: hotfix})
 	if err != nil {
 		log.Printf("console: api promote %s %s -> %s: %v", app, version, channel, err)
 		// The ladder's own refusal text names the rungs — as useful over the
@@ -407,7 +798,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		// exactly the false failure this field exists to prevent. Nothing is
 		// announced here (no bump): the pointer did not move.
 		writeJSON(w, http.StatusOK, map[string]any{
-			"result": "noop", "held": s.channelHeld(ctx, acct.Sqid, app, channel),
+			"result": "noop", "held": s.channelHeld(ctx, pipe, acct.Sqid, app, channel),
 		})
 		return
 	}
@@ -415,7 +806,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
-		"held": s.channelHeld(ctx, acct.Sqid, app, channel),
+		"held": s.channelHeld(ctx, pipe, acct.Sqid, app, channel),
 	})
 }
 
@@ -426,14 +817,24 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 // and the APP has declared production — a non-production app's boxes adopt a
 // held channel immediately, so a hold claim would be a lie.
 //
-// Only beta can be both on the promote door: canary/* and edge have
+// The window comes from holdWindow, not HoldFor: a pipelined channel carries
+// its own, possibly for a name the legacy table has never heard of. And a
+// PIPELINED app never consults the production flag at all — its bake policy
+// is the pipeline's alone (spec §3), which is exactly what the boxes do
+// (adopt.go's bakeIgnore returns false for a verified pipeline), so consulting
+// the flag here would answer a question the fleet no longer asks.
+//
+// On the legacy path only beta can be both: canary/* and edge have
 // zero-length windows, and stable never reaches it (the rung gate 403s it).
 // An UNREADABLE flag reports held, matching what the boxes will actually do —
 // the adopt path fails TOWARD baking (spec §4), so reporting "not held" there
 // would be the one wrong answer.
-func (s *Server) channelHeld(ctx context.Context, acct, app, channel string) bool {
-	if release.HoldFor(release.DefaultHolds, channel) == 0 {
+func (s *Server) channelHeld(ctx context.Context, p *release.Pipeline, acct, app, channel string) bool {
+	if holdWindow(p, channel) == 0 {
 		return false
+	}
+	if p != nil {
+		return true
 	}
 	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct, app)
 	if err != nil {
@@ -456,18 +857,30 @@ func (s *Server) channelHeld(ctx context.Context, acct, app, channel string) boo
 // SAME byte-identical 403 handleAPIPromote gives stable — before
 // release.Rollback is ever called, and before the channel's current pointer
 // is even read, so the refusal cannot vary with what that pointer contains.
+// That refusal stays UNCONDITIONAL, pipeline or no pipeline: this door only
+// ever adds gates below, never removes the one it already had.
+//
+// A PIPELINED channel's own rules gate it too (release pipelines v2 §2), for
+// the reason above stated the other way round: a rollback is a pointer write,
+// and what it puts in front of every user of the app is a build the channel's
+// rules exist to govern. A channel demanding a passkey refuses here; one
+// demanding approvals proposes, pinned to the version this rollback would
+// land on and flagged hotfix — a rollback is out-of-order by nature, so the
+// order re-check at execution is the one check it must not meet.
 func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
 	}
-	// Keyed on the ADDRESS, not the token: the principal a write budget
-	// belongs to is the PERSON, not the terminal they happen to be typing on
-	// — the same key handleCLINewAccount already uses on this limiter.
-	// Keying by token instead would give someone with several live tokens an
-	// independent budget per token, which is the limit doing less than it
-	// should, not more.
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	// allowWrite picks the person or the service write budget from the
+	// principal (svcprincipal.go). A person is keyed on the ADDRESS, not the
+	// token — the same key handleCLINewAccount already uses on this
+	// limiter: keying by token instead would give someone with several live
+	// tokens an independent budget per token, which is the limit doing less
+	// than it should, not more. A service is keyed on its NAME, its own
+	// budget separate from the operator who minted it (issue #220).
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -490,12 +903,18 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	if rung, _ := release.Rung(channel); rung == release.RungStable {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error":       "stable needs a passkey — finish in the console",
-			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
+			"console_url": s.appConsoleURL(acct, app),
 		})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: api rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
+		return
+	}
 	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
 	if err != nil {
 		jsonError(w, http.StatusNotFound, "could not read channel "+channel)
@@ -506,6 +925,24 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	// The channel's declared rules, applied to the version this would land
+	// on. Read after the pointer because a proposal must PIN that version;
+	// nothing above it varies with what the pointer contains, so the
+	// stable refusal is still answered before the bucket is touched.
+	switch rules := channelRules(pipe, channel); {
+	case rules.PromoteApprovals >= 1:
+		s.proposeOverAPI(w, acct, app, kindPromote,
+			promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true,
+				ObservedHead: cur.Version},
+			rules.PromoteApprovals, addr)
+		return
+	case rules.Passkey:
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":       channel + " needs a passkey — finish in the console",
+			"console_url": s.appConsoleURL(acct, app),
+		})
+		return
+	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: api rollback %s %s: %v", app, channel, err)
 		jsonError(w, http.StatusConflict, err.Error())
@@ -570,7 +1007,8 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -645,7 +1083,8 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -755,7 +1194,8 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -971,14 +1411,28 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Keyed on the TOKEN, not the address: ships are rare and heavy — bytes
-	// on the wire, an object written per artifact — so a token is the
-	// natural principal for an upload, unlike a write budget. Keying by
-	// address instead would make a laptop and a CI runner sharing one
-	// human's identity share one shipping budget between them, which is the
-	// limit doing less than it should, not more.
-	if !s.cli.ship.allow(hashToken(bearer(r)), time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many uploads — wait a while and try again")
+	p, _ := principalFrom(r.Context())
+	// allowShip picks the budget: a person stays keyed on the TOKEN, not the
+	// address — a ship is heavy (bytes on the wire, an object written per
+	// artifact), so a token is the natural principal for an upload, unlike
+	// a write budget. (The other half of that reasoning, "ships are rare",
+	// no longer holds and is no longer load-bearing here: see
+	// cliShipWindow.) Keying by address instead would make a laptop and a
+	// CI runner sharing one human's identity share one shipping budget
+	// between them, which is the limit doing less than it should, not
+	// more. A service gets its own budget, keyed on its NAME
+	// (svcprincipal.go), separate from the operator who minted it.
+	//
+	// The refusal names the wait and stamps Retry-After. "Wait a while",
+	// which is what this said while the window was an hour, is the answer
+	// that wedges the caller who meets this budget most: an agent shipping
+	// in a loop cannot tell a two-second pause from an hour-long lockout,
+	// so it reports that shipping is broken. cliShipWindow's move to a
+	// minute is what makes the number worth printing at all.
+	if ok, wait := s.allowShip(p, r, time.Now()); !ok {
+		retryAfter(w, wait)
+		jsonError(w, http.StatusTooManyRequests, fmt.Sprintf(
+			"too many uploads — try again in %ds", max(int(wait/time.Second), 1)))
 		return
 	}
 	// The rate limiter bounds requests over TIME; it says nothing about how
@@ -992,6 +1446,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	case s.shipSem <- struct{}{}:
 		defer func() { <-s.shipSem }()
 	default:
+		// Seconds, not the budget window: this refusal clears as soon as an
+		// upload in flight finishes, which is a different and much shorter
+		// wait than the rate limiter's. Stamped for the same reason —
+		// "shortly" is not a number a script can sleep on.
+		retryAfter(w, 2*time.Second)
 		jsonError(w, http.StatusTooManyRequests, "another ship is in progress — try again shortly")
 		return
 	}

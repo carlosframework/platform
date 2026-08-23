@@ -683,7 +683,7 @@ func TestEconomicsPagePooledMarginIsDash(t *testing.T) {
 // (customer hardware, zero cost to the platform — PriceAccount's cost
 // formula has no fleet term at all), and a number that looks like a
 // modelling error gets an explanation somewhere on the page (dashboard-truth
-// rule, CLAUDE.md). The title= tooltip on the Margin header is invisible on
+// rule, AGENTS.md). The title= tooltip on the Margin header is invisible on
 // touch/keyboard, so both notes ALSO need a visible one-line legend under
 // each table — this asserts the tooltip AND the legend paragraph, on both
 // pages, not just "the text appears somewhere" (which the tooltip alone

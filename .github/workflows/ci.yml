@@ -53,6 +53,15 @@ jobs:
           - {goos: darwin, goarch: arm64}
           - {goos: darwin, goarch: amd64}
           - {goos: linux, goarch: arm64}
+          # Windows is a CLIENT target: `carlos deploy` from a Windows
+          # workstation against a Linux fleet. The box-side packages still
+          # have to COMPILE there because the CLI is the same binary as the
+          # agent, so unix-only syscalls live behind per-OS files
+          # (internal/edge/purge_listen_*.go, internal/host/{statfs,flock}_*.go).
+          # This job is what stops the next syscall.Foo from silently
+          # un-shipping the Windows build.
+          - {goos: windows, goarch: amd64}
+          - {goos: windows, goarch: arm64}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

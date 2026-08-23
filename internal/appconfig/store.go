@@ -226,28 +226,36 @@ func Unset(ctx context.Context, s release.Store, acct, app string, keys []string
 	return apply(ctx, s, acct, app, DefaultBundle, nil, keys)
 }
 
-// SetExecDelivery writes (`file`) or clears (`""`) the default bundle's
+// SetExecDelivery writes (`file`) or clears (`""`) the DEFAULT bundle's
 // exec_delivery field — issue #18's TCP-addr exec route opt-in (see
-// Manifest.ExecDelivery) — via the same CAS read-modify-write path
-// SetEnv/SetSecret/Unset use. value must be ValidExecDelivery; anything
-// else is refused here, before it ever reaches the bucket, mirroring
-// applyAt's var-name/var-value validation.
-//
-// APP-LEVEL ONLY, structurally: unlike apply's applyAt generalization,
-// there is no environment-scoped variant of this function — it always
-// writes Key(acct, app), never EnvironmentKey(acct, app, name). A named
-// environment's manifest is never a valid place for this field (Manifest.
-// ExecDelivery's doc comment has the "config-that-lies" rationale); the
-// CLI's -environment flag is refused before it can reach here at all
-// (appconfig_cli.go's runEnvExecDelivery).
-//
-// Turning the field off (value == "") against an app with no default
-// bundle at all is refused, not silently turned into a create — the same
-// "unset-only against a nonexistent object" refusal applyAt documents, for
-// the same reason: minting an empty bundle just to hold an absent flag
-// would satisfy `carlos route -environment`'s existence rail and Sync's
-// "configured, then fully unset" state for nothing the operator asked for.
+// Manifest.ExecDelivery). The app-level door, unchanged in behaviour and
+// signature; SetExecDeliveryAt is the general one.
 func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value string) error {
+	return SetExecDeliveryAt(ctx, s, acct, app, "", value)
+}
+
+// SetExecDeliveryAt writes or clears exec_delivery in ONE bundle: the
+// default bundle (envName == "") or a named environment's, via the same
+// CAS read-modify-write path SetEnv/SetSecret/Unset use. value must be
+// ValidExecDelivery; anything else is refused here, before it ever reaches
+// the bucket, mirroring applyAt's var-name/var-value validation.
+//
+// Environment scope is issue #195 (ruled 2026-08-16). The app-level flag
+// answered "does this APP get files", so opting one relay route in wrote a
+// file for every router route of the same app too — a fleet-wide switch
+// thrown to deliver one service's credential. The flag now lives wherever
+// the route's config comes from, and clearing it in a named bundle means
+// INHERIT the app default, never "off": a bundle that says nothing has not
+// asked for delivery to stop. Route scope is still refused — see
+// Manifest.ExecDelivery.
+//
+// Turning the field off against a bundle that does not exist is refused,
+// not silently turned into a create — the same "unset-only against a
+// nonexistent object" refusal applyAt documents, for the same reason:
+// minting an empty bundle just to hold an absent flag would satisfy
+// `carlos route -environment`'s existence rail and Sync's "configured,
+// then fully unset" state for nothing the operator asked for.
+func SetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, envName, value string) error {
 	if !release.ValidAccount(acct) {
 		return fmt.Errorf("config: invalid account %q", acct)
 	}
@@ -255,15 +263,21 @@ func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value stri
 		return fmt.Errorf("config: invalid app %q", app)
 	}
 	if !ValidExecDelivery(value) {
-		return fmt.Errorf("config: invalid exec_delivery %q — want %q or \"\" (off)", value, ExecDeliveryFile)
+		return fmt.Errorf("config: invalid exec_delivery %q — want %q or \"\" (off/inherit)", value, ExecDeliveryFile)
 	}
-	key := Key(acct, app)
+	key, label := Key(acct, app), "default"
+	if envName != "" {
+		if !ValidEnvironmentName(envName) {
+			return fmt.Errorf("config: invalid environment name %q", envName)
+		}
+		key, label = EnvironmentKey(acct, app, envName), envName
+	}
 	m, etag, found, err := getForWriteAt(ctx, s, key, app)
 	if err != nil {
 		return err
 	}
 	if !found && value == "" {
-		return fmt.Errorf("config: %s has no default bundle — nothing to turn off", app)
+		return fmt.Errorf("config: %s has no %s bundle — nothing to turn off", app, label)
 	}
 	m.ExecDelivery = value
 	m.Schema, m.App = 1, app
@@ -277,7 +291,10 @@ func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value stri
 	// The opt-in flag changes what SyncExec delivers for this app's routes,
 	// so it is a config change like any other and earns the same fast
 	// convergence — see apply's comment for why the touch cannot fail this
-	// call.
+	// call. The generation object is per-APP, not per-bundle
+	// (generation.go), so an environment-scoped write signals through the
+	// same key an app-level one does — which is why the fast loop needs no
+	// new bundle awareness for this half.
 	touchLogged(ctx, s, acct, app)
 	return nil
 }

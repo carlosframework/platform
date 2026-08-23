@@ -22,6 +22,40 @@ One static binary plays every role, selected by subcommand: `carlos edge`,
 process per host), `carlos ship`/`promote`/`rollback`, `carlos vet`. Run
 `carlos` with no arguments for the full command list.
 
+### Platforms
+
+Linux and macOS run every role — box and workstation alike — and install
+from apt (`sudo apt install carlos`) or Homebrew
+(`brew install carlosframework/tap/carlos`).
+
+**Windows is a client-only target.** A Windows workstation can `carlos
+login`, `carlos ship`, `carlos deploy`, `carlos logs` — everything that
+talks to a console or a bucket over the network — against a Linux fleet.
+It cannot BE a box: `carlos agent` and the root-side passes need unix
+sockets, `flock` and systemd, and the packages that provide them compile
+on Windows (the CLI is the same binary) but refuse at their per-OS
+boundary rather than pretending. See `internal/edge/purge_listen_windows.go`
+and `internal/host/{statfs,flock}_windows.go` for what that refusal means
+in each case.
+
+Two consequences worth knowing before you install it:
+
+- **`carlos update` does not self-replace on Windows.** It still checks the
+  release feed and tells you when you are behind, then hands you the URL of
+  the zip to unpack over your existing binary. Windows cannot rename a new
+  binary over a running `.exe`, and a self-replace nobody here can test is
+  worse than an honest manual step.
+- **Your credentials file is not permission-protected on Windows.** On Linux
+  and macOS `~/.carlos/credentials` is written `0600`; the equivalent mode
+  on `%USERPROFILE%\.carlos\credentials` means nothing, so any other user
+  of that machine can read your session. Do not `carlos login` on a shared
+  Windows machine.
+
+Install by downloading `carlos-windows-amd64.zip` (or `-arm64`) from
+[carlosframework/releases](https://github.com/carlosframework/releases/releases),
+unpacking `carlos.exe` somewhere on your `PATH`, and verifying its checksum
+against the release's signed `SHA256SUMS.txt`.
+
 ## Accounts
 
 An **account** is the tenancy primitive: a project or team that owns apps and

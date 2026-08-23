@@ -29,6 +29,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 const (
@@ -99,26 +101,65 @@ type CLIToken struct {
 	Address    string
 	Label      string
 	RemoteAddr string
-	Kind       string // "" = a person's token, "app" = app-held (see NewAppToken)
-	AccountID  int64  // app tokens only: the account it is bound to
-	App        string // app tokens only: the app it is bound to
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	LastUsed   time.Time
+	Kind       string // "" = a person's token, "app" = app-held (see NewAppToken), "service" = a service principal
+	AccountID  int64  // app/service tokens only: the account it is bound to
+	App        string // app/service tokens only: the app it is bound to ("" = account-scoped)
+	// Role is a svcrole catalogue name, service principals only. Plain
+	// string, not svcrole.Role: this crosses into an html/template, which
+	// cannot call svcrole.Parse.
+	Role      string
+	Name      string // service principals only: the stable handle rotate/revoke address by
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	LastUsed  time.Time
+	RevokedAt time.Time // zero unless the credential has been revoked
+	// RotatedAt is when this credential's CURRENT secret began: stamped at
+	// mint and again at every RotateServicePrincipal, left alone by
+	// everything else. CreatedAt is when the credential was granted and
+	// never changes; RotatedAt is how a rotation policy answers "how old is
+	// the secret in use right now" without that question destroying the
+	// answer to "how long has this credential existed". Zero for every row
+	// minted before this column existed, including every legacy kind='app'
+	// row NewAppToken mints — those never rotate through this path.
+	RotatedAt time.Time
 }
 
 // NeverExpires reports whether this credential has no expiry — true only
-// for app tokens, whose expires_at is 0 by design (spec §8). The page asks
-// this rather than testing ExpiresAt against the epoch itself, so the "0
-// means never" convention lives in exactly one place.
+// for app and service tokens, whose expires_at is 0 by design (spec §8). The
+// page asks this rather than testing ExpiresAt against the epoch itself, so
+// the "0 means never" convention lives in exactly one place.
 func (t CLIToken) NeverExpires() bool {
-	return t.Kind == cliKindApp && (t.ExpiresAt.IsZero() || t.ExpiresAt.Unix() == 0)
+	return (t.IsApp() || t.IsService()) && (t.ExpiresAt.IsZero() || t.ExpiresAt.Unix() == 0)
 }
 
 // IsApp reports whether this row is an app-held token, for the page's
 // label. A template cannot see cliKindApp, so it asks here instead of
 // comparing against a string literal of its own.
 func (t CLIToken) IsApp() bool { return t.Kind == cliKindApp }
+
+// IsService reports whether this row is a service principal, for the same
+// reason IsApp exists: a template cannot see cliKindService.
+func (t CLIToken) IsService() bool { return t.Kind == cliKindService }
+
+// Handle is how this credential is ADDRESSED by the account pane's rotate
+// and revoke forms and by `carlos services revoke`: the NAME its owner chose
+// when it has one, and its listing id otherwise.
+//
+// A legacy kind='app' row has no name — every one of them carries the empty
+// string — so the id is the only handle it will ever have, and an owner who
+// could see such a row without being able to address it could not kill it.
+// The two grammars are disjoint by length (a name is at most 32 characters,
+// a listing id is exactly 64 hex), which is what lets serviceHandleOf read
+// either from one field without a second one saying which it is.
+//
+// It lives here rather than in the template so the addressing rule is
+// written down once, next to IsApp and IsService and for the same reason.
+func (t CLIToken) Handle() string {
+	if t.Name != "" {
+		return t.Name
+	}
+	return t.ID
+}
 
 // migrateCLIAuth creates the CLI-identity tables. Additive and idempotent,
 // called from Store.migrate.
@@ -163,25 +204,55 @@ func (s *Store) migrateCLIAuth() error {
 	// swallowed so the list stays idempotent across reopens, the same pattern
 	// the registry migrate uses. Every one defaults to the USER-token value,
 	// so every row written before this change reads back as exactly what it
-	// was: kind '', bound to no account and no app.
+	// was: kind '', bound to no account and no app, no role, no name, not
+	// revoked.
 	for _, stmt := range []string{
 		`ALTER TABLE cli_tokens ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cli_tokens ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cli_tokens ADD COLUMN app TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_tokens ADD COLUMN name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_tokens ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cli_tokens ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 	}
+	// This index needs `name`, which the ALTER loop above just added (or
+	// already had, on a reopened database). It cannot live in the
+	// CREATE INDEX IF NOT EXISTS block above: that block runs before the
+	// ALTER loop, so on a fresh database it would fail with "no such column:
+	// name" and take Open down with it.
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS cli_tokens_account_name ON cli_tokens (account_id, name);`); err != nil {
+		return err
+	}
+	// Name uniqueness among live service principals is enforced by
+	// NewServicePrincipal's own COUNT-then-INSERT inside a transaction, which
+	// is race-free only because SetMaxOpenConns(1) (store.go) gives that
+	// transaction the sole connection — a fact this file cannot see. This
+	// UNIQUE partial index makes the invariant structural rather than
+	// resting on a pool setting two files away: it is scoped to
+	// kind='service' AND revoked_at=0 so it composes with the soft revoke —
+	// a revoked `hub` does not block a fresh `hub` of the same name. The
+	// transaction stays too, belt and braces, and is what turns a would-be
+	// constraint violation into the friendly ErrServiceNameTaken.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS cli_tokens_service_name
+ON cli_tokens (account_id, name)
+WHERE kind = 'service' AND revoked_at = 0;`); err != nil {
+		return err
+	}
 	return nil
 }
 
-// The two token kinds cli_tokens holds. The user kind is the empty string on
-// purpose: it is what every row written before the app kind existed already
-// says, so the default IS the safe answer.
+// The three token kinds cli_tokens holds. The user kind is the empty string
+// on purpose: it is what every row written before the app kind existed
+// already says, so the default IS the safe answer. cliKindService is the
+// principal that is not an address (see svcprincipal.go).
 const (
-	cliKindUser = ""
-	cliKindApp  = "app"
+	cliKindUser    = ""
+	cliKindApp     = "app"
+	cliKindService = "service"
 )
 
 // newUserCode mints the typed code, grouped XXXX-XXXX so it can be read out
@@ -438,40 +509,6 @@ VALUES (?, ?, ?, '', ?, 0, ?, ?, ?)`,
 	return raw, nil
 }
 
-// CLIAppToken resolves a bearer token to the account and app it is bound to;
-// ok is false for unknown, revoked and expired tokens — and for every USER
-// token, which is the containment property read from this side: the app gate
-// must not accept a person's credential just because it is valid.
-func (s *Store) CLIAppToken(rawToken string, now time.Time) (int64, string, bool) {
-	if rawToken == "" {
-		return 0, "", false
-	}
-	hash := hashToken(rawToken)
-	var storedHash, kind, app string
-	var accountID, expires int64
-	err := s.db.QueryRow(`SELECT token_hash, kind, account_id, app, expires_at
-FROM cli_tokens WHERE token_hash = ?`, hash).
-		Scan(&storedHash, &kind, &accountID, &app, &expires)
-	if err != nil {
-		return 0, "", false
-	}
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
-		return 0, "", false
-	}
-	if kind != cliKindApp {
-		return 0, "", false
-	}
-	// 0 is "never" (see NewAppToken); any other value is still honoured, so a
-	// bounded app token remains expressible without a second code path.
-	if !(expires == 0 || now.Unix() <= expires) {
-		return 0, "", false
-	}
-	// Best-effort: "last used" is for the owner's benefit on the tokens page,
-	// and a failed write must not fail the request it is annotating.
-	s.db.Exec(`UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
-	return accountID, app, true
-}
-
 // CLITokenAddress resolves a bearer token to the address that approved it; ok
 // is false for unknown, revoked and expired tokens. This is the whole
 // authorization decision for every CLI-facing endpoint.
@@ -481,18 +518,25 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 	}
 	hash := hashToken(rawToken)
 	var storedHash, addr, kind string
-	var expires int64
-	err := s.db.QueryRow(`SELECT token_hash, address, kind, expires_at FROM cli_tokens WHERE token_hash = ?`,
-		hash).Scan(&storedHash, &addr, &kind, &expires)
+	var expires, revoked int64
+	err := s.db.QueryRow(`SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ?`,
+		hash).Scan(&storedHash, &addr, &kind, &expires, &revoked)
 	if err != nil {
 		return "", false
 	}
 	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
 		return "", false
 	}
-	// An app token presented to a user door must look exactly like a token
-	// that does not exist.
+	// An app or service token presented to a user door must look exactly
+	// like a token that does not exist.
 	if kind != cliKindUser {
+		return "", false
+	}
+	// A revoked credential must look exactly like a token that does not
+	// exist — a service principal killed through RevokeServicePrincipal
+	// leaves a row behind (soft revoke, see ServicePrincipals), and this door
+	// must not answer for it just because it once could.
+	if revoked != 0 {
 		return "", false
 	}
 	if now.Unix() > expires {
@@ -504,23 +548,21 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 	return addr, true
 }
 
-// CLITokens lists one address's live CLI credentials, newest first — the
-// listing the tokens page renders so an owner can see, and kill, every
-// terminal that speaks as them.
-func (s *Store) CLITokens(address string) ([]CLIToken, error) {
-	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-created_at, expires_at, last_used
-FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address)
-	if err != nil {
-		return nil, err
-	}
+// scanCLITokenRows drains a `cli_tokens` listing query into CLIToken values.
+// CLITokens (by address) and ServicePrincipals (by account) select the same
+// fourteen columns in the same order and need the same legacy-row
+// normalization — a kind='app' row's `role` column is empty in the database but
+// IS the instance role (spec §5). This is the one place that normalization
+// happens, so neither caller, nor any reader downstream of them, has to
+// re-derive it.
+func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 	defer rows.Close()
 	var out []CLIToken
 	for rows.Next() {
 		var t CLIToken
-		var created, expires, used int64
+		var created, expires, used, revoked, rotated int64
 		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &t.Kind, &t.AccountID, &t.App,
-			&created, &expires, &used); err != nil {
+			&t.Role, &t.Name, &created, &expires, &used, &revoked, &rotated); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0).UTC()
@@ -528,9 +570,35 @@ FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address
 		if used != 0 {
 			t.LastUsed = time.Unix(used, 0).UTC()
 		}
+		if revoked != 0 {
+			t.RevokedAt = time.Unix(revoked, 0).UTC()
+		}
+		if rotated != 0 {
+			t.RotatedAt = time.Unix(rotated, 0).UTC()
+		}
+		if t.Kind == cliKindApp {
+			t.Role = string(svcrole.Instance)
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// CLITokens lists one address's live CLI credentials, newest first — the
+// listing the tokens page renders so an owner can see, and kill, every
+// terminal that speaks as them. revoked_at = 0: a soft-revoked service
+// principal minted under this address (see RevokeServicePrincipal) must not
+// render here as an unbadged, still-live, still-revocable row — the comment
+// above already promised "live", and until this filter the query did not
+// keep that promise.
+func (s *Store) CLITokens(address string) ([]CLIToken, error) {
+	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at
+FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, token_hash`, address)
+	if err != nil {
+		return nil, err
+	}
+	return scanCLITokenRows(rows)
 }
 
 // RevokeCLIToken kills one token by its listing id, scoped to its owner: an

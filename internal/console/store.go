@@ -254,7 +254,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
-	return s.migrateStepUp()
+	if err := s.migrateStepUp(); err != nil {
+		return err
+	}
+	// Pending-change quorum's own tables (pending.go), for the same reason.
+	return s.migratePendingChanges()
 }
 
 // migrateAppsKey moves the apps table from PRIMARY KEY(app) — a GLOBAL name
@@ -1371,26 +1375,58 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 	if atSrc == 0 {
 		return fmt.Errorf("console: account %d does not claim %q", from, app)
 	}
-	// App-kind CLI tokens are bound (account, name), so they must follow the
-	// app or the running deployment's credential 404s while retaining
-	// authority over the name in the SOURCE account. Tokens already at the
-	// destination under this name are a purged predecessor's leftovers —
-	// re-homing onto them would hand this app a credential nobody minted for
-	// it, so that refuses, exactly as RenameAppIn refuses.
+	// App-scoped CLI tokens — legacy kind='app' AND kind='service' — are
+	// bound (account, name), so they must follow the app or the running
+	// deployment's credential 404s while retaining authority over the name
+	// in the SOURCE account. Tokens already at the destination under this
+	// name are a purged predecessor's leftovers — re-homing onto them would
+	// hand this app a credential nobody minted for it, so that refuses,
+	// exactly as RenameAppIn refuses. Both kinds must be counted here: a
+	// service principal the guard cannot see is an orphaned credential a
+	// LATER app of the same name inherits unminted (see
+	// TestRenameAppMovesServicePrincipalToo for the RenameAppIn twin of this
+	// hazard).
 	var staleTokens int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND app = ?`,
-		cliKindApp, to, app).Scan(&staleTokens); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		cliKindApp, cliKindService, to, app).Scan(&staleTokens); err != nil {
 		return err
 	}
 	if staleTokens > 0 {
 		return fmt.Errorf("console: the destination account still has app credentials for %q from a previous app — revoke them first", app)
 	}
+	// A second, narrower collision the guard above cannot see:
+	// cli_tokens_service_name only requires a live kind='service' row's NAME
+	// to be unique ACCOUNT-WIDE — it does not care whether the row is bound
+	// to this app or to none at all (NewServicePrincipal's own uniqueness
+	// check is the same shape). So a service principal travelling with `app`
+	// can collide with an ACCOUNT-SCOPED credential already sitting at the
+	// destination under the same name, and the guard above cannot catch that
+	// — it only counts rows still bound to `app` there, and the colliding
+	// row is not one of them. Left uncaught, the UPDATE below would trip the
+	// unique index inside this transaction — safe (it rolls back) but with
+	// SQLite's raw constraint-violation text rather than a sentence in this
+	// guard's own voice — and a generic name like "hub" or "ci" makes it
+	// reachable in practice.
+	var collidingName string
+	err = tx.QueryRow(`SELECT dst.name FROM cli_tokens dst
+WHERE dst.kind = ? AND dst.account_id = ? AND dst.revoked_at = 0
+AND dst.name IN (
+	SELECT src.name FROM cli_tokens src
+	WHERE src.kind = ? AND src.account_id = ? AND src.app = ? AND src.revoked_at = 0
+)
+LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil {
+		return fmt.Errorf("console: the destination account already holds a live service credential named %q — rename or revoke it first", collidingName)
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind = ? AND account_id = ? AND app = ?`,
-		to, cliKindApp, from, app); err != nil {
+	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		to, cliKindApp, cliKindService, from, app); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1408,16 +1444,17 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 //     keyed by bare name across ALL accounts, so rewriting them could hand
 //     one account's grant to another, and renaming ONTO one would let the new
 //     name inherit a grant nobody issued it. Claim-proof stays claim-proof.
-//   - The new name must carry no app-kind CLI tokens. A purged app's tokens
-//     outlive its row, and a credential that suddenly binds to a NEW app is
-//     authority nobody minted.
+//   - The new name must carry no app-scoped CLI tokens — legacy kind='app'
+//     OR kind='service'. A purged app's tokens outlive its row, and a
+//     credential that suddenly binds to a NEW app is authority nobody
+//     minted.
 //
 // What follows the app: its audit rows — but only those written since THIS
 // app's row was created, because a purged predecessor of the same name left
-// its rows behind and its history is not this app's; and its app-kind CLI
-// tokens, which are bound (account, name) and would otherwise 404 the
-// running app while retaining authority over the freed name. The rename
-// itself is the caller's audit line.
+// its rows behind and its history is not this app's; and its app-scoped CLI
+// tokens (both kinds), which are bound (account, name) and would otherwise
+// 404 the running app while retaining authority over the freed name. The
+// rename itself is the caller's audit line.
 func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1447,8 +1484,8 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 		return fmt.Errorf("console: this account already has an app (or a trashed app) named %q", to)
 	}
 	var staleTokens int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND app = ?`,
-		cliKindApp, accountID, to).Scan(&staleTokens); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		cliKindApp, cliKindService, accountID, to).Scan(&staleTokens); err != nil {
 		return err
 	}
 	if staleTokens > 0 {
@@ -1462,8 +1499,8 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 		to, accountID, from, createdAt); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind = ? AND account_id = ? AND app = ?`,
-		to, cliKindApp, accountID, from); err != nil {
+	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		to, cliKindApp, cliKindService, accountID, from); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -245,7 +245,7 @@ func runStoreRotate(args []string) {
 // that fact is added too: a member cannot see CARLOS_STORE_BACKEND for
 // themselves, and "declared, nothing happening" with no way to tell a queued
 // request from a deployment that will never grant one fails the no-infra-
-// access rule (CLAUDE.md) just as surely as a missing CLI command would.
+// access rule (AGENTS.md) just as surely as a missing CLI command would.
 func printStoreCreate(w io.Writer, res apiStoreReply) {
 	c := colorFor(w)
 	prefix := ""
