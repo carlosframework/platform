@@ -566,6 +566,21 @@ func TestE2ECLIThroughConsole(t *testing.T) {
 	}
 
 	// --- a second ship+promote, then roll back ------------------------------
+	//
+	// A SECOND terminal, because this is the test's third ship and the
+	// console's ship budget is cliShipBurst — 2 per token per minute
+	// (internal/console/authcli.go). A third upload on the same token is a
+	// 429, and runShip log.Fatals on it, which takes the whole package down
+	// with no named failure. Logging in again is exactly what a person with
+	// two machines does, and ship's budget is deliberately keyed on the
+	// TOKEN rather than the address so that it works: see
+	// TestPersonShipBudgetStaysKeyedByToken.
+	token2, expires2 := e2eDeviceLogin(t, ts.URL, cst, addr, "e2e@second-terminal")
+	credFile.put(credential{Console: ts.URL, Address: addr, Token: token2, ExpiresAt: expires2})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
 	payload2 := bytes.Repeat([]byte{0x43}, 1024)
 	bin2 := filepath.Join(dir, "carlos-def5678")
 	if err := os.WriteFile(bin2, payload2, 0o755); err != nil {
