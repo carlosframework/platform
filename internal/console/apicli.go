@@ -684,7 +684,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	// credential may not. This is the flag's promote-side job — the whole of
 	// it. Gating a PERSON here would break `carlos deploy -app console`, the
 	// command this exists to make ordinary (controlplane.go).
-	if s.refuseServiceControlPlane(w, p, acct.ID, app, "promote") {
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "promote it") {
 		return
 	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
@@ -809,7 +809,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	// Rollback moves the same pointer promote moves, so it wears the same
 	// service refusal — a credential barred from promoting the control plane
 	// must not reach the identical effect through the other verb.
-	if s.refuseServiceControlPlane(w, p, acct.ID, app, "roll back") {
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "roll it back") {
 		return
 	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -190,5 +191,81 @@ func TestControlPlaneRefusalIsNotAMembershipOracle(t *testing.T) {
 	if otherStatus != status || otherBody != body {
 		t.Fatalf("control-plane 404 (%d %q) differs from unknown-app 404 (%d %q) — the refusal is an oracle",
 			status, body, otherStatus, otherBody)
+	}
+}
+
+// TestControlPlaneAppRefusesAccountDeletion closes the door one level up.
+// Refusing trash, purge, rename and transfer on the app while the ACCOUNT that
+// holds it can be retired would be a guard with a documented bypass — worse
+// than no guard, because it reads as protection.
+//
+// Deliberately asserted with postForm, not postGated: the refusal must arrive
+// BEFORE requireFreshAuth, so the answer is the settings tab and never a
+// redirect into Keymail for a passkey that cannot help. (The pre-existing
+// "account still holds apps" refusal sits BELOW step-up, so a passkey demand
+// here would mean the control-plane guard never fired.)
+func TestControlPlaneAppRefusesAccountDeletion(t *testing.T) {
+	fx, c, csrf, sqid := deletableFixture(t)
+	acct, err := fx.st.AccountBySqid(sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("AccountBySqid(%q) = %+v %v", sqid, acct, err)
+	}
+	if _, err := fx.st.CreateAppIn(acct.ID, "console", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppControlPlane(acct.ID, "console", true); err != nil {
+		t.Fatal(err)
+	}
+	status, loc, body := postForm(t, c, fx.ts.URL+"/a/"+sqid+"/delete",
+		url.Values{"csrf": {csrf}, "confirm": {"Testco"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("delete an account holding the control plane = %d, want the flash redirect:\n%s", status, body)
+	}
+	if loc != "/a/"+sqid+"/settings" {
+		t.Fatalf("refusal redirected to %q, want the settings tab — a Keymail redirect means the guard ran too late", loc)
+	}
+	if a, _ := fx.st.AccountBySqid(sqid); a == nil {
+		t.Fatal("the account was deleted despite holding a control-plane app")
+	}
+	// The flash must name the app and the flag, or the operator cannot act.
+	_, _, page := get(t, c, fx.ts.URL+"/a/"+sqid+"/settings")
+	if !strings.Contains(page, "control plane") || !strings.Contains(page, "console") {
+		t.Fatalf("refusal flash names neither the flag nor the app:\n%s", page)
+	}
+}
+
+// TestAccountWithNoControlPlaneAppStillDeletes is the negative half, and it
+// is the one that keeps the guard honest: a lookup that fell back to "refuse"
+// for every account would turn one refusal into "no account may ever be
+// deleted", and nothing else in the suite would notice.
+func TestAccountWithNoControlPlaneAppStillDeletes(t *testing.T) {
+	fx, c, csrf, sqid := deletableFixture(t)
+	status, _, body := postGated(t, fx, c, fx.ts.URL+"/a/"+sqid+"/delete",
+		url.Values{"csrf": {csrf}, "confirm": {"Testco"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("delete an ordinary empty account = %d, want it to work as before:\n%s", status, body)
+	}
+	if a, _ := fx.st.AccountBySqid(sqid); a != nil {
+		t.Fatal("an account with no control-plane app survived its own deletion")
+	}
+}
+
+// TestControlPlaneRetentionRefusesAServiceButNotAPerson: retention is how the
+// console's rollback DEPTH gets shortened, so a CI credential must not reach
+// it on a control-plane app. A person still may — how much history to keep is
+// an operator's decision, and PruneEligible already refuses to touch anything
+// promoted, tagged or recent.
+func TestControlPlaneRetentionRefusesAServiceButNotAPerson(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-retention")
+	svc := serviceToken(t, fx.st, OpsAccountID, "ci", "console", svcrole.Publish)
+	body := map[string]any{"keep": release.KeepFloor}
+
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/retention", body, svc)
+	if status != http.StatusForbidden {
+		t.Fatalf("a SERVICE setting retention on the control plane = %d %v, want 403", status, out)
+	}
+	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/retention", body, token)
+	if status != http.StatusOK {
+		t.Fatalf("a PERSON setting retention on the control plane = %d %v, want 200 — only the service is barred", status, out)
 	}
 }

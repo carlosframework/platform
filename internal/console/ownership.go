@@ -84,6 +84,11 @@ func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request)
 // destroy and undoing that is not a thing anyone can do. The useful case — a
 // mistyped or abandoned account — is fully served, and the dangerous case is
 // left to a deliberate migration.
+//
+// A control-plane app is refused by NAME on top of that, before the passkey:
+// the flag's whole job is to stop the platform deleting itself, and a guard on
+// the app's doors that an account deletion walks around would read as
+// protection without being it (controlplane.go).
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, ok := s.owner(w, r)
 	if !ok {
@@ -91,6 +96,16 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// An account holding a control-plane app is not retirable: deleting the
+	// account is the same destruction the app's own doors refuse, reached one
+	// level up (controlplane.go). Refused here — after the owner gate, before
+	// the typed name and before requireFreshAuth — because no gesture answers
+	// the flag, and the refusal must not cost a passkey touch.
+	if msg := s.controlPlaneAccountRefusal(acct.ID); msg != "" {
+		s.setFlash(w, "err", msg)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	// Typing the name is not a security control — it is a "did you mean this

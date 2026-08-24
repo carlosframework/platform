@@ -104,6 +104,19 @@ func (s *Server) handleAPIRetentionSet(w http.ResponseWriter, r *http.Request) {
 			"no deployment bucket on this host — this console cannot write retention")
 		return
 	}
+	// Retention is how the rollback DEPTH behind a control-plane app gets
+	// shortened, so it wears the promote pair's service refusal: a CI
+	// credential must not quietly shrink the console's own history. A PERSON
+	// still may — how much history to keep is an operator's decision, and
+	// PruneEligible never touches anything promoted, tagged or recent.
+	//
+	// The whole door, dry run included: this is a POST whose default branch is
+	// the write, and a credential that cannot set retention has no use for a
+	// preview of setting it. Reading the current policy stays open — that is
+	// the GET (controlplane.go).
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "change its release retention") {
+		return
+	}
 	var in struct {
 		Keep   int  `json:"keep"`
 		Off    bool `json:"off"`
