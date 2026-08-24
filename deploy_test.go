@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1549,4 +1550,162 @@ func TestDeployPromoteProposedExitsCleanly(t *testing.T) {
 		t.Fatalf("stdout = %q, must never reach the watch loop (nothing converges until the proposal is confirmed)", out)
 	}
 	checkNoRegistry()
+}
+
+// TestDeployTargetsStaticNoHostIsTyped pins the refusal runDeploy answers by
+// MINTING the app's platform host (static-platform-host design §3.2). It is
+// typed for errAmbiguousChannel's reason: a refusal matched by text would
+// eventually mint in answer to a different sentence that merely mentioned a
+// hostname.
+func TestDeployTargetsStaticNoHostIsTyped(t *testing.T) {
+	_, _, static, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{PipelineEntry: "edge"}, nil
+	})
+	if !static {
+		t.Fatal("static = false, want true")
+	}
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+}
+
+// The mint needs a channel, and the only place it can come from is the
+// resolution deployTargets already does — so errNoStaticHost travels WITH a
+// usable channel.
+func TestDeployTargetsStaticNoHostCarriesResolvedChannel(t *testing.T) {
+	channel, hosts, _, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{PipelineEntry: "edge"}, nil
+	})
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+	if channel != "edge" {
+		t.Fatalf("channel = %q, want %q — the mint needs it", channel, "edge")
+	}
+	if len(hosts) != 0 {
+		t.Fatalf("hosts = %v, want none", hosts)
+	}
+}
+
+// Both unresolved: the host refusal names something the member can supply,
+// so it is the one that surfaces.
+func TestDeployTargetsStaticNoHostNoChannelPrefersHostRefusal(t *testing.T) {
+	channel, _, _, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{}, nil
+	})
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+	// And the channel is EMPTY here, which is the whole reason runDeploy
+	// guards its mint on one: a record written with no channel is defaulted
+	// to stable by the door, and nothing can change it afterwards.
+	if channel != "" {
+		t.Fatalf("channel = %q, want empty — runDeploy must have nothing to mint onto", channel)
+	}
+}
+
+// Unchanged: a -host whose static record names a channel resolves from the
+// record and never lists channels.
+func TestDeployTargetsStaticHostRecordChannelSkipsListing(t *testing.T) {
+	recs := []apiInstanceRecord{{Host: "site.example.com", Kind: "static", Channel: "beta"}}
+	channel, hosts, static, err := deployTargets(recs, "static", "", "site.example.com", func() (apiChannelsResult, error) {
+		t.Error("channels() called; the record already names the channel")
+		return apiChannelsResult{}, nil
+	})
+	if err != nil || !static || channel != "beta" || len(hosts) != 1 || hosts[0] != "site.example.com" {
+		t.Fatalf("got %q %v %v %v", channel, hosts, static, err)
+	}
+}
+
+// TestMintPlatformHostSendsKindAndChannel pins the two fields the mint
+// cannot get wrong: the record's kind, and an EXPLICIT channel (an omitted
+// one is defaulted to stable by the door, and no door can change a record's
+// channel afterwards).
+func TestMintPlatformHostSendsKindAndChannel(t *testing.T) {
+	var create map[string]any
+	var enabled bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/instances-manifest"):
+			enabled = true
+			io.WriteString(w, `{"app":"mysite","domain":"bab.oncarlos.test"}`)
+		case strings.HasSuffix(r.URL.Path, "/instances"):
+			if err := json.NewDecoder(r.Body).Decode(&create); err != nil {
+				t.Errorf("decode create: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"host":"mysite.bab.oncarlos.test","kind":"static","channel":"edge"}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	out := captureStdout(t)
+	host, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	if err != nil {
+		t.Fatalf("mintPlatformHost: %v", err)
+	}
+	if !enabled {
+		t.Fatal("the manifest was never written; the create door refuses without one")
+	}
+	if host != "mysite.bab.oncarlos.test" {
+		t.Fatalf("host = %q, want the app's label under the manifest's domain", host)
+	}
+	if create["kind"] != "static" {
+		t.Fatalf("create kind = %#v, want static", create["kind"])
+	}
+	if create["channel"] != "edge" {
+		t.Fatalf("create channel = %#v, want an EXPLICIT edge", create["channel"])
+	}
+	if got := out.String(); !strings.Contains(got, "minted") || !strings.Contains(got, host) {
+		t.Fatalf("stdout = %q, want it to name what was minted", got)
+	}
+}
+
+// A deployment with no platform namespace (503) and one whose instance
+// domain an operator pinned elsewhere (409) both mean the same thing: this
+// deployment will not mint a platform host for this app. Classified by
+// STATUS, never by reading the message.
+func TestMintPlatformHostUnavailableIsClassifiedByStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"no apps domain", http.StatusServiceUnavailable,
+			`{"error":"this console has no platform apps domain configured"}`},
+		{"operator-pinned domain", http.StatusConflict,
+			`{"error":"instances for mysite are managed under go.tito.io"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
+			_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+			if err == nil {
+				t.Fatal("want a refusal")
+			}
+			if !enableUnavailable(err) {
+				t.Fatalf("err = %v, want it classified unavailable", err)
+			}
+		})
+	}
+}
+
+// Every other failure is a real one and must NOT be classified as "this
+// deployment has no platform host" — a 403 means the credential lost
+// authority, which is worth stopping the deploy for.
+func TestMintPlatformHostForbiddenIsNotUnavailable(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"error":"not a member"}`)
+	}))
+	defer ts.Close()
+	_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	if err == nil || enableUnavailable(err) {
+		t.Fatalf("err = %v, want an unclassified failure", err)
+	}
 }

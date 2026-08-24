@@ -2055,6 +2055,40 @@ type apiInstanceManifest struct {
 	Seed    []string `json:"seed"`
 }
 
+// enableError carries the instances-manifest door's STATUS alongside its
+// message. apiErrorFromBody collapses a refusal to its sentence, which is
+// right for a message a member reads and wrong for a decision a caller has
+// to make: the deploy mint must tell "this deployment has no platform host
+// to give" from "your credential just lost authority", and reading English
+// to do it is the mistake errAmbiguousChannel's comment records. Same shape
+// as domainListError, for the same reason.
+type enableError struct {
+	status int
+	msg    string
+}
+
+func (e *enableError) Error() string { return e.msg }
+
+// enableUnavailable reports whether the deployment simply has no platform
+// host for this app: no apps domain configured at all (503), or an
+// instance domain an operator pinned elsewhere in store mode (409), which
+// this door refuses to speak for. Both mean "ask the member for a hostname
+// instead"; every other status is a real failure and must not be swallowed.
+//
+// The 409 is deliberately imprecise: the door also answers 409 for a lost
+// CAS race ("instance settings changed while this request was in flight"),
+// which is transient and would be better retried than fallen back from.
+// Telling the two apart needs the message, and reading English to make a
+// control-flow decision is the mistake this type exists to avoid — so both
+// take the fallback, and the caller PRINTS the door's own sentence, which
+// says "try again" in the transient case. A wrong branch here costs one
+// re-run, never a wrong record.
+func enableUnavailable(err error) bool {
+	var ee *enableError
+	return errors.As(err, &ee) &&
+		(ee.status == http.StatusServiceUnavailable || ee.status == http.StatusConflict)
+}
+
 // instancesEnable asks the console to write (or update) the app's instances
 // manifest under the account's own platform subdomain — the member-facing
 // half of `carlos instances enable` (issue #66). channel and seed are
@@ -2071,7 +2105,7 @@ func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string,
 		return apiInstanceManifest{}, err
 	}
 	if status != http.StatusOK {
-		return apiInstanceManifest{}, apiErrorFromBody(status, body)
+		return apiInstanceManifest{}, &enableError{status: status, msg: apiErrorFromBody(status, body).Error()}
 	}
 	var out apiInstanceManifest
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -2164,14 +2198,15 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
 		Host    string            `json:"host"`
 		Region  string            `json:"region,omitempty"`
 		Channel string            `json:"channel,omitempty"`
+		Kind    string            `json:"kind,omitempty"`
 		Addrs   []string          `json:"addrs,omitempty"`
 		Probe   *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, addrs, probe}
+	}{host, region, channel, kind, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -2182,6 +2217,32 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("instances create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetChannel moves one route onto a different release channel —
+// `carlos instances set-channel`, the CLI front over
+// handleAPIInstanceChannel. A gated move comes back as a 202 the same way a
+// gated promote does, so the caller gets an *apiProposedError naming where
+// to finish rather than a refusal that reads like a failure.
+func (s *apiSession) instanceSetChannel(ctx context.Context, a apiAcct, app, host, channel string) (apiInstanceRecord, error) {
+	in := struct {
+		Channel string `json:"channel"`
+	}{channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)+"/channel"), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status == http.StatusAccepted {
+		return apiInstanceRecord{}, proposedFromBody(body)
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-channel: unreadable response: %w", err)
 	}
 	return out, nil
 }

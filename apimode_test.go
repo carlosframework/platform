@@ -771,7 +771,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 
 	s := newTestSession(ts.URL)
 	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"a.example.com", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
+		"a.example.com", "", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
 		&instanceProbeReq{Path: "/healthz", Status: 200})
 	if err != nil {
 		t.Fatalf("instanceCreate: %v", err)
@@ -799,7 +799,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 	// No addrs/probe given at all: neither key crosses the wire.
 	gotBody = ""
 	if _, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"b.example.com", "", "", nil, nil); err != nil {
+		"b.example.com", "", "", "", nil, nil); err != nil {
 		t.Fatalf("instanceCreate (no addrs/probe): %v", err)
 	}
 	if strings.Contains(gotBody, "addrs") || strings.Contains(gotBody, "probe") {
@@ -3732,4 +3732,101 @@ func TestResolvedAccountExplicitFlagsBypass(t *testing.T) {
 	if *hits != 0 {
 		t.Fatalf("explicit flags must never consult the endpoint; hits = %d", *hits)
 	}
+}
+
+// TestAPISessionInstanceCreateSendsKind pins the field the static mint
+// depends on: the door has read a "kind" since the route-records design, but
+// this client never sent one, so every record it wrote was an instance.
+// Empty stays absent from the wire — the door's own "empty means instance"
+// contract, not a value this client invents.
+func TestAPISessionInstanceCreateSendsKind(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		wantKind any
+	}{
+		{"static", "static", "static"},
+		{"empty is omitted", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				w.WriteHeader(http.StatusCreated)
+				io.WriteString(w, `{"host":"mysite.bab.oncarlos.test","kind":"static","channel":"edge"}`)
+			}))
+			defer ts.Close()
+
+			rec, err := newTestSession(ts.URL).instanceCreate(context.Background(),
+				apiAcct{Seg: "bab"}, "mysite", "mysite.bab.oncarlos.test", "", "edge", tc.kind, nil, nil)
+			if err != nil {
+				t.Fatalf("instanceCreate: %v", err)
+			}
+			if got["kind"] != tc.wantKind {
+				t.Fatalf("wire kind = %#v, want %#v", got["kind"], tc.wantKind)
+			}
+			// The channel is the rail: an omitted one is defaulted to stable
+			// by the door, and no door can change a record's channel after.
+			if got["channel"] != "edge" {
+				t.Fatalf("wire channel = %#v, want an explicit %q", got["channel"], "edge")
+			}
+			if rec.Kind != "static" {
+				t.Fatalf("decoded Kind = %q", rec.Kind)
+			}
+		})
+	}
+}
+
+// TestAPISessionInstanceSetChannel pins the move client: the channel on the
+// wire, the record back on a 200, and — the case that must not read as a
+// failure — a 202 decoded as a PROPOSAL naming where to finish.
+func TestAPISessionInstanceSetChannel(t *testing.T) {
+	t.Run("lands", func(t *testing.T) {
+		var got map[string]any
+		var gotPath string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			io.WriteString(w, `{"host":"web.bab.oncarlos.test","channel":"edge","kind":"instance"}`)
+		}))
+		defer ts.Close()
+
+		rec, err := newTestSession(ts.URL).instanceSetChannel(context.Background(),
+			apiAcct{Seg: "bab"}, "mysite", "web.bab.oncarlos.test", "edge")
+		if err != nil {
+			t.Fatalf("instanceSetChannel: %v", err)
+		}
+		if got["channel"] != "edge" {
+			t.Fatalf("wire channel = %#v", got["channel"])
+		}
+		if !strings.HasSuffix(gotPath, "/instances/web.bab.oncarlos.test/channel") {
+			t.Fatalf("path = %q, want the per-host channel door", gotPath)
+		}
+		if rec.Channel != "edge" {
+			t.Fatalf("decoded Channel = %q", rec.Channel)
+		}
+	})
+
+	t.Run("gated move is a proposal, not a failure", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"result":"proposed","pending_id":"pc1","needed":2,"confirmed":0,`+
+				`"console_url":"https://console.example/a/bab/apps/mysite"}`)
+		}))
+		defer ts.Close()
+
+		_, err := newTestSession(ts.URL).instanceSetChannel(context.Background(),
+			apiAcct{Seg: "bab"}, "mysite", "web.bab.oncarlos.test", "edge")
+		var prop *apiProposedError
+		if !errors.As(err, &prop) {
+			t.Fatalf("err = %v, want an *apiProposedError", err)
+		}
+		if prop.Needed != 2 || prop.ConsoleURL == "" {
+			t.Fatalf("proposal = %+v, want the quorum and where to finish", prop)
+		}
+	})
 }

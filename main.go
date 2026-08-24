@@ -173,7 +173,8 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
-                   set-upstreams
+                   set-upstreams | set-channel — set-channel is the only
+                   door onto which channel a route follows
   steering        opt an instance into DNS latency steering, or back off —
                    -app <a> -host <h> latency|off (shared pool only, v1)
   routes          an app's routes and what each is bound to: upstream,

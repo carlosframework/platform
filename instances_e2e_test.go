@@ -119,6 +119,38 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatalf("record = %+v, want beta/titogo created by %s", rec, addr)
 	}
 
+	// --- create -kind static: the flag reaches the record ------------------
+	// The shape `carlos deploy` mints for a static app's platform host. Here
+	// only to prove the FLAG is wired to the wire field the door has always
+	// read; the door's own acceptance of it is pinned console-side.
+	staticHost := "site." + domain
+	buf.Reset()
+	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", staticHost, "-kind", "static"})
+	staticRec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", staticHost)
+	if err != nil {
+		t.Fatalf("record after create -kind static: %v", err)
+	}
+	if staticRec.Kind != "static" {
+		t.Fatalf("record = %+v, want kind static", staticRec)
+	}
+
+	// --- set-channel: the record is where a route's channel lives ----------
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "edge"})
+	if want := "moved " + host + " to edge"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("set-channel stdout = %q, want %q", buf.String(), want)
+	}
+	moved, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", host)
+	if err != nil {
+		t.Fatalf("record after set-channel: %v", err)
+	}
+	if moved.Channel != "edge" {
+		t.Fatalf("record channel = %q, want edge", moved.Channel)
+	}
+	// And back, so the rest of this test still sees the channel it set up.
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "beta"})
+
 	// --- list ----------------------------------------------------------------
 	buf.Reset()
 	runInstancesList([]string{"-app", "titogo", "-account", "ops"})
