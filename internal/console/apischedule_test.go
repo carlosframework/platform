@@ -254,6 +254,9 @@ func TestAPIScheduleRemoveDropsAndAnnounces(t *testing.T) {
 	if res.Schedules == nil {
 		t.Error("delete body schedules is null; the CLI ranges over it")
 	}
+	if res.Instances == nil {
+		t.Error("delete body instances is null; the CLI ranges over it")
+	}
 	d, _ := declaredSchedules(t, fx, "titogo")
 	if _, ok := d.Find("sync"); ok {
 		t.Error("sync is still in the bucket declaration after a 200")
