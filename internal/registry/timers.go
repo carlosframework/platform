@@ -159,8 +159,16 @@ func (r *Registry) CountTimers(host, kind string) (int, error) {
 }
 
 // PruneTimers: rows for hosts no longer routed here, and finished once-rows
-// older than doneBefore. An empty alive set deletes every row — callers pass
-// the registry's own host list, so that only happens on an empty registry.
+// older than doneBefore.
+//
+// An empty alive set deletes EVERY row. That is the right answer for a
+// genuinely empty registry — routes and timers live in the same file, so
+// every row really is orphaned — but it is a wipe, and there are two callers
+// now: schedule.Converger.Pass (every pass, on a box with a deploy store) and
+// schedule.Runner.prune (daily, on every box). Both build alive from the
+// registry's own route list; the runner declines the sweep outright when that
+// list is empty rather than hand the wipe over. A third caller should do the
+// same, or say in its own comment why the wipe is what it wants.
 func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, error) {
 	hosts := make([]any, 0, len(alive))
 	for h := range alive {

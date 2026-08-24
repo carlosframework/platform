@@ -272,7 +272,10 @@ routes:
    the named schedule on every route of the app. A name that is not declared
    is logged and ignored.
 5. `PruneTimers`: rows whose host is no longer in the registry (route
-   removed) and `once` rows done (`next_at = 0`) for more than 7 days.
+   removed) and `once` rows done (`next_at = 0`) for more than 7 days. The
+   **Runner** runs the same sweep daily on its own tick (§6.3), because this
+   converger does not exist on a box with no deploy store — and that box
+   still accumulates once-rows from the control socket (§7.2).
 6. For every host whose rows changed, `report(host)` — write §4.3.
 
 Converge is idempotent and die-free (one app's failure never aborts the
@@ -285,7 +288,8 @@ does bucket reads; this does a local SQLite read — cheap enough for 15s and
 the lateness budget is "≤15s + wake").
 
 ```
-DueTimers(now, 64)
+prune once a day                 // §6.2 step 5, runner-side: no converger on a storeless box
+DueTimers(now, 64, busyHosts)    // hosts with a delivery still in flight are excluded
   group by host; hosts run in parallel (≤4 at once), one timer at a time per host
   for each timer:
     deliver → outcome
@@ -293,6 +297,12 @@ DueTimers(now, 64)
     emitEvent(app log)           // "schedule sync fired POST /jobs/sync → 200 in 3.2s"
     report(host)                 // §4.3, best effort
 ```
+
+The batch is capped, and a host whose delivery is still running is skipped —
+so the busy set is excluded **in the query**, before the `LIMIT`. Without
+that, one host with a batch's worth of due rows (or one parked in a
+30-minute handler) fills every batch with rows the tick is about to skip and
+another host's due timer is never seen at all.
 
 **Delivery** builds `POST <path>` with:
 

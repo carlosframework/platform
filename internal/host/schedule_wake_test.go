@@ -16,6 +16,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -190,8 +192,8 @@ func wakeFixture(t *testing.T, host string, idle time.Duration, h http.HandlerFu
 //  3. the app's handler runs and sees the contract: the bearer token the
 //     agent minted for THIS instance, and X-Carlos-Schedule-At carrying the
 //     occurrence (spec §6.3's header table);
-//  4. the in-flight hold is real — the handler runs LONGER than the idle
-//     window and is not cut short;
+//  4. the in-flight hold is real — the handler is held open past the idle
+//     window, over several sweeps, and the instance stays awake;
 //  5. the delivery is recorded as a 2xx on the row; and
 //  6. the instance hibernates once the tick has been idle for the window:
 //     the activator drops the entry and the socket goes away again.
@@ -204,16 +206,19 @@ func wakeFixture(t *testing.T, host string, idle time.Duration, h http.HandlerFu
 // from a sleeping start.
 func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 	const host = "sleepy.bab.oncarlos.com"
-	// The idle window is short so the test can watch a real hibernation; the
-	// handler deliberately runs past it (see the in-flight assertion below).
+	// The idle window is short so the test can watch a real hibernation.
 	const idle = 400 * time.Millisecond
-	const handlerRuns = 3 * idle
 
-	// 1. Asleep: no entry, and nothing listening (asserted in wakeFixture).
+	// The handler PARKS until the test releases it, rather than sleeping a
+	// fixed span. That is what takes the clock out of step 4: the instance
+	// must stay awake for as long as the handler runs, so the test can look
+	// at "still awake" whenever it likes, and a stalled machine only makes
+	// the handler run longer — it cannot turn the assertion red.
 	seen := make(chan *http.Request, 4)
+	release := make(chan struct{})
 	reg, inst, svc, dd := wakeFixture(t, host, idle, func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.Clone(context.Background())
-		time.Sleep(handlerRuns)
+		<-release
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -252,6 +257,9 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 	if got := req.Header.Get("X-Carlos-Schedule"); got != "sync" {
 		t.Fatalf("X-Carlos-Schedule = %q", got)
 	}
+	if got := req.Header.Get("X-Carlos-Schedule-Kind"); got != schedule.KindSchedule {
+		t.Fatalf("X-Carlos-Schedule-Kind = %q, want %q", got, schedule.KindSchedule)
+	}
 	if req.Method != http.MethodPost || req.URL.Path != "/jobs/sync" {
 		t.Fatalf("request = %s %s", req.Method, req.URL.Path)
 	}
@@ -259,16 +267,28 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 		t.Fatalf("the instance was started %d times, want exactly 1 wake", n)
 	}
 
-	// 4 + 5. The handler outlives the idle window and is not cut short: the
-	// activator's in-flight count is what holds the instance open (spec §6.3),
-	// and the row records the 204 the handler eventually wrote.
+	// 4. The in-flight hold. The handler is parked, so the instance has now
+	// been "idle" (no activity stamp — that lands when the request finishes)
+	// for longer than the whole idle window, and the sweeper has run several
+	// times over it. It must still be awake: the activator's in-flight count
+	// is what holds it open for the length of a handler (spec §6.3), and
+	// without that hold a 30-minute job would be hibernated out from under
+	// itself. No deadline pressure here — the handler waits for the test.
+	time.Sleep(3 * idle)
+	if !svc.Owns(host) || !inst.running() {
+		t.Fatalf("the instance was hibernated with its tick still running (owns=%v running=%v) — the in-flight hold did not hold",
+			svc.Owns(host), inst.running())
+	}
+	close(release)
+
+	// 5. The row records the 204 the handler wrote once released, and
+	// advances to the next occurrence.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		tm, _ := reg.GetTimer(host, "sync")
 		if tm != nil && tm.LastStatus != "" {
 			if tm.LastStatus != "204" {
-				t.Fatalf("recorded %q, want 204 — the handler ran %s, past the %s idle window, and must not be cut short",
-					tm.LastStatus, handlerRuns, idle)
+				t.Fatalf("recorded %q, want 204 — the handler ran past the %s idle window and must not be cut short", tm.LastStatus, idle)
 			}
 			if tm.NextAt <= now.Unix() {
 				t.Fatalf("row did not advance: %+v", tm)
@@ -279,9 +299,6 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 			t.Fatal("the delivery was never recorded on the row")
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-	if !svc.Owns(host) {
-		t.Fatal("the instance was already hibernated when its tick finished — the in-flight hold did not hold")
 	}
 
 	// 6. Idle again: the sweep hibernates it, and the socket goes with it.
@@ -430,23 +447,74 @@ func TestProxyCacheIsStableAndBounded(t *testing.T) {
 		t.Fatalf("cache holds %d entries, want at most maxProxyCache (%d)", n, maxProxyCache)
 	}
 
-	// A delivery that errors retires its socket: the next tick dials fresh.
+	// A delivery that ERRORS retires its socket: the next tick dials fresh.
+	// Reached here through the delivery's own deadline — deliberately, and
+	// not through a missing socket, which is NOT an error at this seam: the
+	// unix dialer retries a missing socket for a fixed 13s window
+	// (edge.dialUnixWithRetry, for an instance mid-spawn) and ReverseProxy
+	// then answers 502 itself, with no error for Deliver to see.
 	rt := registry.Route{Host: "gone.bab.oncarlos.com", Kind: "instance", Socket: filepath.Join(t.TempDir(), "missing.sock")}
 	req, err := schedule.BuildRequest(rt, registry.Timer{Name: "sync", Kind: schedule.KindSchedule, Path: "/jobs/sync", NextAt: 1, DueAt: 1}, "tok", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Short: the unix dialer retries a missing socket for the whole context
-	// (an instance mid-spawn), and this one is never coming.
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	if status, err := d.Deliver(ctx, rt, req.WithContext(ctx)); err == nil {
-		t.Fatalf("delivery to a socket that does not exist = %d, want an error", status)
+		t.Fatalf("delivery that ran past its deadline = %d, want an error", status)
 	}
 	d.mu.Lock()
 	_, kept := d.proxies[rt.Socket]
 	d.mu.Unlock()
 	if kept {
 		t.Fatal("a failed delivery left its proxy (and its dead pool) in the cache")
+	}
+}
+
+// The prune leg's eviction (schedule.SocketRetainer): a route that goes away
+// stops receiving deliveries, so nothing it caches can error its own way out
+// — the daily sweep's live-socket set is what reclaims it.
+func TestRetainSocketsDropsRetiredRoutes(t *testing.T) {
+	d := &activatorDeliverer{}
+	keep := d.proxyFor("/run/carlos/keep.sock")
+	d.proxyFor("/run/carlos/retired.sock")
+	d.RetainSockets(map[string]bool{"/run/carlos/keep.sock": true})
+	d.mu.Lock()
+	_, retired := d.proxies["/run/carlos/retired.sock"]
+	n := len(d.proxies)
+	d.mu.Unlock()
+	if retired || n != 1 {
+		t.Fatalf("after the sweep the cache holds %d entries (retired kept: %v), want just the live one", n, retired)
+	}
+	if again := d.proxyFor("/run/carlos/keep.sock"); again != keep {
+		t.Fatal("the sweep dropped a socket that is still routed here")
+	}
+	// An empty live set is a box with no exec routes at all: nothing to keep.
+	d.RetainSockets(map[string]bool{})
+	d.mu.Lock()
+	n = len(d.proxies)
+	d.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("cache holds %d entries after an empty sweep, want 0", n)
+	}
+	// The runner must be able to find this method through the interface, or
+	// the sweep silently never runs.
+	if _, ok := any(d).(schedule.SocketRetainer); !ok {
+		t.Fatal("activatorDeliverer no longer satisfies schedule.SocketRetainer — the prune leg's eviction is dead code")
+	}
+}
+
+// closeIdle returns a dropped proxy's pooled connections immediately instead
+// of waiting out the 90s IdleConnTimeout, and it can only do that through two
+// type assertions on what edge.UnixProxy builds. Pin the shape: if edge ever
+// returns something else, the eager close silently stops happening, and this
+// test is what says so.
+func TestUnixProxyKeepsTheShapeCloseIdleNeeds(t *testing.T) {
+	rp, ok := edge.UnixProxy("/run/carlos/x.sock").(*httputil.ReverseProxy)
+	if !ok {
+		t.Fatal("edge.UnixProxy no longer returns a *httputil.ReverseProxy — closeIdle is now a no-op")
+	}
+	if _, ok := rp.Transport.(*http.Transport); !ok {
+		t.Fatal("edge.UnixProxy's Transport is no longer an *http.Transport — closeIdle is now a no-op")
 	}
 }

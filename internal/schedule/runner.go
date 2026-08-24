@@ -36,10 +36,13 @@ var ErrTimeout = errors.New("schedule: delivery timed out")
 // Deliverer sends one tick and reports the handler's status, or an error.
 //
 // Status 0 with an error means NO RESPONSE — the tick never got an HTTP
-// status line back (a wake the activator refused, a socket that would not
-// dial, a delivery that ran past its deadline). It does NOT mean the
-// instance is unreachable in any lasting sense: the commonest cause is a
-// wake still in progress, and the next attempt usually lands.
+// status line back. On the wake path that is a wake the activator refused
+// ("instance is waking", "failed to wake"), on any path a delivery that ran
+// past its deadline, and either way a handler that returned having written
+// nothing. It does NOT mean the instance is unreachable in any lasting
+// sense: the commonest cause is a wake still in progress, and the next
+// attempt usually lands. Nor is it every failure — a socket that will not
+// dial comes back as the proxy's own 502, a status like any other.
 type Deliverer interface {
 	Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error)
 }
@@ -223,18 +226,50 @@ func (r *Runner) prune(now time.Time) {
 	r.mu.Unlock()
 	routes, err := r.Reg.List()
 	if err != nil {
-		log.Printf("schedule: prune: list routes: %v — leaving the rows alone", err)
+		log.Printf("schedule: runner prune: list routes: %v — leaving the rows alone", err)
 		return
 	}
 	alive := map[string]bool{}
+	sockets := map[string]bool{}
 	for _, rt := range routes {
 		alive[rt.Host] = true
+		if rt.Socket != "" {
+			sockets[rt.Socket] = true
+		}
+	}
+	// The sweep is also the delivery leg's eviction point: a route that goes
+	// away stops receiving deliveries, so nothing it caches for that route's
+	// socket would ever error and be dropped on its own. Optional — a
+	// Deliverer that caches nothing (every test's, and any future one) simply
+	// does not implement it.
+	if sr, ok := r.Deliver.(SocketRetainer); ok {
+		sr.RetainSockets(sockets)
+	}
+	if len(alive) == 0 {
+		// PruneTimers reads an empty alive set as "every host is gone" and
+		// deletes the whole table — correct for a genuinely empty registry
+		// (routes and timers live in the same file, so every row really is
+		// orphaned), but it is a wipe reachable from two callers now, and a
+		// caller that ever passed an empty set by mistake would take the
+		// table with it. This leg declines it explicitly: rows on a box with
+		// no routes are inert, and the next sweep after a route appears is
+		// the one that can tell orphans from arrivals.
+		log.Printf("schedule: runner prune: the registry has no routes — declining to sweep (that would delete every timer row)")
+		return
 	}
 	if n, err := r.Reg.PruneTimers(alive, now.Add(-onceRetention).Unix()); err != nil {
-		log.Printf("schedule: prune: %v", err)
+		log.Printf("schedule: runner prune: %v", err)
 	} else if n > 0 {
-		log.Printf("schedule: pruned %d timer row(s)", n)
+		log.Printf("schedule: runner prune: pruned %d timer row(s)", n)
 	}
+}
+
+// SocketRetainer is the optional half of Deliverer that keeps per-socket
+// state (a connection pool, in the agent's case). The runner's prune leg
+// hands it the set of sockets still routed on this box; everything else the
+// implementation holds is for a route that is gone.
+type SocketRetainer interface {
+	RetainSockets(live map[string]bool)
 }
 
 // claim marks host in flight; false if it already was.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,6 +171,13 @@ func scheduleToken(dd string) func(host string) (string, error) {
 // purpose: a pass reads one object per app plus the run signal, so minutes
 // is far past any healthy bucket and still finite. The floors underneath
 // (hourly, and the next serial move) are what recover a pass cut short.
+//
+// It bounds QUEUE PLUS WORK, not work alone: Pass takes the converger's
+// mutex first, so a caller behind a parked pass can spend the budget waiting
+// and then run with an expired context. Harmless — every app read fails,
+// convergeApp is die-free and leaves its rows alone, no etag is poisoned —
+// and it is the property that matters here: the leg returns, whatever the
+// bucket is doing.
 const convergePassTimeout = 5 * time.Minute
 
 // converge runs one converger pass, or nothing on a box with no deploy
@@ -222,12 +230,21 @@ type activatorDeliverer struct {
 	// Transport actually dials: a route re-pointed at a new socket gets a new
 	// entry rather than a pool aimed at the old file.
 	//
-	// Bounded two ways: an entry is dropped when its delivery errors (a
-	// socket that would not answer is exactly the one whose pooled
-	// connections are worthless), and the whole map is dropped if it ever
-	// passes maxProxyCache — this box has one socket per exec instance, so
-	// the ceiling is only ever reached by a fleet far larger than one box
-	// holds, and a rebuild costs one dial per live schedule.
+	// Bounded three ways, in the order they normally fire:
+	//
+	//   - the runner's daily prune leg hands this the sockets still routed
+	//     here (RetainSockets) and everything else goes. That is the one that
+	//     reclaims a RETIRED route: it stops receiving deliveries, so it can
+	//     never error its own way out.
+	//   - an entry is dropped when its delivery comes back as an error — a
+	//     refused wake or an expired deadline. (A socket that will not dial
+	//     is NOT one of these: ReverseProxy answers that itself with a 502
+	//     and no error. Nothing is pooled behind a failed dial anyway.)
+	//   - the whole map is dropped if it ever passes maxProxyCache, a safety
+	//     net rather than a working mechanism.
+	//
+	// Every one of those closes the dropped transports' idle connections
+	// rather than waiting out edge.UnixProxy's 90s IdleConnTimeout.
 	mu      sync.Mutex
 	proxies map[string]http.Handler
 }
@@ -247,6 +264,9 @@ func (d *activatorDeliverer) proxyFor(socket string) http.Handler {
 	if d.proxies == nil {
 		d.proxies = map[string]http.Handler{}
 	} else if len(d.proxies) >= maxProxyCache {
+		for _, p := range d.proxies {
+			closeIdle(p)
+		}
 		clear(d.proxies)
 	}
 	p := edge.UnixProxy(socket)
@@ -254,11 +274,44 @@ func (d *activatorDeliverer) proxyFor(socket string) http.Handler {
 	return p
 }
 
-// dropProxy forgets socket's proxy, and with it its connection pool.
+// dropProxy forgets socket's proxy and closes the connections it was holding.
 func (d *activatorDeliverer) dropProxy(socket string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.proxies, socket)
+	if p, ok := d.proxies[socket]; ok {
+		closeIdle(p)
+		delete(d.proxies, socket)
+	}
+}
+
+// RetainSockets keeps only the sockets that are still routed on this box and
+// drops the rest — schedule.SocketRetainer, called by the runner's prune leg
+// with the host list it has already read. Without it a retired route's entry
+// would sit here until the maxProxyCache reset, since a route nothing
+// delivers to can never error its way out.
+func (d *activatorDeliverer) RetainSockets(live map[string]bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for socket, p := range d.proxies {
+		if !live[socket] {
+			closeIdle(p)
+			delete(d.proxies, socket)
+		}
+	}
+}
+
+// closeIdle returns a dropped proxy's pooled connections now rather than at
+// the end of edge.UnixProxy's 90s IdleConnTimeout. Best-effort by design:
+// both assertions are guarded, so a change to the shape edge builds costs
+// the eager close and nothing else — the idle timeout is still the backstop.
+// (schedule_wake_test.go pins the shape, so such a change fails a test
+// rather than passing quietly.)
+func closeIdle(h http.Handler) {
+	if rp, ok := h.(*httputil.ReverseProxy); ok {
+		if tr, ok := rp.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
@@ -280,10 +333,12 @@ func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req
 	})
 	status, err := deliverVia(ctx, h, rt, req)
 	if err != nil {
-		// Anything that did not come back as an HTTP status — a refused
-		// wake, a socket that would not dial, a deadline — retires this
-		// socket's pool. The next tick dials fresh, and a route that has
-		// gone away leaves nothing behind.
+		// Anything that did not come back as an HTTP status — a wake the
+		// activator refused, a delivery that ran past its deadline — retires
+		// this socket's pool; the next tick dials fresh. Not the case a
+		// reader expects here: a socket that will not dial is ReverseProxy's
+		// own 502 with no error, and it has nothing pooled to retire anyway.
+		// Retired ROUTES are reclaimed by RetainSockets, not from here.
 		d.dropProxy(rt.Socket)
 	}
 	if err != nil && ctx.Err() == nil {

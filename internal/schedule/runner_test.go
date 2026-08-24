@@ -456,6 +456,57 @@ func TestRunnerPrunesWithoutAConverger(t *testing.T) {
 	}
 }
 
+// retainingDeliverer is a Deliverer that also keeps per-socket state — the
+// agent's does (one connection pool per socket).
+type retainingDeliverer struct {
+	fakeDeliverer
+	mu    sync.Mutex
+	calls []map[string]bool
+}
+
+func (d *retainingDeliverer) RetainSockets(live map[string]bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, live)
+}
+
+func (d *retainingDeliverer) sweeps() []map[string]bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]map[string]bool(nil), d.calls...)
+}
+
+// The prune leg doubles as the delivery leg's eviction point: it has already
+// read every route, so it hands the live SOCKET set to a Deliverer that keeps
+// per-socket state. A retired route can be reclaimed no other way — nothing
+// delivers to it, so nothing it holds can error its own way out.
+func TestPruneSweepHandsTheLiveSocketsToTheDeliverer(t *testing.T) {
+	d := &retainingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.com", Kind: "instance", Account: "bab", App: "app", Status: "ready", Socket: "/run/carlos/a.sock"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "site.bab.oncarlos.com", Kind: "static", Account: "bab", App: "site", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+	sweeps := d.sweeps()
+	if len(sweeps) != 1 {
+		t.Fatalf("%d sweeps, want the one the prune leg runs", len(sweeps))
+	}
+	if !sweeps[0]["/run/carlos/a.sock"] || len(sweeps[0]) != 1 {
+		t.Fatalf("live sockets = %v, want exactly the routed instance's (a socketless route contributes nothing)", sweeps[0])
+	}
+	// Daily, with the prune itself: not once per tick.
+	now = now.Add(TickEvery)
+	r.tick()
+	if got := len(d.sweeps()); got != 1 {
+		t.Fatalf("%d sweeps after a second tick, want still 1", got)
+	}
+}
+
 // A busy host must not crowd another host's due timer out of the batch. The
 // runner skips a host whose delivery is still running, so its rows are dead
 // weight in a capped query: the exclusion belongs in DueTimers, before the
@@ -505,15 +556,18 @@ func TestBusyHostDoesNotStarveAnotherHostsTimer(t *testing.T) {
 }
 
 // countingDeliverer parks every delivery on a gate the test opens, and
-// records how many were in flight at once.
+// signals two things about how many ran at once: reached (exactly
+// MaxParallelHosts in flight) and over (MORE than that — the regression).
 type countingDeliverer struct {
 	fakeDeliverer
-	gate    chan struct{}
-	mu2     sync.Mutex
-	cur     int
-	max     int
-	reached chan struct{}
-	once    sync.Once
+	gate     chan struct{}
+	mu2      sync.Mutex
+	cur      int
+	max      int
+	reached  chan struct{}
+	over     chan struct{}
+	onceFull sync.Once
+	onceOver sync.Once
 }
 
 func (c *countingDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
@@ -522,10 +576,13 @@ func (c *countingDeliverer) Deliver(ctx context.Context, rt registry.Route, req 
 	if c.cur > c.max {
 		c.max = c.cur
 	}
-	full := c.cur == MaxParallelHosts
+	full, over := c.cur == MaxParallelHosts, c.cur > MaxParallelHosts
 	c.mu2.Unlock()
 	if full {
-		c.once.Do(func() { close(c.reached) })
+		c.onceFull.Do(func() { close(c.reached) })
+	}
+	if over {
+		c.onceOver.Do(func() { close(c.over) })
 	}
 	<-c.gate
 	c.mu2.Lock()
@@ -540,12 +597,19 @@ func (c *countingDeliverer) peak() int {
 	return c.max
 }
 
+// boundWindow is how long the bound is watched with every delivery parked.
+// It is a floor on how long we LOOK, never a deadline anything must meet:
+// both assertions inside it are negative (a fifth delivery must not start,
+// Tick must not return), so a slow machine can only make the test weaker,
+// never redder. A widened bound trips both within microseconds.
+const boundWindow = 500 * time.Millisecond
+
 // The ≤4-parallel path: with more due hosts than MaxParallelHosts, exactly
-// four deliveries run at once — no more (the semaphore is the bound) and no
-// fewer (they are genuinely parallel, not one host at a time) — and every
+// four deliveries run at once — no fewer (they are genuinely parallel, not
+// one host at a time) and no more (the semaphore is the bound) — and every
 // host still completes once the slots recycle.
 func TestDeliveriesAreParallelToTheBoundAndAllComplete(t *testing.T) {
-	d := &countingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, gate: make(chan struct{}), reached: make(chan struct{})}
+	d := &countingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, gate: make(chan struct{}), reached: make(chan struct{}), over: make(chan struct{})}
 	reg, r := runnerFixture(t, d)
 	now := at("2026-08-23T13:07:00Z")
 	r.Now = func() time.Time { return now }
@@ -567,6 +631,27 @@ func TestDeliveriesAreParallelToTheBoundAndAllComplete(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("only %d deliveries ever ran at once, want %d in parallel", d.peak(), MaxParallelHosts)
 	}
+	// The BOUND, watched while the gate is still shut and all four slots are
+	// held. Two independent ways a widened semaphore shows itself, and the
+	// test must be red on either:
+	//
+	//   - a fifth delivery starts (`over`);
+	//   - Tick RETURNS. With 8 hosts and 4 slots it cannot: it takes the slot
+	//     before launching each host's goroutine, so it is parked on the
+	//     semaphore until a delivery finishes — and none can while the gate
+	//     is shut.
+	//
+	// Watching the peak after the fact cannot do this job: opening the gate
+	// drains `cur` faster than a fifth delivery would ever be observed, which
+	// is why the earlier shape passed 25/25 with the semaphore quadrupled.
+	select {
+	case <-d.over:
+		t.Fatalf("%d deliveries in flight at once, want at most MaxParallelHosts (%d)", d.peak(), MaxParallelHosts)
+	case <-tickDone:
+		t.Fatalf("Tick returned with every delivery still parked — it launched more than MaxParallelHosts (%d) hosts (peak %d)", MaxParallelHosts, d.peak())
+	case <-time.After(boundWindow):
+	}
+
 	close(d.gate) // every parked delivery finishes; the waiting hosts take the slots
 	select {
 	case <-tickDone:
@@ -574,7 +659,7 @@ func TestDeliveriesAreParallelToTheBoundAndAllComplete(t *testing.T) {
 		t.Fatal("Tick never returned after the gate opened")
 	}
 	r.wait()
-	if got := d.peak(); got > MaxParallelHosts {
+	if got := d.peak(); got > MaxParallelHosts { // belt-and-braces; the window above is the real assertion
 		t.Fatalf("%d deliveries in flight at once, want at most MaxParallelHosts (%d)", got, MaxParallelHosts)
 	}
 	for _, h := range names {
