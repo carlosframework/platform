@@ -334,7 +334,7 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	// keys, its channels and the units that exec them are all written in it.
 	// Refused here, straight after the owner gate and before the confirm card
 	// is ever rendered — a card that cannot be confirmed is worse than no card.
-	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "renamed"); msg != "" {
+	if msg, _ := s.controlPlaneRefusal(acct, app, "renamed"); msg != "" {
 		back("err", msg)
 		return
 	}
@@ -470,7 +470,7 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	// Outright, before the typed name and long before the passkey: the flag
 	// is the guard, and no gesture answers it (controlplane.go).
-	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "trashed"); msg != "" {
+	if msg, _ := s.controlPlaneRefusal(acct, app, "trashed"); msg != "" {
 		back("err", msg)
 		return
 	}
@@ -555,6 +555,9 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 //
 //	owner            — a member probing this gets a stranger's answer.
 //	CSRF             — constant-time, before any pending action can be parked.
+//	control plane    — refused outright, before the typed word and before the
+//	                   passkey: this ceremony is exactly the one spec §6 rules
+//	                   insufficient for the app that IS the platform.
 //	type the BUCKET  — not the app's name: the bucket is the thing that stops
 //	                   existing, and its objects are what cannot be brought
 //	                   back. A declared-only record has no bucket, so there the
@@ -588,6 +591,20 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The sixth destructive door, and the one whose ceremony is closest to
+	// enough without being it: owner, CSRF, the typed BUCKET name and a
+	// passkey — exactly the ceremony spec §6 rules insufficient for the
+	// control plane, over an estate whose own doc says there is no trash and
+	// no undo. A guard the neighbouring door walks around reads as protection
+	// without being it (controlplane.go).
+	//
+	// The refusal is on DESTROYING the store, not on having one: a
+	// control-plane app may hold an object store like any other app, and
+	// forbidding that would be an invented constraint the spec does not make.
+	if msg, _ := s.controlPlaneRefusal(acct, app, "destroyed"); msg != "" {
+		fail(msg)
+		return
 	}
 	if s.cfg.Releases == nil {
 		fail("No deployment bucket on this host, so this console cannot read the store record — nothing was destroyed.")
@@ -697,7 +714,7 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	// The control plane does not change accounts: its releases are read from
 	// one account's prefix by every box in the fleet (controlplane.go).
-	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "moved to another account"); msg != "" {
+	if msg, _ := s.controlPlaneRefusal(acct, app, "moved to another account"); msg != "" {
 		back("err", msg)
 		return
 	}

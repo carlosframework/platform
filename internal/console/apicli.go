@@ -964,7 +964,7 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	// The control plane is not trashable at all (controlplane.go): after the
 	// byte-identical 404 above, so a stranger never learns the app exists,
 	// and before anything is written.
-	if s.refuseControlPlane(w, acct.ID, app, "trashed") {
+	if s.refuseControlPlane(w, acct, app, "trashed") {
 		return
 	}
 	if s.cfg.Releases == nil {

@@ -39,6 +39,11 @@ import (
 // otherwise msg is the sentence to show and status the code a JSON door should
 // send with it.
 //
+// The sentence NAMES THE PAGE that can clear the flag. An operator meeting one
+// of these refusals is by definition someone the platform has just stopped,
+// and "clear the control-plane flag first" without saying where is the same
+// stranded-operator problem the clear door was built to end.
+//
 // Callers MUST be past their own membership gate first — the byte-identical
 // 404 protects account membership, and consulting the flag before it would
 // turn this refusal into an oracle for which accounts hold a control-plane
@@ -48,10 +53,10 @@ import (
 // — treating an unreadable row as "not the control plane" — makes a database
 // blip the way past the guard. The error itself is logged, never returned:
 // the caller gets one fixed sentence, as with every other store failure here.
-func (s *Server) controlPlaneRefusal(accountID int64, app, verb string) (msg string, status int) {
-	cp, _, err := s.store.AppFlags(accountID, app)
+func (s *Server) controlPlaneRefusal(acct *Account, app, verb string) (msg string, status int) {
+	cp, _, err := s.store.AppFlags(acct.ID, app)
 	if err != nil {
-		log.Printf("console: control-plane check %s in account %d: %v", app, accountID, err)
+		log.Printf("console: control-plane check %s in account %s: %v", app, acct.Sqid, err)
 		return "Could not check whether " + app + " is the control plane — nothing was changed. Try again.",
 			http.StatusServiceUnavailable
 	}
@@ -59,15 +64,23 @@ func (s *Server) controlPlaneRefusal(accountID int64, app, verb string) (msg str
 		return "", 0
 	}
 	return app + " is marked as the control plane, so it cannot be " + verb +
-		" — clear the control-plane flag first if you really mean to.", http.StatusForbidden
+		" — clear the flag first on the app's Settings tab (" + s.appSettingsURL(acct, app) +
+		") if you really mean to.", http.StatusForbidden
+}
+
+// appSettingsURL is where both halves of the flag live, said in full: a CLI
+// caller has no page to be already looking at, and a browser flash pointing at
+// an absolute URL costs nothing.
+func (s *Server) appSettingsURL(acct *Account, app string) string {
+	return s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/settings"
 }
 
 // refuseControlPlane is controlPlaneRefusal for the JSON doors: it writes the
 // refusal and returns true when the caller must stop. Browser doors render
 // pages and set flashes, so they call controlPlaneRefusal directly and hand
 // msg to their own back()/fail() closure.
-func (s *Server) refuseControlPlane(w http.ResponseWriter, accountID int64, app, verb string) bool {
-	msg, status := s.controlPlaneRefusal(accountID, app, verb)
+func (s *Server) refuseControlPlane(w http.ResponseWriter, acct *Account, app, verb string) bool {
+	msg, status := s.controlPlaneRefusal(acct, app, verb)
 	if msg == "" {
 		return false
 	}

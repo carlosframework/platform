@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
@@ -40,8 +41,15 @@ func TestControlPlaneAppRefusesTrash(t *testing.T) {
 	if status != http.StatusForbidden {
 		t.Fatalf("trash a control-plane app = %d %v, want 403", status, out)
 	}
-	if msg := str(t, out, "error"); !strings.Contains(msg, "control plane") {
+	msg := str(t, out, "error")
+	if !strings.Contains(msg, "control plane") {
 		t.Fatalf("refusal %q does not name the flag the operator has to clear", msg)
+	}
+	// And WHERE to clear it. A CLI caller has no page in front of them, so a
+	// refusal that names the flag without naming the card strands exactly the
+	// operator it just stopped.
+	if !strings.Contains(msg, "/a/bab/apps/console/settings") {
+		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", msg)
 	}
 	present, err := fx.st.HasAppIn(OpsAccountID, "console")
 	if err != nil || !present {
@@ -210,11 +218,17 @@ func TestControlPlaneAppRefusesAccountDeletion(t *testing.T) {
 	if err != nil || acct == nil {
 		t.Fatalf("AccountBySqid(%q) = %+v %v", sqid, acct, err)
 	}
-	if _, err := fx.st.CreateAppIn(acct.ID, "console", "paul@keymail.dev", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := fx.st.SetAppControlPlane(acct.ID, "console", true); err != nil {
-		t.Fatal(err)
+	// TWO flagged apps, because the refusal LOOPS: a guard that stopped at the
+	// first row would name one app and leave the operator to discover the
+	// other by trying again (coordinator ruling 7 — an account may hold more
+	// than one).
+	for _, app := range []string{"console", "keymail"} {
+		if _, err := fx.st.CreateAppIn(acct.ID, app, "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.st.SetAppControlPlane(acct.ID, app, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	status, loc, body := postForm(t, c, fx.ts.URL+"/a/"+sqid+"/delete",
 		url.Values{"csrf": {csrf}, "confirm": {"Testco"}})
@@ -229,8 +243,13 @@ func TestControlPlaneAppRefusesAccountDeletion(t *testing.T) {
 	}
 	// The flash must name the app and the flag, or the operator cannot act.
 	_, _, page := get(t, c, fx.ts.URL+"/a/"+sqid+"/settings")
-	if !strings.Contains(page, "control plane") || !strings.Contains(page, "console") {
-		t.Fatalf("refusal flash names neither the flag nor the app:\n%s", page)
+	if !strings.Contains(page, "control plane") {
+		t.Fatalf("refusal flash does not name the flag:\n%s", page)
+	}
+	for _, app := range []string{"console", "keymail"} {
+		if !strings.Contains(page, app) {
+			t.Fatalf("refusal flash does not name %q — the loop stopped early:\n%s", app, page)
+		}
 	}
 }
 
@@ -380,6 +399,17 @@ func TestMemberCannotClearTheControlPlaneFlag(t *testing.T) {
 	if cp, _, err := fx.st.AppFlags(OpsAccountID, "console"); err != nil || !cp {
 		t.Fatalf("AppFlags after a member's attempt = %v %v, want true (still flagged)", cp, err)
 	}
+	// The 404 above has to be the OWNER GATE's, not a missing route: an
+	// unregistered path answers a member exactly the same way, so without this
+	// the test would still pass with the door deleted.
+	fx.setUser("paul@keymail.dev")
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-cp-clear-owner-probe")
+	status, loc, _ = postForm(t, owner, fx.u("/apps/console/control-plane/clear"),
+		url.Values{"csrf": {sessionToken(t, fx, owner)}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("the OWNER on the same URL = %d -> %q, want the handler's step-up — the member's 404 may just be a missing route", status, loc)
+	}
 }
 
 // TestOwnerSetsTheControlPlaneFlagWithoutAPasskey is the other half of the
@@ -443,5 +473,100 @@ func TestMemberCannotSetTheControlPlaneFlag(t *testing.T) {
 	}
 	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || cp {
 		t.Fatalf("AppFlags after a member's attempt = %v %v, want false", cp, err)
+	}
+	// Same proof as the clear door's: an owner must REACH the handler on this
+	// URL, or the member's 404 is indistinguishable from a route that is not
+	// registered at all.
+	fx.setUser("paul@keymail.dev")
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-cp-set-owner-probe")
+	status, loc, _ = postForm(t, owner, fx.u("/apps/titogo/control-plane/set"),
+		url.Values{"csrf": {sessionToken(t, fx, owner)}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings") {
+		t.Fatalf("the OWNER on the same URL = %d -> %q, want the handler's redirect — the member's 404 may just be a missing route", status, loc)
+	}
+	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || !cp {
+		t.Fatalf("AppFlags after the owner's probe = %v %v, want true", cp, err)
+	}
+}
+
+// TestControlPlaneAppRefusesStoreDestroy: the sixth destructive door. Its
+// ceremony — owner, CSRF, the typed BUCKET name, a passkey — is exactly the
+// ceremony spec §6 rules insufficient for the control plane, and what it
+// destroys (bucket, objects, IAM principal, credentials, record) has, by its
+// own doc, no trash and no undo. Refused before the typed word and before the
+// passkey, so the answer is the settings tab rather than a Keymail round trip.
+func TestControlPlaneAppRefusesStoreDestroy(t *testing.T) {
+	fx, _ := controlPlaneFixture(t, "code-cp-store")
+	putRecord(t, fx, "console", &objstore.Record{
+		Declared: &objstore.Declared{EnvPrefix: objstore.DefaultEnvPrefix, At: time.Now(), By: "paul@keymail.dev"},
+	})
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/apps/console/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {"console"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("destroy a control-plane app's store = %d -> %q:\n%s", status, loc, body)
+	}
+	if loc != fx.path("/apps/console/settings") {
+		t.Fatalf("refusal redirected to %q, want the settings tab — a Keymail redirect means the guard ran too late", loc)
+	}
+	if rec := storedRecord(t, fx, "console"); rec == nil {
+		t.Fatal("the store record was destroyed despite the control-plane flag")
+	}
+	// Cleared, the same door works — the refusal is the flag's, not the store's.
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "console", false); err != nil {
+		t.Fatal(err)
+	}
+	status, loc, body = postGated(t, fx, c, fx.u("/apps/console/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {"console"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/console/settings") {
+		t.Fatalf("destroy after clearing the flag = %d -> %q:\n%s", status, loc, body)
+	}
+	if rec := storedRecord(t, fx, "console"); rec != nil {
+		t.Fatalf("the declaration survived a destroy that should have worked: %+v", rec)
+	}
+}
+
+// TestControlPlaneLookupFailureRefuses pins the named project constraint: "a
+// lookup failure must REFUSE, not fall through". Treating an unreadable row as
+// "not the control plane" would make a database blip the way past every guard
+// in this file — and `cp, _, _ := s.store.AppFlags(...)` reads like harmless
+// tidying, so this is the branch a later simplification inverts.
+//
+// The column is dropped rather than the database closed, deliberately: closing
+// it would break the token lookup and the app 404 first, and the request would
+// never reach the flag at all. Dropping ONE column leaves every other reader
+// working and fails exactly AppFlags.
+func TestControlPlaneLookupFailureRefuses(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-blip")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	if _, err := fx.st.db.Exec(`ALTER TABLE apps DROP COLUMN control_plane`); err != nil {
+		t.Fatalf("drop the flag column: %v", err)
+	}
+
+	// The JSON door: 503, not the 200 a fall-through would give.
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/delete", map[string]string{}, token)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("trash with an unreadable flag = %d %v, want 503", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "Could not check") {
+		t.Fatalf("refusal %q does not say the check itself failed", msg)
+	}
+	if present, err := fx.st.HasAppIn(OpsAccountID, "console"); err != nil || !present {
+		t.Fatalf("app row after a refused trash: HasAppIn = %v %v, want true (untouched)", present, err)
+	}
+
+	// The browser door: the flash, the trash page, and no passkey demanded —
+	// postForm, so a step-up redirect would show rather than be walked.
+	status, loc, body := postForm(t, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"console"}, "confirm": {"console"}})
+	if status != http.StatusSeeOther || loc != fx.path("/trash") {
+		t.Fatalf("purge with an unreadable flag = %d -> %q, want the trash page's flash:\n%s", status, loc, body)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+fx.path("/trash")); !strings.Contains(page, "Could not check") {
+		t.Fatalf("purge refusal flash does not say the check failed:\n%s", page)
 	}
 }

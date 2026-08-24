@@ -331,7 +331,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// prefix holds the release history the fleet is RUNNING. Refused before
 	// the typed name and before the passkey — neither gesture can answer the
 	// flag, and asking for one would only spend it (controlplane.go).
-	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "deleted"); msg != "" {
+	if msg, _ := s.controlPlaneRefusal(acct, app, "deleted"); msg != "" {
 		fail(msg)
 		return
 	}
