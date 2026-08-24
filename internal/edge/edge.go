@@ -695,15 +695,23 @@ func (e *Edge) current() map[string]upstream {
 	return nil
 }
 
-// currentHosts lists the hosts of PLATFORM-minted routes only
-// (upstream.route.Platform == true) — the wildcard manager's view of the
-// route table for parent derivation. Not every served host: parents are
-// derived from these hosts, and if a custom domain shaped like
-// x.y.<apps-domain> ever entered the route table, it would mint a wildcard
+// currentHosts lists the hosts of platform-minted routes — rows the console
+// minted directly (Platform) or the provisioning reconciler minted from a
+// bucket record (Provisioned) — the wildcard manager's view of the route
+// table for parent derivation. Not every served host: parents are derived
+// from these hosts, and if a custom domain shaped like x.y.<apps-domain>
+// ever entered the route table by some other path, it would mint a wildcard
 // parent and burn a Let's Encrypt issuance on something the wildcard was
-// never meant to cover. Platform-minted app routes set Platform:true; static
-// parents (e.g. tito's go.tito.io) come from CARLOS_WILDCARD_DOMAINS via env,
-// so they are unaffected by this filter.
+// never meant to cover. Provisioned rows are admitted since 2026-08-24: a
+// box whose routes are ALL records-provisioned (every multi-region edge, and
+// any new account on a single box) derived no parents at all and could not
+// serve a single mirrored wildcard — found on the first three-region
+// flagship roll. A provisioned CUSTOM domain (a static record like
+// story.carlosframework.com) is harmless here: parentsFor only mints a
+// parent for hosts exactly two labels under the apps domain, and custom
+// domains under the apps domain are refused at the console. Static parents
+// (e.g. tito's go.tito.io) come from CARLOS_WILDCARD_DOMAINS via env, so
+// they are unaffected by this filter.
 //
 // Attached hostnames (#151) are excluded by the !up.alias half: an alias
 // entry carries the PRIMARY's route row verbatim, Platform flag included, so
@@ -713,7 +721,7 @@ func (e *Edge) currentHosts() []string {
 	m := e.current()
 	out := make([]string, 0, len(m))
 	for h, up := range m {
-		if up.route.Platform && !up.alias {
+		if (up.route.Platform || up.route.Provisioned) && !up.alias {
 			out = append(out, h)
 		}
 	}
