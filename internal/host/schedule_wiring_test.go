@@ -81,7 +81,7 @@ func TestDeliverViaReportsContextError(t *testing.T) {
 // a route with no socket is an error, not a dial to an empty path.
 func TestActivatorDelivererRefusesSocketlessRoute(t *testing.T) {
 	req := httptest.NewRequest("POST", "http://a.bab.oncarlos.com/jobs/x", nil)
-	got, err := activatorDeliverer{}.Deliver(context.Background(), registry.Route{Host: "a.bab.oncarlos.com"}, req)
+	got, err := (&activatorDeliverer{}).Deliver(context.Background(), registry.Route{Host: "a.bab.oncarlos.com"}, req)
 	if got != 0 || err == nil || !strings.Contains(err.Error(), "no socket") {
 		t.Fatalf("socketless route → %d %v; want 0 and a no-socket error", got, err)
 	}

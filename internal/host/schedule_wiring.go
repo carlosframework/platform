@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -74,7 +75,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 	sd := &scheduleDeps{
 		runner: &schedule.Runner{
 			Reg:     reg,
-			Deliver: activatorDeliverer{svc: svc},
+			Deliver: &activatorDeliverer{svc: svc},
 			Token:   scheduleToken(dd),
 			Event:   event,
 			Box:     box,
@@ -98,6 +99,38 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 	sd.conv = schedule.NewConverger(reg, store, box, report)
 	sd.runner.Report = report
 	return sd
+}
+
+// armSchedule is the agent's arming switch for scheduled work, lifted out of
+// agent.go so the decision itself can be tested rather than only its parts.
+//
+// storeErr is openDeployStore's error, and the three arms are not
+// interchangeable:
+//
+//   - a deploy store: both halves. Declarations converge into rows and every
+//     fire reports back to the bucket.
+//   - NO store but an armed activator: the RUNNER ALONE, no converger, no
+//     reports. This is the arm a review found missing (I6). A box that mounts
+//     the control socket's schedule verbs accepts once-timers from its own
+//     instances (spec §7.2) straight into the registry — and a box that
+//     accepts a timer must fire it. Gating the runner on the store would have
+//     left those rows sitting in the table forever.
+//   - neither: nothing at all, since nothing could write a row or fire one.
+//
+// It returns nil for that last arm, which every caller (and scheduleLegFor,
+// and converge) already tolerates.
+func armSchedule(reg *registry.Registry, store release.Store, storeErr error, svc *activator.Service, sink activator.EventSink, dd string) *scheduleDeps {
+	switch {
+	case storeErr == nil:
+		log.Printf("agent: scheduled work armed (converge on serial + hourly; runner every 15s)")
+		return newScheduleDeps(reg, store, svc, sink, dd)
+	case svc != nil:
+		log.Printf("agent: schedules from the bucket are off (%v); once-timers registered by instances still run (runner every 15s)", storeErr)
+		return newScheduleDeps(reg, nil, svc, sink, dd)
+	default:
+		log.Printf("agent: scheduled work disabled: %v", storeErr)
+		return nil
+	}
 }
 
 // scheduleToken is the runner's Token: ensure-then-read on the activator's
@@ -128,13 +161,27 @@ func scheduleToken(dd string) func(host string) (string, error) {
 	}
 }
 
+// convergePassTimeout bounds ONE converge pass. The agent's three call sites
+// (the seed and the serial leg in fastConvergeLoop, the hourly floor in
+// adoptLoop) all hand this context.Background() — an unbounded context — and
+// a pass is store-bound: a bucket that accepts a connection and then never
+// answers would park the pass, and with it every caller queued on
+// Converger's own mutex, for as long as the process lives. Generous on
+// purpose: a pass reads one object per app plus the run signal, so minutes
+// is far past any healthy bucket and still finite. The floors underneath
+// (hourly, and the next serial move) are what recover a pass cut short.
+const convergePassTimeout = 5 * time.Minute
+
 // converge runs one converger pass, or nothing on a box with no deploy
 // store. The agent's three call sites go through this so none of them can
-// reach into a nil conv.
+// reach into a nil conv — and so that all three get the timeout above
+// rather than each remembering to apply it.
 func (sd *scheduleDeps) converge(ctx context.Context) error {
 	if sd == nil || sd.conv == nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, convergePassTimeout)
+	defer cancel()
 	return sd.conv.Pass(ctx)
 }
 
@@ -163,9 +210,58 @@ func scheduleLegFor(sd *scheduleDeps) func(ctx context.Context) {
 //     in-flight count holds it open. No separate keep-awake to get wrong.
 //   - the tick never leaves the box: no DNS, no TLS, no edge auth, nothing an
 //     outsider could aim at the same path.
-type activatorDeliverer struct{ svc *activator.Service }
+type activatorDeliverer struct {
+	svc *activator.Service
 
-func (d activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
+	// proxies caches one unix proxy — and therefore one http.Transport, and
+	// therefore one connection pool — per socket path. A fresh Transport per
+	// delivery meant a fresh TCP-over-unix connection for every tick and a
+	// pool that was thrown away unread; a schedule that fires every minute
+	// paid a dial (and the runtime a goroutine pair) each time for nothing.
+	// Keyed by socket path rather than host because the path is what the
+	// Transport actually dials: a route re-pointed at a new socket gets a new
+	// entry rather than a pool aimed at the old file.
+	//
+	// Bounded two ways: an entry is dropped when its delivery errors (a
+	// socket that would not answer is exactly the one whose pooled
+	// connections are worthless), and the whole map is dropped if it ever
+	// passes maxProxyCache — this box has one socket per exec instance, so
+	// the ceiling is only ever reached by a fleet far larger than one box
+	// holds, and a rebuild costs one dial per live schedule.
+	mu      sync.Mutex
+	proxies map[string]http.Handler
+}
+
+// maxProxyCache is that ceiling. Deliberately well above the number of
+// exec instances a box runs (the 1000-per-host timer cap is per host, not
+// per box) so the reset is a safety net, never a working mechanism.
+const maxProxyCache = 512
+
+// proxyFor is the cached unix proxy for socket.
+func (d *activatorDeliverer) proxyFor(socket string) http.Handler {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if p, ok := d.proxies[socket]; ok {
+		return p
+	}
+	if d.proxies == nil {
+		d.proxies = map[string]http.Handler{}
+	} else if len(d.proxies) >= maxProxyCache {
+		clear(d.proxies)
+	}
+	p := edge.UnixProxy(socket)
+	d.proxies[socket] = p
+	return p
+}
+
+// dropProxy forgets socket's proxy, and with it its connection pool.
+func (d *activatorDeliverer) dropProxy(socket string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.proxies, socket)
+}
+
+func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
 	if rt.Socket == "" {
 		// An addr-backed (or tunnel-backed) route has no socket to dial from
 		// here. Converge only ever writes rows for exec-backed instances, so
@@ -173,7 +269,7 @@ func (d activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req 
 		// to an empty path (which would be a connect-refused every 15s).
 		return 0, errors.New("no socket for route " + rt.Host)
 	}
-	proxy := edge.UnixProxy(rt.Socket)
+	proxy := d.proxyFor(rt.Socket)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// ServeHTTP reports false for a route it does not manage (not an
 		// instance, or not hibernate-flagged); that route is proxied straight,
@@ -183,6 +279,13 @@ func (d activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req 
 		}
 	})
 	status, err := deliverVia(ctx, h, rt, req)
+	if err != nil {
+		// Anything that did not come back as an HTTP status — a refused
+		// wake, a socket that would not dial, a deadline — retires this
+		// socket's pool. The next tick dials fresh; a route that has gone
+		// away leaves nothing behind.
+		d.dropProxy(rt.Socket)
+	}
 	if err != nil && ctx.Err() == nil {
 		// Redacted for the same reason as the token error: this string is
 		// the row's last_status. The context's own error is left alone —

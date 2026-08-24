@@ -322,14 +322,13 @@ func RunAgent(args []string) {
 	// a console bump fires the fast one); Converger.Pass serializes itself on
 	// its own mutex, so no call site here needs one.
 	//
-	// The two halves arm on different conditions. Declared schedules live in
-	// the bucket, so the converger needs the deploy store. The RUNNER needs
-	// only the registry: once-timers are registered by instances on their
-	// control socket (mounted above, Timers: reg, whenever the activator is
-	// armed) straight into this box's rows, and a box that mounts the verb
-	// must also fire what it accepts — so the runner starts whenever the
-	// activator is armed, store or no store. One line each way, like every
-	// other optional loop.
+	// The two halves arm on different conditions — armSchedule
+	// (schedule_wiring.go) is that switch, and carries the why. In short:
+	// declared schedules live in the bucket, so the converger needs the
+	// deploy store; the RUNNER needs only the registry, because once-timers
+	// are registered by instances on their control socket (mounted above,
+	// Timers: reg, whenever the activator is armed) straight into this box's
+	// rows, and a box that mounts the verb must also fire what it accepts.
 	//
 	// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
 	// a nil one handed to an interface parameter is NOT a nil interface —
@@ -338,18 +337,8 @@ func RunAgent(args []string) {
 	if logSink != nil {
 		sink = logSink
 	}
-	var sd *scheduleDeps
 	schedStore, schedErr := openDeployStore(context.Background())
-	switch {
-	case schedErr == nil:
-		sd = newScheduleDeps(reg, schedStore, svc, sink, dd)
-		log.Printf("agent: scheduled work armed (converge on serial + hourly; runner every 15s)")
-	case svc != nil:
-		sd = newScheduleDeps(reg, nil, svc, sink, dd)
-		log.Printf("agent: schedules from the bucket are off (%v); once-timers registered by instances still run (runner every 15s)", schedErr)
-	default:
-		log.Printf("agent: scheduled work disabled: %v", schedErr)
-	}
+	sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
 	if sd != nil {
 		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
 	}
