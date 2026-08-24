@@ -2747,9 +2747,13 @@ func TestPassProductionOffStillRatchets(t *testing.T) {
 // ---- WithStartUnit: the rollback must not leave the service down ----
 
 // startUnitFixture is the shared setup of the WithStartUnit tests: one
-// named-unit-shaped route live on "old" (staged locally, symlink pointed),
-// with "new" promoted at the channel head. canary/* so no bake window
-// applies.
+// plain instance route live on "old" (staged locally, symlink pointed), with
+// "new" promoted at the channel head; canary/* so no bake window applies.
+// The route carries no Unit column — this package never reads it (the
+// named-unit shape lives in internal/host's dispatch). What these tests
+// model is the CALLBACK CONTRACT: a restart that fails the way a named
+// unit's does (returns the error), and a start capability handed in through
+// WithStartUnit.
 func startUnitFixture(t *testing.T, host string) (context.Context, *registry.Registry, Store, ed25519.PublicKey, string) {
 	t.Helper()
 	s := NewDirStore(t.TempDir())
@@ -2814,8 +2818,21 @@ func TestSecondPassOverAStillBrokenBuildDoesNotStamp(t *testing.T) {
 	host := "console.example.com"
 	ctx, reg, s, pub, opt := startUnitFixture(t, host)
 
-	restart := func(string) error { return errors.New("still broken") }
-	start := func(string) error { return nil }
+	// The fake is STATEFUL, and the state is the whole defect narrative: a
+	// failed restart leaves the unit DOWN, and try-restart on a not-running
+	// unit is an exit-0 NO-OP. With the fix reverted (no start on rollback)
+	// pass 1 leaves running=false, pass 2's restart returns nil, and
+	// SetVersions stamps "new" — this test's assertion fires. An
+	// unconditionally-erroring fake could not fail on that revert.
+	running := true
+	restart := func(string) error {
+		if !running {
+			return nil // try-restart is a no-op on a stopped unit
+		}
+		running = false // the failed restart left it down
+		return errors.New("still broken")
+	}
+	start := func(string) error { running = true; return nil }
 	for i := 0; i < 2; i++ {
 		if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
 			t.Fatalf("pass %d: %v", i, err)
@@ -2884,6 +2901,47 @@ func TestSuccessfulRestartNeverConsultsStart(t *testing.T) {
 	}
 	if v, _ := LiveVersion(opt, host); v != "new" {
 		t.Fatalf("live = %q, want new", v)
+	}
+}
+
+// TestFailedRollbackStartsNothing: the start is gated on the rollback
+// having HAPPENED, not on a previous version existing. "Link present,
+// staged version gone" is a documented real state (materialize.go — an
+// operator's /opt cleanup, a partially restored volume): PointLive refuses
+// to repoint at a version directory that is not there, the symlink still
+// names the refused build, and a start would launch exactly that build.
+// The refusal is also no longer silent — the pass says the rollback failed.
+func TestFailedRollbackStartsNothing(t *testing.T) {
+	host := "console.example.com"
+	ctx, reg, s, pub, opt := startUnitFixture(t, host)
+
+	// The operator's cleanup: old's staged directory is gone, so the
+	// rollback's PointLive will refuse. The live symlink still dangles at
+	// old, which is how adoptHost sees cur = "old" and attempts the update.
+	if err := os.RemoveAll(filepath.Dir(VersionPath(opt, "bab", "old", "console"))); err != nil {
+		t.Fatal(err)
+	}
+
+	restart := func(string) error { return errors.New("Job for console.service failed") }
+	start := func(h string) error {
+		t.Fatalf("start consulted for %q after a rollback that DID NOT HAPPEN — the symlink still names the refused build", h)
+		return nil
+	}
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+			t.Fatalf("Pass: %v", err)
+		}
+	})
+	if !strings.Contains(out.String(), "could not roll the symlink back") {
+		t.Fatalf("printed %q, want the failed rollback reported instead of swallowed", out.String())
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("a build whose restart failed was stamped")
 	}
 }
 

@@ -915,6 +915,19 @@ const (
 	fastFullClamp   = 5 * time.Second
 	fastBackoffBase = 2 * time.Second
 	fastBackoffCap  = 5 * time.Minute
+
+	// The restart-failure hold (noteRestartFailed) starts higher and caps
+	// higher than the staging backoff above, because what it bounds is not
+	// a retry's COST to this box but a service CYCLE on a tenant's process:
+	// re-attempting a version whose restart just failed repoints, performs a
+	// REAL restart of the running old service, fails, rolls back and starts
+	// it again — retrying that 2 seconds later is near-certain to do it all
+	// again. 30s → 15m doubling means a persistently broken head costs a
+	// handful of honest cycles in its first half hour and then four an hour
+	// from this loop, with the hourly floors' one-each on top — instead of
+	// one every other second for as long as the broken head stands.
+	fastRestartBackoffBase = 30 * time.Second
+	fastRestartBackoffCap  = 15 * time.Minute
 )
 
 // fastDeps is one fastConvergeLoop's state and seams — a struct so the tick
@@ -933,7 +946,19 @@ type fastDeps struct {
 	lastFull     time.Time
 	notBefore    map[string]time.Time
 	step         map[string]time.Duration
-	serialBroken bool // last ReadSerial failed and was logged; reset on success
+	restartHold  map[string]*restartFailure // hosts held out of the sweep after a failed restart; see noteRestartFailed
+	serialBroken bool                       // last ReadSerial failed and was logged; reset on success
+}
+
+// restartFailure is one host's cross-pass memo of a version its restart
+// refused: which version failed, the current hold step, and when the sweep
+// may try that host again. Kept on the loop (fastDeps), never in
+// release.Pass — the pass stays stateless; this loop is the caller whose
+// cadence needs the bound.
+type restartFailure struct {
+	ver       string
+	step      time.Duration
+	notBefore time.Time
 }
 
 // fastPassOpts is the option set EVERY fast-converge pass carries — the
@@ -1021,6 +1046,19 @@ func (d *fastDeps) fastMembers(now time.Time) []string {
 		if !release.Adoptable(rt) || seen[rt.Host] {
 			continue
 		}
+		// A host inside its restart-failure hold is outside the sweep
+		// entirely — canary or unstaged. Sweeping it again at this cadence
+		// would repoint, cycle the RUNNING old service through a restart
+		// that is going to fail, roll back and start it again, every 2-3
+		// seconds for as long as the broken head stands (before the
+		// rollback-start fix that flap self-terminated after two ticks — by
+		// stamping the lie instead). The hourly floors still retry held
+		// hosts; a console promote's serial bump still converges them
+		// immediately (fullPass is not membership-gated); and a restart that
+		// SUCCEEDS clears the hold at once (observeRestart).
+		if d.restartHeld(rt.Host, now) {
+			continue
+		}
 		if isCanaryRoute(rt) {
 			seen[rt.Host] = true
 			members = append(members, rt.Host)
@@ -1062,6 +1100,64 @@ func (d *fastDeps) noteUnstaged(host string, now time.Time) {
 
 // backoffFor reports host's current backoff step (zero when none recorded).
 func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
+
+// noteRestartFailed records that host's restart onto ver just failed, and
+// holds the host out of the sweep for a growing window: same version failing
+// again doubles the step (capped), a DIFFERENT version starts the hold fresh
+// at the base — a new promotion is new work, not a continuation of the old
+// failure. Keyed per host with the version recorded, rather than per
+// (host, version) pairs accumulating: one live symlink per host means one
+// version under attempt at a time, and the map stays bounded by the fleet.
+func (d *fastDeps) noteRestartFailed(host, ver string, now time.Time) {
+	if d.restartHold == nil {
+		d.restartHold = map[string]*restartFailure{}
+	}
+	m := d.restartHold[host]
+	if m == nil || m.ver != ver {
+		m = &restartFailure{ver: ver, step: fastRestartBackoffBase}
+	} else if m.step *= 2; m.step > fastRestartBackoffCap {
+		m.step = fastRestartBackoffCap
+	}
+	m.notBefore = now.Add(m.step)
+	d.restartHold[host] = m
+}
+
+// restartHeld reports whether host is inside its restart-failure hold.
+func (d *fastDeps) restartHeld(host string, now time.Time) bool {
+	m := d.restartHold[host]
+	return m != nil && now.Before(m.notBefore)
+}
+
+// observeRestart wraps the restart dispatch so this loop SEES its outcomes —
+// the seam the restart-failure hold feeds on. On an error the version under
+// attempt is read from the live symlink (adoptHost repoints BEFORE it
+// consults the callback, so at callback time the symlink names the version
+// being tried; the read failing degrades the memo to host-keyed, which only
+// makes the hold slightly coarser). On success the hold is cleared: the host
+// is converged, or a recovery promote just landed, and either way there is
+// nothing left to hold it out of the sweep for.
+//
+// The wrapper never SUPPRESSES a restart — suppression inside the callback
+// would return nil to adoptHost, which would stamp SetVersions over a
+// process nothing cycled: the exact lie this whole mechanism exists to
+// prevent. The hold gates sweep MEMBERSHIP (fastMembers) instead, so a held
+// host is simply not repointed at this cadence at all.
+//
+// Single-goroutine by construction, like every other fastDeps map: the
+// callback runs inside PassFilter/Pass inside fastTick, on the loop's own
+// goroutine.
+func (d *fastDeps) observeRestart(restart func(string) error) func(string) error {
+	return func(host string) error {
+		err := restart(host)
+		if err != nil {
+			ver, _ := release.LiveVersion(d.optDir, host)
+			d.noteRestartFailed(host, ver, time.Now())
+		} else {
+			delete(d.restartHold, host)
+		}
+		return err
+	}
+}
 
 // fastTick is one fast-converge tick — two independent jobs (spec §3-§4):
 //
@@ -1176,7 +1272,12 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	}
 	dd := dataDir()
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc))
+	// d is built empty first so the restart dispatch can be wrapped in its
+	// observer (observeRestart): a failed restart holds its host out of the
+	// sweep instead of the sweep re-cycling the service every tick. The
+	// remaining fields are filled in right below.
+	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir}
+	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
@@ -1187,40 +1288,41 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restartCache := map[[2]string]string{}
 	restartSeed(ctx, reg, store, dd, restartCache)
 	restartBounce := bounceFn(svc)
-	d := &fastDeps{
-		reg: reg, store: store, pub: pub, optDir: optDir,
-		restart: restart, passOpts: opts,
-		// The serial-triggered full pass set, in spec order: mint routes
-		// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
-		// their config. Each error is one log line, never fatal — the hourly floors
-		// stand underneath every leg.
-		fullPass: func(ctx context.Context) {
-			if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
-				log.Printf("agent: fast converge reconcile: %v", err)
+	d.restart = restart
+	d.passOpts = opts
+	// The serial-triggered full pass set, in spec order: mint routes
+	// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
+	// their config. Each error is one log line, never fatal — the hourly floors
+	// stand underneath every leg. Not membership-gated by the restart hold:
+	// a serial bump is an explicit console action, bounded by whoever keeps
+	// making it — and it is what lets a recovery promote through the console
+	// converge immediately even mid-hold.
+	d.fullPass = func(ctx context.Context) {
+		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
+			log.Printf("agent: fast converge reconcile: %v", err)
+		}
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+			log.Printf("agent: fast converge alias pass: %v", err)
+		}
+		if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
+			log.Printf("agent: fast converge adopt pass: %v", err)
+		}
+		if priv != nil {
+			if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
+				log.Printf("agent: fast converge config sync: %v", err)
 			}
-			if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
-				log.Printf("agent: fast converge alias pass: %v", err)
-			}
-			if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
-				log.Printf("agent: fast converge adopt pass: %v", err)
-			}
-			if priv != nil {
-				if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
-					log.Printf("agent: fast converge config sync: %v", err)
-				}
-			}
-		},
-		// The restart leg: this process's own children bounced here, everything
-		// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
-		// above — see fastTick's comment for both reasons.
-		restartLeg: func(ctx context.Context) {
-			routes, err := reg.List()
-			if err != nil {
-				log.Printf("agent: restart check: list routes: %v", err)
-				return
-			}
-			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
-		},
+		}
+	}
+	// The restart leg: this process's own children bounced here, everything
+	// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
+	// above — see fastTick's comment for both reasons.
+	d.restartLeg = func(ctx context.Context) {
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: restart check: list routes: %v", err)
+			return
+		}
+		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
 	for {
@@ -2097,15 +2199,21 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryR
 // over. (The converged-daemon rollback is caps.Restore's business, not
 // this callback's — see release.WithStartUnit.)
 //
-// This cannot wake anything: it fires only after a try-restart of the named
-// unit returned non-zero, and try-restart exits 0 on a loaded-but-stopped
-// unit — so a deliberately stopped service never produces the error that
-// reaches this, and a unit whose name resolves to nothing gives systemctl
-// start nothing to bring up either.
+// This cannot wake anything, twice over. By ARGUMENT: it fires only after a
+// try-restart of the named unit returned non-zero, and try-restart exits 0
+// on a loaded-but-stopped unit — so a deliberately stopped service never
+// produces the error that reaches this, and a unit whose name resolves to
+// nothing gives systemctl start nothing to bring up either. And by
+// STRUCTURE: a Hibernate-flagged route starts nothing here, full stop. That
+// guard costs nothing real — provision refuses the addr-with-hibernate
+// shape, so no legitimate named-unit route hibernates, and the only
+// hibernating+Unit row is the misconfiguration restart.go already documents
+// — and it turns "an adopt path cannot wake a sleeper" back into a property
+// of the code's shape rather than of an argument about systemd exit codes.
 func makeStartRoute(reg *registry.Registry, startUnit func(unit string) error) func(host string) error {
 	return func(host string) error {
 		rt, err := reg.Get(host)
-		if err != nil || rt == nil || rt.Unit == "" {
+		if err != nil || rt == nil || rt.Hibernate || rt.Unit == "" {
 			return nil
 		}
 		return startUnit(rt.Unit)
