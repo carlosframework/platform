@@ -269,3 +269,115 @@ func TestControlPlaneRetentionRefusesAServiceButNotAPerson(t *testing.T) {
 		t.Fatalf("a PERSON setting retention on the control plane = %d %v, want 200 — only the service is barred", status, out)
 	}
 }
+
+// TestServiceMayPreviewRetentionButNotApplyIt: a preview writes nothing, and
+// refusing it would leave CI no way to see what a policy WOULD do before a
+// person applies it. The refusal is scoped to the branch that mutates.
+func TestServiceMayPreviewRetentionButNotApplyIt(t *testing.T) {
+	fx, _ := controlPlaneFixture(t, "code-cp-dryrun")
+	svc := serviceToken(t, fx.st, OpsAccountID, "ci", "console", svcrole.Publish)
+
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/retention",
+		map[string]any{"keep": release.KeepFloor, "dry_run": true}, svc)
+	if status != http.StatusOK {
+		t.Fatalf("a SERVICE previewing retention on the control plane = %d %v, want 200", status, out)
+	}
+	if dry, _ := out["dry_run"].(bool); !dry {
+		t.Fatalf("preview answer is not a dry run: %v", out)
+	}
+	// The same credential, the same door, the branch that writes: refused.
+	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/retention",
+		map[string]any{"keep": release.KeepFloor}, svc)
+	if status != http.StatusForbidden {
+		t.Fatalf("a SERVICE applying retention = %d %v, want 403", status, out)
+	}
+	// And `off`, which is a write of its own shape.
+	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/retention",
+		map[string]any{"off": true}, svc)
+	if status != http.StatusForbidden {
+		t.Fatalf("a SERVICE clearing retention = %d %v, want 403", status, out)
+	}
+}
+
+// TestOwnerClearsTheControlPlaneFlag is the door the refusals point at. Every
+// refusal in this file says "clear the control-plane flag first"; without a
+// way to do that, the sentence instructs an operator to do something
+// impossible on the exact path where they are already blocked.
+//
+// Browser-only and passkey-gated by design (spec §6): setting the flag is
+// easy (the CLI, at claim time), clearing it is hard. There is deliberately
+// no API clear door — the console's fresh-auth 403 is a dead end for an API
+// caller, so a CLI clear would be either ungated or unusable.
+func TestOwnerClearsTheControlPlaneFlag(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-clear")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// The page has to OFFER it, or the door might as well not exist.
+	if _, _, page := get(t, c, fx.u("/apps/console/settings")); !strings.Contains(page, "/apps/console/control-plane/clear") {
+		t.Fatalf("the settings page offers no way to clear the flag:\n%s", page)
+	}
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/console/control-plane/clear"),
+		url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("clear the flag = %d -> %q:\n%s", status, loc, body)
+	}
+	cp, _, err := fx.st.AppFlags(OpsAccountID, "console")
+	if err != nil || cp {
+		t.Fatalf("AppFlags after a confirmed clear = %v %v, want false", cp, err)
+	}
+	// The card is state-driven: with the flag gone, so is the button.
+	if _, _, page := get(t, c, fx.u("/apps/console/settings")); strings.Contains(page, "/apps/console/control-plane/clear") {
+		t.Fatalf("the clear form is still offered on an app that is no longer flagged:\n%s", page)
+	}
+	// And the verb that was refused now works — the whole point of the door.
+	status2, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/console/delete", map[string]string{}, token)
+	if status2 != http.StatusOK {
+		t.Fatalf("trash after clearing the flag = %d %v, want 200", status2, out)
+	}
+}
+
+// TestClearingTheControlPlaneFlagDemandsAPasskey: without the step-up the
+// clear does not happen. postForm, not postGated, so the passkey round trip
+// is visible rather than walked.
+func TestClearingTheControlPlaneFlagDemandsAPasskey(t *testing.T) {
+	fx, _ := controlPlaneFixture(t, "code-cp-clear-nopasskey")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/apps/console/control-plane/clear"),
+		url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("clear without a passkey = %d -> %q, want the step-up redirect:\n%s", status, loc, body)
+	}
+	if cp, _, err := fx.st.AppFlags(OpsAccountID, "console"); err != nil || !cp {
+		t.Fatalf("AppFlags after an unconfirmed clear = %v %v, want true (still flagged)", cp, err)
+	}
+}
+
+// TestMemberCannotClearTheControlPlaneFlag proves the gate ORDER as much as
+// the permission: a member meets the byte-identical 404, and never a redirect
+// into Keymail — requireFreshAuth is LAST, so no step-up is ever offered to
+// someone who should have got a 404.
+func TestMemberCannotClearTheControlPlaneFlag(t *testing.T) {
+	fx, _ := controlPlaneFixture(t, "code-cp-clear-member")
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("kim@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-cp-clear-kim")
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, _ := postForm(t, c, fx.u("/apps/console/control-plane/clear"),
+		url.Values{"csrf": {csrf}})
+	if status != http.StatusNotFound {
+		t.Fatalf("a member clearing the flag = %d -> %q, want the byte-identical 404", status, loc)
+	}
+	if loc != "" {
+		t.Fatalf("a member was redirected to %q — step-up must never be offered ahead of the 404", loc)
+	}
+	if cp, _, err := fx.st.AppFlags(OpsAccountID, "console"); err != nil || !cp {
+		t.Fatalf("AppFlags after a member's attempt = %v %v, want true (still flagged)", cp, err)
+	}
+}

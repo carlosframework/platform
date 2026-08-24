@@ -49,6 +49,14 @@ type SettingsView struct {
 	CanRename     bool
 	RenameBlocked string
 
+	// ControlPlane: this app IS the platform, so its destructive verbs are
+	// refused until the flag is cleared (controlplane.go). Read straight
+	// from the row rather than derived, and false when the row cannot be
+	// read — the PAGE showing no card is the right failure, since the
+	// handler re-decides everything anyway and the refusals do not depend
+	// on this being rendered.
+	ControlPlane bool
+
 	// The account-move repair: MismatchTarget is the account the app's
 	// routes say it belongs to ("" when console and routes agree),
 	// TargetKnown whether this console has that account at all, and
@@ -129,6 +137,11 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	// with no bucket configured (s.cfg.Releases == nil), which used to
 	// return before reaching them and show "No domains yet" under a live
 	// route.
+	if cp, _, err := s.store.AppFlags(acct.ID, p.AppName); err != nil {
+		log.Printf("console: settings control-plane flag %s/%s: %v", acct.Sqid, p.AppName, err)
+	} else {
+		sv.ControlPlane = cp
+	}
 	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
 	sv.OnlyPlatformDomain = len(sv.Domains) > 0
 	for _, d := range sv.Domains {

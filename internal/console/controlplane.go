@@ -18,11 +18,19 @@
 //
 // The one promote-side restriction is about WHO, not whether: a person with
 // ops membership may roll the control plane, a service credential may not.
+//
+// The CLEAR door lives here too (handleAppControlPlaneClear), rather than in
+// appsettings.go with the settings tab's other writes, because the refusals it
+// unlocks are in this file and the two must be read together: every refusal
+// above ends "clear the control-plane flag first", and this is the only place
+// that sentence can be acted on.
 package console
 
 import (
+	"crypto/subtle"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -154,4 +162,68 @@ func isare(n int) string {
 		return "is"
 	}
 	return "are"
+}
+
+// handleAppControlPlaneClear takes the flag off, which is the only way past
+// every refusal in this file.
+//
+// BROWSER ONLY, and that is the design rather than a gap (spec §6). Setting
+// the flag is easy — the CLI, at claim time — and clearing it is hard: the
+// owner, in a browser, with a passkey. There is deliberately no API door: the
+// console's fresh-auth 403 is a dead end for an API caller (the same defect
+// that makes a promote gate unworkable), so a CLI clear would have to be
+// either ungated, which defeats the flag, or unusable, which is worse than
+// absent.
+//
+// The gate order is handleAppRename's, unchanged:
+//
+//	accountApp       — session, then the app's byte-identical 404.
+//	CSRF             — constant-time, before any pending action can be parked.
+//	owner            — a member probing this gets a stranger's answer.
+//	nothing to clear — a cheap refusal, so an already-clear app never costs a
+//	                   passkey touch.
+//	requireFreshAuth — LAST, so no redirect into Keymail ever happens for
+//	                   someone who should have got a 404.
+//
+// No serial bump: the flag is this console's own row and no box parses it.
+func (s *Server) handleAppControlPlaneClear(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// Fail CLOSED on an unreadable row, like every other reader of this flag:
+	// clearing what may already be clear is harmless, but a lookup error here
+	// would otherwise be reported to the operator as a successful clear.
+	cp, _, err := s.store.AppFlags(acct.ID, app)
+	if err != nil {
+		log.Printf("console: control-plane clear read %s/%s: %v", acct.Sqid, app, err)
+		back("err", "Could not read this app's control-plane setting — nothing was changed. Try again.")
+		return
+	}
+	if !cp {
+		back("err", app+" is not marked as the control plane, so there is nothing to clear.")
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	if err := s.store.SetAppControlPlane(acct.ID, app, false); err != nil {
+		log.Printf("console: control-plane clear %s/%s: %v", acct.Sqid, app, err)
+		back("err", "Could not clear the control-plane flag — nothing was changed. Try again.")
+		return
+	}
+	s.audit(acct, app, addr, "control-plane", "cleared the control-plane flag")
+	back("ok", "Cleared the control-plane flag on "+app+" — it can now be renamed, moved and deleted like any other app.")
 }
