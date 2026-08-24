@@ -336,13 +336,21 @@ runner sees it (box was down) fires **once** — §6.1's coalescing.
 ### 6.4 The instance secret: `CARLOS_ADMIN_TOKEN` becomes agent-minted
 
 The tick's authenticity rests on the instance's own admin token, and today
-nothing mints it (§1). **(decision)** `ExecBackend.Start` (and `Seed`, which
-shares `instanceEnv`) ensures `<DataDir>/<host>.env` carries
-`CARLOS_ADMIN_TOKEN` before the child is spawned: absent, it mints 32 random
-bytes as hex and appends the line (file created `0600` if missing; an
-existing value is never touched or rotated). The overlay rule already makes
-this file win over bucket config (`mergeEnv`), so the token cannot be
-clobbered by `carlos env`.
+nothing mints it (§1). **(decision)** `activator.EnsureAdminToken` ensures
+`<DataDir>/<host>.env` carries `CARLOS_ADMIN_TOKEN`: absent, it mints 32
+random bytes as hex and appends the line (the file ends up `0600` whether it
+was created or already existed in a looser mode; an existing value is never
+touched or rotated). It is called by whichever comes first — the first
+spawn (`ExecBackend.Start`), the first seed (`Seed`, which shares
+`instanceEnv`), or the runner's first tick for the host (the runner's
+`Token` is ensure-then-read, `internal/host/schedule_wiring.go`). The third
+caller matters: an instance hibernating since before the roll has no token,
+and the tick is the wake that would have minted it — a read-only `Token`
+would record "no instance token" five times and never wake it. The three
+callers are serialized on one process-wide mutex, so a tick and a visitor
+racing on a fresh host mint one token, not two lines. The overlay rule
+already makes this file win over bucket config (`mergeEnv`), so the token
+cannot be clobbered by `carlos env`.
 
 This also silently repairs the existing `/api/next-due` probe for every
 console-created instance — a bug fix riding along, noted in the PR.

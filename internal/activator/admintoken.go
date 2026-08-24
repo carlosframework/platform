@@ -13,8 +13,11 @@ package activator
 // are the actual fix. Until this file nothing on the platform minted it: Eleven's own
 // tooling wrote it by hand, console-created instances never had one at all,
 // and the next-due probe failed silently for every one of them. Minted here,
-// once, on the first spawn (or seed) that finds it missing; never rotated by
-// the platform, because the running instance already holds the value and a
+// once, by whichever comes first: the first spawn, the first seed, or the
+// schedule runner's first tick for the host (internal/host/schedule_wiring.go
+// — an instance asleep since before the roll would otherwise wait for a
+// visitor to mint the token its own tick needs). Never rotated by the
+// platform, because the running instance already holds the value and a
 // rotation behind its back would lock the agent out of its own instance.
 
 import (
@@ -23,15 +26,26 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 )
 
-// ensureAdminToken makes sure path (an instance's own <host>.env) carries a
+// adminTokenMu serializes minting across the process. Two callers can find
+// the token missing at once — the runner's tick and a visitor-triggered
+// Start for the same host — and without this both would append a line,
+// leaving a file with two tokens of which readers see the last and the
+// first spawn's child holds the first.
+var adminTokenMu sync.Mutex
+
+// EnsureAdminToken makes sure path (an instance's own <host>.env) carries a
 // CARLOS_ADMIN_TOKEN, minting one if it does not. The file is the instance's,
 // not the agent's: every other line in it is preserved untouched and an
-// existing token is never rewritten. An absent file is created 0600 — the
-// same mode the env file carries everywhere else, and the only thing standing
-// between another UNIX user on the box and the instance's secret.
-func ensureAdminToken(path string) error {
+// existing token is never rewritten. The file ends up 0600 whether it was
+// created here or already existed in a looser mode — the same mode the env
+// file carries everywhere else, and the only thing standing between another
+// UNIX user on the box and the instance's secret.
+func EnsureAdminToken(path string) error {
+	adminTokenMu.Lock()
+	defer adminTokenMu.Unlock()
 	// Read the raw bytes once: they answer both questions this needs — is a
 	// token already there, and does the file end on a line boundary.
 	raw, err := os.ReadFile(path)
@@ -61,12 +75,19 @@ func ensureAdminToken(path string) error {
 	if _, err := fmt.Fprintf(f, "%sCARLOS_ADMIN_TOKEN=%s\n", prefix, hex.EncodeToString(secret)); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
+	// O_CREATE's mode applies only to a file created here. A pre-existing
+	// file written 0644 by hand (or by an older tool) now holds a secret, so
+	// it is tightened after the append, not before: chmod on a file the
+	// write then failed on would be a change for nothing.
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
 	return nil
 }
 
 // parseEnvBytes parses an EnvironmentFile already in hand: KEY=VALUE lines,
 // blank lines and # comments skipped. It is readEnvFile's whole body (that
-// one adds the read), split out so ensureAdminToken can answer "is the token
+// one adds the read), split out so EnsureAdminToken can answer "is the token
 // set" and "does the file end in a newline" from ONE read of the file — two
 // reads could disagree, and the second one decides where the token lands.
 func parseEnvBytes(raw []byte) map[string]string {

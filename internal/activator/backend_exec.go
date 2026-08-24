@@ -284,7 +284,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	// thing a fresh instance runs, so this is usually where the token comes
 	// into existence, and instanceEnv's contract is that a seed sees the same
 	// environment the instance will.
-	if err := ensureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
 		return fmt.Errorf("admin token for %s: %w", host, err)
 	}
 	fileEnv, err := b.instanceEnv(host)
@@ -513,7 +513,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// instance with no token can neither answer /api/next-due nor accept a
 	// tick, and a wake that quietly skipped it would report a healthy instance
 	// that silently never runs its scheduled work — the #110 kind of lie.
-	if err := ensureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
 		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
 	}
 
@@ -657,7 +657,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		// line with no "stopping" line before it — that pairing, not the
 		// exit code alone, is what tells a member crash from lifecycle.
 		if p.err != nil {
-			emitEvent(b.Logs, rt, "warn", "instance exited: "+redactPaths(p.err.Error()))
+			emitEvent(b.Logs, rt, "warn", "instance exited: "+RedactPaths(p.err.Error()))
 		} else {
 			emitEvent(b.Logs, rt, "info", "instance exited (exit 0)")
 		}

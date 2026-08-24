@@ -322,23 +322,36 @@ func RunAgent(args []string) {
 	// a console bump fires the fast one); Converger.Pass serializes itself on
 	// its own mutex, so no call site here needs one.
 	//
-	// A box with no deploy store simply has no scheduled work: schedules live
-	// in the bucket, so there is nothing to converge and nowhere to report.
-	// One line, like every other optional loop.
+	// The two halves arm on different conditions. Declared schedules live in
+	// the bucket, so the converger needs the deploy store. The RUNNER needs
+	// only the registry: once-timers are registered by instances on their
+	// control socket (mounted above, Timers: reg, whenever the activator is
+	// armed) straight into this box's rows, and a box that mounts the verb
+	// must also fire what it accepts — so the runner starts whenever the
+	// activator is armed, store or no store. One line each way, like every
+	// other optional loop.
+	//
+	// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
+	// a nil one handed to an interface parameter is NOT a nil interface —
+	// the same trap the activator's Logs assignment above avoids.
+	var sink activator.EventSink
+	if logSink != nil {
+		sink = logSink
+	}
 	var sd *scheduleDeps
-	if schedStore, err := openDeployStore(context.Background()); err != nil {
-		log.Printf("agent: scheduled work disabled: %v", err)
-	} else {
-		// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
-		// a nil one handed to an interface parameter is NOT a nil interface —
-		// the same trap the activator's Logs assignment above avoids.
-		var sink activator.EventSink
-		if logSink != nil {
-			sink = logSink
-		}
+	schedStore, schedErr := openDeployStore(context.Background())
+	switch {
+	case schedErr == nil:
 		sd = newScheduleDeps(reg, schedStore, svc, sink, dd)
-		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
 		log.Printf("agent: scheduled work armed (converge on serial + hourly; runner every 15s)")
+	case svc != nil:
+		sd = newScheduleDeps(reg, nil, svc, sink, dd)
+		log.Printf("agent: schedules from the bucket are off (%v); once-timers registered by instances still run (runner every 15s)", schedErr)
+	default:
+		log.Printf("agent: scheduled work disabled: %v", schedErr)
+	}
+	if sd != nil {
+		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
 	}
 
 	go adoptLoop(reg, svc, sd)
@@ -497,8 +510,8 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 // hibernation armed simply has no children to bounce.
 //
 // sd carries the scheduled-work converger; this loop is its HOURLY floor (the
-// fast one rides the serial in fastConvergeLoop). Nil when the box has no
-// deploy store — the agent logged that once at arming.
+// fast one rides the serial in fastConvergeLoop). sd.converge is a no-op when
+// the box has no deploy store — the agent logged that once at arming.
 func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
@@ -557,10 +570,8 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps)
 		// release pass: an app whose schedules.json arrived with a new version
 		// gets its rows against the version that is actually staged. Die-free
 		// per app inside Pass — the joined error is one log line, never fatal.
-		if sd != nil {
-			if err := sd.conv.Pass(ctx); err != nil {
-				log.Printf("agent: schedule converge (hourly): %v", err)
-			}
+		if err := sd.converge(ctx); err != nil {
+			log.Printf("agent: schedule converge (hourly): %v", err)
 		}
 	}
 }
@@ -1288,10 +1299,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// up to an hour of a schedule silently not running. It also seeds the
 	// converger's etag memory, which is what makes a run signal older than this
 	// process read as history rather than as a fresh request to run.
-	if sd != nil {
-		if err := sd.conv.Pass(ctx); err != nil {
-			log.Printf("agent: schedule converge (start): %v", err)
-		}
+	if err := sd.converge(ctx); err != nil {
+		log.Printf("agent: schedule converge (start): %v", err)
 	}
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,

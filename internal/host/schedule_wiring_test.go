@@ -4,9 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -103,5 +106,55 @@ func TestStatusRecorderHeadersAndFirstLine(t *testing.T) {
 	}
 	if got := rec.Header().Get("Retry-After"); got != "5" {
 		t.Fatalf("Retry-After = %q", got)
+	}
+}
+
+// The runner's Token MINTS: an instance asleep since before the roll has no
+// CARLOS_ADMIN_TOKEN, and the wake that would mint one is the tick itself. So
+// a route with no env file gets a token from the runner's Token func, and the
+// spawn that follows (EnsureAdminToken, as Start and Seed call it) finds the
+// same one rather than appending a second.
+func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
+	dd := t.TempDir()
+	const host = "asleep.bab.oncarlos.com"
+	envPath := filepath.Join(dd, host+".env")
+	if _, err := os.Stat(envPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: env file already exists (%v)", err)
+	}
+	tok, err := scheduleToken(dd)(host)
+	if err != nil {
+		t.Fatalf("Token on a host with no env file: %v", err)
+	}
+	if len(tok) != 64 {
+		t.Fatalf("minted token = %q, want 32 random bytes as hex", tok)
+	}
+	if st, err := os.Stat(envPath); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("env file after mint: %v mode %v, want 0600", err, st.Mode().Perm())
+	}
+	// The spawn's own ensure is a no-op now, and reads back the same token.
+	if err := activator.EnsureAdminToken(envPath); err != nil {
+		t.Fatal(err)
+	}
+	again, err := scheduleToken(dd)(host)
+	if err != nil || again != tok {
+		t.Fatalf("second read = %q (%v), want the first token %q", again, err, tok)
+	}
+	raw, _ := os.ReadFile(envPath)
+	if strings.Count(string(raw), "CARLOS_ADMIN_TOKEN=") != 1 {
+		t.Fatalf("env file carries %d tokens, want 1:\n%s", strings.Count(string(raw), "CARLOS_ADMIN_TOKEN="), raw)
+	}
+}
+
+// A Token error becomes the row's last_status and from there the bucket
+// status object and `carlos schedule ls`: it must not carry the box's
+// filesystem layout.
+func TestScheduleTokenErrorCarriesNoAbsolutePath(t *testing.T) {
+	dd := filepath.Join(t.TempDir(), "missing-data-dir")
+	_, err := scheduleToken(dd)("x.bab.oncarlos.com")
+	if err == nil {
+		t.Fatal("Token succeeded with no data dir")
+	}
+	if strings.Contains(err.Error(), dd) || strings.Contains(err.Error(), "/") {
+		t.Fatalf("error leaks a path: %q", err)
 	}
 }

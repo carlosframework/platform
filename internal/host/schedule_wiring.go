@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -36,24 +37,52 @@ import (
 // etag memory is what keeps an idle box at one GET per app per pass and makes
 // a run signal exactly-once, so a second instance in another loop would
 // re-seed that memory and either replay a run or swallow one.
+//
+// The two halves have different preconditions. The converger needs the deploy
+// store (schedules live in the bucket). The runner does not: once-timers are
+// registered by instances on their own control socket (spec §7.2) straight
+// into this box's registry, so a box with an armed activator and no store
+// still has rows to fire — conv is nil there, and nothing is reported.
 type scheduleDeps struct {
-	conv   *schedule.Converger
+	conv   *schedule.Converger // nil when the box has no deploy store
 	runner *schedule.Runner
 }
 
 // newScheduleDeps assembles the converger and the runner around this agent's
 // registry, deploy store and activator.
 //
-// svc may be nil (no hibernation armed on this box): delivery then proxies
-// straight to the instance's socket, which is exactly right — an instance that
-// is not activator-managed is either already running or not this leg's problem.
-// sink may be nil (no log store): the runner simply emits no member events.
-// Callers must pass a genuinely nil interface for sink, not a nil *applog.Sink
-// — see the trap agent.go documents where logSink is threaded.
+// store may be nil (no deploy store on this box): no converger is built and
+// the runner reports nothing, but it still fires the once rows instances
+// register. svc may be nil (no hibernation armed on this box): delivery then
+// proxies straight to the instance's socket, which is exactly right — an
+// instance that is not activator-managed is either already running or not
+// this leg's problem. sink may be nil (no log store): the runner simply emits
+// no member events. Callers must pass a genuinely nil interface for sink, not
+// a nil *applog.Sink — see the trap agent.go documents where logSink is
+// threaded.
 func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator.Service, sink activator.EventSink, dd string) *scheduleDeps {
 	box, err := os.Hostname()
 	if err != nil || box == "" {
 		box = "unknown"
+	}
+	var event func(rt registry.Route, level, msg string)
+	if sink != nil {
+		event = func(rt registry.Route, level, msg string) {
+			sink.Event(release.RouteAccount(rt), rt.App, rt.Host, level, msg)
+		}
+	}
+	sd := &scheduleDeps{
+		runner: &schedule.Runner{
+			Reg:     reg,
+			Deliver: activatorDeliverer{svc: svc},
+			Token:   scheduleToken(dd),
+			Event:   event,
+			Box:     box,
+			Build:   version.Build,
+		},
+	}
+	if store == nil {
+		return sd
 	}
 	// The reporter is shared by both halves on purpose: a converge that adds a
 	// row and a tick that fires it write the SAME status object, so whichever
@@ -66,35 +95,59 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			log.Printf("schedule: report %s: %v", rt.Host, err)
 		}
 	}
-	var event func(rt registry.Route, level, msg string)
-	if sink != nil {
-		event = func(rt registry.Route, level, msg string) {
-			sink.Event(release.RouteAccount(rt), rt.App, rt.Host, level, msg)
+	sd.conv = schedule.NewConverger(reg, store, box, report)
+	sd.runner.Report = report
+	return sd
+}
+
+// scheduleToken is the runner's Token: ensure-then-read on the activator's
+// own <dataDir>/<host>.env (spec §6.4).
+//
+// Ensure, not just read, because the token is otherwise minted only when the
+// activator spawns the instance — and the tick is what would spawn it. An
+// instance asleep since before this build rolled has no token; a read-only
+// Token would record "no instance token" five times and give up, and the
+// wake that mints it would never come. EnsureAdminToken is the same call
+// Start and Seed make, serialized with them, so a tick and a visitor racing
+// on a fresh host mint ONE token.
+//
+// The error is redacted: it reaches the row's last_status and from there the
+// bucket status object and `carlos schedule ls`, and a member must not learn
+// the box's filesystem layout from it.
+func scheduleToken(dd string) func(host string) (string, error) {
+	read := schedule.TokenFromEnvFile(dd)
+	return func(host string) (string, error) {
+		if err := activator.EnsureAdminToken(filepath.Join(dd, host+".env")); err != nil {
+			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
-	}
-	return &scheduleDeps{
-		conv: schedule.NewConverger(reg, store, box, report),
-		runner: &schedule.Runner{
-			Reg:     reg,
-			Deliver: activatorDeliverer{svc: svc},
-			Token:   schedule.TokenFromEnvFile(dd), // the activator's own <host>.env
-			Event:   event,
-			Report:  report,
-			Box:     box,
-			Build:   version.Build,
-		},
+		tok, err := read(host)
+		if err != nil {
+			return "", errors.New(activator.RedactPaths(err.Error()))
+		}
+		return tok, nil
 	}
 }
 
+// converge runs one converger pass, or nothing on a box with no deploy
+// store. The agent's three call sites go through this so none of them can
+// reach into a nil conv.
+func (sd *scheduleDeps) converge(ctx context.Context) error {
+	if sd == nil || sd.conv == nil {
+		return nil
+	}
+	return sd.conv.Pass(ctx)
+}
+
 // scheduleLegFor is fastDeps.scheduleLeg for sd — a genuinely nil func when
-// scheduled work is not armed, so the tick skips the leg rather than calling a
-// closure over a nil converger.
+// there is nothing to converge (no scheduled work armed, or no deploy store
+// to read declarations from), so the tick skips the leg rather than calling
+// a closure over a nil converger.
 func scheduleLegFor(sd *scheduleDeps) func(ctx context.Context) {
-	if sd == nil {
+	if sd == nil || sd.conv == nil {
 		return nil
 	}
 	return func(ctx context.Context) {
-		if err := sd.conv.Pass(ctx); err != nil {
+		if err := sd.converge(ctx); err != nil {
 			log.Printf("agent: schedule converge: %v", err)
 		}
 	}
@@ -129,7 +182,14 @@ func (d activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req 
 			proxy.ServeHTTP(w, r)
 		}
 	})
-	return deliverVia(ctx, h, rt, req)
+	status, err := deliverVia(ctx, h, rt, req)
+	if err != nil && ctx.Err() == nil {
+		// Redacted for the same reason as the token error: this string is
+		// the row's last_status. The context's own error is left alone —
+		// the runner matches it with errors.Is to tell a timeout apart.
+		err = errors.New(activator.RedactPaths(err.Error()))
+	}
+	return status, err
 }
 
 // deliverVia is the pure core: run the handler against a recorder and turn
