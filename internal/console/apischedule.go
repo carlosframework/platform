@@ -149,6 +149,13 @@ func (s *Server) declaredSchedule(ctx context.Context, w http.ResponseWriter, r 
 // the other way round: it is the answer, not a contribution to it, so a store
 // error there is a 502.
 //
+// The line between those two is whether ListStatus could LIST at all. A
+// failed listing comes back as (nil, err) and means nothing is knowable —
+// answering 200 with `instances: []` there would print "no instance has
+// reported yet" for a bucket the console could not reach, and a member would
+// read a broken console as a fleet that has not caught up. That is a 502.
+// Some reports plus a joined error is the partial case above.
+//
 // No write budget and no audit line: it is a read.
 func (s *Server) handleAPIScheduleList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiScheduleApp(w, r, false, "this console cannot read schedules")
@@ -166,6 +173,10 @@ func (s *Server) handleAPIScheduleList(w http.ResponseWriter, r *http.Request) {
 	insts, err := schedule.ListStatus(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api schedule status %s/%s: %v", acct.Sqid, app, err)
+		if insts == nil {
+			jsonError(w, http.StatusBadGateway, "could not read instance reports — try again")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, scheduleAnswer(acct.Sqid, app, d, insts))
 }
@@ -256,9 +267,11 @@ func (s *Server) handleAPIScheduleRemove(w http.ResponseWriter, r *http.Request)
 // then announce — the same mechanism and the same rules as restart-gen.
 //
 // It answers "requested", not "fired", for restart's reason: what lands here
-// is a request in a bucket. Whether a given instance fires it depends on that
-// box seeing the serial move, and on the instance being awake — hibernating
-// ones are never woken by this.
+// is a request in a bucket. This write wakes nothing itself; each box's
+// converger marks the row due when it sees the serial move, and the box's
+// runner delivers on its next tick — waking a hibernating instance for it
+// the way a visitor would (spec §6.3) — so a fire follows within ~15s, and
+// `carlos logs` is where it shows.
 func (s *Server) handleAPIScheduleRun(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiScheduleApp(w, r, true, "this console cannot request a run")
 	if !ok {

@@ -154,10 +154,16 @@ converge that changed the host's rows:
   "unsupported": "",
   "timers": [
     {"name": "sync", "kind": "schedule", "spec": "every 6h", "path": "/jobs/sync",
-     "next_at": 1787004000, "last_at": 1786982400, "last_status": "200", "last_ms": 3210, "attempts": 0}
+     "next_at": 1787004000, "due_at": 1787004000,
+     "last_at": 1786982400, "last_status": "200", "last_ms": 3210, "attempts": 0}
   ]
 }
 ```
+
+`due_at` is the occurrence `next_at` will deliver — the value the tick's
+`X-Carlos-Schedule-At` carries (§6.3). They differ after a retry (`next_at`
+is the retry instant, `due_at` still the occurrence being retried) and are
+`0` on a row a pre-`due_at` box wrote.
 
 This is what makes `carlos schedule ls` honest for a member with no box
 access (CLAUDE.md, "Operate via API and CLI"): the declaration alone says
@@ -294,7 +300,7 @@ DueTimers(now, 64)
 | `Authorization` | `Bearer <CARLOS_ADMIN_TOKEN>` — the instance's own token (§6.4) |
 | `X-Carlos-Schedule` | the timer name |
 | `X-Carlos-Schedule-Kind` | `schedule` / `once` |
-| `X-Carlos-Schedule-At` | the unix time this occurrence was due |
+| `X-Carlos-Schedule-At` | the **occurrence**: the row's `due_at` — the natural instant a schedule was due, the `at` of a once-timer, or the moment of a `carlos schedule run`. Identical on every retry of that occurrence; moves only when the row advances. (Falls back to `next_at` on a row written before `due_at` existed.) |
 | `User-Agent` | `carlos-schedule/<build>` |
 | `Content-Length` | `0` |
 
@@ -325,10 +331,21 @@ billed wire bytes for its own tick, and a `POST` is never cache-served.
 
 **At-least-once** is the guarantee: a box that dies between wake and tick
 still has the row due, and fires it again on recovery. The handler must be
-idempotent for its occurrence (`X-Carlos-Schedule-At` is the key an app
-should dedupe on if it cares). Nothing is ever fired twice *concurrently* for
-one host: the runner serializes per host and marks the row before taking the
-next.
+idempotent for its occurrence, and `X-Carlos-Schedule-At` is that
+occurrence's key: the box stores it as `due_at`, set when a row is created
+or its spec/path changes (`= next_at`), when a fire advances the row (`=`
+the new `next_at`), and by `run` (`= now`); a **retry keeps it** — only
+`next_at` moves to the retry instant. So the five attempts of one failed
+occurrence all carry the same value, and a redelivery after a box crash
+carries the value the first attempt did. Nothing is ever fired twice
+*concurrently* for one host: the runner keeps a per-host in-flight mark
+across ticks and skips a host whose delivery is still running, and marks the
+row before taking the next.
+
+A tick launches per-host work and returns; it never waits for a delivery.
+A 20-minute handler on one host holds only its own host's next rows, never
+another host's — the bound is `MaxParallelHosts` (4) deliveries in flight
+across the box, not per tick.
 
 A timer whose `next_at` is in the past by more than one occurrence when the
 runner sees it (box was down) fires **once** — §6.1's coalescing.
@@ -401,10 +418,38 @@ Rules the doc states plainly:
   compare (seapointish's `platform.go` is the reference). A tick without a
   valid token is an internet request to that path; treat it as one.
 - Work inside the request. 2xx = done; 5xx = please retry; 4xx = don't.
-- Be idempotent per occurrence: `X-Carlos-Schedule-At` identifies it.
+- Be idempotent per occurrence: `X-Carlos-Schedule-At` identifies it, and
+  it is stable across retries — every retry of one failed occurrence
+  carries the same value, and a redelivery after a box crash carries the
+  value the first attempt did (§6.3). A schedule's value is the natural
+  instant it was due; a once-timer's is its `at`; a `carlos schedule run`
+  is its own occurrence, stamped with the moment of the run. If you record
+  which occurrences you have completed, key on this header, never on the
+  wall clock.
 - The handler is an ordinary route; the app may also call it from a
   "Sync now" button (with its own auth). Nothing about a tick is magic
   beyond the headers.
+
+What else the app can rely on:
+
+- **The token is in the environment.** `CARLOS_ADMIN_TOKEN` is in the
+  instance's process environment (minted by the platform, §6.4); compare
+  the bearer against it. Never accept a tick on a header alone.
+- **The tick looks like a request from the edge.** `Host` is the route host
+  (`acme.bdn.oncarlos.com`), and the unix-socket proxy sets
+  `X-Forwarded-Host`/`X-Forwarded-Proto` as it does for a visitor. There is
+  no client address behind a tick. Nothing the edge would have added —
+  cache, compression, usage accounting — is in the path.
+- **A long job that straddles a deploy is cut, and re-run.** A deploy
+  cycles the instance after its converge grace (~90s); a tick still open
+  at that point is cut with the process, the runner sees a transport
+  error and retries — at-least-once, so the occurrence runs again. Jobs
+  longer than that should be resumable from the occurrence key.
+- **Once-timers survive a restart, and you may re-assert them at boot.**
+  They live in the box's registry, not the process, so a restart loses
+  none. An app that keeps its own record and re-registers on start can:
+  the control socket is bound BEFORE the spawn, so `PUT /schedule/{name}`
+  works from the first line of `main`.
 
 ### 7.2 Registering a once-timer (control socket)
 
@@ -419,6 +464,14 @@ keeps its "only when true" rule).
 | `PUT /schedule/{name}` | `{"at": "2026-09-01T08:00:00Z", "path": "/jobs/remind"}` → `200` with the row. Upsert by name. `409` if `name` is a declared schedule. `at` up to 400 days ahead; a past `at` fires on the next runner tick. At most **1000** once-timers per host (`429`). |
 | `DELETE /schedule/{name}` | `204`, idempotent |
 | `GET /schedule` | this host's timers, both kinds (the §4.3 shape) |
+
+From inside the instance, with nothing but curl:
+
+```sh
+curl --unix-socket "$CARLOS_CONTROL_SOCKET" -X PUT http://carlos/schedule/remind \
+  -H "Authorization: Bearer $CARLOS_ADMIN_TOKEN" \
+  -d '{"at":"2026-09-01T08:00:00Z","path":"/jobs/remind"}'
+```
 
 **Auth (decision):** every request carries `Authorization: Bearer
 <CARLOS_ADMIN_TOKEN>` — the same token the tick presents, so the app already
@@ -474,8 +527,17 @@ seconds.
 
 Audit lines: `schedule set <name>`, `schedule rm <name>`, `schedule run
 <name>`. Store errors are logged, never returned (they carry bucket names).
-`svcroutes_test.go`'s door lists are extended — the new doors are Operate
-doors, and the test that pins the closed set must be told.
+The one exception in shape, not in rule: `GET …/schedules` answers 502 with
+a fixed sentence when the status prefix cannot be listed at all — a 200
+with `instances: []` there would read as "no instance has reported yet" for
+a bucket the console could not reach. Some reports plus an unreadable one is
+still 200 with what is knowable, the rest logged.
+
+`svcroutes_test.go` spells out only two lists: the doors a zero-role
+service principal may reach (the equality on the empty role set) and the
+families a service principal may never open. Operate doors join neither, so
+the new doors need no entry there — they are covered by the role gate
+itself.
 
 ## 9. The CLI: `carlos schedule`
 
@@ -547,7 +609,12 @@ Verified live, in this order, with zero box access:
 
 1. `carlos schedule set -app <a> -name ping -every 1m -path /jobs/ping` on an
    app whose handler exists (a test app on the flagship account).
-2. `carlos schedule ls` shows `next` per instance within ~5s.
+2. `carlos schedule ls` shows `next` per instance within ~5s — including an
+   instance that has been hibernating since before the roll: the converge
+   writes its rows and report without waking it, and its first tick mints
+   the admin token it never had (§6.4) and wakes it. Before that fix, such
+   an instance showed `last … → no instance token` five times and then a
+   `failed after 5 attempts` line, and was never woken.
 3. `carlos logs -app <a> -f` shows `schedule ping fired POST /jobs/ping → 204`
    within the minute; the instance was asleep when it fired.
 4. `carlos schedule run -name ping` → a fire within ~15s.

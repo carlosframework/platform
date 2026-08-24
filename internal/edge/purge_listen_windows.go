@@ -15,8 +15,10 @@ import (
 // a listener would bind and serve while the umask that makes it owner-only
 // does not exist, quietly downgrading a security property into a no-op on
 // the one platform nobody here can test. An error at the boundary keeps the
-// guarantee honest. ListenPurge's caller (internal/activator/backend_exec.go)
-// already treats a failure here as "no purge listener".
+// guarantee honest. The caller is ListenControl's, in
+// internal/activator/backend_exec.go, which treats a failure here as "no
+// control listener": the instance runs without its control verbs and
+// CARLOS_CONTROL_SOCKET is stripped from its environment.
 func secureUnixListen(socketPath string) (net.Listener, error) {
 	return nil, errors.New("purge listeners need a unix socket with owner-only permissions; not supported on windows")
 }

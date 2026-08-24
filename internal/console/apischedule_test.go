@@ -417,3 +417,49 @@ func TestAPIScheduleWithoutABucketIs503(t *testing.T) {
 		}
 	}
 }
+
+// scheduleListBrokenStore cannot LIST the status prefix at all: the shape a
+// bucket outage takes on the read door.
+type scheduleListBrokenStore struct{ release.Store }
+
+func (b scheduleListBrokenStore) List(context.Context, string) ([]string, error) {
+	return nil, errors.New(brokenStoreErr)
+}
+
+// A total failure to read the instance reports is a 502 with a fixed
+// sentence, never a 200 that reads as "no instance has reported yet": a
+// member with no box access would take a broken console for a fleet that
+// has not caught up. The bucket's own error text stays in the log.
+func TestAPIScheduleListTotalStatusFailureIs502(t *testing.T) {
+	fx, token := scheduleFixture(t, "code-schedule-ls-broken")
+	fx.srv.cfg.Releases = scheduleListBrokenStore{fx.rel}
+	status, raw := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/schedules", token)
+	if status != http.StatusBadGateway {
+		t.Fatalf("list with an unlistable status prefix = %d %s, want 502", status, raw)
+	}
+	if !bytes.Contains([]byte(raw), []byte("could not read instance reports")) || bytes.Contains([]byte(raw), []byte("carlos-prod-secret-bucket")) {
+		t.Fatalf("502 body = %s, want the fixed sentence and none of the store's text", raw)
+	}
+}
+
+// One unreadable report among readable ones is the PARTIAL case: the door
+// answers 200 with what is knowable and logs the rest, so one box writing
+// rubbish never blanks the list for every other instance of the app.
+func TestAPIScheduleListPartialStatusFailureIs200(t *testing.T) {
+	fx, token := scheduleFixture(t, "code-schedule-ls-partial")
+	good := schedule.Status{Host: "good.bab.oncarlos.com", Box: "carlos-ie-1", ReportedAt: time.Now().UTC().Format(time.RFC3339)}
+	if err := schedule.WriteStatus(context.Background(), fx.rel, release.OpsAccount, "titogo", good); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), schedule.StatusKey(release.OpsAccount, "titogo", "bad.bab.oncarlos.com"), []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	status, raw := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/schedules", token)
+	if status != http.StatusOK {
+		t.Fatalf("list with one bad report = %d %s, want 200", status, raw)
+	}
+	res := decodeScheduleList(t, []byte(raw))
+	if len(res.Instances) != 1 || res.Instances[0].Host != "good.bab.oncarlos.com" {
+		t.Fatalf("instances = %+v, want the one readable report", res.Instances)
+	}
+}

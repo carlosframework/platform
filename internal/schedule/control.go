@@ -23,10 +23,17 @@ type TimerStore interface {
 
 // Mount adds the once-timer verbs to an instance's control socket (spec
 // §7.2). host is fixed here and never read from a request — the
-// confused-deputy guarantee edge.ListenPurge gives — and every verb needs
-// the host's own CARLOS_ADMIN_TOKEN as a bearer, which is what closes the
-// same-uid-sibling gap purge.go documents: a sibling can compute this
-// socket's path, but not this instance's token.
+// confused-deputy guarantee edge.ListenControl gives — and every verb needs
+// the host's own CARLOS_ADMIN_TOKEN as a bearer. Be precise about what that
+// bearer buys (internal/edge/purge.go has the long form): it closes the
+// channel against OTHER UNIX users on the box and against any
+// unauthenticated dialer — reaching the socket is no longer enough. It does
+// NOT close the same-uid sibling gap: every exec child shares the agent's
+// uid, the token file is 0600 owner-only, so a sibling can read another
+// host's token and present it here. That residual is bounded — a sibling
+// with host B's token could already dial B's own socket with it; these
+// verbs add reach (a platform wake plus a POST at a chosen time and path),
+// not privilege — and per-instance uids are the real fix.
 func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (string, error), now func() time.Time) {
 	authed := func(fn http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {

@@ -2,8 +2,10 @@
 // front over internal/console/apischedule.go). Pull-based, restart's shape
 // and reason: the console touches one small object (schedules.json, or the
 // run-signal touch object beside it), and every box serving the app notices
-// within seconds and acts on its own. Nothing is pushed at a box, no
-// hibernating instance is woken by any of these four verbs.
+// within seconds and acts on its own. Nothing is pushed at a box: the
+// console write itself wakes nothing, and it is the box's own runner that
+// wakes a hibernating instance when its tick is due — within ~15s of a
+// `run`, or at the next natural occurrence of a schedule.
 //
 // The vocabulary follows restart's honesty rule on purpose: `set` says
 // "recorded", `rm` says "removed", `run` says "requested" — never "fired"
@@ -42,8 +44,9 @@ const scheduleUsage = `usage: carlos schedule <ls|set|rm|run> [flags]
   -console    <origin>  console to act through (default: the only logged-in one)
 
 Signed-in only (carlos auth login): a schedule is a console-authorized write,
-the same shape as carlos restart — boxes act on it within seconds, and a
-hibernating instance is never woken by any of these four verbs.
+the same shape as carlos restart — boxes act on it within seconds. The write
+itself wakes nothing; a box's runner wakes a hibernating instance when its
+tick is due (within ~15s of a run, or at the schedule's next occurrence).
 `
 
 const scheduleLsUsage = `usage: carlos schedule ls -app <a> [-account <a>] [-account-id <id>] [-console <origin>]
