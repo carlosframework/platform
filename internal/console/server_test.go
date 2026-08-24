@@ -23,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // consoleFixture is a whole console: fixture platform (registry + bucket
@@ -299,6 +300,29 @@ func TestConsoleE2E(t *testing.T) {
 	}
 	if status, _, _ := get(t, c, fx.u("/")); status != http.StatusFound {
 		t.Fatalf("post-signout /apps = %d, want redirect", status)
+	}
+}
+
+// TestHealthzCarriesTheBuild: the console's own build, from the PROCESS.
+//
+// This is the deploy watch's exit criterion, and it exists because both cheap
+// answers lie. X-Carlos-Version is stamped by the EDGE from the route row
+// (edge.go:1336), so adoption sets it while the old process keeps serving;
+// `systemctl is-active` says "active" for a process started from the previous
+// version just as happily (tito, 2026-08-09, seconds after adopt and restart
+// both reported success). Only the running process can answer this.
+func TestHealthzCarriesTheBuild(t *testing.T) {
+	fx := newConsoleFixture(t)
+	status, _, body := get(t, &http.Client{}, fx.ts.URL+"/healthz")
+	if status != 200 {
+		t.Fatalf("/healthz = %d, want 200", status)
+	}
+	if !strings.Contains(body, "ok") {
+		t.Fatalf("/healthz body = %q, want it to still start with ok (vet and the edge probe read this)", body)
+	}
+	fields := strings.Fields(body)
+	if len(fields) != 2 || fields[1] != version.Build {
+		t.Fatalf("/healthz body = %q, want exactly \"ok %s\" — the watch matches a whitespace-delimited token", body, version.Build)
 	}
 }
 

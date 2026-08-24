@@ -37,6 +37,7 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/usage"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 //go:embed templates/*.html
@@ -797,8 +798,17 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// still land somewhere sensible rather than 404ing.
 	s.mux.HandleFunc("GET /apps", s.handleLegacyApps)
 	s.mux.HandleFunc("GET /apps/{app}", s.handleLegacyApp)
+	// "ok <build>" — the build comes from THIS PROCESS (ldflags, at link
+	// time), which is the whole point: X-Carlos-Version is stamped by the
+	// edge from the route row, so it reports the version adoption INTENDED
+	// from the moment the symlink moves, whether or not anything restarted.
+	// `carlos deploy` polls this instead for any app declaring a build probe.
+	//
+	// "ok" stays the first token: internal/vet and the edge health probe read
+	// this endpoint and check status, not body, but keeping the prefix means
+	// a human or a script eyeballing it sees what it always saw.
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
+		fmt.Fprintln(w, "ok", version.Build)
 	})
 	// Catch up on accounts minted outside this database — `carlos accounts
 	// create` writes the bucket manifest and the registry row and never opens
