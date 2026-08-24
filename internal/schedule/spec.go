@@ -1,3 +1,8 @@
+// This file is the timers.spec column's grammar: parse the three stored
+// shapes ("every <duration>", "cron <5 fields>", "at <unix>"), compute each
+// one's next fire from now (spec §6.1's coalescing — always from now, never
+// from the scheduled time), and render the canonical text back for
+// Converge and Runner to store and for `carlos schedule ls` to show.
 package schedule
 
 import (

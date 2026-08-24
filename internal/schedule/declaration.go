@@ -1,3 +1,8 @@
+// This file is apps/<acct>/<app>/schedules.json end to end (spec §4.1): the
+// member-facing validation shared with the console door, so a typo costs a
+// round trip nothing; the CAS-guarded read/modify/write cycle with one
+// retry on a conflicting writer; and schedule-run.json (spec §4.2), whose
+// etag movement alone — never its content — is the "fire it now" signal.
 package schedule
 
 import (

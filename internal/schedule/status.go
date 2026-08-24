@@ -1,3 +1,9 @@
+// This file is apps/<acct>/<app>/schedule-status/<host>.json (spec §4.3):
+// the box's best-effort report of what each of its instances will do next
+// and what happened last time, written after every fire and every converge
+// that changed a host's rows. It is what makes `carlos schedule ls` honest
+// for a member with no box access — the declaration alone says what was
+// asked; these objects say what is actually going to happen.
 package schedule
 
 import (
