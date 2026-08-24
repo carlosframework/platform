@@ -4,6 +4,7 @@
 // that changed a host's rows. It is what makes `carlos schedule ls` honest
 // for a member with no box access — the declaration alone says what was
 // asked; these objects say what is actually going to happen.
+
 package schedule
 
 import (

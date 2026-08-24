@@ -129,6 +129,20 @@ func TestControlPutRejectsTrailingJSON(t *testing.T) {
 	if rec := do(mux, "PUT", "/schedule/clean", "Bearer tok", `{"at":"2026-09-01T08:00:00Z","path":"/p"}`); rec.Code != http.StatusOK {
 		t.Fatalf("clean body → %d (%s)", rec.Code, rec.Body)
 	}
+	// dec.More() must not trip on WHITESPACE after the object — a curl
+	// heredoc (`curl -d @- <<EOF`) appends exactly this, a trailing
+	// newline, and sometimes leading/trailing spaces too. Only a second
+	// TOKEN counts as trailing data.
+	for i, body := range []string{
+		"{\"at\":\"2026-09-01T08:00:00Z\",\"path\":\"/p\"}\n",
+		"{\"at\":\"2026-09-01T08:00:00Z\",\"path\":\"/p\"} \n \t",
+		"  {\"at\":\"2026-09-01T08:00:00Z\",\"path\":\"/p\"}  ",
+	} {
+		name := "clean-ws-" + itoa(int64(i))
+		if rec := do(mux, "PUT", "/schedule/"+name, "Bearer tok", body); rec.Code != http.StatusOK {
+			t.Errorf("PUT with trailing/leading whitespace %q → %d, want 200 (%s)", body, rec.Code, rec.Body)
+		}
+	}
 }
 
 // A member's clock is not UTC; `at` must accept an offset and the row must

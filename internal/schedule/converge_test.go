@@ -480,26 +480,37 @@ func TestConvergeRunSignalGoingAbsentIsNotAFire(t *testing.T) {
 	}
 }
 
-// A registry with zero routes at all (nothing adopted yet, or every route
-// gone) must not be distinguished from "an app with no instance routes":
-// byApp never gains an entry, convergeApp is never called, and Pass must
-// still return cleanly rather than erroring on an empty registry.
-func TestConvergeZeroRouteRegistryIsANoop(t *testing.T) {
-	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { reg.Close() })
-	st := release.NewDirStore(t.TempDir())
+// A declaration can exist for an app the registry has never heard of
+// (nothing shipped there yet, or every instance since removed) — byApp
+// never gains an entry for it, convergeApp is never called for it, and
+// Pass must return cleanly rather than erroring. The weak version of this
+// test is a wholly empty registry, where that's true trivially because
+// NOTHING converges; the real claim is that a routeless app is skipped
+// while a SIBLING app with live routes still converges normally in the
+// same pass, so this seeds both: "ghost" (declared, zero routes) beside
+// "other" (declared here, and the fixture already gives it a real route).
+func TestConvergeZeroRouteAppDoesNotBlockASiblingApp(t *testing.T) {
+	reg, st := convergeFixture(t)
 	ctx := context.Background()
 	now := at("2026-08-23T13:07:00Z")
-	// A declaration exists for an app the registry has never heard of.
-	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	UpsertSchedule(ctx, st, "bab", "ghost", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	UpsertSchedule(ctx, st, "bab", "other", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
 	c := NewConverger(reg, st, "box1", nil)
 	c.Now = func() time.Time { return now }
 	if err := c.Pass(ctx); err != nil {
-		t.Fatalf("Pass on a route-less registry: %v", err)
+		t.Fatalf("Pass with one routeless app declared alongside a routed sibling: %v", err)
 	}
+	rows, err := reg.TimersFor("other.bab.oncarlos.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Name != "sync" || rows[0].Kind != KindSchedule {
+		t.Fatalf("the routed sibling app (other) did not converge: %+v", rows)
+	}
+	// "ghost" has no host anywhere to hold a row, so there is nothing to
+	// query for it directly — Pass returning cleanly with "other" actually
+	// converged above IS the assertion that byApp skipped "ghost" without
+	// that skip taking its sibling down with it.
 }
 
 // A declaration whose cron never matches (written past Validate — an older
