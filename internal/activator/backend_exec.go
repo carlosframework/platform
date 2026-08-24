@@ -922,9 +922,27 @@ func (p *childProc) Exited() bool {
 }
 
 func (p *childProc) Stop(ctx context.Context) error {
-	if p.ctl != nil {
-		p.ctl.Close()
-	}
+	// The control listener OUTLIVES the drain, and the ordering is the whole
+	// point. Closing it first — which is what this did — unbound and unlinked
+	// the socket before the child had even seen SIGTERM, so an app that
+	// registers or re-asserts its once-timers on the way down (spec §7.1's
+	// "re-assert at boot, survive restarts" story; §7.2 is the verb) got
+	// connection-refused on the channel the platform had just told it about,
+	// during precisely the window it was told to use. Signal first, close
+	// after the process is gone.
+	//
+	// Deferred, so it is unconditional on every path out of here — the
+	// already-exited return, the lost-race return, the kill-timeout return,
+	// and even a Signal error we hand back to the caller. A listener left
+	// bound to a socket no process is behind is the stale-socket wake trap
+	// (#129) waiting to happen, and this is the only close a childProc ever
+	// gets — Start's own is on the path where the spawn failed and no
+	// childProc was ever built.
+	defer func() {
+		if p.ctl != nil {
+			p.ctl.Close()
+		}
+	}()
 	if p.Exited() {
 		return nil
 	}
