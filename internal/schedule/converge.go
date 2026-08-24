@@ -99,7 +99,7 @@ func (c *Converger) Pass(ctx context.Context) error {
 			continue
 		}
 		k := [2]string{release.RouteAccount(rt), rt.App}
-		if k[0] == "" || k[1] == "" {
+		if k[1] == "" { // no k[0] check: RouteAccount's floor is release.OpsAccount, never ""
 			continue
 		}
 		byApp[k] = append(byApp[k], rt)
@@ -120,6 +120,12 @@ func (c *Converger) Pass(ctx context.Context) error {
 
 func (c *Converger) convergeApp(ctx context.Context, acct, app string, rts []registry.Route, now time.Time) error {
 	k := [2]string{acct, app}
+	// Reads the object directly rather than calling ReadDeclaration: the
+	// etag has to be compared against declEtag[k] BEFORE deciding whether
+	// to unmarshal, so an unchanged declaration costs one GET and zero JSON
+	// parses (the struct's own doc comment's promise). ReadDeclaration
+	// always unmarshals what it reads — right for a one-off caller, wrong
+	// for a loop that runs every 2s per app.
 	raw, etag, err := c.Store.Get(ctx, DeclarationKey(acct, app))
 	var decl Declaration
 	switch {
