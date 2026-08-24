@@ -461,6 +461,15 @@ channel: always bound for exec children (the env var is therefore always
 set), with purge mounted only when the box has a cache (`CARLOS_PURGE=header`
 keeps its "only when true" rule).
 
+**Lifetime (decision):** the socket brackets the process. It is bound BEFORE
+the spawn (§7.1) and closed only AFTER the child has exited — so it stays up
+through the instance's own `SIGTERM` drain. An app may therefore register or
+re-assert timers on the way down as well as at boot: a shutdown hook that
+books a retry for work it could not finish reaches a live channel, not a
+connection-refused. The agent used to close it ahead of the signal, which
+made the drain window the one moment the channel an app had just been handed
+was gone.
+
 | Verb | Body / result |
 |---|---|
 | `PUT /schedule/{name}` | `{"at": "2026-09-01T08:00:00Z", "path": "/jobs/remind"}` → `200` with the row. Upsert by name. `409` if `name` is a declared schedule. `at` up to 400 days ahead; a past `at` fires on the next runner tick. At most **1000** once-timers per host (`429`). |

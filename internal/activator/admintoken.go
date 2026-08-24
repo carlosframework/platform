@@ -28,6 +28,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 // adminTokenMu serializes minting across the process. Two callers can find
@@ -37,29 +38,37 @@ import (
 // first spawn's child holds the first.
 var adminTokenMu sync.Mutex
 
-// adminTokenLogged remembers which (condition, file) pairs have already had
-// their complaint logged, so the two conditions below are diagnoses rather
-// than a log flood. Both of them are STICKY — a 0644 file the agent cannot
-// chmod, a token the wrong shape — and every one of the callers repeats: the
-// runner ensures the token on every tick for the host (every 15s while a
-// timer is due), so an un-deduplicated line would be thousands a day saying
-// the same thing. Read and written only under adminTokenMu.
+// adminTokenLogged remembers when each (condition, file) pair last had its
+// complaint logged, so the two conditions below are diagnoses rather than a
+// log flood. Both are STICKY — a file the agent cannot tighten, a token the
+// wrong shape — and every one of the callers repeats: the runner ensures the
+// token on every tick for the host (every 15s while a timer is due), so an
+// un-throttled line would be thousands a day saying the same thing. Read and
+// written only under adminTokenMu.
 //
-// Per-process, deliberately: an agent restart says it again, which is the
-// one moment an operator is reading these logs anyway.
-var adminTokenLogged = map[string]bool{}
+// A TIME and not a bool, because the conditions can also RECUR: the chmod is
+// retried every tick, so an operator can fix a 0644 file and something can
+// re-widen it weeks later — and a once-per-process bool would keep the agent
+// silent about a world-readable instance secret until the next binary roll,
+// which is weeks away. An hour is quiet enough for the 15s caller and loud
+// enough that a condition which comes back is heard again.
+var adminTokenLogged = map[string]time.Time{}
 
-// logOncePerFile emits msg the first time it is asked for this (path, kind)
-// pair and stays quiet afterwards. Keyed by kind as well as path so a file
-// that is both un-tightenable AND holding a malformed token still reports
-// both — one condition must not swallow the other's only line. Caller holds
+// adminTokenLogRepeat is how long one (condition, file) complaint stays
+// deduplicated before it is said again.
+const adminTokenLogRepeat = time.Hour
+
+// logPerFile emits msg unless this (kind, path) pair has already said it
+// within adminTokenLogRepeat. Keyed by kind as well as path so a file that
+// is both un-tightenable AND holding a malformed token still reports both —
+// one condition must not swallow the other's only line. Caller holds
 // adminTokenMu.
-func logOncePerFile(kind, path, msg string) {
+func logPerFile(kind, path, msg string) {
 	key := kind + "\x00" + path
-	if adminTokenLogged[key] {
+	if last, seen := adminTokenLogged[key]; seen && time.Since(last) < adminTokenLogRepeat {
 		return
 	}
-	adminTokenLogged[key] = true
+	adminTokenLogged[key] = time.Now()
 	log.Print(msg)
 }
 
@@ -95,8 +104,10 @@ func wellFormedAdminToken(tok string) bool {
 // created here, already existed in a looser mode, or already held a token —
 // that is the same mode the env file carries everywhere else, and the only
 // thing standing between another UNIX user on the box and the instance's
-// secret. An existing token is also shape-checked, and a value that isn't
-// the shape this mints is reported and left exactly as it is.
+// secret — the one exception being a path that turns out to be a symlink,
+// which is reported and never chmodded. An existing token is also
+// shape-checked, and a value that isn't the shape this mints is reported and
+// left exactly as it is.
 func EnsureAdminToken(path string) error {
 	adminTokenMu.Lock()
 	defer adminTokenMu.Unlock()
@@ -113,12 +124,29 @@ func EnsureAdminToken(path string) error {
 		// First, the mode. The chmod below used to run only on the minting
 		// path, so an env file that was already 0644 when the platform found
 		// a token in it stayed 0644 — holding the very secret the mode is
-		// there to protect. Tightening is idempotent and costs one syscall
-		// per ensure; failing it does NOT fail the ensure, because the token
-		// still works and refusing the wake over a mode would trade a
-		// hardening for an outage.
-		if err := os.Chmod(path, 0o600); err != nil {
-			logOncePerFile("chmod", path, fmt.Sprintf("activator: %s holds CARLOS_ADMIN_TOKEN but could not be tightened to 0600: %v — another UNIX user on this box may be able to read the instance's secret", path, err))
+		// there to protect. Failing to tighten it does NOT fail the ensure,
+		// because the token still works and refusing the wake over a mode
+		// would trade a hardening for an outage.
+		//
+		// Lstat first, and never chmod a symlink: os.Chmod is path-based
+		// chmod(2), which FOLLOWS one. A same-uid sibling — the residual the
+		// spec's §7.2 documents and accepts — that replaced <host>.env with a
+		// link would otherwise aim the agent's chmod at a file of its
+		// choosing, now once every 15s rather than once per instance
+		// lifetime. backend_exec.go does exactly this dance before it
+		// normalizes an instance socket ("a symlink planted at the route's
+		// path must not become a mode change somewhere else") and the hazard
+		// is the same one. The Perm check also keeps the common case — a file
+		// already at 0600 — down to the Lstat the guard costs anyway.
+		switch fi, statErr := os.Lstat(path); {
+		case statErr != nil:
+			logPerFile("chmod", path, fmt.Sprintf("activator: %s holds CARLOS_ADMIN_TOKEN but could not be stat'd to check its mode: %v — another UNIX user on this box may be able to read the instance's secret", path, statErr))
+		case fi.Mode()&os.ModeSymlink != 0:
+			logPerFile("chmod", path, fmt.Sprintf("activator: %s is a SYMLINK, not the instance's own env file — refusing to change its target's mode, and the token in it should be treated as compromised (a same-uid process on this box planted this)", path))
+		case fi.Mode().Perm() != 0o600:
+			if err := os.Chmod(path, 0o600); err != nil {
+				logPerFile("chmod", path, fmt.Sprintf("activator: %s holds CARLOS_ADMIN_TOKEN at mode %#o and could not be tightened to 0600: %v — another UNIX user on this box may be able to read the instance's secret", path, fi.Mode().Perm(), err))
+			}
 		}
 		// Second, the shape. A torn write leaves a value that will 401 every
 		// tick, and the platform must say so rather than let the operator
@@ -132,7 +160,7 @@ func EnsureAdminToken(path string) error {
 		// one safe repair — stop the instance, delete the line, let the next
 		// spawn mint it.
 		if !wellFormedAdminToken(tok) {
-			logOncePerFile("shape", path, fmt.Sprintf("activator: CARLOS_ADMIN_TOKEN in %s is not the shape the platform mints (64 hex characters) — left in place, because the running instance holds this same value and rotating it would lock the platform out of a live instance; if it is corrupt, stop the instance, delete the line and restart it to have one minted", path))
+			logPerFile("shape", path, fmt.Sprintf("activator: CARLOS_ADMIN_TOKEN in %s is not the shape the platform mints (64 hex characters) — left in place, because the running instance holds this same value and rotating it would lock the platform out of a live instance; if it is corrupt, stop the instance, delete the line and restart it to have one minted", path))
 		}
 		return nil
 	}

@@ -3658,6 +3658,12 @@ func TestChildProcStopKeepsTheControlSocketUpUntilTheChildExits(t *testing.T) {
 		ctl.Close()
 		t.Fatalf("start the fake child: %v", err)
 	}
+	// The child traps TERM and polls a file inside t.TempDir(). Any t.Fatalf
+	// before the release file is written — the failure this test exists to
+	// produce, among others — leaves it spinning on a directory the cleanup
+	// then deletes, immune to the very signal this test is about: only
+	// SIGKILL ends it, and a red CI run would leak one per attempt.
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
 	go func() {
 		p.err = cmd.Wait()

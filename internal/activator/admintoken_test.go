@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEnsureAdminTokenMintsOnce(t *testing.T) {
@@ -197,5 +198,69 @@ func TestWellFormedAdminToken(t *testing.T) {
 		if got := wellFormedAdminToken(c.tok); got != c.want {
 			t.Errorf("%s: wellFormedAdminToken(%q) = %v, want %v", c.name, c.tok, got, c.want)
 		}
+	}
+}
+
+// os.Chmod is path-based chmod(2) and follows symlinks, and this now runs on
+// every tick for the host rather than once per instance lifetime. A same-uid
+// sibling — the residual spec §7.2 documents — that swaps <host>.env for a
+// link must not turn the agent's tightening into a mode change somewhere
+// else on the box. Same guard backend_exec.go puts in front of the instance
+// socket's normalization, for the same reason.
+func TestEnsureAdminTokenRefusesToChmodThroughASymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "someone-elses-file")
+	if err := os.WriteFile(target, []byte("CARLOS_ADMIN_TOKEN="+strings.Repeat("ab", 32)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "h.env")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("this filesystem will not make symlinks: %v", err)
+	}
+	buf := captureLog(t)
+	if err := EnsureAdminToken(link); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o644 {
+		t.Fatalf("mode of the symlink's TARGET = %o, want the untouched 644 — the agent must not chmod through a link", st.Mode().Perm())
+	}
+	if !strings.Contains(buf.String(), "SYMLINK") {
+		t.Fatalf("log = %q, want the refusal named", buf.String())
+	}
+}
+
+// The throttle is a clock, not a latch: the chmod is retried every tick, so
+// the condition can come back (an operator fixes a 0644 file, something
+// re-widens it weeks later) and a once-per-process bool would keep the agent
+// silent about a world-readable secret until the next binary roll.
+func TestEnsureAdminTokenComplaintIsThrottledNotSilenced(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "h.env")
+	if err := os.WriteFile(p, []byte("CARLOS_ADMIN_TOKEN=deadbe\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf := captureLog(t)
+	for i := 0; i < 3; i++ {
+		if err := EnsureAdminToken(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(buf.String(), "not the shape"); n != 1 {
+		t.Fatalf("warning appeared %d times inside the throttle window, want 1", n)
+	}
+	// Age the memory past the window — what a real recurrence looks like.
+	adminTokenMu.Lock()
+	for k := range adminTokenLogged {
+		adminTokenLogged[k] = time.Now().Add(-adminTokenLogRepeat - time.Minute)
+	}
+	adminTokenMu.Unlock()
+	if err := EnsureAdminToken(p); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "not the shape"); n != 2 {
+		t.Fatalf("warning appeared %d times after the window elapsed, want it said again (2)", n)
 	}
 }

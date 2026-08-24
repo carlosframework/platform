@@ -925,8 +925,9 @@ func (p *childProc) Stop(ctx context.Context) error {
 	// The control listener OUTLIVES the drain, and the ordering is the whole
 	// point. Closing it first — which is what this did — unbound and unlinked
 	// the socket before the child had even seen SIGTERM, so an app that
-	// registers or re-asserts its once-timers on the way down (spec §7.1's
-	// "re-assert at boot, survive restarts" story; §7.2 is the verb) got
+	// registers or re-asserts its once-timers on the way down (spec §7.2's
+	// lifetime decision — the socket brackets the PROCESS, bound before the
+	// spawn and closed after the exit — serving §7.1's re-assert story) got
 	// connection-refused on the channel the platform had just told it about,
 	// during precisely the window it was told to use. Signal first, close
 	// after the process is gone.
