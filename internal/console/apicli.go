@@ -391,7 +391,12 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place)
+	// ownerClaim: a PERSON who owns this account may adopt objects already
+	// under its own prefix (#79). A service principal never may — it holds no
+	// account role, and handing a CI credential the power to adopt release
+	// history is exactly the widening svcrole exists to prevent.
+	ownerClaim := p.Kind == PrincipalUser && acct.Role == RoleOwner
+	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim)
 	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,

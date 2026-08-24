@@ -2332,7 +2332,7 @@ func TestClaimAppPlacementWriteFailureDoesNotUndoClaim(t *testing.T) {
 	}
 
 	acct := &Account{ID: OpsAccountID, Sqid: fx.sqid}
-	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi")
+	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi", false)
 	if outcome != claimOK {
 		t.Fatalf("claimApp outcome = %v, want claimOK — the claim itself must still succeed", outcome)
 	}

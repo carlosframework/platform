@@ -2423,7 +2423,22 @@ func normalizeAppName(name string) string {
 // OBSERVABLE instead of silently trusting the request — a caller that never
 // checks the echo cannot tell "placed" from "claim succeeded, placement
 // silently didn't".
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) (outcome claimOutcome, placed string) {
+//
+// ownerClaim exempts the ACCOUNT-QUALIFIED prefix check below, and nothing
+// else. The guard exists so a stranger cannot inherit objects somebody else
+// shipped — but apps/<sqid>/<app>/ is namespaced BY ACCOUNT, so objects under
+// a given sqid can only be that account's. An OWNER of that account claiming
+// a name under its own prefix is adopting their own release history, which is
+// the whole of issue #79: an app first shipped direct-to-bucket (direct mode
+// skips the claim) could otherwise never be given a row, and so stayed
+// invisible to the console forever with no recovery but deleting its history.
+//
+// It is OWNER, not member: adopting existing release history is an ownership
+// act. It is FALSE for every service principal — a service has no role at
+// all, and an account-scoped one legitimately reaches this function, so
+// without an explicit pin the exemption would hand every CI credential the
+// same power.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string) {
 	if !release.ValidApp(name) {
 		return claimInvalid, ""
 	}
@@ -2472,9 +2487,17 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if err != nil {
 			return claimStoreFailed, ""
 		}
-		if len(keys) > 0 {
-			return claimTaken, ""
+		if len(keys) == 0 {
+			continue
 		}
+		// The owner exemption covers the account's OWN prefix only. The
+		// legacy unqualified one (ops only) still refuses whoever is asking:
+		// those objects are owed an `accounts migrate -from legacy`, and a
+		// name handed out over them puts an app in that migration's way.
+		if ownerClaim && prefix != release.LegacyAppPrefix(name) {
+			continue
+		}
+		return claimTaken, ""
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
@@ -2516,12 +2539,17 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNewApp is the browser door onto claimApp: the account page's New app
-// form. Any member may claim — creation grants nothing promotion doesn't
-// already gate — and unlike the CLI door it carries no rate limit: a session
-// behind CSRF is not the stolen-credential shape the API budget exists for,
-// and this form is the escape hatch when that budget is honestly spent.
+// form. Any member may claim a FREE name — creation grants nothing promotion
+// doesn't already gate — and unlike the CLI door it carries no rate limit: a
+// session behind CSRF is not the stolen-credential shape the API budget
+// exists for, and this form is the escape hatch when that budget is honestly
+// spent.
+//
+// An OWNER may additionally claim a name whose objects already exist under
+// this account's own prefix (#79, claimApp's ownerClaim). A plain member
+// cannot: adopting existing release history is an ownership act.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, ok := s.account(w, r)
+	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
 		return
 	}
@@ -2539,7 +2567,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
-	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "")
+	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")

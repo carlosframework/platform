@@ -468,10 +468,14 @@ func TestCreateApp(t *testing.T) {
 		t.Fatalf("AppsIn = %v %v, want zephyr claimed in the account", apps, err)
 	}
 
-	// Taken is taken WITHIN THE ACCOUNT: the name just claimed, a name the
-	// pre-accounts grants hold, and a name whose releases already sit in the
-	// bucket — all the same "taken". (Another ACCOUNT claiming the same name
-	// is not a conflict; that's TestSameAppNameInTwoAccounts.)
+	// Taken is taken WITHIN THE ACCOUNT: the name just claimed and a name the
+	// pre-accounts grants hold are both "taken". (Another ACCOUNT claiming the
+	// same name is not a conflict; that's TestSameAppNameInTwoAccounts.)
+	//
+	// "orphan" — releases already in the bucket under THIS account's own
+	// prefix and no row — is no longer among them: since #79 an OWNER may
+	// claim such a name, because those objects are the account's own release
+	// history rather than a stranger's (apps_claim_test.go).
 	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, release.Manifest{
 		Schema: 1, App: "orphan", Version: "v1", Kind: "binary",
 		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "orphan"}},
@@ -481,13 +485,20 @@ func TestCreateApp(t *testing.T) {
 	if err := fx.st.Grant("cli@keymail.dev", "cligranted"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"zephyr", "kass", "orphan", "cligranted"} {
+	for _, name := range []string{"zephyr", "kass", "cligranted"} {
 		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/apps/new") {
 			t.Fatalf("claim %s = %d -> %q, want 303 -> the create form", name, status, loc)
 		}
 		if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
 			t.Fatalf("claim %s: no taken flash", name)
 		}
+	}
+
+	// The #79 exemption, through the browser door: paul owns this account, so
+	// the orphaned bucket objects under apps/bab/orphan/ are his to adopt and
+	// the claim lands on the app page like any other.
+	if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"orphan"}}); status != http.StatusSeeOther || loc != fx.path("/apps/orphan") {
+		t.Fatalf("owner claim of orphan = %d -> %q, want 303 -> /apps/orphan (#79)", status, loc)
 	}
 
 	// Invalid names refused; CSRF enforced.
