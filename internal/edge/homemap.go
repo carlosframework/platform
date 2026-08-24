@@ -438,7 +438,9 @@ func (m *homeMap) Home(host string) (eip, box string, ok bool) {
 // a self label because it could otherwise offer this box itself as a dial
 // target, and membership carries no such hazard — an unlabelled box's fold
 // keeps its own file, whose hosts are its own registry rows and so pass
-// Allowed regardless.
+// Allowed anyway, modulo edges-file staleness (a route deleted from the
+// registry lingers in the published file until the next publish, minutes;
+// inherent to the design, and the widened set is registry rows either way).
 //
 // Nil-receiver-safe, like Home: the map may not be armed yet (or at all, on a
 // box with no deployment store).
