@@ -749,9 +749,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
-	// Clearing the control-plane flag is browser-only and passkey-gated by
-	// design; there is deliberately no API sibling (controlplane.go).
+	// The control-plane flag's two directions, both browser-only and both
+	// owner-only. Clearing is passkey-gated, setting is not — the asymmetry
+	// is spec §6's, and there is deliberately no API sibling for either
+	// (controlplane.go).
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)

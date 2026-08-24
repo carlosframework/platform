@@ -381,3 +381,67 @@ func TestMemberCannotClearTheControlPlaneFlag(t *testing.T) {
 		t.Fatalf("AppFlags after a member's attempt = %v %v, want true (still flagged)", cp, err)
 	}
 }
+
+// TestOwnerSetsTheControlPlaneFlagWithoutAPasskey is the other half of the
+// card, and it is what stops the flag being a one-way trap: an owner who
+// clears it on a live console must be able to put it back without a database
+// write on the box.
+//
+// postForm, not postGated: setting the flag is the SAFE direction (spec §6),
+// so it deliberately demands no step-up — a redirect into Keymail here would
+// be the asymmetry inverted.
+func TestOwnerSetsTheControlPlaneFlagWithoutAPasskey(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cp-set")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	if _, _, page := get(t, c, fx.u("/apps/titogo/settings")); !strings.Contains(page, "/apps/titogo/control-plane/set") {
+		t.Fatalf("the settings page offers no way to set the flag:\n%s", page)
+	}
+	status, loc, body := postForm(t, c, fx.u("/apps/titogo/control-plane/set"),
+		url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("set the flag = %d -> %q:\n%s", status, loc, body)
+	}
+	if loc != fx.path("/apps/titogo/settings") {
+		t.Fatalf("set redirected to %q, want the settings tab — a Keymail redirect means setting grew a passkey it must not have", loc)
+	}
+	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || !cp {
+		t.Fatalf("AppFlags after a set = %v %v, want true", cp, err)
+	}
+	// The refusals came back with it — the set is not decoration.
+	status2, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/delete", map[string]string{}, token)
+	if status2 != http.StatusForbidden {
+		t.Fatalf("trash after setting the flag = %d %v, want 403", status2, out)
+	}
+}
+
+// TestMemberCannotSetTheControlPlaneFlag: declaring an app to be the platform
+// is an owner's act, and a member meets the same byte-identical 404 the clear
+// door gives them — with no step-up ever offered ahead of it.
+func TestMemberCannotSetTheControlPlaneFlag(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("kim@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-cp-set-kim")
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, _ := postForm(t, c, fx.u("/apps/titogo/control-plane/set"),
+		url.Values{"csrf": {csrf}})
+	if status != http.StatusNotFound || loc != "" {
+		t.Fatalf("a member setting the flag = %d -> %q, want the byte-identical 404", status, loc)
+	}
+	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || cp {
+		t.Fatalf("AppFlags after a member's attempt = %v %v, want false", cp, err)
+	}
+}

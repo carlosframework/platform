@@ -227,3 +227,52 @@ func (s *Server) handleAppControlPlaneClear(w http.ResponseWriter, r *http.Reque
 	s.audit(acct, app, addr, "control-plane", "cleared the control-plane flag")
 	back("ok", "Cleared the control-plane flag on "+app+" — it can now be renamed, moved and deleted like any other app.")
 }
+
+// handleAppControlPlaneSet is the other direction, and the reason the flag is
+// not a trap: an owner who clears it must be able to put it back without a
+// database write on a box — the platform's own rule is that a job with no
+// API/CLI door is a product gap, not a license to open sqlite.
+//
+// Deliberately NO fresh auth (spec §6). The asymmetry is the whole design:
+// setting the flag only ADDS refusals, so the dangerous direction is clearing,
+// and that is the one that costs a passkey. Making setting expensive would
+// discourage the safe act and teach nobody anything.
+//
+// Owner-only all the same: declaring an app to BE the platform decides what
+// the account's other owners can no longer delete, which is not a member's
+// call.
+func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	cp, _, err := s.store.AppFlags(acct.ID, app)
+	if err != nil {
+		log.Printf("console: control-plane set read %s/%s: %v", acct.Sqid, app, err)
+		back("err", "Could not read this app's control-plane setting — nothing was changed. Try again.")
+		return
+	}
+	if cp {
+		back("err", app+" is already marked as the control plane.")
+		return
+	}
+	if err := s.store.SetAppControlPlane(acct.ID, app, true); err != nil {
+		log.Printf("console: control-plane set %s/%s: %v", acct.Sqid, app, err)
+		back("err", "Could not mark this app as the control plane — nothing was changed. Try again.")
+		return
+	}
+	s.audit(acct, app, addr, "control-plane", "marked "+app+" as the control plane")
+	back("ok", "Marked "+app+" as the control plane — trashing, deleting, renaming and moving it are refused until the flag is cleared.")
+}
