@@ -24,6 +24,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -36,13 +37,66 @@ import (
 // first spawn's child holds the first.
 var adminTokenMu sync.Mutex
 
+// adminTokenLogged remembers which (condition, file) pairs have already had
+// their complaint logged, so the two conditions below are diagnoses rather
+// than a log flood. Both of them are STICKY — a 0644 file the agent cannot
+// chmod, a token the wrong shape — and every one of the callers repeats: the
+// runner ensures the token on every tick for the host (every 15s while a
+// timer is due), so an un-deduplicated line would be thousands a day saying
+// the same thing. Read and written only under adminTokenMu.
+//
+// Per-process, deliberately: an agent restart says it again, which is the
+// one moment an operator is reading these logs anyway.
+var adminTokenLogged = map[string]bool{}
+
+// logOncePerFile emits msg the first time it is asked for this (path, kind)
+// pair and stays quiet afterwards. Keyed by kind as well as path so a file
+// that is both un-tightenable AND holding a malformed token still reports
+// both — one condition must not swallow the other's only line. Caller holds
+// adminTokenMu.
+func logOncePerFile(kind, path, msg string) {
+	key := kind + "\x00" + path
+	if adminTokenLogged[key] {
+		return
+	}
+	adminTokenLogged[key] = true
+	log.Print(msg)
+}
+
+// wellFormedAdminToken reports whether tok has the exact shape this file
+// mints: 64 lowercase hex characters (32 random bytes, hex-encoded). A
+// torn write — an append interrupted mid-line, a file truncated by a full
+// disk — can leave a short or garbled value that authenticates nothing,
+// and the failure it produces afterwards ("401 on every tick") points at
+// the wrong thing entirely.
+//
+// A token that fails this is not necessarily broken: before the platform
+// minted these, Eleven's tooling wrote them by hand, and a hand-written
+// value of another shape works perfectly well as long as the instance and
+// the file agree. That is exactly why a failure here is a WARNING and never
+// a rotation — see EnsureAdminToken.
+func wellFormedAdminToken(tok string) bool {
+	if len(tok) != 64 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // EnsureAdminToken makes sure path (an instance's own <host>.env) carries a
 // CARLOS_ADMIN_TOKEN, minting one if it does not. The file is the instance's,
 // not the agent's: every other line in it is preserved untouched and an
 // existing token is never rewritten. The file ends up 0600 whether it was
-// created here or already existed in a looser mode — the same mode the env
-// file carries everywhere else, and the only thing standing between another
-// UNIX user on the box and the instance's secret.
+// created here, already existed in a looser mode, or already held a token —
+// that is the same mode the env file carries everywhere else, and the only
+// thing standing between another UNIX user on the box and the instance's
+// secret. An existing token is also shape-checked, and a value that isn't
+// the shape this mints is reported and left exactly as it is.
 func EnsureAdminToken(path string) error {
 	adminTokenMu.Lock()
 	defer adminTokenMu.Unlock()
@@ -52,7 +106,34 @@ func EnsureAdminToken(path string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if parseEnvBytes(raw)["CARLOS_ADMIN_TOKEN"] != "" {
+	if tok := parseEnvBytes(raw)["CARLOS_ADMIN_TOKEN"]; tok != "" {
+		// The early return is NOT a no-op. Two things still have to be true
+		// of a file that already holds the secret.
+		//
+		// First, the mode. The chmod below used to run only on the minting
+		// path, so an env file that was already 0644 when the platform found
+		// a token in it stayed 0644 — holding the very secret the mode is
+		// there to protect. Tightening is idempotent and costs one syscall
+		// per ensure; failing it does NOT fail the ensure, because the token
+		// still works and refusing the wake over a mode would trade a
+		// hardening for an outage.
+		if err := os.Chmod(path, 0o600); err != nil {
+			logOncePerFile("chmod", path, fmt.Sprintf("activator: %s holds CARLOS_ADMIN_TOKEN but could not be tightened to 0600: %v — another UNIX user on this box may be able to read the instance's secret", path, err))
+		}
+		// Second, the shape. A torn write leaves a value that will 401 every
+		// tick, and the platform must say so rather than let the operator
+		// discover it as "scheduled work stopped working".
+		//
+		// It is LEFT IN PLACE, never rotated (ruling, 2026-08-24). The
+		// running instance was handed this same value at spawn, so file and
+		// process agree and ticks authenticate; re-minting behind the
+		// instance's back would 401 a live instance instead of repairing
+		// anything. Consistency beats hygiene here, and the operator has the
+		// one safe repair — stop the instance, delete the line, let the next
+		// spawn mint it.
+		if !wellFormedAdminToken(tok) {
+			logOncePerFile("shape", path, fmt.Sprintf("activator: CARLOS_ADMIN_TOKEN in %s is not the shape the platform mints (64 hex characters) — left in place, because the running instance holds this same value and rotating it would lock the platform out of a live instance; if it is corrupt, stop the instance, delete the line and restart it to have one minted", path))
+		}
 		return nil
 	}
 	secret := make([]byte, 32)
