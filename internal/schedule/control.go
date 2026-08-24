@@ -12,7 +12,11 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// TimerStore is the registry subset the control channel needs.
+// TimerStore is narrowed to the five methods Mount actually calls, not the
+// whole *registry.Registry: *registry.Registry satisfies it directly
+// (internal/host/agent.go), and internal/activator — the other side of the
+// package boundary this crosses (Backend.Timers) — stubs it with an
+// in-memory fake so its wiring tests never touch a real database.
 type TimerStore interface {
 	UpsertTimer(registry.Timer) error
 	DeleteTimer(host, name string) error
@@ -62,8 +66,17 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 			At   string `json:"at"`
 			Path string `json:"path"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		if err := dec.Decode(&body); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Decode stops at the first JSON value and silently ignores
+		// whatever follows it; a client that appended a second object (or
+		// stray bytes) meant something by that, so refuse rather than act
+		// on the first value alone.
+		if dec.More() {
+			http.Error(w, "bad request: trailing data after the JSON body", http.StatusBadRequest)
 			return
 		}
 		atT, err := time.Parse(time.RFC3339, body.At)

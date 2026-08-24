@@ -110,6 +110,48 @@ func TestControlRefusals(t *testing.T) {
 	}
 }
 
+// json.Decoder.Decode stops at the first value and silently drops whatever
+// follows it, so a naive Decode(&body) would accept a body like
+// `{"at":...}{"at":...}` or `{"at":...}garbage` and act on the first
+// object alone. The PUT handler must refuse it instead.
+func TestControlPutRejectsTrailingJSON(t *testing.T) {
+	_, mux := controlFixture(t)
+	for _, body := range []string{
+		`{"at":"2026-09-01T08:00:00Z","path":"/p"}{"at":"2026-09-02T08:00:00Z","path":"/p"}`,
+		`{"at":"2026-09-01T08:00:00Z","path":"/p"} garbage`,
+		`{"at":"2026-09-01T08:00:00Z","path":"/p"},`,
+	} {
+		if rec := do(mux, "PUT", "/schedule/trailing", "Bearer tok", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("PUT with trailing data %q → %d, want 400 (%s)", body, rec.Code, rec.Body)
+		}
+	}
+	// A clean single object still works.
+	if rec := do(mux, "PUT", "/schedule/clean", "Bearer tok", `{"at":"2026-09-01T08:00:00Z","path":"/p"}`); rec.Code != http.StatusOK {
+		t.Fatalf("clean body → %d (%s)", rec.Code, rec.Body)
+	}
+}
+
+// A member's clock is not UTC; `at` must accept an offset and the row must
+// store the UTC instant it names, not the offset's clock-face numbers.
+func TestControlPutNormalisesTZOffsetToUTC(t *testing.T) {
+	reg, mux := controlFixture(t)
+	// 09:00 +01:00 is 08:00Z.
+	rec := do(mux, "PUT", "/schedule/tz", "Bearer tok", `{"at":"2026-09-01T09:00:00+01:00","path":"/p"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put = %d %s", rec.Code, rec.Body)
+	}
+	want := at("2026-09-01T08:00:00Z").Unix()
+	var ts TimerStatus
+	json.Unmarshal(rec.Body.Bytes(), &ts)
+	if ts.NextAt != want || ts.Spec != "at "+itoa(want) {
+		t.Fatalf("response = %+v, want next_at=%d", ts, want)
+	}
+	tm, err := reg.GetTimer("a.bab.oncarlos.com", "tz")
+	if err != nil || tm.NextAt != want || tm.DueAt != want {
+		t.Fatalf("row = %+v, err=%v, want next_at/due_at=%d", tm, err, want)
+	}
+}
+
 func TestControlDeleteRefusesDeclaredSchedule(t *testing.T) {
 	reg, mux := controlFixture(t)
 	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "sync", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/s", NextAt: 1})
