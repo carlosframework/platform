@@ -2570,3 +2570,44 @@ func TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared(t *testing.T) {
 		t.Fatalf("ship body carries build_probe for an app that declares none: %v", out)
 	}
 }
+
+// TestAPIShipSurvivesAnUnreadableBuildProbe pins the degradation the ruling
+// rests on: the bytes are STORED by the time addBuildProbe runs, so a failed
+// metadata read must log and leave the response alone — never turn a
+// successful upload into an error. The CLI then sees no key, reads "", and
+// keeps the header watch, which is the same outcome as talking to a console
+// too old to echo the field at all.
+//
+// The column is dropped rather than the database closed, the same technique
+// (and for the same reason) as TestControlPlaneLookupFailureRefuses: closing
+// it would fail the token lookup and the app 404 long before the ship handler
+// reached this read. Dropping ONE column leaves every earlier gate working
+// and fails exactly AppFlags.
+func TestAPIShipSurvivesAnUnreadableBuildProbe(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-probe-blip")
+	if _, err := fx.st.db.Exec(`ALTER TABLE apps DROP COLUMN build_probe`); err != nil {
+		t.Fatalf("drop the probe column: %v", err)
+	}
+
+	payload := randomBytes(t, 256)
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship with an unreadable build_probe = %d %v, want 201 — the bytes are already stored", status, out)
+	}
+	if _, present := out["build_probe"]; present {
+		t.Fatalf("an unreadable probe must leave the key off, not guess: %v", out)
+	}
+	// The release really landed — the point is that only the ECHO degraded.
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "abc1234"); err != nil {
+		t.Fatalf("manifest after a degraded echo: %v", err)
+	}
+}

@@ -1631,3 +1631,71 @@ func TestDeployWithNoProbeStillWatchesTheHeader(t *testing.T) {
 		t.Fatalf("header watch did not complete:\n%s", out)
 	}
 }
+
+// TestDeployRefusesAMalformedProbeAndFallsBackToTheHeader pins the re-check
+// on the READ side. Both grammar gates live at the write door; this value
+// arrives from a response and is CONCATENATED onto an origin, so a probe
+// that does not start with "/" is a redirection primitive:
+// "https://" + host + "@evil.example/x" parses host as USERINFO and
+// evil.example as the host, and the watch would report a machine of someone
+// else's choosing as this deploy's build. Degrade to the header watch, say
+// why, and never dial the named host at all.
+func TestDeployRefusesAMalformedProbeAndFallsBackToTheHeader(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	const (
+		app     = "console"
+		host    = "console.example.test"
+		channel = "canary/dev"
+	)
+	fc := newDeployFakeConsole(t, "sha0002")
+	fc.setShipProbe("@evil.example/healthz") // no leading slash: the userinfo trick
+	fc.setInstances([]apiInstanceRecord{{Host: host, Channel: channel}})
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var paths sync.Map
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths.Store(r.URL.Path, true)
+		w.Header().Set("X-Carlos-Version", "sha0002")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	bin := filepath.Join(t.TempDir(), "console")
+	if err := os.WriteFile(bin, []byte("ELF-ish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", "sha0002",
+		"-channel", channel, "-timeout", "5s", bin})
+	out := buf.String()
+
+	if !strings.Contains(out, "ignoring the console's build probe") {
+		t.Fatalf("a malformed probe must be named and dropped, not silently used:\n%s", out)
+	}
+	paths.Range(func(k, _ any) bool {
+		if k.(string) != "/" {
+			t.Errorf("a refused probe was still dialled: %q", k)
+		}
+		return true
+	})
+	if _, dialled := paths.Load("/"); !dialled {
+		t.Fatalf("the header watch never ran:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("deploy must still complete on the header watch:\n%s", out)
+	}
+}

@@ -236,12 +236,33 @@ func runDeploy(args []string) {
 	// before, and whether or not, the process running the old binary
 	// restarts. Empty (no probe declared, or a console too old to echo the
 	// field) leaves the header watch exactly as it was.
-	if shipRes.BuildProbe != "" {
-		mutedf(stdout, "watching %s for the build %s reports itself\n", shipRes.BuildProbe, *app)
+	//
+	// Re-checked HERE against the same grammar the create door enforces
+	// (validBuildProbe, apps.go — the byte-identical mirror of the console's
+	// own). Both existing gates are at the WRITE door; this value arrives
+	// from a READ, and the watch CONCATENATES it onto an origin. A probe not
+	// starting with "/" is the shape that matters: "https://" + host +
+	// "@evil.example/x" parses `host` as userinfo and evil.example as the
+	// HOST, so the watch would poll a machine of someone else's choosing and
+	// report ITS build as this deploy's — precisely the failure
+	// validBuildProbe exists to prevent. Only a pre-existing row, a future
+	// migration that forgets, or a hostile console can produce it; the cost
+	// of refusing to depend on that is four lines. Degrade, never fatal: the
+	// ship and promote already landed, so the honest outcome is the header
+	// watch plus a line saying why.
+	probe := shipRes.BuildProbe
+	if probe != "" {
+		if err := validBuildProbe(probe); err != nil {
+			mutedf(stdout, "ignoring the console's build probe: %v — watching the version header instead\n", err)
+			probe = ""
+		}
+	}
+	if probe != "" {
+		mutedf(stdout, "watching %s for the build %s reports itself\n", probe, *app)
 	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: shipRes.BuildProbe})
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
 	}
 	diag := &watchDiagnostics{
 		// A timed-out host's wake reason, from the platform log stream —

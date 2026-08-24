@@ -416,7 +416,8 @@ func runAppsCreate(args []string) {
 	buildProbe := fs.String("build-probe", "",
 		`path whose response body carries the running build, e.g. "/healthz" — `+
 			"`carlos deploy` polls it instead of the X-Carlos-Version header, which the edge "+
-			"stamps from the route row and which therefore lies until the process restarts")
+			"stamps from the route row and which therefore lies until the process restarts; "+
+			`the build must appear as a whole whitespace-delimited word in the body, e.g. "ok abc1234"`)
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
