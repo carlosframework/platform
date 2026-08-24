@@ -92,7 +92,7 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 			}
 		}
 		sp := Spec{Kind: KindOnce, At: atT.UTC()}
-		t := registry.Timer{Host: host, Name: name, Kind: KindOnce, Spec: sp.String(), Path: body.Path, NextAt: atT.Unix(), CreatedAt: now().Unix()}
+		t := registry.Timer{Host: host, Name: name, Kind: KindOnce, Spec: sp.String(), Path: body.Path, NextAt: atT.Unix(), DueAt: atT.Unix(), CreatedAt: now().Unix()}
 		if err := store.UpsertTimer(t); err != nil {
 			http.Error(w, "registry error", http.StatusInternalServerError)
 			return

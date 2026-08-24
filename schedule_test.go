@@ -243,6 +243,15 @@ func TestRenderScheduleList(t *testing.T) {
 						Name:   "reminders",
 						NextAt: now.Add(9*time.Hour + 53*time.Minute).Unix(),
 					},
+					{
+						Name:   "reminders",
+						Kind:   schedule.KindOnce,
+						NextAt: now.Add(30 * time.Second).Unix(),
+					},
+					{
+						Name:       "leapless",
+						LastStatus: schedule.StatusNeverFires,
+					},
 				},
 			},
 			{
@@ -262,8 +271,10 @@ func TestRenderScheduleList(t *testing.T) {
 		"\n" +
 		"instances\n" +
 		"  a.bab.oncarlos.com  (box carlos-ie-1, reported 12s ago)\n" +
-		"    sync       next in 4h52m   last 1h08m ago → 204 in 3.2s\n" +
-		"    reminders  next in 9h53m   last —\n" +
+		"    sync              next in 4h52m   last 1h08m ago → 204 in 3.2s\n" +
+		"    reminders         next in 9h53m   last —\n" +
+		"    reminders (once)  next in 30s   last —\n" +
+		"    leapless          next —   last — (never fires)\n" +
 		"  u.bab.oncarlos.com  unit-backed instance — scheduled work delivers to exec-backed instances in this release\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("renderScheduleList =\n%s\nwant\n%s", got, want)

@@ -112,3 +112,32 @@ func TestTouchRunMovesTheEtag(t *testing.T) {
 		t.Fatalf("etag did not move: %q → %q", e1, e2)
 	}
 }
+
+// A cron expression can parse and still never match ("0 0 30 2 *"): its
+// Next is the zero time, and a box that stored that would have a row due
+// at -62135596800. Validate refuses it where the member can read why.
+func TestScheduleValidateRefusesAnExpressionThatNeverFires(t *testing.T) {
+	err := Schedule{Name: "never", Cron: "0 0 30 2 *", Path: "/x"}.Validate()
+	if err == nil || !strings.Contains(err.Error(), "never fires") {
+		t.Fatalf("Validate(never-matching cron) = %v, want a 'never fires' refusal", err)
+	}
+	if err := (Schedule{Name: "leap", Cron: "0 0 29 2 *", Path: "/x"}).Validate(); err != nil {
+		t.Fatalf("Feb 29 is a real (if rare) minute: %v", err)
+	}
+}
+
+// ValidPath runs the parser BuildRequest builds the tick with, so a path it
+// accepts is a path the runner can send: a bad escape, a scheme or a
+// host smuggled in front of the path all fail at the terminal.
+func TestValidPathAgreesWithTheRequestParser(t *testing.T) {
+	for _, bad := range []string{"/jobs/%zz", "/jobs/%", "http://x/y", "//x/y"} {
+		if err := ValidPath(bad); err == nil {
+			t.Errorf("ValidPath(%q) = ok, want a refusal", bad)
+		}
+	}
+	for _, ok := range []string{"/jobs/sync", "/a%20b", "/x?y=1&z=2", "/x#frag"} {
+		if err := ValidPath(ok); err != nil {
+			t.Errorf("ValidPath(%q) = %v", ok, err)
+		}
+	}
+}

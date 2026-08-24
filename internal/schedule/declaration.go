@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -23,9 +24,11 @@ var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 func ValidName(name string) bool { return nameRE.MatchString(name) }
 
-// ValidPath: absolute, no scheme/host, no "..", short. A path is what the
-// tick POSTs to on the instance's own socket — nothing here can reach
-// another host, but a bad one should fail at the terminal, not on the box.
+// ValidPath: absolute, no scheme/host, no "..", short, and parseable by
+// the same parser the runner builds the tick with (url.ParseRequestURI) —
+// so a path accepted here is a path BuildRequest can send, and a bad one
+// fails at the terminal, not on the box. A path is what the tick POSTs to
+// on the instance's own socket; nothing here can reach another host.
 func ValidPath(p string) error {
 	switch {
 	case p == "" || p[0] != '/':
@@ -37,7 +40,14 @@ func ValidPath(p string) error {
 	case strings.ContainsAny(p, " \t\r\n"):
 		return errors.New("path must not contain whitespace")
 	}
-	for _, seg := range strings.Split(strings.SplitN(p, "?", 2)[0], "/") {
+	u, err := url.ParseRequestURI(p)
+	if err != nil {
+		return fmt.Errorf("path: %w", err)
+	}
+	if u.Scheme != "" || u.Host != "" || u.User != nil {
+		return errors.New("path must not carry a scheme or host")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
 		if seg == ".." {
 			return errors.New("path must not contain ..")
 		}
@@ -89,8 +99,17 @@ func (s Schedule) Validate() error {
 	if err := ValidPath(s.Path); err != nil {
 		return err
 	}
-	_, err := s.Spec()
-	return err
+	sp, err := s.Spec()
+	if err != nil {
+		return err
+	}
+	// A cron expression can parse and still match nothing ("0 0 30 2 *"):
+	// its Next is the zero time, which a box must never store as a due
+	// instant. Refuse it here, where the member can read the answer.
+	if sp.Next(time.Now()).IsZero() {
+		return errors.New("this expression never fires (no matching minute within the next 5 years)")
+	}
+	return nil
 }
 
 // Declaration is apps/<acct>/<app>/schedules.json (spec §4.1).

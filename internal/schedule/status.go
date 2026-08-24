@@ -20,6 +20,7 @@ type TimerStatus struct {
 	Spec       string `json:"spec"`
 	Path       string `json:"path"`
 	NextAt     int64  `json:"next_at"`
+	DueAt      int64  `json:"due_at"` // the occurrence next_at delivers (X-Carlos-Schedule-At); 0 from a pre-due_at box
 	LastAt     int64  `json:"last_at"`
 	LastStatus string `json:"last_status"`
 	LastMs     int64  `json:"last_ms"`

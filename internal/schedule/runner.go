@@ -37,7 +37,7 @@ type Deliverer interface {
 
 // Runner fires due timers: at-least-once, serialized per host, bounded
 // parallelism across hosts (spec §6.3). Every seam is a field so a tick is
-// testable with no goroutines, sockets or clocks.
+// testable with no sockets or clocks.
 type Runner struct {
 	Reg     *registry.Registry
 	Deliver Deliverer
@@ -48,6 +48,21 @@ type Runner struct {
 	Report  func(rt registry.Route, st Status)
 	Box     string
 	Build   string
+
+	// Per-host work is DETACHED from the tick: Tick launches one goroutine
+	// per host with due rows and returns without waiting for any of them.
+	// A handler is allowed to run for up to DeliveryTimeout (30m), and a
+	// tick that waited on it would hold every other host's due timers
+	// hostage for that long. busy is what keeps "one delivery at a time per
+	// host" true across ticks: a host whose goroutine is still running is
+	// skipped, and its rows (still due — nothing has been recorded yet) are
+	// picked up by the first tick after it finishes. sem bounds hosts in
+	// flight across ALL ticks, not per tick. inflight is for tests, which
+	// need "everything this tick launched has finished" — see wait.
+	mu       sync.Mutex
+	busy     map[string]bool
+	sem      chan struct{}
+	inflight sync.WaitGroup
 }
 
 // Start runs Tick every TickEvery until ctx ends.
@@ -80,8 +95,10 @@ func (r *Runner) timeout() time.Duration {
 	return DeliveryTimeout
 }
 
-// Tick is one pass: everything due, grouped by host, hosts in parallel up to
-// MaxParallelHosts, timers within a host one after another.
+// Tick is one pass: everything due, grouped by host; each host not already
+// in flight gets a goroutine (at most MaxParallelHosts running across all
+// ticks), timers within a host one after another. Tick returns once every
+// goroutine is launched — it never waits for a delivery.
 func (r *Runner) Tick(ctx context.Context) {
 	due, err := r.Reg.DueTimers(r.now().Unix(), dueBatch)
 	if err != nil {
@@ -99,19 +116,36 @@ func (r *Runner) Tick(ctx context.Context) {
 		}
 		byHost[t.Host] = append(byHost[t.Host], t)
 	}
-	sem := make(chan struct{}, MaxParallelHosts)
-	var wg sync.WaitGroup
 	for _, host := range order {
 		rt, err := r.Reg.Get(host)
-		if err != nil || rt == nil {
+		if err != nil {
+			// A registry error is not "route gone": say so, or a broken
+			// registry reads as a fleet of retired routes.
+			log.Printf("schedule: %s: registry read: %v — skipping this tick", host, err)
+			continue
+		}
+		if rt == nil {
 			// Converge prunes these; until it does, they are not ours to fire.
 			continue
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(rt registry.Route, timers []registry.Timer) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		if !r.claim(host) {
+			continue // a previous tick's delivery to this host is still running
+		}
+		// The slot is taken HERE, before the goroutine exists, so the bound
+		// is on hosts in flight and never on goroutines waiting to be. Hosts
+		// are in due order, so when every slot is busy the earliest-due host
+		// is the one waiting for the next free one.
+		select {
+		case r.slots() <- struct{}{}:
+		case <-ctx.Done():
+			r.release(host)
+			return
+		}
+		r.inflight.Add(1)
+		go func(host string, rt registry.Route, timers []registry.Timer) {
+			defer r.inflight.Done()
+			defer func() { <-r.slots() }()
+			defer r.release(host)
 			for _, t := range timers {
 				r.fire(ctx, rt, t)
 			}
@@ -120,10 +154,45 @@ func (r *Runner) Tick(ctx context.Context) {
 					r.Report(rt, st)
 				}
 			}
-		}(*rt, byHost[host])
+		}(host, *rt, byHost[host])
 	}
-	wg.Wait()
 }
+
+// claim marks host in flight; false if it already was.
+func (r *Runner) claim(host string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.busy[host] {
+		return false
+	}
+	if r.busy == nil {
+		r.busy = map[string]bool{}
+	}
+	r.busy[host] = true
+	return true
+}
+
+func (r *Runner) release(host string) {
+	r.mu.Lock()
+	delete(r.busy, host)
+	r.mu.Unlock()
+}
+
+// slots is the cross-tick semaphore, made on first use so a zero Runner
+// literal (every test, and the agent's) needs no constructor.
+func (r *Runner) slots() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sem == nil {
+		r.sem = make(chan struct{}, MaxParallelHosts)
+	}
+	return r.sem
+}
+
+// wait blocks until every host goroutine launched so far has finished —
+// the tests' seam, so a Tick's post-conditions can be asserted without
+// sleeping. Nothing in the agent calls it.
+func (r *Runner) wait() { r.inflight.Wait() }
 
 func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) {
 	sp, err := ParseSpec(t.Spec)
@@ -138,8 +207,15 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 		r.record(rt, t, sp, start, Outcome{Status: "no instance token: " + err.Error(), Retry: true}, 0)
 		return
 	}
+	req, err := BuildRequest(rt, t, token, r.Build)
+	if err != nil {
+		// Not retried: the path is the row's, and it will be exactly as bad
+		// next time. The row advances (or finishes) with the reason on it.
+		r.record(rt, t, sp, start, Outcome{Status: "bad path: " + err.Error()}, 0)
+		return
+	}
 	dctx, cancel := context.WithTimeout(ctx, r.timeout())
-	req := BuildRequest(rt, t, token, r.Build).WithContext(dctx)
+	req = req.WithContext(dctx)
 	status, derr := r.Deliver.Deliver(dctx, rt, req)
 	cancel()
 	if errors.Is(derr, context.DeadlineExceeded) {
@@ -158,6 +234,10 @@ func (r *Runner) record(rt registry.Route, t registry.Timer, sp Spec, at time.Ti
 	if natural.IsZero() {
 		next = 0
 	}
+	// due is the occurrence the NEXT delivery is for (X-Carlos-Schedule-At,
+	// the app's dedupe key): the new natural occurrence when the row
+	// advances, and the one just attempted when it is retried.
+	due := next
 	level := "info"
 	if o.Retry {
 		attempts = t.Attempts + 1
@@ -171,16 +251,21 @@ func (r *Runner) record(rt registry.Route, t registry.Timer, sp Spec, at time.Ti
 				backoff = backoffCap
 			}
 			retryAt := at.Add(backoff)
+			// Never let a retry outlive the next natural occurrence: past it
+			// the retry and the occurrence would be the same delivery, and a
+			// 15m backoff on a 1m schedule would skip 14 fires. A once row
+			// has no natural next (zero), so its retries are never clamped.
 			if !natural.IsZero() && retryAt.After(natural) {
 				retryAt = natural
 			}
 			next = retryAt.Unix()
+			due = dueOf(t)
 			level = "warn"
 		}
 	} else if !isSuccess(o.Status) {
 		level = "warn"
 	}
-	if err := r.Reg.MarkTimerFired(rt.Host, t.Name, at.Unix(), status, took.Milliseconds(), attempts, next); err != nil {
+	if err := r.Reg.MarkTimerFired(rt.Host, t.Name, at.Unix(), status, took.Milliseconds(), attempts, next, due); err != nil {
 		log.Printf("schedule: %s/%s: record fire: %v", rt.Host, t.Name, err)
 	}
 	if r.Event != nil {
@@ -218,23 +303,37 @@ func classify(status int, err error, timeout time.Duration) Outcome {
 // Classify is the exported policy for the host package's tests.
 func Classify(status int, err error) Outcome { return classify(status, err, DeliveryTimeout) }
 
+// dueOf is the occurrence a row is delivering: DueAt, or NextAt for a row
+// written before due_at existed (whose NextAt, at attempt 0, IS the
+// occurrence — and once pinned by a retry it stays the occurrence).
+func dueOf(t registry.Timer) int64 {
+	if t.DueAt != 0 {
+		return t.DueAt
+	}
+	return t.NextAt
+}
+
 // BuildRequest is the tick (spec §6.3's header table). Content-Length 0 and
-// no body: a tick carries no data, by design.
-func BuildRequest(rt registry.Route, t registry.Timer, token, build string) *http.Request {
+// no body: a tick carries no data, by design. A path the URL parser refuses
+// is an error, never a quiet POST somewhere else — ValidPath runs the same
+// parser at declaration, so this only fires for a row written some other
+// way, and the runner records it on the row rather than delivering.
+func BuildRequest(rt registry.Route, t registry.Timer, token, build string) (*http.Request, error) {
+	if err := ValidPath(t.Path); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequest(http.MethodPost, "http://"+rt.Host+t.Path, http.NoBody)
 	if err != nil {
-		// Path was validated at declaration; a failure here is a bug, not
-		// a runtime condition. Fall back to the root so the app still hears.
-		req, _ = http.NewRequest(http.MethodPost, "http://"+rt.Host+"/", http.NoBody)
+		return nil, err
 	}
 	req.Host = rt.Host
 	req.ContentLength = 0
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Carlos-Schedule", t.Name)
 	req.Header.Set("X-Carlos-Schedule-Kind", t.Kind)
-	req.Header.Set("X-Carlos-Schedule-At", strconv.FormatInt(t.NextAt, 10))
+	req.Header.Set("X-Carlos-Schedule-At", strconv.FormatInt(dueOf(t), 10))
 	req.Header.Set("User-Agent", "carlos-schedule/"+build)
-	return req
+	return req, nil
 }
 
 // TokenFromEnvFile is the production Token: CARLOS_ADMIN_TOKEN from

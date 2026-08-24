@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func (f *fakeDeliverer) Deliver(_ context.Context, rt registry.Route, req *http.
 	return f.status, f.err
 }
 
-func runnerFixture(t *testing.T, d *fakeDeliverer) (*registry.Registry, *Runner) {
+func runnerFixture(t *testing.T, d Deliverer) (*registry.Registry, *Runner) {
 	t.Helper()
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))
 	if err != nil {
@@ -70,8 +71,11 @@ func TestClassify(t *testing.T) {
 
 func TestBuildRequestCarriesTheContract(t *testing.T) {
 	rt := registry.Route{Host: "a.bab.oncarlos.com"}
-	tm := registry.Timer{Name: "sync", Kind: KindSchedule, Path: "/jobs/sync?x=1", NextAt: 1787004000}
-	req := BuildRequest(rt, tm, "tok", "abc")
+	tm := registry.Timer{Name: "sync", Kind: KindSchedule, Path: "/jobs/sync?x=1", NextAt: 1787004060, DueAt: 1787004000}
+	req, err := BuildRequest(rt, tm, "tok", "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if req.Method != http.MethodPost || req.Host != rt.Host || req.URL.Path != "/jobs/sync" || req.URL.RawQuery != "x=1" {
 		t.Fatalf("req = %s %s %s", req.Method, req.Host, req.URL)
 	}
@@ -79,6 +83,17 @@ func TestBuildRequestCarriesTheContract(t *testing.T) {
 	if h.Get("Authorization") != "Bearer tok" || h.Get("X-Carlos-Schedule") != "sync" || h.Get("X-Carlos-Schedule-Kind") != "schedule" ||
 		h.Get("X-Carlos-Schedule-At") != "1787004000" || h.Get("User-Agent") != "carlos-schedule/abc" || req.ContentLength != 0 {
 		t.Fatalf("headers = %v", h)
+	}
+	// A row from before due_at existed carries 0 there: the header falls
+	// back to next_at, which at attempt 0 is the occurrence.
+	tm.DueAt = 0
+	if req, _ := BuildRequest(rt, tm, "tok", "abc"); req.Header.Get("X-Carlos-Schedule-At") != "1787004060" {
+		t.Fatalf("legacy row At = %q", req.Header.Get("X-Carlos-Schedule-At"))
+	}
+	// A path the parser refuses is an error, never a POST to "/".
+	tm.Path = "/jobs/%zz"
+	if _, err := BuildRequest(rt, tm, "tok", "abc"); err == nil {
+		t.Fatal("bad path built a request")
 	}
 }
 
@@ -94,7 +109,7 @@ func TestTickFiresDueAdvancesScheduleAndFinishesOnce(t *testing.T) {
 	r.Event = func(_ registry.Route, level, msg string) { events = append(events, level+": "+msg) }
 	var reports int
 	r.Report = func(registry.Route, Status) { reports++ }
-	r.Tick(context.Background())
+	r.tick()
 	if len(d.calls) != 2 {
 		t.Fatalf("delivered %d, want 2 (not the future one)", len(d.calls))
 	}
@@ -122,14 +137,14 @@ func TestTickRetriesWithBackoffThenGivesUp(t *testing.T) {
 	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "sync", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: now.Unix()})
 	wantBackoff := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
 	for i, b := range wantBackoff {
-		r.Tick(context.Background())
+		r.tick()
 		tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync")
 		if tm.Attempts != i+1 || tm.NextAt != now.Add(b).Unix() || tm.LastStatus != "503" {
 			t.Fatalf("attempt %d: %+v (want next=+%s)", i+1, tm, b)
 		}
 		now = now.Add(b)
 	}
-	r.Tick(context.Background()) // 5th failure: give up, advance to the natural next
+	r.tick() // 5th failure: give up, advance to the natural next
 	tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync")
 	if tm.Attempts != 0 || tm.LastStatus != "failed after 5 attempts: 503" || tm.NextAt != at("2026-08-23T18:00:00Z").Unix() {
 		t.Fatalf("after giving up: %+v", tm)
@@ -142,7 +157,7 @@ func TestBackoffNeverPassesTheNaturalNext(t *testing.T) {
 	now := at("2026-08-23T13:59:30Z") // next natural 1m fire is 14:00:00, 30s away
 	r.Now = func() time.Time { return now }
 	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "m", Kind: KindSchedule, Spec: "every 1m0s", Path: "/m", NextAt: now.Unix()})
-	r.Tick(context.Background())
+	r.tick()
 	tm, _ := reg.GetTimer("a.bab.oncarlos.com", "m")
 	if tm.NextAt != at("2026-08-23T14:00:00Z").Unix() {
 		t.Fatalf("next = %d, want the natural next, not now+1m", tm.NextAt)
@@ -157,7 +172,7 @@ func TestAppRefusalDoesNotRetry(t *testing.T) {
 	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "o", Kind: KindOnce, Spec: "at 1", Path: "/o", NextAt: 1})
 	var levels []string
 	r.Event = func(_ registry.Route, level, _ string) { levels = append(levels, level) }
-	r.Tick(context.Background())
+	r.tick()
 	tm, _ := reg.GetTimer("a.bab.oncarlos.com", "o")
 	if tm.NextAt != 0 || tm.LastStatus != "404 (app refused)" || tm.Attempts != 0 {
 		t.Fatalf("%+v", tm)
@@ -173,7 +188,7 @@ func TestTimeoutCountsAsDelivered(t *testing.T) {
 	now := at("2026-08-23T13:07:00Z")
 	r.Now = func() time.Time { return now }
 	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "s", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/s", NextAt: now.Unix()})
-	r.Tick(context.Background())
+	r.tick()
 	tm, _ := reg.GetTimer("a.bab.oncarlos.com", "s")
 	if tm.Attempts != 0 || tm.LastStatus != "timeout after 1m0s" || tm.NextAt != at("2026-08-23T18:00:00Z").Unix() {
 		t.Fatalf("%+v", tm)
@@ -187,7 +202,7 @@ func TestNoTokenIsRecordedNotDelivered(t *testing.T) {
 	now := at("2026-08-23T13:07:00Z")
 	r.Now = func() time.Time { return now }
 	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "s", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/s", NextAt: now.Unix()})
-	r.Tick(context.Background())
+	r.tick()
 	if len(d.calls) != 0 {
 		t.Fatal("delivered without a token")
 	}
@@ -201,8 +216,168 @@ func TestTickSkipsRowsWhoseRouteIsGone(t *testing.T) {
 	d := &fakeDeliverer{status: 204}
 	reg, r := runnerFixture(t, d)
 	reg.UpsertTimer(registry.Timer{Host: "ghost.bab.oncarlos.com", Name: "s", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/s", NextAt: 1})
-	r.Tick(context.Background())
+	r.tick()
 	if len(d.calls) != 0 {
 		t.Fatal("delivered to a host with no route")
+	}
+}
+
+// X-Carlos-Schedule-At is the OCCURRENCE, the key an app dedupes on (spec
+// §6.3, §7.1): a retry re-sends the same value, a fire that advances the row
+// moves it to the new natural occurrence, and a `run` makes now the
+// occurrence. next_at is none of those things after the first retry.
+func TestScheduleAtHeaderIsTheOccurrenceNotNextAt(t *testing.T) {
+	d := &fakeDeliverer{status: 503}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	occurrence := now.Unix() - 5
+	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "sync", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: occurrence, DueAt: occurrence})
+	atHeader := func(i int) string { return d.calls[i].Header.Get("X-Carlos-Schedule-At") }
+
+	r.tick() // fails → retry in 1m
+	tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync")
+	if tm.NextAt != now.Add(time.Minute).Unix() || tm.DueAt != occurrence {
+		t.Fatalf("after first failure: %+v", tm)
+	}
+	now = now.Add(time.Minute)
+	r.tick() // the retry: same occurrence on the wire
+	if len(d.calls) != 2 || atHeader(0) != itoa(occurrence) || atHeader(1) != itoa(occurrence) {
+		t.Fatalf("retry header = %q, first = %q, want both %d", atHeader(1), atHeader(0), occurrence)
+	}
+
+	d.status = 204
+	now = now.Add(2 * time.Minute)
+	r.tick() // succeeds → advances
+	tm, _ = reg.GetTimer("a.bab.oncarlos.com", "sync")
+	next := at("2026-08-23T18:00:00Z").Unix()
+	if tm.NextAt != next || tm.DueAt != next || atHeader(2) != itoa(occurrence) {
+		t.Fatalf("after advance: %+v (header %q)", tm, atHeader(2))
+	}
+
+	// `run`: FireTimerNow makes now the occurrence, and the tick sends it.
+	now = now.Add(time.Minute)
+	reg.FireTimerNow("a.bab.oncarlos.com", "sync", now.Unix())
+	r.tick()
+	if len(d.calls) != 4 || atHeader(3) != itoa(now.Unix()) {
+		t.Fatalf("run header = %q, want %d", atHeader(3), now.Unix())
+	}
+}
+
+// A row whose path the URL parser refuses is recorded, not retried and not
+// delivered anywhere else: ValidPath runs the same parser at declaration, so
+// such a row was written some other way and is exactly as bad next time.
+func TestBadPathIsRecordedNotDelivered(t *testing.T) {
+	d := &fakeDeliverer{status: 204}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	reg.UpsertTimer(registry.Timer{Host: "a.bab.oncarlos.com", Name: "s", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/jobs/%zz", NextAt: now.Unix()})
+	r.tick()
+	if len(d.calls) != 0 {
+		t.Fatal("delivered a request the parser refused")
+	}
+	tm, _ := reg.GetTimer("a.bab.oncarlos.com", "s")
+	if tm.Attempts != 0 || !strings.HasPrefix(tm.LastStatus, "bad path: ") || tm.NextAt != at("2026-08-23T18:00:00Z").Unix() {
+		t.Fatalf("%+v", tm)
+	}
+}
+
+// tick is Tick plus a wait for every host goroutine it launched — the shape
+// every test here asserts against, since Tick itself returns as soon as the
+// work is in flight.
+func (r *Runner) tick() {
+	r.Tick(context.Background())
+	r.wait()
+}
+
+// blockingDeliverer answers 204 at once for every host except `slow`, whose
+// delivery parks on `gate` until the test closes it — a 20-minute handler,
+// in miniature.
+type blockingDeliverer struct {
+	fakeDeliverer
+	slow string
+	gate chan struct{}
+}
+
+func (b *blockingDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
+	if rt.Host == b.slow {
+		<-b.gate
+	}
+	return b.fakeDeliverer.Deliver(ctx, rt, req)
+}
+
+func (b *blockingDeliverer) firedHosts() map[string]int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := map[string]int{}
+	for _, h := range b.hosts {
+		n[h]++
+	}
+	return n
+}
+
+// One long handler must not hold every other host's timers: the tick
+// launches per-host work and returns; while one host is parked, the others
+// all fire; and a later tick does NOT start a second delivery to the parked
+// host (its rows are still due — per-host serialization spans ticks).
+func TestOneSlowHostDoesNotBlockTheOthersOrRefire(t *testing.T) {
+	d := &blockingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, slow: "slow.bab.oncarlos.com", gate: make(chan struct{})}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	hosts := []string{"slow.bab.oncarlos.com", "b.bab.oncarlos.com", "c.bab.oncarlos.com", "d.bab.oncarlos.com", "e.bab.oncarlos.com", "f.bab.oncarlos.com", "g.bab.oncarlos.com"}
+	for i, h := range hosts {
+		if err := reg.Upsert(registry.Route{Host: h, Kind: "instance", Account: "bab", App: "app", Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		// The slow host is due FIRST, so it takes a slot before anyone else.
+		reg.UpsertTimer(registry.Timer{Host: h, Name: "j", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/j", NextAt: now.Unix() - 100 + int64(i)})
+	}
+	if len(hosts) <= MaxParallelHosts {
+		t.Fatalf("fixture has %d hosts; the test needs more than MaxParallelHosts (%d) so slots recycle under the parked one", len(hosts), MaxParallelHosts)
+	}
+
+	done := make(chan struct{})
+	go func() { r.Tick(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Tick did not return while one host was parked")
+	}
+	// Every other host fires while slow is parked.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		fired := d.firedHosts()
+		if len(fired) == len(hosts)-1 && fired[d.slow] == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fired = %v, want every host but %s", fired, d.slow)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, h := range hosts[1:] {
+		if tm, _ := reg.GetTimer(h, "j"); tm.LastStatus != "204" {
+			t.Fatalf("%s not recorded while slow was parked: %+v", h, tm)
+		}
+	}
+
+	// The parked host's row is still due; a second tick must skip it.
+	now = now.Add(time.Minute)
+	r.Tick(context.Background())
+	close(d.gate)
+	r.wait()
+	if n := d.firedHosts()[d.slow]; n != 1 {
+		t.Fatalf("slow host delivered %d times, want exactly 1 — a busy host was re-fired", n)
+	}
+	if tm, _ := reg.GetTimer(d.slow, "j"); tm.LastStatus != "204" || tm.NextAt != at("2026-08-23T14:00:00Z").Unix() {
+		t.Fatalf("slow row after release: %+v", tm)
+	}
+	// And once released, it is fair game again.
+	now = at("2026-08-23T14:00:01Z")
+	r.tick()
+	if n := d.firedHosts()[d.slow]; n != 2 {
+		t.Fatalf("released host delivered %d times, want 2", n)
 	}
 }

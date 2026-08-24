@@ -317,19 +317,33 @@ func renderScheduleInstance(w io.Writer, inst schedule.Status, now time.Time) {
 		return
 	}
 	fmt.Fprintf(w, "  %s  (box %s, reported %s ago)\n", inst.Host, inst.Box, reportedAgo(inst.ReportedAt, now))
+	// A once-timer is the instance's own (registered off its control
+	// socket) and may share a name with a declared schedule, so it is
+	// labelled — a member reading two "remind" lines must be able to tell
+	// which is which.
+	labels := make([]string, len(inst.Timers))
 	nameW := 0
-	for _, t := range inst.Timers {
-		if n := len(t.Name); n > nameW {
+	for i, t := range inst.Timers {
+		labels[i] = t.Name
+		if t.Kind == schedule.KindOnce {
+			labels[i] += " (once)"
+		}
+		if n := len(labels[i]); n > nameW {
 			nameW = n
 		}
 	}
-	for _, t := range inst.Timers {
+	for i, t := range inst.Timers {
 		next := relFire(t.NextAt, now)
 		last := relFire(t.LastAt, now)
-		if t.LastAt != 0 && t.LastStatus != "" {
+		switch {
+		case t.LastAt != 0 && t.LastStatus != "":
 			last += fmt.Sprintf(" → %s in %.1fs", t.LastStatus, float64(t.LastMs)/1000)
+		case t.LastStatus != "":
+			// A status with no fire behind it is a condition the box put on
+			// the row ("never fires" — a parked cron), not an outcome.
+			last += " (" + t.LastStatus + ")"
 		}
-		fmt.Fprintf(w, "    %-*snext %s   last %s\n", nameW+2, t.Name, next, last)
+		fmt.Fprintf(w, "    %-*snext %s   last %s\n", nameW+2, labels[i], next, last)
 	}
 }
 

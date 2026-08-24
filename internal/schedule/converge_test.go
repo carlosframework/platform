@@ -75,7 +75,7 @@ func TestConvergeMaterialisesDeclarationPerExecInstance(t *testing.T) {
 
 	// A second pass with nothing changed: no new reports, next_at untouched.
 	reports = nil
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 10, 0, 999)
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 10, 0, 999, 999)
 	if err := c.Pass(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestConvergeRunSignalFiresOnceAcrossInstances(t *testing.T) {
 			t.Fatalf("%s not fired: %+v", h, tm)
 		}
 	}
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777)
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777, 777)
 	c2.Pass(ctx) // same etag: must not re-fire
 	if tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync"); tm.NextAt != 777 {
 		t.Fatal("run signal replayed on an unchanged etag")
@@ -337,7 +337,7 @@ func TestConvergePassIsSafeUnderConcurrentCallers(t *testing.T) {
 		}
 	}
 	// Exactly-once: the etag was recorded, so the next pass is a no-op.
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777)
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777, 777)
 	if err := c.Pass(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -346,5 +346,34 @@ func TestConvergePassIsSafeUnderConcurrentCallers(t *testing.T) {
 	}
 	if len(reports) == 0 {
 		t.Fatal("no reports at all — the fixture converged nothing")
+	}
+}
+
+// A declaration whose cron never matches (written past Validate — an older
+// console, or by hand) must not become a row due at the zero time's unix
+// value: it is parked at next_at=0 with last_status "never fires", and the
+// runner therefore never sees it.
+func TestConvergeParksAScheduleThatNeverFires(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	raw := []byte(`{"schema":1,"schedules":[{"name":"never","cron":"0 0 30 2 *","path":"/x"}]}`)
+	if _, err := st.Put(ctx, DeclarationKey("bab", "app"), raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	c := NewConverger(reg, st, "box1", nil)
+	c.Now = func() time.Time { return now }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tm, err := reg.GetTimer("a.bab.oncarlos.com", "never")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tm.NextAt != 0 || tm.DueAt != 0 || tm.LastStatus != StatusNeverFires {
+		t.Fatalf("parked row = %+v, want next_at 0 and %q", tm, StatusNeverFires)
+	}
+	if due, _ := reg.DueTimers(now.Unix(), 10); len(due) != 0 {
+		t.Fatalf("a parked row is due: %+v", due)
 	}
 }

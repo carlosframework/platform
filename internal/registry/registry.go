@@ -435,6 +435,13 @@ CREATE TABLE IF NOT EXISTS wildcard_domains (
 CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); err != nil {
 		return err
 	}
+	// Additive, same rule as the routes list above: a registry created by a
+	// build before due_at existed gains the column on open, and re-opening
+	// swallows "duplicate column". Rows carry 0 until the runner next
+	// advances them; readers fall back to next_at (registry.Timer.DueAt).
+	if _, err := r.sql.Exec(`ALTER TABLE timers ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
 	if err := r.migrateAccounts(); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -22,7 +23,7 @@ func TestTimersUpsertPreservesRunnerFields(t *testing.T) {
 	if err := r.UpsertTimer(Timer{Host: "h", Name: "sync", Kind: "schedule", Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: 100, CreatedAt: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.MarkTimerFired("h", "sync", 100, "204", 300, 0, 21700); err != nil {
+	if err := r.MarkTimerFired("h", "sync", 100, "204", 300, 0, 21700, 21700); err != nil {
 		t.Fatal(err)
 	}
 	// Converge sees the same declaration again: spec/path unchanged, next_at
@@ -120,5 +121,92 @@ func TestTimersPruneAndExcept(t *testing.T) {
 	}
 	if err := r.DeleteTimer("alive", "s2"); err != nil {
 		t.Fatal("delete not idempotent")
+	}
+}
+
+// due_at is the occurrence a row is delivering (X-Carlos-Schedule-At). It
+// rides next_at on an upsert that moves it, follows the runner's word on
+// MarkTimerFired, and IS "now" after FireTimerNow — and a registry written
+// before the column existed gains it on open, with 0 on the old rows.
+func TestTimersDueAtFollowsTheOccurrence(t *testing.T) {
+	r := openTimersReg(t)
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 3600, DueAt: 3600}); err != nil {
+		t.Fatal(err)
+	}
+	// A retry: next moves to the retry instant, due stays the occurrence.
+	if err := r.MarkTimerFired("h", "s", 3600, "503", 1, 1, 3660, 3600); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.GetTimer("h", "s")
+	if got.NextAt != 3660 || got.DueAt != 3600 {
+		t.Fatalf("after retry: %+v", got)
+	}
+	// An advance: both move together.
+	if err := r.MarkTimerFired("h", "s", 3660, "204", 1, 0, 7200, 7200); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 7200 || got.DueAt != 7200 {
+		t.Fatalf("after advance: %+v", got)
+	}
+	// An unchanged upsert (NextAt 0) leaves both alone; a spec change moves both.
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 7200 || got.DueAt != 7200 {
+		t.Fatalf("after unchanged upsert: %+v", got)
+	}
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 2h0m0s", Path: "/p", NextAt: 9000, DueAt: 9000}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 9000 || got.DueAt != 9000 {
+		t.Fatalf("after spec change: %+v", got)
+	}
+	// `run`: now is its own occurrence.
+	if err := r.FireTimerNow("h", "s", 8000); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 8000 || got.DueAt != 8000 {
+		t.Fatalf("after FireTimerNow: %+v", got)
+	}
+}
+
+func TestTimersPreDueAtRegistryGainsTheColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`ALTER TABLE timers DROP COLUMN due_at`); err != nil {
+		t.Fatalf("simulate a pre-due_at registry: %v", err)
+	}
+	if _, err := old.Exec(`INSERT INTO timers (host, name, kind, spec, path, next_at, created_at) VALUES ('h', 'legacy', 'schedule', 'every 1h0m0s', '/p', 3600, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Open twice: the ALTER must be idempotent, not a one-shot.
+	for i := 0; i < 2; i++ {
+		reg, err = Open(path)
+		if err != nil {
+			t.Fatalf("open %d of a pre-due_at registry: %v", i+1, err)
+		}
+		got, err := reg.GetTimer("h", "legacy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.NextAt != 3600 || got.DueAt != 0 {
+			t.Fatalf("migrated row = %+v, want next_at kept and due_at 0", got)
+		}
+		if err := reg.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

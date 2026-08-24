@@ -216,10 +216,21 @@ func (c *Converger) convergeHost(rt registry.Route, decl Declaration, fireName s
 		prev := findTimer(before, sc.Name, KindSchedule)
 		wouldChange := prev == nil || prev.Spec != sp.String() || prev.Path != sc.Path
 		var next int64
+		neverFires := false
 		if wouldChange {
-			next = sp.Next(now).Unix()
+			// Schedule.Validate refuses a spec whose first Next is zero at
+			// `set` time; one written some other way must not become a row
+			// due at the zero time's unix value (-62135596800, i.e. now).
+			// It is parked at next_at=0 and told why, below.
+			if n := sp.Next(now); !n.IsZero() {
+				next = n.Unix()
+			} else {
+				neverFires = true
+			}
 		}
-		err = c.Reg.UpsertTimer(registry.Timer{Host: rt.Host, Name: sc.Name, Kind: KindSchedule, Spec: sp.String(), Path: sc.Path, NextAt: next, CreatedAt: now.Unix()})
+		// A new occurrence is due whenever next moves (DueAt rides NextAt —
+		// UpsertTimer leaves both alone when NextAt is 0 and nothing changed).
+		err = c.Reg.UpsertTimer(registry.Timer{Host: rt.Host, Name: sc.Name, Kind: KindSchedule, Spec: sp.String(), Path: sc.Path, NextAt: next, DueAt: next, CreatedAt: now.Unix()})
 		if errors.Is(err, registry.ErrTimerKind) {
 			// Nothing was written — a collision must not pin `changed`,
 			// or a permanently-colliding name reports every single pass.
@@ -228,6 +239,12 @@ func (c *Converger) convergeHost(rt registry.Route, decl Declaration, fireName s
 		}
 		if err != nil {
 			return changed, err
+		}
+		if neverFires {
+			log.Printf("schedule: %s: schedule %q never fires (no occurrence within the search window) — parked", rt.Host, sc.Name)
+			if err := c.Reg.SetTimerStatus(rt.Host, sc.Name, StatusNeverFires); err != nil {
+				return changed, err
+			}
 		}
 		if wouldChange {
 			changed = true
@@ -280,6 +297,11 @@ func findTimer(rows []registry.Timer, name, kind string) *registry.Timer {
 
 const UnsupportedUnit = "unit-backed instance — scheduled work delivers to exec-backed instances in this release"
 
+// StatusNeverFires is the last_status of a parked row: a declared cron
+// expression with no occurrence inside CronExpr.Next's window (Validate
+// refuses these at `set`; this is the defence for one that slipped past it).
+const StatusNeverFires = "never fires"
+
 // StatusFor builds the host's report from its rows.
 func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.Time) (Status, error) {
 	st := Status{Schema: 1, Host: rt.Host, Box: box, ReportedAt: now.UTC().Format(time.RFC3339), Timers: []TimerStatus{}}
@@ -301,5 +323,5 @@ func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.T
 // schedule ls` reader / the runner's own report path) reuses this so the
 // row-to-status mapping is written once.
 func toStatus(t registry.Timer) TimerStatus {
-	return TimerStatus{Name: t.Name, Kind: t.Kind, Spec: t.Spec, Path: t.Path, NextAt: t.NextAt, LastAt: t.LastAt, LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts}
+	return TimerStatus{Name: t.Name, Kind: t.Kind, Spec: t.Spec, Path: t.Path, NextAt: t.NextAt, DueAt: t.DueAt, LastAt: t.LastAt, LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts}
 }

@@ -21,27 +21,35 @@ type Timer struct {
 	LastMs                       int64
 	Attempts                     int
 	CreatedAt                    int64
+	// DueAt is the natural occurrence the row is (or was last) delivering —
+	// the value X-Carlos-Schedule-At carries, and the key an app dedupes
+	// on. It is NOT next_at: after a retry next_at is the retry instant and
+	// after `run` it is "now", while the occurrence stays put. Moves only
+	// when the row advances to a new occurrence (MarkTimerFired with a new
+	// due, FireTimerNow, or an upsert that moves next_at). Zero on rows
+	// written before the column existed; readers fall back to NextAt.
+	DueAt int64
 }
 
 var ErrTimerKind = errors.New("registry: timer exists with a different kind")
 
-const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at`
+const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at`
 
 func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
 	var t Timer
-	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt)
+	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt, &t.DueAt)
 	return t, err
 }
 
 // UpsertTimer inserts t, or updates an existing row's spec/path — moving
-// next_at only when spec or path changed or t.NextAt is non-zero — and
-// never touches the runner's columns on update.
+// next_at (and due_at with it) only when spec or path changed or t.NextAt
+// is non-zero — and never touches the runner's columns on update.
 func (r *Registry) UpsertTimer(t Timer) error {
 	existing, err := r.GetTimer(t.Host, t.Name)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		_, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt)
+		_, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt)
 		return err
 	case err != nil:
 		return err
@@ -49,11 +57,11 @@ func (r *Registry) UpsertTimer(t Timer) error {
 	if existing.Kind != t.Kind {
 		return ErrTimerKind
 	}
-	next := existing.NextAt
+	next, due := existing.NextAt, existing.DueAt
 	if existing.Spec != t.Spec || existing.Path != t.Path || t.NextAt != 0 {
-		next = t.NextAt
+		next, due = t.NextAt, t.DueAt
 	}
-	_, err = r.sql.Exec(`UPDATE timers SET spec=?, path=?, next_at=? WHERE host=? AND name=?`, t.Spec, t.Path, next, t.Host, t.Name)
+	_, err = r.sql.Exec(`UPDATE timers SET spec=?, path=?, next_at=?, due_at=? WHERE host=? AND name=?`, t.Spec, t.Path, next, due, t.Host, t.Name)
 	return err
 }
 
@@ -98,14 +106,29 @@ func (r *Registry) DueTimers(now int64, limit int) ([]Timer, error) {
 	return r.queryTimers(`SELECT `+timerCols+` FROM timers WHERE next_at > 0 AND next_at <= ? ORDER BY next_at, host, name LIMIT ?`, now, limit)
 }
 
+// FireTimerNow makes the row due at now, and now IS the occurrence being
+// delivered (a `carlos schedule run` is its own occurrence, not an early
+// delivery of the next natural one).
 func (r *Registry) FireTimerNow(host, name string, now int64) error {
-	_, err := r.sql.Exec(`UPDATE timers SET next_at=? WHERE host=? AND name=?`, now, host, name)
+	_, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=? WHERE host=? AND name=?`, now, now, host, name)
 	return err
 }
 
-func (r *Registry) MarkTimerFired(host, name string, at int64, status string, ms int64, attempts int, next int64) error {
-	_, err := r.sql.Exec(`UPDATE timers SET last_at=?, last_status=?, last_ms=?, attempts=?, next_at=? WHERE host=? AND name=?`,
-		at, status, ms, attempts, next, host, name)
+// MarkTimerFired records one delivery. next is when the row is due again;
+// due is the occurrence THAT next delivery is for: the same value as next
+// when the row advances, and the row's current DueAt when next is a retry
+// of the occurrence just attempted — the runner decides which.
+func (r *Registry) MarkTimerFired(host, name string, at int64, status string, ms int64, attempts int, next, due int64) error {
+	_, err := r.sql.Exec(`UPDATE timers SET last_at=?, last_status=?, last_ms=?, attempts=?, next_at=?, due_at=? WHERE host=? AND name=?`,
+		at, status, ms, attempts, next, due, host, name)
+	return err
+}
+
+// SetTimerStatus writes last_status alone — converge's one word on a row
+// it parked (schedule.StatusNeverFires); last_at stays as it was, so the
+// status reads as a condition, not a fire.
+func (r *Registry) SetTimerStatus(host, name, status string) error {
+	_, err := r.sql.Exec(`UPDATE timers SET last_status=? WHERE host=? AND name=?`, status, host, name)
 	return err
 }
 
