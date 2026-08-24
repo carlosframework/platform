@@ -680,6 +680,13 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// A person with ops membership may roll the control plane; a service
+	// credential may not. This is the flag's promote-side job — the whole of
+	// it. Gating a PERSON here would break `carlos deploy -app console`, the
+	// command this exists to make ordinary (controlplane.go).
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "promote") {
+		return
+	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
 		release.PromoteOptions{Actor: addr})
 	if err != nil {
@@ -799,6 +806,12 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	// Rollback moves the same pointer promote moves, so it wears the same
+	// service refusal — a credential barred from promoting the control plane
+	// must not reach the identical effect through the other verb.
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "roll back") {
+		return
+	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: api rollback %s %s: %v", app, channel, err)
 		jsonError(w, http.StatusConflict, err.Error())
@@ -913,6 +926,10 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 //	                  probing this door teaches a stranger nothing.
 //	rate limit      — keyed on the ADDRESS, like handleAPIPromote: a write
 //	                  budget belongs to the person, not the terminal.
+//	control plane   — 403, outright. An app flagged as the control plane IS
+//	                  the platform; its release history is what the fleet is
+//	                  running. Clearing the flag is the separate, deliberate
+//	                  act that unlocks this door (controlplane.go).
 //	Releases nil    — 503. A console with no bucket cannot trash at all: the
 //	                  marker IS the trash state, and a row-only trash would
 //	                  un-hide itself at the next materialize pass (which
@@ -942,6 +959,12 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	// The control plane is not trashable at all (controlplane.go): after the
+	// byte-identical 404 above, so a stranger never learns the app exists,
+	// and before anything is written.
+	if s.refuseControlPlane(w, acct.ID, app, "trashed") {
 		return
 	}
 	if s.cfg.Releases == nil {

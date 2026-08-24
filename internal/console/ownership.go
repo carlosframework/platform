@@ -274,6 +274,10 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 //	                    answer.
 //	CSRF              — constant-time, before any pending action can be
 //	                    parked by a cross-site post.
+//	control plane     — refused outright, before the typed name and before
+//	                    step-up: an app flagged as the control plane holds the
+//	                    release history the fleet is running, and clearing the
+//	                    flag is the separate act that unlocks this door.
 //	type the APP name — not a security control, a "did you mean this app?"
 //	                    control, and checked BEFORE step-up so a slip does not
 //	                    cost a passkey touch.
@@ -306,6 +310,14 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// left to PurgeApp, which would only fail later and after a passkey.
 	if app == "" {
 		fail("Choose an app to delete permanently.")
+		return
+	}
+	// The control plane is the one app this door must never destroy: its
+	// prefix holds the release history the fleet is RUNNING. Refused before
+	// the typed name and before the passkey — neither gesture can answer the
+	// flag, and asking for one would only spend it (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "deleted"); msg != "" {
+		fail(msg)
 		return
 	}
 	if strings.TrimSpace(r.FormValue("confirm")) != app {

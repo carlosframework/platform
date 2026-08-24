@@ -317,6 +317,14 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
 	}
+	// The control plane keeps its name (controlplane.go): the fleet's release
+	// keys, its channels and the units that exec them are all written in it.
+	// Refused here, straight after the owner gate and before the confirm card
+	// is ever rendered — a card that cannot be confirmed is worse than no card.
+	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "renamed"); msg != "" {
+		back("err", msg)
+		return
+	}
 	// Normalized exactly as the create doors normalize (normalizeAppName),
 	// and refused exactly where claimApp refuses: "new" is the create form's
 	// own literal route, and an app renamed onto it would be unreachable —
@@ -446,6 +454,12 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// Outright, before the typed name and long before the passkey: the flag
+	// is the guard, and no gesture answers it (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "trashed"); msg != "" {
+		back("err", msg)
+		return
 	}
 	// Typing the name is a "did you mean this app?" control, not a security
 	// one — checked before step-up so a slip does not cost a passkey touch.
@@ -667,6 +681,12 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The control plane does not change accounts: its releases are read from
+	// one account's prefix by every box in the fleet (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct.ID, app, "moved to another account"); msg != "" {
+		back("err", msg)
+		return
 	}
 	target, agreed, err := s.routeAccountFor(app)
 	if err != nil {
