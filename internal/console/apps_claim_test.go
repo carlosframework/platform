@@ -140,3 +140,63 @@ func TestBrowserDoorMemberRefusedOverExistingObjects(t *testing.T) {
 		t.Fatalf("HasAppIn after a member claim = %v %v, want false", has, err)
 	}
 }
+
+// TestCreateAppStampsControlPlaneAndProbe: the flags are set in the SAME call
+// that claims the name. Claiming first and flagging second would leave a
+// window in which the production console is an ordinary app any ops member
+// could roll.
+func TestCreateAppStampsControlPlaneAndProbe(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedBucketApp(t, fx, "bab", "console")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-create-cp")
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]any{
+		"name": "console", "control_plane": true, "build_probe": "/healthz",
+	}, token)
+	if status != http.StatusOK {
+		t.Fatalf("create = %d %v, want 200", status, out)
+	}
+	cp, probe, err := fx.st.AppFlags(OpsAccountID, "console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cp || probe != "/healthz" {
+		t.Fatalf("flags after create = %v %q, want true \"/healthz\"", cp, probe)
+	}
+}
+
+// TestOnlyAnOwnerSetsControlPlane: the flag refuses destruction, so setting it
+// is an ownership act — a member who could set it could also make an app
+// undeletable by its owner.
+func TestOnlyAnOwnerSetsControlPlane(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "member@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "member@keymail.dev", "code-create-cp-member")
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]any{
+		"name": "notyours", "control_plane": true,
+	}, token)
+	if status != http.StatusForbidden {
+		t.Fatalf("member setting control_plane = %d %v, want 403", status, out)
+	}
+	has, err := fx.st.HasAppIn(OpsAccountID, "notyours")
+	if err != nil || has {
+		t.Fatalf("the app was claimed anyway (%v) — a refused flag must refuse the WHOLE create, like -place does", has)
+	}
+}
+
+// TestBuildProbeMustBeAnAbsolutePath: the probe is a URL path the deploy watch
+// dials. Anything else is a typo that would otherwise surface as a deploy that
+// times out for reasons nobody can see.
+func TestBuildProbeMustBeAnAbsolutePath(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-create-probe-bad")
+	for _, bad := range []string{"healthz", "http://x/healthz", "/healthz?x=1", "/health z"} {
+		status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]any{
+			"name": "probe" + bad[:1], "build_probe": bad,
+		}, token)
+		if status != http.StatusBadRequest {
+			t.Fatalf("build_probe %q = %d %v, want 400", bad, status, out)
+		}
+	}
+}

@@ -357,14 +357,30 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name  string `json:"name"`
-		Place string `json:"place"`
+		Name         string `json:"name"`
+		Place        string `json:"place"`
+		ControlPlane bool   `json:"control_plane"`
+		BuildProbe   string `json:"build_probe"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
 	name := normalizeAppName(req.Name)
 	place := strings.TrimSpace(req.Place)
+	// Validated BEFORE claimApp, like place: a refused flag refuses the WHOLE
+	// create rather than leaving a claimed name with the wrong shape, and a
+	// shape the server is certain to refuse costs no claim attempt.
+	if req.ControlPlane && acct.Role != RoleOwner {
+		jsonError(w, http.StatusForbidden,
+			"only an owner can mark an app as the control plane")
+		return
+	}
+	probe := strings.TrimSpace(req.BuildProbe)
+	if probe != "" && !validBuildProbe(probe) {
+		jsonError(w, http.StatusBadRequest,
+			`build_probe must be an absolute URL path with no query, e.g. "/healthz"`)
+		return
+	}
 	if place != "" {
 		fleetName, validShape := registry.FleetPlacement(place)
 		if !validShape {
@@ -413,16 +429,39 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
 	case claimOK:
 		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
-		// "placement" echoes what actually stuck (claimApp's second
-		// return) — NOT the request's own place value — so a caller (CLI's
-		// runAppsCreate, apps.go) can tell "placed" apart from "claim
-		// succeeded, placement silently didn't" (a swallowed store-write
-		// error) by comparing this field to what it asked for, rather than
-		// trusting a 200 to mean everything it asked for happened.
+		// Stamped in the SAME call that claims the name, after the claim has
+		// actually succeeded: claiming first and flagging second would leave
+		// a window in which the freshly-claimed row is an ordinary app any
+		// ops member — or a Publish service credential — could roll before
+		// the flag lands. Both setters are plain UPDATEs that no-op on a
+		// missing row (store.go), so they are safe here only because claimOK
+		// guarantees CreateAppIn just succeeded.
+		if req.ControlPlane {
+			if err := s.store.SetAppControlPlane(acct.ID, name, true); err != nil {
+				log.Printf("console: claim %s/%s: set control_plane: %v", acct.Sqid, name, err)
+			}
+		}
+		if probe != "" {
+			if err := s.store.SetAppBuildProbe(acct.ID, name, probe); err != nil {
+				log.Printf("console: claim %s/%s: set build_probe: %v", acct.Sqid, name, err)
+			}
+		}
+		// "placement", "control_plane" and "build_probe" all echo what
+		// actually stuck, NOT the request's own values — so a caller (CLI's
+		// runAppsCreate, apps.go) can tell "claimed and flagged" apart from
+		// "claimed, flag silently didn't" (a swallowed store-write error) by
+		// comparing these fields to what it asked for, rather than trusting
+		// a 200 to mean everything it asked for happened.
+		gotCP, gotProbe, err := s.store.AppFlags(acct.ID, name)
+		if err != nil {
+			log.Printf("console: claim %s/%s: read back flags: %v", acct.Sqid, name, err)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"account": acct.Sqid, "app": name,
-			"url":       s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
-			"placement": placed,
+			"url":           s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"placement":     placed,
+			"control_plane": gotCP,
+			"build_probe":   gotProbe,
 		})
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing

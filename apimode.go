@@ -832,12 +832,17 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 // echoes the field at all leaves this at the same "" zero value
 // encoding/json gives an explicit empty string, which is exactly what makes
 // it usable as the one signal runAppsCreate needs — see
-// placementMismatchErr, apps.go).
+// placementMismatchErr, apps.go). ControlPlane and BuildProbe are the same
+// kind of echo for the two claim-time flags (Task 3): what the console
+// actually stamped on the row, read back after the write, not merely what
+// the request asked for.
 type apiCreateAppResult struct {
-	Account   string `json:"account"`
-	App       string `json:"app"`
-	URL       string `json:"url"`
-	Placement string `json:"placement"`
+	Account      string `json:"account"`
+	App          string `json:"app"`
+	URL          string `json:"url"`
+	Placement    string `json:"placement"`
+	ControlPlane bool   `json:"control_plane"`
+	BuildProbe   string `json:"build_probe"`
 }
 
 // createApp claims one app name through the console — the API door onto the
@@ -852,11 +857,22 @@ type apiCreateAppResult struct {
 // server-side, plus fleet ownership) before the app is created, so an
 // invalid or foreign place refuses the whole create rather than silently
 // creating an unplaced app.
-func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string) (apiCreateAppResult, error) {
+//
+// controlPlane and buildProbe are the claim-time flags Task 3 adds
+// (-control-plane, -build-probe): set in the SAME call that claims the
+// name, so there is no window in which the freshly-claimed row is an
+// ordinary app before it is flagged. controlPlane costs an owner-only 403
+// (server-side; there is no client-side role check possible here) and
+// buildProbe is grammar-checked client-side before this is ever called
+// (validBuildProbe, apps.go), same "a shape the server is certain to
+// refuse should cost nothing" principle as place.
+func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe string) (apiCreateAppResult, error) {
 	in := struct {
-		Name  string `json:"name"`
-		Place string `json:"place,omitempty"`
-	}{app, place}
+		Name         string `json:"name"`
+		Place        string `json:"place,omitempty"`
+		ControlPlane bool   `json:"control_plane,omitempty"`
+		BuildProbe   string `json:"build_probe,omitempty"`
+	}{app, place, controlPlane, buildProbe}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err

@@ -2394,6 +2394,19 @@ func normalizeAppName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
+// validBuildProbe bounds the deploy watch's probe path to what it actually
+// dials: an absolute path, no query, no spaces. The watch appends its own
+// cache-busting query parameter (deploy.go), so a probe carrying one would
+// produce a URL with two — and a probe that is a full URL would silently
+// point the watch at another host entirely, which is the one mistake here
+// that could report a DIFFERENT deployment's build as this one's.
+func validBuildProbe(p string) bool {
+	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "?# \t") {
+		return false
+	}
+	return len(p) <= 256
+}
+
 // claimApp claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under

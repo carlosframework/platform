@@ -268,6 +268,52 @@ func TestPlacementMismatchErr(t *testing.T) {
 	}
 }
 
+// TestValidBuildProbeMirrorsTheServer pins the client-side grammar gate for
+// -build-probe against the same shapes the server's own validBuildProbe
+// (internal/console/server.go) refuses — a typo here must cost nothing
+// against the create verb's own scarce per-day budget, so the two gates
+// must agree on what's refused.
+func TestValidBuildProbeMirrorsTheServer(t *testing.T) {
+	for _, bad := range []string{"healthz", "http://x/healthz", "/healthz?x=1", "/health z", strings.Repeat("/a", 200)} {
+		if err := validBuildProbe(bad); err == nil {
+			t.Errorf("validBuildProbe(%q) = nil, want an error", bad)
+		}
+	}
+	for _, good := range []string{"", "/healthz", "/a/b/c"} {
+		if err := validBuildProbe(good); err != nil {
+			t.Errorf("validBuildProbe(%q) = %v, want nil", good, err)
+		}
+	}
+}
+
+// TestAPISessionCreateAppSendsAndEchoesControlPlaneAndProbe pins the wire
+// shape createApp sends (Task 3: -control-plane, -build-probe) and that it
+// surfaces the server's echo — NOT the request's own values — the same
+// "what actually stuck" principle Placement already established.
+func TestAPISessionCreateAppSendsAndEchoesControlPlaneAndProbe(t *testing.T) {
+	var gotBody map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		json.NewEncoder(w).Encode(map[string]any{
+			"account": "acct", "app": "app", "url": "http://x/a/acct/apps/app",
+			"control_plane": true, "build_probe": "/healthz",
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.createApp(context.Background(), apiAcct{Seg: "acct"}, "app", "", true, "/healthz")
+	if err != nil {
+		t.Fatalf("createApp: %v", err)
+	}
+	if gotBody["control_plane"] != true || gotBody["build_probe"] != "/healthz" {
+		t.Fatalf("request body = %v, want control_plane=true build_probe=/healthz", gotBody)
+	}
+	if !res.ControlPlane || res.BuildProbe != "/healthz" {
+		t.Fatalf("createApp result = %+v, want the server's echoed flags", res)
+	}
+}
+
 // newHeadlessTestStore returns a fresh DirStore plus a parsed keypair
 // (release.GenerateKey base64-encoded, parsed the same way the CLI parses
 // CARLOS_RELEASE_PUBKEY/CARLOS_RELEASE_KEY) for headlessTrash's direct tests.

@@ -415,7 +415,7 @@ func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noA
 			log.Fatalf("deploy: %v", verr)
 		}
 	}
-	res, err := sess.createApp(ctx, acct, name, "")
+	res, err := sess.createApp(ctx, acct, name, "", false, "")
 	if err != nil {
 		log.Fatalf("deploy: create app: %v", err)
 	}
