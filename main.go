@@ -67,6 +67,8 @@ func main() {
 		runRestart(args)
 	case "steering":
 		runSteering(args)
+	case "schedule":
+		runSchedule(args)
 	case "economics":
 		runEconomics(args)
 	case "store":
@@ -158,6 +160,7 @@ Your apps — ship and run software on a CARLOS deployment
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
+  schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
   email           tenant email sending: enable | domains add | status | test |
                    credentials create/list/revoke | rotate | pause | resume

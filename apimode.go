@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/schedule"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -1009,6 +1010,141 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	var res apiRestartResult
 	if err := json.Unmarshal(body, &res); err != nil {
 		return apiRestartResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiScheduleList mirrors handleAPIScheduleList's wire shape
+// (internal/console/apischedule.go's scheduleAnswer) byte for byte — this
+// binary never imports internal/console, so the shape is redeclared here
+// rather than shared. Three of the four schedule doors answer with this;
+// scheduleRun answers with its own small {"requested":...} shape instead,
+// since a run touches no declaration.
+type apiScheduleList struct {
+	Account   string              `json:"account"`
+	App       string              `json:"app"`
+	Schedules []schedule.Schedule `json:"schedules"`
+	Instances []schedule.Status   `json:"instances"`
+	UpdatedAt string              `json:"updated_at"`
+}
+
+// scheduleDoorNotFoundErr is restart's own 404 widening, renamed: ls and
+// set carry no {name} segment, so a 404 from either can only be the
+// account/app membership gate (apiAccountApp) or a console that predates
+// this door at all.
+func scheduleDoorNotFoundErr() error {
+	return fmt.Errorf("%w — or this console predates `carlos schedule` "+
+		"(no schedule door on it at all), in which case redeploy the console first", notFoundErr())
+}
+
+// scheduleNameNotFoundErr widens scheduleDoorNotFoundErr for rm and run:
+// their {name} segment adds a THIRD cause behind the same byte-identical
+// 404 (declaredSchedule, internal/console/apischedule.go, answers an
+// undeclared name with the same http.NotFound apiAccountApp's membership
+// gate uses) — a probe must not be able to tell any of the three apart, so
+// the message names all of them, cheapest fix first.
+func scheduleNameNotFoundErr() error {
+	return fmt.Errorf("%w, or -name is not declared — or this console predates `carlos schedule` "+
+		"(no schedule door on it at all), in which case redeploy the console first", notFoundErr())
+}
+
+// scheduleList asks the console what app has declared plus what every
+// instance last reported (handleAPIScheduleList). A read: no write budget,
+// no audit line on the console side.
+func (s *apiSession) scheduleList(ctx context.Context, a apiAcct, app string) (apiScheduleList, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/schedules"))
+	if err != nil {
+		return apiScheduleList{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleList{}, scheduleDoorNotFoundErr()
+		}
+		return apiScheduleList{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleList
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleList{}, fmt.Errorf("schedule ls: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// scheduleSet asks the console to declare or replace sc by name
+// (handleAPIScheduleSet). The console re-validates sc.Validate() itself —
+// this call's caller (schedule.go's runScheduleSet) has already run the
+// same check, so most bad requests never reach here at all, but the
+// console's answer is what actually lands, never assumed.
+func (s *apiSession) scheduleSet(ctx context.Context, a apiAcct, app string, sc schedule.Schedule) (apiScheduleList, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules"), sc)
+	if err != nil {
+		return apiScheduleList{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleList{}, scheduleDoorNotFoundErr()
+		}
+		return apiScheduleList{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleList
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleList{}, fmt.Errorf("schedule set: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// scheduleRemove asks the console to drop name (handleAPIScheduleRemove).
+func (s *apiSession) scheduleRemove(ctx context.Context, a apiAcct, app, name string) (apiScheduleList, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules/"+url.PathEscape(name)+"/delete"), struct{}{})
+	if err != nil {
+		return apiScheduleList{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleList{}, scheduleNameNotFoundErr()
+		}
+		return apiScheduleList{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleList
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleList{}, fmt.Errorf("schedule rm: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiScheduleRunResult is handleAPIScheduleRun's answer:
+// {"requested":true,"account","app","name"} — the console's CANONICAL
+// account sqid and app name, since the segment the caller typed may have
+// been a name resolved server-side (restart's apiRestartResult, verbatim
+// reasoning; review finding on 23966c9: printing the locally-resolved
+// segment here diverged from ls/set/rm, which all print what the console
+// echoed back).
+type apiScheduleRunResult struct {
+	Requested bool   `json:"requested"`
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	Name      string `json:"name"`
+}
+
+// scheduleRun asks the console to touch name's run signal
+// (handleAPIScheduleRun) — TouchRun's etag movement, never its content, is
+// the signal every box's converge pass acts on, restart-gen's own
+// mechanism. The response's canonical account/app/name are decoded and
+// returned so the caller prints the SAME kind of canonical value
+// ls/set/rm do, never the segment this terminal happened to resolve.
+func (s *apiSession) scheduleRun(ctx context.Context, a apiAcct, app, name string) (apiScheduleRunResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules/"+url.PathEscape(name)+"/run"), struct{}{})
+	if err != nil {
+		return apiScheduleRunResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleRunResult{}, scheduleNameNotFoundErr()
+		}
+		return apiScheduleRunResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleRunResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleRunResult{}, fmt.Errorf("schedule run: unreadable response: %w", err)
 	}
 	return res, nil
 }
