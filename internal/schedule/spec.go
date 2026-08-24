@@ -78,11 +78,31 @@ func ValidEvery(d time.Duration) error {
 func (s Spec) String() string {
 	switch {
 	case s.Every > 0:
-		return "every " + s.Every.String()
+		return "every " + shortEvery(s.Every)
 	case s.Cron != nil:
 		return "cron " + s.Cron.String()
 	default:
 		return "at " + strconv.FormatInt(s.At.Unix(), 10)
+	}
+}
+
+// shortEvery renders d the way a member typed it, not the way
+// time.Duration.String does: stdlib always spells out hours, minutes AND
+// seconds ("6h" comes back "6h0m0s"), which is what a box would have stored
+// as the timers.spec column and what `carlos schedule ls` would have shown
+// verbatim. ValidEvery only ever lets a whole number of minutes through, so
+// d has no seconds component to render; this drops whichever of hours/
+// minutes is zero instead of printing it.
+func shortEvery(d time.Duration) string {
+	h := d / time.Hour
+	m := (d % time.Hour) / time.Minute
+	switch {
+	case h == 0:
+		return fmt.Sprintf("%dm", m)
+	case m == 0:
+		return fmt.Sprintf("%dh", h)
+	default:
+		return fmt.Sprintf("%dh%dm", h, m)
 	}
 }
 

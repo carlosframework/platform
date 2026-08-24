@@ -48,7 +48,7 @@ func TestConvergeMaterialisesDeclarationPerExecInstance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", h, err)
 		}
-		if tm.Kind != KindSchedule || tm.Spec != "every 6h0m0s" || tm.Path != "/jobs/sync" || tm.NextAt != at("2026-08-23T18:00:00Z").Unix() {
+		if tm.Kind != KindSchedule || tm.Spec != "every 6h" || tm.Path != "/jobs/sync" || tm.NextAt != at("2026-08-23T18:00:00Z").Unix() {
 			t.Fatalf("%s: %+v", h, tm)
 		}
 	}

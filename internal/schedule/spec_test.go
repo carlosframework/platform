@@ -6,7 +6,7 @@ import (
 )
 
 func TestParseSpecRoundTrips(t *testing.T) {
-	for _, s := range []string{"every 6h0m0s", "cron 0 8 * * *", "at 1787004000"} {
+	for _, s := range []string{"every 6h", "every 1h30m", "cron 0 8 * * *", "at 1787004000"} {
 		sp, err := ParseSpec(s)
 		if err != nil {
 			t.Fatalf("%q: %v", s, err)
@@ -18,6 +18,32 @@ func TestParseSpecRoundTrips(t *testing.T) {
 	for _, bad := range []string{"", "every", "every 0s", "every 30s", "every 800h", "cron * *", "at x", "sometimes"} {
 		if _, err := ParseSpec(bad); err == nil {
 			t.Errorf("ParseSpec(%q) = ok, want error", bad)
+		}
+	}
+}
+
+// Spec.String is what lands in the timers.spec column and what `carlos
+// schedule ls` shows verbatim (spec §4.3's example is literally "every
+// 6h"). time.Duration.String would render that "6h0m0s" — always spelling
+// out hours, minutes and seconds — so String must render the canonical
+// short form instead: whatever a member typed, or the minimal equivalent
+// for whatever a box already had on disk.
+func TestSpecStringRendersCanonicalShortDuration(t *testing.T) {
+	cases := map[string]string{
+		"every 6h0m0s": "every 6h", // what stdlib Duration.String produces
+		"every 60m":    "every 1h", // minutes that add up to whole hours
+		"every 90m":    "every 1h30m",
+		"every 45m":    "every 45m", // already minimal
+		"every 1m":     "every 1m",
+		"every 720h":   "every 720h", // the 30-day ceiling
+	}
+	for in, want := range cases {
+		sp, err := ParseSpec(in)
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		if got := sp.String(); got != want {
+			t.Errorf("ParseSpec(%q).String() = %q, want %q", in, got, want)
 		}
 	}
 }
