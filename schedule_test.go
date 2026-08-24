@@ -267,7 +267,7 @@ func TestRenderScheduleList(t *testing.T) {
 	want := "schedules for bab/app (updated 2026-08-23T22:14:09Z)\n" +
 		"  NAME       WHEN            PATH\n" +
 		"  reminders  cron 0 8 * * *  /jobs/reminders\n" +
-		"  sync       every 6h0m0s    /jobs/sync\n" +
+		"  sync       every 6h        /jobs/sync\n" +
 		"\n" +
 		"instances\n" +
 		"  a.bab.oncarlos.com  (box carlos-ie-1, reported 12s ago)\n" +
