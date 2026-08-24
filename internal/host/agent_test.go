@@ -847,6 +847,128 @@ func TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart(t *testing.T) {
 	}
 }
 
+// TestMakeStartRouteStartsOnlyANamedUnit pins the one-arm shape of the
+// rollback-start dispatch: only a route that NAMES its unit has anything for
+// it to start. An exec route, a unit-backed route with no name, and a host
+// the registry cannot answer for all start NOTHING and return nil — starting
+// carlos-app@<host> or an activator child from the rollback path could wake
+// a sleeper, which no adopt path may do.
+func TestMakeStartRouteStartsOnlyANamedUnit(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "console.test", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service",
+	}); err != nil {
+		t.Fatalf("upsert console.test: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert exec.test: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "unit.test", Kind: "instance", App: "a", Status: "ready",
+		Backing: registry.BackingUnit,
+	}); err != nil {
+		t.Fatalf("upsert unit.test: %v", err)
+	}
+	var units []string
+	start := makeStartRoute(reg, func(u string) error { units = append(units, u); return nil })
+	for _, h := range []string{"console.test", "exec.test", "unit.test", "ghost.test"} {
+		if err := start(h); err != nil {
+			t.Fatalf("start %s: %v", h, err)
+		}
+	}
+	if len(units) != 1 || units[0] != "console.service" {
+		t.Fatalf("started %v, want [console.service] alone", units)
+	}
+}
+
+// TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart is the end-to-end
+// for the rollback-start, through the real release.Pass, the real root
+// dispatch, and the production systemctl path: a named unit whose
+// try-restart fails (the new build would not come back) is rolled back to
+// the version it was running — and STARTED on it, because a failed
+// try-restart leaves the unit down and try-restart is a no-op on a stopped
+// unit. Without the start the box keeps a correct symlink over no process,
+// and the NEXT pass's exit-0 no-op stamps the never-run build.
+func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "console.test", Kind: "instance", App: "console", Channel: "canary/console",
+		Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service",
+	}); err != nil {
+		t.Fatalf("upsert console.test: %v", err)
+	}
+	for _, v := range []string{"old", "new"} {
+		m := release.Manifest{
+			App: "console", Version: v, Kind: "binary",
+			Artifacts: map[string]release.Artifact{plat: {}},
+		}
+		if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("build " + v)}); err != nil {
+			t.Fatalf("Ship %s: %v", v, err)
+		}
+	}
+	if err := release.StageArtifact(optDir, "bab", "old", "console", []byte("build old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.PointLive(optDir, "console.test", "bab", "old", "console"); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "console", "canary/console", "new"); err != nil {
+		t.Fatalf("Promote new: %v", err)
+	}
+
+	// A fake systemctl whose try-restart fails the way a service that will
+	// not come back does, and whose start succeeds — recording the argv of
+	// both, so this covers systemctlStartUnit's production exec.Command and
+	// the ordering, not just the constructors.
+	bin := t.TempDir()
+	callLog := filepath.Join(t.TempDir(), "systemctl-calls")
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"),
+		[]byte("#!/bin/sh\necho \"$@\" >> "+callLog+"\ncase \"$1\" in\ntry-restart) echo \"Job for $2 failed.\"; exit 1;;\nesac\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var journal bytes.Buffer
+	log.SetOutput(&journal)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if err := release.Pass(ctx, reg, s, pub, optDir, rootRestartRoute(reg),
+		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	got, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatalf("no systemctl calls at all: %v", err)
+	}
+	if want := "try-restart console.service\nstart console.service\n"; string(got) != want {
+		t.Fatalf("systemctl calls = %q, want %q — the rolled-back unit must be STARTED (try-restart would no-op on it)", got, want)
+	}
+	if v, err := release.LiveVersion(optDir, "console.test"); err != nil || v != "old" {
+		t.Fatalf("live = %q, %v; want old", v, err)
+	}
+	rt, err := reg.Get("console.test")
+	if err != nil || rt == nil {
+		t.Fatalf("get console.test: %+v, %v", rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("a build whose restart failed was stamped")
+	}
+}
+
 // TestAdoptPassBouncesAWarmHibernatingInstance is the end-to-end this task
 // exists for, through the real release.Pass with the real closure: an exec
 // instance minted the way provision does it (Hibernate: true, Backing "") is
@@ -969,7 +1091,7 @@ func (f *fastFixture) deps(fullPass func()) *fastDeps {
 		pub:      f.pub,
 		optDir:   f.optDir,
 		restart:  restart,
-		passOpts: fastPassOpts(f.dataDir, func(host, ver string, err error) {}, restart),
+		passOpts: fastPassOpts(f.dataDir, func(host, ver string, err error) {}, restart, nil),
 		fullPass: func(context.Context) {},
 	}
 	if fullPass != nil {
@@ -1211,7 +1333,7 @@ func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
 		func(h string) bool { bounced = append(bounced, h); return true })
 	d := env.deps(nil)
 	d.restart = restart
-	d.passOpts = fastPassOpts(env.dataDir, func(host, ver string, err error) {}, restart)
+	d.passOpts = fastPassOpts(env.dataDir, func(host, ver string, err error) {}, restart, nil)
 
 	fastTick(ctx, d, time.Unix(1754640000, 0))
 

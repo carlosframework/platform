@@ -57,6 +57,13 @@ type passConfig struct {
 	// original split: sleepers are repointed with restart=nil and no callback
 	// is consulted for them at all.
 	restartHibernating func(host string) error
+
+	// startUnit is consulted ONLY on adoptHost's restart-failure rollback
+	// path, after the symlink has gone back (WithStartUnit). nil — every
+	// call site that does not pass the option, and every existing test —
+	// keeps today's behaviour byte-identically: the rollback repoints and
+	// stops.
+	startUnit func(host string) error
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -188,6 +195,47 @@ func OnStageBlocked(fn func(host, ver string, err error)) PassOption {
 // sees, never the order or the health gate.
 func RestartHibernating(restart func(host string) error) PassOption {
 	return func(c *passConfig) { c.restartHibernating = restart }
+}
+
+// WithStartUnit gives the pass a way to START a route's process after a
+// FAILED restart has been rolled back — the one moment adoption knows the
+// symlink is correct and the service behind it is down. Without it the
+// rollback repoints the symlink and stops there: the unit systemd left
+// failed stays failed, and because `systemctl try-restart` is by definition
+// a no-op on a unit that is not running (the same property that lets a
+// deliberately stopped service stay stopped), the NEXT pass's restart exits
+// 0 and SetVersions stamps a build that has never run — the exact lying
+// header the named-unit arm's returned error exists to prevent, now over a
+// service that is not running at all.
+//
+// start fires ONLY on that rollback path, and only when there WAS a
+// previous version to roll back to: a first adoption whose restart fails
+// has nothing restored to start — the symlink still names the refused
+// build, and starting it would run that build. A start that also fails
+// changes nothing about the refusal (the version stays poisoned and
+// unstamped) but is printed, because at that point the box is genuinely
+// broken and an operator must not read the rollback line as "recovered".
+//
+// This cannot WAKE a hibernating route, and the reasoning is the contract:
+// the path is reached only after a restart that was ATTEMPTED and returned
+// an error. Of the agent's dispatch arms (internal/host's makeRestartRoute)
+// only the NAMED-unit arm returns one, and its try-restart exits 0 on a
+// loaded-but-stopped unit — so an error means the unit was running and
+// would not come back, or the name resolves to nothing (in which case the
+// start reaches nothing either). The bounce and carlos-app@ arms swallow
+// their failures and return nil, so a sleeping exec child can never route
+// here. The converged-daemon arm (caps.Restart) can, but its rollback's
+// caps.Restore owns re-binding what it changed, and the callback below
+// starts nothing for such a route anyway:
+//
+// start must start ONLY a route that NAMES its unit (registry Unit column)
+// and return nil for everything else — internal/host's makeStartRoute is
+// the intended shape. It is `systemctl start`, not try-restart, because the
+// entire premise is that the unit is down; on a unit something else already
+// brought up (caps.Restore's socket sequence) start is an exit-0 no-op, so
+// the two cannot fight.
+func WithStartUnit(start func(host string) error) PassOption {
+	return func(c *passConfig) { c.startUnit = start }
 }
 
 // stageBlocked reports whether err is the version store refusing a write to
@@ -812,6 +860,33 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 				rolled = "; there is no previous version to roll back to, so its capability drop-ins stand as converged"
 			}
 			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back%s\n", rt.Host, ver, rerr, rolled)
+			// Start the service again on the version the symlink NOW names.
+			// The rollback above put the bytes back; without this the box is
+			// left with a correct symlink and no process — and because
+			// try-restart is a no-op on a unit that is not running (which is
+			// what lets a deliberately-stopped service stay stopped), the
+			// NEXT pass's restart would exit 0, SetVersions would stamp the
+			// build that has never run, and the header would claim it over a
+			// service that is down. Start, not try-restart: the whole premise
+			// here is that the unit is not running. Gated on cur != "" — with
+			// no previous version nothing was rolled back, the symlink still
+			// names ver, and starting it would run the build whose restart
+			// just failed. AFTER caps.Restore above, deliberately: the drop-in
+			// shape must match the binary before anything execs it, and on a
+			// unit Restore's socket sequence already brought up, start is an
+			// exit-0 no-op.
+			//
+			// A start that also fails changes nothing about the refusal — the
+			// version stays poisoned and unstamped — but it is printed,
+			// because at that point the box is genuinely broken and the
+			// operator needs to know that rather than reading the rollback
+			// line as "recovered".
+			if cfg.startUnit != nil && cur != "" {
+				if serr := cfg.startUnit(rt.Host); serr != nil {
+					fmt.Printf("  %s: rolled back to %s but could not start it: %v — this host is serving nothing\n",
+						rt.Host, cur, serr)
+				}
+			}
 			return
 		}
 	}

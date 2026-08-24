@@ -456,9 +456,18 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 		// instance would go on serving the binary its symlink no longer names
 		// until it happened to go idle. Safe because makeRestartRoute cannot
 		// start a process on either of its paths; see release.RestartHibernating.
+		//
+		// WithStartUnit rides wherever the named-unit restart arm can fire:
+		// a failed named-unit restart that this pass rolled back must not
+		// leave the service down (release.WithStartUnit). It asks for no
+		// authority the restart above did not already need — both are one
+		// systemctl verb on the same unit — and it cannot wake anything: it
+		// fires only after a try-restart RETURNED AN ERROR, which a stopped
+		// unit's exit-0 no-op never does.
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
-			release.RestartHibernating(restart)); err != nil {
+			release.RestartHibernating(restart),
+			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 	}
@@ -963,11 +972,22 @@ type fastDeps struct {
 // are the warm ones somebody is watching. Pinned by
 // TestFastSweepBouncesAWarmHibernatingCanary: dropping it would restore
 // a dead-branch production bug without failing any other test.
-func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart func(string) error) []release.PassOption {
+//
+// WithStartUnit IS wired here too (start — makeStartRoute in production,
+// nil in tests that never reach a rollback): any pass whose restart
+// callback carries the named-unit arm must also carry the start that
+// undoes that arm's failed restart, or its rollback leaves the service
+// down and the next pass stamps a never-run build
+// (release.WithStartUnit). It asks for no authority the try-restart arm
+// did not already need, and it cannot fire for a sleeper: only an
+// ERRORED restart reaches it, and every arm that can meet a sleeping
+// route swallows its failure.
+func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart, start func(string) error) []release.PassOption {
 	return []release.PassOption{
 		release.BakeDir(dd),
 		release.OnStageBlocked(stageReq),
 		release.RestartHibernating(restart),
+		release.WithStartUnit(start),
 	}
 }
 
@@ -1159,7 +1179,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
-	opts := fastPassOpts(dd, stageRequester(dd), restart)
+	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
 	// The restart check's memory (issue #113), seeded ONCE here — one read per
 	// app at arming and never again except on a serial move, which is what
 	// keeps an idle box at exactly one serial GET per tick. See restartSeed for
@@ -2058,6 +2078,40 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryR
 	}
 }
 
+// makeStartRoute builds the adopt pass's rollback-start callback
+// (release.WithStartUnit): after a restart that FAILED has had its symlink
+// rolled back, start the unit the route NAMES on the restored version —
+// `systemctl start`, not try-restart, because the premise of that path is
+// that the unit is down (a try-restart there is a no-op and the box stays
+// serving nothing).
+//
+// ONE arm, deliberately, where makeRestartRoute has three: only a route that
+// names its own unit has anything for this callback to start. The other two
+// process owners never route here at all — their restart arms swallow their
+// failures and return nil, so the rollback path this callback belongs to is
+// unreachable for them — and a start of carlos-app@<host> or an activator
+// child from here could WAKE a sleeper, which no adopt path may do. A route
+// with an empty Unit, an unknown host, or a registry that will not answer
+// therefore starts NOTHING and returns nil: for those shapes "nothing was
+// stopped by the failed restart" is the only answer this callback can stand
+// over. (The converged-daemon rollback is caps.Restore's business, not
+// this callback's — see release.WithStartUnit.)
+//
+// This cannot wake anything: it fires only after a try-restart of the named
+// unit returned non-zero, and try-restart exits 0 on a loaded-but-stopped
+// unit — so a deliberately stopped service never produces the error that
+// reaches this, and a unit whose name resolves to nothing gives systemctl
+// start nothing to bring up either.
+func makeStartRoute(reg *registry.Registry, startUnit func(unit string) error) func(host string) error {
+	return func(host string) error {
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil || rt.Unit == "" {
+			return nil
+		}
+		return startUnit(rt.Unit)
+	}
+}
+
 // systemctlTryRestart is makeRestartRoute's production unit path: cycle the
 // route's carlos-app@ unit iff it's running, best-effort. A missing or
 // stopped unit is not this pass's problem — try-restart is by definition a
@@ -2097,6 +2151,29 @@ func systemctlTryRestartUnit(unit string) error {
 	if err != nil {
 		log.Printf("adopt: try-restart %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
 		return fmt.Errorf("try-restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// systemctlStartUnit is makeStartRoute's production path: bring the named
+// unit up after a rolled-back restart left it down. START, not try-restart —
+// try-restart is a no-op on a stopped unit, which on this path would leave
+// the box with a correct symlink and no process, and hand the NEXT pass's
+// try-restart an exit 0 to stamp a never-run build with. Idempotent where it
+// matters: `systemctl start` of an already-running unit exits 0 and does
+// nothing, so a service something else restored first is not cycled twice.
+//
+// LOGS AND RETURNS like systemctlTryRestartUnit, and for the same reason:
+// this name came from an operator, its failure means the box is serving
+// nothing, and the caller's one summary line per host must say so while the
+// exit status and systemd's own words stay in the journal under the unit
+// name an operator would grep for. Same no-shell shape too: the unit reaches
+// exec.Command as ONE argv element.
+func systemctlStartUnit(unit string) error {
+	out, err := exec.Command("systemctl", "start", unit).CombinedOutput()
+	if err != nil {
+		log.Printf("adopt: start %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("start %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -2441,7 +2518,18 @@ func RunAdopt(args []string) {
 	// config sync stay: both are jobs only this root pass can do, and a
 	// newly staged version wants its unit shape and env file converged with
 	// it, not an hour later.
-	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir())}
+	//
+	// WithStartUnit is wired on THIS pass above all: on a hardened box the
+	// sandboxed agent's stage is blocked and relayed here, so this is the
+	// pass that actually try-restarts a console's named unit — and therefore
+	// the pass whose failed restart, rolled back, must start that unit again
+	// on the restored version rather than leave a correct symlink over no
+	// process (release.WithStartUnit; without it the NEXT pass's try-restart
+	// no-ops on the stopped unit, exits 0, and stamps a build that has never
+	// run). -stage-only keeps it for the same reason it keeps the converge:
+	// a relayed stage is exactly the request that performs such a restart.
+	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()),
+		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))}
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}
