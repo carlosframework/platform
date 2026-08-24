@@ -138,6 +138,9 @@ func StatusKey(acct, app, host string) string { return StatusPrefix(acct, app) +
 // ReadDeclaration: absent is the empty declaration with etag "" — legal
 // forever, like restart-gen.
 func ReadDeclaration(ctx context.Context, s release.Store, acct, app string) (Declaration, string, error) {
+	if err := checkIDs(acct, app); err != nil {
+		return Declaration{}, "", err
+	}
 	raw, etag, err := s.Get(ctx, DeclarationKey(acct, app))
 	if errors.Is(err, os.ErrNotExist) {
 		return Declaration{Schema: 1}, "", nil
