@@ -22,6 +22,10 @@ const (
 	dueBatch         = 64
 	backoffBase      = time.Minute
 	backoffCap       = 15 * time.Minute
+	// pruneEvery is the prune leg's cadence — see Runner.prune. Daily
+	// because the thing it deletes is a 7-day-old finished row: a sweep an
+	// hour earlier or later changes nothing a member can see.
+	pruneEvery = 24 * time.Hour
 )
 
 // ErrTimeout is what a Deliverer returns when the handler ran past the
@@ -29,8 +33,13 @@ const (
 // may have finished, or still be running — a retry would double it.
 var ErrTimeout = errors.New("schedule: delivery timed out")
 
-// Deliverer sends one tick and reports the handler's status, or a
-// transport-level error (wake failed, connect refused, ErrTimeout).
+// Deliverer sends one tick and reports the handler's status, or an error.
+//
+// Status 0 with an error means NO RESPONSE — the tick never got an HTTP
+// status line back (a wake the activator refused, a socket that would not
+// dial, a delivery that ran past its deadline). It does NOT mean the
+// instance is unreachable in any lasting sense: the commonest cause is a
+// wake still in progress, and the next attempt usually lands.
 type Deliverer interface {
 	Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error)
 }
@@ -63,6 +72,9 @@ type Runner struct {
 	busy     map[string]bool
 	sem      chan struct{}
 	inflight sync.WaitGroup
+
+	// lastPruned is the prune leg's stamp — see prune.
+	lastPruned time.Time
 }
 
 // Start runs Tick every TickEvery until ctx ends.
@@ -100,7 +112,15 @@ func (r *Runner) timeout() time.Duration {
 // ticks), timers within a host one after another. Tick returns once every
 // goroutine is launched — it never waits for a delivery.
 func (r *Runner) Tick(ctx context.Context) {
-	due, err := r.Reg.DueTimers(r.now().Unix(), dueBatch)
+	now := r.now()
+	r.prune(now)
+	// Busy hosts are excluded IN THE QUERY, not after it. The batch is
+	// capped at dueBatch rows: a host parked in a long handler (or one
+	// holding more due rows than the batch) would otherwise fill the batch
+	// with rows this tick is about to skip, and another host's due timer
+	// would never be seen. The skip below stays as belt-and-braces — a host
+	// can go busy between the query and the claim.
+	due, err := r.Reg.DueTimers(now.Unix(), dueBatch, r.busyHosts())
 	if err != nil {
 		log.Printf("schedule: due query: %v", err)
 		return
@@ -150,11 +170,70 @@ func (r *Runner) Tick(ctx context.Context) {
 				r.fire(ctx, rt, t)
 			}
 			if r.Report != nil {
-				if st, err := StatusFor(r.Reg, rt, r.Box, r.now()); err == nil {
+				// A report that cannot be built is a silent hole in `carlos
+				// schedule ls` — the member's only view of this box. Say so:
+				// the fires themselves still landed on the rows.
+				if st, err := StatusFor(r.Reg, rt, r.Box, r.now()); err != nil {
+					log.Printf("schedule: %s: build status report: %v", rt.Host, err)
+				} else {
 					r.Report(rt, st)
 				}
 			}
 		}(host, *rt, byHost[host])
+	}
+}
+
+// busyHosts is the in-flight set as DueTimers wants it. A snapshot: a host
+// that goes busy after this read is caught by claim instead.
+func (r *Runner) busyHosts() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.busy) == 0 {
+		return nil
+	}
+	hosts := make([]string, 0, len(r.busy))
+	for h := range r.busy {
+		hosts = append(hosts, h)
+	}
+	return hosts
+}
+
+// prune is the runner's OWN sweep of dead timer rows, and it exists because
+// the converger's identical sweep is not always there: the converger needs
+// the deploy store, and a box with the activator armed and no store still
+// accumulates rows — once-timers registered by instances on their control
+// socket (spec §7.2). Without this leg those finished rows would sit in the
+// table forever and could pin an app against the 1000-per-host cap on the
+// one kind of box that has no other way to shed them.
+//
+// Daily, stamped rather than scheduled: it rides the 15s tick so there is no
+// second goroutine to stop, and the first tick after start prunes once.
+// Cheap either way (one DELETE over an indexed table), and idempotent with
+// the converger's sweep on a box that has both.
+func (r *Runner) prune(now time.Time) {
+	r.mu.Lock()
+	if !r.lastPruned.IsZero() && now.Sub(r.lastPruned) < pruneEvery {
+		r.mu.Unlock()
+		return
+	}
+	// Stamped before the work, not after: a registry that cannot be read is
+	// not worth retrying every 15s, and the rows a failed sweep would have
+	// dropped are inert until it next runs.
+	r.lastPruned = now
+	r.mu.Unlock()
+	routes, err := r.Reg.List()
+	if err != nil {
+		log.Printf("schedule: prune: list routes: %v — leaving the rows alone", err)
+		return
+	}
+	alive := map[string]bool{}
+	for _, rt := range routes {
+		alive[rt.Host] = true
+	}
+	if n, err := r.Reg.PruneTimers(alive, now.Add(-onceRetention).Unix()); err != nil {
+		log.Printf("schedule: prune: %v", err)
+	} else if n > 0 {
+		log.Printf("schedule: pruned %d timer row(s)", n)
 	}
 }
 
@@ -290,6 +369,9 @@ func classify(status int, err error, timeout time.Duration) Outcome {
 	case errors.Is(err, ErrTimeout):
 		return Outcome{Status: "timeout after " + timeout.String()}
 	case err != nil:
+		// No response / transport error (status 0). Recorded as 503 because
+		// that is what a member's own client would have seen, and retried
+		// for the same reason: nothing says the handler ran.
 		return Outcome{Status: "503: " + err.Error(), Retry: true}
 	case status >= 200 && status < 300:
 		return Outcome{Status: strconv.Itoa(status)}

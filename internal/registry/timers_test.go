@@ -63,20 +63,20 @@ func TestTimersDueOrderingAndFireNow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	due, err := r.DueTimers(600, 10)
+	due, err := r.DueTimers(600, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(due) != 2 || due[0].Name != "soon" || due[1].Name != "late" {
 		t.Fatalf("due = %+v", due)
 	}
-	if due, _ := r.DueTimers(600, 1); len(due) != 1 {
+	if due, _ := r.DueTimers(600, 1, nil); len(due) != 1 {
 		t.Fatal("limit ignored")
 	}
 	if err := r.FireTimerNow("c", "future", 600); err != nil {
 		t.Fatal(err)
 	}
-	if due, _ := r.DueTimers(600, 10); len(due) != 3 {
+	if due, _ := r.DueTimers(600, 10, []string{}); len(due) != 3 { // an empty exclude set is no filter
 		t.Fatalf("after FireTimerNow: %d due", len(due))
 	}
 	if err := r.FireTimerNow("nope", "x", 600); err != nil {
@@ -208,5 +208,44 @@ func TestTimersPreDueAtRegistryGainsTheColumn(t *testing.T) {
 		if err := reg.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The batch is capped, and the runner skips hosts whose delivery is still
+// running: without the exclude filter a busy host with a batch's worth of due
+// rows takes every slot of every batch and another host's due timer is never
+// SEEN, let alone fired. The filter belongs in the query, before the LIMIT.
+func TestDueTimersExcludesBusyHostsBeforeTheLimit(t *testing.T) {
+	r := openTimersReg(t)
+	for i := 0; i < 8; i++ {
+		if err := r.UpsertTimer(Timer{Host: "busy", Name: "j" + string(rune('a'+i)), Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Due LATER than every one of the busy host's rows, so ordering alone
+	// never rescues it.
+	if err := r.UpsertTimer(Timer{Host: "quiet", Name: "j", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	due, err := r.DueTimers(600, 4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tm := range due {
+		if tm.Host == "quiet" {
+			t.Fatalf("fixture: the quiet host must be crowded out without the filter, got %+v", due)
+		}
+	}
+	due, err = r.DueTimers(600, 4, []string{"busy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].Host != "quiet" {
+		t.Fatalf("excluding the busy host = %+v, want the quiet host's one row", due)
+	}
+	// Every host excluded is an empty batch, not a filter that silently
+	// stops applying.
+	if due, _ := r.DueTimers(600, 4, []string{"busy", "quiet"}); len(due) != 0 {
+		t.Fatalf("all hosts excluded = %+v, want none", due)
 	}
 }

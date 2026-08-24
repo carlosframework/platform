@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,18 @@ func (f *fakeDeliverer) Deliver(_ context.Context, rt registry.Route, req *http.
 	f.calls = append(f.calls, req)
 	f.hosts = append(f.hosts, rt.Host)
 	return f.status, f.err
+}
+
+// firedHosts counts deliveries per host — the counting assertion the
+// parallelism and exactly-once tests need.
+func (f *fakeDeliverer) firedHosts() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := map[string]int{}
+	for _, h := range f.hosts {
+		n[h]++
+	}
+	return n
 }
 
 func runnerFixture(t *testing.T, d Deliverer) (*registry.Registry, *Runner) {
@@ -307,16 +320,6 @@ func (b *blockingDeliverer) Deliver(ctx context.Context, rt registry.Route, req 
 	return b.fakeDeliverer.Deliver(ctx, rt, req)
 }
 
-func (b *blockingDeliverer) firedHosts() map[string]int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := map[string]int{}
-	for _, h := range b.hosts {
-		n[h]++
-	}
-	return n
-}
-
 // One long handler must not hold every other host's timers: the tick
 // launches per-host work and returns; while one host is parked, the others
 // all fire; and a later tick does NOT start a second delivery to the parked
@@ -386,5 +389,179 @@ func TestOneSlowHostDoesNotBlockTheOthersOrRefire(t *testing.T) {
 	r.tick()
 	if n := d.firedHosts()[d.slow]; n != 2 {
 		t.Fatalf("released host delivered %d times, want 2", n)
+	}
+}
+
+// The prune leg is the RUNNER's, not the converger's, because a box with the
+// activator armed and no deploy store has no converger at all (spec §6.2) —
+// and it is exactly the box whose rows arrive on the control socket. Without
+// this leg its finished once-rows accumulate forever.
+func TestRunnerPrunesWithoutAConverger(t *testing.T) {
+	d := &fakeDeliverer{status: 204}
+	reg, r := runnerFixture(t, d)
+	if r.Report != nil {
+		t.Fatal("fixture has a reporter — this test is the storeless box")
+	}
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	const host = "a.bab.oncarlos.com"
+	old := now.Add(-8 * 24 * time.Hour).Unix()
+	reg.UpsertTimer(registry.Timer{Host: host, Name: "done-long-ago", Kind: KindOnce, Spec: "at 1", Path: "/o", NextAt: 0, LastAt: old})
+	reg.UpsertTimer(registry.Timer{Host: host, Name: "done-just-now", Kind: KindOnce, Spec: "at 1", Path: "/o", NextAt: 0, LastAt: now.Add(-time.Hour).Unix()})
+	reg.UpsertTimer(registry.Timer{Host: "ghost.bab.oncarlos.com", Name: "s", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/s", NextAt: 0, LastAt: now.Unix()})
+	r.tick()
+	if tm, _ := reg.GetTimer(host, "done-long-ago"); tm != nil {
+		t.Fatalf("a finished once-row 8 days old survived the runner's prune: %+v", tm)
+	}
+	if tm, _ := reg.GetTimer("ghost.bab.oncarlos.com", "s"); tm != nil {
+		t.Fatalf("a row for a host with no route survived: %+v", tm)
+	}
+	if tm, _ := reg.GetTimer(host, "done-just-now"); tm == nil {
+		t.Fatal("a finished once-row inside the retention window was pruned")
+	}
+
+	// Daily, not every tick: the stamp is what keeps a 15s tick from running
+	// a DELETE 5,760 times a day.
+	reg.UpsertTimer(registry.Timer{Host: "ghost2.bab.oncarlos.com", Name: "s", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/s", NextAt: 0, LastAt: now.Unix()})
+	now = now.Add(TickEvery)
+	r.tick()
+	if tm, _ := reg.GetTimer("ghost2.bab.oncarlos.com", "s"); tm == nil {
+		t.Fatal("the prune leg ran again 15s later — the stamp is not holding")
+	}
+	now = now.Add(pruneEvery)
+	r.tick()
+	if tm, _ := reg.GetTimer("ghost2.bab.oncarlos.com", "s"); tm != nil {
+		t.Fatalf("the prune leg never came round again: %+v", tm)
+	}
+}
+
+// A busy host must not crowd another host's due timer out of the batch. The
+// runner skips a host whose delivery is still running, so its rows are dead
+// weight in a capped query: the exclusion belongs in DueTimers, before the
+// LIMIT. Sized to the real batch so the test fails if dueBatch and the
+// fixture ever drift apart.
+func TestBusyHostDoesNotStarveAnotherHostsTimer(t *testing.T) {
+	d := &blockingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, slow: "slow.bab.oncarlos.com", gate: make(chan struct{})}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	for _, h := range []string{d.slow, "quiet.bab.oncarlos.com"} {
+		if err := reg.Upsert(registry.Route{Host: h, Kind: "instance", Account: "bab", App: "app", Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A full batch of rows on the parked host, every one of them due BEFORE
+	// the quiet host's single row.
+	for i := 0; i < dueBatch; i++ {
+		reg.UpsertTimer(registry.Timer{Host: d.slow, Name: fmt.Sprintf("j%02d", i), Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/j", NextAt: now.Unix() - 1000 + int64(i)})
+	}
+	reg.UpsertTimer(registry.Timer{Host: "quiet.bab.oncarlos.com", Name: "j", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/j", NextAt: now.Unix() - 1})
+
+	// First tick: the parked host claims a slot and stops there. Tick claims
+	// synchronously, so the host is busy the moment it returns.
+	r.Tick(context.Background())
+	if busy := r.busyHosts(); len(busy) != 1 || busy[0] != d.slow {
+		t.Fatalf("after the first tick busy = %v, want just the parked host", busy)
+	}
+
+	// Second tick, while it is still parked: the quiet host's row is due and
+	// must be delivered and recorded.
+	now = now.Add(TickEvery)
+	r.Tick(context.Background())
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if tm, _ := reg.GetTimer("quiet.bab.oncarlos.com", "j"); tm != nil && tm.LastStatus == "204" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if tm, _ := reg.GetTimer("quiet.bab.oncarlos.com", "j"); tm == nil || tm.LastStatus != "204" {
+		t.Fatalf("the quiet host's timer never fired behind a full batch of a busy host's rows: %+v", tm)
+	}
+	close(d.gate)
+	r.wait()
+}
+
+// countingDeliverer parks every delivery on a gate the test opens, and
+// records how many were in flight at once.
+type countingDeliverer struct {
+	fakeDeliverer
+	gate    chan struct{}
+	mu2     sync.Mutex
+	cur     int
+	max     int
+	reached chan struct{}
+	once    sync.Once
+}
+
+func (c *countingDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
+	c.mu2.Lock()
+	c.cur++
+	if c.cur > c.max {
+		c.max = c.cur
+	}
+	full := c.cur == MaxParallelHosts
+	c.mu2.Unlock()
+	if full {
+		c.once.Do(func() { close(c.reached) })
+	}
+	<-c.gate
+	c.mu2.Lock()
+	c.cur--
+	c.mu2.Unlock()
+	return c.fakeDeliverer.Deliver(ctx, rt, req)
+}
+
+func (c *countingDeliverer) peak() int {
+	c.mu2.Lock()
+	defer c.mu2.Unlock()
+	return c.max
+}
+
+// The ≤4-parallel path: with more due hosts than MaxParallelHosts, exactly
+// four deliveries run at once — no more (the semaphore is the bound) and no
+// fewer (they are genuinely parallel, not one host at a time) — and every
+// host still completes once the slots recycle.
+func TestDeliveriesAreParallelToTheBoundAndAllComplete(t *testing.T) {
+	d := &countingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, gate: make(chan struct{}), reached: make(chan struct{})}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	const hosts = 2 * MaxParallelHosts
+	var names []string
+	for i := 0; i < hosts; i++ {
+		h := fmt.Sprintf("h%d.bab.oncarlos.com", i)
+		names = append(names, h)
+		if err := reg.Upsert(registry.Route{Host: h, Kind: "instance", Account: "bab", App: "app", Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		reg.UpsertTimer(registry.Timer{Host: h, Name: "j", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/j", NextAt: now.Unix() - 100 + int64(i)})
+	}
+
+	tickDone := make(chan struct{})
+	go func() { r.Tick(context.Background()); close(tickDone) }()
+	select {
+	case <-d.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("only %d deliveries ever ran at once, want %d in parallel", d.peak(), MaxParallelHosts)
+	}
+	close(d.gate) // every parked delivery finishes; the waiting hosts take the slots
+	select {
+	case <-tickDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Tick never returned after the gate opened")
+	}
+	r.wait()
+	if got := d.peak(); got > MaxParallelHosts {
+		t.Fatalf("%d deliveries in flight at once, want at most MaxParallelHosts (%d)", got, MaxParallelHosts)
+	}
+	for _, h := range names {
+		tm, _ := reg.GetTimer(h, "j")
+		if tm == nil || tm.LastStatus != "204" {
+			t.Fatalf("%s did not complete: %+v", h, tm)
+		}
+	}
+	if fired := d.firedHosts(); len(fired) != hosts {
+		t.Fatalf("delivered to %d hosts, want %d", len(fired), hosts)
 	}
 }

@@ -102,8 +102,28 @@ func (r *Registry) TimersFor(host string) ([]Timer, error) {
 	return r.queryTimers(`SELECT `+timerCols+` FROM timers WHERE host=? ORDER BY name`, host)
 }
 
-func (r *Registry) DueTimers(now int64, limit int) ([]Timer, error) {
-	return r.queryTimers(`SELECT `+timerCols+` FROM timers WHERE next_at > 0 AND next_at <= ? ORDER BY next_at, host, name LIMIT ?`, now, limit)
+// DueTimers is the runner's batch: rows due at or before now, earliest
+// first, at most limit of them.
+//
+// excludeHosts is what keeps the batch FAIR. The runner delivers one timer
+// at a time per host and skips a host whose delivery is still running, so a
+// host with more due rows than the batch holds — or one parked in a
+// 30-minute handler — would otherwise fill every slot of every batch with
+// rows the runner is about to skip, and another host's due timer would never
+// be seen at all. Passing the busy set here moves the filter into the query,
+// where the LIMIT is applied, instead of after it. An empty (or nil) slice
+// is no filter, which is the ordinary case: nothing in flight.
+func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
+	q := `SELECT ` + timerCols + ` FROM timers WHERE next_at > 0 AND next_at <= ?`
+	args := []any{now}
+	if len(excludeHosts) > 0 {
+		q += ` AND host NOT IN (?` + strings.Repeat(",?", len(excludeHosts)-1) + `)`
+		for _, h := range excludeHosts {
+			args = append(args, h)
+		}
+	}
+	q += ` ORDER BY next_at, host, name LIMIT ?`
+	return r.queryTimers(q, append(args, limit)...)
 }
 
 // FireTimerNow makes the row due at now, and now IS the occurrence being

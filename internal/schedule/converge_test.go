@@ -336,13 +336,27 @@ func TestConvergePassIsSafeUnderConcurrentCallers(t *testing.T) {
 			t.Fatalf("%s: run signal not fired: %+v", h, tm)
 		}
 	}
-	// Exactly-once: the etag was recorded, so the next pass is a no-op.
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777, 777)
+	// Exactly-once, COUNTED: a run signal that fired twice is one that got
+	// delivered twice, so the assertion runs the rows through a real Runner
+	// and counts the deliveries rather than inferring from next_at. Four
+	// racing passes, one tick each host — and a later pass, which sees the
+	// recorded etag, adds no second delivery.
+	d := &fakeDeliverer{status: 204}
+	r := &Runner{Reg: reg, Deliver: d, Timeout: time.Minute, Box: "box1", Build: "test",
+		Now: func() time.Time { return now }, Token: func(string) (string, error) { return "tok", nil }}
+	r.tick()
+	fired := d.firedHosts()
+	for _, h := range []string{"a.bab.oncarlos.com", "b.bab.oncarlos.com"} {
+		if fired[h] != 1 {
+			t.Fatalf("%s delivered %d times, want exactly 1 (fired = %v)", h, fired[h], fired)
+		}
+	}
 	if err := c.Pass(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync"); tm.NextAt != 777 {
-		t.Fatal("the run signal replayed after the concurrent passes")
+	r.tick()
+	if got := d.firedHosts(); len(got) != len(fired) || got["a.bab.oncarlos.com"] != 1 || got["b.bab.oncarlos.com"] != 1 {
+		t.Fatalf("the run signal replayed after the concurrent passes: deliveries now %v, were %v", got, fired)
 	}
 	if len(reports) == 0 {
 		t.Fatal("no reports at all — the fixture converged nothing")
@@ -512,7 +526,7 @@ func TestConvergeParksAScheduleThatNeverFires(t *testing.T) {
 	if tm.NextAt != 0 || tm.DueAt != 0 || tm.LastStatus != StatusNeverFires {
 		t.Fatalf("parked row = %+v, want next_at 0 and %q", tm, StatusNeverFires)
 	}
-	if due, _ := reg.DueTimers(now.Unix(), 10); len(due) != 0 {
+	if due, _ := reg.DueTimers(now.Unix(), 10, nil); len(due) != 0 {
 		t.Fatalf("a parked row is due: %+v", due)
 	}
 }
