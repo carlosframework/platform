@@ -136,9 +136,12 @@ func ListenControl(socketPath, host string, cache *Cache, mount func(*http.Serve
 	return p, nil
 }
 
-// ListenPurge is ListenControl with nothing but the purge verb — the shape
-// this had before the channel generalized, kept for callers that only want
-// that one verb.
+// ListenPurge is ListenControl with mount left nil — the shape this had
+// before the channel generalized, kept for callers that only want the
+// purge verb and none of the scheduled-work ones. It is not a promise that
+// /purge itself is registered: ListenControl only mounts it when cache is
+// non-nil, so ListenPurge(socketPath, host, nil) serves nothing at all,
+// same as ListenControl would.
 func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) {
 	return ListenControl(socketPath, host, cache, nil)
 }

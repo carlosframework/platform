@@ -20,5 +20,5 @@ import (
 // control listener": the instance runs without its control verbs and
 // CARLOS_CONTROL_SOCKET is stripped from its environment.
 func secureUnixListen(socketPath string) (net.Listener, error) {
-	return nil, errors.New("purge listeners need a unix socket with owner-only permissions; not supported on windows")
+	return nil, errors.New("control listeners need a unix socket with owner-only permissions; not supported on windows")
 }
