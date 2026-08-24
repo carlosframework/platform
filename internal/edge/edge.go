@@ -194,6 +194,13 @@ type Edge struct {
 	// backhaul target, and keying per host would let a stranger's stream of
 	// invented hostnames grow this map without limit.
 	backhaulTransports sync.Map
+	// backhaulInflight counts the hops currently in flight toward each home
+	// box — the containment half of the egress ruling (backhaulAcquire).
+	// Keyed by BOX for the same reason backhaulTransports is keyed by EIP: a
+	// catch-all row in another box's edges file makes every invented
+	// subdomain a backhaul target, so a per-host key would let a stranger
+	// grow this map without limit. Bounded by the deployment's box count.
+	backhaulInflight sync.Map // box → *atomic.Int64
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -760,6 +767,37 @@ func (e *Edge) Allowed(host string) bool {
 	return ok
 }
 
+// deploymentHost reports whether host is served HERE (Allowed) or is exactly
+// named by another box's edges file (homeMap.KnownHost) — the admission bound
+// for the three cert-adjacent gates in certsync.go: issuerHostPolicy's order
+// gate and the HTTP-01 and tls-alpn-01 read-throughs.
+//
+// The widening exists because Allowed alone was the wrong bound the moment a
+// deployment grew a second edge (#277): DNS for a home-boxed route can point
+// at any edge, the backhaul then dials the home box with the real SNI, the
+// home box orders — and the CA validates against whichever edge DNS names,
+// which refused every challenge for a host outside its OWN registry. Five
+// such failures burn the name's Let's Encrypt per-hostname budget in minutes
+// while the route is down. Both halves are registry-backed and
+// deployment-controlled: the home map is folded from control/edges/<box>.json,
+// which each box writes from its own registry (internal/host's edgesFilePass),
+// so a stranger cannot add a name to it without a control-bucket write.
+//
+// EXACT only, on both halves: Allowed refuses the wildcard key and consults
+// the exact route map, KnownHost refuses "*." and skips Home()'s one-label
+// fallback. That is PR #180's rule, unchanged and merely widened from "this
+// box's routes" to "this deployment's exactly-named routes" — an
+// attacker-chosen label under a catch-all must never drive an ACME order or a
+// bucket read.
+//
+// Both halves take the same normalized form: serverName/requestHost lowercase
+// and punycode into the shape registry rows, and therefore edges files, are
+// written in. e.homes may hold nil before the map arms; KnownHost is
+// nil-receiver-safe, matching Home's pattern.
+func (e *Edge) deploymentHost(host string) bool {
+	return e.Allowed(host) || e.homes.Load().KnownHost(host)
+}
+
 // lookupUpstream resolves host to its upstream entry — the request-routing
 // lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy — see the comment
 // there). An exact match (a real route, or a plain #151 alias landed in the
@@ -871,10 +909,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// returns above (edge.go:531-544) — that hostname isn't a registry
 	// route, so up.route isn't defined yet there, and neither one is
 	// billable traffic.
+	//
+	// hopped is the ATTRIBUTION half of the backhaul egress ruling
+	// (2026-08-24): a request that arrived over a verified hop is metered
+	// here exactly once, as it always was, and additionally annotated into
+	// the row's subset hop counters — so every backhauled byte is attributed
+	// to the route, account and app that caused it, on the box that holds
+	// the authoritative row. The sending edge stays meterless by design: it
+	// has no route row for the host and so no identity to bill. Nothing
+	// about the wrapper stack moves for this — recorder above the
+	// compressor, this counter below it — because the annotation changes
+	// WHAT is written at drain, never WHERE the bytes are counted.
 	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
 		var bytes int64
 		w = &countingWriter{ResponseWriter: w, n: &bytes}
-		defer func() { m.Record(up.route, 1, bytes) }()
+		defer func() { m.Record(up.route, 1, bytes, hopped) }()
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
@@ -1785,6 +1834,86 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 // every request and this whole path is dead code until a second box publishes
 // its edges file.
 
+// backhaulMaxInflight is the containment ruling of 2026-08-24: at most this
+// many backhauled requests may be in flight toward any ONE home box at a
+// time, counted on the SENDING edge. At the limit the sender answers 503 +
+// Retry-After: 2 (backhaul, below) rather than dialling.
+//
+// A concurrency bound and not a rate: cross-region egress is (concurrent
+// streams × per-stream bandwidth), so a request-rate cap would neither bound
+// a handful of long-lived streams — a hop carries WebSockets and has no
+// whole-body deadline by design — nor tolerate a legitimate burst. This
+// degrades the other way round: short requests flow at full rate forever, and
+// only slow, sustained streams pile into the cap.
+//
+// Sender-side because every backhauled byte traverses BOTH legs (home →
+// sender, sender → client), so one cap here bounds both boxes' egress at
+// once; the home box needs no twin, its inbound hops being bounded by the sum
+// of its siblings' caps.
+//
+// A var, not a const, so a test can shorten it — the same reason backhaulPort
+// is one. There is deliberately no "off" value: an unbounded cross-region
+// path is the thing this closes.
+//
+// Atomic rather than a plain int because it is READ on the request path by
+// every backhauling goroutine: it is written once today, before any listener
+// binds, but a future env re-read (or a second Edge composed in one process)
+// would turn a plain int into a real data race rather than a stale read.
+var backhaulMaxInflight atomic.Int64
+
+const defaultBackhaulMaxInflight = 64
+
+func init() { backhaulMaxInflight.Store(defaultBackhaulMaxInflight) }
+
+// backhaulInflightFromEnv reads CARLOS_BACKHAUL_MAX_INFLIGHT. Unset,
+// unparseable or ≤ 0 all mean the default: a typo'd knob must not silently
+// uncap (or, worse, zero-cap) a deployment's backhaul.
+func backhaulInflightFromEnv() int {
+	raw := strings.TrimSpace(os.Getenv("CARLOS_BACKHAUL_MAX_INFLIGHT"))
+	if raw == "" {
+		return defaultBackhaulMaxInflight
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		log.Printf("edge: CARLOS_BACKHAUL_MAX_INFLIGHT=%q is not a positive integer — using the default of %d concurrent backhauled requests per home box", raw, defaultBackhaulMaxInflight)
+		return defaultBackhaulMaxInflight
+	}
+	return n
+}
+
+// backhaulAcquire reserves one in-flight slot toward box, or reports
+// saturation. releaseSlot must be called exactly once when the hop's
+// ServeHTTP returns — a streaming or upgraded response holds its slot for the
+// life of the stream, deliberately: a long-lived stream IS sustained
+// cross-region egress, which is the thing being bounded.
+//
+// The counter is per home BOX and the map is never keyed by anything a
+// stranger controls (backhaulInflight's own doc). The count is incremented
+// FIRST and rolled back on refusal, so the cap can never be exceeded: two
+// requests racing at the limit both see the excess and both refuse, and a
+// request arriving inside another's rollback window can be refused while a
+// slot is in fact free. Both errors are in the safe direction — a refusal is
+// a 503 the client retries in two seconds, where an over-admission would be
+// cross-region bytes the cap exists to prevent.
+func (e *Edge) backhaulAcquire(box string) (releaseSlot func(), ok bool) {
+	// Load first, like backhaulTransport: LoadOrStore would allocate a
+	// counter per backhauled request just to throw it away on the hit path.
+	v, hit := e.backhaulInflight.Load(box)
+	if !hit {
+		v, _ = e.backhaulInflight.LoadOrStore(box, new(atomic.Int64))
+	}
+	n := v.(*atomic.Int64)
+	if n.Add(1) > backhaulMaxInflight.Load() {
+		n.Add(-1)
+		return nil, false
+	}
+	// Once-guarded because a slot released twice would let the cap drift
+	// upwards for the life of the process — the one failure mode of a
+	// hand-released semaphore, and cheaper to make impossible than to audit.
+	var once sync.Once
+	return func() { once.Do(func() { n.Add(-1) }) }, true
+}
+
 // backhaulPort is the port a home edge answers on. Always 443 in production —
 // an edges file publishes a bare EIP (Task 1) and every edge's front door is
 // 443 — and a var only so a test can point the dial at an httptest server, the
@@ -1852,6 +1981,25 @@ func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) boo
 		e.logThrottled("backhaul-no-mesh-key", fmt.Sprintf("%s is homed on %s but no mesh key is mirrored — not dialling (the request gets the unknown-host answer until the key lands)", host, box))
 		return false
 	}
+	// Containment (the egress ruling, 2026-08-24), between the last guard and
+	// the dial: a saturated home box is answered here, with no dial and no
+	// bytes crossing a region. 503 + Retry-After: 2 is this package's
+	// established "come back shortly" (staleHopRefusal, fleetProxy) and is
+	// deliberately NOT the unknown-host answer — that is a 302 on a fallback
+	// edge, which would lie to a legitimate client about where its app lives.
+	// The log key is per home BOX, like "backhaul-error "+box below and for
+	// the same bounded-key reason.
+	releaseSlot, ok := e.backhaulAcquire(box)
+	if !ok {
+		e.logThrottled("backhaul-saturated "+box,
+			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
+		return true
+	}
+	// Held until the hop's ServeHTTP returns, which for a stream or an
+	// upgraded connection is the life of the stream (backhaulAcquire).
+	defer releaseSlot()
 	// The MAC is over the CONCRETE request host — never the wildcard map key
 	// that may have matched it — because the home edge verifies against its own
 	// literal request host (hopMAC canonicalizes both, mesh.go).
@@ -2094,6 +2242,11 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err := enableTunnelsFromEnv(e); err != nil {
 		log.Fatalf("edge: tunnels: %v", err)
 	}
+
+	// The backhaul in-flight cap, read from the environment once here rather
+	// than per request (backhaulMaxInflight). Inert on a single-box
+	// deployment, where nothing is ever backhauled at all.
+	backhaulMaxInflight.Store(int64(backhaulInflightFromEnv()))
 
 	go e.Watch(make(chan struct{})) // process-lifetime; never stopped
 

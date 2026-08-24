@@ -413,6 +413,45 @@ func (m *homeMap) Home(host string) (eip, box string, ok bool) {
 	return "", "", false
 }
 
+// KnownHost reports whether host is an EXACT key in the mirrored home map — a
+// name some OTHER box in this deployment homes, spelled precisely.
+//
+// Deliberately NOT Home()'s one-label wildcard fallback, and refusing "*."
+// outright: this predicate widens cert issuance and challenge admission
+// (certsync.go's three gates, through Edge.deploymentHost), where PR #180's
+// rule stands — attacker-chosen labels under a catch-all must never drive an
+// ACME order or a bucket read, and their TLS coverage is the wildcard cert's
+// job (Allowed's own doc says the same thing for this box's own rows). The
+// widening loses nothing by staying exact: an order only ever exists for a
+// name that passed the exact gate, so a challenge only ever needs answering
+// for an exact name.
+//
+// Unlike Home it needs no EIP and no dial target — membership is the whole
+// question — but it reads the same fold, so it inherits both of the fold's
+// exclusions. Own-box hosts are excluded and that is harmless: they pass
+// Allowed on the other half of deploymentHost. Boxes with EIP=="" are
+// excluded and that is accepted: a box with no public IP offers no backhaul
+// target and appears in no DNS answer, so a validation for its hosts has
+// nowhere legitimate to land anyway.
+//
+// There is deliberately no m.self gate, unlike Home: Home fail-closes without
+// a self label because it could otherwise offer this box itself as a dial
+// target, and membership carries no such hazard — an unlabelled box's fold
+// keeps its own file, whose hosts are its own registry rows and so pass
+// Allowed anyway, modulo edges-file staleness (a route deleted from the
+// registry lingers in the published file until the next publish, minutes;
+// inherent to the design, and the widened set is registry rows either way).
+//
+// Nil-receiver-safe, like Home: the map may not be armed yet (or at all, on a
+// box with no deployment store).
+func (m *homeMap) KnownHost(host string) bool {
+	if m == nil || strings.HasPrefix(host, "*.") {
+		return false
+	}
+	_, ok := m.snapshot().hosts[host]
+	return ok
+}
+
 // refreshKeys re-reads the mesh key pair. loadMeshKeys is already tolerant of
 // a malformed .next and fail-closed on the current key (mesh.go); this only
 // adds the mirror's own posture on top — the pair is replaced ONLY on a clean

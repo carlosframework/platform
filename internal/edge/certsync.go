@@ -141,7 +141,15 @@ func (e *Edge) armCertIssuance(inner autocert.Cache) autocert.Cache {
 }
 
 // issuerHostPolicy is the autocert HostPolicy: the registry check this edge
-// has always applied (Allowed), plus the issuance gate.
+// has always applied, plus the issuance gate.
+//
+// The registry check is deploymentHost (edge.go) rather than Allowed: a
+// deployment's issuer must be able to mint for any EXACTLY-named route in the
+// deployment, not only the ones this box happens to home, or a home-boxed
+// route whose hellos reach the issuer through the backhaul can never get a
+// certificate at all (#277). Exact-only, so PR #180's rule is untouched: a
+// label under a catch-all still drives no order. The errNotIssuer gate below
+// is unaffected — non-issuers still order nothing, for any name.
 //
 // Two autocert call sites reach this, and both are deliberate:
 // GetCertificate consults the policy BEFORE its cache lookup
@@ -176,7 +184,7 @@ func (e *Edge) armCertIssuance(inner autocert.Cache) autocert.Cache {
 // order for a deployment that can stop issuing altogether.
 func (e *Edge) issuerHostPolicy() autocert.HostPolicy {
 	return func(_ context.Context, host string) error {
-		if !e.Allowed(host) {
+		if !e.deploymentHost(host) {
 			return fmt.Errorf("acme: host %q not in registry", host)
 		}
 		if _, ok := e.issuerGate(); !ok {
@@ -420,9 +428,12 @@ type certMirror struct {
 	// instead of on the manager's own 12h tick. nil when wildcards are off.
 	wake func()
 
-	// allowed reports whether a hostname is one this box serves (Edge.Allowed)
-	// — the bound on the tls-alpn-01 read-through, whose key is
-	// attacker-chosen SNI. nil = unbounded, which is tests only.
+	// allowed reports whether a hostname is one this box serves, or one
+	// another box in this deployment exactly homes (Edge.deploymentHost) —
+	// the bound on BOTH read-throughs, whose keys are attacker-chosen SNI and
+	// an attacker-chosen Host header. Exact names only, either side: a label
+	// under a catch-all spends neither budget (#180, and KnownHost's doc).
+	// nil = unbounded, which is tests only.
 	allowed func(string) bool
 
 	// gated reports whether issuance is currently BARRED on this box, which
@@ -485,11 +496,15 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 		_, held := e.issuerGate()
 		return !held
 	}
-	// The tls-alpn-01 read-through is keyed by attacker-chosen SNI, so it is
-	// bounded to the hosts this box actually serves. Allowed is the same
-	// exact-match registry check autocert's HostPolicy uses, which is the
-	// right bound: a per-host order only ever exists for a name that passed it.
-	m.allowed = e.Allowed
+	// Both read-throughs are keyed by remote input (SNI on 443, the Host
+	// header on :80), so they are bounded to the names this DEPLOYMENT serves:
+	// this box's own routes, plus the exact names another box's edges file
+	// homes. deploymentHost is the same exact-match, registry-backed check
+	// autocert's HostPolicy uses (issuerHostPolicy, above), which is the right
+	// bound for the same reason it always was — a per-host order only ever
+	// exists for a name that passed it — now that the policy admits the
+	// deployment's remote-homed routes too (#277).
+	m.allowed = e.deploymentHost
 	return m
 }
 
@@ -1160,7 +1175,10 @@ func (m *certMirror) challengeResponse(ctx context.Context, host, token string) 
 	// r.Host first, autocert.go:405). A real CA always sends the domain it is
 	// validating, so the bound costs a genuine validation nothing — and
 	// without it an unauthenticated :80 flood sustains a bucket GET per
-	// distinct path, forever, from anywhere.
+	// distinct path, forever, from anywhere. The bound is the DEPLOYMENT's
+	// exact names, not this box's (m.allowed, Edge.deploymentHost): DNS for a
+	// home-boxed route can point at any edge, and the one it points at is the
+	// one the CA arrives at (#277).
 	if m.allowed != nil && !m.allowed(host) {
 		return nil, false
 	}
@@ -1205,8 +1223,10 @@ func validChallengeToken(token string) bool {
 // validation with probability (N-1)/N before it ever tries the HTTP path.
 //
 // Bounded harder than the HTTP-01 path, because the name here is
-// attacker-chosen SNI rather than a high-entropy token: only hosts this box
-// actually serves are ever looked up.
+// attacker-chosen SNI rather than a high-entropy token: only names this
+// deployment serves — this box's own routes, or another box's exactly-named
+// ones (m.allowed, Edge.deploymentHost) — are ever looked up. A stranger's
+// invented label under a mirrored catch-all is not one of them.
 func (m *certMirror) alpnTokenCert(ctx context.Context, host string) *tls.Certificate {
 	if host == "" {
 		return nil

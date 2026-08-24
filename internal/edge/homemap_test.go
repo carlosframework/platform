@@ -235,8 +235,68 @@ func TestNilHomeMapIsInert(t *testing.T) {
 	if _, _, ok := m.Home("b.test"); ok {
 		t.Fatal("a nil home map must offer nothing")
 	}
+	if m.KnownHost("b.test") {
+		t.Fatal("a nil home map knows no host")
+	}
 	if cur, next := m.meshKeys(); cur != nil || next != nil {
 		t.Fatal("a nil home map holds no mesh keys")
+	}
+}
+
+// KnownHost is the membership question the three cert gates ask through
+// Edge.deploymentHost (#277), and it is EXACT-only where Home is not. Home's
+// one-label fallback is what makes an invented subdomain under a remote
+// catch-all DIALABLE; letting the same fallback into a cert gate would let
+// that invented label drive an ACME order and spend a read-through budget,
+// which is precisely what PR #180's Allowed rule refuses. The two answers
+// diverging on the same map, in the same test, is the pin.
+func TestKnownHostExactOnly(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json",
+		`{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"own.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json",
+		`{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.apps.test":{"role":"home"},"exact.apps.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+
+	if !m.KnownHost("exact.apps.test") {
+		t.Fatal("an exactly-named remote-homed host is the whole point of the predicate")
+	}
+	// Precondition: the fallback Home applies is live on this very map — so
+	// the refusal below is KnownHost's own, not an empty map's.
+	if _, _, ok := m.Home("invented.apps.test"); !ok {
+		t.Fatal("test bug: the one-label wildcard rule did not apply")
+	}
+	if m.KnownHost("invented.apps.test") {
+		t.Fatal("a label under a mirrored catch-all must never be admitted — that is #180's rule")
+	}
+	if m.KnownHost("*.apps.test") {
+		t.Fatal("the catch-all key itself is not a certifiable name")
+	}
+	if m.KnownHost("stranger.example") {
+		t.Fatal("a host no box in the deployment homes is a stranger")
+	}
+	// Own-box rows are excluded by the fold and stay excluded here. Harmless:
+	// deploymentHost's other half (Allowed) is what admits this box's routes.
+	if m.KnownHost("own.test") {
+		t.Fatal("the fold excludes this box's own file, so KnownHost inherits that exclusion")
+	}
+	// Nothing polled yet: no membership, and no panic on the gate's path.
+	if newHomeMap(s, "annie").KnownHost("exact.apps.test") {
+		t.Fatal("a map that has never polled knows no host")
+	}
+}
+
+// A box publishing eip:"" is in the fold's no-dial exclusion, and KnownHost
+// inherits it: there is no DNS answer pointing at such a box, so a validation
+// for its hosts has nowhere legitimate to land.
+func TestKnownHostSkipsBoxesWithNoEIP(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"","hosts":{"b.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	if m.KnownHost("b.test") {
+		t.Fatal("a box with no public IP offers no validation target")
 	}
 }
 
@@ -1135,6 +1195,334 @@ func TestHTTPFallbackRedirectsARemoteHomedHost(t *testing.T) {
 	}
 	if loc := rec.Header().Get("Location"); loc != "" {
 		t.Fatalf("nowhere.test: Location = %q, want none", loc)
+	}
+}
+
+// ---- containment: the per-home-box in-flight cap --------------------------
+
+// backhaulCap lowers the in-flight cap for one test and restores it after —
+// the package-seam pattern backhaulPort and homeMapInterval already follow.
+func backhaulCap(t *testing.T, n int64) {
+	t.Helper()
+	old := backhaulMaxInflight.Load()
+	backhaulMaxInflight.Store(n)
+	t.Cleanup(func() { backhaulMaxInflight.Store(old) })
+}
+
+// backhaulGetter drives requests for host at one edge over a single reused
+// server, so several can be in flight at once (hopRequest stands a server per
+// call, which is fine for one-shot tests and useless for a concurrency one).
+func backhaulGetter(t *testing.T, e *Edge) func(host string) (*http.Response, error) {
+	t.Helper()
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+	return func(host string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Host = host
+		return http.DefaultClient.Do(req)
+	}
+}
+
+// The cap itself: with two hops held open toward one home box, a third is
+// answered 503 + Retry-After: 2 HERE — no dial, no cross-region bytes — and
+// the slot a finished hop gives back is immediately usable again.
+//
+// This is what bounds a scanner's forged-Host flood: egress is (concurrent
+// streams × per-stream bandwidth), and this caps the first factor per box.
+func TestBackhaulRefusesAtInflightCap(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie", "local.test")
+	backhaulCap(t, 2)
+
+	started, hold := make(chan struct{}, 4), make(chan struct{})
+	rec, eip := fakeHomeEdge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-hold
+		fmt.Fprint(w, homeEdgeBody)
+	}))
+	homedOn(t, m, "betty", eip, "example.com")
+	get := backhaulGetter(t, e)
+
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			resp, err := get("example.com")
+			if err != nil {
+				done <- err
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				done <- fmt.Errorf("held hop: status = %d, want 200", resp.StatusCode)
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				done <- err
+				return
+			}
+			if string(body) != homeEdgeBody {
+				done <- fmt.Errorf("held hop: body = %q", body)
+				return
+			}
+			done <- nil
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatalf("a hop finished before the cap was full: %v", err)
+		case <-time.After(15 * time.Second):
+			t.Fatal("the two hops that fill the cap never reached the home edge")
+		}
+	}
+
+	// Both slots are held. The third request must be refused by THIS box.
+	dialled := rec.get().n
+	resp, err := get("example.com")
+	if err != nil {
+		t.Fatalf("third request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 at the in-flight cap", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("Retry-After = %q, want 2 — the cap clears as hops finish", got)
+	}
+	if got := rec.get().n; got != dialled {
+		t.Fatalf("the home edge saw %d request(s), want %d — a refusal must cost no dial and no cross-region bytes", got, dialled)
+	}
+
+	// Released slots are usable again: the cap is a bound on CONCURRENCY, not
+	// a quota that a box burns through and never gets back.
+	close(hold)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a held hop never completed after its home edge was released")
+		}
+	}
+	// Retried for a bounded window rather than asserted on the first attempt:
+	// a held hop's client-side goroutine reports completion when the BODY is
+	// read, which can be a hair before the edge's own deferred release runs.
+	// The property under test is that the slots come back, not that they come
+	// back within one scheduling quantum.
+	var (
+		after   *http.Response
+		lastErr error
+	)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		after, lastErr = get("example.com")
+		if lastErr != nil {
+			t.Fatalf("fourth request: %v", lastErr)
+		}
+		if after.StatusCode == http.StatusOK {
+			break
+		}
+		after.Body.Close()
+		if after.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d after the held hops finished, want 200", after.StatusCode)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the cap never cleared after both held hops finished — a released slot was not given back")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer after.Body.Close()
+	if got := rec.get().n; got < dialled+1 {
+		t.Fatalf("the home edge saw %d request(s), want at least %d — the fourth request must dial normally", got, dialled+1)
+	}
+}
+
+// The cap is per HOME BOX: one saturated box must not stop this edge serving
+// hosts homed on any other. A deployment-wide counter would let one busy (or
+// one attacked) box take the whole mesh down.
+func TestBackhaulInflightCapIsPerHomeBox(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie", "local.test")
+	backhaulCap(t, 1)
+	rec, eip := fakeHomeEdge(t, nil)
+	homedOn(t, m, "carol", eip, "example.com")
+	// Betty's EIP is never dialled in this test — her slot is filled directly
+	// below, so the refusal happens before any dial. (TEST-NET-1: a dial
+	// would hang for the whole 5s budget and be visible as a failure.)
+	homedOn(t, m, "betty", "192.0.2.5", "saturated.test")
+
+	release, ok := e.backhaulAcquire("betty")
+	if !ok {
+		t.Fatal("the first slot toward a box must always be available")
+	}
+	t.Cleanup(release)
+
+	if resp := hopRequest(t, e, "saturated.test", nil); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 — betty's only slot is held", resp.StatusCode)
+	}
+	resp := hopRequest(t, e, "example.com", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 — carol's cap is her own", resp.StatusCode)
+	}
+	if body := readBody(t, resp); body != homeEdgeBody {
+		t.Fatalf("body = %q, want the home edge's own answer", body)
+	}
+	if n := rec.get().n; n != 1 {
+		t.Fatalf("carol saw %d request(s), want exactly one", n)
+	}
+}
+
+// A slot is held for the LIFE of the stream, not until the response headers
+// arrive: a long-lived stream (a WebSocket, an SSE feed, a large download) is
+// precisely the sustained cross-region egress the cap exists to bound, so it
+// must count against the cap for as long as it flows.
+func TestBackhaulSlotHeldForStreamLife(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie", "local.test")
+	backhaulCap(t, 1)
+
+	streaming, finish := make(chan struct{}), make(chan struct{})
+	_, eip := fakeHomeEdge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "first ")
+		w.(http.Flusher).Flush() // headers and a first chunk are on the wire
+		close(streaming)
+		<-finish
+		fmt.Fprint(w, "last")
+	}))
+	homedOn(t, m, "betty", eip, "example.com")
+	get := backhaulGetter(t, e)
+
+	stream, err := get("example.com")
+	if err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	defer stream.Body.Close()
+	if stream.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", stream.StatusCode)
+	}
+	select {
+	case <-streaming:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the streaming hop never reached the home edge")
+	}
+
+	// Headers have arrived and the body is still flowing: the slot is held.
+	busy, err := get("example.com")
+	if err != nil {
+		t.Fatalf("second request: %v", err)
+	}
+	defer busy.Body.Close()
+	if busy.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d while a hop is mid-stream, want 503 — the slot is held for the stream's life", busy.StatusCode)
+	}
+
+	close(finish)
+	body, err := io.ReadAll(stream.Body)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	if string(body) != "first last" {
+		t.Fatalf("stream body = %q, want both chunks", body)
+	}
+	stream.Body.Close()
+
+	// And the moment it ends, the slot is back.
+	after, err := get("example.com")
+	if err != nil {
+		t.Fatalf("third request: %v", err)
+	}
+	defer after.Body.Close()
+	if after.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d after the stream ended, want 200 — the slot must have been released", after.StatusCode)
+	}
+}
+
+// Saturation is one throttled journal line per home box, never silence and
+// never one line per refused request: a flood is a STANDING condition, and
+// the key is the box (bounded by the deployment) and never the host (which a
+// stranger picks, and which a catch-all home would multiply without limit).
+func TestBackhaulSaturationLogsThrottledPerBox(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie", "local.test")
+	backhaulCap(t, 1)
+	// Neither EIP is ever dialled: both boxes' only slot is held below, so
+	// every request in this test is refused before the dial.
+	homedOn(t, m, "betty", "192.0.2.5", "betty.test")
+	homedOn(t, m, "carol", "192.0.2.6", "carol.test")
+	for _, box := range []string{"betty", "carol"} {
+		release, ok := e.backhaulAcquire(box)
+		if !ok {
+			t.Fatalf("%s: the first slot toward a box must always be available", box)
+		}
+		t.Cleanup(release)
+	}
+
+	buf := captureLog(t)
+	for _, host := range []string{"betty.test", "betty.test", "carol.test"} {
+		if resp := hopRequest(t, e, host, nil); resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status = %d, want 503", host, resp.StatusCode)
+		}
+	}
+
+	got := buf.String()
+	// logThrottled prints no key of its own, so key isolation is observed as
+	// TWO first occurrences (one bucket per box) with betty's second refusal
+	// throttled inside her own bucket.
+	if n := strings.Count(got, "occurrence #1"); n != 2 {
+		t.Fatalf("%d first-occurrence line(s), want one per home box (two buckets): %s", n, got)
+	}
+	if strings.Contains(got, "occurrence #2") {
+		t.Fatalf("log output = %q, want the second refusal against the same box throttled", got)
+	}
+	if n := strings.Count(got, "in-flight cap"); n != 2 {
+		t.Fatalf("%d saturation line(s), want exactly two: %s", n, got)
+	}
+	if !strings.Contains(got, "betty") || !strings.Contains(got, "carol") {
+		t.Fatalf("log output = %q, want each saturated home box named", got)
+	}
+}
+
+// The knob: unset, unparseable and non-positive all mean the default. There
+// is deliberately no "off" — an unbounded cross-region path is what the cap
+// closes — and a typo must not silently zero-cap a deployment either.
+func TestBackhaulMaxInflightFromEnv(t *testing.T) {
+	// The ambient value is captured and restored by hand: t.Setenv restores
+	// what IT set, but the unset case below has to clear the variable, and an
+	// operator's own CARLOS_BACKHAUL_MAX_INFLIGHT must survive this test.
+	ambient, had := os.LookupEnv("CARLOS_BACKHAUL_MAX_INFLIGHT")
+	t.Cleanup(func() {
+		if had {
+			os.Setenv("CARLOS_BACKHAUL_MAX_INFLIGHT", ambient)
+			return
+		}
+		os.Unsetenv("CARLOS_BACKHAUL_MAX_INFLIGHT")
+	})
+
+	for _, tc := range []struct {
+		set  bool
+		raw  string
+		want int
+	}{
+		{set: false, want: defaultBackhaulMaxInflight},
+		{set: true, raw: "", want: defaultBackhaulMaxInflight},
+		{set: true, raw: "  ", want: defaultBackhaulMaxInflight},
+		{set: true, raw: "sixty-four", want: defaultBackhaulMaxInflight},
+		{set: true, raw: "0", want: defaultBackhaulMaxInflight},
+		{set: true, raw: "-5", want: defaultBackhaulMaxInflight},
+		{set: true, raw: "128", want: 128},
+		{set: true, raw: " 8 ", want: 8},
+	} {
+		if tc.set {
+			t.Setenv("CARLOS_BACKHAUL_MAX_INFLIGHT", tc.raw)
+		} else {
+			os.Unsetenv("CARLOS_BACKHAUL_MAX_INFLIGHT")
+		}
+		if got := backhaulInflightFromEnv(); got != tc.want {
+			t.Fatalf("CARLOS_BACKHAUL_MAX_INFLIGHT=%q (set=%v) → %d, want %d", tc.raw, tc.set, got, tc.want)
+		}
 	}
 }
 

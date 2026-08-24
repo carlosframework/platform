@@ -625,6 +625,31 @@ b. **Visibility for the two stuck-state paths before steering sends
    ruling should be recorded as a numbered issue once Paul rules on the
    containment approach.
 
+   **Resolved (2026-08-24) — the ruling landed; this item is closed.**
+   Both halves are implemented and dormant on a single box; the
+   authoritative statement is the spec's **Amendment (2026-08-24)** in
+   Part 3 of `docs/superpowers/specs/2026-08-20-multi-region-ingress-design.md`.
+   *Containment:* the semaphore option above was taken — a per-home-box
+   in-flight cap on the SENDING edge (`CARLOS_BACKHAUL_MAX_INFLIGHT`,
+   default 64), answering 503 + `Retry-After: 2` at the limit with no
+   dial, logged on the throttled per-box key `"backhaul-saturated "+box`.
+   A slot is held for the life of the hop's response, streams and
+   upgrades included. *Attribution:* the missing half above is closed
+   too, on the HOME box rather than by relocating the meter — the one
+   meter site keeps counting each hop-served exchange exactly once and
+   additionally annotates it into two additive, `omitempty`, SUBSET
+   fields on `usage.EdgeRow` (`hop_requests`/`hop_bytes_out`), so every
+   backhauled byte is attributed to the route, account and app that
+   caused it. The territorial cross-ref is honored: the shapes live in
+   `internal/usage`, `internal/edge` only gained a flag parameter.
+   *Pricing stays Paul's*: `backhaul_gb` is reserved in the meter
+   vocabulary and wired into nothing — bills are byte-identical to
+   before, absorbed by default. The numbered issue this item asks for is
+   still owed, to be filed carrying the ruling's text when the PR opens.
+   Rollout: must be on every box of a deployment before that deployment
+   arms a second edge (ahead of the steering plan's arming checklist
+   step 0).
+
 ### Constraint for Part 4 / plan 3 (steering) to honor
 
 6. **Pool narrowing: steered non-shared-pool routes must not get
