@@ -216,6 +216,18 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 	// the handler run longer — it cannot turn the assertion red.
 	seen := make(chan *http.Request, 4)
 	release := make(chan struct{})
+	// If an assertion t.Fatalfs before the release below, the parked
+	// handler goroutine must not outlive the test holding this channel:
+	// close it on cleanup unless the success path already has. Reading a
+	// closed channel succeeds immediately, so the select stays correct
+	// after the normal close.
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
 	reg, inst, svc, dd := wakeFixture(t, host, idle, func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.Clone(context.Background())
 		<-release
