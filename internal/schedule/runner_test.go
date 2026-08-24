@@ -345,15 +345,22 @@ func TestOneSlowHostDoesNotBlockTheOthersOrRefire(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Tick did not return while one host was parked")
 	}
-	// Every other host fires while slow is parked.
+	// Every other host fires AND is recorded while slow is parked — record
+	// writes the row after Deliver returns, so poll the recorded state
+	// itself rather than the delivery count (which races ahead of it).
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		fired := d.firedHosts()
-		if len(fired) == len(hosts)-1 && fired[d.slow] == 0 {
+		recorded := 0
+		for _, h := range hosts[1:] {
+			if tm, _ := reg.GetTimer(h, "j"); tm != nil && tm.LastStatus != "" {
+				recorded++
+			}
+		}
+		if recorded == len(hosts)-1 && d.firedHosts()[d.slow] == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fired = %v, want every host but %s", fired, d.slow)
+			t.Fatalf("fired = %v, want every host but %s recorded", d.firedHosts(), d.slow)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

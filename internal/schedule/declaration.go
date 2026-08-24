@@ -24,11 +24,13 @@ var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 func ValidName(name string) bool { return nameRE.MatchString(name) }
 
-// ValidPath: absolute, no scheme/host, no "..", short, and parseable by
-// the same parser the runner builds the tick with (url.ParseRequestURI) —
-// so a path accepted here is a path BuildRequest can send, and a bad one
-// fails at the terminal, not on the box. A path is what the tick POSTs to
-// on the instance's own socket; nothing here can reach another host.
+// ValidPath: absolute, no scheme/host, no "..", short, and rejects whatever
+// url.ParseRequestURI rejects, plus a scheme/host/userinfo of its own. It is
+// NOT the same parser BuildRequest sends through (http.NewRequest /
+// url.Parse): the two differ on "#" — a fragment passes validation here and
+// is silently dropped from the tick, which is harmless since nothing reads
+// it. A path is what the tick POSTs to on the instance's own socket;
+// nothing here can reach another host.
 func ValidPath(p string) error {
 	switch {
 	case p == "" || p[0] != '/':

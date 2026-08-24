@@ -196,6 +196,7 @@ CREATE TABLE IF NOT EXISTS timers (
   last_ms     INTEGER NOT NULL DEFAULT 0,
   attempts    INTEGER NOT NULL DEFAULT 0,  -- consecutive failed fires of the current occurrence
   created_at  INTEGER NOT NULL,
+  due_at      INTEGER NOT NULL DEFAULT 0,  -- the natural occurrence being delivered; set on insert/advance/run, never on a retry (it is the X-Carlos-Schedule-At value)
   PRIMARY KEY (host, name)
 );
 CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;
@@ -204,9 +205,10 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;
 Registry methods: `UpsertTimer`, `DeleteTimer`, `TimersFor(host)`,
 `DueTimers(now, limit)`, `PruneTimers(hostsAlive, doneBefore)`,
 `FireTimerNow(host, name)`, `MarkTimerFired(host, name, at, status, ms,
-attempts, next)`. `Fingerprint()` is **not** extended — timers change nothing
-about routing, and the edge has no reason to reload for one (same reasoning
-as `Caps`).
+attempts, next, due)`, `SetTimerStatus(host, name, status)` — writes
+last_status alone, for a row converge parked with "never fires". `Fingerprint()` is
+**not** extended — timers change nothing about routing, and the edge has no
+reason to reload for one (same reasoning as `Caps`).
 
 **Why the registry and not the bucket (decision):** the runner polls it every
 15s and updates it on every fire; that is a local SQLite's job, not an object
