@@ -385,6 +385,14 @@ func validPlaceTarget(target string) error {
 // path, not protocol-relative ("//host/..."), no query, no fragment, and
 // printable ASCII only (no control characters) — the same rule, checked
 // twice, never merely "similar" rules that could quietly drift apart.
+//
+// It is no longer only a create-time gate: this is also what keeps the deploy
+// watch on-host. runDeploy re-checks the probe the console ECHOES with this
+// function before dialing it (deploy.go), so loosening the grammar "just for
+// creates" silently loosens the watch too — and the shape that matters there
+// is a value not starting with "/": "https://" + host + "@evil.example/x"
+// parses host as USERINFO and evil.example as the HOST, which is how a watch
+// ends up reporting a DIFFERENT deployment's build as this one's.
 func validBuildProbe(probe string) error {
 	if probe == "" {
 		return nil

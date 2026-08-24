@@ -2423,6 +2423,14 @@ func normalizeAppName(name string) string {
 // against the create verb's own scarce per-day budget, and a typo the
 // server ACCEPTS but the client refuses would just be a confusing false
 // refusal.
+//
+// This is no longer only a create-time gate: the SAME rule is what keeps the
+// deploy watch on-host. runDeploy re-checks the echoed probe with the client
+// mirror before dialing it (deploy.go), so loosening this "just for creates"
+// silently loosens the watch too — and the shape that matters there is a
+// value not starting with "/": "https://" + host + "@evil.example/x" parses
+// host as USERINFO and evil.example as the HOST, which is this comment's
+// "a DIFFERENT deployment's build" failure arriving by a second route.
 func validBuildProbe(p string) bool {
 	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "?#") {
 		return false
