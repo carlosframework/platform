@@ -348,6 +348,14 @@ type apiPromoteResult struct {
 type apiShipResult struct {
 	NoOp    bool
 	Version string
+	// BuildProbe is the app's build-report path, echoed by the ship door
+	// (handleAPIShip) and empty for an app that declares none — including
+	// against any console built before the field existed, where the key is
+	// simply absent and the deploy watch keeps reading the edge's header.
+	// `carlos deploy` learns it here rather than through a door of its own:
+	// it always ships before it watches, so the value arrives with no extra
+	// round trip on a response already scoped to this one app.
+	BuildProbe string
 }
 
 // apiAcct is one resolved -account/-account-id pair, API-mode: the segment
@@ -2185,12 +2193,13 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 		// call sent: a minted ship (empty version in) has no other way to
 		// learn what the console actually shipped it as.
 		var out struct {
-			Version string `json:"version"`
+			Version    string `json:"version"`
+			BuildProbe string `json:"build_probe"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil {
 			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
 		}
-		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version}, nil
+		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version, BuildProbe: out.BuildProbe}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}

@@ -621,6 +621,12 @@ type deployFakeConsole struct {
 	// as a first route, the review#1 case attachUnclaimedHost must read off
 	// the door's own answer rather than assume.
 	attachRouteOverride string
+
+	// shipProbe is the app's build_probe, echoed by the ship door exactly as
+	// handleAPIShip echoes it. "" means the app declares none and the key is
+	// absent from the response — which is also what every console built
+	// before the field existed answers.
+	shipProbe string
 }
 
 func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
@@ -676,10 +682,14 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
 		fc.mu.Lock()
-		ver := fc.shipVersion
+		ver, probe := fc.shipVersion, fc.shipProbe
 		fc.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]string{"version": ver})
+		body := map[string]string{"version": ver}
+		if probe != "" {
+			body["build_probe"] = probe
+		}
+		json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
@@ -716,6 +726,12 @@ func (fc *deployFakeConsole) setAttachRefusal(status int, msg string) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.attachStatus, fc.attachErrMsg = status, msg
+}
+
+func (fc *deployFakeConsole) setShipProbe(probe string) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.shipProbe = probe
 }
 
 func (fc *deployFakeConsole) setAttachRouteOverride(route string) {
@@ -1400,4 +1416,218 @@ func TestDeploySecondStaticHostAttaches(t *testing.T) {
 		t.Fatalf("deploy did not complete against the second host:\n%s", out)
 	}
 	checkNoRegistry()
+}
+
+// ---- the build probe: watching the app's own report, not the edge's header --
+
+// TestWatchProbeMatchesAWholeToken: the probe body must carry the build as a
+// whitespace-delimited token. Substring matching would let abc123 satisfy a
+// watch for abc1234 — and short git shas make that a real collision, not a
+// theoretical one.
+func TestWatchProbeMatchesAWholeToken(t *testing.T) {
+	var body atomic.Value
+	body.Store("ok abc123")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Errorf("watch dialled %q, want /healthz", r.URL.Path)
+		}
+		if r.URL.Query().Get("carlos-deploy-probe") == "" {
+			t.Error("probe poll carried no cache-buster — the edge caches a proxied 2xx for up to 5 minutes")
+		}
+		fmt.Fprintln(w, body.Load().(string))
+	}))
+	defer srv.Close()
+
+	targets := []watchTarget{{Host: "console.example", Origin: srv.URL, Probe: "/healthz"}}
+	err := watchVersion(io.Discard, targets, "abc1234", 300*time.Millisecond, 50*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal(`watch for abc1234 succeeded against a body of "ok abc123" — substring match, not token match`)
+	}
+
+	body.Store("ok abc1234")
+	if err := watchVersion(io.Discard, targets, "abc1234", 2*time.Second, 50*time.Millisecond, nil); err != nil {
+		t.Fatalf("watch against the matching build = %v, want success", err)
+	}
+}
+
+// TestWatchProbeTimeoutNamesTheBody: a binary built without the version
+// ldflag reports "dev" forever, so the deploy fails while the roll was
+// perfectly healthy. The report has to make that self-diagnosing rather than
+// saying "timed out".
+func TestWatchProbeTimeoutNamesTheBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok dev")
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	targets := []watchTarget{{Host: "console.example", Origin: srv.URL, Probe: "/healthz"}}
+	err := watchVersion(&buf, targets, "abc1234", 100*time.Millisecond, 50*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal("want a timeout")
+	}
+	out := buf.String() + err.Error()
+	if !strings.Contains(out, "dev") {
+		t.Fatalf("timeout report %q does not name what the probe actually said — the ldflags trap stays invisible", out)
+	}
+}
+
+// TestWatchProbeNon2xxIsNotLive: a probe path can answer with the right build
+// in the body and still be failing — the console's own /healthz is served by
+// the same process that would 500. Status gates the success arm on this leg
+// exactly as it does on the header leg.
+func TestWatchProbeNon2xxIsNotLive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintln(w, "ok abc1234")
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	targets := []watchTarget{{Host: "console.example", Origin: srv.URL, Probe: "/healthz"}}
+	err := watchVersion(&buf, targets, "abc1234", 100*time.Millisecond, 50*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal("a 500 whose body names the build must not be reported live")
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("diagnostic must name the failing status: %v", err)
+	}
+	if strings.Contains(buf.String(), "live") {
+		t.Fatalf("must not print live: %q", buf.String())
+	}
+}
+
+// TestWatchWithoutAProbeStillReadsTheHeader: an app that declares no probe
+// keeps today's behaviour byte for byte.
+func TestWatchWithoutAProbeStillReadsTheHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Errorf("header watch dialled %q, want /", r.URL.Path)
+		}
+		w.Header().Set("X-Carlos-Version", "abc1234")
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	targets := []watchTarget{{Host: "app.example", Origin: srv.URL}}
+	if err := watchVersion(io.Discard, targets, "abc1234", 2*time.Second, 50*time.Millisecond, nil); err != nil {
+		t.Fatalf("header watch = %v, want success", err)
+	}
+}
+
+// TestDeployWatchesTheProbeTheShipResponseNames is the whole point of the
+// probe, end to end: the edge's X-Carlos-Version is stamped from the route
+// row, so here it still says the OLD build — exactly what a long-running
+// unit looks like between "adoption moved the symlink" and "the process
+// restarted". The header watch would have reported this deploy live while
+// the old binary was still serving; the probe, answered by the app's own
+// process, is what actually turns green.
+func TestDeployWatchesTheProbeTheShipResponseNames(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	const (
+		app     = "console"
+		host    = "console.example.test"
+		channel = "canary/dev"
+	)
+	fc := newDeployFakeConsole(t, "sha0002")
+	fc.setShipProbe("/healthz")
+	fc.setInstances([]apiInstanceRecord{{Host: host, Channel: channel}})
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var probed atomic.Int64
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The edge answers BOTH legs: the header leg with the stale route-row
+		// version, the probe leg with what the process is really running.
+		w.Header().Set("X-Carlos-Version", "sha0001")
+		if r.URL.Path == "/healthz" {
+			probed.Add(1)
+			fmt.Fprintln(w, "ok sha0002")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	bin := filepath.Join(t.TempDir(), "console")
+	if err := os.WriteFile(bin, []byte("ELF-ish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", "sha0002",
+		"-channel", channel, "-timeout", "5s", bin})
+	out := buf.String()
+
+	if probed.Load() == 0 {
+		t.Fatalf("the watch never polled /healthz — it read the (stale) header instead:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("deploy did not complete against the probe:\n%s", out)
+	}
+}
+
+// TestDeployWithNoProbeStillWatchesTheHeader: a ship response with no
+// build_probe key — every app that declares none, and every console built
+// before the field existed — leaves the header watch exactly as it was.
+func TestDeployWithNoProbeStillWatchesTheHeader(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	const (
+		app     = "titogo"
+		host    = "titogo.example.test"
+		channel = "canary/dev"
+	)
+	fc := newDeployFakeConsole(t, "sha0002")
+	fc.setInstances([]apiInstanceRecord{{Host: host, Channel: channel}})
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var paths sync.Map
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths.Store(r.URL.Path, true)
+		w.Header().Set("X-Carlos-Version", "sha0002")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	bin := filepath.Join(t.TempDir(), "titogo")
+	if err := os.WriteFile(bin, []byte("ELF-ish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", "sha0002",
+		"-channel", channel, "-timeout", "5s", bin})
+	out := buf.String()
+
+	if _, dialled := paths.Load("/healthz"); dialled {
+		t.Fatalf("an app with no probe must never be polled anywhere but /:\n%s", out)
+	}
+	if _, dialled := paths.Load("/"); !dialled {
+		t.Fatalf("the header watch never dialled /:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("header watch did not complete:\n%s", out)
+	}
 }

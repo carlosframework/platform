@@ -2513,3 +2513,60 @@ func TestAPICreateAppRateLimit(t *testing.T) {
 		t.Fatalf("browser claim after CLI budget spent = %v %v, want true", has, err)
 	}
 }
+
+// TestAPIShipEchoesTheBuildProbe: `carlos deploy` learns the app's build
+// probe from the ship it was already making — no second door, no second
+// round trip — so the watch can poll the app's own build report instead of
+// the edge's route-row header. It has to ride BOTH ship answers: a repeated
+// deploy of bytes already shipped short-circuits to 200, and that deploy
+// still has a watch to run.
+func TestAPIShipEchoesTheBuildProbe(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-probe")
+	payload := randomBytes(t, 256)
+	parts := []shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}}
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token, parts)
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if out["build_probe"] != "/healthz" {
+		t.Fatalf("ship body build_probe = %v, want /healthz — the deploy watch has no other way to learn it", out["build_probe"])
+	}
+
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusOK {
+		t.Fatalf("re-ship of identical bytes = %d %v, want 200", status, out)
+	}
+	if out["build_probe"] != "/healthz" {
+		t.Fatalf("no-op ship body build_probe = %v, want /healthz (that deploy still watches)", out["build_probe"])
+	}
+}
+
+// TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared: every ship the fleet does
+// today answers byte for byte as it did — the key is absent, and a CLI
+// decoding it gets "" and keeps the header watch.
+func TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-noprobe")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 256)}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if _, present := out["build_probe"]; present {
+		t.Fatalf("ship body carries build_probe for an app that declares none: %v", out)
+	}
+}

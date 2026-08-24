@@ -200,7 +200,8 @@ func runDeploy(args []string) {
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
-	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false); err != nil {
+	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false)
+	if err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
 	res, err := sess.promote(ctx, acct, *app, *ver, channel)
@@ -228,9 +229,19 @@ func runDeploy(args []string) {
 		mutedf(stdout, "a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
 			int(staticRecheckWindow.Seconds()))
 	}
+	// The probe comes from the ship response the deploy just made (spec §3b):
+	// an app that declares one is watched by asking its OWN process which
+	// build it is running, because X-Carlos-Version is stamped by the edge
+	// from the route row and goes green the moment adoption moves a symlink —
+	// before, and whether or not, the process running the old binary
+	// restarts. Empty (no probe declared, or a console too old to echo the
+	// field) leaves the header watch exactly as it was.
+	if shipRes.BuildProbe != "" {
+		mutedf(stdout, "watching %s for the build %s reports itself\n", shipRes.BuildProbe, *app)
+	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h)})
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: shipRes.BuildProbe})
 	}
 	diag := &watchDiagnostics{
 		// A timed-out host's wake reason, from the platform log stream —
@@ -993,7 +1004,19 @@ func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]s
 // public hostname the operator will actually visit) and Origin is what gets
 // dialed (https://<host> in production; a test's httptest.Server URL in
 // unit tests, which is never the same string as Host).
-type watchTarget struct{ Host, Origin string }
+//
+// Probe is the app's own build-report path (`/healthz`, say), empty for every
+// app that declares none. It exists because X-Carlos-Version is stamped by
+// the EDGE from the route row, so it reports what adoption INTENDED from the
+// moment the symlink moves — whether or not any process restarted. For a
+// long-running unit (the console above all) that header is not an exit
+// criterion at all: it goes green while the old binary is still serving. A
+// probe path is answered by the app's OWN process, so its body is the only
+// honest answer to "which build is running here".
+type watchTarget struct {
+	Host, Origin string
+	Probe        string
+}
 
 // watchOrigin maps an instance host to the origin the watch dials. In
 // production this is always https://<host> — the public URL the operator
@@ -1009,8 +1032,12 @@ type watchTarget struct{ Host, Origin string }
 // something other than the URL people actually visit.
 var watchOrigin = func(host string) string { return "https://" + host }
 
-// watchVersion polls each target's origin until it serves ver on
-// X-Carlos-Version — the deploy verb's exit criterion (spec §6 step 5, §7).
+// watchVersion polls each target's origin until it reports ver — the deploy
+// verb's exit criterion (spec §6 step 5, §7). A target with no Probe is
+// watched exactly as it always was: GET / and match X-Carlos-Version. A
+// target that declares one is watched by GETting that path and matching ver
+// as a whole whitespace-delimited token in the BODY, because the app's own
+// process answers there and the edge's header does not (see watchTarget).
 // Every poll appends a query parameter that changes from the previous poll
 // (?carlos-deploy-probe=<attempt>) to the URL it dials. This is not
 // decoration: the edge caches a proxied response, header included, for up to
@@ -1062,10 +1089,56 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			go func(i int, t watchTarget) {
 				defer wg.Done()
 				n := attempt.Add(1)
-				url := fmt.Sprintf("%s/?carlos-deploy-probe=%d", t.Origin, n)
+				// The cache-buster rides BOTH legs. The edge caches a proxied
+				// 2xx — body included — for up to 5 minutes, longer than this
+				// function's own default timeout, so an un-busted probe poll
+				// could sit on one stale hit for the whole watch and report a
+				// healthy deploy as failed.
+				path := "/"
+				if t.Probe != "" {
+					path = t.Probe
+				}
+				url := fmt.Sprintf("%s%s?carlos-deploy-probe=%d", t.Origin, path, n)
 				resp, err := client.Get(url)
 				if err != nil {
 					results[i] = result{diag: "unreachable: " + err.Error()}
+					return
+				}
+				if t.Probe != "" {
+					// The app's own process answers here, so the body IS the
+					// truth — no header/route-row disagreement to reconcile
+					// the way the header path has to. Read a bounded amount:
+					// this is a health endpoint, and a target that answers
+					// with a stream is misconfigured, not something to buffer.
+					b, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+					resp.Body.Close()
+					if rerr != nil {
+						results[i] = result{diag: "probe unreadable: " + rerr.Error()}
+						return
+					}
+					got := strings.TrimSpace(string(b))
+					if resp.StatusCode/100 != 2 {
+						// Same rule as the header leg's 502 case: the right
+						// build in a crash loop is not a live deploy.
+						results[i] = result{diag: fmt.Sprintf("%s answered HTTP %d: %q", path, resp.StatusCode, got)}
+						return
+					}
+					// Whole-token, never substring: abc123 must not satisfy a
+					// watch for abc1234, and short git shas collide like that
+					// in practice.
+					for _, f := range strings.Fields(got) {
+						if f == ver {
+							results[i] = result{live: true}
+							return
+						}
+					}
+					// Naming the body is what makes the ldflags trap
+					// self-diagnosing: a binary linked without
+					// -X …/internal/version.Build reports "dev" forever, so a
+					// perfectly healthy roll fails its watch — and "timed out"
+					// would send the operator hunting the wrong thing, while
+					// `reports "ok dev", waiting for abc1234` says what to fix.
+					results[i] = result{diag: fmt.Sprintf("%s reports %q, waiting for %s", path, got, ver)}
 					return
 				}
 				io.CopyN(io.Discard, resp.Body, 4096)

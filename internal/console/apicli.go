@@ -1603,6 +1603,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// above, and echoing what is ON RECORD is the honest answer to "what
 		// did this version end up declaring".
 		addCapabilitiesEcho(body, existing.Capabilities)
+		s.addBuildProbe(body, acct, app)
 		writeJSON(w, http.StatusOK, body)
 		return
 	}
@@ -1634,7 +1635,37 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addCapabilitiesEcho(body, m.Capabilities)
+	s.addBuildProbe(body, acct, app)
 	writeJSON(w, http.StatusCreated, body)
+}
+
+// addBuildProbe adds the app's build-probe path to a ship response, so
+// `carlos deploy` learns it from the call it was already making. The probe is
+// what the deploy watch polls for a build the app's own PROCESS reports
+// instead of the edge's route-row header (deploy.go, watchTarget.Probe).
+//
+// It rides the ship response rather than a door of its own because deploy
+// always ships before it watches: the value arrives with no extra round trip,
+// and the ship response is already scoped to exactly the app whose probe this
+// is. Read from the app ROW (Store.AppFlags) — never from provision.Record,
+// whose handleAPIInstanceUpdate is a read-modify-write that would silently
+// drop a field it does not know: the probe is app-level, not per-instance.
+//
+// Additive twice over. A client that does not read the key is unaffected, an
+// app with no probe carries no key at all (so every ship the fleet does today
+// answers byte for byte as before) — and a FAILED read is not a failed ship.
+// The bytes are stored by the time this runs; degrading to the header watch
+// with a logged line is the honest outcome, refusing a successful upload over
+// a metadata read is not.
+func (s *Server) addBuildProbe(body map[string]any, acct *Account, app string) {
+	_, probe, err := s.store.AppFlags(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api ship %s/%s: read build_probe: %v", acct.Sqid, app, err)
+		return
+	}
+	if probe != "" {
+		body["build_probe"] = probe
+	}
 }
 
 // addCapabilitiesEcho adds the "capabilities" key to a ship response: the
