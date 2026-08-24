@@ -380,16 +380,28 @@ func validPlaceTarget(target string) error {
 // BEFORE the API call on the same principle validAppName and
 // validPlaceTarget already state: a shape the server is certain to refuse
 // should cost nothing against the create verb's own scarce per-day budget.
-// "" is always valid (no probe). The grammar mirrors the server's own
-// validBuildProbe (internal/console/server.go) exactly: an absolute path,
-// no query, no spaces, no fragment.
+// "" is always valid (no probe). The grammar must stay BYTE-IDENTICAL to the
+// server's own validBuildProbe (internal/console/server.go): an absolute
+// path, not protocol-relative ("//host/..."), no query, no fragment, and
+// printable ASCII only (no control characters) — the same rule, checked
+// twice, never merely "similar" rules that could quietly drift apart.
 func validBuildProbe(probe string) error {
 	if probe == "" {
 		return nil
 	}
-	if !strings.HasPrefix(probe, "/") || strings.ContainsAny(probe, "?# \t") || len(probe) > 256 {
+	bad := !strings.HasPrefix(probe, "/") || strings.HasPrefix(probe, "//") ||
+		strings.ContainsAny(probe, "?#") || len(probe) > 256
+	if !bad {
+		for i := 0; i < len(probe); i++ {
+			if probe[i] < 0x21 || probe[i] > 0x7e {
+				bad = true
+				break
+			}
+		}
+	}
+	if bad {
 		return fmt.Errorf(`%q is not a usable build probe — want an absolute URL path with no query, `+
-			`e.g. "/healthz"`, probe)
+			`fragment, or protocol-relative prefix, e.g. "/healthz"`, probe)
 	}
 	return nil
 }

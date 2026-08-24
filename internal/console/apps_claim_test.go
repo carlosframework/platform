@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -155,6 +156,14 @@ func TestCreateAppStampsControlPlaneAndProbe(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("create = %d %v, want 200", status, out)
 	}
+	// The echo is what the CLI (runAppsCreate) hard-fails on if it disagrees
+	// with what was asked for — assert the WIRE keys here too, not just the
+	// store, so a renamed or dropped echo field (e.g. "controlPlane" instead
+	// of "control_plane") fails a test instead of only failing every real
+	// `carlos apps create -control-plane` at "did not stick".
+	if out["control_plane"] != true || out["build_probe"] != "/healthz" {
+		t.Fatalf("echo = %v, want the stamped flags the CLI hard-fails on", out)
+	}
 	cp, probe, err := fx.st.AppFlags(OpsAccountID, "console")
 	if err != nil {
 		t.Fatal(err)
@@ -188,15 +197,40 @@ func TestOnlyAnOwnerSetsControlPlane(t *testing.T) {
 // TestBuildProbeMustBeAnAbsolutePath: the probe is a URL path the deploy watch
 // dials. Anything else is a typo that would otherwise surface as a deploy that
 // times out for reasons nobody can see.
+//
+// App names are indexed ("probeN"), NOT derived from the bad value's first
+// byte: "probe" + bad[:1] collapses "/healthz?x=1" and "/health z" to the
+// same app name "probe/", which release.ValidApp itself refuses — those two
+// rows were passing as claimInvalid (400 for the WRONG reason, before
+// build_probe is even read) rather than exercising validBuildProbe at all.
+// Indexing keeps every row's app name valid so every row actually reaches
+// the gate under test, and asserting the error body names "build_probe"
+// pins the refusal to the right gate.
 func TestBuildProbeMustBeAnAbsolutePath(t *testing.T) {
 	fx := newConsoleFixture(t)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-create-probe-bad")
-	for _, bad := range []string{"healthz", "http://x/healthz", "/healthz?x=1", "/health z"} {
+	bad := []string{
+		"healthz",                      // not absolute
+		"http://x/healthz",             // full URL, not a path
+		"/healthz?x=1",                 // query — the watch appends its own
+		"/health z",                    // space
+		"//evil.example/healthz",       // protocol-relative — silently points the watch at another host
+		"/health\nz",                   // control character (CRLF-style header/request injection shape)
+		"/" + strings.Repeat("a", 256), // 257 bytes, one over the server's bound
+	}
+	for i, b := range bad {
+		name := fmt.Sprintf("probe%d", i)
 		status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]any{
-			"name": "probe" + bad[:1], "build_probe": bad,
+			"name": name, "build_probe": b,
 		}, token)
 		if status != http.StatusBadRequest {
-			t.Fatalf("build_probe %q = %d %v, want 400", bad, status, out)
+			t.Fatalf("build_probe %q = %d %v, want 400", b, status, out)
+		}
+		if !strings.Contains(str(t, out, "error"), "build_probe") {
+			t.Fatalf("build_probe %q error = %v, want it to name build_probe (not some other gate)", b, out)
+		}
+		if has, err := fx.st.HasAppIn(OpsAccountID, name); err != nil || has {
+			t.Fatalf("HasAppIn(%s) after a refused build_probe = %v %v, want false", name, has, err)
 		}
 	}
 }

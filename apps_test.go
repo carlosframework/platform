@@ -272,14 +272,20 @@ func TestPlacementMismatchErr(t *testing.T) {
 // -build-probe against the same shapes the server's own validBuildProbe
 // (internal/console/server.go) refuses — a typo here must cost nothing
 // against the create verb's own scarce per-day budget, so the two gates
-// must agree on what's refused.
+// must agree on what's refused. "//evil.example/healthz" and the
+// control-character case pin the 2026-08-24 review finding: a
+// protocol-relative probe would silently point the deploy watch at another
+// host, and the doc comment must not promise a protection the code lacks.
 func TestValidBuildProbeMirrorsTheServer(t *testing.T) {
-	for _, bad := range []string{"healthz", "http://x/healthz", "/healthz?x=1", "/health z", strings.Repeat("/a", 200)} {
+	for _, bad := range []string{
+		"healthz", "http://x/healthz", "/healthz?x=1", "/health z",
+		"//evil.example/healthz", "/health\nz", "/" + strings.Repeat("a", 256),
+	} {
 		if err := validBuildProbe(bad); err == nil {
 			t.Errorf("validBuildProbe(%q) = nil, want an error", bad)
 		}
 	}
-	for _, good := range []string{"", "/healthz", "/a/b/c"} {
+	for _, good := range []string{"", "/healthz", "/a/b/c", "/" + strings.Repeat("a", 255)} {
 		if err := validBuildProbe(good); err != nil {
 			t.Errorf("validBuildProbe(%q) = %v, want nil", good, err)
 		}
