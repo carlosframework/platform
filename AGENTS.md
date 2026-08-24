@@ -74,26 +74,36 @@ Use the judgement the rest of this file asks for: a PR that is still
 collecting review, that is gated on something (`#62`), or whose diff you
 would want a second pair of eyes on, waits for a person.
 
-The reason is timing, not ceremony. `.github/workflows/ci.yml` triggers on
-`pull_request` *and* on `push` to `main`, so a locally merged change does
-still meet the gate — but only **after** it is on `main`, where a red run
-is an incident to clean up rather than a merge that simply doesn't happen.
-The PR is the one place the gate runs against the merge result while the
-change can still be turned away, and the one place the branch's diff is
-read as a single piece rather than commit by commit.
+The reason is timing, not ceremony. A locally merged change does still
+meet the gate — but only **after** it is on `main`, where a red run is an
+incident to clean up rather than a merge that simply doesn't happen. The
+PR is the one place the branch's diff is read as a single piece rather
+than commit by commit, while the change can still be turned away.
 
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean,
   every package (21 as of 2026-08-08; the count grows), before any commit
   lands.
-- `gofmt -l` clean for files you touch (three pre-existing unformatted files
-  elsewhere are left alone).
-- `.github/workflows/ci.yml` runs that same gate on every PR, plus a
-  `GOOS=darwin` compile. **The gate is not Linux-only**: `internal/host` is
-  linked into the CLI, which people run on Macs, so a Linux-only type
-  assumption breaks `go build .` for them. Cross-compiling is enough to catch
-  it — no Mac required.
+- `gofmt -l .` clean over the whole tree — `make test` checks it, and the
+  three pre-existing unformatted files that used to be exempted are gone.
+- **`.amadan/ci.d/` is the only CI this repo has.** The GitHub workflow
+  that used to run this gate was deleted on 2026-08-24, once the amadan
+  steps covered everything it did and more; `.amadan/README.md` records
+  what each step descends from, and `.amadan/ci.d/10-gate`'s header
+  records why the switch was safe. `10-gate` is `go build ./...` then
+  `make test`, so CI and what you run locally are one definition rather
+  than two that can drift.
+- **CI is triggered by a push to the `amadan` remote, not by GitHub.**
+  `origin` is still where PRs live and where `main` is source of truth,
+  but nothing on GitHub runs a build any more. A branch pushed only to
+  `origin` has been gated by exactly nothing — push it to `amadan` too,
+  and read the run, before calling it green.
+- `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
+  per shard. **The gate is not Linux-only**: `internal/host` is linked
+  into the CLI, which people run on Macs, so a Linux-only type assumption
+  breaks `go build .` for them. Cross-compiling is enough to catch it —
+  no Mac required.
 - Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
