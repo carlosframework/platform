@@ -158,7 +158,10 @@ func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, er
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
 	return int(n), nil
 }
 
@@ -177,6 +180,9 @@ func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
 	return int(n), nil
 }
