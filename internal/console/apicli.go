@@ -1534,6 +1534,40 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The app's row is read ONCE for the rest of this handler: the
+	// control-plane verdict immediately below and the build-probe echo on
+	// both success paths are two columns of the same row, and a ship has no
+	// reason to ask twice.
+	//
+	// It fails CLOSED — an unreadable row refuses the ship — which is the
+	// same ruling every other reader of this flag follows (controlplane.go):
+	// treating an unreadable row as "not the control plane" would make a
+	// database blip the way past the guard, and the guard here is the one
+	// standing between a wrong-architecture binary and every box that runs
+	// the console.
+	//
+	// That the ECHO now refuses too, where task 6 had it degrade, is the
+	// move rather than a reversal: that ruling rested on "the bytes are
+	// already stored by the time this runs", and this read happens BEFORE
+	// release.Ship writes anything. Refusing costs the caller a retry; there
+	// is no half-done ship to be honest about.
+	cp, probe, err := s.store.AppFlags(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api ship %s/%s: read app flags: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusServiceUnavailable,
+			"could not check this app's control-plane status — nothing was shipped")
+		return
+	}
+	// Read the bytes that actually arrived, before a single one is written.
+	// A static release ships a tarball, not an ELF, so it is exempt — there
+	// is nothing in it for either check to read.
+	if cp && meta.Kind != "static" {
+		if err := checkControlPlaneArtifacts(files, ver); err != nil {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	m := release.Manifest{
 		Schema:       1,
 		App:          app,
@@ -1603,7 +1637,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// above, and echoing what is ON RECORD is the honest answer to "what
 		// did this version end up declaring".
 		addCapabilitiesEcho(body, existing.Capabilities)
-		s.addBuildProbe(body, acct, app)
+		addBuildProbe(body, probe)
 		writeJSON(w, http.StatusOK, body)
 		return
 	}
@@ -1635,7 +1669,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addCapabilitiesEcho(body, m.Capabilities)
-	s.addBuildProbe(body, acct, app)
+	addBuildProbe(body, probe)
 	writeJSON(w, http.StatusCreated, body)
 }
 
@@ -1647,22 +1681,21 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 // It rides the ship response rather than a door of its own because deploy
 // always ships before it watches: the value arrives with no extra round trip,
 // and the ship response is already scoped to exactly the app whose probe this
-// is. Read from the app ROW (Store.AppFlags) — never from provision.Record,
-// whose handleAPIInstanceUpdate is a read-modify-write that would silently
-// drop a field it does not know: the probe is app-level, not per-instance.
+// is. The value comes from the app ROW (Store.AppFlags) — never from
+// provision.Record, whose handleAPIInstanceUpdate is a read-modify-write that
+// would silently drop a field it does not know: the probe is app-level, not
+// per-instance.
 //
-// Additive twice over. A client that does not read the key is unaffected, an
-// app with no probe carries no key at all (so every ship the fleet does today
-// answers byte for byte as before) — and a FAILED read is not a failed ship.
-// The bytes are stored by the time this runs; degrading to the header watch
-// with a logged line is the honest outcome, refusing a successful upload over
-// a metadata read is not.
-func (s *Server) addBuildProbe(body map[string]any, acct *Account, app string) {
-	_, probe, err := s.store.AppFlags(acct.ID, app)
-	if err != nil {
-		log.Printf("console: api ship %s/%s: read build_probe: %v", acct.Sqid, app, err)
-		return
-	}
+// It takes the probe rather than reading it because handleAPIShip already
+// read that row, for the control-plane check that must happen before any
+// bytes are written — so the read moved UP, ahead of release.Ship, and this
+// function is now only the echo. The read's failure is handled there, and
+// refuses: see the comment at the call.
+//
+// Additive: a client that does not read the key is unaffected, and an app
+// with no probe carries no key at all, so every ship the fleet does today
+// answers byte for byte as before.
+func addBuildProbe(body map[string]any, probe string) {
 	if probe != "" {
 		body["build_probe"] = probe
 	}

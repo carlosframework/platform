@@ -2571,19 +2571,25 @@ func TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared(t *testing.T) {
 	}
 }
 
-// TestAPIShipSurvivesAnUnreadableBuildProbe pins the degradation the ruling
-// rests on: the bytes are STORED by the time addBuildProbe runs, so a failed
-// metadata read must log and leave the response alone — never turn a
-// successful upload into an error. The CLI then sees no key, reads "", and
-// keeps the header watch, which is the same outcome as talking to a console
-// too old to echo the field at all.
+// TestAPIShipRefusesAnUnreadableAppRow pins the ruling the ship door's ONE
+// app-row read follows: it fails CLOSED.
 //
-// The column is dropped rather than the database closed, the same technique
-// (and for the same reason) as TestControlPlaneLookupFailureRefuses: closing
-// it would fail the token lookup and the app 404 long before the ship handler
-// reached this read. Dropping ONE column leaves every earlier gate working
-// and fails exactly AppFlags.
-func TestAPIShipSurvivesAnUnreadableBuildProbe(t *testing.T) {
+// This test used to assert the opposite (TestAPIShipSurvivesAnUnreadableBuildProbe,
+// task 6): the build-probe echo read the row AFTER release.Ship had stored the
+// bytes, and there the only honest answer was to degrade — refusing a
+// successful upload over a metadata read would have been a lie about what
+// happened. That premise is gone. The control-plane checks need the same row
+// BEFORE a byte is written, so the read moved up and the two columns are read
+// once, together; and an unreadable row is now a question the guard cannot
+// answer, on the one app where the wrong answer ships an amd64 binary to a
+// Graviton box. Refusing costs the caller a retry and leaves nothing
+// half-done.
+//
+// The column is dropped rather than the database closed: closing it would
+// fail the token lookup and the app 404 long before the ship handler reached
+// this read. Dropping ONE column leaves every earlier gate working and fails
+// exactly AppFlags.
+func TestAPIShipRefusesAnUnreadableAppRow(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
@@ -2597,17 +2603,17 @@ func TestAPIShipSurvivesAnUnreadableBuildProbe(t *testing.T) {
 		t.Fatalf("drop the probe column: %v", err)
 	}
 
-	payload := randomBytes(t, 256)
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
-		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
-	if status != http.StatusCreated {
-		t.Fatalf("ship with an unreadable build_probe = %d %v, want 201 — the bytes are already stored", status, out)
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 256)}})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("ship with an unreadable app row = %d %v, want 503 — the flag check cannot fall through", status, out)
 	}
-	if _, present := out["build_probe"]; present {
-		t.Fatalf("an unreadable probe must leave the key off, not guess: %v", out)
+	if msg := str(t, out, "error"); !strings.Contains(msg, "nothing was shipped") {
+		t.Fatalf("refusal %q does not tell the caller the upload did not land", msg)
 	}
-	// The release really landed — the point is that only the ECHO degraded.
-	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "abc1234"); err != nil {
-		t.Fatalf("manifest after a degraded echo: %v", err)
+	// And it really did not land: a refusal that stores the release anyway is
+	// the worst of both answers.
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "abc1234"); err == nil {
+		t.Fatal("the release was stored despite the 503")
 	}
 }

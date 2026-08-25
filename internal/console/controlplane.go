@@ -27,10 +27,15 @@
 package console
 
 import (
+	"bytes"
 	"crypto/subtle"
+	"debug/buildinfo"
+	"debug/elf"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 )
 
@@ -288,4 +293,127 @@ func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request
 	}
 	s.audit(acct, app, addr, "control-plane", "marked "+app+" as the control plane")
 	back("ok", "Marked "+app+" as the control plane — trashing, deleting, renaming and moving it are refused until the flag is cleared.")
+}
+
+// --- Ship-time refusals -----------------------------------------------------
+//
+// The flag gates DESTRUCTION above; it also buys two REFUSALS at the ship
+// door, and they are here rather than in apicli.go for the same reason the
+// clear door is: they are the flag's meaning, and the file that says what the
+// flag means is this one.
+
+// targetMachine maps an artifact part name — which IS the declared target,
+// "linux-arm64" and friends — to the ELF machine a binary for it must carry.
+// Unknown targets are not refused: this guard exists to catch a wrong build of
+// a target we know, not to bound the target vocabulary, which targetRe
+// already does.
+var targetMachine = map[string]elf.Machine{
+	"linux-arm64": elf.EM_AARCH64,
+	"linux-amd64": elf.EM_X86_64,
+}
+
+// buildLDFlag is the assignment the release recipe links in. Matched as a
+// SUFFIX of the symbol path rather than the whole of it, so a vendored or
+// renamed module prefix does not silently turn every artifact into "carries
+// no version.Build".
+const buildLDFlag = "internal/version.Build="
+
+// checkControlPlaneArtifacts refuses two ways a control-plane ship can be
+// wrong in a manner nothing downstream would catch.
+//
+// ARCHITECTURE. An amd64 binary on a Graviton box has happened and briefly
+// broke one. `carlos deploy` defaults -target to linux-arm64, which protects
+// the careful caller and nobody else; this closes the same door against a
+// hand-run `carlos ship`, a CI job, or a script written next year.
+//
+// EMBEDDED BUILD. version.Build is set by ldflags the operator has to
+// remember. Forget it and the artifact says "dev" forever: the roll SUCCEEDS,
+// the deploy watch's probe never matches, and a perfectly healthy deploy
+// reports failure — the exact inverse of the lie the probe exists to kill.
+// Caught here it is one sentence at the door instead of a timeout nobody can
+// explain.
+//
+// Both read the bytes that actually arrived, and both are stdlib. Verified
+// against a real arm64 console build that `-s -w` strips neither the ELF
+// header nor the build info: debug/buildinfo still reports
+// Settings["-ldflags"] verbatim.
+//
+// CONTROL-PLANE APPS ONLY, and that scoping is the ruling, not an oversight:
+// a tenant may legitimately ship an artifact we would guess wrong about, and
+// refusing their ship on our inference is not our call. The console is
+// different because we own the boxes it lands on and know what they are.
+//
+// version is the RESOLVED version of this ship — after minting, never the
+// meta part's field, which is empty on a target-minted ship.
+func checkControlPlaneArtifacts(files map[string][]byte, version string) error {
+	for name, b := range files {
+		want, known := targetMachine[name]
+		if !known {
+			continue
+		}
+		f, err := elf.NewFile(bytes.NewReader(b))
+		if err != nil {
+			return fmt.Errorf("artifact %s is not a readable ELF binary: %v", name, err)
+		}
+		machine := f.Machine
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("artifact %s could not be read: %v", name, err)
+		}
+		if machine != want {
+			return fmt.Errorf("artifact %s is a %s binary, not %s — rebuild it with GOOS/GOARCH matching the target it is shipped under",
+				name, machineName(machine), name)
+		}
+		bi, err := buildinfo.Read(bytes.NewReader(b))
+		if err != nil {
+			return fmt.Errorf("artifact %s carries no Go build info: %v", name, err)
+		}
+		// The empty case gets its own sentence because it is the COMMON one:
+		// a build with the ldflag simply forgotten. "was built with
+		// version.Build=\"\"" would be true and would still leave the
+		// operator working out that a link flag is missing.
+		got := embeddedBuild(bi)
+		if got == "" {
+			return fmt.Errorf("artifact %s was linked without its build stamp, so it would report %q forever and the deploy watch would never go green — rebuild with -ldflags %q",
+				name, "dev", `-s -w -X github.com/carlosframework/platform/internal/version.Build=`+version)
+		}
+		if got != version {
+			return fmt.Errorf("artifact %s was built with version.Build=%q but is being shipped as %q — rebuild with -ldflags %q, or ship it under the version it was built as",
+				name, got, version, `-s -w -X github.com/carlosframework/platform/internal/version.Build=`+version)
+		}
+	}
+	return nil
+}
+
+// embeddedBuild pulls internal/version.Build out of a binary's recorded
+// -ldflags, returning "" when the flag is absent — which is exactly the build
+// that reports "dev" on the wire.
+//
+// Scanned FIELD BY FIELD rather than with one Index over the whole string, so
+// that both spellings the linker accepts are read the same way: `-X` and its
+// assignment as separate arguments, and `-X=path=value` as one.
+func embeddedBuild(bi *debug.BuildInfo) string {
+	for _, s := range bi.Settings {
+		if s.Key != "-ldflags" {
+			continue
+		}
+		for _, f := range strings.Fields(s.Value) {
+			if i := strings.Index(f, buildLDFlag); i >= 0 {
+				return f[i+len(buildLDFlag):]
+			}
+		}
+	}
+	return ""
+}
+
+// machineName says an ELF machine the way the operator's build command says
+// it. Anything outside the two targets the platform ships falls back to the
+// elf constant, which is still more use than a number.
+func machineName(m elf.Machine) string {
+	switch m {
+	case elf.EM_AARCH64:
+		return "arm64"
+	case elf.EM_X86_64:
+		return "amd64"
+	}
+	return m.String()
 }

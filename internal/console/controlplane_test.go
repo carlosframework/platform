@@ -1,9 +1,14 @@
 package console
 
 import (
+	"context"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,8 +69,11 @@ func TestControlPlaneAppRefusesTrash(t *testing.T) {
 // would break the very command this work exists to create.
 func TestControlPlaneAppAllowsAPersonToPromote(t *testing.T) {
 	fx, token := controlPlaneFixture(t, "code-cp-promote")
+	// A real linux-arm64 binary stamped cp00001: the ship door checks both of
+	// those on a control-plane app (checkControlPlaneArtifacts), so a
+	// placeholder byte would never reach the promote this test is about.
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
-		[]shipPart{metaPart(t, "cp00001", "binary"), {name: "linux-arm64", body: []byte("x")}})
+		[]shipPart{metaPart(t, "cp00001", "binary"), {name: "linux-arm64", body: buildTestELF(t, "linux", "arm64", "cp00001")}})
 	if status != http.StatusCreated {
 		t.Fatalf("ship = %d %v", status, out)
 	}
@@ -82,7 +90,7 @@ func TestControlPlaneAppAllowsAPersonToPromote(t *testing.T) {
 func TestControlPlaneAppRefusesAServicePromote(t *testing.T) {
 	fx, token := controlPlaneFixture(t, "code-cp-svc")
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
-		[]shipPart{metaPart(t, "cp00002", "binary"), {name: "linux-arm64", body: []byte("x")}})
+		[]shipPart{metaPart(t, "cp00002", "binary"), {name: "linux-arm64", body: buildTestELF(t, "linux", "arm64", "cp00002")}})
 	if status != http.StatusCreated {
 		t.Fatalf("ship = %d %v", status, out)
 	}
@@ -102,7 +110,7 @@ func TestControlPlaneAppRefusesAServiceRollback(t *testing.T) {
 	liftShipBudget(fx)
 	for _, v := range []string{"cp00003", "cp00004"} {
 		status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
-			[]shipPart{metaPart(t, v, "binary"), {name: "linux-arm64", body: []byte("x")}})
+			[]shipPart{metaPart(t, v, "binary"), {name: "linux-arm64", body: buildTestELF(t, "linux", "arm64", v)}})
 		if status != http.StatusCreated {
 			t.Fatalf("ship %s = %d %v", v, status, out)
 		}
@@ -568,5 +576,199 @@ func TestControlPlaneLookupFailureRefuses(t *testing.T) {
 	}
 	if _, _, page := get(t, c, fx.ts.URL+fx.path("/trash")); !strings.Contains(page, "Could not check") {
 		t.Fatalf("purge refusal flash does not say the check failed:\n%s", page)
+	}
+}
+
+// --- Ship-time refusals -----------------------------------------------------
+
+// testELFCache holds one compiled binary per (goos, goarch, build): several
+// tests here ship the same artifact, and a link is cheap but not free.
+var testELFCache sync.Map
+
+// testELFSource is the smallest program that is still a real Go binary — it
+// has to be one, because what is under test is that debug/elf and
+// debug/buildinfo read back what a real build writes.
+const testELFSource = `package main
+
+var Build = "dev"
+
+func main() { println(Build) }
+`
+
+// buildTestELF compiles a real binary for goos/goarch, stamped with the
+// release recipe's own ldflags, and returns its bytes.
+//
+// A REAL build rather than a handcrafted ELF header, deliberately: the claim
+// these checks rest on is that `-s -w` strips neither the machine field nor
+// the recorded -ldflags, and a fixture assembled by hand would only prove
+// that the checks can read the fixture. This is measured against the
+// toolchain that actually links the console.
+//
+// The -X names the PLATFORM's symbol path even though this throwaway module
+// has no such symbol. The linker ignores an unknown -X target silently and
+// records the flag either way, and the flag record is exactly what
+// checkControlPlaneArtifacts parses — spelling it any other way would test a
+// spelling no console build uses.
+func buildTestELF(t *testing.T, goos, goarch, build string) []byte {
+	t.Helper()
+	key := goos + "/" + goarch + "/" + build
+	if b, ok := testELFCache.Load(key); ok {
+		return b.([]byte)
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("no go toolchain available to build a %s test binary: %v", key, err)
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":  "module carlostestelf\n\ngo 1.24\n",
+		"main.go": testELFSource,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(dir, "artifact")
+	// An EMPTY build is the forgotten-ldflag case, so the flag is left off
+	// altogether rather than passed with an empty value: `-X path=` would
+	// still record a -X, and the binary under test has to be the one an
+	// operator actually produces by forgetting.
+	ldflags := "-s -w"
+	if build != "" {
+		ldflags += " -X github.com/carlosframework/platform/internal/version.Build=" + build
+	}
+	cmd := exec.Command("go", "build", "-ldflags", ldflags, "-o", out, ".")
+	cmd.Dir = dir
+	// GOWORK=off and CGO_ENABLED=0 so the build does not depend on this
+	// checkout's module graph or on a C toolchain for the host arch.
+	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0", "GOWORK=off")
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build a %s test binary: %v\n%s", key, err, msg)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testELFCache.Store(key, b)
+	return b
+}
+
+// TestControlPlaneShipRefusesTheWrongArchitecture: failure mode #1, an amd64
+// binary shipped to Graviton boxes. -target linux-arm64 is carlos deploy's
+// default, which protects the careful caller; this closes the path a hand-run
+// ship, a CI job or a future script takes into the same channel.
+func TestControlPlaneShipRefusesTheWrongArchitecture(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-arch")
+	liftShipBudget(fx)
+	amd64ELF := buildTestELF(t, "linux", "amd64", "cp00003")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "cp00003", "binary"), {name: "linux-arm64", body: amd64ELF}})
+	if status != http.StatusBadRequest {
+		t.Fatalf("amd64 ELF as linux-arm64 = %d %v, want 400", status, out)
+	}
+	msg := str(t, out, "error")
+	if !strings.Contains(msg, "linux-arm64") || !strings.Contains(msg, "amd64") {
+		t.Fatalf("refusal %q must name both the declared target and what was found", msg)
+	}
+	// Refused BEFORE anything was written: a refusal that leaves the release
+	// stored is not a refusal.
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "cp00003"); err == nil {
+		t.Fatal("the release landed despite the refusal")
+	}
+}
+
+// TestControlPlaneShipRefusesAMismatchedEmbeddedBuild: closes the ldflags trap
+// at the door. Build without -X …version.Build and the roll succeeds while the
+// probe reports "dev" forever — deploy reports failure on a healthy deploy,
+// the exact inverse of the lie the probe exists to kill.
+func TestControlPlaneShipRefusesAMismatchedEmbeddedBuild(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-embed")
+	liftShipBudget(fx)
+	wrong := buildTestELF(t, "linux", "arm64", "notthesha")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "cp00004", "binary"), {name: "linux-arm64", body: wrong}})
+	if status != http.StatusBadRequest {
+		t.Fatalf("embedded build != -version = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "notthesha") || !strings.Contains(msg, "cp00004") {
+		t.Fatalf("refusal %q must name both builds", msg)
+	}
+}
+
+// TestControlPlaneShipRefusesAMissingBuildStamp is the COMMON half of the
+// same trap — the ldflag simply forgotten — and it earns its own sentence:
+// "built with version.Build=\"\"" is true and tells the operator nothing,
+// where naming the flag is the whole fix.
+func TestControlPlaneShipRefusesAMissingBuildStamp(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-nostamp")
+	liftShipBudget(fx)
+	unstamped := buildTestELF(t, "linux", "arm64", "")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "cp00006", "binary"), {name: "linux-arm64", body: unstamped}})
+	if status != http.StatusBadRequest {
+		t.Fatalf("unstamped binary = %d %v, want 400", status, out)
+	}
+	msg := str(t, out, "error")
+	if !strings.Contains(msg, "internal/version.Build=") {
+		t.Fatalf("refusal %q does not name the link flag that is missing", msg)
+	}
+	if !strings.Contains(msg, "cp00006") {
+		t.Fatalf("refusal %q does not say what to stamp the build as", msg)
+	}
+}
+
+// TestControlPlaneShipAcceptsAMatchingArtifact.
+func TestControlPlaneShipAcceptsAMatchingArtifact(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-ok")
+	liftShipBudget(fx)
+	good := buildTestELF(t, "linux", "arm64", "cp00005")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "cp00005", "binary"), {name: "linux-arm64", body: good}})
+	if status != http.StatusCreated {
+		t.Fatalf("matching artifact = %d %v, want 201", status, out)
+	}
+}
+
+// TestControlPlaneStaticShipIsNotELFChecked: a static release ships a
+// tarball, so both checks are exempt by kind — reading it as an ELF would
+// refuse every static ship the control plane could ever make.
+func TestControlPlaneStaticShipIsNotELFChecked(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-static")
+	liftShipBudget(fx)
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "cp00007", "static"), {name: "site.tar.gz", body: []byte("not an ELF, and never was")}})
+	if status != http.StatusCreated {
+		t.Fatalf("static ship of a control-plane app = %d %v, want 201", status, out)
+	}
+}
+
+// TestControlPlaneShipIgnoresAnUnknownTarget: the guard catches a wrong build
+// of a target we KNOW, and does not bound the target vocabulary — targetRe
+// already does that. A part named for a machine this map has never heard of
+// passes, rather than the platform refusing a target it has not been taught.
+func TestControlPlaneShipIgnoresAnUnknownTarget(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-unknown-target")
+	liftShipBudget(fx)
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "cp00008", "binary"), {name: "plan9-riscv64", body: []byte("whatever that is")}})
+	if status != http.StatusCreated {
+		t.Fatalf("unknown target = %d %v, want 201", status, out)
+	}
+}
+
+// TestOrdinaryAppShipIsNotArchChecked: a tenant may legitimately ship an
+// artifact we would guess wrong about; refusing on our inference is not our
+// call. Only the app that IS the control plane, on boxes we own and know are
+// arm64, gets the check.
+func TestOrdinaryAppShipIsNotArchChecked(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cp-tenant")
+	liftShipBudget(fx)
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "t0000001", "binary"), {name: "linux-arm64", body: []byte("not an ELF at all")}})
+	if status != http.StatusCreated {
+		t.Fatalf("ordinary app shipping a non-ELF = %d %v, want 201 (unaffected)", status, out)
 	}
 }
