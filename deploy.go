@@ -50,6 +50,13 @@ func runDeploy(args []string) {
 		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
 		"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>\n" +
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy"
+	// MUST be captured before the gitShortHead() default-fill below: this is
+	// the only signal that distinguishes "operator typed -version" from
+	// "flag defaulted to the derived sha", and deployPreflight uses it to
+	// decide whether a dirty tree is refused or trusted. Move this line below
+	// the default-fill and explicitVersion is never empty, the guard never
+	// fires — and silently: every runDeploy test in this package passes
+	// -version explicitly, so that regression would still show green.
 	explicitVersion := *ver
 	if *ver == "" {
 		*ver = gitShortHead()
@@ -950,6 +957,13 @@ func deployPreflight(dir, explicitVersion string) error {
 	if explicitVersion != "" {
 		return nil
 	}
+	// Named in the refusal below so an operator shipping a prebuilt artifact
+	// from an unrelated dirty checkout knows which tree tripped it, rather
+	// than guessing from a bare "-C .".
+	named := dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		named = abs
+	}
 	out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output()
 	if err != nil {
 		return nil // not a git checkout, or no git: nothing to be dirty
@@ -957,8 +971,8 @@ func deployPreflight(dir, explicitVersion string) error {
 	if len(bytes.TrimSpace(out)) == 0 {
 		return nil
 	}
-	return errors.New("this tree has uncommitted changes and -version defaults to the git short sha, " +
-		"which would name a commit this build does not match — commit, or pass -version explicitly")
+	return fmt.Errorf("%s has uncommitted changes and -version defaults to the git short sha, "+
+		"which would name a commit this build does not match — commit, or pass -version explicitly", named)
 }
 
 // gitShortHead resolves -version's default: the working directory's short

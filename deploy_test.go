@@ -1700,10 +1700,14 @@ func TestDeployRefusesAMalformedProbeAndFallsBackToTheHeader(t *testing.T) {
 	}
 }
 
-// initDirtyGitRepo builds a git repo in a fresh temp dir with one committed
-// file, then modifies that file so the working tree is dirty. Skips the test
-// if git is unavailable in this environment.
-func initDirtyGitRepo(t *testing.T) string {
+// initGitRepo builds a git repo in a fresh temp dir with one committed file.
+// With dirty=true, the file is then modified so the working tree is dirty;
+// with dirty=false, the tree is left exactly as committed — the branch whose
+// failure mode is "refuses every ordinary deploy" and which nothing else in
+// this suite exercises, since every runDeploy call site passes -version
+// explicitly and CI itself checks out a clean tree. Skips the test if git is
+// unavailable in this environment.
+func initGitRepo(t *testing.T, dirty bool) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -1729,10 +1733,19 @@ func initDirtyGitRepo(t *testing.T) string {
 	}
 	run("add", "file.txt")
 	run("commit", "-m", "initial")
-	if err := os.WriteFile(f, []byte("dirty\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if dirty {
+		if err := os.WriteFile(f, []byte("dirty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return dir
+}
+
+// initDirtyGitRepo is initGitRepo(t, true) — kept as its own name since it
+// reads better at call sites that only ever want a dirty tree.
+func initDirtyGitRepo(t *testing.T) string {
+	t.Helper()
+	return initGitRepo(t, true)
 }
 
 // TestDeployRefusesADerivedVersionFromADirtyTree: the default -version is the
@@ -1749,7 +1762,22 @@ func TestDeployRefusesADerivedVersionFromADirtyTree(t *testing.T) {
 	if !strings.Contains(err.Error(), "-version") {
 		t.Fatalf("refusal %q should name the flag that overrides it", err)
 	}
+	if !strings.Contains(err.Error(), dir) {
+		t.Fatalf("refusal %q should name the tree it inspected (%s)", err, dir)
+	}
 	if err := deployPreflight(dir, "abc1234"); err != nil {
 		t.Fatalf("an explicit -version from a dirty tree = %v, want accepted", err)
+	}
+}
+
+// TestDeployAcceptsADerivedVersionFromACleanTree: the branch every other
+// test in this file skips over. All 13 runDeploy call sites pass -version
+// explicitly, and CI itself checks out a clean tree, so a preflight that
+// wrongly refused every derived-version deploy from a clean checkout would
+// ship green with nothing else in the suite to catch it.
+func TestDeployAcceptsADerivedVersionFromACleanTree(t *testing.T) {
+	dir := initGitRepo(t, false)
+	if err := deployPreflight(dir, "" /* no explicit -version */); err != nil {
+		t.Fatalf("a clean tree with a derived version = %v, want accepted", err)
 	}
 }
