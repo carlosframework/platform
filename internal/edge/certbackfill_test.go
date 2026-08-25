@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -454,4 +455,52 @@ func TestCertMirrorLoopBackfillsOnTheIssuer(t *testing.T) {
 	}
 	close(stop)
 	<-done
+}
+
+// The bucket side is part of the stamp: an entry settled as in sync that
+// later leaves the bucket (a prune, a mis-delete) republishes on the next
+// pass even though the file has not moved — otherwise #291's failure mode
+// returns by a different door.
+func TestBackfillRepublishesAnEntryThatLeftTheBucket(t *testing.T) {
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	s := release.NewDirStore(t.TempDir())
+	local := autocert.DirCache(t.TempDir())
+	putLocal(t, local, "a.example.com", hostCertPEM(t, "a.example.com", time.Now().Add(time.Hour)))
+	ctx := context.Background()
+	m := issuerMirror(t, s, local, true)
+	m.backfill(ctx)
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.backfill(ctx) // settles in sync
+	if err := s.Delete(ctx, certKey("a.example.com")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.backfill(ctx)
+	if _, ok := bucketHas(t, s, "a.example.com"); !ok {
+		t.Fatal("an entry that left the bucket was never republished")
+	}
+}
+
+// The production wiring: the wildcard manager's parent set reaches the
+// mirror, or every wildcard PEM would silently never backfill.
+func TestAttachWildcardToMirrorWiresParentsAndWake(t *testing.T) {
+	w := &wildcardManager{parents: []string{"acct.example.com"}}
+	m := newCertMirror(release.NewDirStore(t.TempDir()), nil)
+	attachWildcardToMirror(m, w)
+	if m.wildcardParents == nil || !slices.Equal(m.wildcardParents(), []string{"acct.example.com"}) {
+		t.Fatal("wildcardParents not wired to the manager's current set")
+	}
+	if m.wake == nil {
+		t.Fatal("wake not wired")
+	}
+	attachWildcardToMirror(nil, w) // no mirror: no panic
+	attachWildcardToMirror(m, nil) // no manager: leaves the wiring alone
+	if m.wildcardParents == nil {
+		t.Fatal("a nil manager cleared the wiring")
+	}
 }

@@ -534,6 +534,19 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 	return m
 }
 
+// attachWildcardToMirror is the mirror↔wildcard-manager wiring, in one place
+// so a test can see it: a wildcard the ISSUER minted reaches this box's
+// handshakes on the next poll rather than on the manager's 12h tick (wake),
+// and the manager's current parent set bounds which wildcard PEMs the
+// issuer's backfill may publish. Either side nil is a no-op.
+func attachWildcardToMirror(m *certMirror, w *wildcardManager) {
+	if m == nil || w == nil {
+		return
+	}
+	m.wake = w.refresh
+	m.wildcardParents = w.currentParents
+}
+
 func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
 	return &certMirror{
 		s:          s,

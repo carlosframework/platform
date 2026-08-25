@@ -2380,12 +2380,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if w := newWildcardFromEnv(e, certCache); w != nil {
 		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
-		if mirror != nil {
-			// A wildcard the ISSUER minted reaches this box's handshakes on the
-			// next poll rather than on this manager's 12h tick.
-			mirror.wake = w.refresh
-			mirror.wildcardParents = w.currentParents
-		}
+		attachWildcardToMirror(mirror, w)
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
