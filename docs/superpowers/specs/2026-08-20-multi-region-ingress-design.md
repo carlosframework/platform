@@ -147,6 +147,24 @@ local certs mirror on their own 30-second list-poll, and
 `GetCertificate` serves from that mirror. Renewals run ~30 days early,
 so a 30s propagation cadence is never on a deadline.
 
+*Amendment 2026-08-25 (#291).* Publish-on-Put alone left everything
+minted BEFORE the gate armed out of the bucket (the flagship roll found
+4 objects against ~50 live certs, and region edges served nothing until
+renewal). The issuer therefore also **backfills**: after every
+successful mirror poll, the box holding the gate walks its on-disk
+cache and publishes every live cert-shaped entry the bucket lacks or
+holds an older leaf for; account keys publish only when the bucket has
+none (the deployment's ACME identity is whichever key landed first, and
+a takeover issuer's own key never displaces it); challenge tokens,
+expired and unparseable entries never publish; nor does anything the
+deployment does not own — a per-host entry must pass the registry's
+exact-host check, a wildcard PEM must cover the parent it is named for
+(a long-lived box's disk holds every route ever detached, and DirCache
+temp files a kill left behind). The switch is the strict housekeeper
+gate, re-read per entry — an ungated hand-run edge never publishes.
+Converges in one tick; steady state on the issuer is one directory
+listing plus a stat per entry per poll.
+
 **Keys in the bucket — the trust statement.** Any box with deployment-
 bucket read already serves this deployment's traffic and reads its
 releases; holding TLS keys does not extend what a compromised box can
