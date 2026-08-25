@@ -113,7 +113,6 @@ func fencedCarlosVerbs(body string) []string {
 				continue
 			}
 			out = append(out, next)
-			continue
 		}
 	}
 	return out

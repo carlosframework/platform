@@ -1,9 +1,6 @@
 package docsite
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 // mainFile is the CLI's dispatch, relative to this package.
 const mainFile = "../../main.go"
@@ -47,6 +44,17 @@ func contains(xs []string, s string) bool {
 // switch rather than the usage text on purpose: usage text is prose
 // someone can forget to update, so gating against it would only prove
 // the docs match a second copy of the docs. The switch is the CLI.
+//
+// It asks for a HEADING, not a substring of the body, and that is not
+// a stylistic preference. A substring check is defeated by prefixes:
+// "route" is a prefix of "routes", so the literal text "carlos routes"
+// anywhere on the page satisfies a Contains check for "route" — the
+// whole `### carlos route` section can be deleted with every test
+// still green (a reviewer did exactly that, 2026-08-25). The same
+// check also counts a mention inside another command's example fence,
+// or in a link, as documentation. A heading is the thing a reader can
+// actually land on, and `#carlos-route` and `#carlos-routes` are
+// distinct anchors. Do not "simplify" this back to Contains.
 func TestCLICommandsAreDocumented(t *testing.T) {
 	site, err := Load(root)
 	if err != nil {
@@ -61,8 +69,9 @@ func TestCLICommandsAreDocumented(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 	for _, cmd := range cmds {
-		if !strings.Contains(page.Body, "carlos "+cmd) {
-			t.Errorf("%s.md does not document %q (looked for %q)", cliPage, cmd, "carlos "+cmd)
+		if !hasAnchor(page, Anchor("carlos "+cmd)) {
+			t.Errorf("%s.md has no heading for %q (expected a heading anchoring #%s)",
+				cliPage, cmd, Anchor("carlos "+cmd))
 		}
 	}
 }

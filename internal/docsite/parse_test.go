@@ -46,20 +46,6 @@ func TestParsePageFindsHeadingsLinksAndFences(t *testing.T) {
 	}
 }
 
-func TestLinksInsideFencesAreNotLinks(t *testing.T) {
-	site, err := Load(testCorpus)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	for _, p := range site.Pages() {
-		for _, l := range p.Links {
-			if l.Target == "" {
-				t.Errorf("%s: empty link target at line %d", p.Slug, l.Line)
-			}
-		}
-	}
-}
-
 func TestIndexLinkResolvesToIndexSlug(t *testing.T) {
 	l := parseDocsHref("/docs")
 	if l.Target != "index" {

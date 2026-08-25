@@ -91,6 +91,20 @@ func TestAnchorsAreUnique(t *testing.T) {
 // TestAnchorMatchesFixture pins the anchor rule itself. The website's
 // slugify reads the same file, so the two implementations assert
 // against a shared fixture rather than against each other.
+//
+// One direction of that sharing is not symmetric: the website's
+// hack/sync-docs.mjs injects a "//" notice key into its vendored copy,
+// saying the file came from here and must not be edited there, and its
+// checker skips that key. This file must never carry one — Anchor("//")
+// is "", so a "//" key here fails the test below rather than being
+// ignored.
+//
+// The non-ASCII cases are the ones worth keeping: Go's strings.ToLower
+// and JavaScript's String.prototype.toLowerCase do not agree on every
+// code point, and both implementations DROP non-ASCII runes rather than
+// transliterating them — "Montréal" anchors as montr-al in both. Pin
+// anything with an em dash or an accented letter here before it reaches
+// a heading.
 func TestAnchorMatchesFixture(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(root, "anchors.json"))
 	if err != nil {

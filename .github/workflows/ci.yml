@@ -1,4 +1,4 @@
-# The build gate from CLAUDE.md, enforced by a machine rather than by
+# The build gate from AGENTS.md, enforced by a machine rather than by
 # whoever happens to be at a keyboard. The gate itself is not new; what is
 # new is that it now runs somewhere other than a maintainer's Linux laptop.
 #
@@ -37,7 +37,7 @@ jobs:
           cache: true
       - run: go build ./...
       - run: go vet ./...
-      # -count=1 to match CLAUDE.md: never satisfy the gate from a cached
+      # -count=1 to match AGENTS.md: never satisfy the gate from a cached
       # pass. The explicit timeout is above the 10m default because the
       # root package's e2e tests compile the carlos binary many times over.
       - run: go test ./... -count=1 -timeout 30m
@@ -161,7 +161,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # CLAUDE.md's rule is "gofmt -l clean for files you touch", not for the
+      # AGENTS.md's rule is "gofmt -l clean for files you touch", not for the
       # tree: three pre-existing unformatted files are deliberately left
       # alone, so a repo-wide check would fail on arrival and teach everyone
       # to ignore this job. Scoped to the files the PR actually changes.

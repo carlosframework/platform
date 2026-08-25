@@ -20,7 +20,7 @@ logged in to more than one deployment.
 Most app commands work two ways. Signed in with `carlos auth login`, they go
 through a console's API, which is how someone with no box access and no cloud
 credentials gets their work done. With `CARLOS_DEPLOYMENT_BUCKET` or
-`CARLOS_DEPLOYMENT_DIR` set, they write to the bucket directly, which is the
+`CARLOS_DEPLOYMENT_DIR` set, they write to the bucket directly. That is the
 operator's path. Where a command only works one way, its section says so.
 
 ## Your apps
@@ -33,10 +33,10 @@ the platform holds itself to, and a command that broke it would be a bug.
 
 Logs this terminal in to a console. `carlos auth login` prints a short code
 that you approve in a browser already signed in to that console, and the
-browser does not have to be on this machine, which is what makes this work
-over SSH. The token lands in `~/.carlos/credentials` at mode 0600, one entry
-per console, so a laptop can hold credentials for the flagship and your own
-deployment at once.
+browser does not have to be on this machine, so this works over SSH. The
+token lands in `~/.carlos/credentials` at mode 0600, one entry per console,
+so a laptop can hold credentials for the flagship and your own deployment at
+once.
 
 ```sh
 carlos auth login
@@ -120,14 +120,16 @@ carlos deploy -app hello ./hello
 ```
 
 Signed-in only. With saved project defaults you can run `carlos deploy` with
-no arguments and no questions. The first run at a terminal asks which
-artifact to ship, works out from what you point it at whether that is a
-binary or a site, and offers to save the answer as the project's default.
-With neither arguments nor defaults and no terminal to ask at — CI, usually —
-it refuses instead of guessing. `-channel` overrides the channel it picks
-(normally the one the app's instances already follow), and `-host` scopes the
-watch to a single instance. A static site needs that second flag, having no
-instances to resolve a channel from.
+no arguments and no questions. A first run at a terminal fills the blanks by
+asking. If your account owns no apps yet, it offers to claim one named after
+the directory you are in, through the same door as `carlos apps create`. It
+then asks which artifact to ship, works out from what you point it at whether
+that is a binary or a site, and offers to save both answers as the project's
+defaults. With neither arguments nor defaults and no terminal to ask at — CI,
+usually — it refuses instead of guessing. `-channel` overrides the channel it
+picks (normally the one the app's instances already follow), and `-host`
+scopes the watch to a single instance. A static site needs that second flag,
+having no instances to resolve a channel from.
 
 ```sh
 carlos deploy -app website -kind static -host www.example.com ./dist
@@ -326,9 +328,9 @@ one's sha, so an entry can point at it. Uploads are create-only and capped at
 Ledgers have no direct-bucket mode at all: every sub-verb except `verify`
 goes through the console, because a contributor's machine is never given
 bucket credentials. `carlos ledger verify` walks a published chain over plain
-HTTPS and re-hashes every entry. It needs no credentials at all, which is the whole point:
-anybody can check a ledger you publish, including you, from a machine that
-has never been logged in.
+HTTPS and re-hashes every entry. It needs no credentials at all: anybody can
+check a ledger you publish, including you, from a machine that has never been
+logged in.
 
 ### carlos vet
 
@@ -376,9 +378,9 @@ carlos bootstrap
 ```
 
 `-root <dir>` writes the files into a staging directory instead, creating no
-users and running no systemctl, which is how you read what it would do before
-it does it. `-offcloud` is for a box outside EC2, where credentials come from
-a staged 0600 file instead of an instance profile.
+users and running no systemctl, so you can read what it would do before it
+does it. `-offcloud` is for a box outside EC2, where credentials come from a
+staged 0600 file instead of an instance profile.
 
 ### carlos accounts
 
@@ -392,7 +394,7 @@ carlos accounts create -name acme -owner someone@example.com
 
 `-owner` is the path for a box or a CI job, where there is no browser to log
 in with. It needs no identity of its own and takes precedence over any
-logged-in one, which is why it exists.
+logged-in one.
 
 `carlos accounts migrate` copies an app's objects to an account-qualified
 prefix and re-stamps its routes. Run it with `-dry-run` first; it prints the

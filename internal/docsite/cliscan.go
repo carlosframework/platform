@@ -33,6 +33,15 @@ func TopLevelCommands(mainFile string) ([]string, error) {
 		if !ok {
 			return true
 		}
+		// Only the dispatch switch — the one on `cmd`. main.go has a
+		// single string switch today, but a second one added later
+		// would feed non-commands into the gate, and the obvious way
+		// to make that gate pass again is to document things that are
+		// not commands.
+		tag, ok := sw.Tag.(*ast.Ident)
+		if !ok || tag.Name != "cmd" {
+			return true
+		}
 		for _, stmt := range sw.Body.List {
 			clause, ok := stmt.(*ast.CaseClause)
 			if !ok {
