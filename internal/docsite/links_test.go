@@ -1,7 +1,9 @@
 package docsite
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -88,6 +90,28 @@ func TestAnchorsAreUnique(t *testing.T) {
 					p.Slug, prev, h.Text, h.Anchor)
 			}
 			seen[h.Anchor] = h.Text
+		}
+	}
+}
+
+// TestAnchorMatchesFixture pins the anchor rule itself. The website's
+// slugify reads the same file, so the two implementations assert
+// against a shared fixture rather than against each other.
+func TestAnchorMatchesFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(root, "anchors.json"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	var cases map[string]string
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	if len(cases) < 5 {
+		t.Fatalf("fixture has %d cases — too few to pin anything", len(cases))
+	}
+	for in, want := range cases {
+		if got := Anchor(in); got != want {
+			t.Errorf("Anchor(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
