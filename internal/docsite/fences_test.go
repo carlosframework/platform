@@ -1,7 +1,6 @@
 package docsite
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -17,9 +16,6 @@ var knownFenceLangs = map[string]bool{
 }
 
 func TestFenceLanguagesAreDeclared(t *testing.T) {
-	if _, err := os.Stat(root + "/nav.json"); os.IsNotExist(err) {
-		t.Skip("no corpus yet — Task 8 creates docs/site/nav.json")
-	}
 	site, err := Load(root)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -59,9 +55,6 @@ func TestTestdataFencesDeclareLanguages(t *testing.T) {
 // prose. A renamed verb leaves every fence containing it copy-pasteable
 // and wrong, and nothing else in this package would notice.
 func TestFencedCarlosCommandsAreReal(t *testing.T) {
-	if _, err := os.Stat(root + "/nav.json"); os.IsNotExist(err) {
-		t.Skip("no corpus yet — Task 8 creates docs/site/nav.json")
-	}
 	site, err := Load(root)
 	if err != nil {
 		t.Fatalf("load: %v", err)

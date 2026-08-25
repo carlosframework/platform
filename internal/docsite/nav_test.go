@@ -1,9 +1,6 @@
 package docsite
 
-import (
-	"os"
-	"testing"
-)
+import "testing"
 
 // root is the real corpus, relative to this package. Every gate below
 // runs against it.
@@ -15,10 +12,6 @@ const root = "../../docs/site"
 // unreachable page is the worse failure: it looks written, and nobody
 // ever reads it.
 func TestNavAndFilesAgreeBothWays(t *testing.T) {
-	if _, err := os.Stat(root + "/nav.json"); os.IsNotExist(err) {
-		t.Skip("no corpus yet — Task 8 creates docs/site/nav.json")
-	}
-
 	site, err := Load(root)
 	if err != nil {
 		t.Fatalf("load: %v", err)

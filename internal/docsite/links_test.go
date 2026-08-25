@@ -14,9 +14,6 @@ import (
 // exists, the link still looks right in review, and the reader lands at
 // the top of a long page wondering what they missed.
 func TestInternalLinksResolve(t *testing.T) {
-	if _, err := os.Stat(root + "/nav.json"); os.IsNotExist(err) {
-		t.Skip("no corpus yet — Task 8 creates docs/site/nav.json")
-	}
 	site, err := Load(root)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -72,9 +69,6 @@ func TestLinkCheckCatchesADeadFragment(t *testing.T) {
 // the second one. The link then goes to the wrong section rather than
 // nowhere, which is harder to notice.
 func TestAnchorsAreUnique(t *testing.T) {
-	if _, err := os.Stat(root + "/nav.json"); os.IsNotExist(err) {
-		t.Skip("no corpus yet — Task 8 creates docs/site/nav.json")
-	}
 	site, err := Load(root)
 	if err != nil {
 		t.Fatalf("load: %v", err)

@@ -103,6 +103,12 @@ read as a single piece rather than commit by commit.
 
 - **When a storage shape changes, the consumer list is everything that PARSES
   the shape** — not everything that calls the API. (Learned three times.)
+- **A new `carlos` command is not done until `docs/site/cli.md` names it.**
+  `internal/docsite` reads main.go's dispatch switch and fails the build over
+  a command with no docs, over a fenced example running a verb that no longer
+  exists, and over a `/docs` link whose page or `#fragment` does not resolve.
+  The corpus is rendered by `carlosframework/website`, which vendors a copy —
+  so a change here reaches the site only after that repo re-syncs and ships.
 - **Wire-shape changes are additive**: live pointers/manifests exist in
   production buckets; anything written before your change must still parse.
 - **Production channel names are pinned in tests**

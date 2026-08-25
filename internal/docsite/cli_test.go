@@ -1,7 +1,6 @@
 package docsite
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -49,9 +48,6 @@ func contains(xs []string, s string) bool {
 // someone can forget to update, so gating against it would only prove
 // the docs match a second copy of the docs. The switch is the CLI.
 func TestCLICommandsAreDocumented(t *testing.T) {
-	if _, err := os.Stat(root + "/nav.json"); os.IsNotExist(err) {
-		t.Skip("no corpus yet — Task 8 creates docs/site/nav.json")
-	}
 	site, err := Load(root)
 	if err != nil {
 		t.Fatalf("load: %v", err)
