@@ -39,6 +39,8 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -423,6 +425,21 @@ type certMirror struct {
 	// material on every poll.
 	local autocert.Cache
 
+	// issuing reports whether this box holds the issuer gate RIGHT NOW — the
+	// backfill's switch (see backfill). nil = never the issuer, which is the
+	// safe default for a mirror built without an Edge.
+	issuing func() bool
+	// wildcardParents is the wildcard manager's current parent set, the
+	// bound on which wildcard PEMs backfill may publish. nil = no manager =
+	// none.
+	wildcardParents func() []string
+	// settled memoes the stamp each on-disk entry was last found settled at
+	// (backfill); backfillFailures counts failed passes for the log
+	// cadence; backfillOnce guards the one-time "cannot walk" line.
+	settled          map[string]fileStamp
+	backfillFailures int
+	backfillOnce     sync.Once
+
 	// wake is called after a poll that changed wildcard material — the
 	// wildcard manager's refresh (R4), so a takeover propagates on the poll
 	// instead of on the manager's own 12h tick. nil when wildcards are off.
@@ -505,7 +522,29 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 	// exists for a name that passed it — now that the policy admits the
 	// deployment's remote-homed routes too (#277).
 	m.allowed = e.deploymentHost
+	// Strict: an ungated box (no agent, e.issuer nil) is "held" for serving
+	// but is nobody's issuer, and must not publish its disk.
+	m.issuing = func() bool {
+		if e.issuer == nil {
+			return false
+		}
+		_, held := e.issuer()
+		return held
+	}
 	return m
+}
+
+// attachWildcardToMirror is the mirror↔wildcard-manager wiring, in one place
+// so a test can see it: a wildcard the ISSUER minted reaches this box's
+// handshakes on the next poll rather than on the manager's 12h tick (wake),
+// and the manager's current parent set bounds which wildcard PEMs the
+// issuer's backfill may publish. Either side nil is a no-op.
+func attachWildcardToMirror(m *certMirror, w *wildcardManager) {
+	if m == nil || w == nil {
+		return
+	}
+	m.wake = w.refresh
+	m.wildcardParents = w.currentParents
 }
 
 func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
@@ -742,7 +781,228 @@ func (m *certMirror) run(stop <-chan struct{}) {
 			log.Printf("edge: cert mirror refresh recovered after %d failure(s)", errs)
 			errs = 0
 		}
+		ctx, cancel = context.WithTimeout(context.Background(), certMirrorTimeout)
+		m.backfill(ctx)
+		cancel()
 	}
+}
+
+// backfill publishes what this box's cache holds and the bucket does not —
+// the issuer's half of "every edge serves every cert" for material minted
+// BEFORE publishing existed (#291).
+//
+// publishingCache publishes on Put, which is to say on issuance and renewal.
+// A deployment that arms a second edge after a year of single-box service
+// therefore starts with a bucket holding nothing but what was minted since
+// the gate went in: the flagship roll found 4 objects against 50 live
+// certs, and every handshake on a new region edge failed until renewal —
+// 30 to 60 days out. Renewal is the wrong repair for that; this is a
+// one-pass copy, run after every successful poll, that converges in one
+// tick. Steady state on the issuer is one directory listing per poll plus
+// a stat per entry: an entry whose size and mtime have not moved since it
+// was last settled — in sync with the bucket, or found not to be this
+// deployment's — is not re-read (m.settled).
+//
+// Rules, each doing work:
+//
+//   - Only while holding the issuer gate — the STRICT gate (m.issuing), not
+//     the serving-side "held or ungated" read: a hand-run `carlos edge`
+//     with a bucket but no agent is ungated for serving and must NOT dump
+//     its disk into the deployment's prefix. The gate is re-read per entry:
+//     a pass over fifty certs can outlive a holding, and the writer map
+//     gives control/certs/** to the housekeeper alone. Losing it ends the
+//     pass but still reports what the pass did.
+//   - Only a DirCache is walked. The mirror holds the cache as an
+//     autocert.Cache, and that interface cannot enumerate; the on-disk
+//     layout is the only backend that exists (certcache.go) and the one
+//     whose entries ARE plain files named by cache key.
+//   - Only names this deployment owns publish. The disk of a long-lived box
+//     holds a cert for every route ever detached or renamed (autocert never
+//     deletes), and DirCache.Put leaves "<name><random>" temp files behind
+//     a kill mid-write — neither is the deployment's to replicate onto every
+//     edge. A per-host entry (<host>, <host>+rsa) must pass m.allowed, the
+//     same registry-backed exact check both read-throughs use; a wildcard
+//     PEM must be for a parent in the wildcard manager's current set and
+//     its leaf must cover it. Account keys are their own shape.
+//   - Challenge tokens never publish: they are seconds long, and a copy of
+//     a spent one is litter every edge would go on serving.
+//   - Account keys publish only when the bucket has none. The deployment's
+//     ACME identity is whichever key was published first (the mirror seeds
+//     it onto every box, and a takeover issuer orders under it); a box's
+//     own older key must never displace it, or the deployment would swap
+//     accounts on every failover.
+//   - A cert-shaped entry publishes when the bucket lacks it, or holds an
+//     older leaf (NotAfter earlier than this box's) — the renewed-before-
+//     the-gate case. Anything that does not parse, or has already expired,
+//     stays on disk: a stale rehearsal name is nothing to distribute, and
+//     the expiry check is what keeps this from re-publishing it forever.
+//   - Failures are per-entry, retried next poll, and logged on the file's
+//     first-and-every-tenth cadence: a write-denied bucket must not say so
+//     every 30 seconds forever.
+func (m *certMirror) backfill(ctx context.Context) {
+	if m.issuing == nil || !m.issuing() || m.s == nil {
+		return
+	}
+	dir, ok := m.local.(autocert.DirCache)
+	if !ok {
+		m.backfillOnce.Do(func() {
+			log.Printf("certsync: backfill off — the local cert cache is not an on-disk cache and cannot be walked; only certs minted from now on reach %s*", certPrefix)
+		})
+		return
+	}
+	entries, err := os.ReadDir(string(dir))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			m.logBackfillFailure(0, err)
+		}
+		return
+	}
+	snap := m.snapshot()
+	now := time.Now()
+	var published, failed int
+	var lastErr error
+	for _, ent := range entries {
+		name := ent.Name()
+		if !ent.Type().IsRegular() || !publishableCertName(name) {
+			continue
+		}
+		if strings.HasSuffix(name, httpTokenSuffix) || strings.HasSuffix(name, alpnTokenSuffix) {
+			continue
+		}
+		remote, inBucket := snap.entries[name]
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		stamp := fileStamp{size: info.Size(), mtime: info.ModTime().UnixNano(), inBucket: inBucket}
+		// Settled at this stamp on an earlier pass — in sync with the
+		// bucket, or not this deployment's to publish — and nothing has
+		// moved since (the bucket's side is part of the stamp: an entry
+		// that was in sync but has since left the bucket re-reads). This
+		// is what keeps steady state at a listing plus a stat per entry.
+		if m.settledAt(name) == stamp {
+			continue
+		}
+		if !m.issuing() {
+			break
+		}
+		body, err := os.ReadFile(filepath.Join(string(dir), name))
+		if err != nil {
+			failed++
+			lastErr = err
+			continue
+		}
+		if inBucket && bytes.Equal(remote, body) {
+			// Also the backstop for names the snapshot never parses: the
+			// freshness compare below cannot see those, and without this
+			// they would republish every poll.
+			m.markSettled(name, stamp)
+			continue
+		}
+		if accountKeyName(name) {
+			if inBucket {
+				m.markSettled(name, stamp)
+				continue
+			}
+		} else {
+			cert, err := parseCertEntry(body)
+			if err != nil || !now.Before(cert.Leaf.NotAfter) || !m.ownsCertName(name, cert) {
+				// Expiry is a function of time, but a settled entry can only
+				// move from live to expired, never back; and ownership can
+				// return (a route re-attached), which is a registry change —
+				// so an entry settled as not-owned is re-examined only when
+				// its stamp moves. A re-attached route mints afresh anyway.
+				m.markSettled(name, stamp)
+				continue
+			}
+			if inBucket {
+				if have := snap.certs[name]; have != nil && !have.Leaf.NotAfter.Before(cert.Leaf.NotAfter) {
+					m.markSettled(name, stamp)
+					continue
+				}
+			}
+		}
+		if err := putCert(ctx, m.s, name, body); err != nil {
+			failed++
+			lastErr = err
+			continue
+		}
+		// Not settled: the bucket side of the stamp changes on the next
+		// poll, and the bytes.Equal path settles it then.
+		published++
+	}
+	if published > 0 {
+		log.Printf("certsync: backfilled %d cache entr%s from this box into %s* — every edge serves them on its next poll", published, plural(published, "y", "ies"), certPrefix)
+	}
+	if failed > 0 {
+		m.logBackfillFailure(failed, lastErr)
+	}
+}
+
+// ownsCertName reports whether a cert-shaped cache entry is one this
+// deployment should replicate: a per-host entry for a name the registry
+// still serves (m.allowed — nil admits nothing, the safe default for a
+// mirror built without an Edge), or a wildcard PEM for a parent in the
+// wildcard manager's CURRENT parent set (m.wildcardParents — nil, no
+// manager, admits none) whose leaf covers that parent.
+func (m *certMirror) ownsCertName(name string, cert *tls.Certificate) bool {
+	if parent, ok := strings.CutPrefix(name, "wildcard-"); ok && strings.HasSuffix(parent, ".pem") {
+		parent = strings.TrimSuffix(parent, ".pem")
+		if parent == "" || m.wildcardParents == nil || !slices.Contains(m.wildcardParents(), parent) {
+			return false
+		}
+		return slices.Contains(cert.Leaf.DNSNames, "*."+parent)
+	}
+	host := strings.TrimSuffix(name, "+rsa")
+	if m.allowed == nil || !m.allowed(host) {
+		return false
+	}
+	return cert.Leaf.VerifyHostname(host) == nil
+}
+
+// fileStamp is the state a backfill pass last settled an entry at: the
+// file's size+mtime and whether the bucket held the name. Not a hash:
+// DirCache writes are atomic renames, so a changed body is a changed
+// stamp (nanosecond mtime, so a same-size rewrite within one second on a
+// coarse filesystem is the only alias, and autocert never rewrites a name
+// that fast).
+type fileStamp struct {
+	size     int64
+	mtime    int64
+	inBucket bool
+}
+
+func (m *certMirror) settledAt(name string) fileStamp {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settled[name]
+}
+
+func (m *certMirror) markSettled(name string, st fileStamp) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.settled == nil {
+		m.settled = map[string]fileStamp{}
+	}
+	m.settled[name] = st
+}
+
+// logBackfillFailure is logPartialPoll's cadence for the publish side.
+func (m *certMirror) logBackfillFailure(failed int, err error) {
+	m.mu.Lock()
+	m.backfillFailures++
+	n := m.backfillFailures
+	m.mu.Unlock()
+	if n == 1 || n%10 == 0 {
+		log.Printf("certsync: backfill: %d entr%s not published (#%d, last: %v) — retried on the next poll", failed, plural(failed, "y", "ies"), n, err)
+	}
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // syncLocal copies mirrored material into this box's OWN autocert cache. It

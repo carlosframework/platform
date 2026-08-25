@@ -227,6 +227,14 @@ func (w *wildcardManager) refresh() {
 	}
 }
 
+// currentParents is the last computed parent set — the mirror's bound on
+// which wildcard PEMs the issuer's backfill may publish (certsync.go).
+func (w *wildcardManager) currentParents() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.parents...)
+}
+
 // certFor returns the wildcard cert for serverName, or nil when the name
 // isn't exactly one label under a current parent (a wildcard doesn't cover
 // the apex or deeper levels) or no usable cert is loaded — nil sends the
