@@ -2384,6 +2384,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			// A wildcard the ISSUER minted reaches this box's handshakes on the
 			// next poll rather than on this manager's 12h tick.
 			mirror.wake = w.refresh
+			mirror.wildcardParents = w.currentParents
 		}
 		w.refresh()
 		go w.run()

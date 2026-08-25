@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,8 @@ func issuerMirror(t *testing.T, s release.Store, local autocert.Cache, held bool
 	m.allowed = func(host string) bool {
 		return strings.HasSuffix(host, ".example.com") && !strings.HasPrefix(host, "gone.")
 	}
+	// The wildcard manager's parent set: acct only.
+	m.wildcardParents = func() []string { return []string{"acct.example.com"} }
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +75,7 @@ func TestBackfillPublishesPreExistingCertsOnce(t *testing.T) {
 	putLocal(t, local, "gone.example.com", hostCertPEM(t, "gone.example.com", later))
 	putLocal(t, local, "a.example.com1762384410", live)
 	putLocal(t, local, "wildcard-other.example.com.pem", hostCertPEM(t, "*.acct.example.com", later))
+	putLocal(t, local, "wildcard-left.example.com.pem", hostCertPEM(t, "*.left.example.com", later)) // parent no longer current
 	putLocal(t, local, "acme_account+key", []byte("LOCAL-ACCOUNT"))
 	putLocal(t, local, wildcardAccountKeyName, []byte("LOCAL-WILDCARD-ACCOUNT"))
 
@@ -87,7 +91,7 @@ func TestBackfillPublishesPreExistingCertsOnce(t *testing.T) {
 		t.Errorf("a.example.com body differs from the local cache")
 	}
 	for _, name := range []string{"expired.example.com", "garbage.example.com", "a.example.com+http-01", "a.example.com+token",
-		"gone.example.com", "a.example.com1762384410", "wildcard-other.example.com.pem"} {
+		"gone.example.com", "a.example.com1762384410", "wildcard-other.example.com.pem", "wildcard-left.example.com.pem"} {
 		if _, ok := bucketHas(t, s, name); ok {
 			t.Errorf("%s must not be published", name)
 		}
@@ -164,6 +168,9 @@ func TestBackfillStopsWhenTheGateIsLostMidPass(t *testing.T) {
 	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
 		putLocal(t, local, h, hostCertPEM(t, h, later))
 	}
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	m := issuerMirror(t, s, local, true)
 	calls := 0
 	m.issuing = func() bool { calls++; return calls <= 2 } // the top check, then one entry
@@ -171,6 +178,9 @@ func TestBackfillStopsWhenTheGateIsLostMidPass(t *testing.T) {
 	keys, _ := s.List(context.Background(), certPrefix)
 	if len(keys) != 1 {
 		t.Fatalf("published %v after the gate was lost; want exactly one", keys)
+	}
+	if !strings.Contains(buf.String(), "backfilled 1 cache entry") {
+		t.Fatalf("a pass cut short by the gate did not report what it published:\n%s", buf.String())
 	}
 }
 
@@ -253,18 +263,37 @@ func TestBackfillSteadyStateDoesNotReread(t *testing.T) {
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(string(local), 0o100); err != nil { // list only, no reads
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(string(local), 0o700) })
+	// Residue the pass settles as not-owned must not be re-read either.
+	putLocal(t, local, "gone.example.com", hostCertPEM(t, "gone.example.com", time.Now().Add(time.Hour)))
+	m.backfill(context.Background())
 	if os.Getuid() == 0 {
 		t.Skip("root ignores mode bits")
 	}
+	// Listing and stat still work; any read now fails loudly.
+	for _, name := range []string{"a.example.com", "gone.example.com"} {
+		if err := os.Chmod(filepath.Join(string(local), name), 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf strings.Builder
+	log.SetOutput(&buf)
 	c := &putCountingStore{Store: s}
 	m.s = c
 	m.backfill(context.Background())
 	if c.puts != 0 {
 		t.Fatalf("steady state published %d", c.puts)
+	}
+	if strings.Contains(buf.String(), "not published") {
+		t.Fatalf("steady state re-read the disk:\n%s", buf.String())
+	}
+	// And a moved stamp IS re-read: touch one and the read fails visibly.
+	now := time.Now().Add(time.Second)
+	if err := os.Chtimes(filepath.Join(string(local), "a.example.com"), now, now); err != nil {
+		t.Fatal(err)
+	}
+	m.backfill(context.Background())
+	if !strings.Contains(buf.String(), "not published") {
+		t.Fatal("a changed stamp was not re-read")
 	}
 }
 
