@@ -938,9 +938,15 @@ type apiCreateAppResult struct {
 // creating an unplaced app.
 //
 // controlPlane and buildProbe are the claim-time flags Task 3 adds
-// (-control-plane, -build-probe): set in the SAME call that claims the
-// name, so there is no window in which the freshly-claimed row is an
-// ordinary app before it is flagged. controlPlane costs an owner-only 403
+// (-control-plane, -build-probe): carried in the SAME request that claims
+// the name, so no SECOND round trip is needed to flag the row. That is not
+// the same as atomicity — server-side (handleAPICreateApp,
+// internal/console/apicli.go) it is still two writes inside one handler,
+// the claim then the stamps, and that handler's own comment is the honest
+// account of the window that leaves. The client's job is only to make sure
+// the flags travel with the claim rather than after it.
+//
+// controlPlane costs an owner-only 403
 // (server-side; there is no client-side role check possible here) and
 // buildProbe is grammar-checked client-side before this is ever called
 // (validBuildProbe, apps.go), same "a shape the server is certain to

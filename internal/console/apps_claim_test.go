@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -231,6 +232,31 @@ func TestBuildProbeMustBeAnAbsolutePath(t *testing.T) {
 		}
 		if has, err := fx.st.HasAppIn(OpsAccountID, name); err != nil || has {
 			t.Fatalf("HasAppIn(%s) after a refused build_probe = %v %v, want false", name, has, err)
+		}
+	}
+}
+
+// TestOwnerExemptionRefusesAnUnknownPrefix pins the DEFAULT DIRECTION of the
+// #79 owner exemption rather than either of the two prefixes it covers today.
+// The decision is an allowlist — it names the account's own prefix — so a
+// hypothetical THIRD prefix appended to claimApp's list (a future migration
+// namespace, a shared-tenant prefix, anything) is refused for an owner until
+// someone deliberately adds it here. Written as the exclusion this replaced
+// (`prefix != LegacyAppPrefix(name)`), that same third prefix would have been
+// exempted silently, fail-open in a guard whose whole job is refusing.
+func TestOwnerExemptionRefusesAnUnknownPrefix(t *testing.T) {
+	own := release.AppPrefix("bab", "console")
+	if !ownerExempt(own, own) {
+		t.Fatalf("ownerExempt(own, own) = false, want true: the account's own prefix IS the exemption")
+	}
+	for _, other := range []string{
+		release.LegacyAppPrefix("console"),  // today's second prefix
+		"apps/migrating/bab/console/",       // a hypothetical third
+		release.AppPrefix("bdk", "console"), // another account's
+		strings.TrimSuffix(own, "/"),        // a near-miss spelling
+	} {
+		if ownerExempt(other, own) {
+			t.Fatalf("ownerExempt(%q, %q) = true, want false: only the account's own prefix is exempt", other, own)
 		}
 	}
 }

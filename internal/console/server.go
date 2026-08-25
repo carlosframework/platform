@@ -2608,6 +2608,13 @@ func validBuildProbe(p string) bool {
 	return true
 }
 
+// ownerExempt reports whether the #79 owner exemption covers prefix, given
+// the account's own app prefix. It is an allowlist of exactly one prefix: a
+// prefix it has never been told about is NOT exempt, so a third prefix added
+// to claimApp's list is refused for an owner until someone deliberately names
+// it here. See the call site for why that default matters.
+func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
+
 // claimApp claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
@@ -2687,7 +2694,8 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// of the `accounts migrate -from legacy` that is still owed to those
 	// objects. For a non-ops account the legacy prefix belongs to somebody
 	// else's app and must NOT block the name.
-	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
+	ownPrefix := release.AppPrefix(acct.Sqid, name)
+	prefixes := []string{ownPrefix}
 	if acct.ID == OpsAccountID {
 		prefixes = append(prefixes, release.LegacyAppPrefix(name))
 	}
@@ -2704,11 +2712,20 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if len(keys) == 0 {
 			continue
 		}
-		// The owner exemption covers the account's OWN prefix only. The
-		// legacy unqualified one (ops only) still refuses whoever is asking:
-		// those objects are owed an `accounts migrate -from legacy`, and a
-		// name handed out over them puts an app in that migration's way.
-		if ownerClaim && prefix != release.LegacyAppPrefix(name) {
+		// The owner exemption is an ALLOWLIST: it NAMES the one prefix it
+		// covers — the account's own, apps/<sqid>/<app>/ — rather than
+		// excluding the one it doesn't. The two forms are identical over
+		// today's two prefixes; they differ in what happens to a THIRD one
+		// added later. Written as an exclusion, any prefix appended to the
+		// slice above would be exempted for an owner by default, fail-open
+		// in a guard whose whole job is refusing. Written this way a new
+		// prefix is refused until someone deliberately adds it here.
+		//
+		// The legacy unqualified prefix (ops only) is therefore outside the
+		// exemption and still refuses whoever is asking: those objects are
+		// owed an `accounts migrate -from legacy`, and a name handed out
+		// over them puts an app in that migration's way.
+		if ownerClaim && ownerExempt(prefix, ownPrefix) {
 			continue
 		}
 		return claimTaken, ""

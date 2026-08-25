@@ -979,6 +979,24 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	// Rollback moves the same pointer promote moves, so it wears the same
 	// service refusal — a credential barred from promoting the control plane
 	// must not reach the identical effect through the other verb.
+	//
+	// It sits LATER in the handler than handleAPIPromote's does, and that
+	// asymmetry is deliberate rather than drift. Promote's runs as soon as
+	// the pipeline is in hand; this one runs after the pointer read and the
+	// empty-history 409 as well, because rollback has no request-supplied
+	// version — `target` only exists once the pointer has been read, and the
+	// rules switch below has to pin it.
+	//
+	// Safe, on three counts. Nothing above this line WRITES: GetPipeline and
+	// Channel are reads, so a refusal here still leaves the request with no
+	// effect, which is the only property the gate owes. Nothing above it
+	// leaks across a boundary either: the byte-identical membership 404 lives
+	// far above in apiAccountApp, so a non-member never reaches any of this.
+	// And the two facts the extra reads can disclose to a barred service —
+	// that the channel resolves, and that it has history — are ones the same
+	// credential can already read straight out of handleAPIChannels, which
+	// carries no control-plane refusal at all because listing pointers is not
+	// release authority.
 	if s.refuseServiceControlPlane(w, p, acct.ID, app, "roll it back") {
 		return
 	}
