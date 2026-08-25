@@ -57,6 +57,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -272,8 +273,21 @@ func serve() {
 	// NewServer, so constructing a Server stays goroutine-free.
 	go srv.StartEconomicsPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("console: %s listening on %s", origin, addr)
-	log.Fatal(http.ListenAndServe(addr, srv))
+	// AFTER the listener is open and the store has migrated (openConsoleDB
+	// and NewServer both ran above), so readiness means what it says. With
+	// console.service declared Type=notify, a build that dies before this
+	// line fails its restart — and the adopt pass rolls the symlink back and
+	// starts the previous version, instead of stamping a build that never
+	// served (internal/release/adopt.go).
+	if err := NotifyReady(); err != nil {
+		log.Printf("console: notifying systemd of readiness: %v", err)
+	}
+	log.Fatal(http.Serve(ln, srv))
 }
 
 func openConsoleDB() *console.Store {
