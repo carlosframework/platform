@@ -95,7 +95,10 @@ func fencedCarlosVerbs(body string) []string {
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
 		line = strings.TrimPrefix(line, "$ ")
-		if i := strings.Index(line, "#"); i >= 0 {
+		// Treat # as starting a comment only when it is at index 0 or
+		// preceded by a space or tab. A # with a non-space before it
+		// (like a URL fragment) is not a comment.
+		if i := strings.Index(line, "#"); i >= 0 && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 			line = strings.TrimSpace(line[:i])
 		}
 		fields := strings.Fields(line)
@@ -111,10 +114,13 @@ func fencedCarlosVerbs(body string) []string {
 			}
 			next := fields[i+1]
 			if strings.HasPrefix(next, "-") {
-				break
+				continue
+			}
+			if next == "\\" {
+				continue
 			}
 			out = append(out, next)
-			break
+			continue
 		}
 	}
 	return out
@@ -141,5 +147,49 @@ func TestFencedCarlosVerbsIgnoresNoise(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got %v, want %v", got, want)
 		}
+	}
+}
+
+// TestFencedCarlosVerbsCompoundLines verifies the extractor finds
+// multiple carlos invocations on a single line (Finding 1 fix).
+func TestFencedCarlosVerbsCompoundLines(t *testing.T) {
+	body := "carlos ship -app hello ./dist && carlos promote -app hello abc123 edge"
+	got := fencedCarlosVerbs(body)
+	want := []string{"ship", "promote"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+// TestFencedCarlosVerbsURLFragment verifies the extractor does not
+// mistake URL fragments for comments (Finding 2 fix).
+func TestFencedCarlosVerbsURLFragment(t *testing.T) {
+	body := "curl -s https://carlosframework.com/docs/#cli && carlos ship -app website ./dist"
+	got := fencedCarlosVerbs(body)
+	want := []string{"ship"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+// TestFencedCarlosVerbsBackslashContinuation verifies the extractor
+// does not extract backslash as a verb in line-continued invocations
+// (Finding 3 fix).
+func TestFencedCarlosVerbsBackslashContinuation(t *testing.T) {
+	body := "carlos \\"
+	got := fencedCarlosVerbs(body)
+	want := []string{}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
