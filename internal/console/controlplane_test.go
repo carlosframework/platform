@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -692,6 +693,11 @@ func TestControlPlaneShipRefusesAMismatchedEmbeddedBuild(t *testing.T) {
 	if msg := str(t, out, "error"); !strings.Contains(msg, "notthesha") || !strings.Contains(msg, "cp00004") {
 		t.Fatalf("refusal %q must name both builds", msg)
 	}
+	// "Refused before any byte is written" is the load-bearing claim of where
+	// this check sits, so every refusal pins it, not just the first.
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "cp00004"); err == nil {
+		t.Fatal("the release landed despite the refusal")
+	}
 }
 
 // TestControlPlaneShipRefusesAMissingBuildStamp is the COMMON half of the
@@ -713,6 +719,9 @@ func TestControlPlaneShipRefusesAMissingBuildStamp(t *testing.T) {
 	}
 	if !strings.Contains(msg, "cp00006") {
 		t.Fatalf("refusal %q does not say what to stamp the build as", msg)
+	}
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "cp00006"); err == nil {
+		t.Fatal("the release landed despite the refusal")
 	}
 }
 
@@ -770,5 +779,88 @@ func TestOrdinaryAppShipIsNotArchChecked(t *testing.T) {
 		[]shipPart{metaPart(t, "t0000001", "binary"), {name: "linux-arm64", body: []byte("not an ELF at all")}})
 	if status != http.StatusCreated {
 		t.Fatalf("ordinary app shipping a non-ELF = %d %v, want 201 (unaffected)", status, out)
+	}
+}
+
+// TestEmbeddedBuildReadsOnlyTheBuildSymbol is the parser's own table. It
+// exists because the field it reads is a STRING the linker recorded, not a
+// structured value: everything about "which build is this" rests on cutting
+// that string in exactly the right place.
+//
+// The decoy row is the regression guard. An earlier version searched each
+// raw field for "internal/version.Build=" and returned whatever followed, so
+// a binary with NO build stamp could report another flag's value as its
+// build — a false MATCH, which is the one failure direction these checks
+// must never have.
+func TestEmbeddedBuildReadsOnlyTheBuildSymbol(t *testing.T) {
+	const sym = "github.com/carlosframework/platform/internal/version.Build"
+	cases := []struct {
+		name    string
+		ldflags string
+		want    string
+	}{
+		{"the release recipe", "-s -w -X " + sym + "=abc1234", "abc1234"},
+		{"one-argument spelling", "-X=" + sym + "=abc1234", "abc1234"},
+		{"no -X at all (the forgotten ldflag)", "-s -w", ""},
+		{"a vendored or renamed prefix still counts", "-X example.com/fork/internal/version.Build=abc1234", "abc1234"},
+		{"a decoy inside another flag's value", "-s -w -X main.Notes=internal/version.Build=decoy", ""},
+		{"a neighbouring symbol", "-X " + sym + "Date=2026-08-25", ""},
+		{"a foreign symbol that merely ends in Build", "-X example.com/app/internal/versionx.Build=nope", ""},
+		{"stamp among other stamps", "-X main.who=paul -X " + sym + "=abc1234 -X main.when=now", "abc1234"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bi := &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "-compiler", Value: "gc"},
+				{Key: "-ldflags", Value: c.ldflags},
+			}}
+			if got := embeddedBuild(bi); got != c.want {
+				t.Fatalf("embeddedBuild(%q) = %q, want %q", c.ldflags, got, c.want)
+			}
+		})
+	}
+	// No -ldflags setting at all — a `go build` with no flags, which is the
+	// shape of every unstamped local build.
+	if got := embeddedBuild(&debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-compiler", Value: "gc"}}}); got != "" {
+		t.Fatalf("embeddedBuild with no -ldflags setting = %q, want \"\"", got)
+	}
+}
+
+// TestControlPlaneShipRefusalNamesTheMintTrap: a version MINTED at the door
+// cannot be in a binary the operator linked before the request, so every
+// minted ship of a flagged app is refused — and the refusal has to say why,
+// or it sends them in a circle: rebuild with the stamp it names, and the next
+// mint moves the target again.
+func TestControlPlaneShipRefusalNamesTheMintTrap(t *testing.T) {
+	fx, token := controlPlaneFixture(t, "code-cp-mint")
+	liftShipBudget(fx)
+	ctx := context.Background()
+	if err := release.SetTarget(ctx, fx.rel, release.OpsAccount, "console", "0.5.0", "t", time.Now().UTC()); err != nil {
+		t.Fatalf("set target: %v", err)
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "", "binary"), {name: "linux-arm64", body: buildTestELF(t, "linux", "arm64", "cp00009")}})
+	if status != http.StatusBadRequest {
+		t.Fatalf("minted ship of a control-plane app = %d %v, want 400", status, out)
+	}
+	msg := str(t, out, "error")
+	if !strings.Contains(msg, "-version") || !strings.Contains(msg, "minted") {
+		t.Fatalf("refusal %q must say the version was minted here and that -version is the way out", msg)
+	}
+	if _, err := release.GetManifest(ctx, fx.rel, release.OpsAccount, "console", "0.5.0-1"); err == nil {
+		t.Fatal("the minted release landed despite the refusal")
+	}
+	// An ORDINARY app minting is untouched — the trap is the flag's, not the
+	// mint's, and nothing about minting became worse for a tenant.
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.SetTarget(ctx, fx.rel, release.OpsAccount, "titogo", "0.5.0", "t", time.Now().UTC()); err != nil {
+		t.Fatalf("set target: %v", err)
+	}
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "", "binary"), {name: "linux-arm64", body: []byte("not an ELF at all")}})
+	if status != http.StatusCreated {
+		t.Fatalf("minted ship of an ordinary app = %d %v, want 201", status, out)
 	}
 }

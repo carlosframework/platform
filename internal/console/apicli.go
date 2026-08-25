@@ -1415,6 +1415,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ver := strings.TrimSpace(meta.Version)
+	// Whether THIS console chose the version, rather than the caller. It
+	// changes what a control-plane refusal can honestly advise below: a
+	// version minted here cannot possibly be the one stamped into a binary
+	// the operator built before the request.
+	minted := ver == ""
 	if ver == "" {
 		// Mint from the app's version target (release versioning spec): no
 		// target, no mint — and the refusal names the fix. This runs inside
@@ -1565,6 +1570,18 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// so a row unreadable HERE but readable THERE is a column-level fault on
 	// a console that started successfully — reachable in a test by dropping
 	// one column, not by an ordinary outage.
+	//
+	// One asymmetry to know about, and accepted rather than overlooked: a
+	// MISSING row falls open where an UNREADABLE row fails closed. AppFlags
+	// maps sql.ErrNoRows to (false, "", nil) — "not the control plane, no
+	// probe", which is the right reading of an app that no longer exists —
+	// so an app purged between the gate and this line would ship unchecked.
+	// It is acceptable for the same reason that mapping exists: apiAccountApp
+	// has already answered its byte-identical 404 for an app that is gone, so
+	// reaching here with no row means losing a race with a purge of the very
+	// app being shipped to, and the release lands in a prefix nothing points
+	// at. Fixing it belongs in AppFlags with its own callers considered, not
+	// here.
 	cp, probe, err := s.store.AppFlags(acct.ID, app)
 	if err != nil {
 		log.Printf("console: api ship %s/%s: read app flags: %v", acct.Sqid, app, err)
@@ -1586,7 +1603,19 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// than discover the gap later.
 	if cp && meta.Kind != "static" {
 		if err := checkControlPlaneArtifacts(files, ver); err != nil {
-			jsonError(w, http.StatusBadRequest, err.Error())
+			msg := err.Error()
+			// A MINTED version is a dead end for these checks, and the
+			// refusal has to say so or it sends the operator in a circle:
+			// the version was chosen here, after their binary was linked, so
+			// no stamp could have matched it — and rebuilding with the stamp
+			// the message names only loses to the NEXT mint. `carlos deploy`
+			// never lands here (it defaults -version to the git short head),
+			// but a flagged app with a version target shipped through
+			// `carlos ship` does.
+			if minted {
+				msg += " — and this version was minted at the door, so no build could have carried it: pass -version explicitly for a control-plane app"
+			}
+			jsonError(w, http.StatusBadRequest, msg)
 			return
 		}
 	}

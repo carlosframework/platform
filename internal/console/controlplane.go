@@ -312,11 +312,12 @@ var targetMachine = map[string]elf.Machine{
 	"linux-amd64": elf.EM_X86_64,
 }
 
-// buildLDFlag is the assignment the release recipe links in. Matched as a
-// SUFFIX of the symbol path rather than the whole of it, so a vendored or
-// renamed module prefix does not silently turn every artifact into "carries
-// no version.Build".
-const buildLDFlag = "internal/version.Build="
+// buildSymbol is the symbol the release recipe stamps. Matched as a SUFFIX of
+// the symbol path rather than the whole of it, so a vendored or renamed module
+// prefix does not silently turn every artifact into "carries no
+// version.Build" — but as a suffix of the PATH only, never of the whole
+// argument (see embeddedBuild).
+const buildSymbol = "internal/version.Build"
 
 // checkControlPlaneArtifacts refuses two ways a control-plane ship can be
 // wrong in a manner nothing downstream would catch.
@@ -351,17 +352,19 @@ func checkControlPlaneArtifacts(files map[string][]byte, version string) error {
 		if !known {
 			continue
 		}
+		// No Close: elf.NewFile over a bytes.Reader has nothing to close —
+		// the file half of debug/elf is elf.Open's, and calling Close here
+		// would only ever return nil.
 		f, err := elf.NewFile(bytes.NewReader(b))
 		if err != nil {
 			return fmt.Errorf("artifact %s is not a readable ELF binary: %v", name, err)
 		}
-		machine := f.Machine
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("artifact %s could not be read: %v", name, err)
-		}
-		if machine != want {
-			return fmt.Errorf("artifact %s is a %s binary, not %s — rebuild it with GOOS/GOARCH matching the target it is shipped under",
-				name, machineName(machine), name)
+		// Machine against machine, not machine against target name: the
+		// operator's fix is a GOARCH, so the sentence has to compare the two
+		// things a GOARCH can be.
+		if f.Machine != want {
+			return fmt.Errorf("artifact %s is %s machine code, but target %s wants %s — rebuild it with GOOS/GOARCH matching the target it is shipped under",
+				name, machineName(f.Machine), name, machineName(want))
 		}
 		bi, err := buildinfo.Read(bytes.NewReader(b))
 		if err != nil {
@@ -388,17 +391,31 @@ func checkControlPlaneArtifacts(files map[string][]byte, version string) error {
 // -ldflags, returning "" when the flag is absent — which is exactly the build
 // that reports "dev" on the wire.
 //
-// Scanned FIELD BY FIELD rather than with one Index over the whole string, so
+// Scanned FIELD BY FIELD rather than with one search over the whole string, so
 // that both spellings the linker accepts are read the same way: `-X` and its
 // assignment as separate arguments, and `-X=path=value` as one.
+//
+// The match is ANCHORED: each field is cut at its FIRST `=`, and the suffix
+// test applies to the symbol path on the left. Searching the raw field
+// instead — which an earlier version did — would let the needle be found
+// inside another flag's VALUE (`-X main.Notes=internal/version.Build=decoy`),
+// so a binary carrying no build stamp at all could report someone else's
+// string as its build.
 func embeddedBuild(bi *debug.BuildInfo) string {
 	for _, s := range bi.Settings {
 		if s.Key != "-ldflags" {
 			continue
 		}
 		for _, f := range strings.Fields(s.Value) {
-			if i := strings.Index(f, buildLDFlag); i >= 0 {
-				return f[i+len(buildLDFlag):]
+			// The one-argument spelling; the two-argument one arrives here
+			// as the assignment on its own, with the bare `-X` skipped by
+			// the Cut below.
+			path, val, ok := strings.Cut(strings.TrimPrefix(f, "-X="), "=")
+			if !ok {
+				continue
+			}
+			if path == buildSymbol || strings.HasSuffix(path, "/"+buildSymbol) {
+				return val
 			}
 		}
 	}
