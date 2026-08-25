@@ -12,6 +12,6 @@ either running a deployment or shipping onto one. They do not teach Go, and
 they are not a tutorial.
 
 If you are a Carloku customer, the docs you want are at
-[carloku.com/docs](https://carloku.com/docs). Carloku is CARLOS run for you,
-and its pages cover the parts you actually touch without repeating the
-box-side machinery below.
+[carloku.com](https://carloku.com). Carloku is CARLOS run for you, and it
+covers the parts you actually touch without the box-side machinery these
+pages spend most of their time on.
