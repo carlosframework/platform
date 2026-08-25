@@ -275,7 +275,7 @@ func serve() {
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("console: listen %s: %v", addr, err)
 	}
 	log.Printf("console: %s listening on %s", origin, addr)
 	// AFTER the listener is open and the store has migrated (openConsoleDB
