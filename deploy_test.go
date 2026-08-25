@@ -1699,3 +1699,57 @@ func TestDeployRefusesAMalformedProbeAndFallsBackToTheHeader(t *testing.T) {
 		t.Fatalf("deploy must still complete on the header watch:\n%s", out)
 	}
 }
+
+// initDirtyGitRepo builds a git repo in a fresh temp dir with one committed
+// file, then modifies that file so the working tree is dirty. Skips the test
+// if git is unavailable in this environment.
+func initDirtyGitRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "test")
+	f := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(f, []byte("committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "file.txt")
+	run("commit", "-m", "initial")
+	if err := os.WriteFile(f, []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestDeployRefusesADerivedVersionFromADirtyTree: the default -version is the
+// git short sha, so a dirty tree ships a stamp naming a commit the binary was
+// not built from — which is precisely how a false "verified" happens, and why
+// roll-console.sh refused it. An EXPLICIT -version is the operator saying they
+// mean it and is not second-guessed.
+func TestDeployRefusesADerivedVersionFromADirtyTree(t *testing.T) {
+	dir := initDirtyGitRepo(t)
+	err := deployPreflight(dir, "" /* no explicit -version */)
+	if err == nil {
+		t.Fatal("a dirty tree with a derived version was accepted")
+	}
+	if !strings.Contains(err.Error(), "-version") {
+		t.Fatalf("refusal %q should name the flag that overrides it", err)
+	}
+	if err := deployPreflight(dir, "abc1234"); err != nil {
+		t.Fatalf("an explicit -version from a dirty tree = %v, want accepted", err)
+	}
+}

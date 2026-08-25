@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -49,8 +50,12 @@ func runDeploy(args []string) {
 		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
 		"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>\n" +
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy"
+	explicitVersion := *ver
 	if *ver == "" {
 		*ver = gitShortHead()
+	}
+	if err := deployPreflight(".", explicitVersion); err != nil {
+		log.Fatal(err)
 	}
 	// A bad capability file is still refused before anything ships — but the
 	// app name may be left to resolution now, so with an omitted -app the
@@ -930,6 +935,30 @@ func requireDeployAPISession(consoleFlag string) *apiSession {
 			"or use carlos ship + carlos promote, which both still work in this mode.")
 	}
 	return sess
+}
+
+// deployPreflight refuses the one combination that produces a release whose
+// name is a lie: a version DERIVED from git (the -version default) taken from
+// a tree with uncommitted changes. The sha then names a commit the artifact
+// was not built from, and every later "which build is this" answer —
+// including the honest ones — inherits the lie.
+//
+// An explicit -version is untouched: that is the operator naming the release
+// themselves, and second-guessing it would break every workflow that versions
+// by something other than a sha.
+func deployPreflight(dir, explicitVersion string) error {
+	if explicitVersion != "" {
+		return nil
+	}
+	out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output()
+	if err != nil {
+		return nil // not a git checkout, or no git: nothing to be dirty
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil
+	}
+	return errors.New("this tree has uncommitted changes and -version defaults to the git short sha, " +
+		"which would name a commit this build does not match — commit, or pass -version explicitly")
 }
 
 // gitShortHead resolves -version's default: the working directory's short
