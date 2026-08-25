@@ -5,10 +5,16 @@ GOARCH ?=
 
 .PHONY: test build fmt
 
+# The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
+# target, so what CI checks and what you check are one definition.
+#
+# -count=1 is CLAUDE.md's rule: never satisfy the gate from a cached pass.
+# The 30m timeout is above Go's 10m default because the root package's e2e
+# tests compile the carlos binary many times over.
 test:
 	go vet ./...
-	@fmt_out=$$(gofmt -l .); if [ -n "$$fmt_out" ]; then echo "gofmt needed:"; echo "$$fmt_out"; exit 1; fi
-	go test ./...
+	@fmt_out=$$(gofmt -l .); if [ -n "$$fmt_out" ]; then echo "gofmt needed:"; echo "$$fmt_out"; exit 1; fi; echo "gofmt -l .: clean"
+	go test ./... -count=1 -timeout 30m
 
 build:
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o carlos .

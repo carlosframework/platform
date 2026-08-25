@@ -76,6 +76,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Environment: "demo", Caps: "host-role,port:25",
 		Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
+		Steering:  "latency",
 		CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
@@ -202,6 +203,97 @@ func TestSetUpstreamsErrorsOnUnmatchedHost(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.SetUpstreams("nope.example.com", "", "a:1", ""); err == nil {
 		t.Fatal("SetUpstreams on an unmatched host: want error, got nil")
+	}
+}
+
+// TestSetSteeringRoundTrips: the setter writes exactly the value given and
+// nothing else — a single-column UPDATE, unlike SetUpstreams' three.
+func TestSetSteeringRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("m.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Steering != "latency" {
+		t.Fatalf("Steering = %q, want latency", got.Steering)
+	}
+	// And clearing: "" is a legitimate write, the column's only "off" value.
+	if err := reg.SetSteering("m.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("m.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Steering != "" {
+		t.Fatalf("Steering = %q after clearing, want empty", got.Steering)
+	}
+}
+
+func TestSetSteeringErrorsOnUnmatchedHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetSteering("nope.example.com", "latency"); err == nil {
+		t.Fatal("SetSteering on an unmatched host: want error, got nil")
+	}
+}
+
+// TestFingerprintIgnoresSteering is the re-ruled pin (plan amendment
+// b485ec5, review finding 3): steering is deliberately OUT of Fingerprint,
+// the same idiom as caps/unit (Route.Steering's own doc comment) — it
+// changes what DNS answers, not what the edge serves, and the converger
+// that acts on it is a host housekeeper duty reading the registry directly,
+// never gated on the edge's reload poll. This task's own first pass hashed
+// it here; that was wrong, and this test is what would have caught it.
+func TestFingerprintIgnoresSteering(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("Fingerprint moved on a steering change (%s -> %s) — the edge would reload for a change that does not touch what it serves", before, after)
+	}
+}
+
+// TestSnapshotFingerprintSeesSteeringChange is UNCHANGED by the re-ruling:
+// SnapshotFingerprint hashes routeCols generically (its own doc comment: "a
+// column added to routeCols is covered here automatically"), and the
+// restore surface must reproduce steering even though the reload surface
+// (Fingerprint, above) deliberately ignores it — the two answer different
+// questions, per SnapshotFingerprint's own doc comment.
+func TestSnapshotFingerprintSeesSteeringChange(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSteering("m.example.com", "latency"); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("steering change invisible to SnapshotFingerprint — a cold-standby restore would silently drop it")
 	}
 }
 

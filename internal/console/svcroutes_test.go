@@ -47,10 +47,27 @@ import (
 // which domain, pool, regions and channel an app may ever be brought up on.
 // A credential the app itself holds must not rewrite the bounds it runs
 // inside, which is a fact about the door's subject and not about any role.
+//
+// The email family adds one entry to each list, and both are facts about the
+// door's subject rather than about any role:
+//
+// /email/credentials (create and revoke, one substring) is a MINT door. It
+// is the only door in the whole API that hands a plaintext sending secret
+// back to its caller — store's equivalent seals its secret into config and
+// the console keeps no key to open it. That reply is a standing authority to
+// send as the account's verified domain, it outlives the request, and no
+// on-platform app needs it (enable delivers credentials as env instead). So
+// it belongs beside instance-token and the services family: the caller it
+// exists for is a person.
+//
+// /email/pause is a POLICY door. It is the abuse brake, and the same request
+// raises the tenant's daily cap — the bound the tenant sends inside. A
+// credential must no more raise its own sending cap than rewrite the
+// manifest it runs under.
 var (
-	mintDoors   = []string{"/instance-token", "/api/cli/services/"}
+	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/routes"}
+	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -91,6 +108,28 @@ var closedDoors = []string{
 	"GET /api/cli/services/{account}",
 	"POST /api/cli/services/{account}/{name}/rotate",
 	"POST /api/cli/services/{account}/{name}/revoke",
+	// Minting a STANDALONE SMTP credential is the same cut again, and the
+	// sharpest case of it: this door's 200 body carries the password in
+	// plaintext, because a standalone credential is displayed once and
+	// nothing else ever will (spec §6b). A service credential that could
+	// call it would convert "may deploy this app" into "may send as this
+	// account's domain" — with no delivery step, no config seal, and no
+	// expiry. Revoke is closed with it for the services family's symmetry:
+	// nothing a service could have minted here exists for it to clean up.
+	"POST /api/cli/apps/{account}/{app}/email/credentials",
+	"DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}",
+	// The email abuse brake. It already resolves an ADDRESS against
+	// CARLOS_MAIL_OPERATORS, which no service principal can hold, so any
+	// role named here would be a registration that lies about who gets in.
+	// It also raises the daily cap in the same request, which is an
+	// authority grant rather than a runtime toggle.
+	"POST /api/cli/apps/{account}/{app}/email/pause",
+	// Moving a route between channels decides what that route SERVES, which
+	// is release authority wearing a config-shaped hat: a credential the app
+	// itself holds must not be able to walk its own route onto a channel
+	// whose rules it never met. Shut for the same reason the manifest door
+	// is — an app may not rewrite the bounds it runs inside.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -584,6 +623,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{fleet}", "edge",
 			"{label}", "box1",
 			"{name}", "hub",
+			"{host}", "web.go.tito.io",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -601,8 +641,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 13 {
-		t.Errorf("walked %d closed doors, want all %d (and 13 today: instance-token, the routes door, instances-manifest, six fleets, four services)",
+	if seen != len(closedDoors) || seen != 17 {
+		t.Errorf("walked %d closed doors, want all %d (and 17 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause)",
 			seen, len(closedDoors))
 	}
 }

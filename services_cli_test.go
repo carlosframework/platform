@@ -19,7 +19,7 @@
 //
 // EVERY test here that shells out to the built carlos binary builds its env
 // through carlosTestEnv (masks CARLOS_CREDENTIALS/HOME/CARLOS_CONSOLE) and
-// sets cmd.Dir to its own scratch dir — CLAUDE.md's rule, restated in this
+// sets cmd.Dir to its own scratch dir — AGENTS.md's rule, restated in this
 // task's brief: a subprocess that inherited a real login has minted real
 // accounts on the flagship before.
 package main
@@ -748,7 +748,7 @@ func TestRunServicesRevokeMatchedFalseDoesNotPrintSuccess(t *testing.T) {
 // log.Fatal/os.Exit refusal without killing the test binary. Every case
 // here must exit nonzero without ever reaching the network:
 // carlosTestEnv masks CARLOS_CREDENTIALS/HOME/CARLOS_CONSOLE and cmd.Dir is
-// a scratch dir (CLAUDE.md's rule — a subprocess that inherited a real login
+// a scratch dir (AGENTS.md's rule — a subprocess that inherited a real login
 // has minted real accounts on the flagship before), so a case that DID try
 // to dial out would fail on "not logged in", not silently succeed.
 func TestServicesCLIUsageErrors(t *testing.T) {

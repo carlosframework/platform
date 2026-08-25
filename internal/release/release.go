@@ -862,7 +862,24 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 			app, acct, migrationHint(AppPrefix(acct, app)))
 	}
 
-	from, err := VersionRung(ctx, s, pub, acct, app, version)
+	// The pipeline decides the shape of everything below: which channels are
+	// even in the running (VersionStage vs VersionRung) and how order is
+	// judged (PipelinePromotionAllowed vs PromotionAllowed). A pipeline that
+	// exists but cannot be read or verified refuses the promotion outright —
+	// GetPipeline's error already means "not safely nil", and treating that
+	// as "no pipeline" would silently drop back to the legacy ladder under
+	// exactly the app that opted out of it.
+	pipe, perr := GetPipeline(ctx, s, pub, acct, app)
+	if perr != nil {
+		return res, fmt.Errorf("promote: cannot read the pipeline for %s/%s: %w", acct, app, perr)
+	}
+	var from string
+	var err error
+	if pipe != nil {
+		from, err = VersionStage(ctx, s, pub, acct, app, version, pipe)
+	} else {
+		from, err = VersionRung(ctx, s, pub, acct, app, version)
+	}
 	if err != nil {
 		return res, fmt.Errorf("promote: %w", err)
 	}
@@ -874,7 +891,12 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 		if to == "" {
 			to = channel
 		}
-		if err := PromotionAllowed(from, to); err != nil {
+		if pipe != nil {
+			err = PipelinePromotionAllowed(pipe, from, channel)
+		} else {
+			err = PromotionAllowed(from, to)
+		}
+		if err != nil {
 			return res, fmt.Errorf("promote %s %s -> %s: %w", app, version, channel, err)
 		}
 	}

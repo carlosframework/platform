@@ -97,6 +97,16 @@
 //     page's entire config surface is documented in one place rather than
 //     split across this file and the tofu module.
 //
+// The status-lease above is one of TWO elections this process runs, and the
+// only per-tick one. The other is the HOUSEKEEPER lease (housekeeper.go):
+// the same internal/lease mechanism, held long-term, at the fixed
+// deployment-bucket key control/housekeeper-lease/lock.json, electing the one
+// box that performs this deployment's global duties — today the releases
+// retention prune (retentionLoop), from Part 2 of the multi-region spec
+// certificate issuance. It reads CARLOS_DEPLOYMENT_BUCKET (or
+// CARLOS_DEPLOYMENT_DIR, which makes the box its own housekeeper) and the
+// same CARLOS_FLEET guard, and adds no env var of its own.
+//
 // Domains config surface (read by domainsLoop / domainsTickConfig):
 //
 //   - PLATFORM_APPS_DOMAIN — the deployment's platform apps domain
@@ -256,6 +266,13 @@ func RunAgent(args []string) {
 			Cache:       cache,
 			Materialize: materializeHook(reg, dd),
 			Cgroups:     cgm,
+			// The scheduled-work verbs on every spawned instance's control
+			// socket write to the SAME registry this agent's converger and
+			// runner read (schedule spec §7.2): an app that asks for a
+			// once-timer from inside itself is asking this box's timer table,
+			// so the row is due-indexed by the next tick with nothing in
+			// between. reg satisfies schedule.TimerStore directly.
+			Timers: reg,
 		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
@@ -295,16 +312,66 @@ func RunAgent(args []string) {
 		go publishResidentFleetBindings(fleetStore, identity.Fleet, identity.Label, reg)
 	}
 
-	go adoptLoop(reg, svc)
-	go fastConvergeLoop(reg, svc)
+	// Scheduled work (schedule spec §6.2/§6.3), built ONCE here and shared by
+	// all three legs below: the seed and the fast leg in fastConvergeLoop, the
+	// hourly leg in adoptLoop, and the runner started here. One converger is a
+	// correctness requirement, not tidiness — its etag memory is what makes a
+	// declaration change cheap and a run signal exactly-once, and a second
+	// instance elsewhere would replay or swallow one. The three legs run in
+	// two different goroutines and do overlap (an hourly pass mid-flight when
+	// a console bump fires the fast one); Converger.Pass serializes itself on
+	// its own mutex, so no call site here needs one.
+	//
+	// The two halves arm on different conditions — armSchedule
+	// (schedule_wiring.go) is that switch, and carries the why. In short:
+	// declared schedules live in the bucket, so the converger needs the
+	// deploy store; the RUNNER needs only the registry, because once-timers
+	// are registered by instances on their control socket (mounted above,
+	// Timers: reg, whenever the activator is armed) straight into this box's
+	// rows, and a box that mounts the verb must also fire what it accepts.
+	//
+	// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
+	// a nil one handed to an interface parameter is NOT a nil interface —
+	// the same trap the activator's Logs assignment above avoids.
+	var sink activator.EventSink
+	if logSink != nil {
+		sink = logSink
+	}
+	schedStore, schedErr := openDeployStore(context.Background())
+	sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
+	if sd != nil {
+		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
+	}
+
+	go adoptLoop(reg, svc, sd)
+	go fastConvergeLoop(reg, svc, sd)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
+	// The deployment-global election, armed BEFORE the loops it gates so a
+	// single-box deployment is holding well before their first tick (a
+	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
+	// the process's housekeeper and spawns its loop itself. Its stand-down
+	// runs in the post-drain block at the end of this function.
+	stopHousekeeper := startHousekeeper()
 	go retentionLoop(reg)
 	go registrySnapshotLoop(reg)
+	go edgesFileLoop(reg)
+	// The mesh key's own loop (multi-region backhaul spec, Part 3 Task 2) —
+	// deliberately NOT a duty riding retentionLoop's tick: that loop returns
+	// early, never arming at all, on a box missing CARLOS_RELEASE_PUBKEY,
+	// and such a box still WINS the housekeeper election. A mint duty living
+	// only inside retentionLoop would then silently never run fleet-wide.
+	// See mintMeshKeyLoop's own comment (housekeeper.go).
+	go mintMeshKeyLoop()
+	// The DNS steering converger (multi-region ingress spec, Part 4) — its
+	// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
+	// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
+	// nothing else, ever. See steering_loop.go.
+	go steeringLoop()
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
@@ -329,7 +396,22 @@ func RunAgent(args []string) {
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
 		go usageLoop(m.Drain)
-	})
+	},
+		// Certificate issuance is a deployment-global duty, so it runs where
+		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
+		// edge as a func — this package imports internal/edge and never the
+		// reverse — and it is the GATE, not the bare flag: an ACME order runs
+		// for seconds to minutes, and the context ends the instant this box
+		// stops being the housekeeper. Armed above, so this closure is live
+		// and correct by the time the edge reads it.
+		edge.WithIssuerGate(housekeeperGate),
+		// This box's own label, for the home map's own-box exclusion
+		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
+		// edgesFileLoop publishes under, deliberately: the map excludes our
+		// hosts by matching the box field of the file we ourselves wrote, so
+		// the two derivations must be one derivation. Without it the edge
+		// would offer nothing (fail-closed), never dial itself.
+		edge.WithBoxLabel(metricsBoxLabel(os.Getenv, readMachineID())))
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
@@ -338,6 +420,14 @@ func RunAgent(args []string) {
 		defer cancel()
 		svc.Shutdown(ctx)
 	}
+	// Same principle one level up: this process may hold the DEPLOYMENT's
+	// housekeeper lease, and a restart that walked away from it would leave
+	// control/housekeeper-lease/lock.json standing for up to its 15-minute
+	// TTL — no pruner, and from Part 2 no cert issuer, across an ordinary
+	// roll of a single-box deployment. Stopping cancels every duty in flight
+	// and releases the lock, so the next box (or this one, a second later)
+	// takes over immediately.
+	stopHousekeeper()
 }
 
 // peekRegistryPath pre-parses the agent args for -registry (default
@@ -407,7 +497,11 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 // The activator is taken so the pass can cycle exec-backed instances the way
 // only this process can (see makeRestartRoute); nil is fine — a box with no
 // hibernation armed simply has no children to bounce.
-func adoptLoop(reg *registry.Registry, svc *activator.Service) {
+//
+// sd carries the scheduled-work converger; this loop is its HOURLY floor (the
+// fast one rides the serial in fastConvergeLoop). sd.converge is a no-op when
+// the box has no deploy store — the agent logged that once at arming.
+func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -469,6 +563,13 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 			release.RestartHibernating(restart),
 			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
+		}
+		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
+		// release pass: an app whose schedules.json arrived with a new version
+		// gets its rows against the version that is actually staged. Die-free
+		// per app inside Pass — the joined error is one log line, never fatal.
+		if err := sd.converge(ctx); err != nil {
+			log.Printf("agent: schedule converge (hourly): %v", err)
 		}
 	}
 }
@@ -941,6 +1042,7 @@ type fastDeps struct {
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
+	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1178,6 +1280,8 @@ func (d *fastDeps) observeRestart(restart func(string) error) func(string) error
 //     fullPass because it is not release convergence — it restarts what is
 //     already correct — and because it must still run on a box with no
 //     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
+//     The schedule converge (schedule spec §6.2) is a third leg on that same
+//     move, last, for both of the same reasons — see the call site.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -1207,6 +1311,16 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			d.fullPass(ctx)
 			if d.restartLeg != nil {
 				d.restartLeg(ctx)
+			}
+			// The schedule converge rides the same move, after the pass set for
+			// the same reason the restart leg does: a bump can carry a promote
+			// and a `carlos schedule set` at once, and converging schedules
+			// before the version they belong to has staged would write rows
+			// against the outgoing build. Also a separate leg rather than a
+			// member of fullPass — it is not release convergence, and it must
+			// still run on a box with no CARLOS_SECRETS_KEY.
+			if d.scheduleLeg != nil {
+				d.scheduleLeg(ctx)
 			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
@@ -1254,7 +1368,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -1288,6 +1402,16 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restartCache := map[[2]string]string{}
 	restartSeed(ctx, reg, store, dd, restartCache)
 	restartBounce := bounceFn(svc)
+	// The schedule converge's own seed, on restartSeed's precedent and for the
+	// same shape of reason: the leg below runs only on a serial MOVE, so
+	// without one pass here a box that booted after the bump would carry no
+	// timer rows (and report no status) until the hourly floor in adoptLoop —
+	// up to an hour of a schedule silently not running. It also seeds the
+	// converger's etag memory, which is what makes a run signal older than this
+	// process read as history rather than as a fresh request to run.
+	if err := sd.converge(ctx); err != nil {
+		log.Printf("agent: schedule converge (start): %v", err)
+	}
 	d.restart = restart
 	d.passOpts = opts
 	// The serial-triggered full pass set, in spec order: mint routes
@@ -1324,6 +1448,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 		}
 		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 	}
+	// The schedule leg: converge this box's timer rows from the apps'
+	// declarations. Nil when the box has no scheduled work armed, which
+	// fastTick tolerates.
+	d.scheduleLeg = scheduleLegFor(sd)
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
 	for {
 		time.Sleep(fastTickEvery + rand.N(time.Second))
@@ -1508,13 +1636,12 @@ func resolveHost(host string) ([]string, error) {
 	return net.DefaultResolver.LookupHost(ctx, host)
 }
 
-// readPublicIP best-effort reads this box's public IPv4 from EC2 IMDSv2
-// (token PUT, then the public-ipv4 leaf). Any failure — not on EC2, IMDS
-// disabled, no public address — returns "", and the caller treats that as
-// "unknown", never as an error: a box without a discoverable public IP is a
-// valid deployment whose DNS checks simply stand down.
-func readPublicIP() string {
-	client := &http.Client{Timeout: 2 * time.Second}
+// imdsToken fetches an EC2 IMDSv2 session token (60s TTL) — the shared
+// first step of every IMDS read in this file. Any failure (not on EC2,
+// IMDS disabled, a transient metadata-endpoint hiccup) returns "", and
+// every caller already treats a blank token as "no answer", never an
+// error.
+func imdsToken(client *http.Client) string {
 	req, err := http.NewRequest(http.MethodPut, "http://169.254.169.254/latest/api/token", nil)
 	if err != nil {
 		return ""
@@ -1524,30 +1651,71 @@ func readPublicIP() string {
 	if err != nil {
 		return ""
 	}
-	token, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}
-	req, err = http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/public-ipv4", nil)
+	body, _ := io.ReadAll(resp.Body)
+	return strings.TrimSpace(string(body))
+}
+
+// imdsLeaf reads one IMDS leaf under the given token, trimmed. The status
+// code travels back with the body so a caller can tell "empty leaf" from
+// "leaf did not answer 200" without a second round trip.
+func imdsLeaf(client *http.Client, token, path string) (string, int) {
+	req, err := http.NewRequest(http.MethodGet, "http://169.254.169.254"+path, nil)
 	if err != nil {
-		return ""
+		return "", 0
 	}
-	req.Header.Set("X-aws-ec2-metadata-token", strings.TrimSpace(string(token)))
-	resp, err = client.Do(req)
+	req.Header.Set("X-aws-ec2-metadata-token", token)
+	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", 0
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
+	return strings.TrimSpace(string(body)), resp.StatusCode
+}
+
+// readPublicIP best-effort reads this box's public IPv4 from EC2 IMDSv2
+// (token PUT, then the public-ipv4 leaf). Any failure — not on EC2, IMDS
+// disabled, no public address — returns "", and the caller treats that as
+// "unknown", never as an error: a box without a discoverable public IP is a
+// valid deployment whose DNS checks simply stand down.
+func readPublicIP() string {
+	client := &http.Client{Timeout: 2 * time.Second}
+	token := imdsToken(client)
+	if token == "" {
 		return ""
 	}
-	ip := strings.TrimSpace(string(body))
+	ip, status := imdsLeaf(client, token, "/latest/meta-data/public-ipv4")
+	if status != http.StatusOK {
+		return ""
+	}
 	if net.ParseIP(ip) == nil {
 		return ""
 	}
 	return ip
+}
+
+// readPlacementRegion best-effort reads this box's AWS region from EC2
+// IMDSv2 (token PUT, then the placement/region leaf) — the same idiom and
+// the same "" on any failure contract as readPublicIP: not on EC2, IMDS
+// disabled, or a metadata-endpoint hiccup all read as "unknown" here, and
+// the caller (edgesFileRegion) treats that identically to an unset
+// CARLOS_AWS_REGION override — an edge with neither is simply unarmed for
+// steering, not an error.
+func readPlacementRegion() string {
+	client := &http.Client{Timeout: 2 * time.Second}
+	token := imdsToken(client)
+	if token == "" {
+		return ""
+	}
+	region, status := imdsLeaf(client, token, "/latest/meta-data/placement/region")
+	if status != http.StatusOK {
+		return ""
+	}
+	return region
 }
 
 // domainsLoop runs the domains reconcile pass forever on the STATUS tick's
@@ -1583,7 +1751,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: %v", err)
 		return
 	}
-	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v", cfg.AppsDomain, cfg.EdgeIPs)
+	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v — reconciles only while this box holds the housekeeper lease", cfg.AppsDomain, cfg.EdgeIPs)
 	// One line, and it must name the REAL cause: a typo'd key and an absent
 	// one are different problems with different fixes, and this is the only
 	// place an operator learns that purging is not happening.
@@ -1592,14 +1760,35 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	} else if cfg.ReleasePub == nil {
 		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
 	}
+	duty := domainsDuty(func(ctx context.Context) error {
+		return domains.Reconcile(ctx, store, reg, cfg)
+	})
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := domains.Reconcile(ctx, store, reg, cfg); err != nil {
-			log.Printf("agent: domains pass: %v", err)
-		}
+		runHousekeeperDuties(housekeeperGate, duty)
 	}
+}
+
+// domainsDuty wraps one domains reconcile pass as a housekeeper duty. The
+// pass is deployment-wide state — custom-domain `pointing` stamps, cert
+// expiry stamps, purging trashed apps — with one correct writer, and since
+// multi-region (spec 2026-08-20) every platform box in a deployment carries
+// PLATFORM_APPS_DOMAIN (the per-account wildcards and the steering probe
+// need it), so an ungated loop would be N reconcilers racing over the same
+// records, each judging `pointing` against its OWN edge-IP list. Gating on
+// the lease is what makes the env safe to set fleet-wide. Single-box
+// deployments are unchanged: the one box always holds the lease. A box that
+// never contends (a fleet box) never runs the pass — which is right, the
+// pass is a platform-box job.
+func domainsDuty(pass func(context.Context) error) housekeeperDuty {
+	return housekeeperDuty{"domains reconcile", func(ctx context.Context) error {
+		if pass == nil {
+			return nil
+		}
+		return pass(ctx)
+	}}
 }
 
 // instancesLoop runs the instance-provisioning reconcile pass forever on the
@@ -1668,6 +1857,16 @@ func instancesLoop(reg *registry.Registry) {
 // deployment config or a missing/unparseable release pubkey disables the
 // loop with one log line — fail closed, domainsLoop's auto-purge shape: a
 // box that cannot verify pointers must not delete anything.
+//
+// Since the multi-region writer map (spec
+// 2026-08-20-multi-region-ingress-design.md, Part 1) the pass itself is a
+// HOUSEKEEPER DUTY: it runs only on the one box holding the deployment's
+// housekeeper lease. releases/** is deployment-global state, and N boxes
+// pruning it concurrently is the bug class the spec refuses to have. Every
+// other box still arms this loop and still ticks — it just prunes nothing,
+// silently, until the day it wins the lease (housekeeper.go). On a
+// single-box deployment the holder is always this box, so the behaviour is
+// unchanged.
 func retentionLoop(reg *registry.Registry) {
 	ctx := context.Background()
 	// Platform boxes only (spec F6). Retention prunes the PLATFORM's release
@@ -1698,14 +1897,18 @@ func retentionLoop(reg *registry.Registry) {
 		log.Printf("agent: retention loop disabled: %v — retention policies will not be enforced by this box", err)
 		return
 	}
-	log.Printf("agent: retention loop armed (5min + jitter)")
+	log.Printf("agent: retention loop armed (5min + jitter) — prunes only while this box holds the housekeeper lease")
+	// The pass runs under the HOLDING's context, not this loop's: a sweep
+	// that is halfway through its deletes when renewal fails must stop, not
+	// finish against a lock another box now owns (housekeeper.go).
+	prune := housekeeperDuty{"retention pass", func(ctx context.Context) error {
+		return retentionPass(ctx, store, pub, reg)
+	}}
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := retentionPass(ctx, store, pub, reg); err != nil {
-			log.Printf("agent: retention pass: %v", err)
-		}
+		runHousekeeperDuties(housekeeperGate, prune)
 	}
 }
 

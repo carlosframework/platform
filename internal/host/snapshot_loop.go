@@ -17,18 +17,27 @@ import (
 )
 
 // The cold-standby spec (2026-08-12 HA posture, Part I rung 1): the current
-// snapshot at a fixed key a runbook can name, a sidecar describing it, and a
-// short tail of prior generations. All under control/ beside control/serial;
-// platform boxes write direct S3, so no store-door ACL is involved.
+// snapshot at a per-box key a runbook can name (snapshotDBKey), a sidecar
+// describing it, and a short tail of prior generations. All under control/
+// beside control/serial; platform boxes write direct S3, so no store-door
+// ACL is involved.
 const (
-	snapshotKey       = "control/registry-snapshot.db"
-	snapshotMetaKey   = "control/registry-snapshot.json"
-	snapshotGenPrefix = "control/registry-snapshots/"
-	snapshotKeep      = 8
-	snapshotStamp     = "20060102T150405Z"
+	snapshotKeep  = 8
+	snapshotStamp = "20060102T150405Z"
 )
 
-// snapshotMeta describes the object at snapshotKey. `Box` is the writing
+// Per-box keys (spec 2026-08-20 Part 1, closes #158): every platform box
+// snapshots ITS OWN registry under its own name; boxes never contend.
+// The pre-multi-region fixed keys ("control/registry-snapshot.db" etc.)
+// are still present in production buckets until both deployments roll —
+// they are abandoned, not rewritten; deletion is a rollout step, not code.
+func snapshotDBKey(box string) string   { return "control/registry-snapshot/" + box + ".db" }
+func snapshotMetaKey(box string) string { return "control/registry-snapshot/" + box + ".json" }
+func snapshotGenPrefix(box string) string {
+	return "control/registry-snapshots/" + box + "/"
+}
+
+// snapshotMeta describes the object at snapshotDBKey(box). `Box` is the writing
 // box's label (per-instance hashed machine id) — a restore must check it
 // names the DEAD box, not the standby, or it is restoring the standby's own
 // empty registry. `Fingerprint` carries registry.SnapshotFingerprint (ALL
@@ -92,23 +101,29 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 	//
 	// Then current + sidecar (replace with the CAS-retry recipe
 	// usage.UpsertEdgeDay uses), then prune.
-	genKey := snapshotGenPrefix + now.UTC().Format(snapshotStamp) + ".db"
+	genKey := snapshotGenPrefix(box) + now.UTC().Format(snapshotStamp) + ".db"
 	if _, err := s.Put(ctx, genKey, body, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
 		return fmt.Errorf("snapshot: put %s: %w", genKey, err)
 	}
-	// Overwriting a sidecar another box wrote is the cold-standby clobber
-	// (runbook step 0): a freshly bootstrapped standby whose agent starts
-	// before the operator restores will replace the dead box's snapshot with
-	// its own empty registry, and every self-consistency check downstream
-	// (bytes, created_at) still passes. Nothing here can safely decide whose
-	// registry is authoritative — a legitimate promotion looks identical —
-	// so this does not refuse the write; it makes the moment loud, in the
-	// agent log, where a rehearsal will see it.
-	if prior := readSnapshotMeta(ctx, s); prior != nil && prior.Box != "" && prior.Box != box {
+	// This guard predates per-box keys and is retained for the shared-key
+	// era and for hand-placed sidecars only (a sidecar copied or edited by
+	// an operator with a Box field that does not match this box). Under
+	// per-box keys it reads ONLY this box's own key, and the only writer
+	// that ever lands there stamps meta.Box = box — so prior.Box != box
+	// cannot occur through normal operation, INCLUDING the same-name
+	// standby-restore case the runbook worries about (a rebuilt standby
+	// reusing the dead box's machine-id before restoring: same name means
+	// prior.Box already equals box, so this stays silent). That clobber —
+	// the freshly bootstrapped standby's agent starting and writing its own
+	// empty registry over the dead box's last-good snapshot before the
+	// operator restores it — is NOT detected here; the DR runbook's Step 0
+	// ordering rule (restore before the agent is allowed to snapshot) owns
+	// that hazard instead.
+	if prior := readSnapshotMeta(ctx, s, box); prior != nil && prior.Box != "" && prior.Box != box {
 		log.Printf("agent: registry snapshot: OVERWRITING a snapshot written by box %q (this box is %q, prior created_at %s) — if this box is a standby that has not been restored yet, STOP and preserve the prior snapshot",
 			prior.Box, box, prior.CreatedAt.Format(time.RFC3339))
 	}
-	if err := putReplacing(ctx, s, snapshotKey, body); err != nil {
+	if err := putReplacing(ctx, s, snapshotDBKey(box), body); err != nil {
 		return err
 	}
 	meta := snapshotMeta{V: 1, Box: box, Fingerprint: fp, CreatedAt: now.UTC(), Bytes: len(body)}
@@ -116,11 +131,11 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	if err := putReplacing(ctx, s, snapshotMetaKey, metaRaw); err != nil {
+	if err := putReplacing(ctx, s, snapshotMetaKey(box), metaRaw); err != nil {
 		return err
 	}
 
-	gens, err := s.List(ctx, snapshotGenPrefix)
+	gens, err := s.List(ctx, snapshotGenPrefix(box))
 	if err != nil {
 		return fmt.Errorf("snapshot: list generations: %w", err)
 	}
@@ -137,7 +152,7 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 }
 
 // seedSnapshotFingerprint reads the sidecar a previous run (or a previous
-// process on this same box) left at snapshotMetaKey and returns its
+// process on this same box) left at snapshotMetaKey(box) and returns its
 // fingerprint, so a freshly started loop's in-memory lastFP starts where the
 // bucket already is rather than empty. Without this, a crash-looping agent
 // would re-snapshot an unchanged registry on every restart and burn through
@@ -145,20 +160,20 @@ func registrySnapshotPass(ctx context.Context, s release.Store, reg *registry.Re
 // failure — no sidecar yet, a corrupt object, a store that is down — returns
 // "": the loop then snapshots on its first tick, the same behavior a box
 // that has never snapshotted before gets. This must never fail the loop.
-func seedSnapshotFingerprint(ctx context.Context, s release.Store) string {
-	meta := readSnapshotMeta(ctx, s)
+func seedSnapshotFingerprint(ctx context.Context, s release.Store, box string) string {
+	meta := readSnapshotMeta(ctx, s, box)
 	if meta == nil {
 		return ""
 	}
 	return meta.Fingerprint
 }
 
-// readSnapshotMeta returns the sidecar currently in the bucket, or nil when
-// there is none, it cannot be read, or it does not parse. Advisory only: both
-// callers treat nil as "no prior snapshot" and carry on, so a store outage
-// must never fail a pass.
-func readSnapshotMeta(ctx context.Context, s release.Store) *snapshotMeta {
-	raw, _, err := s.Get(ctx, snapshotMetaKey)
+// readSnapshotMeta returns the sidecar currently in the bucket at this box's
+// own key, or nil when there is none, it cannot be read, or it does not
+// parse. Advisory only: both callers treat nil as "no prior snapshot" and
+// carry on, so a store outage must never fail a pass.
+func readSnapshotMeta(ctx context.Context, s release.Store, box string) *snapshotMeta {
+	raw, _, err := s.Get(ctx, snapshotMetaKey(box))
 	if err != nil {
 		return nil
 	}
@@ -173,9 +188,9 @@ func readSnapshotMeta(ctx context.Context, s release.Store) *snapshotMeta {
 // 5 minutes + jitter when it changed — rung 1 of the HA ladder (cold
 // standby restores this file). Platform-box job, retentionLoop's rules:
 // skipped on fleet boxes, disabled with a log line when there is no bucket.
-// The fixed control/ keys this writes assume one platform box per deployment
-// bucket (true for every deployment today); a second concurrent writer would
-// interleave current/sidecar writes from two registries.
+// Per-box keys (spec 2026-08-20 Part 1, closes #158): each platform box
+// writes under its own name, so N boxes sharing one deployment bucket never
+// interleave each other's current/sidecar writes.
 func registrySnapshotLoop(reg *registry.Registry) {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
@@ -188,8 +203,8 @@ func registrySnapshotLoop(reg *registry.Registry) {
 		return
 	}
 	box := metricsBoxLabel(os.Getenv, readMachineID())
-	log.Printf("agent: registry snapshot loop armed (5min + jitter, %s)", snapshotKey)
-	lastFP := seedSnapshotFingerprint(ctx, store)
+	log.Printf("agent: registry snapshot loop armed (5min + jitter, %s)", snapshotDBKey(box))
+	lastFP := seedSnapshotFingerprint(ctx, store, box)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)

@@ -9,7 +9,7 @@ import "syscall"
 //
 // It returns BYTES, not the raw statfs fields, and that is the point: Bsize
 // is int64 on Linux and uint32 on darwin, a difference that already broke
-// the CI build once (see .github/workflows/ci.yml's header) because the
+// the CI build once (see .amadan/ci.d/20-cross@5's header) because the
 // multiplication happened at every call site instead of once here. Callers
 // now get two plain uint64s and no per-OS arithmetic.
 func diskBytes(dir string) (total, avail uint64, err error) {

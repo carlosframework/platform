@@ -98,7 +98,17 @@ func holdText(d time.Duration) string {
 // confirmPromote is the promote door's card. Everything here is best-effort
 // reading for the card's sentences — the confirmed POST re-validates from
 // scratch, so a read that fails here costs precision, never safety.
-func (s *Server) confirmPromote(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role, app, channel, version string) {
+//
+// pipe is the caller's own already-read copy (handlePromote reads it before
+// the confirmed check, to gate the owner-only rung correctly) — not read
+// again here, so the card and the write it precedes can never disagree about
+// which pipeline they saw. Its hold window, and whether a bake applies at
+// all, mirror handlePromote's post-confirm logic (holdWindow, and
+// `pipe != nil || baking`) exactly: a pipelined channel bakes on its OWN
+// window regardless of the legacy production flag (spec §3), and the
+// legacy enable_bake checkbox — which only ever flips that flag — has
+// nothing to offer a pipelined channel, so it stays hidden for one.
+func (s *Server) confirmPromote(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role, app, channel, version string, pipe *release.Pipeline) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	cv := &ConfirmView{
@@ -133,15 +143,20 @@ func (s *Server) confirmPromote(w http.ResponseWriter, r *http.Request, addr, ra
 	// the card tell the truth about what happens next.
 	flag, ferr := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	baking := ferr != nil || (flag != nil && flag.Production)
-	if hold := release.HoldFor(release.DefaultHolds, channel); hold > 0 && baking {
+	if hold := holdWindow(pipe, channel); hold > 0 && (pipe != nil || baking) {
 		cv.Lines = append(cv.Lines, "This app has the safety delay on: each copy waits "+holdText(hold)+" on "+channel+" before running "+version+".")
 	}
-	if stable && ferr == nil && !baking {
+	if stable && pipe == nil && ferr == nil && !baking {
 		cv.CheckboxName = "enable_bake"
 		cv.CheckboxChecked = true
 		cv.CheckboxLabel = "This app is live for real users — keep new versions on the safety delay (recommended)"
 	}
-	if stable {
+	// The legacy rung's name carries the passkey requirement implicitly
+	// (promoteGate); a pipelined channel carries it explicitly, on ANY name
+	// — "production" in the Edge→Production template needs the same warning
+	// "stable" gets, or the passkey prompt that promoteGate still enforces
+	// right after this card would land as a surprise.
+	if stable || (pipe != nil && channelRules(pipe, channel).Passkey) {
 		cv.Note = "You'll confirm it's really you with your passkey."
 	}
 	s.renderConfirm(w, r, addr, raw, acct, role, app, cv)

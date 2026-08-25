@@ -56,11 +56,14 @@ func memberSafeWakeReason(err error) string {
 	case strings.Contains(s, "no adoptable head"):
 		return "wake failed: nothing is promoted for this instance's channel (or the head is still bake-held) — promote a build, or check `carlos channels`"
 	}
-	return "wake failed: " + redactPaths(s)
+	return "wake failed: " + RedactPaths(s)
 }
 
-// redactPaths reduces absolute-path tokens to their base names.
-func redactPaths(s string) string {
+// RedactPaths reduces absolute-path tokens to their base names. Exported
+// for the host package's schedule wiring, whose token and delivery errors
+// reach the bucket status object and `carlos schedule ls` (#131's rule:
+// no box filesystem layout in a member-facing string).
+func RedactPaths(s string) string {
 	return absPathToken.ReplaceAllStringFunc(s, func(m string) string {
 		i := strings.Index(m, "/")
 		prefix, path := m[:i], m[i:]

@@ -263,7 +263,7 @@ func TestMintRefusesADuplicateName(t *testing.T) {
 }
 
 // TestCreateAnswersWithTheDoorsItGranted — an operator must be able to see
-// what they gave away without reading a spec (CLAUDE.md's no-infra rule
+// what they gave away without reading a spec (AGENTS.md's no-infra rule
 // applied to comprehension, not just access). The list is derived from the
 // same map the gate reads, so it cannot drift from what the gate allows.
 func TestCreateAnswersWithTheDoorsItGranted(t *testing.T) {

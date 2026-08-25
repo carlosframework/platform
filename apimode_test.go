@@ -443,7 +443,7 @@ func TestAPISessionStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary", false)
 	if err == nil {
 		t.Fatal("promote against a stable refusal must error")
 	}
@@ -490,7 +490,7 @@ func TestAPISessionPromoteSuccess(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestAPISessionPromoteNoOp(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -535,7 +535,7 @@ func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a", false)
 	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
 		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
 	}
@@ -555,7 +555,7 @@ func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a", false)
 	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
 		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
 	}
@@ -594,10 +594,11 @@ func TestAPISessionChannels(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	chans, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
+	res, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
 	if err != nil {
 		t.Fatalf("channels: %v", err)
 	}
+	chans := res.Channels
 	if len(chans) != 2 {
 		t.Fatalf("channels = %+v, want 2 rows", chans)
 	}
@@ -607,6 +608,70 @@ func TestAPISessionChannels(t *testing.T) {
 	if chans[1].Channel != "broken" || chans[1].Err != "signature mismatch" {
 		t.Fatalf("row 1 = %+v", chans[1])
 	}
+	// Neither "pipeline_entry" nor "pipeline_channels" present at all (an
+	// older console, a legacy app, or handleAPIChannels' own
+	// degrade-on-read-failure branch — this client has no need to tell
+	// those apart, apiChannelsResult's doc comment): both decode to their
+	// zero value.
+	if res.PipelineEntry != "" || len(res.PipelineChannels) != 0 {
+		t.Fatalf("no pipeline keys = %+v, want a zero-value pipeline", res)
+	}
+}
+
+// TestAPISessionChannelsPipelineEnvelope pins the client-side decode of the
+// additive "pipeline_entry"/"pipeline_channels" flat top-level keys (release
+// pipelines v2, Task 11, review fix round 1 — NOT nested under a "pipeline"
+// key, since that JSON path already names the full release.Pipeline object
+// on the `/pipeline` door): PipelineEntry/PipelineChannels decode from the
+// two flat fields when present, and — both keys absent, the shape a legacy
+// app OR an unreadable-pipeline app both get, this client has no need to
+// tell them apart — decode to the same zero value.
+func TestAPISessionChannelsPipelineEnvelope(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"channels":          []map[string]any{},
+			"pipeline_entry":    "edge",
+			"pipeline_channels": []string{"edge", "production"},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if res.PipelineEntry != "edge" {
+		t.Fatalf("PipelineEntry = %q, want edge", res.PipelineEntry)
+	}
+	if want := []string{"edge", "production"}; !equalStrings(res.PipelineChannels, want) {
+		t.Fatalf("PipelineChannels = %v, want %v", res.PipelineChannels, want)
+	}
+
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"channels": []map[string]any{}})
+	}))
+	defer ts2.Close()
+	s2 := newTestSession(ts2.URL)
+	res2, err := s2.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if res2.PipelineEntry != "" || len(res2.PipelineChannels) != 0 {
+		t.Fatalf("both keys absent = %+v, want the zero value", res2)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestInstanceListSendsFilters pins two things at once (Task 10): instanceList's
@@ -706,7 +771,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 
 	s := newTestSession(ts.URL)
 	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"a.example.com", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
+		"a.example.com", "", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
 		&instanceProbeReq{Path: "/healthz", Status: 200})
 	if err != nil {
 		t.Fatalf("instanceCreate: %v", err)
@@ -734,7 +799,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 	// No addrs/probe given at all: neither key crosses the wire.
 	gotBody = ""
 	if _, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"b.example.com", "", "", nil, nil); err != nil {
+		"b.example.com", "", "", "", nil, nil); err != nil {
 		t.Fatalf("instanceCreate (no addrs/probe): %v", err)
 	}
 	if strings.Contains(gotBody, "addrs") || strings.Contains(gotBody, "probe") {
@@ -832,6 +897,75 @@ func TestInstanceSetUpstreamsSurfacesRefusalVerbatim(t *testing.T) {
 	_, err := s.instanceSetUpstreams(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", &addrs, nil)
 	if err == nil {
 		t.Fatal("instanceSetUpstreams: want an error, got nil")
+	}
+	if err.Error() != wantMsg {
+		t.Fatalf("error = %q, want the door's own message %q verbatim", err.Error(), wantMsg)
+	}
+}
+
+// TestInstanceSetSteeringPatches pins instanceSetSteering's whole contract
+// (Task 3, multi-region-steering plan): the HTTP method, the path (the same
+// /instances/<host> door set-upstreams uses), and — unlike addrs/probe —
+// that steering is ALWAYS sent on the wire, "" included, since this verb has
+// no "leave it alone" spelling: every invocation states the value the
+// caller wants.
+func TestInstanceSetSteeringPatches(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"host": "a.example.com", "steering": "latency"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	rec, err := s.instanceSetSteering(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", "latency")
+	if err != nil {
+		t.Fatalf("instanceSetSteering: %v", err)
+	}
+	if rec.Host != "a.example.com" || rec.Steering != "latency" {
+		t.Fatalf("rec = %+v", rec)
+	}
+	if gotMethod != http.MethodPatch {
+		t.Fatalf("method = %s, want PATCH", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/bah/app/instances/a.example.com" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if gotBody != `{"steering":"latency"}` {
+		t.Fatalf("request body = %q, want a bare steering key", gotBody)
+	}
+
+	// Turning it off: the wire must still carry the key, `"steering":""`, not
+	// omit it — an omitted key means "leave it alone" to the door, which
+	// would silently do nothing for `carlos steering off`.
+	gotBody = ""
+	if _, err := s.instanceSetSteering(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", ""); err != nil {
+		t.Fatalf("instanceSetSteering (off): %v", err)
+	}
+	if gotBody != `{"steering":""}` {
+		t.Fatalf("request body = %q, want an explicit empty steering key", gotBody)
+	}
+}
+
+// TestInstanceSetSteeringSurfacesRefusalVerbatim pins the same self-review
+// rule set-upstreams carries: the door's own refusal — the pool 409 or
+// ValidateShape's 400 — reaches the caller byte-for-byte, since it names
+// the only thing an operator can act on and paraphrasing it here would
+// throw that away.
+func TestInstanceSetSteeringSurfacesRefusalVerbatim(t *testing.T) {
+	const wantMsg = "steering requires the shared pool — pool-scoped steering is a recorded future"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]any{"error": wantMsg})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.instanceSetSteering(context.Background(), apiAcct{Seg: "bah"}, "app", "a.example.com", "latency")
+	if err == nil {
+		t.Fatal("instanceSetSteering: want an error, got nil")
 	}
 	if err.Error() != wantMsg {
 		t.Fatalf("error = %q, want the door's own message %q verbatim", err.Error(), wantMsg)
@@ -3598,4 +3732,101 @@ func TestResolvedAccountExplicitFlagsBypass(t *testing.T) {
 	if *hits != 0 {
 		t.Fatalf("explicit flags must never consult the endpoint; hits = %d", *hits)
 	}
+}
+
+// TestAPISessionInstanceCreateSendsKind pins the field the static mint
+// depends on: the door has read a "kind" since the route-records design, but
+// this client never sent one, so every record it wrote was an instance.
+// Empty stays absent from the wire — the door's own "empty means instance"
+// contract, not a value this client invents.
+func TestAPISessionInstanceCreateSendsKind(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		wantKind any
+	}{
+		{"static", "static", "static"},
+		{"empty is omitted", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				w.WriteHeader(http.StatusCreated)
+				io.WriteString(w, `{"host":"mysite.bab.oncarlos.test","kind":"static","channel":"edge"}`)
+			}))
+			defer ts.Close()
+
+			rec, err := newTestSession(ts.URL).instanceCreate(context.Background(),
+				apiAcct{Seg: "bab"}, "mysite", "mysite.bab.oncarlos.test", "", "edge", tc.kind, nil, nil)
+			if err != nil {
+				t.Fatalf("instanceCreate: %v", err)
+			}
+			if got["kind"] != tc.wantKind {
+				t.Fatalf("wire kind = %#v, want %#v", got["kind"], tc.wantKind)
+			}
+			// The channel is the rail: an omitted one is defaulted to stable
+			// by the door, and no door can change a record's channel after.
+			if got["channel"] != "edge" {
+				t.Fatalf("wire channel = %#v, want an explicit %q", got["channel"], "edge")
+			}
+			if rec.Kind != "static" {
+				t.Fatalf("decoded Kind = %q", rec.Kind)
+			}
+		})
+	}
+}
+
+// TestAPISessionInstanceSetChannel pins the move client: the channel on the
+// wire, the record back on a 200, and — the case that must not read as a
+// failure — a 202 decoded as a PROPOSAL naming where to finish.
+func TestAPISessionInstanceSetChannel(t *testing.T) {
+	t.Run("lands", func(t *testing.T) {
+		var got map[string]any
+		var gotPath string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			io.WriteString(w, `{"host":"web.bab.oncarlos.test","channel":"edge","kind":"instance"}`)
+		}))
+		defer ts.Close()
+
+		rec, err := newTestSession(ts.URL).instanceSetChannel(context.Background(),
+			apiAcct{Seg: "bab"}, "mysite", "web.bab.oncarlos.test", "edge")
+		if err != nil {
+			t.Fatalf("instanceSetChannel: %v", err)
+		}
+		if got["channel"] != "edge" {
+			t.Fatalf("wire channel = %#v", got["channel"])
+		}
+		if !strings.HasSuffix(gotPath, "/instances/web.bab.oncarlos.test/channel") {
+			t.Fatalf("path = %q, want the per-host channel door", gotPath)
+		}
+		if rec.Channel != "edge" {
+			t.Fatalf("decoded Channel = %q", rec.Channel)
+		}
+	})
+
+	t.Run("gated move is a proposal, not a failure", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"result":"proposed","pending_id":"pc1","needed":2,"confirmed":0,`+
+				`"console_url":"https://console.example/a/bab/apps/mysite"}`)
+		}))
+		defer ts.Close()
+
+		_, err := newTestSession(ts.URL).instanceSetChannel(context.Background(),
+			apiAcct{Seg: "bab"}, "mysite", "web.bab.oncarlos.test", "edge")
+		var prop *apiProposedError
+		if !errors.As(err, &prop) {
+			t.Fatalf("err = %v, want an *apiProposedError", err)
+		}
+		if prop.Needed != 2 || prop.ConsoleURL == "" {
+			t.Fatalf("proposal = %+v, want the quorum and where to finish", prop)
+		}
+	})
 }

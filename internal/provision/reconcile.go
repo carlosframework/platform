@@ -1,7 +1,9 @@
 package provision
 
 // Reconcile turns bucket instance records into registry routes, for THIS
-// agent's own region and pool set. Spec:
+// agent's own region and pool set — plus, since the multi-region ingress
+// design's Part 3, the serving classes every platform box materializes
+// wherever they are homed (see "serving classes" below). Spec:
 // docs/superpowers/specs/2026-08-04-instance-provisioning-design.md §4.
 //
 // DNS seam (spec §10): multi-region deployments write the per-slug CNAME at
@@ -14,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -52,6 +55,174 @@ type ReconcileConfig struct {
 // only within an account, never globally.
 type acctApp struct{ acct, app string }
 
+// ---- serving classes -------------------------------------------------------
+//
+// Which boxes materialize a record. The multi-region ingress design's Part 3
+// table, verbatim, and the ONE place this pass states it:
+//
+//	Everywhere          static (bake-served): the edge resolves the app's
+//	                    channel pointer and serves the shipped tar out of the
+//	                    deployment store every box already reads, so no box
+//	                    needs the home box to serve it.
+//	Everywhere, probed  addr routes whose upstreams are ALL publicly dialable:
+//	                    each edge runs its own prober and dials the backends
+//	                    directly, so per-edge live sets are per-edge by design.
+//	Home-boxed          exec, unit-owned, socket-activated, tunnel- and
+//	                    fleet-backed: the process exists on exactly ONE box,
+//	                    and a request that lands elsewhere backhauls to it
+//	                    (internal/edge's hop). Unchanged invariant.
+//
+// Everything here decides SCOPE only. Nothing about the route a record mints
+// changes with the box that mints it — routeFor stays the one renderer, so a
+// far box's copy and the home box's copy are the same route, column for
+// column, including the record's own Region.
+//
+// Single-box inertness: with one box there is no far box, every record is in
+// scope for the same reason it was before, and the widened half of the gate
+// never fires.
+
+// everywhereClass reports whether rec's serving CLASS is one every platform
+// box materializes. It answers the class question only — the tenancy
+// questions (pool, fleet placement) are inScope's, below.
+//
+// Conservative by construction: anything this function cannot positively
+// classify as servable from a box that holds nothing but the bucket is
+// home-boxed. That is the direction a wrong answer must fail in — a route that
+// stays home-boxed is served exactly as it is today (and backhauled from
+// elsewhere), while one wrongly promoted to everywhere is a box proxying to an
+// upstream it cannot reach.
+func everywhereClass(rec Record) bool {
+	// Unit names the systemd unit that owns this route's process (issue
+	// #110); adoption CYCLES it. That unit exists on the home box, so a far
+	// box adopting the row would be stamping authority over a unit name that
+	// means something else there, or nothing at all.
+	if rec.Unit != "" {
+		return false
+	}
+	// Belt and braces: ValidateShape already refuses hibernation on both
+	// classes below (a static route has no process to wake, an addr-backed one
+	// has no socket), and this pass validates every record before the gate. A
+	// hibernating route needs the activator and the socket only its home box
+	// has, so if that door ever moved, this must not be the hole it opens.
+	if rec.HibernateOrDefault() {
+		return false
+	}
+	if rec.KindOrDefault() == "static" {
+		return true
+	}
+	ups := rec.AddrsOrDefault()
+	if len(ups) == 0 {
+		return false // socket-backed: the exec child lives on one box
+	}
+	for _, a := range ups {
+		if !publiclyDialable(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// everywhereRoute is everywhereClass read off a registry ROW instead of a
+// record — the removal phase's half of the same question, asked when the
+// record is gone and the row is all that is left to ask.
+//
+// The two must agree, or the widened mint gate leaves immortal routes: a far
+// box that mints an everywhere-class route and then cannot see it as one is a
+// box serving a retired site forever. They agree by construction today because
+// routeFor is the one renderer between them, and
+// TestEverywhereClassAgreesAcrossRecordAndRow locks that: a class rule added to
+// one of these functions alone recreates exactly the immortality bug this pair
+// was written to close, with every other test still green.
+//
+// They are separate functions rather than one over a shared shape because the
+// row carries columns no record can state (Backing, Tunnel, Caps), and a row
+// that has GROWN one of those since it was minted is deliberately read as
+// home-boxed here. State that cost honestly, because it is bigger than a stale
+// row: an operator who runs `carlos route -grant` (or -backing/-tunnel) against
+// the FAR box's copy takes that copy out of removal scope permanently. Deleting
+// the record then retires the route on its home box and leaves the far box
+// still SERVING the retired site, grants intact, with no record left anywhere
+// to explain it — so `carlos remove` stops being fleet-wide the moment anyone
+// touches a far copy. The alternative (removing rows carrying operator columns)
+// hands an unattended bucket-record deletion the grant purge registry.Delete
+// documents as human-gated, which is worse. The conservative gate stands; the
+// gap is tracked in the bookkeeping issue, not papered over here.
+func everywhereRoute(rt registry.Route) bool {
+	if rt.Unit != "" || rt.Hibernate || rt.Backing != "" || rt.Tunnel != "" || rt.Caps != "" {
+		return false
+	}
+	if rt.Kind == "static" {
+		return true
+	}
+	ups := rt.AddrList()
+	if len(ups) == 0 {
+		return false
+	}
+	for _, a := range ups {
+		if !publiclyDialable(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// publiclyDialable reports whether one upstream is an address every edge in
+// the deployment can reach — the "publicly-reachable upstreams" half of the
+// spec's table.
+//
+// A NAME is not dialable for this purpose even if it resolves to a public
+// address today: validAddrsElement's doc comment already records why a name
+// cannot be judged at all here (it is free to move after the check), and the
+// legacy Addr column is full of names pointing at box-local backends. It stays
+// home-boxed, which is where those routes are serving from today.
+//
+// Loopback and link-local are the spec's own examples (another box's
+// 127.0.0.1 is not this box's). RFC1918 and ULA are refused for exactly the
+// same reason one layer out: a private address is private to ONE network, and
+// two boxes in two regions are two networks. IsGlobalUnicast covers the rest
+// (unspecified, multicast, loopback, link-local).
+func publiclyDialable(addr string) bool {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+// inScope answers "is this region/pool pair this pass's business" — the one
+// gate the record scan and the removal phase both ask, so a record this box
+// mints is a record this box can retire.
+//
+// Pool is compared FIRST and never widened. It is a TENANCY boundary, not a
+// geography: a pool names the boxes a tenant's routes are allowed to land on
+// (customer fleets, dedicated boxes), and "everywhere" in the spec's table
+// means every box that already serves this tenant, not every box in the world.
+//
+// Region equality is the unchanged home-box test. It is widened for the
+// everywhere classes, and only between PLATFORM regions: a fleet placement
+// ("fleet/<name>", registry.FleetPlacement) is the other tenancy boundary and
+// is refused from both sides — the platform's boxes do not pick up a
+// customer fleet's routes, and a customer's box does not pick up the
+// platform's.
+func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
+	if !poolServed(cfg.Pools, pool) {
+		return false
+	}
+	if region == cfg.Region {
+		return true
+	}
+	if !everywhere {
+		return false
+	}
+	_, recordOnFleet := registry.FleetPlacement(region)
+	_, boxOnFleet := registry.FleetPlacement(cfg.Region)
+	return !recordOnFleet && !boxOnFleet
+}
+
 // routeFor is the one answer to "what route does this record describe". The
 // mint path builds from it and the adoption match test (design §4.2)
 // compares against it — one function, so a shape the reconciler would mint
@@ -72,6 +243,7 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
+		Steering:    rec.Steering,
 		Provisioned: true, Seed: seed, Status: "ready",
 	}
 	if rec.DerivesPaths() {
@@ -137,10 +309,17 @@ func upstreamCols(rec Record) (addr, addrs, health string) {
 // record describes — the gate on adoption (design §4.2), and so the gate on
 // this pass acquiring removal authority over a row it did not mint.
 //
-// Channel, Environment and Hibernate are deliberately absent: those are the
-// columns the record is taking ownership OF, and a hand-added route on the
-// wrong channel is the whole reason to adopt one. Requiring them to agree
-// would make adoption impossible in exactly the case it exists for.
+// Channel, Environment, Hibernate and Steering are deliberately absent: those
+// are the columns the record is taking ownership OF, and a hand-added route
+// on the wrong channel is the whole reason to adopt one. Requiring them to
+// agree would make adoption impossible in exactly the case it exists for —
+// Steering named explicitly here because a record carrying
+// steering:"latency" over an unprovisioned row is a real deployment shape
+// (an operator hand-added the route before the console's steering PATCH
+// door existed to touch it), and refusing that adoption forever would buy
+// nothing: convergeOwned stamps Steering onto the row unconditionally the
+// moment adoption succeeds (ruled 2026-08-23, plan amendment b485ec5,
+// superseding this task's own first pass, which compared it here).
 //
 // Backing, Tunnel and Caps are deliberately required to be empty (unset) on
 // the existing row — registry.Route's own doc comments name these three as
@@ -233,12 +412,13 @@ func shapeMismatch(existing, want registry.Route) string {
 	}
 }
 
-// convergeOwned applies the record's Channel, Environment, StatusNamed and
-// UPSTREAM SET onto a route it owns — the columns the record is authoritative
-// for once it owns the row, whether ownership was just granted by adoption or
-// was already held by an earlier pass. Both the owned-route converge branch and
-// the adoption branch call this, so there is exactly one place these columns get
-// written from a record, never two copies drifting apart.
+// convergeOwned applies the record's Channel, Environment, StatusNamed,
+// UPSTREAM SET and Steering onto a route it owns — the columns the record is
+// authoritative for once it owns the row, whether ownership was just granted
+// by adoption or was already held by an earlier pass. Both the owned-route
+// converge branch and the adoption branch call this, so there is exactly one
+// place these columns get written from a record, never two copies drifting
+// apart.
 //
 // Addrs/Health converge UNCONDITIONALLY on divergence — no "only when the
 // record states one" guard of the kind Unit carries — and that difference is
@@ -250,6 +430,13 @@ func shapeMismatch(existing, want registry.Route) string {
 // the bucket and nothing else. Both values come from upstreamCols, the same
 // derivation the mint uses, so a route minted from a record cannot be
 // "converged" onto anything but what it already carries.
+//
+// Steering converges the same way, for the same reason: it has no supported
+// out-of-band writer either (Task 3's console door and CLI both write the
+// RECORD, never the row directly), so "" is as much an answer as "latency" —
+// a record that clears its steering opt-in must reach the row, or the
+// console's PATCH door would move the bucket and nothing else, the exact
+// silent-stomp shape the upstream-set paragraph above already documents.
 //
 // StatusNamed converges only when the record STATES it (design §3, the same
 // tri-state Hibernate carries): absent means "this record does not speak to
@@ -314,6 +501,15 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 		} else {
 			log.Printf("provision: converged %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
 				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
+		}
+	}
+	if existing.Steering != rec.Steering {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
+		} else if err := reg.SetSteering(rec.Host, rec.Steering); err != nil {
+			log.Printf("provision: converge steering on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
 		}
 	}
 }
@@ -418,7 +614,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			protect[host] = true
 			continue
 		}
-		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+		// Scope. For a home-boxed record this is the region/pool test it
+		// always was; for a static or public-addr one the region half widens
+		// to every platform box in the deployment (everywhereClass, above).
+		if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
 			continue // another agent's jurisdiction, not this pass's business
 		}
 		// Two accounts writing the same host is a collision this pass
@@ -640,6 +839,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// absence from the record set this pass just read (the bucket's own
 	// decision to retire the instance, not a guess this pass made).
 	//
+	// Scope is asked through the SAME inScope as the record scan above, with
+	// the class read off the row (everywhereRoute) because the record whose
+	// class it was is exactly what is gone. Both halves must widen together:
+	// a far box that mints a static route under the widened mint gate and then
+	// judges it out of scope here would serve a retired site forever.
+	//
 	// What reaches reg.Delete here may carry Backing, Tunnel or Caps even
 	// though shapeMismatch refuses to ADOPT a row carrying any of them: those
 	// refusals cover the adoption instant only. `carlos route -backing/-unit/
@@ -650,7 +855,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// the adoption guard is not mistaken for a standing guarantee.
 	if !readFailed {
 		for _, rt := range routes {
-			if !rt.Provisioned || rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
+			if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
 				continue
 			}
 			if _, ok := recs[rt.Host]; ok {
@@ -720,6 +925,78 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 		known[sqid] = true
 	}
 	return known, readFailed, nil
+}
+
+// ListAllRecords enumerates EVERY instance record in the deployment — the
+// same account-qualified walk Reconcile does (list accounts/ for the trusted
+// sqid set, list apps/, ParseRecordKey, Get, decode), exported for callers
+// that need deployment-GLOBAL route facts rather than one app's.
+//
+// It exists because the registry is not deployment-global truth. Routes are
+// provisioned per box: an everywhereClass record (exec/unit/socket kinds) is
+// homed to ONE box, so that host is simply absent from every other box's
+// registry. Any deployment-wide decision derived from one box's registry
+// therefore changes meaning when the work moves to a different box — which,
+// for DNS steering (internal/steering), meant a housekeeper lease migration
+// could delete a live steered host's records and NXDOMAIN it until the lease
+// came back. The records ARE the deployment's truth; this is how to read all
+// of them.
+//
+// FAIL-CLOSED, and that is the deliberate difference from Reconcile's own
+// walk. Reconcile tolerates a partial read (it logs, sets readFailed, and
+// vetoes only its removal phase) because it must still MINT on a degraded
+// pass. A caller deriving global state has no such split: a short list is
+// indistinguishable from records having been deleted, so every read failure
+// is an error and no records are returned —
+//
+//   - accounts/ listing fails, or ANY account manifest is unreadable,
+//     malformed, or disagrees with its own sqid: that account's records all
+//     fail ParseRecordKey's known-account guard and would vanish silently
+//     from the result. Fatal.
+//   - apps/ listing fails, or ANY record object will not Get. Fatal.
+//
+// A record that READS but does not decode — or whose body disagrees with its
+// own path — is the other class: a content problem in one object, which is
+// skipped and logged (Reconcile's `protect` treatment, minus the registry
+// bookkeeping). One malformed record must not blind a caller to every other.
+func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
+	known, readFailed, err := knownAccounts(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if readFailed {
+		return nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+	}
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return nil, fmt.Errorf("provision: list apps: %w", err)
+	}
+	// Sorted so the result — and anything folded from it — is stable
+	// call to call, whatever order the store lists in.
+	slices.Sort(keys)
+	var recs []Record
+	for _, key := range keys {
+		acct, app, host, ok := ParseRecordKey(key, known)
+		if !ok {
+			continue
+		}
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("provision: read record %s: %w", key, err)
+		}
+		var rec Record
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			log.Printf("provision: skipping record %s: malformed: %v", key, err)
+			continue
+		}
+		if rec.Host != host || rec.Account != acct || rec.App != app {
+			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+				key, rec.Host, rec.Account, rec.App)
+			continue
+		}
+		recs = append(recs, rec)
+	}
+	return recs, nil
 }
 
 // poolServed reports whether pool is one this box serves. An empty

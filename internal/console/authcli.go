@@ -482,6 +482,17 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
+	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
+	// recurring work, take it back, and make it fire now. The RESTART class,
+	// not the publish one — operating a running app rather than moving a
+	// version pointer — so the same Operate role reaches all four. `delete`
+	// and `run` are literal segments after the {name} wildcard, so a schedule
+	// named "delete" is still just a name; the mux prefers the literal
+	// regardless of registration order.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/schedules", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleSet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules/{name}/delete", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleRemove)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules/{name}/run", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleRun)
 	// `carlos releases retention` (issue #136): a member's ambient-prune
 	// policy — read, set, clear, preview. Same identity gates as every
 	// door here; the safety list in release.PruneEligible is what keeps a
@@ -497,6 +508,26 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/tags", svcrole.Allow(svcrole.Publish), s.handleAPITagsList)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/tags/{version}", svcrole.Allow(svcrole.Publish), s.handleAPITagGet)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/releases", svcrole.Allow(svcrole.Publish), s.handleAPIReleasesList)
+	// The pipeline API (apipipeline.go, release pipelines v2). GET is
+	// release metadata like channels/releases above — Publish reaches it.
+	// PUT rewrites the policy governing every promotion into every channel
+	// (bake, passkey, approval quorum), account authority in the same
+	// register as ledgers and store grants below — Admin-only for a
+	// SERVICE credential. svcrole.Allow() alone would be the WRONG way to
+	// say that: the empty Set is fully closed, Admin included
+	// (TestEmptySetPermitsNothingIncludingAdmin, internal/svcrole) — the
+	// same zero value svcrole.Set{} spells for the person-only doors
+	// below. Naming Admin explicitly is what actually opens the door to an
+	// admin-role service and closes it to every other role, exactly like
+	// the ledgers and store families.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/pipeline", svcrole.Allow(svcrole.Publish), s.handleAPIPipelineGet)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/pipeline", svcrole.Allow(svcrole.Admin), s.handleAPIPipelinePut)
+	// What the app is waiting on: the proposals a gated promote, fast-track
+	// or policy edit turned into (pendinghandlers.go). Read-only, and Publish
+	// like channels and releases — a proposal names no secret, and the CLI
+	// needs to see one precisely because it can never confirm one itself
+	// (spec §4: confirming takes a passkey, in the console).
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/pending", svcrole.Allow(svcrole.Publish), s.handleAPIPending)
 	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
 	// door and restore through the trashed-apps one, so each verb answers
 	// only for an app in the state it can act on — and both give a stranger
@@ -536,6 +567,12 @@ func (s *Server) registerCLIRoutes() {
 	// door, the ANSWER a credential gets here moves from 401 to 403.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Set{}, s.handleAPIInstanceEnable)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceList)
+	// Moving a route between channels (channelmove.go). The zero Set, for
+	// the manifest door's reason: this decides what a route SERVES, and a
+	// credential the app itself holds must not be able to walk its own route
+	// onto a channel whose rules it never met. Widening it later is easy;
+	// narrowing an authority already granted is not.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/channel", svcrole.Set{}, s.handleAPIInstanceChannel)
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)

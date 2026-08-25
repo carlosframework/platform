@@ -150,6 +150,18 @@ func printUsing(w io.Writer, sess *apiSession) {
 	fmt.Fprintln(w, c.muted(fmt.Sprintf("using %s as %s", sess.console, sess.address)))
 }
 
+// printProposed is the one line every guarded write (promote, rollback, a
+// `carlos pipeline` edit) prints when the console answers 202 instead of
+// landing the change (release pipelines v2 §4, Task 10 controller ruling 1):
+// a bearer token can never carry a passkey quorum, so the change is
+// recorded rather than refused outright, and the operator's next step is the
+// console URL, not a retry of this same command.
+func printProposed(w io.Writer, e *apiProposedError) {
+	c := colorFor(w)
+	fmt.Fprintf(w, "%s — needs %d confirmation(s); finish at %s\n  pending id %s\n",
+		c.warn("proposed"), e.Needed, e.ConsoleURL, e.PendingID)
+}
+
 // errorWriter paints whole lines with the "something failed" style. Every
 // verb in this binary reports failure through log.Fatal, so wrapping the
 // standard logger's output once (main) colours all of them without touching

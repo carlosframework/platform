@@ -71,10 +71,51 @@ func TestRecordMarshalOmitsAbsentShapeFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"kind", "addr", "unit", "hibernate", "environment", "status_named"} {
+	for _, key := range []string{"kind", "addr", "unit", "hibernate", "environment", "status_named", "steering"} {
 		if strings.Contains(string(body), `"`+key+`"`) {
 			t.Errorf("marshalled record carries %q when it was never set: %s", key, body)
 		}
+	}
+}
+
+// TestRecordSteeringPrePlanFixtureParses is the plan's own wire-additivity
+// demand: a record HAND-TYPED as a binary that predates the steering field
+// would have written it — a current production-shaped record (schema-1 plus
+// the shape and multi-upstream fields, the vocabulary provision's own test
+// fixtures already exercise), verbatim bytes, never round-tripped through
+// this build's Record first. It must still parse, with Steering == "" — the
+// only value that reproduces what routeFor already mints for every record
+// that predates this plan: unsteered, today's static per-host answer.
+func TestRecordSteeringPrePlanFixtureParses(t *testing.T) {
+	const preplan = `{"schema":1,"host":"ha.go.tito.io","slug":"ha","app":"tito",` +
+		`"account":"bab","pool":"tito","region":"ie","channel":"stable",` +
+		`"created_at":"2026-08-12T09:00:00Z","kind":"service",` +
+		`"addrs":["127.0.0.1:7001","127.0.0.1:7002"],` +
+		`"probe":{"path":"/up","status":200},"environment":"demo",` +
+		`"status_named":true}`
+	var rec Record
+	if err := json.Unmarshal([]byte(preplan), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Steering != "" {
+		t.Errorf("Steering = %q, want empty — a pre-plan record names no opinion", rec.Steering)
+	}
+	if !ValidSteering(rec.Steering) {
+		t.Error("the zero value must itself be valid — every record ever written must pass this door unchanged")
+	}
+	// Confirm nothing ELSE about the record's own established shape was
+	// disturbed by adding the new field.
+	if rec.Host != "ha.go.tito.io" || rec.Pool != "tito" || len(rec.Addrs) != 2 || rec.Environment != "demo" {
+		t.Fatalf("pre-plan fixture's own fields mis-parsed: %+v", rec)
+	}
+	// Round trip: re-marshaling must not sprout a "steering" key for a
+	// record that never carried one.
+	body, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), `"steering"`) {
+		t.Errorf("re-marshaled pre-plan record carries steering: %s", body)
 	}
 }
 
@@ -557,6 +598,19 @@ func TestValidKind(t *testing.T) {
 	}
 }
 
+func TestValidSteering(t *testing.T) {
+	for _, s := range []string{"", "latency"} {
+		if !ValidSteering(s) {
+			t.Errorf("ValidSteering(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"Latency", "geo", "LATENCY", " latency", "latency "} {
+		if ValidSteering(s) {
+			t.Errorf("ValidSteering(%q) = true, want false", s)
+		}
+	}
+}
+
 func TestValidateShape(t *testing.T) {
 	yes := true
 	base := Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
@@ -576,6 +630,7 @@ func TestValidateShape(t *testing.T) {
 		{"service with addr", with(func(r *Record) { r.Kind = "service"; r.Addr = "127.0.0.1:8090" })},
 		{"static", with(func(r *Record) { r.Kind = "static" })},
 		{"explicitly non-hibernating instance", with(func(r *Record) { r.Hibernate = new(bool) })},
+		{"steered instance", with(func(r *Record) { r.Steering = "latency" })},
 	}
 	for _, c := range ok {
 		if err := ValidateShape(c.rec); err != nil {
@@ -592,6 +647,7 @@ func TestValidateShape(t *testing.T) {
 		{"addr with garbage port", with(func(r *Record) { r.Addr = "127.0.0.1:abc" })},
 		{"unit typo", with(func(r *Record) { r.Unit = "console" })},
 		{"bad environment name", with(func(r *Record) { r.Environment = "Demo" })},
+		{"bad steering value", with(func(r *Record) { r.Steering = "geo" })},
 		{"service with no addr", with(func(r *Record) { r.Kind = "service" })},
 		{"static with addr", with(func(r *Record) { r.Kind = "static"; r.Addr = "127.0.0.1:8090" })},
 		{"static with unit", with(func(r *Record) { r.Kind = "static"; r.Unit = "console.service" })},

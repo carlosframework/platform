@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/schedule"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -318,6 +319,24 @@ type apiChannel struct {
 	PromotedAt string
 	Rung       string
 	Err        string
+}
+
+// apiChannelsResult is what `channels` returns: the channel rows plus the
+// app's declared pipeline (release pipelines v2, Task 11), folded down to
+// the two facts a deploy-side caller actually needs — where a release
+// enters and the full order — rather than re-exposing release.Pipeline's
+// whole shape over the wire a second time.
+//
+// PipelineEntry == "" means "no pipeline" — a legacy app on the implicit
+// edge/beta/stable ladder, OR a console whose pipeline read failed
+// (handleAPIChannels omits both pipeline_entry/pipeline_channels rather
+// than failing the listing; this client-side type does not need to tell
+// the two apart, since either way there is no entry channel to fall back
+// to and the caller's existing no-pipeline behaviour is exactly right).
+type apiChannelsResult struct {
+	Channels         []apiChannel
+	PipelineEntry    string
+	PipelineChannels []string
 }
 
 // apiPromoteResult and apiShipResult carry the one fact Task 5 needs to
@@ -781,12 +800,17 @@ func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []
 	return s.sendJSON(ctx, http.MethodPost, path, in)
 }
 
-// stableRefusal decodes handleAPIPromote/handleAPIRollback's 403 shape
-// ({"error", "console_url"}) and, when it matches, returns the error the
-// caller should see: the console's own refusal text plus where to finish
-// the job — a passkey step-up has no bearer-token equivalent, so stable
-// promotion/rollback always ends here, never on this machine.
-func stableRefusal(status int, body []byte) (error, bool) {
+// consoleRefusal decodes the generalized {"error", "console_url"} 403 shape
+// every guarded write door in this family answers with — handleAPIPromote
+// and handleAPIRollback's stable/passkey refusal (apicli.go) and
+// handleAPIPipelinePut's own passkey-rule refusal (release pipelines v2
+// §5) alike — and, when it matches, returns the error the caller should
+// see: the console's own refusal text plus where to finish the job. A
+// passkey step-up has no bearer-token equivalent, so a channel that demands
+// one always ends here, never on this machine. Named for what it now covers
+// (not only stable) since Task 10 widened its call sites beyond promote and
+// rollback to `carlos pipeline`'s own writes.
+func consoleRefusal(status int, body []byte) (error, bool) {
 	if status != http.StatusForbidden {
 		return nil, false
 	}
@@ -800,17 +824,61 @@ func stableRefusal(status int, body []byte) (error, bool) {
 	return fmt.Errorf("%s\n  %s", refusal.Error, refusal.ConsoleURL), true
 }
 
+// apiProposedError is what a guarded write (promote, rollback, or a
+// `carlos pipeline` edit that touches an already-guarded channel) returns
+// instead of landing: the console answered 202, spec §4's bearer-token
+// shape — a token can never carry a passkey quorum, so the change is
+// recorded at zero confirmations and must be finished in the console. Every
+// caller here must check for this with errors.As and print it rather than
+// let it fall through to apiErrorFromBody, which would otherwise report the
+// misleading "unexpected response (status 202)" (the CLI-lies-about-its-
+// outcome bug this type exists to close).
+type apiProposedError struct {
+	PendingID  string
+	Needed     int
+	Confirmed  int
+	ConsoleURL string
+}
+
+func (e *apiProposedError) Error() string {
+	return fmt.Sprintf("proposed — needs %d confirmation(s); finish at %s", e.Needed, e.ConsoleURL)
+}
+
+// proposedFromBody decodes a 202's body — proposeOverAPI's
+// {"result","pending_id","needed","confirmed","console_url"} shape
+// (pendinghandlers.go) — into an *apiProposedError. The body is decoded
+// best-effort: even an unreadable one still yields a usable error, because
+// the status code alone already says "proposed", and dropping the whole
+// thing here would lose the console_url an operator needs to actually
+// finish the job.
+func proposedFromBody(body []byte) error {
+	var res struct {
+		PendingID  string `json:"pending_id"`
+		Needed     int    `json:"needed"`
+		Confirmed  int    `json:"confirmed"`
+		ConsoleURL string `json:"console_url"`
+	}
+	json.Unmarshal(body, &res)
+	return &apiProposedError{PendingID: res.PendingID, Needed: res.Needed, Confirmed: res.Confirmed, ConsoleURL: res.ConsoleURL}
+}
+
 // promote asks the console to promote version onto channel. The response's
 // "result" is the one field read here — "noop" when the ladder already had
 // this version on this channel — because everything else the response
 // carries (RUNG names in From/To) is not what the caller prints: the CLI
 // already knows the version/channel it asked for and prints those, never
 // res.From/res.To.
-func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string) (apiPromoteResult, error) {
+//
+// hotfix rides along as a plain field (release pipelines v2, Task 10): the
+// console's promote door reads it strictly after its own rules decision
+// (handleAPIPromote's doc comment), so sending it is never itself a bypass
+// of anything this call site doesn't already ask for.
+func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix bool) (apiPromoteResult, error) {
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
-	}{version, channel}
+		Hotfix  bool   `json:"hotfix,omitempty"`
+	}{version, channel, hotfix}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
@@ -825,7 +893,10 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 		}
 		return apiPromoteResult{NoOp: res.Result == "noop", Held: res.Held}, nil
 	}
-	if refErr, ok := stableRefusal(status, body); ok {
+	if status == http.StatusAccepted {
+		return apiPromoteResult{}, proposedFromBody(body)
+	}
+	if refErr, ok := consoleRefusal(status, body); ok {
 		return apiPromoteResult{}, refErr
 	}
 	return apiPromoteResult{}, apiErrorFromBody(status, body)
@@ -902,7 +973,12 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 
 // rollback asks the console to roll channel back to its previous version.
 // There is no noop case for a rollback — it either has a previous version to
-// land on (409 if not) or it doesn't — so this stays error-only.
+// land on (409 if not) or it doesn't. It DOES have a proposed case, exactly
+// as promote does: a pipelined channel that demands promote_approvals turns
+// this into a 202 (handleAPIRollback, apicli.go), which is why this can no
+// longer stay error-or-nil — *apiProposedError is a real, expected return
+// alongside a genuine failure, and runRollback tells them apart with
+// errors.As.
 func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string) error {
 	in := struct {
 		Channel string `json:"channel"`
@@ -914,7 +990,10 @@ func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel strin
 	if status == http.StatusOK {
 		return nil
 	}
-	if refErr, ok := stableRefusal(status, body); ok {
+	if status == http.StatusAccepted {
+		return proposedFromBody(body)
+	}
+	if refErr, ok := consoleRefusal(status, body); ok {
 		return refErr
 	}
 	return apiErrorFromBody(status, body)
@@ -955,6 +1034,141 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	var res apiRestartResult
 	if err := json.Unmarshal(body, &res); err != nil {
 		return apiRestartResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiScheduleList mirrors handleAPIScheduleList's wire shape
+// (internal/console/apischedule.go's scheduleAnswer) byte for byte — this
+// binary never imports internal/console, so the shape is redeclared here
+// rather than shared. Three of the four schedule doors answer with this;
+// scheduleRun answers with its own small {"requested":...} shape instead,
+// since a run touches no declaration.
+type apiScheduleList struct {
+	Account   string              `json:"account"`
+	App       string              `json:"app"`
+	Schedules []schedule.Schedule `json:"schedules"`
+	Instances []schedule.Status   `json:"instances"`
+	UpdatedAt string              `json:"updated_at"`
+}
+
+// scheduleDoorNotFoundErr is restart's own 404 widening, renamed: ls and
+// set carry no {name} segment, so a 404 from either can only be the
+// account/app membership gate (apiAccountApp) or a console that predates
+// this door at all.
+func scheduleDoorNotFoundErr() error {
+	return fmt.Errorf("%w — or this console predates `carlos schedule` "+
+		"(no schedule door on it at all), in which case redeploy the console first", notFoundErr())
+}
+
+// scheduleNameNotFoundErr widens scheduleDoorNotFoundErr for rm and run:
+// their {name} segment adds a THIRD cause behind the same byte-identical
+// 404 (declaredSchedule, internal/console/apischedule.go, answers an
+// undeclared name with the same http.NotFound apiAccountApp's membership
+// gate uses) — a probe must not be able to tell any of the three apart, so
+// the message names all of them, cheapest fix first.
+func scheduleNameNotFoundErr() error {
+	return fmt.Errorf("%w, or -name is not declared — or this console predates `carlos schedule` "+
+		"(no schedule door on it at all), in which case redeploy the console first", notFoundErr())
+}
+
+// scheduleList asks the console what app has declared plus what every
+// instance last reported (handleAPIScheduleList). A read: no write budget,
+// no audit line on the console side.
+func (s *apiSession) scheduleList(ctx context.Context, a apiAcct, app string) (apiScheduleList, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/schedules"))
+	if err != nil {
+		return apiScheduleList{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleList{}, scheduleDoorNotFoundErr()
+		}
+		return apiScheduleList{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleList
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleList{}, fmt.Errorf("schedule ls: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// scheduleSet asks the console to declare or replace sc by name
+// (handleAPIScheduleSet). The console re-validates sc.Validate() itself —
+// this call's caller (schedule.go's runScheduleSet) has already run the
+// same check, so most bad requests never reach here at all, but the
+// console's answer is what actually lands, never assumed.
+func (s *apiSession) scheduleSet(ctx context.Context, a apiAcct, app string, sc schedule.Schedule) (apiScheduleList, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules"), sc)
+	if err != nil {
+		return apiScheduleList{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleList{}, scheduleDoorNotFoundErr()
+		}
+		return apiScheduleList{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleList
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleList{}, fmt.Errorf("schedule set: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// scheduleRemove asks the console to drop name (handleAPIScheduleRemove).
+func (s *apiSession) scheduleRemove(ctx context.Context, a apiAcct, app, name string) (apiScheduleList, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules/"+url.PathEscape(name)+"/delete"), struct{}{})
+	if err != nil {
+		return apiScheduleList{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleList{}, scheduleNameNotFoundErr()
+		}
+		return apiScheduleList{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleList
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleList{}, fmt.Errorf("schedule rm: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiScheduleRunResult is handleAPIScheduleRun's answer:
+// {"requested":true,"account","app","name"} — the console's CANONICAL
+// account sqid and app name, since the segment the caller typed may have
+// been a name resolved server-side (restart's apiRestartResult, verbatim
+// reasoning; review finding on 23966c9: printing the locally-resolved
+// segment here diverged from ls/set/rm, which all print what the console
+// echoed back).
+type apiScheduleRunResult struct {
+	Requested bool   `json:"requested"`
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	Name      string `json:"name"`
+}
+
+// scheduleRun asks the console to touch name's run signal
+// (handleAPIScheduleRun) — TouchRun's etag movement, never its content, is
+// the signal every box's converge pass acts on, restart-gen's own
+// mechanism. The response's canonical account/app/name are decoded and
+// returned so the caller prints the SAME kind of canonical value
+// ls/set/rm do, never the segment this terminal happened to resolve.
+func (s *apiSession) scheduleRun(ctx context.Context, a apiAcct, app, name string) (apiScheduleRunResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/schedules/"+url.PathEscape(name)+"/run"), struct{}{})
+	if err != nil {
+		return apiScheduleRunResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiScheduleRunResult{}, scheduleNameNotFoundErr()
+		}
+		return apiScheduleRunResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiScheduleRunResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiScheduleRunResult{}, fmt.Errorf("schedule run: unreadable response: %w", err)
 	}
 	return res, nil
 }
@@ -1008,14 +1222,15 @@ func decodeRetention(status int, body []byte, err error) (apiRetentionResult, er
 	return res, nil
 }
 
-// channels reads one app's channel ladder through the console.
-func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
+// channels reads one app's channel ladder — and its pipeline envelope, when
+// the console carries one — through the console.
+func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiChannelsResult, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))
 	if err != nil {
-		return nil, err
+		return apiChannelsResult{}, err
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return apiChannelsResult{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Channels []struct {
@@ -1025,13 +1240,29 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]api
 			Rung       string `json:"rung"`
 			Error      string `json:"error"`
 		} `json:"channels"`
+		// PipelineEntry/PipelineChannels are two flat, top-level keys — NOT
+		// nested under a "pipeline" object — deliberately distinct from the
+		// full release.Pipeline object `carlos pipeline` reads under that
+		// name (review fix round 1: the same JSON key meaning an object on
+		// one door and a string on another was a trap for any future
+		// consumer). Both are absent together for BOTH "no pipeline key at
+		// all" (an older console) and "this app has no pipeline" (a
+		// confirmed-legacy app) AND a pipeline read failure server-side —
+		// this client has no need to tell those apart; see
+		// apiChannelsResult's doc comment.
+		PipelineEntry    string   `json:"pipeline_entry"`
+		PipelineChannels []string `json:"pipeline_channels"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("channels: unreadable response: %w", err)
+		return apiChannelsResult{}, fmt.Errorf("channels: unreadable response: %w", err)
 	}
-	out := make([]apiChannel, len(res.Channels))
+	out := apiChannelsResult{
+		Channels:         make([]apiChannel, len(res.Channels)),
+		PipelineEntry:    res.PipelineEntry,
+		PipelineChannels: res.PipelineChannels,
+	}
 	for i, ch := range res.Channels {
-		out[i] = apiChannel{
+		out.Channels[i] = apiChannel{
 			Channel: ch.Channel, Version: ch.Version,
 			PromotedAt: ch.PromotedAt, Rung: ch.Rung, Err: ch.Error,
 		}
@@ -1650,6 +1881,164 @@ func (s *apiSession) configSync(ctx context.Context, a apiAcct, app string) erro
 	return nil
 }
 
+// ---- pipeline + pending (release pipelines v2, Task 10) -------------------
+
+// apiPipelineChannel mirrors release.PipelineChannel/ChannelRules across the
+// wire, but FLAT rather than nested — Passkey/PromoteApprovals/
+// ChangeApprovals sit alongside Name/Bake here, one struct a `carlos
+// pipeline` verb can build and mutate directly, rather than a Rules
+// sub-struct every call site would have to reach through. MarshalJSON/
+// UnmarshalJSON below fold that flat shape back onto the server's nested
+// {"name","bake","rules":{"passkey","promote_approvals","change_approvals"}}
+// wire shape (internal/release/pipeline.go) exactly, field for field and
+// omitempty for omitempty — a template PUT (ruling: any template that sets a
+// rule also sets change_approvals) depends on this producing exactly the
+// same bytes handleAPIPipelinePut already accepts from the console's own
+// settings form.
+type apiPipelineChannel struct {
+	Name             string
+	Bake             string
+	Passkey          bool
+	PromoteApprovals int
+	ChangeApprovals  int
+}
+
+func (c apiPipelineChannel) MarshalJSON() ([]byte, error) {
+	type rules struct {
+		Passkey          bool `json:"passkey,omitempty"`
+		PromoteApprovals int  `json:"promote_approvals,omitempty"`
+		ChangeApprovals  int  `json:"change_approvals,omitempty"`
+	}
+	type wire struct {
+		Name  string `json:"name"`
+		Bake  string `json:"bake,omitempty"`
+		Rules *rules `json:"rules,omitempty"`
+	}
+	w := wire{Name: c.Name, Bake: c.Bake}
+	if c.Passkey || c.PromoteApprovals != 0 || c.ChangeApprovals != 0 {
+		w.Rules = &rules{Passkey: c.Passkey, PromoteApprovals: c.PromoteApprovals, ChangeApprovals: c.ChangeApprovals}
+	}
+	return json.Marshal(w)
+}
+
+func (c *apiPipelineChannel) UnmarshalJSON(b []byte) error {
+	var w struct {
+		Name  string `json:"name"`
+		Bake  string `json:"bake"`
+		Rules struct {
+			Passkey          bool `json:"passkey"`
+			PromoteApprovals int  `json:"promote_approvals"`
+			ChangeApprovals  int  `json:"change_approvals"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	c.Name, c.Bake = w.Name, w.Bake
+	c.Passkey, c.PromoteApprovals, c.ChangeApprovals = w.Rules.Passkey, w.Rules.PromoteApprovals, w.Rules.ChangeApprovals
+	return nil
+}
+
+// apiPipeline is GET/PUT .../pipeline's whole-body shape: the ordered
+// channel list, nothing else — Account/App/Actor/SetAt (release.Pipeline's
+// own extra fields) are server bookkeeping this client has no use for and
+// never sends back.
+type apiPipeline struct {
+	Channels []apiPipelineChannel `json:"channels"`
+}
+
+// pipelineGet reads an app's declared pipeline. A nil return (with a nil
+// error) is spec §2's genuine "no pipeline.json" case — GET answers 200 with
+// a null "pipeline" field for it (handleAPIPipelineGet) — never conflated
+// with a read failure, which comes back as a non-nil error instead.
+func (s *apiSession) pipelineGet(ctx context.Context, a apiAcct, app string) (*apiPipeline, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/pipeline"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Pipeline *apiPipeline `json:"pipeline"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("pipeline: unreadable response: %w", err)
+	}
+	return res.Pipeline, nil
+}
+
+// pipelinePut replaces an app's channel list. Three outcomes, and a
+// `carlos pipeline` verb must tell them apart:
+//
+//   - 200: the edit landed. The returned *apiPipeline is the console's own
+//     echo of what it stored (SetAt included server-side, though this
+//     client only reads Channels back out of it).
+//   - 202: the edit touched a channel the CURRENTLY STORED pipeline already
+//     guards with change_approvals (guardedEdit, apipipeline.go) — it
+//     becomes a proposal at zero confirmations rather than landing. Returned
+//     as *apiProposedError, not folded into the generic error path, so the
+//     caller can print the "proposed" line instead of failing outright.
+//   - anything else: a genuine refusal — validation (422), a lost CAS race
+//     (409), a passkey-only channel with no approvals to propose against
+//     (403, via consoleRefusal), or a store failure (502).
+func (s *apiSession) pipelinePut(ctx context.Context, a apiAcct, app string, channels []apiPipelineChannel) (*apiPipeline, error) {
+	in := struct {
+		Channels []apiPipelineChannel `json:"channels"`
+	}{channels}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/pipeline"), in)
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case http.StatusOK:
+		var res struct {
+			Pipeline apiPipeline `json:"pipeline"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			return nil, fmt.Errorf("pipeline: unreadable response: %w", err)
+		}
+		return &res.Pipeline, nil
+	case http.StatusAccepted:
+		return nil, proposedFromBody(body)
+	}
+	if refErr, ok := consoleRefusal(status, body); ok {
+		return nil, refErr
+	}
+	return nil, apiErrorFromBody(status, body)
+}
+
+// apiPending is one row of `carlos pipeline`'s pending-changes list — the
+// CLI's read-only window onto a quorum in progress, since the CLI itself can
+// never confirm one (spec §4: confirmation is passkey-backed, browser-only).
+type apiPending struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Summary   string `json:"summary"`
+	Confirmed int    `json:"confirmed"`
+	Needed    int    `json:"needed"`
+}
+
+// pendingList reads what an app is waiting on. Always read-only and
+// Publish-reachable, like channels/releases (handleAPIPending's own doc
+// comment) — a pending change names no secret.
+func (s *apiSession) pendingList(ctx context.Context, a apiAcct, app string) ([]apiPending, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/pending"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Pending []apiPending `json:"pending"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("pending: unreadable response: %w", err)
+	}
+	return res.Pending, nil
+}
+
 // deleteJSON runs one DELETE and hands back the status and raw body without
 // interpreting a non-200 as an error itself — getJSON's plumbing with the
 // method swapped, for the instance-record retire door (issue #66), the one
@@ -1690,6 +2079,40 @@ type apiInstanceManifest struct {
 	Seed    []string `json:"seed"`
 }
 
+// enableError carries the instances-manifest door's STATUS alongside its
+// message. apiErrorFromBody collapses a refusal to its sentence, which is
+// right for a message a member reads and wrong for a decision a caller has
+// to make: the deploy mint must tell "this deployment has no platform host
+// to give" from "your credential just lost authority", and reading English
+// to do it is the mistake errAmbiguousChannel's comment records. Same shape
+// as domainListError, for the same reason.
+type enableError struct {
+	status int
+	msg    string
+}
+
+func (e *enableError) Error() string { return e.msg }
+
+// enableUnavailable reports whether the deployment simply has no platform
+// host for this app: no apps domain configured at all (503), or an
+// instance domain an operator pinned elsewhere in store mode (409), which
+// this door refuses to speak for. Both mean "ask the member for a hostname
+// instead"; every other status is a real failure and must not be swallowed.
+//
+// The 409 is deliberately imprecise: the door also answers 409 for a lost
+// CAS race ("instance settings changed while this request was in flight"),
+// which is transient and would be better retried than fallen back from.
+// Telling the two apart needs the message, and reading English to make a
+// control-flow decision is the mistake this type exists to avoid — so both
+// take the fallback, and the caller PRINTS the door's own sentence, which
+// says "try again" in the transient case. A wrong branch here costs one
+// re-run, never a wrong record.
+func enableUnavailable(err error) bool {
+	var ee *enableError
+	return errors.As(err, &ee) &&
+		(ee.status == http.StatusServiceUnavailable || ee.status == http.StatusConflict)
+}
+
 // instancesEnable asks the console to write (or update) the app's instances
 // manifest under the account's own platform subdomain — the member-facing
 // half of `carlos instances enable` (issue #66). channel and seed are
@@ -1706,7 +2129,7 @@ func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string,
 		return apiInstanceManifest{}, err
 	}
 	if status != http.StatusOK {
-		return apiInstanceManifest{}, apiErrorFromBody(status, body)
+		return apiInstanceManifest{}, &enableError{status: status, msg: apiErrorFromBody(status, body).Error()}
 	}
 	var out apiInstanceManifest
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -1758,6 +2181,11 @@ type apiInstanceRecord struct {
 	// list-only best-effort read of the fleet's own snapshots, not something
 	// either write path computes.
 	Upstreams []apiUpstreamState `json:"upstreams,omitempty"`
+	// Steering is the record's DNS steering opt-in (multi-region-steering
+	// plan, Task 3): "" (today's static per-host answer) or "latency". Empty
+	// on a pre-steering console's response too — the field predates it, not
+	// a proof steering is off.
+	Steering string `json:"steering"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -1794,14 +2222,15 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
 		Host    string            `json:"host"`
 		Region  string            `json:"region,omitempty"`
 		Channel string            `json:"channel,omitempty"`
+		Kind    string            `json:"kind,omitempty"`
 		Addrs   []string          `json:"addrs,omitempty"`
 		Probe   *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, addrs, probe}
+	}{host, region, channel, kind, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -1812,6 +2241,32 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("instances create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetChannel moves one route onto a different release channel —
+// `carlos instances set-channel`, the CLI front over
+// handleAPIInstanceChannel. A gated move comes back as a 202 the same way a
+// gated promote does, so the caller gets an *apiProposedError naming where
+// to finish rather than a refusal that reads like a failure.
+func (s *apiSession) instanceSetChannel(ctx context.Context, a apiAcct, app, host, channel string) (apiInstanceRecord, error) {
+	in := struct {
+		Channel string `json:"channel"`
+	}{channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)+"/channel"), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status == http.StatusAccepted {
+		return apiInstanceRecord{}, proposedFromBody(body)
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-channel: unreadable response: %w", err)
 	}
 	return out, nil
 }
@@ -1847,6 +2302,30 @@ func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, h
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("instances set-upstreams: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetSteering asks the console to repoint one instance's DNS
+// steering opt-in — `carlos steering`, the CLI front over
+// handleAPIInstanceUpdate's PATCH (Task 3, multi-region-steering plan).
+// steering is always sent (never omitted): unlike addrs/probe there is no
+// "leave it alone" spelling this verb needs — every invocation states the
+// value the caller wants, "latency" or "" (off).
+func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, host, steering string) (apiInstanceRecord, error) {
+	in := struct {
+		Steering string `json:"steering"`
+	}{steering}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("steering: unreadable response: %w", err)
 	}
 	return out, nil
 }

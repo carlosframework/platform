@@ -65,14 +65,22 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "steering":
+		runSteering(args)
+	case "schedule":
+		runSchedule(args)
 	case "economics":
 		runEconomics(args)
 	case "store":
 		runStore(args)
+	case "email":
+		runEmail(args)
 	case "logs":
 		runLogs(args)
 	case "channels":
 		runChannels(args)
+	case "pipeline":
+		runPipeline(args)
 	case "releases":
 		// One sub-verb, `retention` — the `carlos version target` judgment
 		// call: flags-only verbs stay flat until a word genuinely names a
@@ -152,16 +160,23 @@ Your apps — ship and run software on a CARLOS deployment
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
+  schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
+  email           tenant email sending: enable | domains add | status | test |
+                   credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
+  pipeline        show or shape an app's release channels
   releases        every version shipped, newest first, with labels and tags
   version target  the semver ship counts iterations under: print it, or set
                    it — "carlos version target -app <a> 0.5.0"
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
-                   set-upstreams
+                   set-upstreams | set-channel — set-channel is the only
+                   door onto which channel a route follows
+  steering        opt an instance into DNS latency steering, or back off —
+                   -app <a> -host <h> latency|off (shared pool only, v1)
   routes          an app's routes and what each is bound to: upstream,
                    channel, config environment, status
   domains         a customer's own hostname attached to an app's route:

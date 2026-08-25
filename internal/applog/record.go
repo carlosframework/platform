@@ -63,7 +63,7 @@ func levelRank(level string) int {
 func ValidLevel(s string) bool { return levelRank(s) >= 0 }
 
 // Record is one log line on the wire — one JSONL line inside a chunk.
-// Additive shape (CLAUDE.md rule): every field but TS and Msg is omitempty,
+// Additive shape (AGENTS.md rule): every field but TS and Msg is omitempty,
 // unknown keys are ignored on read, and anything written before a shape
 // change must still parse. TS is the box clock in UTC; cross-box order is
 // best-effort by TS with (Box, Seq) as tiebreak — per-box order is the only

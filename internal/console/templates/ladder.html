@@ -1,4 +1,10 @@
 {{define "ladder"}}
+{{if $.Detail.Pipeline}}
+<h2>Pipeline</h2>
+<p class="small">Every version moves through these channels in order — the first is where
+<code>carlos deploy</code> lands. Promoting moves it one step up; whatever follows that step
+picks it up. Each channel's own rules, not a fixed name, decide what it takes to get there.</p>
+{{else}}
 <h2>The ladder</h2>
 <p class="small">Every version climbs the same steps — canary (test) → edge → beta → stable (live).
 Promoting moves it one step up; whatever follows that step picks it up.</p>
@@ -52,6 +58,7 @@ Promoting moves it one step up; whatever follows that step picks it up.</p>
   {{end}}
 </div>
 {{end}}
+{{end}}
 <ol class="ladder">
   {{range .Detail.Ladder}}
   <li class="rung" id="rung-{{.Rung}}">
@@ -99,7 +106,7 @@ Promoting moves it one step up; whatever follows that step picks it up.</p>
     {{if .Up}}
     <div class="step">
       {{icon "arrow-down"}}
-      {{if and .Up.Version $.CanPromote $.IsOwner}}
+      {{if and .Up.Version $.CanPromote (or $.Detail.Pipeline $.IsOwner)}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="channel" value="{{.Up.To}}">

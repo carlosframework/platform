@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -366,6 +367,36 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail(purgeAdvice(err, app))
 		return
 	}
+	// R5 (review follow-up): this refusal — "there is an email estate but
+	// no MailProvisioner to tear it down with" — is read and checked BEFORE
+	// the store teardown below, not after. It used to sit next to the
+	// mail.Teardown call further down, which is AFTER objstore.Teardown
+	// already destroys the object store — so a purge that was always going
+	// to be refused destroyed the store first. Hoisted here, matching how
+	// appsettings.go's store-destroy door already orders its own
+	// backend-missing checks before either destructive call. mrec and
+	// mailEstate are reused below, at the actual mail.Teardown call, so the
+	// two can never disagree about what estate exists.
+	mrec, _, mrerr := mail.Get(r.Context(), s.cfg.Releases, acct.Sqid, app)
+	if mrerr != nil {
+		log.Printf("console: purge mail read %s/%s: %v", acct.Sqid, app, mrerr)
+		fail("Could not read “" + app + "”'s email record — nothing was deleted; try again.")
+		return
+	}
+	mailEstate := mrec != nil && (mrec.Provisioned != nil || len(mrec.Standalone) > 0)
+	if !mailEstate {
+		// A domain claim can exist with no delivered credential at all —
+		// `carlos email domains add` alone, never followed by `enable` —
+		// and mail.Teardown releases that claim too. The audit trail
+		// below should say so.
+		if doms, derr := s.mailAppDomains(r.Context(), acct, app); derr == nil && len(doms) > 0 {
+			mailEstate = true
+		}
+	}
+	if mailEstate && s.cfg.MailProvisioner == nil {
+		fail("“" + app + "” has a provisioned email credential, and this console has no SES backend configured — it cannot be deleted here until email is torn down.")
+		return
+	}
 	// A provisioned store is torn down BEFORE the prefix sweep — this door
 	// is the only purge path with backend authority (objstore spec §9;
 	// box-side auto-purge refuses via release.ErrStoreProvisioned). Failure
@@ -402,6 +433,37 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: purge store read %s/%s: %v", acct.Sqid, app, rerr)
 		fail("Could not read “" + app + "”'s object-store record — nothing was deleted; try again.")
 		return
+	}
+	// An email estate is torn down BEFORE the prefix sweep too, for the
+	// identical reason the store is above (I2, review follow-up):
+	// mail.Teardown is the ONLY place that releases this app's domain
+	// claims — the create-only global gate at
+	// email/domain-claims/<domain>.json (spec §4a) — and release.PurgeApp
+	// below deletes email.json out from under it. Without this, a purged
+	// app leaves a live IAM user with an active key, its SES identity, its
+	// published DNS, and — worst — a domain claim that DomainRecord.Apps
+	// can never again name this (now-deleted) app to release: the domain
+	// is denied to every CARLOS account, including its rightful owner,
+	// permanently.
+	//
+	// mail.Teardown is nil-record-safe (it sweeps this account's domain
+	// records and this app's ORPHANED claims even when the app never
+	// declared email at all — its own doc comment), so it runs whenever a
+	// MailProvisioner is configured, not only when a Provisioned/Standalone
+	// estate is already known to exist. mrec and mailEstate were already
+	// computed and refused on above (R5), before the store teardown ran.
+	if s.cfg.MailProvisioner != nil {
+		mctx, mcancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
+		defer mcancel()
+		mdep, mwriter := s.mailDeploymentFor()
+		if terr := mail.Teardown(mctx, s.cfg.Releases, s.cfg.MailProvisioner, mwriter, mdep, acct.Sqid, app); terr != nil {
+			log.Printf("console: purge mail teardown %s/%s: %v", acct.Sqid, app, terr)
+			fail("Could not tear down “" + app + "”'s email estate — nothing was deleted; try again.")
+			return
+		}
+		if mailEstate {
+			s.audit(acct, app, addr, "email-teardown", "tore down the email estate (credentials, IAM principal, domain claims) during permanent deletion")
+		}
 	}
 	if err := release.PurgeApp(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now()); err != nil {
 		log.Printf("console: purge %s/%s: %v", acct.Sqid, app, err)

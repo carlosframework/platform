@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -203,11 +204,13 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 }
 
 const instancesRecordsUsage = `usage: carlos instances create -app <a> -host <h> [-region <r>] [-channel <c>]
+                                [-kind instance|service|static]
                                 [-addr <a:p,...>] [-health-path <p>] [-health-status <n>]
        carlos instances list          -app <a> [-match <substr>] [-health <slug>]
        carlos instances delete        -app <a> -host <h>
        carlos instances set-upstreams -app <a> -host <h> [-addrs <a:p,...>]
                                        [-health-path <p>] [-health-status <n>]
+       carlos instances set-channel   -app <a> -host <h> -channel <c>
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
@@ -219,6 +222,11 @@ box's reconcile pass materializes the route. Common flags:
 
 create-only flags:
 
+  -kind          <k>        route class: instance (default) | service | static.
+                             A static record serves a file tree straight off
+                             its channel pointer — no process, no upstream —
+                             which is what "carlos deploy -kind static" mints
+                             for an app's platform host
   -addr          <a:p,...>  comma-separated TCP upstream set, host:port each
                              (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means
                              the platform's own default upstream
@@ -234,6 +242,12 @@ list-only flags:
   -match  <substr>  only hosts containing this substring
   -health <slug>    only this state: running, serving, setting-up, asleep,
                      no-readings, not-responding, failed
+
+set-channel moves ONE route onto a different release channel. The channel
+lives in the instance record, which the box converges the route from every
+pass — so this is the verb that changes it, not "carlos route -channel",
+which edits a row the next reconcile overwrites. A move that the app's
+pipeline gates is proposed and finished in the console, like a promote.
 
 set-upstreams-only flags:
 
@@ -282,6 +296,7 @@ func runInstancesCreate(args []string) {
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
 	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
+	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
 	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
@@ -301,7 +316,8 @@ func runInstancesCreate(args []string) {
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
-		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel), addrs, probe)
+		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
+		strings.TrimSpace(*kind), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
@@ -430,8 +446,9 @@ func runInstancesDelete(args []string) {
 // spec §9).
 //
 // Neither -addrs nor a -health-* flag is required by this parser: the
-// console's own refusal ("nothing to update — send addrs, probe, or both")
-// is left to fire when a caller gives neither, so that refusal's wording
+// console's own refusal ("nothing to update — send addrs, probe, steering,
+// or a combination") is left to fire when a caller gives neither, so that
+// refusal's wording
 // reaches the operator verbatim rather than being paraphrased here — the
 // self-review rule this task carries (ValidateShape's own sentences are
 // operator guidance, not something to summarize).
@@ -477,4 +494,159 @@ func runInstancesSetUpstreams(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("updated upstreams for"), rec.Host)
 	mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
+}
+
+// requireSteeringAPISession resolves signed-in mode for `carlos steering`,
+// refusing direct-bucket mode with THIS verb's own name in the message — the
+// requireRestartAPISession precedent (restart.go), not requireAPISession's:
+// steering is a top-level verb ("carlos steering", not "carlos instances
+// steering"), so requireAPISession's hardcoded "carlos instances %s" would
+// name a command that does not exist.
+func requireSteeringAPISession(consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos steering works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Steering is a console-authorized\n" +
+			"write, the same family instance records belong to; unset the store env and run:\n" +
+			"carlos auth login -console <url>.")
+	}
+	return sess
+}
+
+const steeringUsage = `usage: carlos steering -app <a> -host <h> latency|off
+
+Sets an instance's DNS steering opt-in — a top-level verb, not an
+"instances" sub-verb, because unlike set-upstreams this is not repointing a
+route's upstreams: it decides whether the host's DNS answer varies by
+requester at all.
+
+  latency   opt into a Route53 latency record per armed edge — the nearest
+            edge answers, instead of today's single static answer
+  off       clear the opt-in — back to today's static per-host answer
+
+flags:
+  -app        <a>       app the instance belongs to
+  -host       <h>       instance host to steer
+  -account    <a>       account (sqid or name; default "ops")
+  -account-id <id>      account sqid, matched as a sqid ONLY
+  -console    <origin>  console to act through (default: the only logged-in one)
+
+v1 constraint: steering requires the shared pool (-pool "" on the app's
+instances manifest). A pool-scoped route is refused with a 409 naming this —
+pool-scoped steering is a recorded future, not v1.
+
+Signed-in only (carlos auth login): steering is a console-authorized write,
+the same family create/list/delete/set-upstreams belong to.
+
+SINGLE-BOX INERT: setting this field changes nothing on its own. It reaches
+the record and the registry row and stops there until a deployment arms the
+Route53 steering converger (CARLOS_STEERING_ZONE_ID) — this verb states the
+opt-in, it does not turn steering ON for the fleet.
+`
+
+// runSteering is `carlos steering` — the CLI front over
+// handleAPIInstanceUpdate's PATCH steering field (Task 3,
+// multi-region-steering plan). It follows set-upstreams' shape (signed-in
+// only, the same -app/-host/-account/-console flags) but resolves its
+// session through requireSteeringAPISession rather than requireAPISession,
+// since it is a top-level verb, not an "instances" sub-verb — see that
+// function's own comment. The one other difference: the value is a bare
+// trailing word, "latency" or "off", rather than a flag — this door has no
+// "leave it alone" spelling to protect with a flag/no-flag distinction, so a
+// positional argument reads plainer at the terminal than an always-required
+// -steering flag would.
+//
+// The refusal text — the pool 409 or ValidateShape's 400 — is surfaced
+// verbatim, exactly as set-upstreams' refusals are: it names the only thing
+// an operator can act on (the constraint, or the bad value), and paraphrasing
+// it here would throw that away.
+func runSteering(args []string) {
+	fs := flag.NewFlagSet("steering", flag.ExitOnError)
+	app := fs.String("app", "", "app the instance belongs to")
+	host := fs.String("host", "", "instance host to steer")
+	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	if *host == "" || fs.NArg() != 1 {
+		log.Fatal(steeringUsage)
+	}
+	var steering string
+	switch fs.Arg(0) {
+	case "latency":
+		steering = "latency"
+	case "off":
+		steering = ""
+	default:
+		log.Fatal(steeringUsage)
+	}
+	sess := requireSteeringAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, steeringUsage)
+	rec, err := sess.instanceSetSteering(context.Background(), acct, app2, strings.TrimSpace(*host), steering)
+	if err != nil {
+		log.Fatalf("steering: %v", err)
+	}
+	if steering == "" {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("steering turned off for"), rec.Host)
+	} else {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("steering set to latency for"), rec.Host)
+	}
+	mutedf(stdout, "  the record and its registry row update within seconds of the next converge tick;")
+	mutedf(stdout, "  the fleet only ACTS on this once a deployment arms its Route53 steering converger")
+}
+
+// runInstancesSetChannel is `carlos instances set-channel` — move one route
+// onto a different release channel, the door that did not exist when
+// hello.bdn landed on stable and could not be moved off it without a raw
+// bucket write.
+//
+// The record is where a route's channel LIVES (the provisioning reconciler
+// converges the registry row from it every pass), which is why this is an
+// instances verb and not `carlos route -channel`: that one edits a row the
+// next reconcile overwrites, and says so.
+func runInstancesSetChannel(args []string) {
+	fs := flag.NewFlagSet("instances set-channel", flag.ExitOnError)
+	app := fs.String("app", "", "app the instance belongs to")
+	host := fs.String("host", "", "instance host whose channel to change")
+	channel := fs.String("channel", "", "release channel the route should follow")
+	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	if *host == "" || *channel == "" {
+		log.Fatal(instancesRecordsUsage)
+	}
+	sess := requireAPISession("set-channel", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	rec, err := sess.instanceSetChannel(context.Background(), acct, app2,
+		strings.TrimSpace(*host), strings.TrimSpace(*channel))
+	if err != nil {
+		// A gated move is not a failure: the change is recorded and waiting
+		// for people, so this exits 0 naming where to finish — the shape
+		// `carlos deploy` uses for a proposed promote.
+		var prop *apiProposedError
+		if errors.As(err, &prop) {
+			fmt.Fprintf(stdout, "moving %s to %s is proposed and needs %d confirmation(s) at %s\n",
+				strings.TrimSpace(*host), strings.TrimSpace(*channel), prop.Needed, prop.ConsoleURL)
+			return
+		}
+		log.Fatalf("instances set-channel: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s %s to %s\n", colorFor(stdout).ok("moved"), rec.Host, rec.Channel)
+	if rec.Kind == "static" {
+		// The one wait worth naming: a static route trusts a resolved
+		// channel pointer for a while before re-reading it, so the URL can
+		// lag the record.
+		mutedf(stdout, "a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
+			int(staticRecheckWindow.Seconds()))
+	} else {
+		mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
+	}
 }

@@ -143,6 +143,97 @@ resource "aws_iam_role_policy" "host_route53" {
   })
 }
 
+# DNS steering (internal/steering/route53.go, run as a housekeeper duty on
+# whichever box holds the lease): latency A records per armed edge, each bound
+# to a Route53 health check on that edge's EIP. Every action here is one the
+# converger's route53API interface actually calls — nothing is granted "for
+# later", and nothing it calls is missing (a missing action is not a partial
+# feature: the whole pass aborts AccessDenied and no record ever converges).
+resource "aws_iam_role_policy" "host_steering" {
+  count = length(var.steering_zone_ids) > 0 ? 1 : 0
+  name  = "${var.iam_name}-steering"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # The write. Two bounds, and it is worth being exact about what each
+        # one does and does not buy:
+        #
+        #   - TYPE and ACTION are bounded always: the converger only ever
+        #     UPSERTs or DELETEs A records (desiredRecord is a latency A set;
+        #     converge builds no other type or action), so the zone's NS, SOA,
+        #     MX, TXT and CNAME records are out of this role's reach by IAM.
+        #   - NAME is bounded only if steering_record_names is set. WITHOUT it
+        #     this grant covers every A record in the zone — the APEX A
+        #     included, which on both our zones is a live site — and the only
+        #     thing standing in the way is the converger's own code
+        #     (isManaged, conflictedNames). That is a code bound, not an IAM
+        #     one. Set the variable to "*.<apps-domain>": it covers the
+        #     steering hostname and every steered platform host, and steered
+        #     CUSTOM domains need no grant here at all — they reach steering
+        #     through a CNAME in the customer's own zone.
+        Effect   = "Allow"
+        Action   = ["route53:ChangeResourceRecordSets"]
+        Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+        Condition = merge(
+          {
+            "ForAllValues:StringEquals" = {
+              "route53:ChangeResourceRecordSetsRecordTypes" = ["A"]
+              "route53:ChangeResourceRecordSetsActions"     = ["UPSERT", "DELETE"]
+            }
+          },
+          length(var.steering_record_names) > 0 ? {
+            "ForAllValues:StringLike" = {
+              "route53:ChangeResourceRecordSetsNormalizedRecordNames" = var.steering_record_names
+            }
+          } : {},
+        )
+      },
+      {
+        # The read, split out because ListResourceRecordSets supports none of
+        # the condition keys above — folded into one statement they would be
+        # decoration on this action, which is worse than saying so here.
+        Effect   = "Allow"
+        Action   = ["route53:ListResourceRecordSets"]
+        Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+      },
+      {
+        # Health checks are NOT zone-scoped and Route53 supports NO
+        # tag-based condition keys on them (the service authorization
+        # reference lists no condition keys for the healthcheck resource
+        # type, and CreateHealthCheck takes no tags at all — the converger
+        # tags in a second call, ChangeTagsForResource). Said plainly rather
+        # than dressed up: within this account, this role may create, tag,
+        # read the tags of, and delete ANY Route53 health check. The
+        # carlos-steering=<zone-id> tag is the converger's OWN ownership
+        # rule (ownedHealthChecks / gcHealthChecks refuse to delete anything
+        # else); it is a code bound, not an IAM one, and it cannot be made
+        # one here.
+        #
+        # ListHealthChecks and CreateHealthCheck have no resource ARN to name
+        # at all, hence "*" for the pair; the per-check operations are held to
+        # the healthcheck ARN space.
+        Effect   = "Allow"
+        Action   = ["route53:ListHealthChecks", "route53:CreateHealthCheck"]
+        Resource = "*"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "route53:DeleteHealthCheck",
+          "route53:ChangeTagsForResource",
+          # PLURAL — the batched form (ListTagsForResources) is what the
+          # converger calls, ten checks at a time. The singular
+          # ListTagsForResource grants it nothing.
+          "route53:ListTagsForResources",
+        ]
+        Resource = "arn:aws:route53:::healthcheck/*"
+      },
+    ]
+  })
+}
+
 # Cost Explorer read for the economics dashboard's daily bill pull
 # (internal/console/cepull.go). Off by default: only the box that runs the
 # console needs it, and ce:GetCostAndUsage has no resource-level scoping —

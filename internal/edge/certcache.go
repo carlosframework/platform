@@ -22,6 +22,14 @@ import (
 // restart with no migration. "s3" is reserved for a pooled-edge backend;
 // until it exists it refuses to start, because failing loudly beats silently
 // minting certs into a local dir the rest of a pool can't see.
+//
+// Sharing arrived as a WRAPPER around what this returns, not as a backend
+// selected here: certsync.go's publishingCache keeps the local cache as the
+// durable copy and publishes every entry to the control bucket under
+// control/certs/, which is what the multi-region spec's "one issuer, every
+// edge serves" needs — a pure remote backend would put a network round trip
+// on the issuance path and leave a box with nothing local when the bucket
+// blips. "s3" therefore stays reserved and still refuses.
 func newCertCache(dir string) (autocert.Cache, error) {
 	switch backend := strings.TrimSpace(os.Getenv("CARLOS_CERT_CACHE")); backend {
 	case "", "dir":
