@@ -1641,30 +1641,37 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	duty := domainsDuty(func(ctx context.Context) error {
 		return domains.Reconcile(ctx, store, reg, cfg)
 	})
+	fleetBox := shouldSkipPublisherElection(os.Getenv)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		// The per-box half first, on EVERY box (#303): DNS and TLS health
-		// stamp this box's own registry from this box's own view, and no
-		// lease is involved. Then the deployment-global half, gated. The
-		// housekeeper stamps twice a tick (Reconcile runs the same pass
-		// last) — idempotent, and cheaper than a special case.
-		if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
-			log.Printf("agent: domains health: %v", err)
-		}
+		// The deployment-global half, gated; then the per-box half on EVERY
+		// platform box (#303): DNS and TLS health stamp this box's own
+		// registry from this box's own view, no lease involved, ONCE per
+		// tick — after the duties so a host section 3 just minted is
+		// stamped in the same tick it appeared. Never on a fleet box: it
+		// never contends for the lease for the same reason (housekeeperNever),
+		// and its EdgeIPs fall back to its own address, which would judge
+		// every row "elsewhere".
 		runHousekeeperDuties(housekeeperGate, duty)
+		if !fleetBox {
+			if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
+				log.Printf("agent: domains health: %v", err)
+			}
+		}
 	}
 }
 
 // domainsDuty wraps one domains reconcile pass as a housekeeper duty. The
-// pass is deployment-wide state — custom-domain `pointing` stamps, cert
-// expiry stamps, purging trashed apps — with one correct writer, and since
-// multi-region (spec 2026-08-20) every platform box in a deployment carries
-// PLATFORM_APPS_DOMAIN (the per-account wildcards and the steering probe
-// need it), so an ungated loop would be N reconcilers racing over the same
-// records, each judging `pointing` against its OWN edge-IP list. Gating on
-// the lease is what makes the env safe to set fleet-wide. Single-box
+// pass is deployment-wide state — materializing routes from claims, minting
+// platform-domain and canary hosts, purging trashed apps — with one correct
+// writer, and since multi-region (spec 2026-08-20) every platform box in a
+// deployment carries PLATFORM_APPS_DOMAIN (the per-account wildcards and the
+// steering probe need it), so an ungated loop would be N reconcilers racing
+// over the same records. Gating on the lease is what makes the env safe to
+// set fleet-wide. (The DNS/TLS health stamps are NOT in this pass: they are
+// per-box, domains.StampHealth, run by domainsLoop on every box — #303.) Single-box
 // deployments are unchanged: the one box always holds the lease. A box that
 // never contends (a fleet box) never runs the pass — which is right, the
 // pass is a platform-box job.

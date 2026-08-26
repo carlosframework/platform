@@ -408,10 +408,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 
 	// Sections 4 and 5 — the per-box health stamps — live in StampHealth
 	// (#303): they write THIS box's registry and must run on every box, not
-	// only on the housekeeper this pass is gated to. Reconcile still runs
-	// them, so a single-box deployment's behaviour and the tests that pin
-	// it are unchanged; the agent runs StampHealth on every tick besides.
-	return StampHealth(ctx, reg, cfg, routes)
+	// only on the housekeeper this pass is gated to. The agent runs it once
+	// per tick after this pass, on every box; this pass does not, so the
+	// housekeeper stamps once like everyone else.
+	return nil
 }
 
 // StampHealth is the per-box half of the domains pass: DNS health (section
@@ -423,9 +423,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 // edges-file publisher's "pointing" bound (#287) needs the HOME box's own
 // row stamped.
 //
-// routes may be nil, in which case the registry is listed here; Reconcile
-// passes the rows it already holds.
+// Housekeeper or not, the stamps are what the console shows: a home box's
+// status snapshot carries them, and a non-housekeeper home box would show
+// every attached hostname as un-pointing forever (#303) — and the edges-file
+// publisher's "pointing" bound (#287) reads the home box's own row.
+//
+// routes may be nil, in which case the registry is listed here. Inert with
+// no AppsDomain, per Config's contract.
 func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes []registry.Route) error {
+	if cfg.AppsDomain == "" {
+		return nil
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}

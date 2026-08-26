@@ -541,6 +541,9 @@ func TestReconcileStampsDNS(t *testing.T) {
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
 		t.Fatal(err)
 	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
+		t.Fatal(err)
+	}
 	now := c.Now().Unix()
 	for host, want := range map[string]string{
 		"points.test":    "pointing",
@@ -612,6 +615,9 @@ func TestReconcileStampsCertExpiry(t *testing.T) {
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
 		t.Fatal(err)
 	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
+		t.Fatal(err)
+	}
 	if got := mustGet(t, reg, "kass.training"); got.CertExpiresAt != notAfter.Unix() {
 		t.Errorf("kass.training cert_expires_at = %d, want %d", got.CertExpiresAt, notAfter.Unix())
 	}
@@ -664,6 +670,9 @@ func TestReconcileStampsAliasDNS(t *testing.T) {
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
 		t.Fatal(err)
 	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
+		t.Fatal(err)
+	}
 	now := c.Now().Unix()
 	for alias, want := range map[string]string{
 		"points-alias.test":    "pointing",
@@ -694,6 +703,9 @@ func TestReconcileStampsAliasCert(t *testing.T) {
 	c := cfg(t)
 	c.AcmeDir = acmeDir
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
 		t.Fatal(err)
 	}
 	if got := aliasByName(t, reg, "kass-alias.training"); got.CertExpiresAt != notAfter.Unix() {
@@ -1256,5 +1268,27 @@ func TestStampHealthHoldsLastVerdictOnResolverFailure(t *testing.T) {
 	}
 	if got := mustGet(t, fresh, "new.acct.oncarlos.test"); got.DNSStatus != "" || got.DNSCheckedAt != 2000 {
 		t.Errorf("fresh row = %q @%d; want \"\" @2000", got.DNSStatus, got.DNSCheckedAt)
+	}
+}
+
+// Back-to-back passes are idempotent: a second StampHealth with the same
+// view changes nothing but dns_checked_at.
+func TestStampHealthIsIdempotent(t *testing.T) {
+	reg := regWith(t, registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	c := cfg(t)
+	for i := 0; i < 2; i++ {
+		if err := domains.StampHealth(context.Background(), reg, c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "pointing" || got.DNSCheckedAt != c.Now().Unix() {
+		t.Errorf("after two passes: %q @%d", got.DNSStatus, got.DNSCheckedAt)
+	}
+	// And inert with no apps domain, per Config's contract.
+	if err := domains.StampHealth(context.Background(), reg, domains.Config{Resolve: c.Resolve, Now: func() time.Time { return time.Unix(9, 0) }}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSCheckedAt == 9 {
+		t.Error("a pass with no AppsDomain wrote a stamp")
 	}
 }
