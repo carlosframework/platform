@@ -228,6 +228,13 @@ func runAdd(args []string) {
 		if *addr == "" {
 			route.Addr = existing.Addr
 		}
+		// Steering (multi-region ingress design Part 4) carries no -steering
+		// flag on this box verb either, and Upsert overwrites it exactly like
+		// Addrs/Health (registry.go's Upsert doc comment) — so the same gap
+		// applies: a bare re-add would silently clear a route's Route53
+		// steering opt-in the moment the steering housekeeper duty (Task 6)
+		// starts converging DNS from it. Preserve it the same way.
+		route.Steering = existing.Steering
 	}
 	if err := r.Upsert(route); err != nil {
 		log.Fatal(err)
@@ -279,6 +286,9 @@ func runInstances(args []string) {
 			return
 		case "set-upstreams":
 			runInstancesSetUpstreams(args[1:])
+			return
+		case "set-channel":
+			runInstancesSetChannel(args[1:])
 			return
 		}
 	}
@@ -774,8 +784,11 @@ func runRoute(args []string) {
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vRecordOwned, note: fmt.Sprintf(
 					"provisioned route on %s — its channel is owned by the instance record at\n"+
 						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
-						"on every pass; a change here is reverted within seconds of the next serial bump.",
-					from, release.RouteAccount(rt), rt.App, rt.Host)}
+						"on every pass; a change here is reverted within seconds of the next serial bump.\n"+
+						"Change it where it lives:\n"+
+						"  carlos instances set-channel -app %s -host %s -channel %s",
+					from, release.RouteAccount(rt), rt.App, rt.Host,
+					rt.App, rt.Host, *channel)}
 			default:
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
 				anyNeedsCheck = true
@@ -2053,20 +2066,21 @@ func runPromote(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		if *hotfix {
-			// A hotfix bypasses the signed ladder's ordering check entirely —
-			// an operator act, recorded as such (spec §3). The console's own
-			// promote door (handleAPIPromote) has no hotfix field at all, so
-			// there is no way to express this through the API even in
-			// principle; refuse before ever dialing out, rather than let the
-			// flag silently do nothing.
-			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
-		}
+		// -hotfix now travels over the wire (release pipelines v2, Task 10):
+		// handleAPIPromote reads it strictly after its own rules decision
+		// (its doc comment), so this is never itself a way past a channel's
+		// declared rules — only past the ladder's ORDER check, exactly as it
+		// is in direct mode below.
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		res, err := sess.promote(context.Background(), acct, app2, version, channel)
+		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix)
 		if err != nil {
+			var prop *apiProposedError
+			if errors.As(err, &prop) {
+				printProposed(stdout, prop)
+				return
+			}
 			log.Fatal(err)
 		}
 		if res.NoOp {
@@ -2143,10 +2157,11 @@ func runChannels(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		chans, err := sess.channels(context.Background(), acct, app2)
+		chansRes, err := sess.channels(context.Background(), acct, app2)
 		if err != nil {
 			log.Fatal(err)
 		}
+		chans := chansRes.Channels
 		// A separate read rather than a new field on the channels response:
 		// the channels endpoint is what the box-facing world already parses,
 		// and a display join belongs on the display side. A tag read that
@@ -2450,6 +2465,11 @@ func runRollback(args []string) {
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
 		if err := sess.rollback(context.Background(), acct, app2, fs.Arg(0)); err != nil {
+			var prop *apiProposedError
+			if errors.As(err, &prop) {
+				printProposed(stdout, prop)
+				return
+			}
 			log.Fatal(err)
 		}
 		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), app2, fs.Arg(0))

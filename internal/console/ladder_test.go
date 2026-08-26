@@ -498,7 +498,7 @@ func TestLadderExpiredCanaryIsBadgedWithAge(t *testing.T) {
 		{Host: "rc.example.com", Channel: "canary/x"},
 	}
 
-	rungs := assembleLadder(channels, routes, now)
+	rungs := assembleLadder(channels, routes, nil, now)
 	var canary *LadderRung
 	for i := range rungs {
 		if rungs[i].Rung == release.RungCanary {

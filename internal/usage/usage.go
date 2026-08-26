@@ -23,6 +23,13 @@ const (
 	MeterInstanceHours       = "instance_hours"
 	MeterFleetBoxHoursServer = "fleet_box_hours_server"
 	MeterFleetBoxHoursDevice = "fleet_box_hours_device"
+	// MeterBackhaulGB is RESERVED, not yet billed: the egress a request
+	// spent crossing a region on a backhaul hop (EdgeRow.HopBytesOut). The
+	// ruling that added the counters (2026-08-24) deliberately left the
+	// pricing to Paul and shipped them dormant — no statement, no rate-card
+	// line, bills byte-identical to before. The name is reserved here
+	// because meter names are frozen once merged: reserving beats renaming.
+	MeterBackhaulGB = "backhaul_gb"
 )
 
 // DayOf is the UTC date label used in every usage key.

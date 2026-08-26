@@ -747,6 +747,15 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	if err := reg.SetUpstreams(host, "", wantAddrs, wantHealth); err != nil {
 		t.Fatalf("SetUpstreams: %v", err)
 	}
+	// Steering (multi-region ingress design Part 4) has the identical gap:
+	// no -steering flag on this verb, Upsert's steering column is a plain
+	// overwrite like addrs/health, so a bare re-add must not blank a route's
+	// Route53 opt-in either (review finding: a re-add landing inside the
+	// steering housekeeper's 5-minute converge window would otherwise delete
+	// the host's live latency records).
+	if err := reg.SetSteering(host, "latency"); err != nil {
+		t.Fatalf("SetSteering: %v", err)
+	}
 
 	// A re-add naming -addr again, once the row carries an established
 	// multi-upstream set, is refused rather than silently clearing it — the
@@ -767,6 +776,9 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 		t.Fatalf("row after a refused re-add = addr %q addrs %q health %q, want it untouched (addr \"\", addrs %q, health %q)",
 			rt.Addr, rt.Addrs, rt.Health, wantAddrs, wantHealth)
 	}
+	if rt.Steering != "latency" {
+		t.Fatalf("steering after a refused re-add = %q, want it untouched (latency)", rt.Steering)
+	}
 
 	// A re-add naming NO -addr at all must not blank Addrs/Health either —
 	// this box-local verb only carries what its own flags set, and the
@@ -783,6 +795,9 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	}
 	if rt.Addr != "" {
 		t.Errorf("Addr after a flagless re-add = %q, want it to stay preserved as the establishing SetUpstreams left it", rt.Addr)
+	}
+	if rt.Steering != "latency" {
+		t.Errorf("steering after a flagless re-add = %q, want it still preserved as the establishing SetSteering left it", rt.Steering)
 	}
 
 	// The refusal is Addrs-specific: an ordinary re-add with -addr on a host

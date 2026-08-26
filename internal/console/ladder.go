@@ -26,6 +26,7 @@ package console
 // remembers deploying. Visibility only — an expired canary keeps serving.
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -123,14 +124,26 @@ var gates = map[string]string{
 	release.RungStable: "An account owner promotes here with their passkey, after the safety delay.",
 }
 
-// assembleLadder folds an app's channels and routes into the four rungs.
+// assembleLadder folds an app's channels and routes into rungs — the four
+// frozen ones for a legacy (pipeline-less) app, or the app's own declared
+// channel order once it has opted into a pipeline (release pipelines v2
+// §2, §5). The two shapes are deliberately exclusive: pipeline == nil takes
+// the legacy path below, BYTE-IDENTICALLY to before this pipeline-awareness
+// existed — every existing legacy app renders exactly as it always has —
+// and a non-nil pipeline hands off to assemblePipelineLadder entirely,
+// which also owns the one-channel "hide the vocabulary" rule (spec §5): it
+// returns nil for a single-channel pipeline, and the app's pages read that
+// absence as "show no ladder card at all", not as "empty rungs".
 //
 // A channel outside the ladder's vocabulary (and any host following one) is
 // not on the ladder and does not appear here — the Channels table below still
 // lists it. A host following a rung channel that has no pointer DOES appear,
 // as an error line: a host serving nothing is exactly the kind of thing this
 // section exists to stop being invisible.
-func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) []LadderRung {
+func assembleLadder(channels []ChannelView, routes []RouteView, pipeline *release.Pipeline, now time.Time) []LadderRung {
+	if pipeline != nil {
+		return assemblePipelineLadder(pipeline, channels, routes)
+	}
 	prod := prodWiredCanaryHosts(routes)
 	expiredFor := canaryExpiry(channels, now)
 	byChannel := map[string][]LadderRoute{}
@@ -210,6 +223,104 @@ func stepUp(from, to string, chans []LadderChannel) *LadderStep {
 	if s.Version == "" {
 		s.Note = "Nothing on " + from + " to promote."
 	}
+	return s
+}
+
+// assemblePipelineLadder is assembleLadder's pipeline-shaped half: one rung
+// per declared channel, in the pipeline's own order, rather than the four
+// frozen rungs. canary/* is deliberately absent here — it lives outside the
+// pipeline (spec §2) and stays visible through the Canaries table the app
+// page already draws unconditionally, independent of Ladder.
+//
+// A single-channel pipeline returns nil: spec §5's "hide the vocabulary
+// entirely" rule. The app's pages read a nil (or one-channel) pipeline's
+// AppView.OneChannelPipeline() and skip the ladder card, the promote form
+// and the channel table outright — this function simply never hands them
+// anything to draw in that case.
+func assemblePipelineLadder(p *release.Pipeline, channels []ChannelView, routes []RouteView) []LadderRung {
+	if len(p.Channels) < 2 {
+		return nil
+	}
+	byChannel := map[string]ChannelView{}
+	for _, cv := range channels {
+		byChannel[cv.Name] = cv
+	}
+	prod := prodWiredCanaryHosts(routes)
+	byRoute := map[string][]LadderRoute{}
+	for _, rt := range routes {
+		byRoute[rt.Channel] = append(byRoute[rt.Channel], LadderRoute{
+			Host: rt.Host, Environment: rt.Environment,
+			ProdWired: prod[rt.Host], Caps: rt.Caps,
+		})
+	}
+	out := make([]LadderRung, 0, len(p.Channels))
+	for i, c := range p.Channels {
+		var chans []LadderChannel
+		if cv, ok := byChannel[c.Name]; ok {
+			// BakedUntil is copied verbatim from cv, exactly as the legacy
+			// branch above does — it is NOT recomputed here. The caller
+			// (applyPipelineView, server.go) is the one place a pipelined
+			// app's Channels get their BakedUntil corrected to THIS
+			// channel's own window (holdWindow) in place of the legacy
+			// per-app table, precisely so this card and the Channels table
+			// reading the same Channels slice can never disagree (Task 9
+			// review) — recomputing it again here would be a second
+			// implementation of the same answer, free to drift from the
+			// first.
+			chans = []LadderChannel{{
+				Channel: cv.Name, Version: cv.Version, PromotedAt: cv.PromotedAt,
+				Actor: cv.Actor, Hotfix: cv.Hotfix, Err: cv.Err,
+				FastTrack: cv.FastTrack, BakedUntil: cv.BakedUntil, Routes: byRoute[c.Name],
+			}}
+		} else if rts := byRoute[c.Name]; len(rts) > 0 {
+			chans = []LadderChannel{{Channel: c.Name, Routes: rts,
+				Err: "nothing has been published here yet — these addresses are waiting for a version"}}
+		}
+		rung := LadderRung{Rung: c.Name, Gate: gateSentence(c.Rules), Channels: chans}
+		if i+1 < len(p.Channels) {
+			rung.Up = pipelineStepUp(c, p.Channels[i+1], chans)
+		}
+		out = append(out, rung)
+	}
+	return out
+}
+
+// gateSentence is gates' pipelined analogue: what THIS channel's own rules
+// demand, in the same one-line register the frozen map speaks (spec §5's
+// UX list, in the order it gives them). The zero value — no rule at all —
+// is "Anyone on the team promotes here.", spec §2's default-permissive
+// posture made legible rather than left blank.
+func gateSentence(rules release.ChannelRules) string {
+	var parts []string
+	if rules.Passkey {
+		parts = append(parts, "Needs a passkey.")
+	}
+	if n := rules.PromoteApprovals; n > 0 {
+		member := "members"
+		if n == 1 {
+			member = "member"
+		}
+		parts = append(parts, fmt.Sprintf("Needs %d %s to confirm.", n, member))
+	}
+	if len(parts) == 0 {
+		return "Anyone on the team promotes here."
+	}
+	return strings.Join(parts, " ")
+}
+
+// pipelineStepUp is stepUp's pipelined analogue: the move from one declared
+// channel to the next one in the list, rather than to a frozen rung name.
+// There is no "nothing is promoted onto edge" special case here — a
+// pipeline's entry channel simply has no Up step at all (assemblePipelineLadder
+// only builds one for i+1 < len(Channels)), so every Up this function builds
+// describes a genuine promotion.
+func pipelineStepUp(from, to release.PipelineChannel, curChans []LadderChannel) *LadderStep {
+	s := &LadderStep{To: to.Name, StepUp: to.Rules.Passkey}
+	if len(curChans) == 1 && curChans[0].Err == "" && curChans[0].Version != "" {
+		s.Version = curChans[0].Version
+		return s
+	}
+	s.Note = "Nothing on " + from.Name + " to promote."
 	return s
 }
 

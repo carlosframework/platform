@@ -119,6 +119,38 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatalf("record = %+v, want beta/titogo created by %s", rec, addr)
 	}
 
+	// --- create -kind static: the flag reaches the record ------------------
+	// The shape `carlos deploy` mints for a static app's platform host. Here
+	// only to prove the FLAG is wired to the wire field the door has always
+	// read; the door's own acceptance of it is pinned console-side.
+	staticHost := "site." + domain
+	buf.Reset()
+	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", staticHost, "-kind", "static"})
+	staticRec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", staticHost)
+	if err != nil {
+		t.Fatalf("record after create -kind static: %v", err)
+	}
+	if staticRec.Kind != "static" {
+		t.Fatalf("record = %+v, want kind static", staticRec)
+	}
+
+	// --- set-channel: the record is where a route's channel lives ----------
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "edge"})
+	if want := "moved " + host + " to edge"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("set-channel stdout = %q, want %q", buf.String(), want)
+	}
+	moved, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", host)
+	if err != nil {
+		t.Fatalf("record after set-channel: %v", err)
+	}
+	if moved.Channel != "edge" {
+		t.Fatalf("record channel = %q, want edge", moved.Channel)
+	}
+	// And back, so the rest of this test still sees the channel it set up.
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "beta"})
+
 	// --- list ----------------------------------------------------------------
 	buf.Reset()
 	runInstancesList([]string{"-app", "titogo", "-account", "ops"})
@@ -194,6 +226,49 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	// layer, where the request/response round trip is actually observable:
 	// TestInstanceSetUpstreamsSurfacesRefusalVerbatim (apimode_test.go)
 	// proves instanceSetUpstreams returns the door's error text unmodified.
+
+	// --- steering (Task 3): a top-level verb, not an "instances" sub-verb --
+	// haHost's record lives under this manifest's shared pool (Pool == ""
+	// per the assertion at line 103-105 above), so it may opt into latency
+	// steering and back off.
+	buf.Reset()
+	runSteering([]string{"-app", "titogo", "-account", "ops", "-host", haHost, "latency"})
+	if want := "steering set to latency for " + haHost; !strings.Contains(buf.String(), want) {
+		t.Fatalf("steering stdout = %q, want %q", buf.String(), want)
+	}
+	haRec, err = provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
+	if err != nil {
+		t.Fatalf("record after steering latency: %v", err)
+	}
+	if haRec.Steering != "latency" {
+		t.Fatalf("record.Steering after steering latency = %q, want latency", haRec.Steering)
+	}
+	// Everything set-upstreams already wrote onto this record is undisturbed
+	// by a steering-only patch.
+	if len(haRec.Addrs) != 1 || haRec.Addrs[0] != "10.0.0.3:8090" {
+		t.Fatalf("steering patch moved addrs: %v", haRec.Addrs)
+	}
+
+	buf.Reset()
+	runSteering([]string{"-app", "titogo", "-account", "ops", "-host", haHost, "off"})
+	if want := "steering turned off for " + haHost; !strings.Contains(buf.String(), want) {
+		t.Fatalf("steering off stdout = %q, want %q", buf.String(), want)
+	}
+	haRec, err = provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
+	if err != nil {
+		t.Fatalf("record after steering off: %v", err)
+	}
+	if haRec.Steering != "" {
+		t.Fatalf("record.Steering after steering off = %q, want empty", haRec.Steering)
+	}
+
+	// The pool-conflict 409 (a record whose Pool != "") is a log.Fatal path
+	// through this verb, same as set-upstreams' own refusal above — no argv
+	// test harness exists here for os.Exit paths. It is proven at the console
+	// door (TestAPIInstanceUpdateSteeringPoolConflict, internal/console) and
+	// at this client's own layer (TestInstanceSetSteeringSurfacesRefusalVerbatim,
+	// apimode_test.go), which is where the request/response round trip is
+	// actually observable.
 
 	// The whole flow ran through the console: nothing here may have touched
 	// a local registry.

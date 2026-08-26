@@ -10,6 +10,8 @@
   <tr><td><code>{{.Detail.App}}</code></td><td>{{.Account.Name}} <code>{{.Account.Sqid}}</code></td></tr>
 </table>
 </div>
+<p class="small"><a href="{{.Base}}/apps/{{.Detail.App}}/pipeline">Release pipeline</a> — the channels a
+release moves through, and what each one takes to promote onto.</p>
 {{if .IsOwner}}
 {{if .Settings.CanRename}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/rename" class="settings-row">
@@ -155,6 +157,70 @@ credentials — an operator of this deployment has to tear it down.</p>
 <p class="small">No object store. Ask for one with <code>carlos store create -app
 {{$.Detail.App}}</code>; an operator of this deployment then creates the bucket
 and delivers its credentials into this app's config.</p>
+{{end}}
+{{end}}{{end}}
+{{if .Settings}}{{with .Settings.Mail}}
+<h2>Email</h2>
+{{if or .Declared .Granted .Provisioned .Standalone}}
+<div class="tablewrap">
+<table>
+  <tr><th>Env prefix</th><th>From address</th><th>Sending domains</th><th>Daily cap</th><th>SMTP username</th><th>Key age</th></tr>
+  <tr>
+    <td>{{if .EnvPrefix}}<code>{{.EnvPrefix}}_*</code>{{else}}<span title="no declaration on the record">—</span>{{end}}</td>
+    <td>{{if .From}}{{.From}}{{else}}<span title="no declaration on the record">—</span>{{end}}</td>
+    <td>{{if .Domains}}{{range $i, $d := .Domains}}{{if $i}}, {{end}}<code>{{$d}}</code>{{end}}{{else}}<span title="not granted yet">—</span>{{end}}</td>
+    <td>{{if .Granted}}{{.DailyCap}}{{else}}<span title="not granted yet">—</span>{{end}}</td>
+    <td>{{if .KeyID}}<code>{{.KeyID}}</code>{{else}}<span title="no credentials delivered yet">—</span>{{end}}</td>
+    <td>{{if .KeyAge}}{{.KeyAge}}{{else}}<span title="unknown">—</span>{{end}}</td>
+  </tr>
+</table>
+</div>
+{{if .Provisioned}}<p class="small">Key age is the last credential change — a
+rotation moves it. The SMTP username above IS this credential's access key id;
+there is no separate password to show here.</p>{{end}}
+{{if .Paused}}
+<p class="small banner error">Sending is paused for this app — no email goes
+out right now.
+{{if eq .PauseKind "cap"}}The daily send cap was hit; this clears itself on
+the next UTC day roll.{{else if eq .PauseKind "rate"}}SES's bounce/complaint
+rate tripped a safety pause; it does not clear itself — an operator has to
+resume it.{{else}}An operator paused this deliberately; only an operator can
+resume it.{{end}}</p>
+{{end}}
+{{if .PendingFinish}}<p class="small">A rotation is half-finished — two keys
+open this credential until you retire the old one:</p>
+<pre><code>carlos email rotate -finish -app {{$.Detail.App}}</code></pre>{{end}}
+{{if and .Declared (not .Granted) (not .Provisioned)}}<p class="small">Declared
+and waiting on a verified sending domain — add one with
+<code>carlos email domains add -app {{$.Detail.App}} &lt;domain&gt;</code>,
+then <code>carlos email enable -app {{$.Detail.App}}</code>.</p>{{end}}
+{{if and .Granted (not .Provisioned)}}<p class="small">Authorised to send but
+not provisioned yet — run
+<code>carlos email enable -app {{$.Detail.App}}</code> to finish it.</p>{{end}}
+{{if .Standalone}}
+<h3>Standalone credentials</h3>
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>SMTP username</th><th>Key age</th></tr>
+  {{range .Standalone}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td><code>{{.KeyID}}</code></td>
+    <td>{{if .Age}}{{.Age}}{{else}}<span title="unknown">—</span>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">No password is shown here — standalone credentials have
+none on the record; it was handed over once, at creation.</p>
+{{end}}
+{{else}}
+{{if .Available}}
+<p class="small">No email for this app yet — get it with
+<code>carlos email enable -app {{$.Detail.App}}</code>.</p>
+{{else}}
+<p class="small">Email is not available on this deployment.</p>
+{{end}}
 {{end}}
 {{end}}{{end}}
 {{if .IsOwner}}

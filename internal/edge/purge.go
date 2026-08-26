@@ -6,33 +6,49 @@ import (
 	"net/http"
 )
 
-// PurgeListener is a per-instance, local-only channel for invalidating
-// that instance's cache entries right after a write — see
-// docs/superpowers/specs/2026-08-02-edge-cache-before-wake-design.md §3-4.
+// ControlListener is an instance's local-only control channel: the socket
+// the agent binds beside the instance's own, through which the instance
+// talks back to the platform. It began as the purge channel alone — see
+// docs/superpowers/specs/2026-08-02-edge-cache-before-wake-design.md §3-4 —
+// and generalized to carry the scheduled-work verbs too
+// (2026-08-23-scheduled-work-design.md §7.2), which is why it now exists
+// for every exec-backed instance rather than only for boxes with a cache.
+//
 // It is deliberately NOT reachable over the network: an externally
 // reachable purge endpoint would let anyone manufacture wake storms by
 // force-purging popular pages, exactly what this feature exists to
-// prevent.
-type PurgeListener struct {
+// prevent — and an externally reachable schedule endpoint would hand the
+// same anyone a timer that wakes an instance on demand.
+type ControlListener struct {
 	ln  net.Listener
 	srv *http.Server
 }
+
+// PurgeListener is what this was called when purge was the only verb.
+// Retained as an alias so callers and tests that predate the generalisation
+// keep compiling.
+type PurgeListener = ControlListener
 
 type purgeRequest struct {
 	Path  string `json:"path"`
 	Query string `json:"query"`
 }
 
-// ListenPurge binds socketPath (removing any stale file left behind by a
-// crashed previous instance) and serves purge requests scoped to host.
+// ListenControl binds socketPath (removing any stale file left behind by a
+// crashed previous instance) and serves this host's control verbs on it.
+// POST /purge is registered only when cache is non-nil — a box with no edge
+// cache has nothing to purge, and a route that answered /purge with no cache
+// behind it would be a lie. mount, when non-nil, adds the caller's own verbs
+// to the same mux (the scheduled-work ones, schedule.Mount).
 //
-// What that scoping actually guarantees: host is fixed here, at
+// What the host scoping actually guarantees: host is fixed here, at
 // construction, and never taken from the request — purgeRequest carries
 // only Path and Query, never a host — so no request body, however
 // malicious or malformed, can make this listener purge any host other than
 // the one it was built for. That closes a confused-deputy purge: an
 // attacker (or a bug) cannot use one instance's control channel to reach
-// into another host's cache entries THROUGH this listener.
+// into another host's cache entries THROUGH this listener. schedule.Mount
+// takes host by the same discipline, for the same reason.
 //
 // What it does NOT guarantee: that only the instance this listener was
 // created for can ever reach it. Every exec-backed instance on a box runs
@@ -52,6 +68,32 @@ type purgeRequest struct {
 // response body to another, since each listener only ever touches the one
 // host's cache keys it was built for.
 //
+// Purge therefore stays UNAUTHENTICATED, deliberately: every app purging
+// today does it with a bare POST, an auth requirement would break all of
+// them at once, and the blast radius above is bounded to a re-fetch. The
+// verbs mount adds do NOT inherit that: schedule.Mount bearer-gates every
+// one of them on the host's own CARLOS_ADMIN_TOKEN.
+//
+// Be precise about what that bearer buys, because the obvious reading is
+// wrong. It closes the channel against OTHER UNIX users on the box (who the
+// 0600 socket mode already stops) and against any unauthenticated dialer:
+// reaching the socket is no longer enough, you must also present a secret.
+// It does NOT close the same-uid sibling gap described above. The token
+// lives in <DataDir>/<host>.env, mode 0600 — and 0600 means OWNER-only, with
+// the owner being the one uid every exec child shares with the agent (no
+// SysProcAttr.Credential is ever set, and the data dir is that same user's).
+// A misbehaving exec-backed app can therefore read another host's env file,
+// take its token, and drive that host's schedule verbs. The gap is narrowed,
+// not closed.
+//
+// What bounds the residual: a sibling holding host B's token could ALREADY
+// dial B's own instance socket directly and send it any request it liked
+// with that token. The schedule verbs add REACH — a platform-delivered wake
+// plus a POST at a time and path of the attacker's choosing — but no
+// privilege a same-uid sibling did not already have. The real fix is
+// per-instance uids, which is the unit-backed/DynamicUser story below, and
+// it is out of scope for this channel.
+//
 // Unit-backed tenants (carlos-app@<host>.service, backend_unit.go) do NOT
 // share this gap, or any control socket at all, because they don't share a
 // uid with anything: DynamicUser=yes mints a fresh, unpredictable uid on
@@ -59,28 +101,34 @@ type purgeRequest struct {
 // never another tenant's. That's the opposite problem from the one above:
 // a DynamicUser tenant can't reach a same-uid sibling's control socket
 // because it can't reach ANY control socket, including one built for
-// itself. Unit-backed tenants have no purge listener wired up yet as a
+// itself. Unit-backed tenants have no control listener wired up yet as a
 // result (see backend_unit.go); their cached routes rely on the TTL
-// ceiling alone until that gets its own design.
-func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) {
+// ceiling alone, and their once-timers go through the console rather than
+// the socket, until that gets its own design.
+func ListenControl(socketPath, host string, cache *Cache, mount func(*http.ServeMux)) (*ControlListener, error) {
 	ln, err := secureUnixListen(socketPath)
 	if err != nil {
 		return nil, err
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /purge", func(w http.ResponseWriter, r *http.Request) {
-		var req purgeRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		cache.PurgeURL(host, req.Path, req.Query)
-		w.WriteHeader(http.StatusOK)
-	})
+	if cache != nil {
+		mux.HandleFunc("POST /purge", func(w http.ResponseWriter, r *http.Request) {
+			var req purgeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			cache.PurgeURL(host, req.Path, req.Query)
+			w.WriteHeader(http.StatusOK)
+		})
+	}
+	if mount != nil {
+		mount(mux)
+	}
 
 	srv := &http.Server{Handler: mux}
-	p := &PurgeListener{ln: ln, srv: srv}
+	p := &ControlListener{ln: ln, srv: srv}
 	// Close (below) closes p.ln directly, not through srv — so the error
 	// Serve returns here is whatever a closed-listener Accept produces, not
 	// necessarily http.ErrServerClosed. Either way it's expected and unused.
@@ -88,12 +136,22 @@ func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) 
 	return p, nil
 }
 
-// Close stops accepting purge requests, removes the socket file, and tears
+// ListenPurge is ListenControl with mount left nil — the shape this had
+// before the channel generalized, kept for callers that only want the
+// purge verb and none of the scheduled-work ones. It is not a promise that
+// /purge itself is registered: ListenControl only mounts it when cache is
+// non-nil, so ListenPurge(socketPath, host, nil) serves nothing at all,
+// same as ListenControl would.
+func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) {
+	return ListenControl(socketPath, host, cache, nil)
+}
+
+// Close stops accepting control requests, removes the socket file, and tears
 // down any connection already accepted before this call — in that order,
 // and both steps matter independently:
 //
 //  1. p.ln.Close() first, deterministically unlinking the socket file and
-//     ending Accept regardless of whether the Serve goroutine ListenPurge
+//     ending Accept regardless of whether the Serve goroutine ListenControl
 //     started has ever been scheduled. p.srv.Close() alone can't be trusted
 //     for this: net/http's Server only closes listeners its own Serve call
 //     has already registered (in an internal map populated by Serve itself,
@@ -118,7 +176,7 @@ func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) 
 // depend on; srv.Close()'s error, if any, is dropped. Calling Close a
 // second time (nobody does today) returns "use of closed network
 // connection" from the second p.ln.Close().
-func (p *PurgeListener) Close() error {
+func (p *ControlListener) Close() error {
 	err := p.ln.Close()
 	p.srv.Close()
 	return err

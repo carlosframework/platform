@@ -385,11 +385,22 @@ func (s *Server) allowWrite(p Principal, now time.Time) bool {
 // one shipping budget between them otherwise, which is the limit doing less
 // than it should. That reasoning is unchanged by this task; only the
 // service branch is new.
-func (s *Server) allowShip(p Principal, r *http.Request, now time.Time) bool {
+//
+// It is also the one picker that reports HOW LONG a refusal lasts, because
+// ship is the one budget a legitimate caller meets in a loop (an agent
+// iterating ship-test-ship). The limiter and its key are resolved together
+// and the wait is read from THAT limiter — a caller that picked the wait
+// from the other one would be told a number belonging to a budget it does
+// not spend. The wait is zero, and meaningless, when ok is true.
+func (s *Server) allowShip(p Principal, r *http.Request, now time.Time) (ok bool, wait time.Duration) {
+	lim, key := s.cli.svcShip, principalKey(p)
 	if p.Kind == PrincipalUser {
-		return s.cli.ship.allow(hashToken(bearer(r)), now)
+		lim, key = s.cli.ship, hashToken(bearer(r))
 	}
-	return s.cli.svcShip.allow(principalKey(p), now)
+	if lim.allow(key, now) {
+		return true, 0
+	}
+	return false, lim.resetIn(key, now)
 }
 
 // allowWildFail and wildFailTripped are wildFail's own picker pair — the

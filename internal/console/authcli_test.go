@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -708,6 +709,54 @@ func TestServiceShipBudgetIsOwnAndKeyedByName(t *testing.T) {
 		[]shipPart{metaPart(t, "after-rotate", "binary"), {name: "linux-arm64", body: []byte("x")}})
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("service ship after rotate = %d %v, want 429 — rotation must not reset the budget", status, out)
+	}
+}
+
+// TestShipRefusalNamesTheWait: a refused ship has to say WHEN — in a header
+// a script can read and in prose a human can.
+//
+// Until 2026-08-23 it said "wait a while" over an HOUR-long fixed window,
+// which is the worst pair of answers on this surface: the caller that meets
+// this budget most is one shipping in a loop, and it could not tell a short
+// pause from a fifty-five-minute lockout, so what it concluded was that
+// shipping had stopped working. Naming the wait is only worth doing because
+// the window is now a minute; the two changes are one change.
+//
+// The Retry-After ceiling is asserted as cliShipWindow, not as the literal
+// 60: that is the one line here that fails if the window goes back to an
+// hour, which is the regression this test is really for.
+func TestShipRefusalNamesTheWait(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-retryafter")
+	for i := 0; i < cliShipBurst; i++ {
+		v := fmt.Sprintf("w%03d", i)
+		status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+			[]shipPart{metaPart(t, v, "binary"), {name: "linux-arm64", body: []byte("x")}})
+		if status != http.StatusCreated {
+			t.Fatalf("ship %d = %d %v", i, status, out)
+		}
+	}
+	status, hdr, out := postShipRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "over", "binary"), {name: "linux-arm64", body: []byte("x")}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("ship over budget = %d %v, want 429", status, out)
+	}
+	secs, err := strconv.Atoi(hdr.Get("Retry-After"))
+	if err != nil {
+		t.Fatalf("Retry-After = %q, want a whole number of seconds", hdr.Get("Retry-After"))
+	}
+	// Never 0 (an invitation to spin straight back into the refusal) and
+	// never longer than the window it is waiting out.
+	if secs < 1 || time.Duration(secs)*time.Second > cliShipWindow {
+		t.Fatalf("Retry-After = %ds, want 1..%d — a wait a caller can sleep on rather than give up on",
+			secs, cliShipWindow/time.Second)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, fmt.Sprintf("%ds", secs)) {
+		t.Fatalf("refusal %q does not name the %ds wait its own Retry-After promises — the human and the script must be told the same thing", msg, secs)
 	}
 }
 

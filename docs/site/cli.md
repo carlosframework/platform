@@ -151,6 +151,31 @@ stop within seconds and respawn on their next request, which for an idle app
 may be a while. Nothing is stuck: the instance comes back with the next
 request that needs it. Hibernating instances are left asleep.
 
+### carlos schedule
+
+Gives an app a timetable. A schedule is a time and a path: at each fire the
+app's own instance gets a POST at that path, so the work is a route your app
+already serves rather than a separate worker. The sub-verbs are `ls`, `set`,
+`rm` and `run`.
+
+```sh
+carlos schedule set -app hello -name nightly -every 6h -path /jobs/nightly
+```
+
+`-every` takes whole minutes, from `1m` up to `720h`; `-cron` takes a
+five-field expression instead, and you give one or the other, never both.
+`carlos schedule ls` prints the declared schedules alongside what each
+instance reports it will do next and what it did last. `carlos schedule run
+-app hello -name nightly` asks for one out-of-band run on top of the normal
+timetable, and every instance fires within about fifteen seconds.
+
+The wording is deliberate: `set` records, `rm` removes, `run` requests. The
+console writes one small object and every box serving the app notices on its
+own within seconds; nothing is pushed at a box. The write itself wakes
+nothing, and a hibernating instance is woken by its own runner when a tick
+falls due. Schedules need a logged-in console; there is no direct-bucket
+form.
+
 ### carlos rollback
 
 Points a channel back at the version it was serving before.
@@ -167,6 +192,29 @@ release earned one at stable.
 ```sh
 carlos channels -app hello
 ```
+
+### carlos pipeline
+
+Shows an app's release channels and the rules for moving a version through
+them, and shapes that ladder. Bare `carlos pipeline` is the `show` verb: the
+channels in order, plus any change still waiting on confirmations. `init`,
+`add`, `set` and `remove` edit it.
+
+```sh
+carlos pipeline init -app hello -template edge-production
+```
+
+Two starter templates exist, `edge-production` and `full-ladder`. After
+that, `-bake <dur>` holds a version for a while before the channel may adopt
+it, and `-passkey`, `-promote-approvals N` and `-change-approvals N` set how
+much human agreement a promotion into the channel, or an edit to the channel
+itself, has to collect. `set` leaves any rule flag you did not type exactly
+as it was, so two people shaping different rules do not overwrite each other.
+
+A fresh app has one channel, `edge`, and prints as a single line rather than
+a one-row table. Shaping a pipeline wants a logged-in console: there is no
+bucket-direct editor for it. Promoting and rolling back are unaffected and
+work in either mode.
 
 ### carlos releases
 
@@ -246,6 +294,23 @@ it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same
 question through the console.
 
+### carlos steering
+
+Decides whether one instance's DNS answer varies by where the request comes
+from. `latency` opts the host into a Route53 latency record per armed edge,
+so the nearest one answers; `off` clears the opt-in and returns the host to
+the single static answer every requester shares.
+
+```sh
+carlos steering -app hello -host hello.example.com latency
+```
+
+The opt-in is recorded immediately and reaches the box's registry row at the
+next converge tick, but no DNS answer changes until the deployment itself
+has armed its Route53 steering converger. In v1 only instances on the shared
+pool can be steered; a pool-scoped route is refused, and the refusal names
+that as the reason.
+
 ### carlos routes
 
 The app's routes on this deployment: where each one sends traffic, which
@@ -309,6 +374,39 @@ deployment's own cloud account, so it also wants an address on
 `CARLOS_STORE_OPERATORS`; that check runs after the account gate, so a
 stranger still meets the same 404 as everyone else rather than a 403 that
 would confirm the app exists.
+
+### carlos email
+
+Tenant email sending. `carlos email enable` is the whole path in one
+command: it declares the From address the app sends as, ensures a sending
+domain, waits for SES to verify it, and delivers SMTP credentials to the app
+as env vars under a prefix — `CARLOS_SMTP` unless `-env-prefix` names
+another.
+
+```sh
+carlos email enable -app hello
+carlos email test -app hello -to you@example.com
+```
+
+On a custom domain, `enable` prints the DNS records to publish and then
+keeps polling until SES confirms them, giving up after ten minutes unless
+`-timeout` says otherwise; a wait that gives up exits non-zero and names what
+SES never confirmed. `carlos email domains add` is that same half on its own,
+for a second domain on an app already declared.
+
+`carlos email test` sends a real message and reports what SES said about it.
+It sends through a throwaway standalone credential it mints and revokes
+around the send, so it never needs the delivered credential's password, and
+it proves that mail leaves the building rather than that the console believes
+it should.
+
+`status` shows every domain's per-region verification state, the day's count
+against the cap, and whether sending is paused. `credentials create` mints a
+standalone SMTP credential for something not running on CARLOS — a laptop, a
+cron box — printed once on that command's output and nowhere else. `rotate`
+mints a fresh delivered credential and leaves the old one live until you run
+it again with `-finish`. `pause` and `resume` are operator verbs. None of it
+has a direct-bucket form; all of it wants a logged-in console.
 
 ### carlos ledger
 
