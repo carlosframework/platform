@@ -248,6 +248,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	},
 	"sub": func(a, b float64) float64 { return a - b },
 	"mul": func(a, b float64) float64 { return a * b },
+	"div": func(a, b float64) float64 {
+		if b == 0 {
+			return 0
+		}
+		return a / b
+	},
 	// project is economics.Project (compute.go), exposed so the headline
 	// tiles' month-to-date figures can carry a "projected for the month"
 	// second line — the spec's "month-to-date with projection" promise. Only
@@ -789,6 +795,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
+	s.mux.HandleFunc("/api/economics/backhaul", s.handleAPIEconomicsBackhaul)
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
 	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)

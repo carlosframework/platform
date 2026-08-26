@@ -30,6 +30,10 @@ const (
 	// line, bills byte-identical to before. The name is reserved here
 	// because meter names are frozen once merged: reserving beats renaming.
 	MeterBackhaulGB = "backhaul_gb"
+	// MeterBackhaulRequests1k is the request-count twin of MeterBackhaulGB:
+	// requests that crossed a region before being served. Informational,
+	// unpriced, same posture.
+	MeterBackhaulRequests1k = "backhaul_requests_1k"
 )
 
 // DayOf is the UTC date label used in every usage key.

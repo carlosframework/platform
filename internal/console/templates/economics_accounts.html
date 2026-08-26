@@ -83,6 +83,7 @@
     <th scope="col">CPU-h</th>
     <th scope="col">GB-h</th>
     <th scope="col">Egress GB</th>
+    <th scope="col" title="the part of egress served through a region edge and backhauled from the home box — inside Egress GB, absorbed by the platform">Backhaul GB</th>
     <th scope="col">Storage GB-month</th>
     <th scope="col">Cost</th>
     <th scope="col">Would-be revenue</th>
@@ -124,6 +125,7 @@
     <td>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>
     <td>{{printf "%.2f" (index .Meters "mem_gb_hours")}}</td>
     <td>{{printf "%.2f" (index .Meters "egress_gb")}}</td>
+    <td>{{printf "%.2f" (index .Meters "backhaul_gb")}}</td>
     <td>{{printf "%.2f" (index .Meters "storage_gb_month")}}</td>
     <td class="js-acct-cost">{{usd .Econ.CostUSD}}</td>
     <td class="js-acct-revenue">{{usd .Econ.RevenueUSD}}</td>

@@ -175,6 +175,8 @@
   <tr><td>S3 storage</td><td id="model-s3-storage">{{usd $s3storage}}</td></tr>
   <tr><td>S3 requests</td><td id="model-s3-requests">{{usd $s3requests}}</td></tr>
   <tr><td>Egress</td><td id="model-egress">{{usd $egress}}</td></tr>
+  {{$backhaulGB := sumMeter .Economics.Meters "backhaul_gb"}}
+  <tr class="muted"><td>&nbsp;&nbsp;of which backhaul (absorbed, inside egress — not added)</td><td><span id="model-backhaul">{{usd (mul $backhaulGB .Economics.Scenario.RateCard.EgressGBUSD)}}</span> · {{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}%{{end}}{{end}}</td></tr>
   <tr><td>Overheads</td><td id="model-overheads">{{usd $overheads}}</td></tr>
   <tr><th>Model total</th><th id="model-total">{{usd $modelTotal}}</th></tr>
 </table>
@@ -382,6 +384,7 @@
     setText("model-s3-storage", usd(s3storage));
     setText("model-s3-requests", usd(s3requests));
     setText("model-egress", usd(egress));
+    setText("model-backhaul", usd(sumMeter(payload.meters, "backhaul_gb") * sc.rate_card.egress_gb_usd));
     setText("model-overheads", usd(overheadTotal));
     setText("model-total", usd(modelTotal));
 
