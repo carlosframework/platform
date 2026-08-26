@@ -44,6 +44,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -144,18 +145,43 @@ const maxDelegatedParents = 32
 // rollout mistake worth a line — this box could win the issuer lease and
 // would then fail every order for it against the customer's own zone.
 func unionDelegated(local, remote []string, zone string) []string {
+	seen := make(map[string]bool, len(local)+len(remote))
 	out := make([]string, 0, len(local)+len(remote))
-	out = append(out, local...)
-	if len(remote) > 0 && zone == "" {
-		log.Printf("edge: %d delegated wildcard parent(s) published by other boxes but CARLOS_ACME_DELEGATION_ZONE is unset here — set it fleet-wide, or this box cannot issue for them if it becomes the issuer", len(remote))
+	add := func(d string) {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
 	}
-	out = append(out, remote...)
+	for _, d := range local {
+		add(d)
+	}
+	nLocal := len(out)
+	for _, d := range remote {
+		add(d)
+	}
+	if len(out) > nLocal && zone == "" {
+		delegationZoneUnsetOnce.Do(func() {
+			log.Printf("edge: %d delegated wildcard parent(s) published by other boxes but CARLOS_ACME_DELEGATION_ZONE is unset here — set it fleet-wide, or this box cannot issue for them if it becomes the issuer", len(out)-nLocal)
+		})
+	}
 	if len(out) > maxDelegatedParents {
-		log.Printf("edge: delegated wildcard parents capped at %d (%d present: %d local, %d remote) — the overflow gets no wildcard", maxDelegatedParents, len(out), len(local), len(remote))
+		if n := int32(len(out)); delegatedCapLogged.Swap(n) != n {
+			log.Printf("edge: delegated wildcard parents capped at %d (%d distinct: %d local, %d remote) — the overflow gets no wildcard", maxDelegatedParents, len(out), nLocal, len(out)-nLocal)
+		}
 		out = out[:maxDelegatedParents]
 	}
 	return out
 }
+
+// Standing conditions are said once: an unset zone stays unset, and the cap
+// line repeats only when the count it reports changes.
+var (
+	delegationZoneUnsetOnce sync.Once
+	delegatedCapLogged      atomic.Int32
+)
 
 // parentsFor computes the wildcard parent set: staticAndDelegated (the
 // static CARLOS_WILDCARD_DOMAINS plus any delegated parents refresh() has

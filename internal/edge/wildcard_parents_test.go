@@ -398,6 +398,21 @@ func TestHomeMapWildcardCollisionMergesClasses(t *testing.T) {
 			t.Fatalf("order %v: a cert-only wildcard entry was a dial target", order)
 		}
 	}
+	// Role wildcard on an EXACT key is refused (no KnownHost admission
+	// without a dial); a file with no EIP still contributes cert halves.
+	s2 := meshTestStore(t)
+	putJSON(t, s2, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"","hosts":{"*.noeip.example":{"role":"home","wildcard":true},"victim.example":{"role":"wildcard"},"served.example":{"role":"home","platform":true}}}`)
+	m2 := newHomeMap(s2, "self")
+	refreshHomeMap(t, m2)
+	if got := m2.WildcardParents(); !reflect.DeepEqual(got, []string{"noeip.example"}) {
+		t.Fatalf("EIP-less file: WildcardParents = %v", got)
+	}
+	if m2.KnownHost("victim.example") || m2.KnownHost("served.example") {
+		t.Fatal("an exact key from an EIP-less file or with role wildcard was admitted")
+	}
+	if _, _, ok := m2.Home("x.noeip.example"); ok {
+		t.Fatal("an EIP-less file offered a dial target")
+	}
 	// A remote parent of bad shape is not a parent.
 	s := meshTestStore(t)
 	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.nodot":{"role":"wildcard","wildcard":true},"*.*.double.example":{"role":"wildcard","wildcard":true},"*.ok.example":{"role":"wildcard","wildcard":true}}}`)
@@ -411,6 +426,8 @@ func TestHomeMapWildcardCollisionMergesClasses(t *testing.T) {
 // The fleet's delegated set is capped where the per-box table is: local
 // rows first, the overflow logged and dropped.
 func TestUnionDelegatedCapsAndWarns(t *testing.T) {
+	delegatedCapLogged.Store(0) // once-per-process throttles: isolate from -count>1
+	delegationZoneUnsetOnce = sync.Once{}
 	var buf strings.Builder
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
@@ -419,9 +436,13 @@ func TestUnionDelegatedCapsAndWarns(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		remote = append(remote, fmt.Sprintf("r%02d.example", i))
 	}
+	remote = append(remote, "L1.example", "r00.example") // duplicates never cost a slot
 	got := unionDelegated(local, remote, "acme.apps.test")
 	if len(got) != maxDelegatedParents || got[0] != "l1.example" || got[1] != "l2.example" || got[2] != "r00.example" {
 		t.Fatalf("union = %d entries, head %v", len(got), got[:3])
+	}
+	if got := unionDelegated([]string{"a.example"}, []string{"A.example", "a.example", "b.example"}, "z"); !reflect.DeepEqual(got, []string{"a.example", "b.example"}) {
+		t.Fatalf("dedupe = %v", got)
 	}
 	if !strings.Contains(buf.String(), "capped at 32") {
 		t.Fatalf("overflow not logged:\n%s", buf.String())
@@ -431,6 +452,10 @@ func TestUnionDelegatedCapsAndWarns(t *testing.T) {
 		t.Fatalf("no-zone case: %v / %s", got, buf.String())
 	}
 	buf.Reset()
+	unionDelegated(local, []string{"r.example"}, "") // a standing condition is said once
+	if buf.Len() != 0 {
+		t.Fatalf("zone-unset line repeated:\n%s", buf.String())
+	}
 	if got := unionDelegated(local, nil, ""); len(got) != 2 || buf.Len() != 0 {
 		t.Fatalf("local-only case logged or changed: %v / %s", got, buf.String())
 	}

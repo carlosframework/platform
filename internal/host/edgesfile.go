@@ -224,7 +224,14 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 			continue
 		}
 		key := "*." + wd.Host
-		if _, taken := hosts[key]; taken {
+		if prev, taken := hosts[key]; taken {
+			// A real route owns the key (its catch-all row, published above):
+			// the route keeps its role and class, and the parent's class is
+			// ADDED — the reader's fold merges classes the same way, and a
+			// parent whose PEM must load everywhere is a fact about the name,
+			// not about which row got there first.
+			prev.Wildcard = true
+			hosts[key] = prev
 			continue
 		}
 		role := "wildcard"

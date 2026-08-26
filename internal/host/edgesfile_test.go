@@ -762,7 +762,9 @@ func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
 	if _, ok := f.Hosts["*.*.odd.example"]; ok {
 		t.Error("a malformed wildcard_domains row was published")
 	}
-	if h := f.Hosts["*.taken.example"]; !h.Platform || h.Wildcard {
-		t.Errorf("a wildcard entry displaced a real route's key: %+v", h)
+	// A real route owns the key: it keeps role and class, and the parent's
+	// class is added — the reader must still load the PEM everywhere.
+	if h := f.Hosts["*.taken.example"]; !h.Platform || !h.Wildcard || h.Role != "home" {
+		t.Errorf("route-owned key = %+v; want platform AND wildcard, role home", h)
 	}
 }

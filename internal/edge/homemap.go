@@ -503,11 +503,32 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 	hosts := make(map[string]homeEntry)
 	for _, k := range keys {
 		f := files[k]
-		if f.Box == "" || f.Box == self || f.EIP == "" {
+		if f.Box == "" || f.Box == self {
 			continue
 		}
 		for host, h := range f.Hosts {
-			if host == "" || (h.Role != edgeRoleHome && h.Role != edgeRoleWildcard) {
+			if host == "" {
+				continue
+			}
+			switch h.Role {
+			case edgeRoleHome:
+				// A dial target needs an address. A file with no EIP (a box
+				// with no discoverable public IP) still carries its cert
+				// halves below; its dial halves are simply not dialable.
+				if f.EIP == "" {
+					if !h.Wildcard || !strings.HasPrefix(host, "*.") {
+						continue
+					}
+					h.Role = edgeRoleWildcard
+				}
+			case edgeRoleWildcard:
+				// The cert-only role is defined for marked catch-all keys
+				// alone; on an exact key it would be a KnownHost admission
+				// with no dial behind it — refused.
+				if !h.Wildcard || !strings.HasPrefix(host, "*.") {
+					continue
+				}
+			default:
 				continue
 			}
 			in := homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome}
