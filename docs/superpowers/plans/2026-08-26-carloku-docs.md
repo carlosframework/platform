@@ -113,7 +113,12 @@ _site/
 ```bash
 mkdir -p src
 git mv index.html get-started site.css site.js favicon.svg fonts img src/
+touch src/docs.css   # Task 7 writes it; the passthrough must exist from the start
 ```
+
+`src/docs.css` is created empty here on purpose. Task 6's gate asserts every
+served asset exists, and Task 7 is what fills this file in — without the
+placeholder the gate would be dishonest for two tasks.
 
 Add a passthrough copy for each. Then verify byte-identity for every page before committing:
 
