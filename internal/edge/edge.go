@@ -717,6 +717,29 @@ func (e *Edge) current() map[string]upstream {
 // entry carries the PRIMARY's route row verbatim, Platform flag included, so
 // without the flag a customer domain would inherit its platform primary's
 // trust and mint a parent for a zone the platform doesn't own.
+// deploymentHosts is currentHosts plus every exact name the home map says
+// another box homes — the input the wildcard manager's parent set is built
+// from (#300). A box with no home map (no deployment store) is its own
+// deployment and gets currentHosts alone.
+func (e *Edge) deploymentHosts() []string {
+	own := e.currentHosts()
+	hm := e.homes.Load()
+	if hm == nil {
+		return own
+	}
+	seen := make(map[string]bool, len(own))
+	for _, h := range own {
+		seen[h] = true
+	}
+	for _, h := range hm.Hosts() {
+		if !seen[h] {
+			seen[h] = true
+			own = append(own, h)
+		}
+	}
+	return own
+}
+
 func (e *Edge) currentHosts() []string {
 	m := e.current()
 	out := make([]string, 0, len(m))
@@ -2381,6 +2404,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
 		attachWildcardToMirror(mirror, w)
+		// A remote box's edges file landing (or leaving) can add or drop a
+		// parent (#300): re-derive on the home map's poll, not the 12h tick.
+		e.homes.Load().setHostsWake(w.refresh)
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",

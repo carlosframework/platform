@@ -68,7 +68,7 @@ type wildcardManager struct {
 
 	staticDomains []string
 	appsDomain    string
-	hosts         func() []string // live route hosts (Edge.currentHosts)
+	hosts         func() []string // the deployment's live hosts (Edge.deploymentHosts)
 
 	// delegated lists customer domains approved for delegated-challenge
 	// wildcard issuance (spec §4: claim-derived; nil = none). Their
@@ -774,7 +774,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	}
 	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
 	// writes wildcard_domains; refresh() reads it fresh on every call, same
-	// as e.currentHosts above. A read error returns the LAST successful
+	// as e.deploymentHosts above. A read error returns the LAST successful
 	// list, not nil/empty: refresh() only runs on startup and on OnReload
 	// (run()'s 12h ticker never re-invokes the delegated source itself), so
 	// on a quiet box a transient error would otherwise empty the delegated
@@ -805,7 +805,10 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		mu.Unlock()
 		return out
 	}
-	w := newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)
+	// Hosts are the DEPLOYMENT's (this box's routes plus every name another
+	// box homes, #300), so a region edge derives the account parents of apps
+	// it only ever backhauls to — and loads their mirrored wildcards.
+	w := newWildcardManager(static, appsDomain, e.deploymentHosts, delegated, zone, cache, dns)
 	// DNS-01 orders are gated on the same election per-host HTTP-01 orders
 	// are (certsync.go): one issuer per deployment, whichever protocol the
 	// name needs. The cache handle is already the publishing one, so the

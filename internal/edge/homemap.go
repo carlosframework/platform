@@ -79,6 +79,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -169,6 +170,8 @@ type homeMap struct {
 
 	mu   sync.RWMutex
 	snap *homeSnapshot
+	// hostsWake fires after a Refresh that changed the NAME set (setHostsWake).
+	hostsWake func()
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
 	partialPolls int
@@ -292,8 +295,65 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	snap := &homeSnapshot{files: next, hosts: foldHomes(next, m.self)}
 	m.mu.Lock()
 	m.snap = snap
+	wake := m.hostsWake
 	m.mu.Unlock()
+	if wake != nil && !sameHostSet(prev.hosts, snap.hosts) {
+		// The deployment's name set moved: a wildcard parent may have
+		// appeared for an account homed elsewhere (#300). Outside the lock —
+		// the wake reads back through Hosts().
+		wake()
+	}
 	return nil
+}
+
+// sameHostSet reports whether two folds name the same hosts (homes may
+// differ; only the NAME set feeds the wildcard parents).
+func sameHostSet(a, b map[string]homeEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for h := range a {
+		if _, ok := b[h]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Hosts is every exact name the deployment's OTHER boxes home — the fold's
+// keys. Sorted, nil-safe. The wildcard manager unions these with this box's
+// own routes so its parent set is the deployment's, not the box's (#300):
+// a region edge that adopts only everywhere-class routes would otherwise
+// never derive the account parent of an exec app homed elsewhere, and so
+// never load the wildcard PEM the mirror had already written to its disk.
+// parentsFor's two-labels-under-the-apps-domain rule is the trust bound
+// here, the same one the box's own registry rows pass through.
+func (m *homeMap) Hosts() []string {
+	if m == nil {
+		return nil
+	}
+	snap := m.snapshot()
+	out := make([]string, 0, len(snap.hosts))
+	for h := range snap.hosts {
+		if strings.HasPrefix(h, "*.") {
+			continue
+		}
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// setHostsWake installs the callback a changed host set fires (Refresh).
+// Under the map's own lock: run() is already polling when the wildcard
+// manager is wired in after it.
+func (m *homeMap) setHostsWake(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.hostsWake = fn
+	m.mu.Unlock()
 }
 
 // parseEdgesFile decodes one box's file. A parse failure gets the same
