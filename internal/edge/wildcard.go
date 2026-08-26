@@ -130,6 +130,33 @@ func newWildcardManager(staticDomains []string, appsDomain string, hosts func() 
 	}
 }
 
+// maxDelegatedParents bounds the delegated set this box will carry —
+// local rows plus every parent other boxes publish (#305). The per-box
+// cap on wildcard_domains (internal/domains, 32) exists because every
+// delegated parent shares one ACME account's new-order budget; a fleet's
+// union must not multiply that by the box count, or one broken delegation
+// zone would have the issuer retrying 32×N orders an hour. Local rows come
+// first; the overflow is logged, once per pass, never silently dropped.
+const maxDelegatedParents = 32
+
+// unionDelegated is the delegated source's merge: local rows, then remote
+// parents, capped. A remote parent on a box with NO delegation zone is a
+// rollout mistake worth a line — this box could win the issuer lease and
+// would then fail every order for it against the customer's own zone.
+func unionDelegated(local, remote []string, zone string) []string {
+	out := make([]string, 0, len(local)+len(remote))
+	out = append(out, local...)
+	if len(remote) > 0 && zone == "" {
+		log.Printf("edge: %d delegated wildcard parent(s) published by other boxes but CARLOS_ACME_DELEGATION_ZONE is unset here — set it fleet-wide, or this box cannot issue for them if it becomes the issuer", len(remote))
+	}
+	out = append(out, remote...)
+	if len(out) > maxDelegatedParents {
+		log.Printf("edge: delegated wildcard parents capped at %d (%d present: %d local, %d remote) — the overflow gets no wildcard", maxDelegatedParents, len(out), len(local), len(remote))
+		out = out[:maxDelegatedParents]
+	}
+	return out
+}
+
 // parentsFor computes the wildcard parent set: staticAndDelegated (the
 // static CARLOS_WILDCARD_DOMAINS plus any delegated parents refresh() has
 // already vetted — both arrive pre-merged through this one parameter) union
@@ -804,7 +831,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 			out := append([]string(nil), lastGood...)
 			mu.Unlock()
 			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
-			return append(out, e.homes.Load().WildcardParents()...)
+			return unionDelegated(out, e.homes.Load().WildcardParents(), zone)
 		}
 		out := make([]string, 0, len(wds))
 		for _, w := range wds {
@@ -818,7 +845,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		// and refresh's static/apps-domain precedence applies to these
 		// exactly as to local rows. Read-through, never folded into
 		// lastGood: the home map is its own last-good.
-		return append(out, e.homes.Load().WildcardParents()...)
+		return unionDelegated(out, e.homes.Load().WildcardParents(), zone)
 	}
 	// Hosts are the DEPLOYMENT's (this box's routes plus every name another
 	// box homes, #300), so a region edge derives the account parents of apps

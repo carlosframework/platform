@@ -258,13 +258,20 @@ ever published — the same #180 bound this amendment refuses to widen.
 
 *Amendment 2026-08-26 (#305).* Delegated customer wildcard parents
 (`wildcard_domains` rows — a claim with the Wildcard capability, primary
-homed here) publish as `"*.<parent>": {role: home, wildcard: true}`,
-never `platform`. Every edge folds them: `Home`'s one-label rule dials
-hosts under the parent, and the wildcard manager unions
-`WildcardParents()` into its delegated set — a non-issuer loads the
-parent's mirrored PEM, the issuer minted it — so `pds.customer.example`
-terminates on a region edge exactly as on the home box. Precedence is
-unchanged: a static or apps-domain parent still beats a delegated one.
+homed here) publish as `"*.<parent>": {wildcard: true}` with role `home`
+when this box serves the catch-all (a Catchall claim, alias row at a
+served primary) and role `wildcard` — the cert half alone, no dial
+target — otherwise; never `platform`. Every edge folds them: the fold
+MERGES classes on a cross-box collision and picks one dial target
+(route beats alias, any beats none), `Home` dials only entries with a
+dial half, and the wildcard manager unions `WildcardParents()` into its
+delegated set, capped at the per-box table's 32 fleet-wide (local rows
+first, overflow logged) — a non-issuer loads the parent's mirrored PEM,
+the issuer minted it — so `pds.customer.example` terminates on a region
+edge exactly as on the home box. Precedence is unchanged: a static or
+apps-domain parent still beats a delegated one. `CARLOS_ACME_DELEGATION_ZONE`
+is therefore fleet-wide env: a box without it logs when remote parents
+exist, since it could win the issuer lease.
 
 *Amendment 2026-08-26 (#287).* The publisher writes each exact alias
 whose primary is a served row AND whose DNS the sweep has stamped

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -620,6 +621,7 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 // aliases, never platform-class, catch-alls never, and never over a real
 // route. Detaching one republishes without it.
 func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
+	withheldAliasSaid = sync.Map{} // once per PROCESS: isolate from -count>1
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	if err := reg.Upsert(registry.Route{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
 		t.Fatal(err)
@@ -704,8 +706,24 @@ func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
 	if err := reg.Upsert(registry.Route{Host: "*.taken.example", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Platform: true}); err != nil {
 		t.Fatal(err)
 	}
+	// customer.example has a served catch-all (Catchall claim) → dial half
+	// too; certonly.example is a Wildcard claim without Catchall → cert
+	// half only; pending.example's catch-all points at an unserved primary.
+	if err := reg.Upsert(registry.Route{Host: "pend.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "*.customer.example", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "*.pending.example", Host: "pend.acct.apps.test", Account: "acct", App: "pend"},
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, w := range []registry.WildcardDomain{
 		{Host: "customer.example", Account: "acct", App: "app"},
+		{Host: "certonly.example", Account: "acct", App: "app"},
+		{Host: "pending.example", Account: "acct", App: "pend"},
 		{Host: "*.odd.example", Account: "acct", App: "app"}, // never written by the pass; refused here too
 		{Host: "taken.example", Account: "acct", App: "app"}, // a real route owns the key
 	} {
@@ -734,6 +752,12 @@ func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
 	h, ok := f.Hosts["*.customer.example"]
 	if !ok || h.Role != "home" || !h.Wildcard || h.Platform {
 		t.Fatalf("*.customer.example = %+v, %v; want home, wildcard, not platform", h, ok)
+	}
+	for _, name := range []string{"*.certonly.example", "*.pending.example"} {
+		h, ok := f.Hosts[name]
+		if !ok || h.Role != "wildcard" || !h.Wildcard || h.Platform {
+			t.Errorf("%s = %+v, %v; want the cert half only (role wildcard)", name, h, ok)
+		}
 	}
 	if _, ok := f.Hosts["*.*.odd.example"]; ok {
 		t.Error("a malformed wildcard_domains row was published")

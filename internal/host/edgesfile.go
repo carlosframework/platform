@@ -50,9 +50,10 @@ type edgeHost struct {
 	// attaching an operator's hostname must never capture it fleet-wide.
 	Alias bool `json:"alias,omitempty"`
 	// Wildcard marks a delegated customer wildcard parent (wildcard_domains,
-	// #305): the key is "*.<parent>", the box homes everything one label
-	// under it, and every edge should load the parent's mirrored wildcard
-	// PEM. Additive (omitempty); never platform.
+	// #305): the key is "*.<parent>" and every edge should load the parent's
+	// mirrored wildcard PEM. With role "home" the box also serves the
+	// catch-all (dial target); with role "wildcard" it is the cert half
+	// alone. Additive (omitempty); never platform.
 	Wildcard bool `json:"wildcard,omitempty"`
 }
 
@@ -201,6 +202,23 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 	if err != nil {
 		return fmt.Errorf("edges: list wildcard domains: %w", err)
 	}
+	// Two halves, published separately: the CERT half (every edge loads the
+	// parent's PEM) always; the DIAL half (role home — remote edges backhaul
+	// one-label hosts under the parent) only when this box actually serves
+	// the catch-all, i.e. the claim has Catchall and its "*.<parent>" alias
+	// row points at a served primary. A Wildcard claim without Catchall
+	// serves only its exact aliases (published above, each on its own
+	// terms); advertising a dial target for it would have region edges
+	// terminate and backhaul any invented name under the parent to a box
+	// that answers 503.
+	catchallServed := map[string]bool{}
+	for _, a := range aliases {
+		if parent, ok := strings.CutPrefix(a.Alias, "*."); ok {
+			if _, served := hosts[a.Host]; served {
+				catchallServed[parent] = true
+			}
+		}
+	}
 	for _, wd := range wds {
 		if wd.Host == "" || strings.HasPrefix(wd.Host, "*.") {
 			continue
@@ -209,7 +227,11 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		if _, taken := hosts[key]; taken {
 			continue
 		}
-		hosts[key] = edgeHost{Role: "home", Wildcard: true}
+		role := "wildcard"
+		if catchallServed[wd.Host] {
+			role = "home"
+		}
+		hosts[key] = edgeHost{Role: role, Wildcard: true}
 	}
 
 	if eip == "" && *last != nil {

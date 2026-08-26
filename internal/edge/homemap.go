@@ -105,6 +105,11 @@ const (
 // not take its whole file — or the poll — down with it.
 const edgeRoleHome = "home"
 
+// edgeRoleWildcard is the cert-only half of a delegated wildcard parent
+// (#305): the parent's PEM should be loaded everywhere, but this box does
+// not serve the catch-all, so the entry is no dial target.
+const edgeRoleWildcard = "wildcard"
+
 // homeMapInterval / homeMapTimeout / homeMapBootTimeout mirror the cert
 // mirror's cadence and budgets exactly (certsync.go), for the same reasons: a
 // home move is a placement event that converge heals, the poll runs on its own
@@ -156,6 +161,9 @@ type homeEntry struct {
 	alias bool
 	// wildcard marks a delegated wildcard parent's catch-all entry.
 	wildcard bool
+	// dial reports whether the entry is a backhaul target (role home). A
+	// cert-only wildcard entry folds with dial false and Home skips it.
+	dial bool
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -356,7 +364,14 @@ func parentInput(host string, e homeEntry) bool {
 }
 
 func wildcardInput(host string, e homeEntry) bool {
-	return e.wildcard && strings.HasPrefix(host, "*.") && len(host) > 2
+	if !e.wildcard || !strings.HasPrefix(host, "*.") {
+		return false
+	}
+	parent := host[2:]
+	// The shape a local wildcard_domains row passed (validHostShape at
+	// reconcile), applied to a remote one: a real dotted name, no further
+	// wildcard label, nothing a challenge FQDN could not be built from.
+	return parent != "" && strings.Contains(parent, ".") && !strings.ContainsAny(parent, "*/ \t")
 }
 
 // WildcardParents is every delegated customer wildcard parent another box
@@ -492,19 +507,28 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			continue
 		}
 		for host, h := range f.Hosts {
-			if host == "" || h.Role != edgeRoleHome {
+			if host == "" || (h.Role != edgeRoleHome && h.Role != edgeRoleWildcard) {
 				continue
 			}
-			if prev, dup := hosts[host]; dup {
-				// First box in sorted order wins, everywhere — except that a
-				// ROUTE beats an ALIAS whatever the order: a tenant attaching
-				// an operator's hostname on one box must not capture it on
-				// every other (#287).
-				if !(prev.alias && !h.Alias) {
-					continue
-				}
+			in := homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome}
+			prev, dup := hosts[host]
+			if !dup {
+				hosts[host] = in
+				continue
 			}
-			hosts[host] = homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard}
+			// A collision merges CLASSES and picks ONE dial target: the
+			// classes are facts about the name (a delegated parent's PEM
+			// must load everywhere even if some other box also routes the
+			// key), the dial target is a choice. First box in sorted order
+			// wins the dial — except that a ROUTE beats an ALIAS whatever
+			// the order (#287), and any dial target beats none.
+			merged := prev
+			merged.platform = prev.platform || in.platform
+			merged.wildcard = prev.wildcard || in.wildcard
+			if in.dial && (!prev.dial || (prev.alias && !in.alias)) {
+				merged.eip, merged.box, merged.alias, merged.dial = in.eip, in.box, in.alias, true
+			}
+			hosts[host] = merged
 		}
 	}
 	return hosts
@@ -536,11 +560,11 @@ func (m *homeMap) Home(host string) (eip, box string, ok bool) {
 		return "", "", false
 	}
 	hosts := m.snapshot().hosts
-	if h, ok := hosts[host]; ok {
+	if h, ok := hosts[host]; ok && h.dial {
 		return h.eip, h.box, true
 	}
 	if i := strings.IndexByte(host, '.'); i > 0 {
-		if h, ok := hosts["*"+host[i:]]; ok {
+		if h, ok := hosts["*"+host[i:]]; ok && h.dial {
 			return h.eip, h.box, true
 		}
 	}

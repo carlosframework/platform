@@ -3,6 +3,8 @@ package edge
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -371,5 +373,65 @@ func TestWildcardManagerUnionsRemoteDelegatedParents(t *testing.T) {
 	}
 	if !w.isDelegated("customer.example") || !w.isDelegated("local.example") {
 		t.Fatal("remote or local delegated parent not marked delegated")
+	}
+}
+
+// Two boxes publishing the same "*.<parent>" key merge CLASSES and pick one
+// dial target (route beats alias, any beats none), whatever the sort order
+// — a delegated parent's PEM must load everywhere even when another box
+// routes the key too. A cert-only entry is a parent but never a dial target.
+func TestHomeMapWildcardCollisionMergesClasses(t *testing.T) {
+	for _, order := range [][2]string{{"aaa", "zzz"}, {"zzz", "aaa"}} {
+		routeBox, wildBox := order[0], order[1]
+		s := meshTestStore(t)
+		putJSON(t, s, "control/edges/"+routeBox+".json", `{"v":1,"box":"`+routeBox+`","eip":"1.1.1.1","hosts":{"*.customer.example":{"role":"home","platform":true}}}`)
+		putJSON(t, s, "control/edges/"+wildBox+".json", `{"v":1,"box":"`+wildBox+`","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"wildcard","wildcard":true},"*.certonly.example":{"role":"wildcard","wildcard":true}}}`)
+		m := newHomeMap(s, "self")
+		refreshHomeMap(t, m)
+		if _, box, ok := m.Home("x.customer.example"); !ok || box != routeBox {
+			t.Fatalf("order %v: dial = %s/%v; want the route's box %s", order, box, ok, routeBox)
+		}
+		if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"certonly.example", "customer.example"}) {
+			t.Fatalf("order %v: WildcardParents = %v", order, got)
+		}
+		if _, _, ok := m.Home("x.certonly.example"); ok {
+			t.Fatalf("order %v: a cert-only wildcard entry was a dial target", order)
+		}
+	}
+	// A remote parent of bad shape is not a parent.
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.nodot":{"role":"wildcard","wildcard":true},"*.*.double.example":{"role":"wildcard","wildcard":true},"*.ok.example":{"role":"wildcard","wildcard":true}}}`)
+	m := newHomeMap(s, "self")
+	refreshHomeMap(t, m)
+	if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"ok.example"}) {
+		t.Fatalf("WildcardParents = %v", got)
+	}
+}
+
+// The fleet's delegated set is capped where the per-box table is: local
+// rows first, the overflow logged and dropped.
+func TestUnionDelegatedCapsAndWarns(t *testing.T) {
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	local := []string{"l1.example", "l2.example"}
+	remote := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		remote = append(remote, fmt.Sprintf("r%02d.example", i))
+	}
+	got := unionDelegated(local, remote, "acme.apps.test")
+	if len(got) != maxDelegatedParents || got[0] != "l1.example" || got[1] != "l2.example" || got[2] != "r00.example" {
+		t.Fatalf("union = %d entries, head %v", len(got), got[:3])
+	}
+	if !strings.Contains(buf.String(), "capped at 32") {
+		t.Fatalf("overflow not logged:\n%s", buf.String())
+	}
+	buf.Reset()
+	if got := unionDelegated(local, []string{"r.example"}, ""); len(got) != 3 || !strings.Contains(buf.String(), "CARLOS_ACME_DELEGATION_ZONE is unset") {
+		t.Fatalf("no-zone case: %v / %s", got, buf.String())
+	}
+	buf.Reset()
+	if got := unionDelegated(local, nil, ""); len(got) != 2 || buf.Len() != 0 {
+		t.Fatalf("local-only case logged or changed: %v / %s", got, buf.String())
 	}
 }
