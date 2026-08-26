@@ -566,3 +566,39 @@ func TestEdgesFileSeedPreRegionBucketWritesOnceWhenRegionArrives(t *testing.T) {
 		t.Fatalf("puts after unchanged second pass = %d, want still 1", counting.puts)
 	}
 }
+
+// The class mark (#300): platform-minted rows carry platform:true; a stray
+// operator row does not, so no remote edge derives a wildcard parent from it.
+func TestEdgesFileMarksPlatformRows(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	for _, r := range []registry.Route{
+		{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true},
+		{Host: "prov.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Provisioned: true},
+		{Host: "stray.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready"},
+	} {
+		if err := reg.Upsert(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Platform bool `json:"platform"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]bool{"app.acct.apps.test": true, "prov.acct.apps.test": true, "stray.acct.apps.test": false} {
+		if got := f.Hosts[host].Platform; got != want {
+			t.Errorf("%s platform = %v; want %v", host, got, want)
+		}
+	}
+}

@@ -83,9 +83,11 @@ type wildcardManager struct {
 	// challengeFQDN under mu (issuance runs on run()'s goroutine).
 	delegatedSet map[string]bool
 
-	mu      sync.Mutex
-	parents []string // last computed parent set (sorted)
-	certs   map[string]*tls.Certificate
+	// refreshMu serializes refresh() (see there); mu guards the fields.
+	refreshMu sync.Mutex
+	mu        sync.Mutex
+	parents   []string // last computed parent set (sorted)
+	certs     map[string]*tls.Certificate
 
 	// nextAttempt holds a per-parent backoff floor: run() skips a parent
 	// until this time has passed. Set on obtain failure, cleared on success —
@@ -177,6 +179,13 @@ func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) 
 // parent's backoff: run() still skips any parent whose nextAttempt hasn't
 // passed, so a wake only advances parents that aren't already backing off.
 func (w *wildcardManager) refresh() {
+	// One derivation at a time: hosts() and delegated() are read outside
+	// w.mu, and three callers (the reload hook, the cert mirror's wake, the
+	// home map's wake — two of them 30s pollers) could otherwise interleave
+	// so that an older read lands last and drops a parent until the next
+	// wake. Serialized, the last writer is the last reader.
+	w.refreshMu.Lock()
+	defer w.refreshMu.Unlock()
 	var delegated []string
 	if w.delegated != nil {
 		static := make(map[string]bool, len(w.staticDomains))
@@ -775,8 +784,9 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
 	// writes wildcard_domains; refresh() reads it fresh on every call, same
 	// as e.deploymentHosts above. A read error returns the LAST successful
-	// list, not nil/empty: refresh() only runs on startup and on OnReload
-	// (run()'s 12h ticker never re-invokes the delegated source itself), so
+	// list, not nil/empty: refresh() runs on startup, on OnReload, and on the
+	// cert mirror's and home map's wakes (run()'s 12h ticker never
+	// re-invokes the delegated source itself), so
 	// on a quiet box a transient error would otherwise empty the delegated
 	// set until some unrelated registry write next moves the fingerprint —
 	// unbounded, and it would also stop parentsFor from including a parent

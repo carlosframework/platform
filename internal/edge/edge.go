@@ -717,10 +717,24 @@ func (e *Edge) current() map[string]upstream {
 // entry carries the PRIMARY's route row verbatim, Platform flag included, so
 // without the flag a customer domain would inherit its platform primary's
 // trust and mint a parent for a zone the platform doesn't own.
-// deploymentHosts is currentHosts plus every exact name the home map says
-// another box homes — the input the wildcard manager's parent set is built
-// from (#300). A box with no home map (no deployment store) is its own
-// deployment and gets currentHosts alone.
+func (e *Edge) currentHosts() []string {
+	m := e.current()
+	out := make([]string, 0, len(m))
+	for h, up := range m {
+		if (up.route.Platform || up.route.Provisioned) && !up.alias {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// deploymentHosts is currentHosts plus every exact platform-class name the
+// home map says another box homes — the input the wildcard manager's parent
+// set is built from (#300). Both halves apply the same class bound (the
+// publisher marks what currentHosts would admit); a box with no home map
+// (no deployment store) is its own deployment and gets currentHosts alone.
+// Not to be confused with deploymentHost (singular): that is the cert
+// gates' admission predicate and admits more (aliases, the tunnel host).
 func (e *Edge) deploymentHosts() []string {
 	own := e.currentHosts()
 	hm := e.homes.Load()
@@ -738,17 +752,6 @@ func (e *Edge) deploymentHosts() []string {
 		}
 	}
 	return own
-}
-
-func (e *Edge) currentHosts() []string {
-	m := e.current()
-	out := make([]string, 0, len(m))
-	for h, up := range m {
-		if (up.route.Platform || up.route.Provisioned) && !up.alias {
-			out = append(out, h)
-		}
-	}
-	return out
 }
 
 // UpstreamStates is the probe table as the rest of the process may see it:

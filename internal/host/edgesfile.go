@@ -36,6 +36,11 @@ func edgesFileKey(box string) string { return edgesFilePrefix + box + ".json" }
 // grow into without a wire-shape break.
 type edgeHost struct {
 	Role string `json:"role"`
+	// Platform marks a row the platform minted (registry Platform or
+	// Provisioned) — the class edge.currentHosts admits to wildcard-parent
+	// derivation. Additive (omitempty): a reader seeing no flag treats the
+	// host as unclassed and derives no parent from it (#300).
+	Platform bool `json:"platform,omitempty"`
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
@@ -116,7 +121,7 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		// answers must apply edge.go's lookupUpstream one-label wildcard
 		// rule itself: an exact match wins, and on a miss "*.<parent>"
 		// (the leading dot of the first label only) is tried next.
-		hosts[r.Host] = edgeHost{Role: "home"}
+		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned}
 	}
 
 	if eip == "" && *last != nil {

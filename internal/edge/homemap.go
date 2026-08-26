@@ -133,12 +133,19 @@ type edgesFileView struct {
 // what makes the role field addable without a wire break — see edgeRoleHome.
 type edgesHostView struct {
 	Role string `json:"role"`
+	// Platform is the publisher's class mark (internal/host edgesfile.go):
+	// a platform-minted row. Absent on files written before the mark
+	// existed, which reads as "not platform" — fail closed for the one
+	// consumer that cares (Hosts, the wildcard parent set).
+	Platform bool `json:"platform,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
 type homeEntry struct {
 	eip string
 	box string
+	// platform carries the publisher's class mark through the fold.
+	platform bool
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -297,45 +304,63 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	m.snap = snap
 	wake := m.hostsWake
 	m.mu.Unlock()
-	if wake != nil && !sameHostSet(prev.hosts, snap.hosts) {
-		// The deployment's name set moved: a wildcard parent may have
-		// appeared for an account homed elsewhere (#300). Outside the lock —
-		// the wake reads back through Hosts().
-		wake()
+	if wake != nil && !samePlatformSet(prev.hosts, snap.hosts) {
+		// The deployment's platform name set moved: a wildcard parent may
+		// have appeared for an account homed elsewhere (#300). Off this
+		// goroutine — the wake re-derives through Hosts() (its own locks)
+		// and may touch the registry, and refreshKeys should not wait on
+		// that.
+		go wake()
 	}
 	return nil
 }
 
-// sameHostSet reports whether two folds name the same hosts (homes may
-// differ; only the NAME set feeds the wildcard parents).
-func sameHostSet(a, b map[string]homeEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for h := range a {
-		if _, ok := b[h]; !ok {
+// samePlatformSet reports whether two folds name the same PLATFORM hosts —
+// the only names that can move a wildcard parent (homes may differ; an
+// unclassed name may come and go).
+func samePlatformSet(a, b map[string]homeEntry) bool {
+	na, nb := 0, 0
+	for h, e := range a {
+		if !e.platform {
+			continue
+		}
+		na++
+		if eb, ok := b[h]; !ok || !eb.platform {
 			return false
 		}
 	}
-	return true
+	for _, e := range b {
+		if e.platform {
+			nb++
+		}
+	}
+	return na == nb
 }
 
-// Hosts is every exact name the deployment's OTHER boxes home — the fold's
-// keys. Sorted, nil-safe. The wildcard manager unions these with this box's
+// Hosts is every exact PLATFORM-class name the deployment's OTHER boxes
+// home. Sorted, nil-safe. The wildcard manager unions these with this box's
 // own routes so its parent set is the deployment's, not the box's (#300):
 // a region edge that adopts only everywhere-class routes would otherwise
 // never derive the account parent of an exec app homed elsewhere, and so
 // never load the wildcard PEM the mirror had already written to its disk.
-// parentsFor's two-labels-under-the-apps-domain rule is the trust bound
-// here, the same one the box's own registry rows pass through.
+//
+// Two bounds, both fail-closed: the publisher's class mark (a row that is
+// neither Platform nor Provisioned — an operator's stray `carlos add`
+// under the apps domain — derives nothing here, exactly as currentHosts
+// refuses it locally; a file from before the mark existed contributes
+// nothing until its box republishes), and parentsFor's two-labels-under-
+// the-apps-domain rule on top. Catch-all "*." keys are excluded: a
+// remote catch-all is a claim's row, never an account parent. An
+// unlabelled box (self == "") reports nothing, as Home does — its own
+// file would otherwise fold in as "another box".
 func (m *homeMap) Hosts() []string {
-	if m == nil {
+	if m == nil || m.self == "" {
 		return nil
 	}
 	snap := m.snapshot()
 	out := make([]string, 0, len(snap.hosts))
-	for h := range snap.hosts {
-		if strings.HasPrefix(h, "*.") {
+	for h, e := range snap.hosts {
+		if !e.platform || strings.HasPrefix(h, "*.") {
 			continue
 		}
 		out = append(out, h)
@@ -430,7 +455,7 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			if _, dup := hosts[host]; dup {
 				continue // first box in sorted order wins, everywhere
 			}
-			hosts[host] = homeEntry{eip: f.EIP, box: f.Box}
+			hosts[host] = homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform}
 		}
 	}
 	return hosts
