@@ -418,13 +418,18 @@ func TestEndToEndSmoke(t *testing.T) {
 	// echoapp was shipped under ops above, so ops is where it mints; the
 	// two-account case is TestMultiAccountEndToEnd.
 	acctSqid := release.OpsAccount
-	if err := domains.Reconcile(ctx, store, reg, domains.Config{
+	dcfg := domains.Config{
 		AppsDomain: "oncarlos.test",
 		EdgeIPs:    []string{"203.0.113.7"},
 		Resolve:    func(host string) ([]string, error) { return []string{"203.0.113.7"}, nil },
 		Now:        time.Now,
-	}); err != nil {
+	}
+	if err := domains.Reconcile(ctx, store, reg, dcfg); err != nil {
 		t.Fatalf("domains.Reconcile: %v", err)
+	}
+	// The per-box health pass follows the reconcile, as domainsLoop runs it (#303).
+	if err := domains.StampHealth(ctx, reg, dcfg, nil); err != nil {
+		t.Fatalf("domains.StampHealth: %v", err)
 	}
 	platformHost := "echoapp." + acctSqid + ".oncarlos.test"
 	prt, err := reg.Get(platformHost)
