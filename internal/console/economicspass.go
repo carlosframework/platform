@@ -1393,21 +1393,26 @@ func (s *Server) handleAPIEconomicsBill(w http.ResponseWriter, r *http.Request) 
 
 // backhaulReport is GET /api/economics/backhaul: what serving through region
 // edges costs the platform this period (#288). The backhaul meters are the
-// hop SUBSET of egress (usage.EdgeRow) — inside the egress totals, never on
-// top of them — priced at the rate card's egress $/GB and stated as
-// absorbed: not in any account's cost or revenue (#284's ruling). Operator
-// only, same bare-404 posture as the bill endpoint.
+// hop SUBSET of egress (usage.EdgeRow): bytes the HOME box sent to a region
+// edge, which the edge then sent on to the client. The home box's metered
+// bytes are already priced as egress; the extra leg is the inter-region
+// transfer, priced here at RateCard.InterRegionGBUSD and stated as
+// absorbed: a platform cost, in no account's cost or revenue (#284's
+// ruling). Accounts with no backhaul are omitted. Operator only, the bill
+// door's bare-404 posture for a token without the bit; the route itself is
+// discoverable (an unauthenticated GET gets cliUser's 401), which is the
+// same as every other /api door.
 type backhaulReport struct {
-	Period        string            `json:"period"`
-	CoveredDays   int               `json:"covered_days"`
-	PeriodDays    int               `json:"period_days"`
-	EgressGB      float64           `json:"egress_gb"`
-	BackhaulGB    float64           `json:"backhaul_gb"`
-	BackhaulReq1k float64           `json:"backhaul_requests_1k"`
-	ShareOfEgress float64           `json:"share_of_egress"` // 0..1; 0 when no egress
-	EgressGBUSD   float64           `json:"egress_gb_usd"`   // the rate it is priced at
-	AbsorbedUSD   float64           `json:"absorbed_usd"`
-	Accounts      []backhaulAccount `json:"accounts"` // backhaul desc, account asc on ties
+	Period           string            `json:"period"`
+	CoveredDays      int               `json:"covered_days"`
+	PeriodDays       int               `json:"period_days"`
+	EgressGB         float64           `json:"egress_gb"`
+	BackhaulGB       float64           `json:"backhaul_gb"`
+	BackhaulReq1k    float64           `json:"backhaul_requests_1k"`
+	ShareOfEgress    float64           `json:"share_of_egress"`     // 0..1; 0 when no egress
+	InterRegionGBUSD float64           `json:"inter_region_gb_usd"` // the rate the extra leg is priced at
+	AbsorbedUSD      float64           `json:"absorbed_usd"`
+	Accounts         []backhaulAccount `json:"accounts"` // backhaul desc, account asc on ties
 }
 
 type backhaulAccount struct {
@@ -1422,7 +1427,7 @@ type backhaulAccount struct {
 
 func buildBackhaulReport(v *EconomicsView) backhaulReport {
 	rep := backhaulReport{Period: v.Period, CoveredDays: v.CoveredDays, PeriodDays: v.PeriodDays,
-		EgressGBUSD: v.Scenario.RateCard.EgressGBUSD, Accounts: []backhaulAccount{}}
+		InterRegionGBUSD: v.Scenario.RateCard.InterRegionGBUSD, Accounts: []backhaulAccount{}}
 	for acct, meters := range v.Meters {
 		a := backhaulAccount{Account: acct, Name: v.Names[acct],
 			EgressGB: meters[usage.MeterEgressGB], BackhaulGB: meters[usage.MeterBackhaulGB],
@@ -1430,16 +1435,19 @@ func buildBackhaulReport(v *EconomicsView) backhaulReport {
 		if a.EgressGB > 0 {
 			a.ShareOfEgress = a.BackhaulGB / a.EgressGB
 		}
-		a.AbsorbedUSD = a.BackhaulGB * rep.EgressGBUSD
+		a.AbsorbedUSD = a.BackhaulGB * rep.InterRegionGBUSD
 		rep.EgressGB += a.EgressGB
 		rep.BackhaulGB += a.BackhaulGB
 		rep.BackhaulReq1k += a.BackhaulReq1k
+		if a.BackhaulGB == 0 && a.BackhaulReq1k == 0 {
+			continue // egress counted, row omitted: no backhaul, nothing to say
+		}
 		rep.Accounts = append(rep.Accounts, a)
 	}
 	if rep.EgressGB > 0 {
 		rep.ShareOfEgress = rep.BackhaulGB / rep.EgressGB
 	}
-	rep.AbsorbedUSD = rep.BackhaulGB * rep.EgressGBUSD
+	rep.AbsorbedUSD = rep.BackhaulGB * rep.InterRegionGBUSD
 	sort.Slice(rep.Accounts, func(i, j int) bool {
 		if rep.Accounts[i].BackhaulGB != rep.Accounts[j].BackhaulGB {
 			return rep.Accounts[i].BackhaulGB > rep.Accounts[j].BackhaulGB
@@ -1471,9 +1479,8 @@ func (s *Server) handleAPIEconomicsBackhaul(w http.ResponseWriter, r *http.Reque
 	v, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
 	if err != nil {
 		log.Printf("console: api economics backhaul: %v", err)
-		http.Error(w, "economics unavailable", http.StatusServiceUnavailable)
+		jsonError(w, http.StatusServiceUnavailable, "economics unavailable")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(buildBackhaulReport(v))
+	writeJSON(w, http.StatusOK, buildBackhaulReport(v))
 }

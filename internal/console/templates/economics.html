@@ -164,8 +164,9 @@
 {{$s3storage := mul (sumMeter .Economics.Meters "storage_gb_month") .Economics.Scenario.RateCard.StorageGBMonthUSD}}
 {{$s3requests := mul (sumMeter .Economics.Meters "requests_1k") .Economics.Scenario.RateCard.RequestsPer1kUSD}}
 {{$egress := mul (sumMeter .Economics.Meters "egress_gb") .Economics.Scenario.RateCard.EgressGBUSD}}
+{{$backhaul := mul (sumMeter .Economics.Meters "backhaul_gb") .Economics.Scenario.RateCard.InterRegionGBUSD}}
 {{$overheads := overheadUSD .Economics.Scenario .Economics.PeriodDays}}
-{{$modelTotal := add $ec2 $ebs $s3storage $s3requests $egress $overheads}}
+{{$modelTotal := add $ec2 $ebs $s3storage $s3requests $egress $backhaul $overheads}}
 <h2>Model vs. bill</h2>
 <div class="tablewrap">
 <table>
@@ -176,7 +177,7 @@
   <tr><td>S3 requests</td><td id="model-s3-requests">{{usd $s3requests}}</td></tr>
   <tr><td>Egress</td><td id="model-egress">{{usd $egress}}</td></tr>
   {{$backhaulGB := sumMeter .Economics.Meters "backhaul_gb"}}
-  <tr class="muted"><td>&nbsp;&nbsp;of which backhaul (absorbed, inside egress — not added)</td><td><span id="model-backhaul">{{usd (mul $backhaulGB .Economics.Scenario.RateCard.EgressGBUSD)}}</span> · {{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}%{{end}}{{end}}</td></tr>
+  <tr><td>Backhaul (inter-region leg) <span class="small">{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill</span></td><td id="model-backhaul">{{usd $backhaul}}</td></tr>
   <tr><td>Overheads</td><td id="model-overheads">{{usd $overheads}}</td></tr>
   <tr><th>Model total</th><th id="model-total">{{usd $modelTotal}}</th></tr>
 </table>
@@ -378,13 +379,14 @@
     var s3storage = sumMeter(payload.meters, "storage_gb_month") * sc.rate_card.storage_gb_month_usd;
     var s3requests = sumMeter(payload.meters, "requests_1k") * sc.rate_card.requests_per_1k_usd;
     var egress = sumMeter(payload.meters, "egress_gb") * sc.rate_card.egress_gb_usd;
-    var modelTotal = ec2 + ebs + s3storage + s3requests + egress + overheadTotal;
+    var backhaul = sumMeter(payload.meters, "backhaul_gb") * (sc.rate_card.inter_region_gb_usd || 0);
+    var modelTotal = ec2 + ebs + s3storage + s3requests + egress + backhaul + overheadTotal;
     setText("model-ec2", usd(ec2));
     setText("model-ebs", usd(ebs));
     setText("model-s3-storage", usd(s3storage));
     setText("model-s3-requests", usd(s3requests));
     setText("model-egress", usd(egress));
-    setText("model-backhaul", usd(sumMeter(payload.meters, "backhaul_gb") * sc.rate_card.egress_gb_usd));
+    setText("model-backhaul", usd(backhaul));
     setText("model-overheads", usd(overheadTotal));
     setText("model-total", usd(modelTotal));
 
@@ -446,6 +448,7 @@
 <div class="knob-row"><label for="knob-storage-gb-month-usd">S3 storage $/GB-month</label><input type="number" step="0.001" min="0" id="knob-storage-gb-month-usd" value="{{.Economics.Scenario.RateCard.StorageGBMonthUSD}}"></div>
 <div class="knob-row"><label for="knob-requests-per-1k-usd">S3 requests $/1k</label><input type="number" step="0.001" min="0" id="knob-requests-per-1k-usd" value="{{.Economics.Scenario.RateCard.RequestsPer1kUSD}}"></div>
 <div class="knob-row"><label for="knob-egress-gb-usd">Egress $/GB</label><input type="number" step="0.001" min="0" id="knob-egress-gb-usd" value="{{.Economics.Scenario.RateCard.EgressGBUSD}}"></div>
+<div class="knob-row"><label for="knob-inter-region-gb-usd">Inter-region $/GB (backhaul leg)</label><input type="number" step="0.001" min="0" id="knob-inter-region-gb-usd" value="{{.Economics.Scenario.RateCard.InterRegionGBUSD}}"></div>
 
 <h3>Overheads</h3>
 <div class="tablewrap">
@@ -813,6 +816,7 @@
     sc.rate_card.storage_gb_month_usd = numVal("knob-storage-gb-month-usd");
     sc.rate_card.requests_per_1k_usd = numVal("knob-requests-per-1k-usd");
     sc.rate_card.egress_gb_usd = numVal("knob-egress-gb-usd");
+    sc.rate_card.inter_region_gb_usd = numVal("knob-inter-region-gb-usd");
     document.querySelectorAll(".knob-overhead").forEach(function (el) {
       var i = parseInt(el.getAttribute("data-index"), 10);
       if (sc.rate_card.overheads && sc.rate_card.overheads[i]) {

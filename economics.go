@@ -25,7 +25,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 )
 
@@ -146,22 +145,22 @@ const economicsBackhaulUsage = `usage: carlos economics backhaul [-period mtd|la
 Shows what serving through region edges costs the platform this period:
 the part of every account's egress that was backhauled from its home box
 (usage.EdgeRow's hop subset — inside the egress totals, never on top),
-priced at the rate card's egress $/GB and ABSORBED — it is in nobody's
-bill (#284). Operator only; a non-operator's token gets the same bare 404
+priced at the rate card's inter-region $/GB (the extra leg; the home box's
+bytes are already egress) and ABSORBED — it is in nobody's bill (#284). Operator only; a non-operator's token gets the same bare 404
 an unknown route gets.
 `
 
 type backhaulReport struct {
-	Period        string            `json:"period"`
-	CoveredDays   int               `json:"covered_days"`
-	PeriodDays    int               `json:"period_days"`
-	EgressGB      float64           `json:"egress_gb"`
-	BackhaulGB    float64           `json:"backhaul_gb"`
-	BackhaulReq1k float64           `json:"backhaul_requests_1k"`
-	ShareOfEgress float64           `json:"share_of_egress"`
-	EgressGBUSD   float64           `json:"egress_gb_usd"`
-	AbsorbedUSD   float64           `json:"absorbed_usd"`
-	Accounts      []backhaulAccount `json:"accounts"`
+	Period           string            `json:"period"`
+	CoveredDays      int               `json:"covered_days"`
+	PeriodDays       int               `json:"period_days"`
+	EgressGB         float64           `json:"egress_gb"`
+	BackhaulGB       float64           `json:"backhaul_gb"`
+	BackhaulReq1k    float64           `json:"backhaul_requests_1k"`
+	ShareOfEgress    float64           `json:"share_of_egress"`
+	InterRegionGBUSD float64           `json:"inter_region_gb_usd"`
+	AbsorbedUSD      float64           `json:"absorbed_usd"`
+	Accounts         []backhaulAccount `json:"accounts"`
 }
 
 type backhaulAccount struct {
@@ -211,22 +210,24 @@ func runEconomicsBackhaul(args []string) {
 		log.Fatal("carlos economics backhaul works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run: carlos auth login -console <url>.")
 	}
+	printUsing(stdout, sess)
 	rep, err := sess.economicsBackhaul(context.Background(), *period)
 	if err != nil {
 		log.Fatalf("economics backhaul: %v", err)
 	}
-	printBackhaulReport(os.Stdout, rep)
+	printBackhaulReport(stdout, rep)
 }
 
 func printBackhaulReport(stdout io.Writer, rep backhaulReport) {
-	fmt.Fprintf(stdout, "backhaul %s (%d/%d days covered): %.2f GB of %.2f GB egress (%.1f%%), %.1fk requests — ≈ $%.2f at $%.3f/GB, absorbed\n",
-		rep.Period, rep.CoveredDays, rep.PeriodDays, rep.BackhaulGB, rep.EgressGB, rep.ShareOfEgress*100, rep.BackhaulReq1k, rep.AbsorbedUSD, rep.EgressGBUSD)
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(stdout, "backhaul %s (%d/%d days covered): %.2f GB of %.2f GB egress (%.1f%%), %.1fk requests — inter-region leg ≈ $%.2f at $%.3f/GB, absorbed\n",
+		rep.Period, rep.CoveredDays, rep.PeriodDays, rep.BackhaulGB, rep.EgressGB, rep.ShareOfEgress*100, rep.BackhaulReq1k, rep.AbsorbedUSD, rep.InterRegionGBUSD)
+	if len(rep.Accounts) == 0 {
+		fmt.Fprintln(stdout, "no account backhauled anything this period")
+		return
+	}
+	w := newTable(stdout)
 	fmt.Fprintln(w, "ACCOUNT\tNAME\tEGRESS GB\tBACKHAUL GB\tSHARE\tREQ (k)\tABSORBED")
 	for _, a := range rep.Accounts {
-		if a.BackhaulGB == 0 && a.BackhaulReq1k == 0 {
-			continue
-		}
 		fmt.Fprintf(w, "%s\t%s\t%.2f\t%.2f\t%.1f%%\t%.1f\t$%.2f\n", a.Account, a.Name, a.EgressGB, a.BackhaulGB, a.ShareOfEgress*100, a.BackhaulReq1k, a.AbsorbedUSD)
 	}
 	w.Flush()

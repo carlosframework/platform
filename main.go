@@ -207,7 +207,8 @@ Your deployment — stand up and administer boxes, routes and accounts
                    revoke a capability, hibernate it, change its backing
   instances       with no sub-verb: list THIS box's registry routes
   release-keygen  mint the root signing key, or a scoped signing key
-  economics       record the month's AWS bill for the economics dashboard
+  economics       bill: record the month's AWS bill; backhaul: what region
+                   edges cost us this period
   status          -live: what every box last reported; -dry-run: leak check
 
 On the host — what systemd runs; rarely typed by hand
