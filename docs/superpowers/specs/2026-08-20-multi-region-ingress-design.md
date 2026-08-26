@@ -256,6 +256,16 @@ follow-up issue, with one constraint stated in advance: an alias whose
 host is a `*.<parent>` catch-all must stay wildcard-cert-only if it is
 ever published — the same #180 bound this amendment refuses to widen.
 
+*Amendment 2026-08-26 (#305).* Delegated customer wildcard parents
+(`wildcard_domains` rows — a claim with the Wildcard capability, primary
+homed here) publish as `"*.<parent>": {role: home, wildcard: true}`,
+never `platform`. Every edge folds them: `Home`'s one-label rule dials
+hosts under the parent, and the wildcard manager unions
+`WildcardParents()` into its delegated set — a non-issuer loads the
+parent's mirrored PEM, the issuer minted it — so `pds.customer.example`
+terminates on a region edge exactly as on the home box. Precedence is
+unchanged: a static or apps-domain parent still beats a delegated one.
+
 *Amendment 2026-08-26 (#287).* The publisher writes each exact alias
 whose primary is a served row AND whose DNS the sweep has stamped
 `pointing` under the alias's own name (`role: "home"`, `alias: true`,
@@ -265,8 +275,8 @@ gate keeps the issuer's orderable set to names that actually resolve
 here (attach needs no DNS proof, so the raw alias set is tenant-chosen
 and unbounded); the fold lets a route beat an alias on a cross-box name
 collision, whatever the boxes' sort order; a `*.<parent>` catch-all
-alias is NOT published — its delegated wildcard parent is box-local, so
-a remote edge could dial it but never terminate it. Two residuals stay
+alias is NOT published from the alias table — its dial target comes from
+the wildcard entry below. Two residuals stay
 as they were: an ORDER still only starts from a hello reaching the
 issuer (#286), so a steered custom domain whose hellos never land there
 stays certless; and nothing purges `control/certs/` on detach. Net for

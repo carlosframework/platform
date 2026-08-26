@@ -297,3 +297,79 @@ func TestHomeMapRouteBeatsAliasOnCollision(t *testing.T) {
 		}
 	}
 }
+
+// #305, reader side: a marked "*.<parent>" entry is a delegated parent for
+// the wildcard manager AND a dial target for hosts one label under it; an
+// unmarked catch-all (a pre-#305 file, or a route's own catch-all row) is
+// only the latter. A wildcard entry appearing wakes the manager.
+func TestHomeMapWildcardParents(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true},"*.plain.example":{"role":"home"},"app.acct.apps.test":{"role":"home","platform":true}}}`)
+	m := newHomeMap(s, "annie")
+	var woke atomic.Int32
+	m.setHostsWake(func() { woke.Add(1) })
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 1)
+	if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"customer.example"}) {
+		t.Fatalf("WildcardParents = %v", got)
+	}
+	if got := m.Hosts(); !reflect.DeepEqual(got, []string{"app.acct.apps.test"}) {
+		t.Fatalf("a wildcard entry leaked into Hosts: %v", got)
+	}
+	for _, h := range []string{"pds.customer.example", "x.plain.example"} {
+		if _, box, ok := m.Home(h); !ok || box != "betty" {
+			t.Errorf("%s: not dialed via the catch-all", h)
+		}
+	}
+	// A second delegated parent lands: wake.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true},"*.second.example":{"role":"home","wildcard":true},"app.acct.apps.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 2)
+	if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"customer.example", "second.example"}) {
+		t.Fatalf("WildcardParents = %v", got)
+	}
+	// An unmarked catch-all coming or going still wakes nobody.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true},"*.second.example":{"role":"home","wildcard":true},"app.acct.apps.test":{"role":"home","platform":true},"*.plain2.example":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+	time.Sleep(20 * time.Millisecond)
+	if woke.Load() != 2 {
+		t.Fatalf("an unmarked catch-all woke the manager (%d)", woke.Load())
+	}
+	var unlabelled *homeMap
+	if unlabelled.WildcardParents() != nil {
+		t.Fatal("nil map reported parents")
+	}
+}
+
+// The manager built from env on a region edge unions the remote delegated
+// parent: it is in the parent set AND delegated (challenge via the
+// delegation zone), alongside its own local rows.
+func TestWildcardManagerUnionsRemoteDelegatedParents(t *testing.T) {
+	e, _, base := remoteHomedEdge(t, nil)
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e.reg = reg
+	if err := reg.UpsertWildcardDomain(registry.WildcardDomain{Host: "local.example", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	putJSON(t, base, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true}}}`)
+	refreshHomeMap(t, e.homes.Load())
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	t.Setenv("CARLOS_DNS_PROVIDER", "route53")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "acme.apps.test")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("want a manager")
+	}
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{"customer.example", "local.example"}) {
+		t.Fatalf("parents = %v", got)
+	}
+	if !w.isDelegated("customer.example") || !w.isDelegated("local.example") {
+		t.Fatal("remote or local delegated parent not marked delegated")
+	}
+}

@@ -804,7 +804,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 			out := append([]string(nil), lastGood...)
 			mu.Unlock()
 			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
-			return out
+			return append(out, e.homes.Load().WildcardParents()...)
 		}
 		out := make([]string, 0, len(wds))
 		for _, w := range wds {
@@ -813,7 +813,12 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		mu.Lock()
 		lastGood = out
 		mu.Unlock()
-		return out
+		// Plus every delegated parent another box publishes (#305): the
+		// issuer minted its wildcard, the mirror put the PEM on this disk,
+		// and refresh's static/apps-domain precedence applies to these
+		// exactly as to local rows. Read-through, never folded into
+		// lastGood: the home map is its own last-good.
+		return append(out, e.homes.Load().WildcardParents()...)
 	}
 	// Hosts are the DEPLOYMENT's (this box's routes plus every name another
 	// box homes, #300), so a region edge derives the account parents of apps

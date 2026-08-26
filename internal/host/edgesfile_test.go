@@ -695,3 +695,50 @@ func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
 		t.Error("a detached alias was still published")
 	}
 }
+
+// #305: delegated customer wildcard parents publish as "*.<parent>" in their
+// own class — never platform, never over an existing key.
+func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.acct.apps.test")
+	if err := reg.Upsert(registry.Route{Host: "*.taken.example", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []registry.WildcardDomain{
+		{Host: "customer.example", Account: "acct", App: "app"},
+		{Host: "*.odd.example", Account: "acct", App: "app"}, // never written by the pass; refused here too
+		{Host: "taken.example", Account: "acct", App: "app"}, // a real route owns the key
+	} {
+		if err := reg.UpsertWildcardDomain(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Role     string `json:"role"`
+			Platform bool   `json:"platform"`
+			Wildcard bool   `json:"wildcard"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := f.Hosts["*.customer.example"]
+	if !ok || h.Role != "home" || !h.Wildcard || h.Platform {
+		t.Fatalf("*.customer.example = %+v, %v; want home, wildcard, not platform", h, ok)
+	}
+	if _, ok := f.Hosts["*.*.odd.example"]; ok {
+		t.Error("a malformed wildcard_domains row was published")
+	}
+	if h := f.Hosts["*.taken.example"]; !h.Platform || h.Wildcard {
+		t.Errorf("a wildcard entry displaced a real route's key: %+v", h)
+	}
+}

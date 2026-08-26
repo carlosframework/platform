@@ -49,6 +49,11 @@ type edgeHost struct {
 	// route beat an alias on a name collision across boxes: a tenant
 	// attaching an operator's hostname must never capture it fleet-wide.
 	Alias bool `json:"alias,omitempty"`
+	// Wildcard marks a delegated customer wildcard parent (wildcard_domains,
+	// #305): the key is "*.<parent>", the box homes everything one label
+	// under it, and every edge should load the parent's mirrored wildcard
+	// PEM. Additive (omitempty); never platform.
+	Wildcard bool `json:"wildcard,omitempty"`
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
@@ -184,6 +189,27 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 			continue
 		}
 		hosts[a.Alias] = edgeHost{Role: "home", Alias: true}
+	}
+
+	// Delegated customer wildcards (#305): the wildcard_domains rows are the
+	// parents this box obtains "*.<parent>" for (a claim with the Wildcard
+	// capability, primary homed here). Published as the catch-all key with
+	// its own class so a remote edge both dials one-label hosts under it
+	// (Home's rule) and loads the parent's mirrored wildcard PEM — the two
+	// halves #302 could not deliver from an alias row alone. Never platform.
+	wds, err := reg.ListWildcardDomains()
+	if err != nil {
+		return fmt.Errorf("edges: list wildcard domains: %w", err)
+	}
+	for _, wd := range wds {
+		if wd.Host == "" || strings.HasPrefix(wd.Host, "*.") {
+			continue
+		}
+		key := "*." + wd.Host
+		if _, taken := hosts[key]; taken {
+			continue
+		}
+		hosts[key] = edgeHost{Role: "home", Wildcard: true}
 	}
 
 	if eip == "" && *last != nil {
