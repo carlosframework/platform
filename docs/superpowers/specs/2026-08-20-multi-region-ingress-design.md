@@ -256,6 +256,17 @@ follow-up issue, with one constraint stated in advance: an alias whose
 host is a `*.<parent>` catch-all must stay wildcard-cert-only if it is
 ever published — the same #180 bound this amendment refuses to widen.
 
+*Amendment 2026-08-26 (#287): done.* The publisher writes each alias
+whose primary is a served row under the alias's own name (`role:
+"home"`, never `platform`), so `Home` backhauls it and `KnownHost`
+admits it on every edge — the issuer orders its per-host cert whichever
+edge the validation lands on. A `*.<parent>` catch-all alias goes
+verbatim, exactly as the routes' catch-all rows do: `Home`'s one-label
+rule dials it, `KnownHost` still refuses it. Custom domains on a
+multi-edge deployment therefore work through any edge — `CNAME` to
+`edge.<apps-domain>` inherits steering and failover; an apex needs the
+current edge-IP set (#299).
+
 **Order amplification, accepted.** The set of names a stranger can induce
 a fresh ACME order for at the issuer grows from one box's routes to every
 box's routes. Each such order for a name whose DNS is dead burns that

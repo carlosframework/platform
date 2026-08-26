@@ -612,3 +612,59 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 		t.Errorf("mark not emitted for an unclassed row: %s", body)
 	}
 }
+
+// #287: attached custom domains are published under their own names —
+// only when their primary is served, never platform-class, catch-alls
+// verbatim, and never over a real route.
+func TestEdgesFilePublishesAliasesOfServedPrimaries(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.acct.apps.test")
+	if err := reg.Upsert(registry.Route{Host: "pending.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "real.example.net", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "www.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "*.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "orphan.example.org", Host: "pending.acct.apps.test", Account: "acct", App: "pending"},
+		{Alias: "real.example.net", Host: "app.acct.apps.test", Account: "acct", App: "app"}, // shadowed
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Role     string `json:"role"`
+			Platform bool   `json:"platform"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range []string{"www.customer.com", "*.customer.com"} {
+		h, ok := f.Hosts[alias]
+		if !ok || h.Role != "home" {
+			t.Errorf("%s: not published as home (%+v, %v)", alias, h, ok)
+		}
+		if h.Platform {
+			t.Errorf("%s: a customer alias must never be platform-class", alias)
+		}
+	}
+	if _, ok := f.Hosts["orphan.example.org"]; ok {
+		t.Error("an alias of an unserved primary was published")
+	}
+	if h := f.Hosts["real.example.net"]; !h.Platform {
+		t.Error("an alias colliding with a real route displaced the route's entry")
+	}
+}

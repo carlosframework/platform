@@ -250,3 +250,29 @@ func TestWildcardRefreshIsSerialized(t *testing.T) {
 		t.Fatalf("parents = %v after generation %d", got, final)
 	}
 }
+
+// #287, reader side: an attached custom domain published under its own
+// name (never platform-class) backhauls, passes the cert gates' exact
+// admission, and derives no wildcard parent; its catch-all form dials but
+// is never an exact admission (#180).
+func TestAliasEntriesBackhaulAndAdmitButDeriveNoParent(t *testing.T) {
+	e, _, base := remoteHomedEdge(t, nil)
+	putJSON(t, base, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"www.customer.com":{"role":"home","platform":false},"*.customer.com":{"role":"home","platform":false},"app.acct.apps.test":{"role":"home","platform":true}}}`)
+	hm := e.homes.Load()
+	refreshHomeMap(t, hm)
+	if _, box, ok := hm.Home("www.customer.com"); !ok || box != "betty" {
+		t.Fatal("alias entry does not backhaul")
+	}
+	if _, _, ok := hm.Home("shop.customer.com"); !ok {
+		t.Fatal("catch-all alias does not dial one label under it")
+	}
+	if !e.deploymentHost("www.customer.com") {
+		t.Fatal("alias entry not admitted by the cert gates")
+	}
+	if e.deploymentHost("*.customer.com") || e.deploymentHost("shop.customer.com") {
+		t.Fatal("a catch-all alias must never be an exact cert admission (#180)")
+	}
+	if got := hm.Hosts(); !reflect.DeepEqual(got, []string{"app.acct.apps.test"}) {
+		t.Fatalf("customer names leaked into the parent input: %v", got)
+	}
+}

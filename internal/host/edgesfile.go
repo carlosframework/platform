@@ -125,6 +125,35 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		// (the leading dot of the first label only) is tried next.
 		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned}
 	}
+	// Attached custom domains (#151) live in route_aliases, not routes, and
+	// were absent from this file (#287): a non-home edge neither backhauled
+	// them (Home missed) nor answered their validations or let the issuer
+	// order for them (KnownHost missed). Publish each alias whose primary is
+	// a served row above, under the alias's own name — the reader wants
+	// exact names, and every reader already does the right thing with one:
+	// Home dials the home box with the alias as SNI, and the home box's own
+	// upstream map serves it. Never platform-class: a customer's name
+	// derives no wildcard parent. A "*.parent" catch-all alias goes verbatim,
+	// as the routes' catch-all rows do — Home's one-label rule dials it,
+	// KnownHost refuses it (PR #180's bound: a wildcard label is never an
+	// exact cert admission). An alias shadowed by a real route is the
+	// route's, as edge.Reload rules.
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		return fmt.Errorf("edges: list aliases: %w", err)
+	}
+	for _, a := range aliases {
+		if a.Alias == "" {
+			continue
+		}
+		if _, served := hosts[a.Host]; !served {
+			continue
+		}
+		if _, taken := hosts[a.Alias]; taken {
+			continue
+		}
+		hosts[a.Alias] = edgeHost{Role: "home"}
+	}
 
 	if eip == "" && *last != nil {
 		var prior edgesFile
