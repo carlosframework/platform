@@ -38,9 +38,11 @@ type edgeHost struct {
 	Role string `json:"role"`
 	// Platform marks a row the platform minted (registry Platform or
 	// Provisioned) — the class edge.currentHosts admits to wildcard-parent
-	// derivation. Additive (omitempty): a reader seeing no flag treats the
-	// host as unclassed and derives no parent from it (#300).
-	Platform bool `json:"platform,omitempty"`
+	// derivation. Additive; always emitted (never omitempty), so a file with
+	// no "platform" key at all is definitely a pre-mark publisher, not a box
+	// homing nothing platform-class. A reader seeing no flag treats the host
+	// as unclassed and derives no parent from it (#300).
+	Platform bool `json:"platform"`
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):

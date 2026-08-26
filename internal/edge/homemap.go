@@ -321,20 +321,27 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 func samePlatformSet(a, b map[string]homeEntry) bool {
 	na, nb := 0, 0
 	for h, e := range a {
-		if !e.platform {
+		if !parentInput(h, e) {
 			continue
 		}
 		na++
-		if eb, ok := b[h]; !ok || !eb.platform {
+		if eb, ok := b[h]; !ok || !parentInput(h, eb) {
 			return false
 		}
 	}
-	for _, e := range b {
-		if e.platform {
+	for h, e := range b {
+		if parentInput(h, e) {
 			nb++
 		}
 	}
 	return na == nb
+}
+
+// parentInput is the one filter Hosts and samePlatformSet share: a marked,
+// exact (non catch-all) name. A catch-all coming or going cannot move a
+// parent, so it must not wake the manager either.
+func parentInput(host string, e homeEntry) bool {
+	return e.platform && !strings.HasPrefix(host, "*.")
 }
 
 // Hosts is every exact PLATFORM-class name the deployment's OTHER boxes
@@ -360,7 +367,7 @@ func (m *homeMap) Hosts() []string {
 	snap := m.snapshot()
 	out := make([]string, 0, len(snap.hosts))
 	for h, e := range snap.hosts {
-		if !e.platform || strings.HasPrefix(h, "*.") {
+		if !parentInput(h, e) {
 			continue
 		}
 		out = append(out, h)

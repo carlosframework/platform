@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,7 +264,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	}
 
 	want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
-		probe.Generation + `","hosts":{"app.example.com":{"role":"home"}}}`
+		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
 	}
@@ -305,7 +306,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		}
 		gen := genOf(t, got)
 		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
 		}
@@ -324,7 +325,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		}
 		gen := genOf(t, got)
 		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
 		}
@@ -575,6 +576,7 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 		{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true},
 		{Host: "prov.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Provisioned: true},
 		{Host: "stray.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready"},
+		{Host: "pending.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3003", Status: "pending", Platform: true},
 	} {
 		if err := reg.Upsert(r); err != nil {
 			t.Fatal(err)
@@ -600,5 +602,13 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 		if got := f.Hosts[host].Platform; got != want {
 			t.Errorf("%s platform = %v; want %v", host, got, want)
 		}
+	}
+	if _, ok := f.Hosts["pending.acct.apps.test"]; ok {
+		t.Error("a non-ready row is published regardless of class")
+	}
+	// The mark is always written, so a keyless host object can only mean a
+	// pre-mark publisher.
+	if !strings.Contains(string(body), `"stray.acct.apps.test":{"role":"home","platform":false}`) {
+		t.Errorf("mark not emitted for an unclassed row: %s", body)
 	}
 }

@@ -67,6 +67,25 @@ func TestHomeMapHostsAndWakeOnChange(t *testing.T) {
 		t.Fatalf("Hosts = %v; want %v", got, want)
 	}
 
+	// A name LOSING its mark (a home box rolled back below the mark) is a
+	// change: the parent must leave, and the manager must hear about it.
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"new.bae.apps.test":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 4)
+	if got, want := m.Hosts(), []string{"other.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hosts after unmark = %v; want %v", got, want)
+	}
+	// A marked catch-all coming and going moves nothing and wakes nobody.
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"new.bae.apps.test":{"role":"home"},"*.claimed.apps.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, m)
+	time.Sleep(20 * time.Millisecond)
+	if woke.Load() != 4 {
+		t.Fatalf("a catch-all woke the manager (%d)", woke.Load())
+	}
+	if got, want := m.Hosts(), []string{"other.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hosts after catch-all = %v; want %v", got, want)
+	}
+
 	var nilMap *homeMap
 	if nilMap.Hosts() != nil {
 		t.Fatal("nil map must report no hosts")
@@ -118,7 +137,11 @@ func TestDeploymentHostsUnionsTheHomeMap(t *testing.T) {
 	if want := []string{"cribado.bad.apps.test", "own.acct.apps.test"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("deploymentHosts = %v; want %v", got, want)
 	}
+	// No deployment store, no home map: a single-box deployment is its own.
 	lone := testIssuerEdge("own.acct.apps.test")
+	if lone.homes.Load() != nil {
+		t.Fatal("test edge unexpectedly has a home map")
+	}
 	if got := lone.deploymentHosts(); !reflect.DeepEqual(got, lone.currentHosts()) {
 		t.Fatalf("no home map: deploymentHosts %v != currentHosts %v", got, lone.currentHosts())
 	}

@@ -396,7 +396,16 @@ timestamp writes nothing. Edge writes do NOT bump `control/serial` —
 the serial stays console-written per the writer map, matching Part 2's
 certs ruling; edges mirror the `control/edges/` prefix on their own
 30-second poll, the same cadence the certs mirror uses. Every edge
-folds these files into a deployment-wide host→home map. The file
+folds these files into a deployment-wide host→home map. **Amendment
+(2026-08-26, #300):** each host object also carries `platform: bool`
+(additive, always written) — the publisher's class mark for
+platform-minted rows (registry Platform or Provisioned). Every edge
+derives its wildcard-parent set from the DEPLOYMENT's marked names
+(its own routes ∪ the home map's marked hosts), not the box's own
+routes, so a region edge serves the account wildcard of an app it only
+backhauls to. Fail closed: a file without the key (pre-mark publisher)
+contributes no parents until its box republishes, so home boxes roll
+before region edges. The file
 doubles as the DR runbook's explicit statement of what a dead box was
 serving. **Keys are registry row hosts verbatim, including `*.parent`
 catch-all rows** — this writer performs no wildcard expansion, so a
