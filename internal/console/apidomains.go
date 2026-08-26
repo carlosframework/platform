@@ -40,6 +40,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,6 +97,14 @@ func (s *Server) deniedDomains() []string {
 		if h = normalizeHost(h); h != "" {
 			deny = append(deny, h)
 		}
+	}
+	// The fleet hub's reserved hostname (CARLOS_TUNNEL_HOST, the edge's env —
+	// host.env is shared with the console on the same box) is Allowed by the
+	// edge but is no registry route, so nothing else here names it; a tenant
+	// must not attach it (#151 said "MUST be in CONSOLE_DENY_DOMAINS" —
+	// this makes it so without relying on the operator remembering).
+	if h := normalizeHost(os.Getenv("CARLOS_TUNNEL_HOST")); h != "" {
+		deny = append(deny, h)
 	}
 	return deny
 }

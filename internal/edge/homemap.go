@@ -138,6 +138,9 @@ type edgesHostView struct {
 	// existed, which reads as "not platform" — fail closed for the one
 	// consumer that cares (Hosts, the wildcard parent set).
 	Platform bool `json:"platform,omitempty"`
+	// Alias marks an attached custom domain (#287). On a name collision
+	// across boxes a route entry beats an alias entry (foldHomes).
+	Alias bool `json:"alias,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
@@ -146,6 +149,8 @@ type homeEntry struct {
 	box string
 	// platform carries the publisher's class mark through the fold.
 	platform bool
+	// alias marks an attached custom domain's entry (never platform).
+	alias bool
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -459,10 +464,16 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			if host == "" || h.Role != edgeRoleHome {
 				continue
 			}
-			if _, dup := hosts[host]; dup {
-				continue // first box in sorted order wins, everywhere
+			if prev, dup := hosts[host]; dup {
+				// First box in sorted order wins, everywhere — except that a
+				// ROUTE beats an ALIAS whatever the order: a tenant attaching
+				// an operator's hostname on one box must not capture it on
+				// every other (#287).
+				if !(prev.alias && !h.Alias) {
+					continue
+				}
 			}
-			hosts[host] = homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform}
+			hosts[host] = homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias, alias: h.Alias}
 		}
 	}
 	return hosts

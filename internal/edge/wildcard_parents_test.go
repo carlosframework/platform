@@ -257,7 +257,7 @@ func TestWildcardRefreshIsSerialized(t *testing.T) {
 // is never an exact admission (#180).
 func TestAliasEntriesBackhaulAndAdmitButDeriveNoParent(t *testing.T) {
 	e, _, base := remoteHomedEdge(t, nil)
-	putJSON(t, base, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"www.customer.com":{"role":"home","platform":false},"*.customer.com":{"role":"home","platform":false},"app.acct.apps.test":{"role":"home","platform":true}}}`)
+	putJSON(t, base, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"www.customer.com":{"role":"home","platform":false,"alias":true},"*.customer.com":{"role":"home","platform":false,"alias":true},"app.acct.apps.test":{"role":"home","platform":true}}}`)
 	hm := e.homes.Load()
 	refreshHomeMap(t, hm)
 	if _, box, ok := hm.Home("www.customer.com"); !ok || box != "betty" {
@@ -274,5 +274,26 @@ func TestAliasEntriesBackhaulAndAdmitButDeriveNoParent(t *testing.T) {
 	}
 	if got := hm.Hosts(); !reflect.DeepEqual(got, []string{"app.acct.apps.test"}) {
 		t.Fatalf("customer names leaked into the parent input: %v", got)
+	}
+}
+
+// A route beats an alias on a cross-box name collision whatever the
+// boxes' sort order (#287): a tenant attaching an operator's hostname
+// captures nothing beyond its own box. And an alias can never smuggle the
+// platform mark.
+func TestHomeMapRouteBeatsAliasOnCollision(t *testing.T) {
+	for _, order := range [][2]string{{"aaa", "zzz"}, {"zzz", "aaa"}} {
+		routeBox, aliasBox := order[0], order[1]
+		s := meshTestStore(t)
+		putJSON(t, s, "control/edges/"+routeBox+".json", `{"v":1,"box":"`+routeBox+`","eip":"1.1.1.1","hosts":{"status.platform.test":{"role":"home","platform":false}}}`)
+		putJSON(t, s, "control/edges/"+aliasBox+".json", `{"v":1,"box":"`+aliasBox+`","eip":"2.2.2.2","hosts":{"status.platform.test":{"role":"home","platform":true,"alias":true}}}`)
+		m := newHomeMap(s, "self")
+		refreshHomeMap(t, m)
+		if _, box, ok := m.Home("status.platform.test"); !ok || box != routeBox {
+			t.Fatalf("order %v: home = %s; want the route's box %s", order, box, routeBox)
+		}
+		if got := m.Hosts(); len(got) != 0 {
+			t.Fatalf("order %v: an alias entry reached the parent input: %v", order, got)
+		}
 	}
 }

@@ -256,16 +256,23 @@ follow-up issue, with one constraint stated in advance: an alias whose
 host is a `*.<parent>` catch-all must stay wildcard-cert-only if it is
 ever published — the same #180 bound this amendment refuses to widen.
 
-*Amendment 2026-08-26 (#287): done.* The publisher writes each alias
-whose primary is a served row under the alias's own name (`role:
-"home"`, never `platform`), so `Home` backhauls it and `KnownHost`
-admits it on every edge — the issuer orders its per-host cert whichever
-edge the validation lands on. A `*.<parent>` catch-all alias goes
-verbatim, exactly as the routes' catch-all rows do: `Home`'s one-label
-rule dials it, `KnownHost` still refuses it. Custom domains on a
-multi-edge deployment therefore work through any edge — `CNAME` to
-`edge.<apps-domain>` inherits steering and failover; an apex needs the
-current edge-IP set (#299).
+*Amendment 2026-08-26 (#287).* The publisher writes each exact alias
+whose primary is a served row AND whose DNS the sweep has stamped
+`pointing` under the alias's own name (`role: "home"`, `alias: true`,
+never `platform`), so `Home` backhauls it and `KnownHost` admits it on
+every edge — any edge answers its validations. Bounds: the `pointing`
+gate keeps the issuer's orderable set to names that actually resolve
+here (attach needs no DNS proof, so the raw alias set is tenant-chosen
+and unbounded); the fold lets a route beat an alias on a cross-box name
+collision, whatever the boxes' sort order; a `*.<parent>` catch-all
+alias is NOT published — its delegated wildcard parent is box-local, so
+a remote edge could dial it but never terminate it. Two residuals stay
+as they were: an ORDER still only starts from a hello reaching the
+issuer (#286), so a steered custom domain whose hellos never land there
+stays certless; and nothing purges `control/certs/` on detach. Net for
+#299: a customer subdomain `CNAME → edge.<apps-domain>` works through
+any edge with steering and failover; an apex needs the current edge-IP
+set.
 
 **Order amplification, accepted.** The set of names a stranger can induce
 a fresh ACME order for at the issuer grows from one box's routes to every

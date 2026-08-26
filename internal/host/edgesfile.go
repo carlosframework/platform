@@ -43,6 +43,11 @@ type edgeHost struct {
 	// homing nothing platform-class. A reader seeing no flag treats the host
 	// as unclassed and derives no parent from it (#300).
 	Platform bool `json:"platform"`
+	// Alias marks an attached custom domain (route_aliases, #287) as opposed
+	// to a registry route. Additive (omitempty). The reader's fold lets a
+	// route beat an alias on a name collision across boxes: a tenant
+	// attaching an operator's hostname must never capture it fleet-wide.
+	Alias bool `json:"alias,omitempty"`
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
@@ -132,18 +137,28 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 	// a served row above, under the alias's own name — the reader wants
 	// exact names, and every reader already does the right thing with one:
 	// Home dials the home box with the alias as SNI, and the home box's own
-	// upstream map serves it. Never platform-class: a customer's name
-	// derives no wildcard parent. A "*.parent" catch-all alias goes verbatim,
-	// as the routes' catch-all rows do — Home's one-label rule dials it,
-	// KnownHost refuses it (PR #180's bound: a wildcard label is never an
-	// exact cert admission). An alias shadowed by a real route is the
-	// route's, as edge.Reload rules.
+	// upstream map serves it. Bounds, each doing work:
+	//
+	//   - only an alias whose DNS the sweep has stamped "pointing" (at one of
+	//     PLATFORM_EDGE_IPS). Attach needs no DNS proof, so the alias set is
+	//     tenant-chosen and unbounded; publishing every one would hand a
+	//     tenant an unbounded set of names the shared issuer will order for
+	//     (#277's amplification envelope covers routes, which the platform
+	//     provisions). A name that actually resolves to this deployment is
+	//     the name whose validations must be answerable everywhere;
+	//   - never platform-class: a customer's name derives no wildcard parent;
+	//   - marked alias: the reader lets a real route on another box beat it;
+	//   - no "*.parent" catch-all alias: a remote edge could dial it but has
+	//     no cert for it (delegated wildcard parents are box-local), so it
+	//     stays exactly as before — served on its home box only;
+	//   - an alias shadowed by a real route here is the route's, as
+	//     edge.Reload rules.
 	aliases, err := reg.ListAliases()
 	if err != nil {
 		return fmt.Errorf("edges: list aliases: %w", err)
 	}
 	for _, a := range aliases {
-		if a.Alias == "" {
+		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") || a.DNSStatus != "pointing" {
 			continue
 		}
 		if _, served := hosts[a.Host]; !served {
@@ -152,7 +167,7 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		if _, taken := hosts[a.Alias]; taken {
 			continue
 		}
-		hosts[a.Alias] = edgeHost{Role: "home"}
+		hosts[a.Alias] = edgeHost{Role: "home", Alias: true}
 	}
 
 	if eip == "" && *last != nil {
