@@ -16,9 +16,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -27,6 +29,7 @@ import (
 )
 
 const economicsUsage = `usage: carlos economics bill -month <YYYY-MM> -total <usd> [-line Service=usd ...] [-console <origin>]
+       carlos economics backhaul [-period mtd|last|7d] [-console <origin>]
 
 Records one month's AWS bill for the economics dashboard. Operator only: the
 console answers a non-operator's token with the same bare 404 it gives an
@@ -122,11 +125,113 @@ func validMonth(month string) error {
 // exit 2), not the flag-validation log.Fatal (exit 1) every verb below this
 // dispatch uses for its OWN bad arguments.
 func runEconomics(args []string) {
-	if len(args) == 0 || args[0] != "bill" {
+	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, economicsUsage)
 		os.Exit(2)
 	}
-	runEconomicsBill(args[1:])
+	switch args[0] {
+	case "bill":
+		runEconomicsBill(args[1:])
+	case "backhaul":
+		runEconomicsBackhaul(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, economicsUsage)
+		os.Exit(2)
+	}
+}
+
+const economicsBackhaulUsage = `usage: carlos economics backhaul [-period mtd|last|7d] [-console <origin>]
+
+Shows what serving through region edges costs the platform this period:
+the part of every account's egress that was backhauled from its home box
+(usage.EdgeRow's hop subset — inside the egress totals, never on top),
+priced at the rate card's inter-region $/GB (the extra leg; the home box's
+bytes are already egress) and ABSORBED — it is in nobody's bill (#284).
+Operator only; a non-operator's token gets the same bare 404 an unknown
+route gets.
+`
+
+type backhaulReport struct {
+	Period           string            `json:"period"`
+	CoveredDays      int               `json:"covered_days"`
+	PeriodDays       int               `json:"period_days"`
+	EgressGB         float64           `json:"egress_gb"`
+	BackhaulGB       float64           `json:"backhaul_gb"`
+	BackhaulReq1k    float64           `json:"backhaul_requests_1k"`
+	ShareOfEgress    float64           `json:"share_of_egress"`
+	InterRegionGBUSD float64           `json:"inter_region_gb_usd"`
+	AbsorbedUSD      float64           `json:"absorbed_usd"`
+	Accounts         []backhaulAccount `json:"accounts"`
+}
+
+type backhaulAccount struct {
+	Account       string  `json:"account"`
+	Name          string  `json:"name,omitempty"`
+	EgressGB      float64 `json:"egress_gb"`
+	BackhaulGB    float64 `json:"backhaul_gb"`
+	BackhaulReq1k float64 `json:"backhaul_requests_1k"`
+	ShareOfEgress float64 `json:"share_of_egress"`
+	AbsorbedUSD   float64 `json:"absorbed_usd"`
+}
+
+func (s *apiSession) economicsBackhaul(ctx context.Context, period string) (backhaulReport, error) {
+	path := "/api/economics/backhaul"
+	if period != "" {
+		path += "?period=" + url.QueryEscape(period)
+	}
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return backhaulReport{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return backhaulReport{}, errors.New("not found — this needs the fleet-operator bit on your account, " +
+				"or this console predates `carlos economics backhaul` (deploy a console built from current main)")
+		}
+		return backhaulReport{}, apiErrorFromBody(status, body)
+	}
+	var out backhaulReport
+	if err := json.Unmarshal(body, &out); err != nil {
+		return backhaulReport{}, fmt.Errorf("economics backhaul: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+func runEconomicsBackhaul(args []string) {
+	fs := flag.NewFlagSet("economics backhaul", flag.ExitOnError)
+	period := fs.String("period", "", "mtd (default), last, or 7d")
+	consoleFlag := fs.String("console", "", "console to ask (default: the only logged-in one)")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, economicsBackhaulUsage) }
+	fs.Parse(args)
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos economics backhaul works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run: carlos auth login -console <url>.")
+	}
+	printUsing(stdout, sess)
+	rep, err := sess.economicsBackhaul(context.Background(), *period)
+	if err != nil {
+		log.Fatalf("economics backhaul: %v", err)
+	}
+	printBackhaulReport(stdout, rep)
+}
+
+func printBackhaulReport(w io.Writer, rep backhaulReport) {
+	fmt.Fprintf(w, "backhaul %s (%d/%d days covered): %.2f GB of %.2f GB egress (%.1f%%), %.1fk requests — inter-region leg ≈ $%.2f at $%.3f/GB, absorbed\n",
+		rep.Period, rep.CoveredDays, rep.PeriodDays, rep.BackhaulGB, rep.EgressGB, rep.ShareOfEgress*100, rep.BackhaulReq1k, rep.AbsorbedUSD, rep.InterRegionGBUSD)
+	if len(rep.Accounts) == 0 {
+		fmt.Fprintln(w, "no account backhauled anything this period")
+		return
+	}
+	tw := newTable(w)
+	fmt.Fprintln(tw, "ACCOUNT\tNAME\tEGRESS GB\tBACKHAUL GB\tSHARE\tREQ (k)\tABSORBED")
+	for _, a := range rep.Accounts {
+		fmt.Fprintf(tw, "%s\t%s\t%.2f\t%.2f\t%.1f%%\t%.1f\t$%.2f\n", a.Account, a.Name, a.EgressGB, a.BackhaulGB, a.ShareOfEgress*100, a.BackhaulReq1k, a.AbsorbedUSD)
+	}
+	tw.Flush()
 }
 
 // economicsBillResult mirrors handleAPIEconomicsBill's success shape: the

@@ -617,6 +617,15 @@ Operator only, and the console answers everyone else with the same bare 404
 it gives an unknown route. A "not found" here almost always means your
 account lacks the fleet-operator bit, not that you typed the path wrong.
 
+`carlos economics backhaul` shows what serving through region edges costs
+the platform this period: the part of each account's egress that was
+backhauled from its home box, priced at the rate card's inter-region
+$/GB and absorbed — it appears in nobody's bill.
+
+```sh
+carlos economics backhaul -period mtd
+```
+
 ### carlos status
 
 `-live` prints what every box in the fleet last reported about itself:
