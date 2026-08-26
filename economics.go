@@ -146,8 +146,9 @@ Shows what serving through region edges costs the platform this period:
 the part of every account's egress that was backhauled from its home box
 (usage.EdgeRow's hop subset — inside the egress totals, never on top),
 priced at the rate card's inter-region $/GB (the extra leg; the home box's
-bytes are already egress) and ABSORBED — it is in nobody's bill (#284). Operator only; a non-operator's token gets the same bare 404
-an unknown route gets.
+bytes are already egress) and ABSORBED — it is in nobody's bill (#284).
+Operator only; a non-operator's token gets the same bare 404 an unknown
+route gets.
 `
 
 type backhaulReport struct {
@@ -218,19 +219,19 @@ func runEconomicsBackhaul(args []string) {
 	printBackhaulReport(stdout, rep)
 }
 
-func printBackhaulReport(stdout io.Writer, rep backhaulReport) {
-	fmt.Fprintf(stdout, "backhaul %s (%d/%d days covered): %.2f GB of %.2f GB egress (%.1f%%), %.1fk requests — inter-region leg ≈ $%.2f at $%.3f/GB, absorbed\n",
+func printBackhaulReport(w io.Writer, rep backhaulReport) {
+	fmt.Fprintf(w, "backhaul %s (%d/%d days covered): %.2f GB of %.2f GB egress (%.1f%%), %.1fk requests — inter-region leg ≈ $%.2f at $%.3f/GB, absorbed\n",
 		rep.Period, rep.CoveredDays, rep.PeriodDays, rep.BackhaulGB, rep.EgressGB, rep.ShareOfEgress*100, rep.BackhaulReq1k, rep.AbsorbedUSD, rep.InterRegionGBUSD)
 	if len(rep.Accounts) == 0 {
-		fmt.Fprintln(stdout, "no account backhauled anything this period")
+		fmt.Fprintln(w, "no account backhauled anything this period")
 		return
 	}
-	w := newTable(stdout)
-	fmt.Fprintln(w, "ACCOUNT\tNAME\tEGRESS GB\tBACKHAUL GB\tSHARE\tREQ (k)\tABSORBED")
+	tw := newTable(w)
+	fmt.Fprintln(tw, "ACCOUNT\tNAME\tEGRESS GB\tBACKHAUL GB\tSHARE\tREQ (k)\tABSORBED")
 	for _, a := range rep.Accounts {
-		fmt.Fprintf(w, "%s\t%s\t%.2f\t%.2f\t%.1f%%\t%.1f\t$%.2f\n", a.Account, a.Name, a.EgressGB, a.BackhaulGB, a.ShareOfEgress*100, a.BackhaulReq1k, a.AbsorbedUSD)
+		fmt.Fprintf(tw, "%s\t%s\t%.2f\t%.2f\t%.1f%%\t%.1f\t$%.2f\n", a.Account, a.Name, a.EgressGB, a.BackhaulGB, a.ShareOfEgress*100, a.BackhaulReq1k, a.AbsorbedUSD)
 	}
-	w.Flush()
+	tw.Flush()
 }
 
 // economicsBillResult mirrors handleAPIEconomicsBill's success shape: the

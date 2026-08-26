@@ -164,7 +164,8 @@
 {{$s3storage := mul (sumMeter .Economics.Meters "storage_gb_month") .Economics.Scenario.RateCard.StorageGBMonthUSD}}
 {{$s3requests := mul (sumMeter .Economics.Meters "requests_1k") .Economics.Scenario.RateCard.RequestsPer1kUSD}}
 {{$egress := mul (sumMeter .Economics.Meters "egress_gb") .Economics.Scenario.RateCard.EgressGBUSD}}
-{{$backhaul := mul (sumMeter .Economics.Meters "backhaul_gb") .Economics.Scenario.RateCard.InterRegionGBUSD}}
+{{$backhaulGB := sumMeter .Economics.Meters "backhaul_gb"}}
+{{$backhaul := mul $backhaulGB .Economics.Scenario.RateCard.InterRegionGBUSD}}
 {{$overheads := overheadUSD .Economics.Scenario .Economics.PeriodDays}}
 {{$modelTotal := add $ec2 $ebs $s3storage $s3requests $egress $backhaul $overheads}}
 <h2>Model vs. bill</h2>
@@ -176,8 +177,7 @@
   <tr><td>S3 storage</td><td id="model-s3-storage">{{usd $s3storage}}</td></tr>
   <tr><td>S3 requests</td><td id="model-s3-requests">{{usd $s3requests}}</td></tr>
   <tr><td>Egress</td><td id="model-egress">{{usd $egress}}</td></tr>
-  {{$backhaulGB := sumMeter .Economics.Meters "backhaul_gb"}}
-  <tr><td>Backhaul (inter-region leg) <span class="small">{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill</span></td><td id="model-backhaul">{{usd $backhaul}}</td></tr>
+  <tr><td>Backhaul (inter-region leg) <span class="small">{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill{{if and (gt $backhaulGB 0.0) (eq .Economics.Scenario.RateCard.InterRegionGBUSD 0.0)}} · <strong>rate unset</strong> — set "Inter-region $/GB" in the knobs{{end}}</span></td><td id="model-backhaul">{{usd $backhaul}}</td></tr>
   <tr><td>Overheads</td><td id="model-overheads">{{usd $overheads}}</td></tr>
   <tr><th>Model total</th><th id="model-total">{{usd $modelTotal}}</th></tr>
 </table>
@@ -711,7 +711,10 @@
     if (revenue > 0) { margin = (revenue - cost) / revenue; }
 
     var anyUsage = false;
-    Object.keys(meters).forEach(function (k) { if (meters[k] > 0) { anyUsage = true; } });
+    Object.keys(meters).forEach(function (k) {
+      if (k === "backhaul_gb" || k === "backhaul_requests_1k") { return; } // data, not usage (#288)
+      if (meters[k] > 0) { anyUsage = true; }
+    });
     var clipped = bEgress < (meters.egress_gb || 0) ||
       bStorage < (meters.storage_gb_month || 0) ||
       bApps < (meters.app_months || 0) ||

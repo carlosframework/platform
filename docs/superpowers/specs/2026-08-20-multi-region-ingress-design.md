@@ -391,6 +391,17 @@ decision (price backhauled bytes, or absorb them as a platform cost of
 any-edge serving) can be made later on real data. Default taken tonight:
 **absorbed**.
 
+*Amendment 2026-08-26 (#284 ruled, #288 built).* Paul's ruling: absorb,
+keep the data on what it costs us. The counters are no longer dormant:
+the usage sweep folds the hop subset into `backhaul_gb` and
+`backhaul_requests_1k`, which ride in every account statement as data;
+`RateCard.InterRegionGBUSD` prices the extra home→edge leg (the home
+box's metered bytes are already egress) as a model line on the
+economics page, in the model total and in NO account's cost, revenue or
+bill — `PriceAccount` ignores both meters, pinned by test. Read via the
+economics pages, `GET /api/economics/backhaul` and `carlos economics
+backhaul`.
+
 *Rollout.* Must be rolled to every box of a deployment BEFORE that
 deployment arms a second edge — the home box needs the new binary to
 annotate hops, the senders need the cap. It slots ahead of the steering

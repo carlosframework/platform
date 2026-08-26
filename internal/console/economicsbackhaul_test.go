@@ -106,4 +106,11 @@ func TestBackhaulMetersNeverPriceAnAccount(t *testing.T) {
 	if a != b {
 		t.Fatalf("backhaul meters changed an account's price:\n%+v\n%+v", a, b)
 	}
+	// And with nothing else metered: the meters must not even count as
+	// usage (FreeTierPos), the one generic meter walk PriceAccount has.
+	none := economics.PriceAccount(sc, "bab", map[string]float64{}, 0)
+	only := economics.PriceAccount(sc, "bab", map[string]float64{usage.MeterBackhaulGB: 25, usage.MeterBackhaulRequests1k: 500}, 0)
+	if none != only {
+		t.Fatalf("backhaul-only meters changed an otherwise idle account:\n%+v\n%+v", none, only)
+	}
 }

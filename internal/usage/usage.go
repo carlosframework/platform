@@ -28,8 +28,9 @@ const (
 	// reaching the client. It rides in statements and the economics sweep
 	// as data (#288) and is priced in NO account's cost, revenue or bill —
 	// #284's ruling is absorb. A billing engine iterating meters generically
-	// must skip it; PriceAccount names its meters and does. The platform's
-	// own cost for it is the inter-region leg, RateCard.InterRegionGBUSD.
+	// must skip it, as economics.PriceAccount's usage check does; its priced
+	// terms name their meters. The platform's own cost for it is the
+	// inter-region leg, RateCard.InterRegionGBUSD.
 	MeterBackhaulGB = "backhaul_gb"
 	// MeterBackhaulRequests1k is the request-count twin of MeterBackhaulGB:
 	// requests that crossed a region before being served. Informational,
