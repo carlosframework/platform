@@ -3,6 +3,8 @@ package edge
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -295,5 +297,166 @@ func TestHomeMapRouteBeatsAliasOnCollision(t *testing.T) {
 		if got := m.Hosts(); len(got) != 0 {
 			t.Fatalf("order %v: an alias entry reached the parent input: %v", order, got)
 		}
+	}
+}
+
+// #305, reader side: a marked "*.<parent>" entry is a delegated parent for
+// the wildcard manager AND a dial target for hosts one label under it; an
+// unmarked catch-all (a pre-#305 file, or a route's own catch-all row) is
+// only the latter. A wildcard entry appearing wakes the manager.
+func TestHomeMapWildcardParents(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true},"*.plain.example":{"role":"home"},"app.acct.apps.test":{"role":"home","platform":true}}}`)
+	m := newHomeMap(s, "annie")
+	var woke atomic.Int32
+	m.setHostsWake(func() { woke.Add(1) })
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 1)
+	if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"customer.example"}) {
+		t.Fatalf("WildcardParents = %v", got)
+	}
+	if got := m.Hosts(); !reflect.DeepEqual(got, []string{"app.acct.apps.test"}) {
+		t.Fatalf("a wildcard entry leaked into Hosts: %v", got)
+	}
+	for _, h := range []string{"pds.customer.example", "x.plain.example"} {
+		if _, box, ok := m.Home(h); !ok || box != "betty" {
+			t.Errorf("%s: not dialed via the catch-all", h)
+		}
+	}
+	// A second delegated parent lands: wake.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true},"*.second.example":{"role":"home","wildcard":true},"app.acct.apps.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 2)
+	if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"customer.example", "second.example"}) {
+		t.Fatalf("WildcardParents = %v", got)
+	}
+	// An unmarked catch-all coming or going still wakes nobody.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true},"*.second.example":{"role":"home","wildcard":true},"app.acct.apps.test":{"role":"home","platform":true},"*.plain2.example":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+	time.Sleep(20 * time.Millisecond)
+	if woke.Load() != 2 {
+		t.Fatalf("an unmarked catch-all woke the manager (%d)", woke.Load())
+	}
+	var unlabelled *homeMap
+	if unlabelled.WildcardParents() != nil {
+		t.Fatal("nil map reported parents")
+	}
+}
+
+// The manager built from env on a region edge unions the remote delegated
+// parent: it is in the parent set AND delegated (challenge via the
+// delegation zone), alongside its own local rows.
+func TestWildcardManagerUnionsRemoteDelegatedParents(t *testing.T) {
+	e, _, base := remoteHomedEdge(t, nil)
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e.reg = reg
+	if err := reg.UpsertWildcardDomain(registry.WildcardDomain{Host: "local.example", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	putJSON(t, base, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"home","wildcard":true}}}`)
+	refreshHomeMap(t, e.homes.Load())
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	t.Setenv("CARLOS_DNS_PROVIDER", "route53")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "acme.apps.test")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("want a manager")
+	}
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{"customer.example", "local.example"}) {
+		t.Fatalf("parents = %v", got)
+	}
+	if !w.isDelegated("customer.example") || !w.isDelegated("local.example") {
+		t.Fatal("remote or local delegated parent not marked delegated")
+	}
+}
+
+// Two boxes publishing the same "*.<parent>" key merge CLASSES and pick one
+// dial target (route beats alias, any beats none), whatever the sort order
+// — a delegated parent's PEM must load everywhere even when another box
+// routes the key too. A cert-only entry is a parent but never a dial target.
+func TestHomeMapWildcardCollisionMergesClasses(t *testing.T) {
+	for _, order := range [][2]string{{"aaa", "zzz"}, {"zzz", "aaa"}} {
+		routeBox, wildBox := order[0], order[1]
+		s := meshTestStore(t)
+		putJSON(t, s, "control/edges/"+routeBox+".json", `{"v":1,"box":"`+routeBox+`","eip":"1.1.1.1","hosts":{"*.customer.example":{"role":"home","platform":true}}}`)
+		putJSON(t, s, "control/edges/"+wildBox+".json", `{"v":1,"box":"`+wildBox+`","eip":"2.2.2.2","hosts":{"*.customer.example":{"role":"wildcard","wildcard":true},"*.certonly.example":{"role":"wildcard","wildcard":true}}}`)
+		m := newHomeMap(s, "self")
+		refreshHomeMap(t, m)
+		if _, box, ok := m.Home("x.customer.example"); !ok || box != routeBox {
+			t.Fatalf("order %v: dial = %s/%v; want the route's box %s", order, box, ok, routeBox)
+		}
+		if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"certonly.example", "customer.example"}) {
+			t.Fatalf("order %v: WildcardParents = %v", order, got)
+		}
+		if _, _, ok := m.Home("x.certonly.example"); ok {
+			t.Fatalf("order %v: a cert-only wildcard entry was a dial target", order)
+		}
+	}
+	// Role wildcard on an EXACT key is refused (no KnownHost admission
+	// without a dial); a file with no EIP still contributes cert halves.
+	s2 := meshTestStore(t)
+	putJSON(t, s2, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"","hosts":{"*.noeip.example":{"role":"home","wildcard":true},"victim.example":{"role":"wildcard"},"served.example":{"role":"home","platform":true}}}`)
+	m2 := newHomeMap(s2, "self")
+	refreshHomeMap(t, m2)
+	if got := m2.WildcardParents(); !reflect.DeepEqual(got, []string{"noeip.example"}) {
+		t.Fatalf("EIP-less file: WildcardParents = %v", got)
+	}
+	if m2.KnownHost("victim.example") || m2.KnownHost("served.example") {
+		t.Fatal("an exact key from an EIP-less file or with role wildcard was admitted")
+	}
+	if _, _, ok := m2.Home("x.noeip.example"); ok {
+		t.Fatal("an EIP-less file offered a dial target")
+	}
+	// A remote parent of bad shape is not a parent.
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"*.nodot":{"role":"wildcard","wildcard":true},"*.*.double.example":{"role":"wildcard","wildcard":true},"*.ok.example":{"role":"wildcard","wildcard":true}}}`)
+	m := newHomeMap(s, "self")
+	refreshHomeMap(t, m)
+	if got := m.WildcardParents(); !reflect.DeepEqual(got, []string{"ok.example"}) {
+		t.Fatalf("WildcardParents = %v", got)
+	}
+}
+
+// The fleet's delegated set is capped where the per-box table is: local
+// rows first, the overflow logged and dropped.
+func TestUnionDelegatedCapsAndWarns(t *testing.T) {
+	delegatedCapLogged.Store(0) // once-per-process throttles: isolate from -count>1
+	delegationZoneUnsetOnce = sync.Once{}
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	local := []string{"l1.example", "l2.example"}
+	remote := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		remote = append(remote, fmt.Sprintf("r%02d.example", i))
+	}
+	remote = append(remote, "L1.example", "r00.example") // duplicates never cost a slot
+	got := unionDelegated(local, remote, "acme.apps.test")
+	if len(got) != maxDelegatedParents || got[0] != "l1.example" || got[1] != "l2.example" || got[2] != "r00.example" {
+		t.Fatalf("union = %d entries, head %v", len(got), got[:3])
+	}
+	if got := unionDelegated([]string{"a.example"}, []string{"A.example", "a.example", "b.example"}, "z"); !reflect.DeepEqual(got, []string{"a.example", "b.example"}) {
+		t.Fatalf("dedupe = %v", got)
+	}
+	if !strings.Contains(buf.String(), "capped at 32") {
+		t.Fatalf("overflow not logged:\n%s", buf.String())
+	}
+	buf.Reset()
+	if got := unionDelegated(local, []string{"r.example"}, ""); len(got) != 3 || !strings.Contains(buf.String(), "CARLOS_ACME_DELEGATION_ZONE is unset") {
+		t.Fatalf("no-zone case: %v / %s", got, buf.String())
+	}
+	buf.Reset()
+	unionDelegated(local, []string{"r.example"}, "") // a standing condition is said once
+	if buf.Len() != 0 {
+		t.Fatalf("zone-unset line repeated:\n%s", buf.String())
+	}
+	if got := unionDelegated(local, nil, ""); len(got) != 2 || buf.Len() != 0 {
+		t.Fatalf("local-only case logged or changed: %v / %s", got, buf.String())
 	}
 }

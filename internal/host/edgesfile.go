@@ -49,6 +49,12 @@ type edgeHost struct {
 	// route beat an alias on a name collision across boxes: a tenant
 	// attaching an operator's hostname must never capture it fleet-wide.
 	Alias bool `json:"alias,omitempty"`
+	// Wildcard marks a delegated customer wildcard parent (wildcard_domains,
+	// #305): the key is "*.<parent>" and every edge should load the parent's
+	// mirrored wildcard PEM. With role "home" the box also serves the
+	// catch-all (dial target); with role "wildcard" it is the cert half
+	// alone. Additive (omitempty); never platform.
+	Wildcard bool `json:"wildcard,omitempty"`
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
@@ -184,6 +190,55 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 			continue
 		}
 		hosts[a.Alias] = edgeHost{Role: "home", Alias: true}
+	}
+
+	// Delegated customer wildcards (#305): the wildcard_domains rows are the
+	// parents this box obtains "*.<parent>" for (a claim with the Wildcard
+	// capability, primary homed here). Published as the catch-all key with
+	// its own class so a remote edge both dials one-label hosts under it
+	// (Home's rule) and loads the parent's mirrored wildcard PEM — the two
+	// halves #302 could not deliver from an alias row alone. Never platform.
+	wds, err := reg.ListWildcardDomains()
+	if err != nil {
+		return fmt.Errorf("edges: list wildcard domains: %w", err)
+	}
+	// Two halves, published separately: the CERT half (every edge loads the
+	// parent's PEM) always; the DIAL half (role home — remote edges backhaul
+	// one-label hosts under the parent) only when this box actually serves
+	// the catch-all, i.e. the claim has Catchall and its "*.<parent>" alias
+	// row points at a served primary. A Wildcard claim without Catchall
+	// serves only its exact aliases (published above, each on its own
+	// terms); advertising a dial target for it would have region edges
+	// terminate and backhaul any invented name under the parent to a box
+	// that answers 503.
+	catchallServed := map[string]bool{}
+	for _, a := range aliases {
+		if parent, ok := strings.CutPrefix(a.Alias, "*."); ok {
+			if _, served := hosts[a.Host]; served {
+				catchallServed[parent] = true
+			}
+		}
+	}
+	for _, wd := range wds {
+		if wd.Host == "" || strings.HasPrefix(wd.Host, "*.") {
+			continue
+		}
+		key := "*." + wd.Host
+		if prev, taken := hosts[key]; taken {
+			// A real route owns the key (its catch-all row, published above):
+			// the route keeps its role and class, and the parent's class is
+			// ADDED — the reader's fold merges classes the same way, and a
+			// parent whose PEM must load everywhere is a fact about the name,
+			// not about which row got there first.
+			prev.Wildcard = true
+			hosts[key] = prev
+			continue
+		}
+		role := "wildcard"
+		if catchallServed[wd.Host] {
+			role = "home"
+		}
+		hosts[key] = edgeHost{Role: role, Wildcard: true}
 	}
 
 	if eip == "" && *last != nil {

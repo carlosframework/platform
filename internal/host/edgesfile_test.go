@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -620,6 +621,7 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 // aliases, never platform-class, catch-alls never, and never over a real
 // route. Detaching one republishes without it.
 func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
+	withheldAliasSaid = sync.Map{} // once per PROCESS: isolate from -count>1
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	if err := reg.Upsert(registry.Route{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
 		t.Fatal(err)
@@ -693,5 +695,76 @@ func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
 	}
 	if _, ok := publish()["www.customer.com"]; ok {
 		t.Error("a detached alias was still published")
+	}
+}
+
+// #305: delegated customer wildcard parents publish as "*.<parent>" in their
+// own class — never platform, never over an existing key.
+func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.acct.apps.test")
+	if err := reg.Upsert(registry.Route{Host: "*.taken.example", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	// customer.example has a served catch-all (Catchall claim) → dial half
+	// too; certonly.example is a Wildcard claim without Catchall → cert
+	// half only; pending.example's catch-all points at an unserved primary.
+	if err := reg.Upsert(registry.Route{Host: "pend.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "*.customer.example", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "*.pending.example", Host: "pend.acct.apps.test", Account: "acct", App: "pend"},
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, w := range []registry.WildcardDomain{
+		{Host: "customer.example", Account: "acct", App: "app"},
+		{Host: "certonly.example", Account: "acct", App: "app"},
+		{Host: "pending.example", Account: "acct", App: "pend"},
+		{Host: "*.odd.example", Account: "acct", App: "app"}, // never written by the pass; refused here too
+		{Host: "taken.example", Account: "acct", App: "app"}, // a real route owns the key
+	} {
+		if err := reg.UpsertWildcardDomain(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Role     string `json:"role"`
+			Platform bool   `json:"platform"`
+			Wildcard bool   `json:"wildcard"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := f.Hosts["*.customer.example"]
+	if !ok || h.Role != "home" || !h.Wildcard || h.Platform {
+		t.Fatalf("*.customer.example = %+v, %v; want home, wildcard, not platform", h, ok)
+	}
+	for _, name := range []string{"*.certonly.example", "*.pending.example"} {
+		h, ok := f.Hosts[name]
+		if !ok || h.Role != "wildcard" || !h.Wildcard || h.Platform {
+			t.Errorf("%s = %+v, %v; want the cert half only (role wildcard)", name, h, ok)
+		}
+	}
+	if _, ok := f.Hosts["*.*.odd.example"]; ok {
+		t.Error("a malformed wildcard_domains row was published")
+	}
+	// A real route owns the key: it keeps role and class, and the parent's
+	// class is added — the reader must still load the PEM everywhere.
+	if h := f.Hosts["*.taken.example"]; !h.Platform || !h.Wildcard || h.Role != "home" {
+		t.Errorf("route-owned key = %+v; want platform AND wildcard, role home", h)
 	}
 }

@@ -256,6 +256,23 @@ follow-up issue, with one constraint stated in advance: an alias whose
 host is a `*.<parent>` catch-all must stay wildcard-cert-only if it is
 ever published — the same #180 bound this amendment refuses to widen.
 
+*Amendment 2026-08-26 (#305).* Delegated customer wildcard parents
+(`wildcard_domains` rows — a claim with the Wildcard capability, primary
+homed here) publish as `"*.<parent>": {wildcard: true}` with role `home`
+when this box serves the catch-all (a Catchall claim, alias row at a
+served primary) and role `wildcard` — the cert half alone, no dial
+target — otherwise; never `platform`. Every edge folds them: the fold
+MERGES classes on a cross-box collision and picks one dial target
+(route beats alias, any beats none), `Home` dials only entries with a
+dial half, and the wildcard manager unions `WildcardParents()` into its
+delegated set, capped at the per-box table's 32 fleet-wide (local rows
+first, overflow logged) — a non-issuer loads the parent's mirrored PEM,
+the issuer minted it — so `pds.customer.example` terminates on a region
+edge exactly as on the home box. Precedence is unchanged: a static or
+apps-domain parent still beats a delegated one. `CARLOS_ACME_DELEGATION_ZONE`
+is therefore fleet-wide env: a box without it logs when remote parents
+exist, since it could win the issuer lease.
+
 *Amendment 2026-08-26 (#287).* The publisher writes each exact alias
 whose primary is a served row AND whose DNS the sweep has stamped
 `pointing` under the alias's own name (`role: "home"`, `alias: true`,
@@ -265,8 +282,8 @@ gate keeps the issuer's orderable set to names that actually resolve
 here (attach needs no DNS proof, so the raw alias set is tenant-chosen
 and unbounded); the fold lets a route beat an alias on a cross-box name
 collision, whatever the boxes' sort order; a `*.<parent>` catch-all
-alias is NOT published — its delegated wildcard parent is box-local, so
-a remote edge could dial it but never terminate it. Two residuals stay
+alias is NOT published from the alias table — its dial target comes from
+the wildcard entry below. Two residuals stay
 as they were: an ORDER still only starts from a hello reaching the
 issuer (#286), so a steered custom domain whose hellos never land there
 stays certless; and nothing purges `control/certs/` on detach. Net for

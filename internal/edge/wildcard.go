@@ -44,6 +44,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -129,6 +130,58 @@ func newWildcardManager(staticDomains []string, appsDomain string, hosts func() 
 		wake:           make(chan struct{}, 1),
 	}
 }
+
+// maxDelegatedParents bounds the delegated set this box will carry —
+// local rows plus every parent other boxes publish (#305). The per-box
+// cap on wildcard_domains (internal/domains, 32) exists because every
+// delegated parent shares one ACME account's new-order budget; a fleet's
+// union must not multiply that by the box count, or one broken delegation
+// zone would have the issuer retrying 32×N orders an hour. Local rows come
+// first; the overflow is logged, once per pass, never silently dropped.
+const maxDelegatedParents = 32
+
+// unionDelegated is the delegated source's merge: local rows, then remote
+// parents, capped. A remote parent on a box with NO delegation zone is a
+// rollout mistake worth a line — this box could win the issuer lease and
+// would then fail every order for it against the customer's own zone.
+func unionDelegated(local, remote []string, zone string) []string {
+	seen := make(map[string]bool, len(local)+len(remote))
+	out := make([]string, 0, len(local)+len(remote))
+	add := func(d string) {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	for _, d := range local {
+		add(d)
+	}
+	nLocal := len(out)
+	for _, d := range remote {
+		add(d)
+	}
+	if len(out) > nLocal && zone == "" {
+		delegationZoneUnsetOnce.Do(func() {
+			log.Printf("edge: %d delegated wildcard parent(s) published by other boxes but CARLOS_ACME_DELEGATION_ZONE is unset here — set it fleet-wide, or this box cannot issue for them if it becomes the issuer", len(out)-nLocal)
+		})
+	}
+	if len(out) > maxDelegatedParents {
+		if n := int32(len(out)); delegatedCapLogged.Swap(n) != n {
+			log.Printf("edge: delegated wildcard parents capped at %d (%d distinct: %d local, %d remote) — the overflow gets no wildcard", maxDelegatedParents, len(out), nLocal, len(out)-nLocal)
+		}
+		out = out[:maxDelegatedParents]
+	}
+	return out
+}
+
+// Standing conditions are said once: an unset zone stays unset, and the cap
+// line repeats only when the count it reports changes.
+var (
+	delegationZoneUnsetOnce sync.Once
+	delegatedCapLogged      atomic.Int32
+)
 
 // parentsFor computes the wildcard parent set: staticAndDelegated (the
 // static CARLOS_WILDCARD_DOMAINS plus any delegated parents refresh() has
@@ -804,7 +857,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 			out := append([]string(nil), lastGood...)
 			mu.Unlock()
 			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
-			return out
+			return unionDelegated(out, e.homes.Load().WildcardParents(), zone)
 		}
 		out := make([]string, 0, len(wds))
 		for _, w := range wds {
@@ -813,7 +866,12 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		mu.Lock()
 		lastGood = out
 		mu.Unlock()
-		return out
+		// Plus every delegated parent another box publishes (#305): the
+		// issuer minted its wildcard, the mirror put the PEM on this disk,
+		// and refresh's static/apps-domain precedence applies to these
+		// exactly as to local rows. Read-through, never folded into
+		// lastGood: the home map is its own last-good.
+		return unionDelegated(out, e.homes.Load().WildcardParents(), zone)
 	}
 	// Hosts are the DEPLOYMENT's (this box's routes plus every name another
 	// box homes, #300), so a region edge derives the account parents of apps
