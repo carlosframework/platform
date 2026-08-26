@@ -678,11 +678,11 @@ func redirectHosts() []string {
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and
 // everything under them, that `carlos domains attach` refuses (issue #151).
 // This is the operator's list of names the console cannot derive on its own:
-// the edge's reserved tunnel hostname, retired console origins, any other
-// platform-managed domain. The console's own origin host and
-// PLATFORM_APPS_DOMAIN are added by the door itself (deniedDomains,
-// internal/console/apidomains.go), so an unset variable is a legal — and
-// still safe — deployment. Blank entries are dropped: an empty string in the
+// retired console origins, any other platform-managed domain. The edge's
+// reserved tunnel hostname is folded in below from CARLOS_TUNNEL_HOST; the
+// console's own origin host and PLATFORM_APPS_DOMAIN are added by the door
+// itself (deniedDomains, internal/console/apidomains.go), so an unset
+// variable is a legal — and still safe — deployment. Blank entries are dropped: an empty string in the
 // list would be a deny entry no hostname could avoid matching.
 func denyDomains() []string {
 	var out []string
@@ -690,6 +690,15 @@ func denyDomains() []string {
 		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
 			out = append(out, d)
 		}
+	}
+	// The fleet hub's reserved hostname (CARLOS_TUNNEL_HOST — the edge's
+	// variable, but host.env is one file per box) is Allowed by the edge and
+	// is no registry route, so no derived deny entry names it; a tenant must
+	// not attach it. #151 made it the operator's job to list; folding it in
+	// here makes the MUST hold without anyone remembering. Env is read at
+	// this layer only, as every other console setting is.
+	if h := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_TUNNEL_HOST"))); h != "" {
+		out = append(out, strings.TrimSuffix(h, "."))
 	}
 	return out
 }

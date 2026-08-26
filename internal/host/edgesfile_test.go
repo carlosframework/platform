@@ -3,6 +3,8 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -663,6 +665,9 @@ func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
 		}
 		return f.Hosts
 	}
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	hosts := publish()
 	h, ok := hosts["www.customer.com"]
 	if !ok || h.Role != "home" || !h.Alias || h.Platform {
@@ -675,6 +680,12 @@ func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
 	}
 	if h := hosts["real.example.net"]; !h.Platform || h.Alias {
 		t.Errorf("an alias colliding with a real route displaced the route's entry: %+v", h)
+	}
+	// A withheld alias says so once per process, not once per pass.
+	publish()
+	publish()
+	if n := strings.Count(buf.String(), "unpointed.customer.com not published"); n != 1 {
+		t.Errorf("withheld line logged %d times over 3 passes; want 1:\n%s", n, buf.String())
 	}
 	// Detach: gone on the next pass.
 	if err := reg.DeleteAlias("www.customer.com"); err != nil {

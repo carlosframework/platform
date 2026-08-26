@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -103,6 +104,10 @@ type edgesFile struct {
 // of the change gate like every other field except Generation: a region
 // relabel is a real change and must write, not be swallowed as a
 // timestamp-only refresh would be.
+// withheldAliasSaid throttles the not-published line in edgesFilePass to
+// once per alias per process (cleared when the alias publishes).
+var withheldAliasSaid sync.Map
+
 func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip, region string, last *[]byte) error {
 	routes, err := reg.List()
 	if err != nil {
@@ -158,12 +163,23 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		return fmt.Errorf("edges: list aliases: %w", err)
 	}
 	for _, a := range aliases {
-		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") || a.DNSStatus != "pointing" {
+		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") {
 			continue
 		}
 		if _, served := hosts[a.Host]; !served {
 			continue
 		}
+		if a.DNSStatus != "pointing" {
+			// Withheld, and said so ONCE per name per process: an alias
+			// whose DNS resolves to an address outside PLATFORM_EDGE_IPS
+			// (a region EIP missing from that list is the usual cause) is
+			// otherwise served on its home box only, silently.
+			if _, said := withheldAliasSaid.LoadOrStore(a.Alias, true); !said {
+				log.Printf("edges: alias %s not published — dns_status %q, want \"pointing\" (does PLATFORM_EDGE_IPS list every armed edge?)", a.Alias, a.DNSStatus)
+			}
+			continue
+		}
+		withheldAliasSaid.Delete(a.Alias)
 		if _, taken := hosts[a.Alias]; taken {
 			continue
 		}

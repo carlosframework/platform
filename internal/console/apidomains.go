@@ -40,7 +40,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,8 +52,9 @@ import (
 )
 
 // deniedDomains is the deny list every attach is checked against: the
-// operator's own CONSOLE_DENY_DOMAINS entries, plus the three names this
-// console can derive without being told (spec §5: "all derived from
+// operator's CONSOLE_DENY_DOMAINS entries (cmd/console folds the tunnel
+// hostname into those), plus the names this console can derive without
+// being told (spec §5: "all derived from
 // console/deployment config, not hardcoded").
 //
 // The derived three are not optional and not the operator's to forget:
@@ -97,14 +97,6 @@ func (s *Server) deniedDomains() []string {
 		if h = normalizeHost(h); h != "" {
 			deny = append(deny, h)
 		}
-	}
-	// The fleet hub's reserved hostname (CARLOS_TUNNEL_HOST, the edge's env —
-	// host.env is shared with the console on the same box) is Allowed by the
-	// edge but is no registry route, so nothing else here names it; a tenant
-	// must not attach it (#151 said "MUST be in CONSOLE_DENY_DOMAINS" —
-	// this makes it so without relying on the operator remembering).
-	if h := normalizeHost(os.Getenv("CARLOS_TUNNEL_HOST")); h != "" {
-		deny = append(deny, h)
 	}
 	return deny
 }

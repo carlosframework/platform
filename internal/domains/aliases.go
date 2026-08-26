@@ -65,11 +65,12 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 					c.Host, c.Route, release.RouteAccount(rt), rt.App, c.Account, c.App)
 			} else if _, taken := byHost[c.Host]; taken {
 				log.Printf("domains: alias %s skipped: a real route owns that host", c.Host)
-			} else if !validHostShape(c.Host) {
-				// Same check the wildcard branch below applies: both doors
-				// normalise, but this row now becomes a key in a file every
-				// edge folds (#287), so a hand-written claim must not reach it.
-				log.Printf("domains: alias %s refused: invalid host shape", c.Host)
+			} else if n, ok := NormalizeAliasHost(c.Host); !ok || n != c.Host {
+				// The DOOR's own check (NormalizeAliasHost: shape plus an
+				// interior dot, already lower-case): both doors normalise,
+				// but this row now becomes a key in a file every edge folds
+				// (#287), so a hand-written claim must not reach it.
+				log.Printf("domains: alias %s refused: not a normalised hostname", c.Host)
 			} else {
 				desired[c.Host] = true
 				if err := reg.UpsertAlias(registry.RouteAlias{
