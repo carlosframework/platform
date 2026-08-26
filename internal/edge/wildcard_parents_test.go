@@ -1,0 +1,252 @@
+package edge
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// waitWoke polls an atomic wake counter — the wake is fired off the
+// refresh goroutine, so a test observes it, never assumes it.
+func waitWoke(t *testing.T, woke *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for woke.Load() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("woke = %d; want %d", woke.Load(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// #300: the home map exposes the deployment's platform-class names, and a
+// changed platform name set wakes whoever asked (the wildcard manager).
+func TestHomeMapHostsAndWakeOnChange(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"own.acct.apps.test":{"role":"home","platform":true}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"cribado.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true},"stray.foo.apps.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	var woke atomic.Int32
+	m.setHostsWake(func() { woke.Add(1) })
+	refreshHomeMap(t, m)
+	if got, want := m.Hosts(), []string{"cribado.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hosts = %v; want %v (own box, catch-all and unclassed rows excluded)", got, want)
+	}
+	waitWoke(t, &woke, 1)
+	refreshHomeMap(t, m) // unchanged: no wake
+	time.Sleep(20 * time.Millisecond)
+	if woke.Load() != 1 {
+		t.Fatalf("an unchanged refresh woke the manager (%d)", woke.Load())
+	}
+	// Home moved, and an UNCLASSED name came and went: still no wake.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"3.3.3.3","hosts":{"cribado.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true},"other.foo.apps.test":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+	time.Sleep(20 * time.Millisecond)
+	if woke.Load() != 1 {
+		t.Fatalf("a moved home / unclassed churn woke the manager (%d)", woke.Load())
+	}
+	// Same count, different platform name (a swap in one poll): wakes.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"3.3.3.3","hosts":{"other.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 2)
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"new.bae.apps.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 3)
+	if got, want := m.Hosts(), []string{"new.bae.apps.test", "other.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hosts = %v; want %v", got, want)
+	}
+
+	// A name LOSING its mark (a home box rolled back below the mark) is a
+	// change: the parent must leave, and the manager must hear about it.
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"new.bae.apps.test":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+	waitWoke(t, &woke, 4)
+	if got, want := m.Hosts(), []string{"other.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hosts after unmark = %v; want %v", got, want)
+	}
+	// A marked catch-all coming and going moves nothing and wakes nobody.
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"new.bae.apps.test":{"role":"home"},"*.claimed.apps.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, m)
+	time.Sleep(20 * time.Millisecond)
+	if woke.Load() != 4 {
+		t.Fatalf("a catch-all woke the manager (%d)", woke.Load())
+	}
+	if got, want := m.Hosts(), []string{"other.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hosts after catch-all = %v; want %v", got, want)
+	}
+
+	var nilMap *homeMap
+	if nilMap.Hosts() != nil {
+		t.Fatal("nil map must report no hosts")
+	}
+	nilMap.setHostsWake(func() {}) // no panic
+	// An unlabelled box (hand-run `carlos edge`) would fold its OWN file in
+	// as another box's: it reports nothing, as Home does.
+	unlabelled := newHomeMap(s, "")
+	refreshHomeMap(t, unlabelled)
+	if got := unlabelled.Hosts(); got != nil {
+		t.Fatalf("unlabelled box reported %v", got)
+	}
+}
+
+// A file written before the class mark existed carries no flag: nothing
+// in it derives a parent until its box republishes. Fail closed.
+func TestHomeMapHostsIgnoresPreMarkFiles(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"cribado.bad.apps.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	if got := m.Hosts(); len(got) != 0 {
+		t.Fatalf("pre-mark file contributed %v", got)
+	}
+	if _, _, ok := m.Home("cribado.bad.apps.test"); !ok {
+		t.Fatal("the class mark must not affect backhaul")
+	}
+}
+
+// platformHomedOn is homedOn with the publisher's class mark set — the
+// shape a real edges file has for platform-minted rows (#300).
+func platformHomedOn(t *testing.T, m *homeMap, box, eip string, hosts ...string) {
+	t.Helper()
+	entries := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		entries = append(entries, fmt.Sprintf("%q:{\"role\":\"home\",\"platform\":true}", h))
+	}
+	putJSON(t, m.s, "control/edges/"+box+".json", fmt.Sprintf(
+		`{"v":1,"box":%q,"eip":%q,"hosts":{%s}}`, box, eip, strings.Join(entries, ",")))
+	refreshHomeMap(t, m)
+}
+
+// deploymentHosts is this box's routes plus the home map's names, deduped.
+func TestDeploymentHostsUnionsTheHomeMap(t *testing.T) {
+	e, _, _ := remoteHomedEdge(t, []string{"own.acct.apps.test"})
+	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "cribado.bad.apps.test", "own.acct.apps.test")
+	got := e.deploymentHosts()
+	sort.Strings(got)
+	if want := []string{"cribado.bad.apps.test", "own.acct.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("deploymentHosts = %v; want %v", got, want)
+	}
+	// No deployment store, no home map: a single-box deployment is its own.
+	lone := testIssuerEdge("own.acct.apps.test")
+	if lone.homes.Load() != nil {
+		t.Fatal("test edge unexpectedly has a home map")
+	}
+	if got := lone.deploymentHosts(); !reflect.DeepEqual(got, lone.currentHosts()) {
+		t.Fatalf("no home map: deploymentHosts %v != currentHosts %v", got, lone.currentHosts())
+	}
+}
+
+// The manager built from env derives the parent of an app it only ever
+// backhauls to — the region-edge shape that failed on tito stage 6.
+func TestWildcardParentsIncludeRemoteHomedAccounts(t *testing.T) {
+	e, _, _ := remoteHomedEdge(t, []string{"static.bdj.apps.test"})
+	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "cribado.bad.apps.test", "foreign.report")
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e.reg = reg
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	t.Setenv("CARLOS_DNS_PROVIDER", "route53")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("want a manager")
+	}
+	w.refresh()
+	// testIssuerEdge's own rows carry no trust flag, so currentHosts (#290,
+	// pinned in wildcard_test.go) contributes nothing here: what is left is
+	// exactly the remote account — and never the foreign domain.
+	if got, want := w.currentParents(), []string{"bad.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("parents = %v; want %v (remote account included, foreign domain not)", got, want)
+	}
+}
+
+// The production wiring, end to end: a remote box's file landing grows the
+// manager's parent set on the home map's poll, and its leaving shrinks it.
+func TestHomeMapWakeReachesTheWildcardManager(t *testing.T) {
+	e, _, base := remoteHomedEdge(t, nil)
+	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "seed.bdj.apps.test")
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e.reg = reg
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	t.Setenv("CARLOS_DNS_PROVIDER", "route53")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	hm := e.homes.Load()
+	hm.setHostsWake(w.refresh)
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{"bdj.apps.test"}) {
+		t.Fatalf("seed parents = %v", got)
+	}
+	putJSON(t, base, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"cribado.bad.apps.test":{"role":"home","platform":true}}}`)
+	refreshHomeMap(t, hm)
+	waitParents(t, w, []string{"bad.apps.test", "bdj.apps.test"})
+	if err := base.Delete(context.Background(), "control/edges/carol.json"); err != nil {
+		t.Fatal(err)
+	}
+	refreshHomeMap(t, hm)
+	waitParents(t, w, []string{"bdj.apps.test"})
+}
+
+func waitParents(t *testing.T, w *wildcardManager, want []string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := w.currentParents(); reflect.DeepEqual(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("parents = %v; want %v", w.currentParents(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// refresh() is serialized: whatever interleaving the three callers produce,
+// the parent set that lands last is the one derived from the latest hosts.
+func TestWildcardRefreshIsSerialized(t *testing.T) {
+	var gen atomic.Int32
+	hosts := func() []string {
+		n := gen.Load()
+		// A slow read: the interleaving window the mutex closes.
+		time.Sleep(200 * time.Microsecond)
+		return []string{fmt.Sprintf("app.acct%d.apps.test", n)}
+	}
+	w := newWildcardManager(nil, "apps.test", hosts, func() []string { return nil }, "", autocert.DirCache(t.TempDir()), nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				gen.Add(1)
+				w.refresh()
+			}
+		}()
+	}
+	wg.Wait()
+	final := gen.Load()
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{fmt.Sprintf("acct%d.apps.test", final)}) {
+		t.Fatalf("parents = %v after generation %d", got, final)
+	}
+}

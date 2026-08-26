@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,7 +264,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	}
 
 	want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
-		probe.Generation + `","hosts":{"app.example.com":{"role":"home"}}}`
+		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
 	}
@@ -305,7 +306,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		}
 		gen := genOf(t, got)
 		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
 		}
@@ -324,7 +325,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		}
 		gen := genOf(t, got)
 		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
 		}
@@ -564,5 +565,50 @@ func TestEdgesFileSeedPreRegionBucketWritesOnceWhenRegionArrives(t *testing.T) {
 	}
 	if counting.puts != 1 {
 		t.Fatalf("puts after unchanged second pass = %d, want still 1", counting.puts)
+	}
+}
+
+// The class mark (#300): platform-minted rows carry platform:true; a stray
+// operator row does not, so no remote edge derives a wildcard parent from it.
+func TestEdgesFileMarksPlatformRows(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	for _, r := range []registry.Route{
+		{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true},
+		{Host: "prov.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Provisioned: true},
+		{Host: "stray.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready"},
+		{Host: "pending.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3003", Status: "pending", Platform: true},
+	} {
+		if err := reg.Upsert(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Platform bool `json:"platform"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]bool{"app.acct.apps.test": true, "prov.acct.apps.test": true, "stray.acct.apps.test": false} {
+		if got := f.Hosts[host].Platform; got != want {
+			t.Errorf("%s platform = %v; want %v", host, got, want)
+		}
+	}
+	if _, ok := f.Hosts["pending.acct.apps.test"]; ok {
+		t.Error("a non-ready row is published regardless of class")
+	}
+	// The mark is always written, so a keyless host object can only mean a
+	// pre-mark publisher.
+	if !strings.Contains(string(body), `"stray.acct.apps.test":{"role":"home","platform":false}`) {
+		t.Errorf("mark not emitted for an unclassed row: %s", body)
 	}
 }

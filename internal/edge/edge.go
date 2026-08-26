@@ -728,6 +728,32 @@ func (e *Edge) currentHosts() []string {
 	return out
 }
 
+// deploymentHosts is currentHosts plus every exact platform-class name the
+// home map says another box homes — the input the wildcard manager's parent
+// set is built from (#300). Both halves apply the same class bound (the
+// publisher marks what currentHosts would admit); a box with no home map
+// (no deployment store) is its own deployment and gets currentHosts alone.
+// Not to be confused with deploymentHost (singular): that is the cert
+// gates' admission predicate and admits more (aliases, the tunnel host).
+func (e *Edge) deploymentHosts() []string {
+	own := e.currentHosts()
+	hm := e.homes.Load()
+	if hm == nil {
+		return own
+	}
+	seen := make(map[string]bool, len(own))
+	for _, h := range own {
+		seen[h] = true
+	}
+	for _, h := range hm.Hosts() {
+		if !seen[h] {
+			seen[h] = true
+			own = append(own, h)
+		}
+	}
+	return own
+}
+
 // UpstreamStates is the probe table as the rest of the process may see it:
 // route host -> each upstream's current state, in the route's addr order,
 // for probed (multi-upstream) routes only. A route with no health config
@@ -2381,6 +2407,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
 		attachWildcardToMirror(mirror, w)
+		// A remote box's edges file landing (or leaving) can add or drop a
+		// parent (#300): re-derive on the home map's poll, not the 12h tick.
+		e.homes.Load().setHostsWake(w.refresh)
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",

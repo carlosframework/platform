@@ -79,6 +79,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -132,12 +133,19 @@ type edgesFileView struct {
 // what makes the role field addable without a wire break — see edgeRoleHome.
 type edgesHostView struct {
 	Role string `json:"role"`
+	// Platform is the publisher's class mark (internal/host edgesfile.go):
+	// a platform-minted row. Absent on files written before the mark
+	// existed, which reads as "not platform" — fail closed for the one
+	// consumer that cares (Hosts, the wildcard parent set).
+	Platform bool `json:"platform,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
 type homeEntry struct {
 	eip string
 	box string
+	// platform carries the publisher's class mark through the fold.
+	platform bool
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -169,6 +177,8 @@ type homeMap struct {
 
 	mu   sync.RWMutex
 	snap *homeSnapshot
+	// hostsWake fires after a Refresh that changed the NAME set (setHostsWake).
+	hostsWake func()
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
 	partialPolls int
@@ -292,8 +302,90 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	snap := &homeSnapshot{files: next, hosts: foldHomes(next, m.self)}
 	m.mu.Lock()
 	m.snap = snap
+	wake := m.hostsWake
 	m.mu.Unlock()
+	if wake != nil && !samePlatformSet(prev.hosts, snap.hosts) {
+		// The deployment's platform name set moved: a wildcard parent may
+		// have appeared for an account homed elsewhere (#300). Off this
+		// goroutine — the wake re-derives through Hosts() (its own locks)
+		// and may touch the registry, and refreshKeys should not wait on
+		// that.
+		go wake()
+	}
 	return nil
+}
+
+// samePlatformSet reports whether two folds name the same PLATFORM hosts —
+// the only names that can move a wildcard parent (homes may differ; an
+// unclassed name may come and go).
+func samePlatformSet(a, b map[string]homeEntry) bool {
+	na, nb := 0, 0
+	for h, e := range a {
+		if !parentInput(h, e) {
+			continue
+		}
+		na++
+		if eb, ok := b[h]; !ok || !parentInput(h, eb) {
+			return false
+		}
+	}
+	for h, e := range b {
+		if parentInput(h, e) {
+			nb++
+		}
+	}
+	return na == nb
+}
+
+// parentInput is the one filter Hosts and samePlatformSet share: a marked,
+// exact (non catch-all) name. A catch-all coming or going cannot move a
+// parent, so it must not wake the manager either.
+func parentInput(host string, e homeEntry) bool {
+	return e.platform && !strings.HasPrefix(host, "*.")
+}
+
+// Hosts is every exact PLATFORM-class name the deployment's OTHER boxes
+// home. Sorted, nil-safe. The wildcard manager unions these with this box's
+// own routes so its parent set is the deployment's, not the box's (#300):
+// a region edge that adopts only everywhere-class routes would otherwise
+// never derive the account parent of an exec app homed elsewhere, and so
+// never load the wildcard PEM the mirror had already written to its disk.
+//
+// Two bounds, both fail-closed: the publisher's class mark (a row that is
+// neither Platform nor Provisioned — an operator's stray `carlos add`
+// under the apps domain — derives nothing here, exactly as currentHosts
+// refuses it locally; a file from before the mark existed contributes
+// nothing until its box republishes), and parentsFor's two-labels-under-
+// the-apps-domain rule on top. Catch-all "*." keys are excluded: a
+// remote catch-all is a claim's row, never an account parent. An
+// unlabelled box (self == "") reports nothing, as Home does — its own
+// file would otherwise fold in as "another box".
+func (m *homeMap) Hosts() []string {
+	if m == nil || m.self == "" {
+		return nil
+	}
+	snap := m.snapshot()
+	out := make([]string, 0, len(snap.hosts))
+	for h, e := range snap.hosts {
+		if !parentInput(h, e) {
+			continue
+		}
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// setHostsWake installs the callback a changed host set fires (Refresh).
+// Under the map's own lock: run() is already polling when the wildcard
+// manager is wired in after it.
+func (m *homeMap) setHostsWake(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.hostsWake = fn
+	m.mu.Unlock()
 }
 
 // parseEdgesFile decodes one box's file. A parse failure gets the same
@@ -370,7 +462,7 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			if _, dup := hosts[host]; dup {
 				continue // first box in sorted order wins, everywhere
 			}
-			hosts[host] = homeEntry{eip: f.EIP, box: f.Box}
+			hosts[host] = homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform}
 		}
 	}
 	return hosts
