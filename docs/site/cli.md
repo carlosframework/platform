@@ -128,11 +128,17 @@ that is a binary or a site, and offers to save both answers as the project's
 defaults. With neither arguments nor defaults and no terminal to ask at — CI,
 usually — it refuses instead of guessing. `-channel` overrides the channel it
 picks (normally the one the app's instances already follow), and `-host`
-scopes the watch to a single instance. A static site needs that second flag,
-having no instances to resolve a channel from.
+scopes the watch to a single instance.
+
+A static app with nothing serving it yet does not need `-host`: the deploy
+mints the app's platform host first, then ships onto it. You only reach for
+the flag when there is no platform host to mint — a deployment with no apps
+domain, or an operator-pinned instance domain — or when the app has no
+resolvable channel either, in which case the refusal says so and names the
+flag that makes `-channel` askable next.
 
 ```sh
-carlos deploy -app website -kind static -host www.example.com ./dist
+carlos deploy -app website -kind static ./dist
 ```
 
 ### carlos restart
