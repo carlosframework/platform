@@ -1629,7 +1629,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: %v", err)
 		return
 	}
-	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v — reconciles only while this box holds the housekeeper lease", cfg.AppsDomain, cfg.EdgeIPs)
+	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v — health stamps every tick; claims reconcile only while this box holds the housekeeper lease", cfg.AppsDomain, cfg.EdgeIPs)
 	// One line, and it must name the REAL cause: a typo'd key and an absent
 	// one are different problems with different fixes, and this is the only
 	// place an operator learns that purging is not happening.
@@ -1645,6 +1645,14 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
+		// The per-box half first, on EVERY box (#303): DNS and TLS health
+		// stamp this box's own registry from this box's own view, and no
+		// lease is involved. Then the deployment-global half, gated. The
+		// housekeeper stamps twice a tick (Reconcile runs the same pass
+		// last) — idempotent, and cheaper than a special case.
+		if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
+			log.Printf("agent: domains health: %v", err)
+		}
 		runHousekeeperDuties(housekeeperGate, duty)
 	}
 }

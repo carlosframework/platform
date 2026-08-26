@@ -1183,3 +1183,41 @@ func TestReconcileDoesNotDropRoutesWhenTheProductionFlagIsUnreadable(t *testing.
 		t.Errorf("no refusal logged; log was:\n%s", logged.String())
 	}
 }
+
+// #303: the health stamps are a per-box pass with no lease involved —
+// callable on their own, stamping routes AND aliases from this box's view,
+// and a no-op with nothing configured.
+func TestStampHealthStandsAlone(t *testing.T) {
+	reg := regWith(t, registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "www.customer.test", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := domains.Config{
+		AppsDomain: "oncarlos.test",
+		EdgeIPs:    []string{"203.0.113.7"},
+		Resolve: func(host string) ([]string, error) {
+			if host == "www.customer.test" {
+				return []string{"203.0.113.7"}, nil
+			}
+			return []string{"198.51.100.1"}, nil
+		},
+	}
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "elsewhere" {
+		t.Errorf("route dns_status = %q; want elsewhere", got.DNSStatus)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil || len(aliases) != 1 || aliases[0].DNSStatus != "pointing" {
+		t.Errorf("alias dns_status: %+v, %v; want pointing", aliases, err)
+	}
+	// Nothing configured: nothing stamped, no error.
+	reg2 := regWith(t, registry.Route{Host: "x.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	if err := domains.StampHealth(context.Background(), reg2, domains.Config{AppsDomain: "oncarlos.test"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg2, "x.test"); got.DNSStatus != "" || got.DNSCheckedAt != 0 {
+		t.Errorf("unconfigured pass stamped %+v", got)
+	}
+}

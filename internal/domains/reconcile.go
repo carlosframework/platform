@@ -406,6 +406,35 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 	routes = kept
 
+	// Sections 4 and 5 — the per-box health stamps — live in StampHealth
+	// (#303): they write THIS box's registry and must run on every box, not
+	// only on the housekeeper this pass is gated to. Reconcile still runs
+	// them, so a single-box deployment's behaviour and the tests that pin
+	// it are unchanged; the agent runs StampHealth on every tick besides.
+	return StampHealth(ctx, reg, cfg, routes)
+}
+
+// StampHealth is the per-box half of the domains pass: DNS health (section
+// 4, "pointing"/"elsewhere"/"" on routes and aliases) and TLS health
+// (section 5, cert_expires_at). Both stamp the LOCAL registry from a local
+// view — this box's resolver, this box's autocert cache — so they are
+// every box's job on every tick, with no lease involved: gating them to
+// the housekeeper (#289) froze every other box's stamps (#303), and the
+// edges-file publisher's "pointing" bound (#287) needs the HOME box's own
+// row stamped.
+//
+// routes may be nil, in which case the registry is listed here; Reconcile
+// passes the rows it already holds.
+func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes []registry.Route) error {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if routes == nil {
+		var err error
+		if routes, err = reg.List(); err != nil {
+			return fmt.Errorf("domains: list routes: %w", err)
+		}
+	}
 	// aliases are the extra hostnames route_aliases holds (Task 2/#151),
 	// health-stamped by sections 4 and 5 below exactly like the routes they
 	// point at. Listed ONCE, above both sections, and guarded the same way
@@ -413,6 +442,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// AcmeDir configured pays no aliases query at all.
 	var aliases []registry.RouteAlias
 	if cfg.Resolve != nil || cfg.AcmeDir != "" {
+		var err error
 		aliases, err = reg.ListAliases()
 		if err != nil {
 			return fmt.Errorf("domains: list aliases: %w", err)
