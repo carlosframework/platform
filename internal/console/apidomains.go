@@ -52,8 +52,9 @@ import (
 )
 
 // deniedDomains is the deny list every attach is checked against: the
-// operator's own CONSOLE_DENY_DOMAINS entries, plus the three names this
-// console can derive without being told (spec §5: "all derived from
+// operator's CONSOLE_DENY_DOMAINS entries (cmd/console folds the tunnel
+// hostname into those), plus the names this console can derive without
+// being told (spec §5: "all derived from
 // console/deployment config, not hardcoded").
 //
 // The derived three are not optional and not the operator's to forget:

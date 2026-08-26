@@ -3,6 +3,8 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -610,5 +612,86 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 	// pre-mark publisher.
 	if !strings.Contains(string(body), `"stray.acct.apps.test":{"role":"home","platform":false}`) {
 		t.Errorf("mark not emitted for an unclassed row: %s", body)
+	}
+}
+
+// #287: attached custom domains are published under their own names —
+// only when their primary is served AND their DNS points here, marked as
+// aliases, never platform-class, catch-alls never, and never over a real
+// route. Detaching one republishes without it.
+func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "pending.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "real.example.net", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "www.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "pointing"},
+		{Alias: "unpointed.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "elsewhere"},
+		{Alias: "fresh.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "*.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "pointing"},
+		{Alias: "orphan.example.org", Host: "pending.acct.apps.test", Account: "acct", App: "pending", DNSStatus: "pointing"},
+		{Alias: "real.example.net", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "pointing"}, // shadowed
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type hostView struct {
+		Role     string `json:"role"`
+		Platform bool   `json:"platform"`
+		Alias    bool   `json:"alias"`
+	}
+	publish := func() map[string]hostView {
+		t.Helper()
+		var lastBody []byte
+		if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f struct {
+			Hosts map[string]hostView `json:"hosts"`
+		}
+		if err := json.Unmarshal(body, &f); err != nil {
+			t.Fatal(err)
+		}
+		return f.Hosts
+	}
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	hosts := publish()
+	h, ok := hosts["www.customer.com"]
+	if !ok || h.Role != "home" || !h.Alias || h.Platform {
+		t.Errorf("www.customer.com = %+v, %v; want home, alias, not platform", h, ok)
+	}
+	for _, absent := range []string{"unpointed.customer.com", "fresh.customer.com", "*.customer.com", "orphan.example.org"} {
+		if _, ok := hosts[absent]; ok {
+			t.Errorf("%s must not be published", absent)
+		}
+	}
+	if h := hosts["real.example.net"]; !h.Platform || h.Alias {
+		t.Errorf("an alias colliding with a real route displaced the route's entry: %+v", h)
+	}
+	// A withheld alias says so once per process, not once per pass.
+	publish()
+	publish()
+	if n := strings.Count(buf.String(), "unpointed.customer.com not published"); n != 1 {
+		t.Errorf("withheld line logged %d times over 3 passes; want 1:\n%s", n, buf.String())
+	}
+	// Detach: gone on the next pass.
+	if err := reg.DeleteAlias("www.customer.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := publish()["www.customer.com"]; ok {
+		t.Error("a detached alias was still published")
 	}
 }
