@@ -456,14 +456,27 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			edge[ip] = true
 		}
 		now := cfg.Now().Unix()
+		// A resolver failure is UNKNOWN (""), and unknown never overwrites a
+		// verdict: one bad DNS tick must not flip a working domain to
+		// "never checked" — the edges-file publisher gates on "pointing"
+		// (#287), so that flip would unpublish every alias fleet-wide for a
+		// cadence. The stamp time is left alone too, so staleness stays
+		// visible (dns_checked_at stops advancing) rather than being
+		// laundered into a fresh unknown.
 		for _, rt := range routes {
 			status := dnsStatus(cfg.Resolve, rt.Host, edge)
+			if status == "" && rt.DNSStatus != "" {
+				continue
+			}
 			if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
 				log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
 			}
 		}
 		for _, a := range aliases {
 			status := dnsStatus(cfg.Resolve, a.Alias, edge)
+			if status == "" && a.DNSStatus != "" {
+				continue
+			}
 			if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
 				log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
 			}
