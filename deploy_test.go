@@ -1117,6 +1117,46 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	}
 }
 
+// TestDeployDNSGuidanceMessageRefusesToBlameTheMemberForOurLookupFailure
+// pins the third status: "unresolved" means the DNS LOOKUP failed (our
+// resolver, a timeout, a SERVFAIL) — not that the member's record is
+// missing. Printing "DNS ... is not pointing ... Create: ..." here would
+// tell them to fix something that was never wrong; the honest move is the
+// same fall-through as "never checked", so the caller reports the plain
+// watchVersion timeout instead of a guess.
+func TestDeployDNSGuidanceMessageRefusesToBlameTheMemberForOurLookupFailure(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"domains": []map[string]string{
+			{"host": "x.test", "dns_status": "unresolved"},
+		}})
+	}))
+	defer ts.Close()
+	domains, err := newTestSession(ts.URL).domainList(context.Background(), apiAcct{Seg: "ops"}, "sitely")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := dnsGuidanceMessage(domains, "x.test", "sitely", apiAcct{Seg: "ops"}); ok {
+		t.Fatalf("unresolved must fall through, not print a message: ok=%v msg=%q", ok, msg)
+	}
+
+	// Defensive: even if some future server bug stamped guidance alongside
+	// "unresolved", this function must still refuse it rather than trust an
+	// upstream promise it cannot verify.
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"domains": []map[string]string{
+			{"host": "x.test", "dns_status": "unresolved", "guidance": "create a CNAME"},
+		}})
+	}))
+	defer ts2.Close()
+	domains2, err := newTestSession(ts2.URL).domainList(context.Background(), apiAcct{Seg: "ops"}, "sitely")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := dnsGuidanceMessage(domains2, "x.test", "sitely", apiAcct{Seg: "ops"}); ok {
+		t.Fatalf("unresolved with stray guidance must still fall through: ok=%v msg=%q", ok, msg)
+	}
+}
+
 // TestDeployAutoAttachStandsDownWhenOldConsoleHasNoDomainsDoor pins review
 // fix #2: silence is only right when nothing needed attaching anyway. A
 // console that predates the /domains door 404s the list; when the target

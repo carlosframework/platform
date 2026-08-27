@@ -607,19 +607,30 @@ func TestWrapListeningProbeNullsUnitBackedSockets(t *testing.T) {
 // TestDomainsTickConfig pins the env contract: PLATFORM_APPS_DOMAIN unset
 // means a zero Config (Reconcile is inert on it — the feature does not
 // exist); set means every seam is populated, with PLATFORM_EDGE_IPS parsed
-// comma-separated and the box's public IP as the fallback. When NO edge IP
-// is known at all, Resolve stays nil: with nothing to compare against,
-// "pointing" vs "elsewhere" would be a guess, and unknowns are never guessed.
+// comma-separated and the box's public IP as the fallback.
+//
+// That parsed list is a RETURN VALUE, not a Config field, and this test
+// asserts it there. Config.EdgeIPs is now a func answering the deployment's
+// LIVE edge set — every box's published edges file folded against its status
+// snapshot — which needs a deployment store, and this builder must stay pure
+// and getenv-injectable. domainsLoop unions the two once its store is open,
+// so what is pinned here is exactly the ENV half of that union.
+//
+// It follows that this builder never populates EdgeIPs at all, and that
+// Resolve no longer waits on this box knowing an edge address: a box with no
+// PLATFORM_EDGE_IPS whose fold supplies edges must still stamp. The
+// stand-down when nothing is knowable moved to domains.Reconcile's section 4,
+// where the set is actually known — see TestReconcileStandsDownWithNoEdgeIPs.
 func TestDomainsTickConfig(t *testing.T) {
 	env := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
 	}
 
-	if got, err := domainsTickConfig(env(map[string]string{}), "9.9.9.9"); !reflect.DeepEqual(got, domains.Config{}) || err != nil {
-		t.Errorf("unset PLATFORM_APPS_DOMAIN: config = %+v, err = %v, want zero, nil", got, err)
+	if got, envIPs, err := domainsTickConfig(env(map[string]string{}), "9.9.9.9"); !reflect.DeepEqual(got, domains.Config{}) || envIPs != nil || err != nil {
+		t.Errorf("unset PLATFORM_APPS_DOMAIN: config = %+v, envIPs = %v, err = %v, want zero, nil, nil", got, envIPs, err)
 	}
 
-	got, err := domainsTickConfig(env(map[string]string{
+	got, envIPs, err := domainsTickConfig(env(map[string]string{
 		"PLATFORM_APPS_DOMAIN": "oncarlos.test",
 		"PLATFORM_EDGE_IPS":    "203.0.113.7, 198.51.100.9",
 		"CARLOS_DATA_DIR":      "/custom",
@@ -630,8 +641,11 @@ func TestDomainsTickConfig(t *testing.T) {
 	if got.AppsDomain != "oncarlos.test" {
 		t.Errorf("AppsDomain = %q", got.AppsDomain)
 	}
-	if !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7", "198.51.100.9"}) {
-		t.Errorf("EdgeIPs = %v, want the parsed PLATFORM_EDGE_IPS (public IP must not override an explicit list)", got.EdgeIPs)
+	if !reflect.DeepEqual(envIPs, []string{"203.0.113.7", "198.51.100.9"}) {
+		t.Errorf("envIPs = %v, want the parsed PLATFORM_EDGE_IPS (public IP must not override an explicit list)", envIPs)
+	}
+	if got.EdgeIPs != nil {
+		t.Error("EdgeIPs must be left nil here: only domainsLoop, which has the store, can answer the live set")
 	}
 	if got.AcmeDir != filepath.Join("/custom", "acme") {
 		t.Errorf("AcmeDir = %q, want the edge's cache dir under CARLOS_DATA_DIR", got.AcmeDir)
@@ -641,19 +655,23 @@ func TestDomainsTickConfig(t *testing.T) {
 	}
 
 	// No explicit edge IPs: the box's own public IP (IMDS) is the default.
-	got, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "9.9.9.9")
-	if !reflect.DeepEqual(got.EdgeIPs, []string{"9.9.9.9"}) {
-		t.Errorf("EdgeIPs = %v, want the public-IP fallback", got.EdgeIPs)
+	got, envIPs, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "9.9.9.9")
+	if !reflect.DeepEqual(envIPs, []string{"9.9.9.9"}) {
+		t.Errorf("envIPs = %v, want the public-IP fallback", envIPs)
 	}
 	if got.AcmeDir != filepath.Join("/data", "acme") {
 		t.Errorf("AcmeDir = %q, want the /data default", got.AcmeDir)
 	}
 
-	// No edge IPs knowable at all: DNS stamping stands down (Resolve nil),
-	// but minting still runs — the domain still works, only health is unknown.
-	got, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "")
-	if got.EdgeIPs != nil || got.Resolve != nil {
-		t.Errorf("no known edge IPs: EdgeIPs = %v Resolve nil? %v — stamping must stand down, not guess", got.EdgeIPs, got.Resolve == nil)
+	// No edge IP knowable from the ENVIRONMENT at all. The env half is empty
+	// — but Resolve is still armed, because the fold may well know edges this
+	// box's variables never named. Minting runs regardless.
+	got, envIPs, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "")
+	if envIPs != nil {
+		t.Errorf("envIPs = %v, want nothing: neither PLATFORM_EDGE_IPS nor IMDS answered", envIPs)
+	}
+	if got.Resolve == nil {
+		t.Error("Resolve must stay armed with no env edge IPs — the fold, not this box's variables, decides whether a pass can stamp")
 	}
 	if got.AppsDomain != "oncarlos.test" {
 		t.Error("minting must stay configured even without edge IPs")
@@ -674,7 +692,7 @@ func TestDomainsTickConfigReleasePubKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := domainsTickConfig(env(map[string]string{
+	got, _, err := domainsTickConfig(env(map[string]string{
 		"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
 		"CARLOS_RELEASE_PUBKEY": pubB64,
 	}), "9.9.9.9")
@@ -695,7 +713,7 @@ func TestDomainsTickConfigReleasePubKey(t *testing.T) {
 	// (nil, error). domainsLoop logs the error verbatim, which is the one line
 	// an operator reads when purging silently is not happening.
 	for _, key := range []string{"", "   "} {
-		got, err = domainsTickConfig(env(map[string]string{
+		got, _, err = domainsTickConfig(env(map[string]string{
 			"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
 			"CARLOS_RELEASE_PUBKEY": key,
 		}), "9.9.9.9")
@@ -704,7 +722,7 @@ func TestDomainsTickConfigReleasePubKey(t *testing.T) {
 		}
 	}
 	for _, key := range []string{"not-base64!!", base64.StdEncoding.EncodeToString([]byte("short"))} {
-		got, err = domainsTickConfig(env(map[string]string{
+		got, _, err = domainsTickConfig(env(map[string]string{
 			"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
 			"CARLOS_RELEASE_PUBKEY": key,
 		}), "9.9.9.9")

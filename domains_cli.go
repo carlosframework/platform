@@ -137,6 +137,18 @@ func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app
 		if d.Host != host {
 			continue
 		}
+		// The door's own derived state and sentence, so the attach line and
+		// `carlos domains list` cannot describe the same hostname two ways.
+		// Falls back to the pre-state wording for an older console.
+		if d.State != "" {
+			if d.Detail != "" {
+				fmt.Fprintf(stdout, "STATE: %s — %s\n", d.State, d.Detail)
+			} else {
+				fmt.Fprintf(stdout, "STATE: %s\n", d.State)
+			}
+			printDomainRecords(d.Records)
+			return
+		}
 		if d.DNSStatus == "pointing" {
 			fmt.Fprintln(stdout, "DNS: pointing")
 			return
@@ -205,8 +217,19 @@ func runDomainsList(args []string) {
 	// "wildcard is off", the two cases the door omits the field for.
 	// GUIDANCE (last — it is the long free-text column) is the door's own
 	// point-your-DNS-here instruction, "-" when the domain is pointing.
-	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION\tGUIDANCE")
+	// STATE is the door's derived lifecycle word (#299) and is the column to
+	// read. The older STATUS only ever meant "some box reported something",
+	// so it says "live" for a hostname pointing at the wrong place; it is
+	// kept off the table entirely rather than shown beside a word that
+	// contradicts it. A console that predates state sends "", and the row
+	// falls back to that legacy status so an older deployment still prints
+	// something true.
+	fmt.Fprintln(w, "HOST\tROUTE\tSTATE\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION\tGUIDANCE")
 	for _, r := range recs {
+		state := r.State
+		if state == "" {
+			state = r.Status
+		}
 		dns := r.DNSStatus
 		if dns == "" {
 			dns = "-"
@@ -232,7 +255,51 @@ func runDomainsList(args []string) {
 			guidance = "-"
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Host, r.Route, r.Status, dns, cert, wildcard, catchall, delegation, guidance)
+			r.Host, r.Route, state, dns, cert, wildcard, catchall, delegation, guidance)
 	}
 	w.Flush()
+}
+
+// printDomainRecords prints the records the member must create, grouped by
+// alternative. Nothing is printed when the door sent none — a pointing
+// hostname has nothing left to do, and an older console sends no records at
+// all.
+//
+// The "or" between groups is the whole point of the set marker: with steering
+// the platform offers a CNAME *or* a set of A records, and a member who
+// created both would publish a CNAME beside A records for one name, which is
+// illegal. Required records print separately because they are needed
+// whichever alternative is chosen.
+func printDomainRecords(recs []apiDomainDNSRecord) {
+	if len(recs) == 0 {
+		return
+	}
+	var order []string
+	groups := map[string][]apiDomainDNSRecord{}
+	var required []apiDomainDNSRecord
+	for _, r := range recs {
+		if r.Required {
+			required = append(required, r)
+			continue
+		}
+		if _, seen := groups[r.Set]; !seen {
+			order = append(order, r.Set)
+		}
+		groups[r.Set] = append(groups[r.Set], r)
+	}
+	for i, set := range order {
+		lead := "Create:"
+		if i > 0 {
+			lead = "    or:"
+		}
+		for j, r := range groups[set] {
+			if j > 0 {
+				lead = "       "
+			}
+			fmt.Fprintf(stdout, "%s %s %s -> %s (TTL %d)\n", lead, r.Type, r.Name, r.Value, r.TTL)
+		}
+	}
+	for _, r := range required {
+		fmt.Fprintf(stdout, "   Also: %s %s -> %s (TTL %d)\n", r.Type, r.Name, r.Value, r.TTL)
+	}
 }

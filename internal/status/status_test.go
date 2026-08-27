@@ -1229,3 +1229,52 @@ func TestBoxStaleMatchesFleetBoxStale(t *testing.T) {
 		}
 	}
 }
+
+// A first-route claim materializes a ROUTE, not an alias. Without its stamps
+// on the wire the console can never take it past "pending" — which is what
+// `carlos deploy -kind static -host <site>` has always shown.
+func TestCollectBoxCarriesRouteDNSStampsForNonPlatformRoutes(t *testing.T) {
+	routes := []registry.Route{{
+		Host: "story.customer.com", Status: "ready", App: "site",
+		DNSStatus: "pointing", DNSCheckedAt: 1756300000, CertExpiresAt: 1764000000,
+	}}
+	box := status.CollectBox(routes, status.Probes{}, time.Unix(1756300060, 0))
+
+	got, ok := box.Metrics.Aliases["story.customer.com"]
+	if !ok {
+		t.Fatal("a claim-backed route must publish a reading")
+	}
+	if got.DNSStatus != "pointing" || got.CertExpiresAt != 1764000000 {
+		t.Fatalf("reading = %+v", got)
+	}
+	if got.Route != "story.customer.com" {
+		t.Fatalf("Route = %q, want the host as its own primary (an empty claim route means exactly that)", got.Route)
+	}
+	if got.DNSCheckedAt != 1756300000 {
+		t.Fatalf("DNSCheckedAt = %d, want the stamp's own age carried", got.DNSCheckedAt)
+	}
+}
+
+// Platform routes are the deployment's own hosts, not custom domains, and
+// they already have RouteVersions. Keep the map to what the domains surface
+// actually joins against.
+func TestCollectBoxOmitsPlatformRoutesFromReadings(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "app.bdk.oncarlos.com", Status: "ready", Platform: true, DNSStatus: "pointing"},
+		// A custom domain alongside it, so Metrics attaches at all: Box.Metrics
+		// is a POINTER and stays nil when nothing is known (snapshot.go:485-510).
+		// Without this row the assertion below would nil-panic rather than
+		// testing anything.
+		{Host: "shop.customer.com", Status: "ready", DNSStatus: "pointing", DNSCheckedAt: 1756300000},
+	}
+	box := status.CollectBox(routes, status.Probes{}, time.Unix(1756300060, 0))
+	if box.Metrics == nil {
+		t.Fatal("Metrics must attach once a custom domain has a reading")
+	}
+	if _, ok := box.Metrics.Aliases["app.bdk.oncarlos.com"]; ok {
+		t.Fatal("a platform route must not appear in the hostname readings")
+	}
+	if _, ok := box.Metrics.Aliases["shop.customer.com"]; !ok {
+		t.Fatal("the custom domain must appear")
+	}
+}

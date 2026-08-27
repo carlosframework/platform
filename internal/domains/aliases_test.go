@@ -77,7 +77,7 @@ func TestReconcileAliasesMaterializes(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -103,7 +103,7 @@ func TestReconcileAliasesOwnershipGate(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "somethingelse", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -129,7 +129,7 @@ func TestReconcileAliasesOwnershipGateAccountMismatch(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -150,7 +150,7 @@ func TestReconcileAliasesRoutesWin(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -168,7 +168,7 @@ func TestReconcileAliasesMissingRouteSkips(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -192,7 +192,7 @@ func TestReconcileAliasesRemovesOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No claim backs orphan.example.com.
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -213,7 +213,7 @@ func TestReconcileAliasesRouteless(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -233,7 +233,7 @@ func TestReconcileAliasesIdempotent(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow()); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
 		t.Fatal(err)
 	}
 	first, err := reg.ListAliases()
@@ -247,7 +247,7 @@ func TestReconcileAliasesIdempotent(t *testing.T) {
 
 	// Second pass, later clock: CreatedAt must be preserved, not bumped.
 	later := func() time.Time { return time.Unix(1755000000+3600, 0) }
-	if err := ReconcileAliases(context.Background(), s, reg, later); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, later, nil); err != nil {
 		t.Fatal(err)
 	}
 	second, err := reg.ListAliases()
@@ -284,7 +284,7 @@ func TestReconcileWildcardCreatedAtStable(t *testing.T) {
 		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
 		Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 	first, err := reg.ListWildcardDomains()
@@ -300,7 +300,7 @@ func TestReconcileWildcardCreatedAtStable(t *testing.T) {
 	// not bumped — a bump here would move Fingerprint's wildcard_domains
 	// section every poll and force a reload→refresh loop with nothing
 	// actually changed.
-	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000+3600, 0) }); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000+3600, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 	second, err := reg.ListWildcardDomains()
@@ -335,7 +335,7 @@ func TestReconcileDerivesWildcardState(t *testing.T) {
 	putClaim(t, s, Claim{Host: "bad host.example", Account: "bab", App: "woodstar-relay",
 		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -359,7 +359,7 @@ func TestReconcileDerivesWildcardState(t *testing.T) {
 
 	// Claim removed => derived state removed (pass-owned).
 	deleteClaim(t, s, "woodstar.app")
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(2000, 0) }); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(2000, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, _ = reg.ListWildcardDomains()
@@ -392,7 +392,7 @@ func TestReconcileWildcardHostCollisionMismatchedTenant(t *testing.T) {
 		Route: "primary.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
 		Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, err := reg.ListWildcardDomains()
@@ -427,7 +427,7 @@ func TestReconcileWildcardCap(t *testing.T) {
 			Route: "primary.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true})
 	}
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, err := reg.ListWildcardDomains()
@@ -454,7 +454,7 @@ func TestReconcileWildcardEmptyRouteClaim(t *testing.T) {
 	putClaim(t, s, Claim{Host: "story.example", Account: "bab", App: "story",
 		CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, _ := reg.ListWildcardDomains()
@@ -470,5 +470,144 @@ func TestReconcileWildcardEmptyRouteClaim(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("want *.story.example -> story.example, got %+v", aliases)
+	}
+}
+
+// A claim naming a hostname that ANOTHER box serves as a real route must not
+// materialize. The byHost check above it is per-box (byHost is THIS box's
+// routes), and the attach door cannot verify a route exists at all —
+// operator-minted rows have no instance record. So without this, an account
+// can claim someone else's operator route and, now that aliases publish
+// fleet-wide, capture its traffic on every remote edge.
+func TestReconcileAliasesRefusesAHostAnotherBoxServesAsARoute(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t, registry.Route{
+		Host: "canary/live", App: "kass", Account: "bab", Kind: "instance", Status: "ready",
+	})
+	putClaim(t, s, Claim{
+		Host: "go.tito.io", Account: "bab", App: "kass", Route: "canary/live",
+	})
+
+	// go.tito.io is a real, non-alias route on some OTHER box in the fleet.
+	deploymentRoutes := map[string]bool{"go.tito.io": true}
+
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range aliases {
+		if a.Alias == "go.tito.io" {
+			t.Fatalf("an alias must not materialize for a hostname another box serves as a real route: %+v", aliases)
+		}
+	}
+}
+
+// Retro-clean: a claim that materialized before this rule existed is removed
+// on the next pass, which is the half neither the fold rule nor a door check
+// can deliver — both of those only ever act on NEW traffic and NEW attaches.
+func TestReconcileAliasesRemovesAnAliasThatNowCollidesWithADeploymentRoute(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t, registry.Route{
+		Host: "canary/live", App: "kass", Account: "bab", Kind: "instance", Status: "ready",
+	})
+	if err := reg.UpsertAlias(registry.RouteAlias{
+		Alias: "go.tito.io", Host: "canary/live", Account: "bab", App: "kass", CreatedAt: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putClaim(t, s, Claim{
+		Host: "go.tito.io", Account: "bab", App: "kass", Route: "canary/live",
+	})
+
+	deploymentRoutes := map[string]bool{"go.tito.io": true}
+
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range aliases {
+		if a.Alias == "go.tito.io" {
+			t.Fatalf("a pre-existing colliding alias must be removed on the next pass: %+v", aliases)
+		}
+	}
+}
+
+// An empty/unknown deployment-route set must not break ordinary attach: the
+// fold degrades to "nothing known", and an unrelated custom domain still
+// materializes. Fail-OPEN here is the deliberate choice — the fold is
+// best-effort evidence read out of a bucket, and a bucket that cannot be
+// listed must not take every tenant's custom domain down with it. The local
+// byHost check and the remote fold's route preference both still stand.
+func TestReconcileAliasesStillMaterializesWhenTheRouteSetIsUnknown(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t, registry.Route{
+		Host: "canary/live", App: "kass", Account: "bab", Kind: "instance", Status: "ready",
+	})
+	putClaim(t, s, Claim{
+		Host: "shop.customer.com", Account: "bab", App: "kass", Route: "canary/live",
+	})
+
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliases) != 1 || aliases[0].Alias != "shop.customer.com" {
+		t.Fatalf("aliases = %+v, want the ordinary custom domain materialized", aliases)
+	}
+}
+
+// The pin for the one mistake this task is most likely to make: the
+// catch-all guard must ask about "*."+host, NEVER host.
+//
+// A first-route wildcard claim's own host IS a real, non-alias route on the
+// claimant's OWN box — that is precisely what "first route" means — so it
+// appears in the deployment route set by construction. A guard keyed on
+// c.Host would therefore refuse the catch-all for every wildcard first-route
+// claim in the fleet, on the very deployment that owns it. That is the
+// woodstar.app class, live in production today.
+//
+// This test fails with deploymentRoutes[c.Host] and passes with
+// deploymentRoutes[star]. Nothing else in this file distinguishes them.
+func TestReconcileAliasesStillDerivesTheCatchAllForAFirstRouteClaim(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	// The route carries the claim's OWN account and app on purpose: the
+	// ownership gate above the new guard would short-circuit on a mismatched
+	// row and the test would pass for the wrong reason.
+	reg := aliasRegWith(t, registry.Route{
+		Host: "woodstar.app", App: "site", Account: "bab", Kind: "static", Status: "ready",
+	})
+	putClaim(t, s, Claim{
+		Host: "woodstar.app", Account: "bab", App: "site",
+		Route: "", Wildcard: true, Catchall: true, // first-route: its own primary
+	})
+
+	// The claimant's own box publishes woodstar.app as a REAL route.
+	deploymentRoutes := map[string]bool{"woodstar.app": true}
+
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes); err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range aliases {
+		if a.Alias == "*.woodstar.app" && a.Host == "woodstar.app" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("catch-all missing: %+v — the guard keyed on the claim host "+
+			"instead of \"*.\"+host, refusing every first-route wildcard claim", aliases)
 	}
 }

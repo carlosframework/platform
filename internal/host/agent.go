@@ -126,8 +126,15 @@
 //     shape = delegation off, per-host and direct DNS-01 continue
 //   - PLATFORM_EDGE_IPS — comma-separated edge IPs custom-domain DNS checks
 //     compare against. Default: this box's public IPv4 from IMDS
-//     (best-effort; if neither is knowable, DNS stamping stands down
-//     entirely rather than guess "elsewhere" about every host).
+//     (best-effort). It is no longer the WHOLE comparison set: each pass
+//     unions it with the deployment's LIVE edges — every box's published
+//     control/edges/<box>.json whose status snapshot is still fresh
+//     (edgesfile.EdgeIPs) — because under latency steering a correctly-
+//     pointed domain resolves to whichever region's edge is nearest, and
+//     one box's boot-frozen list reads that as "elsewhere". The union only
+//     ever WIDENS, so an unreadable bucket degrades to exactly this
+//     variable. A pass that ends up knowing no addresses at all stands
+//     down rather than guessing "elsewhere" about every host.
 package host
 
 import (
@@ -161,6 +168,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
@@ -1310,7 +1318,15 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 			if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 				log.Printf("agent: fast converge reconcile: %v", err)
 			}
-			if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+			// Folded once per pass and handed in, never re-read inside the
+			// loop: this leg runs on every serial bump (a seconds cadence),
+			// and the fold is a LoadBoxes plus a List plus one Get per edges
+			// file. On a fleet of under a dozen boxes that is a handful of
+			// Gets per bump, which is accepted here rather than cached — a
+			// cache would need its own staleness rule, and a STALE route set
+			// is the one thing a security guard must not have.
+			deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
+			if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
 				log.Printf("agent: fast converge alias pass: %v", err)
 			}
 			if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
@@ -1425,11 +1441,22 @@ func peekAcmeCache(args []string) string {
 // domainsTickConfig builds one reconcile pass's Config from the environment
 // — pure (getenv + the already-read public IP injected) so the whole env
 // contract is testable without t.Setenv. PLATFORM_APPS_DOMAIN unset returns
-// the zero Config, on which Reconcile is inert by contract. When no edge IP
-// is knowable at all (no PLATFORM_EDGE_IPS, no IMDS answer), Resolve stays
-// nil so DNS stamping stands down: with nothing to compare a resolution
-// against, "pointing" vs "elsewhere" would be a guess, and unknowns are
-// never guessed.
+// the zero Config, on which Reconcile is inert by contract.
+//
+// The SECOND return is the parsed PLATFORM_EDGE_IPS list (with the public-IP
+// fallback applied). It is not a Config field: Config.EdgeIPs is now a func
+// answering the deployment's LIVE edge set, which needs a deployment store —
+// something this function must never touch if it is to stay pure and
+// getenv-injectable. domainsLoop folds the two together once its store is
+// open. A field only the agent's own wiring reads would be dead weight in
+// every other caller and every test fixture, hence a return value.
+//
+// Resolve is armed for every configured deployment now, no longer gated on
+// this box knowing an edge IP: a box with no PLATFORM_EDGE_IPS whose FOLD
+// supplies edges must still stamp. The stand-down when nothing is knowable
+// moved to where the set is actually known — domains.Reconcile's section 4,
+// per pass — because "no edge addresses" is now a per-pass fact, not a
+// boot-time one.
 //
 // The error return is ADVISORY, never fatal: it is non-nil only when
 // CARLOS_RELEASE_PUBKEY was SET but would not parse, and it exists so the
@@ -1438,10 +1465,10 @@ func peekAcmeCache(args []string) string {
 // error and a nil ReleasePub — the two are different operator problems and the
 // one log line about them must not name the wrong one. The Config is fully
 // usable either way; only the auto-purge is off.
-func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Config, error) {
+func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Config, []string, error) {
 	domain := strings.TrimSpace(getenv("PLATFORM_APPS_DOMAIN"))
 	if domain == "" {
-		return domains.Config{}, nil
+		return domains.Config{}, nil, nil
 	}
 	var ips []string
 	for _, ip := range strings.Split(getenv("PLATFORM_EDGE_IPS"), ",") {
@@ -1458,16 +1485,17 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	}
 	cfg := domains.Config{
 		AppsDomain: domain,
-		EdgeIPs:    ips,
 		// The same default the edge's -acme-cache flag carries
 		// (edge.RunWithActivator): $CARLOS_DATA_DIR/acme. domainsLoop
 		// overrides this when the flag was given explicitly.
 		AcmeDir: filepath.Join(dd, "acme"),
 		Now:     time.Now,
+		Resolve: resolveHost,
 	}
-	if len(ips) > 0 {
-		cfg.Resolve = resolveHost
-	}
+	// EdgeIPs is deliberately left nil here — a Config out of this function
+	// alone stamps nothing. domainsLoop installs the fold once it has a
+	// store; see the doc comment.
+
 	// The root release public key, same source and same parser as adoptLoop's.
 	// Absence is TOLERATED and leaves ReleasePub nil, which switches the
 	// auto-purge off: a box that cannot verify an app's production flag must
@@ -1479,11 +1507,11 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	if raw := strings.TrimSpace(getenv("CARLOS_RELEASE_PUBKEY")); raw != "" {
 		pub, err := release.ParsePublicKey(raw, "CARLOS_RELEASE_PUBKEY")
 		if err != nil {
-			return cfg, err
+			return cfg, ips, err
 		}
 		cfg.ReleasePub = pub
 	}
-	return cfg, nil
+	return cfg, ips, nil
 }
 
 // provisionTickConfig builds one instances reconcile pass's Config from the
@@ -1625,7 +1653,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
 	}
-	cfg, keyErr := domainsTickConfig(os.Getenv, readPublicIP())
+	cfg, envIPs, keyErr := domainsTickConfig(os.Getenv, readPublicIP())
 	if cfg.AppsDomain == "" {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
@@ -1638,7 +1666,21 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: %v", err)
 		return
 	}
-	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v — health stamps every tick; claims reconcile only while this box holds the housekeeper lease", cfg.AppsDomain, cfg.EdgeIPs)
+	// The edge set is folded PER PASS, here rather than in
+	// domainsTickConfig, because it needs the store this line above just
+	// opened — and because a set read once at arm is the bug this replaces:
+	// under latency steering a correctly-pointed customer domain resolves to
+	// whichever region's edge is nearest, which a single box's boot-frozen
+	// PLATFORM_EDGE_IPS reads as "elsewhere". envIPs stays in the union, so
+	// a deployment whose bucket is unreadable degrades to exactly the old
+	// behaviour and never below it. The bound matters: a hung store must
+	// cost this pass 30s, not the loop forever.
+	cfg.EdgeIPs = func() []string {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return edgesfile.EdgeIPs(ctx, store, envIPs, time.Now())
+	}
+	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, configured edge IPs %v (the live set is folded from every box's edges file each pass) — health stamps every tick; claims reconcile only while this box holds the housekeeper lease", cfg.AppsDomain, envIPs)
 	// One line, and it must name the REAL cause: a typo'd key and an absent
 	// one are different problems with different fixes, and this is the only
 	// place an operator learns that purging is not happening.
@@ -1661,8 +1703,11 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		// tick — after the duties so a host section 3 just minted is
 		// stamped in the same tick it appeared. Never on a fleet box: it
 		// never contends for the lease for the same reason (housekeeperNever),
-		// and its EdgeIPs fall back to its own address, which would judge
-		// every row "elsewhere".
+		// and it publishes no edges file, so it has no standing to judge the
+		// deployment's DNS. (The old reason — that its EdgeIPs fall back to
+		// its own address — no longer holds now that the set is folded from
+		// every box's file; the exclusion stands on the publication rule
+		// instead, which is the durable one.)
 		runHousekeeperDuties(housekeeperGate, duty)
 		if !fleetBox {
 			if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
@@ -1739,7 +1784,8 @@ func instancesLoop(reg *registry.Registry) {
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {
