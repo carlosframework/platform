@@ -13,7 +13,7 @@ import (
 func TestGCPassCollectsUnreferencedAndSparesLive(t *testing.T) {
 	opt := t.TempDir()
 	week := 7 * 24 * time.Hour
-	for _, v := range []string{"vlive", "vdead"} {
+	for _, v := range []string{"vlive", "vpinned", "vdead"} {
 		if err := release.StageArtifact(opt, "bab", v, "console", []byte("bin")); err != nil {
 			t.Fatalf("StageArtifact %s: %v", v, err)
 		}
@@ -32,7 +32,11 @@ func TestGCPassCollectsUnreferencedAndSparesLive(t *testing.T) {
 		t.Fatalf("registry.Open: %v", err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	if err := reg.Upsert(registry.Route{Account: "bab", Host: "console.example.com", App: "console", Version: "vlive"}); err != nil {
+	// vpinned has NO symlink: only the reg.List -> GCEligible pin wiring
+	// protects it, so this route is what asserts gcPass actually hands the
+	// registry's routes to the selector. (vlive is symlink-protected either
+	// way; a decorative pin on it would let a nil-routes regression pass.)
+	if err := reg.Upsert(registry.Route{Account: "bab", Host: "console.example.com", App: "console", Version: "vlive", PrevVersion: "vpinned"}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
 
@@ -40,6 +44,9 @@ func TestGCPassCollectsUnreferencedAndSparesLive(t *testing.T) {
 
 	if _, err := os.Stat(release.VersionPath(opt, "bab", "vlive", "console")); err != nil {
 		t.Errorf("live version collected: %v", err)
+	}
+	if _, err := os.Stat(release.VersionPath(opt, "bab", "vpinned", "console")); err != nil {
+		t.Errorf("registry-pinned version with no symlink collected — the reg.List pin wiring is broken: %v", err)
 	}
 	if _, err := os.Stat(release.VersionPath(opt, "bab", "vdead", "console")); !os.IsNotExist(err) {
 		t.Errorf("unreferenced version survived the pass: %v", err)
@@ -76,5 +83,27 @@ func TestGCPassFailsClosedWhenLiveIsUnreadable(t *testing.T) {
 	// The fixture must still exist — fail-closed means we delete nothing on error.
 	if _, err := os.Stat(p); err != nil {
 		t.Errorf("fixture was collected when live dir was unreadable: %v", err)
+	}
+}
+
+// TestGCThisPassSweepsOnlyOnTheFullPass pins the activation matrix spec §9
+// requires: the full pass sweeps, the three restricted modes do not. This is
+// the entire arming decision of a destructive feature — the sweep itself is
+// tested above; this holds WHO gets to run it.
+func TestGCThisPassSweepsOnlyOnTheFullPass(t *testing.T) {
+	cases := []struct {
+		name                               string
+		configOnly, stageOnly, restartOnly bool
+		want                               bool
+	}{
+		{"full pass", false, false, false, true},
+		{"-config-only", true, false, false, false},
+		{"-stage-only", false, true, false, false},
+		{"-restart-only", false, false, true, false},
+	}
+	for _, c := range cases {
+		if got := gcThisPass(c.configOnly, c.stageOnly, c.restartOnly); got != c.want {
+			t.Errorf("%s: gcThisPass = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

@@ -2493,7 +2493,7 @@ func RunAdopt(args []string) {
 	// -stage-only excluded: the agent-requested pass sits on cold-wake's
 	// critical path (spec §5), and a store walk of 900 entries on the wake path
 	// contradicts the exclusion.
-	if !*stageOnly {
+	if gcThisPass(*configOnly, *stageOnly, *restartOnly) {
 		gcPass(reg, release.OptDir(), release.DefaultGCGrace)
 	}
 

@@ -21,6 +21,20 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// gcThisPass is the activation matrix of a destructive feature, extracted so
+// a test can hold it still (spec §9): ONLY the full adopt pass sweeps — the
+// hourly carlos-adopt.timer and the serial-driven carlos-adopt.path. The
+// three restricted modes each exist because a narrow trigger must not run
+// unrelated convergence work, and a disk sweep is the most unrelated work
+// there is: -stage-only sits on a cold wake's critical path, -config-only is
+// a per-write config trigger, -restart-only is a process-cycle request.
+// (RunAdopt returns early for -config-only and -restart-only before its GC
+// line, but this helper answers for the whole matrix so the guard is a
+// tested decision rather than an artifact of control flow.)
+func gcThisPass(configOnly, stageOnly, restartOnly bool) bool {
+	return !configOnly && !stageOnly && !restartOnly
+}
+
 func gcPass(reg *registry.Registry, optDir string, grace time.Duration) {
 	routes, err := reg.List()
 	if err != nil {

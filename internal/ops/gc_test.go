@@ -105,12 +105,22 @@ func TestGCReportFailsOnCollectionError(t *testing.T) {
 }
 
 func TestResolveRegistryPathRefusesAbsent(t *testing.T) {
-	_, err := resolveRegistryPath("", "")
+	// The data dir is ALWAYS a temp dir here, never "": an empty data dir
+	// resolves through $CARLOS_DATA_DIR or /data, and on any CARLOS box —
+	// or a dev machine with the env set — /data/registry.db EXISTS, so the
+	// refusal under test never fires. This repo has paid for tests that
+	// reach the operator's real environment (CLAUDE.md: a logged-in laptop
+	// minted 40+ production accounts running the suite once).
+	dir := t.TempDir()
+	_, err := resolveRegistryPath("", dir)
 	if err == nil {
-		t.Errorf("resolveRegistryPath should refuse missing registry")
+		t.Fatalf("resolveRegistryPath should refuse missing registry")
 	}
 	if !strings.Contains(err.Error(), "no registry") {
 		t.Errorf("error should name the missing registry; got: %v", err)
+	}
+	if !strings.Contains(err.Error(), dir+"/registry.db") {
+		t.Errorf("error should name the path it refused (%s/registry.db); got: %v", dir, err)
 	}
 }
 

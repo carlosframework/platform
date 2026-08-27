@@ -520,3 +520,46 @@ func TestCollectFailsClosedWhenLivenessReadBreaksMidSweep(t *testing.T) {
 		t.Errorf("got %d error(s), want 1: %v", len(errs), errs)
 	}
 }
+
+// TestGCEligibleLeavesOffDepthStraysAlone: the store writes exactly
+// <ver>/<app> (2 segments under versions/) or <ver>/<acct>/<app> (3). A
+// stray at any other depth is not a shape this store writes, so it is not
+// ours to delete — the filter's failure direction WIDENS a destructive
+// sweep, which is why each side of the boundary gets a row here.
+func TestGCEligibleLeavesOffDepthStraysAlone(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	inRange := stage(t, opt, "bab", "vdead", "console", week)
+
+	root := filepath.Join(opt, "versions")
+	old := time.Now().Add(-week)
+	strays := []string{
+		filepath.Join(root, "junk"),             // 1 segment
+		filepath.Join(root, "v", "a", "b", "c"), // 4 segments
+	}
+	for _, p := range strays {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(p, []byte("stray"), 0o644); err != nil {
+			t.Fatalf("WriteFile %s: %v", p, err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatalf("Chtimes %s: %v", p, err)
+		}
+	}
+
+	got, err := GCEligible(opt, nil, time.Now(), DefaultGCGrace)
+	if err != nil {
+		t.Fatalf("GCEligible: %v", err)
+	}
+	have := paths(got)
+	for _, p := range strays {
+		if have[p] {
+			t.Errorf("off-depth stray selected for collection: %s", p)
+		}
+	}
+	if !have[inRange] {
+		t.Errorf("in-shape old binary %s was NOT selected; got %v", inRange, got)
+	}
+}
