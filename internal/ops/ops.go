@@ -39,6 +39,8 @@ func Run(args []string) {
 		runRestoreVerify(args)
 	case "hibernate-verify":
 		runHibernateVerify(args)
+	case "gc":
+		runGC(args)
 	case "", "-h", "--help", "help":
 		usage()
 		if verb == "" {
@@ -65,6 +67,9 @@ func usage() {
                              replication the activator owns under its lease.
                              Publishes a per-host verdict to the deployment
                              bucket so the result is readable off-box.
+  carlos ops gc              collect staged binaries under <opt>/versions that
+                             no live symlink, route pin or grace window
+                             protects; -dry-run lists them and deletes nothing
 
 No verb for your task? Extend ops in a small PR — never a hand-run sequence
 reconstructed from docs.

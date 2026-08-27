@@ -1,0 +1,77 @@
+package ops
+
+import (
+	"bytes"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+func stageOld(t *testing.T, opt, ver string) string {
+	t.Helper()
+	if err := release.StageArtifact(opt, "bab", ver, "console", []byte("binary")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	p := release.VersionPath(opt, "bab", ver, "console")
+	old := time.Now().Add(-7 * 24 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	return p
+}
+
+func TestGCReportDryRunListsButDeletesNothing(t *testing.T) {
+	opt := t.TempDir()
+	dead := stageOld(t, opt, "vdead")
+
+	var out bytes.Buffer
+	if err := gcReport(&out, opt, nil, time.Now(), release.DefaultGCGrace, true); err != nil {
+		t.Fatalf("gcReport: %v", err)
+	}
+	if !strings.Contains(out.String(), dead) {
+		t.Errorf("dry-run did not name %s; got:\n%s", dead, out.String())
+	}
+	if !strings.Contains(out.String(), "would collect") {
+		t.Errorf("dry-run output does not say it is a preview; got:\n%s", out.String())
+	}
+	if _, err := os.Stat(dead); err != nil {
+		t.Errorf("dry-run DELETED %s: %v", dead, err)
+	}
+}
+
+func TestGCReportCollectsWhenNotDryRun(t *testing.T) {
+	opt := t.TempDir()
+	dead := stageOld(t, opt, "vdead")
+
+	var out bytes.Buffer
+	if err := gcReport(&out, opt, nil, time.Now(), release.DefaultGCGrace, false); err != nil {
+		t.Fatalf("gcReport: %v", err)
+	}
+	if _, err := os.Stat(dead); !os.IsNotExist(err) {
+		t.Errorf("file survived a non-dry-run sweep: %v", err)
+	}
+	if !strings.Contains(out.String(), "collected") {
+		t.Errorf("output does not report the collection; got:\n%s", out.String())
+	}
+}
+
+func TestGCReportHonoursRoutePins(t *testing.T) {
+	opt := t.TempDir()
+	pinned := stageOld(t, opt, "vpinned")
+	routes := []registry.Route{{Host: "console.example.com", App: "console", Version: "vpinned"}}
+
+	var out bytes.Buffer
+	if err := gcReport(&out, opt, routes, time.Now(), release.DefaultGCGrace, false); err != nil {
+		t.Fatalf("gcReport: %v", err)
+	}
+	if _, err := os.Stat(pinned); err != nil {
+		t.Errorf("pinned version collected: %v", err)
+	}
+	if !strings.Contains(out.String(), "nothing to collect") {
+		t.Errorf("output should say there was nothing to do; got:\n%s", out.String())
+	}
+}
