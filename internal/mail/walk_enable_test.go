@@ -39,7 +39,7 @@ func enableFixture(t *testing.T) (context.Context, release.Store, *MemProvisione
 	}
 	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	if _, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
 	return ctx, s, p, pub, now
@@ -185,7 +185,7 @@ func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
 	}
 	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	if _, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
 	if _, err := Enable(ctx, s, p, pub, noSNS, "bag", "seapointish", now); err != nil {
@@ -453,7 +453,7 @@ func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
 		t.Fatalf("EnsureDomain second: %v", err)
 	}
 	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	if _, err := VerifyDomain(ctx, s, p, "bag", second, "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", second, "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain second: %v", err)
 	}
 
@@ -487,7 +487,7 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 		t.Fatalf("EnsureDomain second: %v", err)
 	}
 	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	if _, err := VerifyDomain(ctx, s, p, "bag", second, "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", second, "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain second: %v", err)
 	}
 
@@ -502,7 +502,7 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 
 	// second regresses: SES now reports it FAILED.
 	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "FAILED", MailFrom: "FAILED", Sending: "PENDING"})
-	if _, err := VerifyDomain(ctx, s, p, "bag", second, "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", second, "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain regression: %v", err)
 	}
 
