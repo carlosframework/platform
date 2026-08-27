@@ -92,55 +92,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1. account materialization ------------------------------------------
-	// The console originates account truth as accounts/<sqid>/account.json in
-	// the bucket; this is the only place it becomes registry state, and the id
-	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
-	// whole durability property: a rebuilt registry, or a second box, ends up
-	// with byte-identical account identity, so platform domains never re-home.
-	// A deployment with no console has no manifests: everything stays under
-	// the built-in ops account.
-	known := map[string]bool{OpsSqid: true} // sqid -> materialized
-	for _, key := range acctKeys {
-		sqid, ok := AccountManifestSqid(key)
-		if !ok {
-			continue
-		}
-		body, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("domains: skipping %s: read failed: %v", key, err)
-			continue
-		}
-		var m AccountManifest
-		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
-			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
-			continue
-		}
-		// Three things must agree: the key path, the body's sqid, and the
-		// frozen encoding of the body's id. A manifest that disagrees with
-		// itself is a lie about identity — materializing it would put an
-		// account at a domain that stops resolving the moment anything
-		// recomputes the sqid — so it is skipped, loudly, never guessed at.
-		if m.Sqid != sqid || Sqid(m.ID) != sqid {
-			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
-			continue
-		}
-		// A tombstoned manifest is materialized nowhere and, if this registry
-		// still carries the account from before it was retired, un-materialized
-		// here. Leaving the row would keep the account listed by `carlos
-		// accounts list` on every box forever — a deletion that only ever took
-		// effect in the console that performed it.
-		if m.Deleted() {
-			if err := reg.DeleteAccount(m.Sqid); err != nil {
-				log.Printf("domains: retire account %s: %v", sqid, err)
-			}
-			continue
-		}
-		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
-			log.Printf("domains: materialize account %s: %v", sqid, err)
-			continue
-		}
-		known[sqid] = true
-	}
+	known := materializeAccounts(ctx, s, acctKeys, reg)
 
 	// --- 1c. trashed apps ----------------------------------------------------
 	// A valid trash marker (apps/<sqid>/<app>/deleted.json) is the owner's
@@ -570,6 +522,82 @@ func AccountManifestSqid(key string) (string, bool) {
 		return "", false
 	}
 	return sqid, true
+}
+
+// materializeAccounts turns the deployment's account manifests into this
+// box's registry account rows, and returns the set of sqids that exist.
+//
+// The return value is the point: known is what makes an apps/<sqid>/<app>/…
+// key path unambiguous (appKeyOwner), so it drives the trash-marker scan,
+// the app->account linkage and the canary-pointer scan — every part of the
+// pass that reads a bucket key. It is a function rather than an inline loop
+// so that invariant is reachable by a test; there is one vantage, and reg is
+// never nil.
+func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string, reg *registry.Registry) map[string]bool {
+	// The console originates account truth as accounts/<sqid>/account.json in
+	// the bucket; this is the only place it becomes registry state, and the id
+	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
+	// whole durability property: a rebuilt registry, or a second box, ends up
+	// with byte-identical account identity, so platform domains never re-home.
+	// A deployment with no console has no manifests: everything stays under
+	// the built-in ops account.
+	known := map[string]bool{OpsSqid: true} // sqid -> materialized
+	for _, key := range acctKeys {
+		sqid, ok := AccountManifestSqid(key)
+		if !ok {
+			continue
+		}
+		body, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("domains: skipping %s: read failed: %v", key, err)
+			continue
+		}
+		var m AccountManifest
+		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
+			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
+			continue
+		}
+		// Three things must agree: the key path, the body's sqid, and the
+		// frozen encoding of the body's id. A manifest that disagrees with
+		// itself is a lie about identity — materializing it would put an
+		// account at a domain that stops resolving the moment anything
+		// recomputes the sqid — so it is skipped, loudly, never guessed at.
+		if m.Sqid != sqid || Sqid(m.ID) != sqid {
+			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
+			continue
+		}
+		// A tombstoned manifest is materialized nowhere and, if this registry
+		// still carries the account from before it was retired, un-materialized
+		// here. Leaving the row would keep the account listed by `carlos
+		// accounts list` on every box forever — a deletion that only ever took
+		// effect in the console that performed it.
+		if m.Deleted() {
+			if err := reg.DeleteAccount(m.Sqid); err != nil {
+				log.Printf("domains: retire account %s: %v", sqid, err)
+			}
+			continue
+		}
+		// KNOWN FIRST, then the write. The manifest is the authority on
+		// which accounts EXIST; the registry row is only this box's local
+		// copy of that fact, and the two answer different questions. known
+		// answers the first — it is what tells a qualified bucket key
+		// (apps/<sqid>/<app>/…) from a legacy one, and nothing else.
+		//
+		// So a failed row-write must not un-know the account. If it did,
+		// every one of that account's keys would read as legacy for the rest
+		// of the pass (appKeyOwner returns !ok), and this box would silently
+		// skip the account's trash markers, route linkage and canary
+		// pointers — a transient SQLite error turning into "this tenant's
+		// apps stop reconciling" until some later pass happens to write the
+		// row. Staying known costs only a stale `carlos accounts list` row on
+		// this one box, which the next pass fixes.
+		known[sqid] = true
+		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
+			log.Printf("domains: materialize account %s: %v", sqid, err)
+			continue
+		}
+	}
+	return known
 }
 
 // appKeyOwner reads the app→account linkage straight out of a bucket key:
