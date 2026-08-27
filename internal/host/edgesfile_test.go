@@ -248,10 +248,10 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", &last); err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := s.Get(context.Background(), "control/edges/annie-welding.json")
+	got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
@@ -300,15 +300,15 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 
 	t.Run("unset region is omitted entirely", func(t *testing.T) {
 		var last []byte
-		if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", "", &last); err != nil {
+		if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", &last); err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := s.Get(context.Background(), "control/edges/annie-welding.json")
+		got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
 		if err != nil {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
@@ -319,15 +319,15 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		s2, reg2 := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 		seedRoute(t, reg2, "app.example.com")
 		var last []byte
-		if err := edgesFilePass(context.Background(), s2, reg2, "annie-welding", "99.81.104.219", "eu-west-1", &last); err != nil {
+		if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "eu-west-1", &last); err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := s2.Get(context.Background(), "control/edges/annie-welding.json")
+		got, _, err := s2.Get(context.Background(), "control/edges/quiet-harbour.json")
 		if err != nil {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)

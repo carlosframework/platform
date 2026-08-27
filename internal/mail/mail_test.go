@@ -11,20 +11,20 @@ import (
 )
 
 func TestKeyIsUnderTheAppPrefix(t *testing.T) {
-	if got, want := Key("bag", "seapointish"), "apps/bag/seapointish/email.json"; got != want {
+	if got, want := Key("bag", "harbourmail"), "apps/bag/harbourmail/email.json"; got != want {
 		t.Fatalf("Key = %q, want %q", got, want)
 	}
 }
 
-func TestEnvNamesMatchSeapointishsContract(t *testing.T) {
-	// The v1 criterion is zero seapointish code changes, and seapointish
+func TestEnvNamesMatchHarbourmailsContract(t *testing.T) {
+	// The v1 criterion is zero harbourmail code changes, and harbourmail
 	// reads exactly these five names (internal/app/signinflow.go). If this
 	// test changes, the criterion is no longer met.
-	host, port, user, pass, from := EnvNames("SEAPOINTISH_SMTP")
+	host, port, user, pass, from := EnvNames("HARBOURMAIL_SMTP")
 	for _, c := range []struct{ got, want string }{
-		{host, "SEAPOINTISH_SMTP_HOST"}, {port, "SEAPOINTISH_SMTP_PORT"},
-		{user, "SEAPOINTISH_SMTP_USER"}, {pass, "SEAPOINTISH_SMTP_PASS"},
-		{from, "SEAPOINTISH_SMTP_FROM"},
+		{host, "HARBOURMAIL_SMTP_HOST"}, {port, "HARBOURMAIL_SMTP_PORT"},
+		{user, "HARBOURMAIL_SMTP_USER"}, {pass, "HARBOURMAIL_SMTP_PASS"},
+		{from, "HARBOURMAIL_SMTP_FROM"},
 	} {
 		if c.got != c.want {
 			t.Fatalf("EnvNames gave %q, want %q", c.got, c.want)
@@ -32,8 +32,8 @@ func TestEnvNamesMatchSeapointishsContract(t *testing.T) {
 	}
 }
 
-func TestValidEnvPrefixAcceptsSeapointishAndRefusesJunk(t *testing.T) {
-	for _, ok := range []string{"CARLOS_SMTP", "SEAPOINTISH_SMTP", "A"} {
+func TestValidEnvPrefixAcceptsHarbourmailAndRefusesJunk(t *testing.T) {
+	for _, ok := range []string{"CARLOS_SMTP", "HARBOURMAIL_SMTP", "A"} {
 		if !ValidEnvPrefix(ok) {
 			t.Fatalf("ValidEnvPrefix(%q) = false, want true", ok)
 		}
@@ -47,7 +47,7 @@ func TestValidEnvPrefixAcceptsSeapointishAndRefusesJunk(t *testing.T) {
 
 func TestGetAbsentIsNotAnError(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	rec, etag, err := Get(context.Background(), s, "bag", "seapointish")
+	rec, etag, err := Get(context.Background(), s, "bag", "harbourmail")
 	if err != nil || rec != nil || etag != "" {
 		t.Fatalf("Get on absent = (%v, %q, %v), want (nil, \"\", nil)", rec, etag, err)
 	}
@@ -57,24 +57,24 @@ func TestPutThenGetRoundTrips(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	in := &Record{Declared: &Declared{
-		EnvPrefix: "SEAPOINTISH_SMTP",
-		From:      "noreply@seapointish.bag.oncarlos.com",
-		At:        now, By: "paul@rslw.com",
+		EnvPrefix: "HARBOURMAIL_SMTP",
+		From:      "noreply@harbourmail.bag.oncarlos.com",
+		At:        now, By: "owner@example.test",
 	}}
-	if _, err := Put(ctx, s, "bag", "seapointish", in, ""); err != nil {
+	if _, err := Put(ctx, s, "bag", "harbourmail", in, ""); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	out, etag, err := Get(ctx, s, "bag", "seapointish")
+	out, etag, err := Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	if etag == "" {
 		t.Fatal("Get returned an empty etag for a present record")
 	}
-	if out.Schema != Schema || out.App != "seapointish" {
+	if out.Schema != Schema || out.App != "harbourmail" {
 		t.Fatalf("Put did not stamp schema/app: %+v", out)
 	}
-	if out.Declared.EnvPrefix != "SEAPOINTISH_SMTP" {
+	if out.Declared.EnvPrefix != "HARBOURMAIL_SMTP" {
 		t.Fatalf("declared did not round-trip: %+v", out.Declared)
 	}
 }
@@ -84,7 +84,7 @@ func TestPutThenGetRoundTrips(t *testing.T) {
 // json tag would pass a struct-level check and still leak (spec §4).
 func TestRecordBytesCarryNoSecret(t *testing.T) {
 	rec := &Record{Provisioned: &Provisioned{
-		IAMUser: "carlos-mail-bag-seapointish",
+		IAMUser: "carlos-mail-bag-harbourmail",
 		KeyID:   "AKIAEXAMPLE",
 		Active:  true,
 	}}

@@ -118,7 +118,7 @@ var envPrefixRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
 func ValidEnvPrefix(p string) bool { return envPrefixRe.MatchString(p) }
 
 // EnvNames renders the delivered variable names for a prefix. The five
-// names are exactly what seapointish already reads, which is what makes the
+// names are exactly what harbourmail already reads, which is what makes the
 // v1 criterion a zero-diff proof (spec §1).
 func EnvNames(prefix string) (host, port, user, pass, from string) {
 	return prefix + "_HOST", prefix + "_PORT", prefix + "_USER",

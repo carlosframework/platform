@@ -29,57 +29,57 @@ func enableFixture(t *testing.T) (context.Context, release.Store, *MemProvisione
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
 
-	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
-		"noreply@seapointish.bag.oncarlos.com", "paul@rslw.com", now); err != nil {
+	if _, err := Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP",
+		"noreply@harbourmail.bag.oncarlos.com", "owner@example.test", now); err != nil {
 		t.Fatalf("Declare: %v", err)
 	}
 	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	if _, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
 	return ctx, s, p, pub, now
 }
 
-// The v1 criterion in one test: the five variables seapointish already
+// The v1 criterion in one test: the five variables harbourmail already
 // reads arrive, with the right values, and the app changes nothing.
-func TestEnableDeliversSeapointishsEnv(t *testing.T) {
+func TestEnableDeliversHarbourmailsEnv(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	if rec.Provisioned == nil || rec.Provisioned.KeyID == "" {
 		t.Fatalf("nothing provisioned: %+v", rec)
 	}
-	man, err := appconfig.Get(ctx, s, "bag", "seapointish")
+	man, err := appconfig.Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("appconfig.Get: %v", err)
 	}
-	if got := man.Vars["SEAPOINTISH_SMTP_HOST"].Value; got != "email-smtp.eu-west-1.amazonaws.com" {
+	if got := man.Vars["HARBOURMAIL_SMTP_HOST"].Value; got != "email-smtp.eu-west-1.amazonaws.com" {
 		t.Fatalf("HOST = %q", got)
 	}
-	if got := man.Vars["SEAPOINTISH_SMTP_PORT"].Value; got != "587" {
+	if got := man.Vars["HARBOURMAIL_SMTP_PORT"].Value; got != "587" {
 		t.Fatalf("PORT = %q", got)
 	}
-	if got := man.Vars["SEAPOINTISH_SMTP_FROM"].Value; got != "noreply@seapointish.bag.oncarlos.com" {
+	if got := man.Vars["HARBOURMAIL_SMTP_FROM"].Value; got != "noreply@harbourmail.bag.oncarlos.com" {
 		t.Fatalf("FROM = %q", got)
 	}
 	// The username is the access key id and is NOT a secret — it is
 	// delivered as a plain env var, unsealed, precisely so it can be
 	// compared against rec.Provisioned.KeyID as a staleness check. The
 	// password IS the secret and must arrive sealed.
-	if got := man.Vars["SEAPOINTISH_SMTP_USER"]; got.Kind != "env" || got.Value != rec.Provisioned.KeyID {
+	if got := man.Vars["HARBOURMAIL_SMTP_USER"]; got.Kind != "env" || got.Value != rec.Provisioned.KeyID {
 		t.Fatalf("USER = %+v, want Kind=env Value=%q", got, rec.Provisioned.KeyID)
 	}
-	if man.Vars["SEAPOINTISH_SMTP_PASS"].Kind != "secret" {
+	if man.Vars["HARBOURMAIL_SMTP_PASS"].Kind != "secret" {
 		t.Fatal("PASS was not delivered as a sealed secret")
 	}
-	if man.Vars["SEAPOINTISH_SMTP_PASS"].Envelope == "" {
+	if man.Vars["HARBOURMAIL_SMTP_PASS"].Envelope == "" {
 		t.Fatal("PASS has no envelope")
 	}
 }
@@ -109,21 +109,21 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
 
-	rec, err := Enable(ctx, s, p, ownPub, testDeployment(), "bag", "seapointish", now)
+	rec, err := Enable(ctx, s, p, ownPub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	raw := p.Users[UserName("bag", "seapointish")].Keys[rec.Provisioned.KeyID].Secret
+	raw := p.Users[UserName("bag", "harbourmail")].Keys[rec.Provisioned.KeyID].Secret
 	want := SMTPPassword(raw, "eu-west-1")
 	if want == raw {
 		t.Fatal("test is not meaningful — derivation returned the input")
 	}
 
-	man, err := appconfig.Get(ctx, s, "bag", "seapointish")
+	man, err := appconfig.Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("appconfig.Get: %v", err)
 	}
-	env := man.Vars["SEAPOINTISH_SMTP_PASS"].Envelope
+	env := man.Vars["HARBOURMAIL_SMTP_PASS"].Envelope
 	if env == "" {
 		t.Fatal("PASS has no envelope")
 	}
@@ -154,10 +154,10 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 // cannot pass vacuously the day EnsureDomain stops binding a set.
 func TestEnableGrantsTheConfigSetToTheDeliveredUser(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	dom, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestEnableGrantsTheConfigSetToTheDeliveredUser(t *testing.T) {
 	if len(want) == 0 {
 		t.Fatal("the fixture bound no configuration set, so this test proves nothing — testDeployment() must carry an SNS topic")
 	}
-	policy := p.Users[UserName("bag", "seapointish")].Policy
+	policy := p.Users[UserName("bag", "harbourmail")].Policy
 	for _, arn := range want {
 		if !strings.Contains(policy, arn) {
 			t.Errorf("delivered user's policy does not grant %s\npolicy = %s\n"+
@@ -179,13 +179,13 @@ func TestEnableGrantsTheConfigSetToTheDeliveredUser(t *testing.T) {
 // regress independently of the delivered one.
 func TestCreateStandaloneGrantsTheConfigSetToo(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish", "smoke", "paul@rslw.com", now); err != nil {
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail", "smoke", "owner@example.test", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
-	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	dom, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestCreateStandaloneGrantsTheConfigSetToo(t *testing.T) {
 	if len(want) == 0 {
 		t.Fatal("the fixture bound no configuration set, so this test proves nothing")
 	}
-	policy := p.Users[StandaloneUserName("bag", "seapointish", "smoke")].Policy
+	policy := p.Users[StandaloneUserName("bag", "harbourmail", "smoke")].Policy
 	for _, arn := range want {
 		if !strings.Contains(policy, arn) {
 			t.Errorf("standalone user's policy does not grant %s\npolicy = %s", arn, policy)
@@ -203,11 +203,11 @@ func TestCreateStandaloneGrantsTheConfigSetToo(t *testing.T) {
 
 func TestEnableIsIdempotent(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("second Enable: %v", err)
 	}
@@ -225,10 +225,10 @@ func TestEnableRefusesWithoutAVerifiedDomain(t *testing.T) {
 	_, pubB64, _ := appconfig.GenerateKey()
 	pub, _ := appconfig.ParsePublicKey(pubB64, "test")
 
-	Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "n@x.com", "paul@rslw.com", now)
+	Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", "n@x.com", "owner@example.test", now)
 	EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now) // left pending
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err == nil {
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now) // left pending
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err == nil {
 		t.Fatal("Enable succeeded with only a pending domain")
 	}
 }
@@ -239,7 +239,7 @@ func TestEnableRefusesAnUndeclaredApp(t *testing.T) {
 	now := time.Now().UTC()
 	_, pubB64, _ := appconfig.GenerateKey()
 	pub, _ := appconfig.ParsePublicKey(pubB64, "test")
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != ErrNotDeclared {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != ErrNotDeclared {
 		t.Fatalf("Enable on an undeclared app = %v, want ErrNotDeclared", err)
 	}
 }
@@ -253,12 +253,12 @@ func TestEnableRefusesAnUndeclaredApp(t *testing.T) {
 // one outside every verified domain.
 func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
-		"noreply@somewhere-else.com", "paul@rslw.com", now); err != nil {
+	if _, err := Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP",
+		"noreply@somewhere-else.com", "owner@example.test", now); err != nil {
 		t.Fatalf("Declare itself may accept any From: %v", err)
 	}
 	// but Enable, which knows the granted domains, must refuse it
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err == nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err == nil {
 		t.Fatal("Enable accepted a From address outside every granted domain")
 	}
 }
@@ -271,29 +271,29 @@ func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
 // silently the next time delivery needed repair.
 func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
 
 	// Simulate a pause directly on the record — the way the pause verb
 	// (Task 13) will, once it exists.
-	got, etag, err := Get(ctx, s, "bag", "seapointish")
+	got, etag, err := Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	got.Provisioned.Active = false
 	got.Provisioned.PauseKind = PauseKindCap
-	if _, err := Put(ctx, s, "bag", "seapointish", got, etag); err != nil {
+	if _, err := Put(ctx, s, "bag", "harbourmail", got, etag); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
 	// Remove a delivered var so the idempotence short-circuit cannot fire —
 	// this forces Enable to actually re-walk rather than return early.
-	if _, err := appconfig.Unset(ctx, s, "bag", "seapointish", []string{"SEAPOINTISH_SMTP_HOST"}); err != nil {
+	if _, err := appconfig.Unset(ctx, s, "bag", "harbourmail", []string{"HARBOURMAIL_SMTP_HOST"}); err != nil {
 		t.Fatalf("Unset: %v", err)
 	}
 
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-walk Enable: %v", err)
 	}
@@ -314,30 +314,30 @@ func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 // disagreement that would otherwise be permanent.
 func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
 	deliveredKeyID := first.Provisioned.KeyID
 
-	got, etag, err := Get(ctx, s, "bag", "seapointish")
+	got, etag, err := Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	got.Provisioned.KeyID = "AKIASTALE00000000"
-	if _, err := Put(ctx, s, "bag", "seapointish", got, etag); err != nil {
+	if _, err := Put(ctx, s, "bag", "harbourmail", got, etag); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
-	missing, err := EnvDelivered(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "AKIASTALE00000000", "")
+	missing, err := EnvDelivered(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", "AKIASTALE00000000", "")
 	if err != nil {
 		t.Fatalf("EnvDelivered: %v", err)
 	}
-	if !containsString(missing, "SEAPOINTISH_SMTP_USER") {
-		t.Fatalf("missing = %v, want SEAPOINTISH_SMTP_USER reported", missing)
+	if !containsString(missing, "HARBOURMAIL_SMTP_USER") {
+		t.Fatalf("missing = %v, want HARBOURMAIL_SMTP_USER reported", missing)
 	}
 
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("second Enable: %v", err)
 	}
@@ -357,7 +357,7 @@ func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 // the policy without rotating a credential."
 func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
@@ -365,7 +365,7 @@ func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
 
 	second := "second.bag.oncarlos.com"
 	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
-		"bag", "seapointish", second, now); err != nil {
+		"bag", "harbourmail", second, now); err != nil {
 		t.Fatalf("EnsureDomain second: %v", err)
 	}
 	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
@@ -373,16 +373,16 @@ func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
 		t.Fatalf("VerifyDomain second: %v", err)
 	}
 
-	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}
 	if rewalked.Provisioned.KeyID != firstKeyID {
 		t.Fatal("re-enable minted a fresh key — the short-circuit must still govern the expensive half")
 	}
-	policy := p.Users[UserName("bag", "seapointish")].Policy
+	policy := p.Users[UserName("bag", "harbourmail")].Policy
 	for _, want := range []string{
-		"seapointish.bag.oncarlos.com", second, "*@seapointish.bag.oncarlos.com", "*@" + second,
+		"harbourmail.bag.oncarlos.com", second, "*@harbourmail.bag.oncarlos.com", "*@" + second,
 	} {
 		if !strings.Contains(policy, want) {
 			t.Fatalf("policy after re-enable missing %q:\n%s", want, policy)
@@ -399,7 +399,7 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
 	second := "second.bag.oncarlos.com"
 	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
-		"bag", "seapointish", second, now); err != nil {
+		"bag", "harbourmail", second, now); err != nil {
 		t.Fatalf("EnsureDomain second: %v", err)
 	}
 	p.SetIdentityStatus("eu-west-1", second, Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
@@ -407,11 +407,11 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 		t.Fatalf("VerifyDomain second: %v", err)
 	}
 
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
-	policy := p.Users[UserName("bag", "seapointish")].Policy
+	policy := p.Users[UserName("bag", "harbourmail")].Policy
 	if !strings.Contains(policy, second) {
 		t.Fatalf("policy before the regression missing %q:\n%s", second, policy)
 	}
@@ -422,18 +422,18 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 		t.Fatalf("VerifyDomain regression: %v", err)
 	}
 
-	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-enable after regression: %v", err)
 	}
 	if rewalked.Provisioned.KeyID != first.Provisioned.KeyID {
 		t.Fatal("re-enable minted a fresh key — the short-circuit must still govern the expensive half")
 	}
-	policy = p.Users[UserName("bag", "seapointish")].Policy
+	policy = p.Users[UserName("bag", "harbourmail")].Policy
 	if strings.Contains(policy, second) {
 		t.Fatalf("policy after the regression still names the departed domain %q:\n%s", second, policy)
 	}
-	if !strings.Contains(policy, "seapointish.bag.oncarlos.com") {
+	if !strings.Contains(policy, "harbourmail.bag.oncarlos.com") {
 		t.Fatalf("policy after the regression lost the SURVIVING domain too:\n%s", policy)
 	}
 }
@@ -446,37 +446,37 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 // forever because nothing ever compared _FROM's VALUE.
 func TestEnableRedeliversAChangedFromAddress(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
 
-	newFrom := "admin@seapointish.bag.oncarlos.com"
-	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", newFrom, "paul@rslw.com", now); err != nil {
+	newFrom := "admin@harbourmail.bag.oncarlos.com"
+	if _, err := Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", newFrom, "owner@example.test", now); err != nil {
 		t.Fatalf("re-declare: %v", err)
 	}
 
-	missing, err := EnvDelivered(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", first.Provisioned.KeyID, newFrom)
+	missing, err := EnvDelivered(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", first.Provisioned.KeyID, newFrom)
 	if err != nil {
 		t.Fatalf("EnvDelivered: %v", err)
 	}
-	if !containsString(missing, "SEAPOINTISH_SMTP_FROM") {
-		t.Fatalf("missing = %v, want SEAPOINTISH_SMTP_FROM reported after a re-declare changed it", missing)
+	if !containsString(missing, "HARBOURMAIL_SMTP_FROM") {
+		t.Fatalf("missing = %v, want HARBOURMAIL_SMTP_FROM reported after a re-declare changed it", missing)
 	}
 
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}
 	if second.Declared.From != newFrom {
 		t.Fatalf("record's Declared.From = %q, want %q", second.Declared.From, newFrom)
 	}
-	man, err := appconfig.Get(ctx, s, "bag", "seapointish")
+	man, err := appconfig.Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("appconfig.Get: %v", err)
 	}
-	fromVar, ok := man.Vars["SEAPOINTISH_SMTP_FROM"]
+	fromVar, ok := man.Vars["HARBOURMAIL_SMTP_FROM"]
 	if !ok || fromVar.Value != newFrom {
-		t.Fatalf("delivered SEAPOINTISH_SMTP_FROM = %+v, want value %q", fromVar, newFrom)
+		t.Fatalf("delivered HARBOURMAIL_SMTP_FROM = %+v, want value %q", fromVar, newFrom)
 	}
 }

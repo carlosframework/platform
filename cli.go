@@ -2525,8 +2525,8 @@ commands:
                                        status-host path is keyed by sqid.
 
 Every sub above except "verify -url" goes through the console API — this
-terminal never touches bucket credentials directly (spec §2.3,
-docs/superpowers/specs/2026-08-03-open-ledgers-design.md). [-console
+terminal never touches bucket credentials directly (open-ledgers design
+spec §2.3). [-console
 <origin>] picks which logged-in console when more than one is configured.
 `
 

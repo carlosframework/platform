@@ -41,17 +41,17 @@ func TestAPISessionEmailDeclareWireShape(t *testing.T) {
 		gotPath, gotMethod = r.URL.Path, r.Method
 		json.NewDecoder(r.Body).Decode(&gotBody)
 		json.NewEncoder(w).Encode(map[string]any{
-			"app": "seapointish", "declared": map[string]any{"env_prefix": "CARLOS_SMTP", "from": "noreply@x.com"},
+			"app": "harbourmail", "declared": map[string]any{"env_prefix": "CARLOS_SMTP", "from": "noreply@x.com"},
 			"standalone": []any{}, "domains": []any{}, "env_names": []string{"CARLOS_SMTP_HOST"},
 		})
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).emailDeclare(context.Background(), apiAcct{Seg: "acct"}, "seapointish", "", "noreply@x.com")
+	res, err := newTestSession(ts.URL).emailDeclare(context.Background(), apiAcct{Seg: "acct"}, "harbourmail", "", "noreply@x.com")
 	if err != nil {
 		t.Fatalf("emailDeclare: %v", err)
 	}
-	if gotMethod != http.MethodPost || gotPath != "/api/cli/apps/acct/seapointish/email" {
+	if gotMethod != http.MethodPost || gotPath != "/api/cli/apps/acct/harbourmail/email" {
 		t.Fatalf("method/path = %s %s", gotMethod, gotPath)
 	}
 	if gotBody.From != "noreply@x.com" {
@@ -300,7 +300,7 @@ func TestPrintPendingRecordsIsPasteable(t *testing.T) {
 func TestStandalonePrintsThePasswordOnce(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailCredentialsCreate(&buf, apiEmailCredsReply{
-		App: "seapointish", Name: "laptop", Host: "email-smtp.eu-west-1.amazonaws.com",
+		App: "harbourmail", Name: "laptop", Host: "email-smtp.eu-west-1.amazonaws.com",
 		Port: "587", Username: "AKIA2", Password: "swordfish-secret", From: "noreply@x.com",
 	})
 	out := buf.String()
@@ -334,7 +334,7 @@ func TestStandalonePasswordNeverReachesTheLogger(t *testing.T) {
 
 	var out bytes.Buffer
 	printEmailCredentialsCreate(&out, apiEmailCredsReply{
-		App: "seapointish", Name: "laptop", Host: "email-smtp.eu-west-1.amazonaws.com",
+		App: "harbourmail", Name: "laptop", Host: "email-smtp.eu-west-1.amazonaws.com",
 		Port: "587", Username: "AKIA2", Password: "swordfish-secret", From: "noreply@x.com",
 	})
 
@@ -366,7 +366,7 @@ func TestPrintEmailCredentialsListNeverShowsAPassword(t *testing.T) {
 
 func TestPrintEmailEnabledListsDeliveredVars(t *testing.T) {
 	var buf bytes.Buffer
-	printEmailEnabled(&buf, apiEmailReply{App: "seapointish", EnvNames: []string{"CARLOS_SMTP_HOST", "CARLOS_SMTP_PASS"}})
+	printEmailEnabled(&buf, apiEmailReply{App: "harbourmail", EnvNames: []string{"CARLOS_SMTP_HOST", "CARLOS_SMTP_PASS"}})
 	out := buf.String()
 	if !strings.Contains(out, "CARLOS_SMTP_HOST") || !strings.Contains(out, "CARLOS_SMTP_PASS") {
 		t.Fatalf("enabled output missing the delivered variable names:\n%s", out)
@@ -379,7 +379,7 @@ func TestPrintEmailEnabledListsDeliveredVars(t *testing.T) {
 func TestPrintEmailStatusPausedNamesEvidenceNotAGuess(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 50, Active: false,
+		App: "harbourmail", DailyCap: 50, Active: false,
 		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
 		Counts:      apiEmailCounts{Sends: 51, Bounces: 2},
 	})
@@ -399,7 +399,7 @@ func TestPrintEmailStatusPausedNamesEvidenceNotAGuess(t *testing.T) {
 func TestPrintEmailStatusCapPausePointsAtDayRollNotResumeVerb(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 50, Active: false,
+		App: "harbourmail", DailyCap: 50, Active: false,
 		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1", PauseKind: "cap"},
 		Counts:      apiEmailCounts{Sends: 51},
 	})
@@ -418,7 +418,7 @@ func TestPrintEmailStatusCapPausePointsAtDayRollNotResumeVerb(t *testing.T) {
 func TestPrintEmailStatusRatePausePointsAtOperator(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 100000, Active: false,
+		App: "harbourmail", DailyCap: 100000, Active: false,
 		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1", PauseKind: "rate"},
 		Counts:      apiEmailCounts{Sends: 1000, Bounces: 60},
 	})
@@ -434,7 +434,7 @@ func TestPrintEmailStatusRatePausePointsAtOperator(t *testing.T) {
 func TestPrintEmailStatusActiveShowsKey(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 1000, Active: true,
+		App: "harbourmail", DailyCap: 1000, Active: true,
 		Provisioned: &apiEmailProvisioned{KeyID: "AKIA9"},
 	})
 	out := buf.String()
@@ -526,7 +526,7 @@ func TestEnableTimeoutExitsNonZeroNamingTheAxis(t *testing.T) {
 		return apiEmailDomain{Regions: map[string]*apiEmailRegionState{"eu-west-1": {Status: "pending"}}}, nil
 	}
 	start := time.Now()
-	err := waitForDomainVerified(context.Background(), verify, "seapointish.aaa.oncarlos.com", 40*time.Millisecond)
+	err := waitForDomainVerified(context.Background(), verify, "harbourmail.aaa.oncarlos.com", 40*time.Millisecond)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -537,7 +537,7 @@ func TestEnableTimeoutExitsNonZeroNamingTheAxis(t *testing.T) {
 			t.Fatalf("timeout error %q does not name axis %q", err.Error(), axis)
 		}
 	}
-	if !strings.Contains(err.Error(), "seapointish.aaa.oncarlos.com") {
+	if !strings.Contains(err.Error(), "harbourmail.aaa.oncarlos.com") {
 		t.Fatalf("timeout error %q does not name the domain", err.Error())
 	}
 	if !strings.Contains(strings.ToLower(err.Error()), "timed out") {
@@ -580,7 +580,7 @@ func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/cli/apps":
 			json.NewEncoder(w).Encode(map[string]any{"accounts": []map[string]any{
-				{"sqid": "aaa", "name": "ops", "role": "owner", "apps": []string{"seapointish"}},
+				{"sqid": "aaa", "name": "ops", "role": "owner", "apps": []string{"harbourmail"}},
 			}})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/email"):
 			if !fc.declared {
@@ -592,7 +592,7 @@ func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]any{
-				"app": "seapointish",
+				"app": "harbourmail",
 				"declared": map[string]any{
 					"env_prefix": fc.declaredVia.EnvPrefix, "from": fc.declaredVia.From,
 				},
@@ -608,7 +608,7 @@ func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
 			}
 			fc.declared = true
 			fc.declaredVia.EnvPrefix, fc.declaredVia.From = body.EnvPrefix, body.From
-			json.NewEncoder(w).Encode(map[string]any{"app": "seapointish", "declared": map[string]any{"env_prefix": body.EnvPrefix, "from": body.From}})
+			json.NewEncoder(w).Encode(map[string]any{"app": "harbourmail", "declared": map[string]any{"env_prefix": body.EnvPrefix, "from": body.From}})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/email/domains"):
 			if fc.domainConflict {
 				w.WriteHeader(http.StatusConflict)
@@ -635,18 +635,18 @@ func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/enable"):
 			fc.enableCalled = true
 			json.NewEncoder(w).Encode(map[string]any{
-				"app": "seapointish", "env_names": []string{"CARLOS_SMTP_HOST", "CARLOS_SMTP_PORT", "CARLOS_SMTP_USER", "CARLOS_SMTP_PASS", "CARLOS_SMTP_FROM"},
+				"app": "harbourmail", "env_names": []string{"CARLOS_SMTP_HOST", "CARLOS_SMTP_PORT", "CARLOS_SMTP_USER", "CARLOS_SMTP_PASS", "CARLOS_SMTP_FROM"},
 				"provisioned": map[string]any{"iam_user": "u", "key_id": "AKIA1", "active": true},
 			})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/email/credentials"):
 			json.NewEncoder(w).Encode(map[string]any{
-				"app": "seapointish", "name": "cli-test", "host": "email-smtp.eu-west-1.amazonaws.com",
+				"app": "harbourmail", "name": "cli-test", "host": "email-smtp.eu-west-1.amazonaws.com",
 				"port": "587", "username": "AKIA9", "password": "temp-secret", "from": "noreply@x.com",
 			})
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/email/credentials/"):
 			fc.credRevoked = true
 			fc.lastRevokedName = strings.TrimPrefix(r.URL.Path, r.URL.Path[:strings.LastIndex(r.URL.Path, "/")+1])
-			json.NewEncoder(w).Encode(map[string]any{"app": "seapointish", "name": fc.lastRevokedName, "revoked": true})
+			json.NewEncoder(w).Encode(map[string]any{"app": "harbourmail", "name": fc.lastRevokedName, "revoked": true})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -663,8 +663,8 @@ func TestRunEmailEnableFlowPlatformDomainNoPendingRecords(t *testing.T) {
 	sess := newTestSession(fc.ts.URL)
 	var buf bytes.Buffer
 
-	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish",
-		"", "noreply@seapointish.aaa.oncarlos.com", "", 5*time.Second)
+	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail",
+		"", "noreply@harbourmail.aaa.oncarlos.com", "", 5*time.Second)
 	if err != nil {
 		t.Fatalf("runEmailEnableFlow: %v", err)
 	}
@@ -689,7 +689,7 @@ func TestRunEmailEnableFlowCustomDomainPrintsRecordsAndPolls(t *testing.T) {
 	sess := newTestSession(fc.ts.URL)
 	var buf bytes.Buffer
 
-	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish",
+	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail",
 		"", "", "x.com", 5*time.Second)
 	if err != nil {
 		t.Fatalf("runEmailEnableFlow: %v", err)
@@ -714,7 +714,7 @@ func TestRunEmailEnableFlowClaimedDomainFailsPermanently(t *testing.T) {
 	sess := newTestSession(fc.ts.URL)
 	var buf bytes.Buffer
 
-	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish",
+	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail",
 		"", "", "x.com", 5*time.Second)
 	if err == nil {
 		t.Fatal("want an error when the domain is already claimed")
@@ -731,7 +731,7 @@ func TestRunEmailEnableFlowNoFromNoDomainRefusesCleanly(t *testing.T) {
 	fc := newFakeEmailConsole(t, 1)
 	sess := newTestSession(fc.ts.URL)
 	var buf bytes.Buffer
-	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "", "", "", time.Second)
+	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "", "", "", time.Second)
 	if err == nil {
 		t.Fatal("want an error when neither -from nor -domain is given and nothing was declared before")
 	}
@@ -745,18 +745,18 @@ func TestRunEmailEnableFlowNoFromNoDomainRefusesCleanly(t *testing.T) {
 // platform suffix configured.
 func TestRunEmailEnableFlowNoFromNoDomainDefaultsToTheAppsPlatformHost(t *testing.T) {
 	fc := newFakeEmailConsole(t, 1) // verified on the first check
-	fc.defaultHost = "seapointish.aaa.oncarlos.com"
+	fc.defaultHost = "harbourmail.aaa.oncarlos.com"
 	sess := newTestSession(fc.ts.URL)
 	var buf bytes.Buffer
 
-	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "", "", "", 5*time.Second)
+	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "", "", "", 5*time.Second)
 	if err != nil {
 		t.Fatalf("runEmailEnableFlow: %v", err)
 	}
 	if !fc.enableCalled {
 		t.Fatal("enable door was never called")
 	}
-	if fc.declaredVia.From != "noreply@seapointish.aaa.oncarlos.com" {
+	if fc.declaredVia.From != "noreply@harbourmail.aaa.oncarlos.com" {
 		t.Fatalf("From = %q, want noreply@ the console's default_host", fc.declaredVia.From)
 	}
 }
@@ -773,7 +773,7 @@ func TestRunEmailTestFlowRevokesOnSuccess(t *testing.T) {
 	t.Cleanup(func() { sendTestMessageFn = orig })
 
 	var buf bytes.Buffer
-	res, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com")
+	res, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "friend@gmail.com")
 	if err != nil {
 		t.Fatalf("runEmailTestFlow: %v", err)
 	}
@@ -795,7 +795,7 @@ func TestRunEmailTestFlowRevokesOnFailureToo(t *testing.T) {
 	t.Cleanup(func() { sendTestMessageFn = orig })
 
 	var buf bytes.Buffer
-	_, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com")
+	_, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "friend@gmail.com")
 	if err == nil {
 		t.Fatal("want an error when the send itself fails")
 	}
@@ -893,7 +893,7 @@ func TestRunEmailTestFlowRetriesTheAuthWindow(t *testing.T) {
 	t.Cleanup(func() { sendTestMessageFn, sleepFn = origSend, origSleep })
 
 	var buf bytes.Buffer
-	res, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com")
+	res, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "friend@gmail.com")
 	if err != nil {
 		t.Fatalf("runEmailTestFlow: %v", err)
 	}
@@ -932,7 +932,7 @@ func TestRunEmailTestFlowGivesUpAndStillRevokes(t *testing.T) {
 	t.Cleanup(func() { sendTestMessageFn, sleepFn = origSend, origSleep })
 
 	var buf bytes.Buffer
-	_, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com")
+	_, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "friend@gmail.com")
 	if err == nil {
 		t.Fatal("want an error when auth never succeeds")
 	}
@@ -961,7 +961,7 @@ func TestRunEmailTestFlowDoesNotRetryANonAuthFailure(t *testing.T) {
 	t.Cleanup(func() { sendTestMessageFn, sleepFn = origSend, origSleep })
 
 	var buf bytes.Buffer
-	if _, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "seapointish", "friend@gmail.com"); err == nil {
+	if _, err := runEmailTestFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "friend@gmail.com"); err == nil {
 		t.Fatal("want an error")
 	}
 	if calls != 1 {
@@ -1040,10 +1040,10 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 func TestPrintEmailStatusNamesADomainWithNoEventDestination(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 50, Active: true,
+		App: "harbourmail", DailyCap: 50, Active: true,
 		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
 		Domains: []apiEmailDomain{{
-			Domain: "seapointish.bag.oncarlos.com", Kind: "platform",
+			Domain: "harbourmail.bag.oncarlos.com", Kind: "platform",
 			Regions: map[string]*apiEmailRegionState{
 				"eu-west-1": {Status: "verified", ConfigSet: ""},
 			},
@@ -1060,7 +1060,7 @@ func TestPrintEmailStatusNamesADomainWithNoEventDestination(t *testing.T) {
 	}
 	// The no-infra rule (CLAUDE.md): the fix must be a carlos verb, never
 	// "go look in the AWS console".
-	if !strings.Contains(out, "carlos email domains add -app seapointish seapointish.bag.oncarlos.com") {
+	if !strings.Contains(out, "carlos email domains add -app harbourmail harbourmail.bag.oncarlos.com") {
 		t.Fatalf("status output does not name the verb that repairs it:\n%s", out)
 	}
 }
@@ -1072,10 +1072,10 @@ func TestPrintEmailStatusNamesADomainWithNoEventDestination(t *testing.T) {
 func TestPrintEmailStatusStaysQuietWhenEventsAreBound(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 50, Active: true,
+		App: "harbourmail", DailyCap: 50, Active: true,
 		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
 		Domains: []apiEmailDomain{{
-			Domain: "seapointish.bag.oncarlos.com", Kind: "platform",
+			Domain: "harbourmail.bag.oncarlos.com", Kind: "platform",
 			Regions: map[string]*apiEmailRegionState{
 				"eu-west-1": {Status: "verified", ConfigSet: "carlos-bag"},
 			},
@@ -1095,9 +1095,9 @@ func TestPrintEmailStatusStaysQuietWhenEventsAreBound(t *testing.T) {
 func TestPrintEmailStatusDoesNotWarnOnAnUnverifiedDomain(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailStatus(&buf, apiEmailReply{
-		App: "seapointish", DailyCap: 50,
+		App: "harbourmail", DailyCap: 50,
 		Domains: []apiEmailDomain{{
-			Domain: "seapointish.bag.oncarlos.com", Kind: "platform",
+			Domain: "harbourmail.bag.oncarlos.com", Kind: "platform",
 			Regions: map[string]*apiEmailRegionState{
 				"eu-west-1": {Status: "pending", ConfigSet: ""},
 			},

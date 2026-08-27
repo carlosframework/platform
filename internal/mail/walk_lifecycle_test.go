@@ -14,13 +14,13 @@ import (
 // for minutes after delivery. Killing it at rotation time is an outage.
 func TestRotateKeepsTheOldKeyLive(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	old := first.Provisioned.KeyID
 
-	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
@@ -30,7 +30,7 @@ func TestRotateKeepsTheOldKeyLive(t *testing.T) {
 	if rec.Provisioned.PrevKeyID != old {
 		t.Fatalf("PrevKeyID = %q, want %q", rec.Provisioned.PrevKeyID, old)
 	}
-	keys := p.Users[UserName("bag", "seapointish")].Keys
+	keys := p.Users[UserName("bag", "harbourmail")].Keys
 	if _, ok := keys[old]; !ok {
 		t.Fatal("the old key was deleted at rotation — instances still using it would fail")
 	}
@@ -47,21 +47,21 @@ func TestRotateKeepsTheOldKeyLive(t *testing.T) {
 // pause.
 func TestRotateDoesNotLiftAPauseAtIAM(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 
-	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
 	if rec.Provisioned.Active {
 		t.Fatal("rotate flipped the record back to active")
 	}
-	user := UserName("bag", "seapointish")
+	user := UserName("bag", "harbourmail")
 	k, ok := p.Users[user].Keys[rec.Provisioned.KeyID]
 	if !ok {
 		t.Fatalf("minted key %s does not exist at all", rec.Provisioned.KeyID)
@@ -75,18 +75,18 @@ func TestRotateDoesNotLiftAPauseAtIAM(t *testing.T) {
 // using, so it is explicit and separate.
 func TestRotateFinishClosesTheWindow(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
-	rec, _ := Rotate(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, _ := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	old := rec.Provisioned.PrevKeyID
 
-	done, err := RotateFinish(ctx, s, p, "bag", "seapointish")
+	done, err := RotateFinish(ctx, s, p, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("RotateFinish: %v", err)
 	}
 	if done.Provisioned.PrevKeyID != "" {
 		t.Fatal("PrevKeyID survived the finish")
 	}
-	if _, ok := p.Users[UserName("bag", "seapointish")].Keys[old]; ok {
+	if _, ok := p.Users[UserName("bag", "harbourmail")].Keys[old]; ok {
 		t.Fatal("the old key survived the finish")
 	}
 }
@@ -97,27 +97,27 @@ func TestRotateFinishClosesTheWindow(t *testing.T) {
 // one, and MintKey always hands back a live key.
 func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 	// Clear a delivered var so the idempotence short-circuit cannot fire —
 	// this forces Enable to actually re-walk (reap + re-mint) rather than
 	// return early.
-	if _, err := appconfig.Unset(ctx, s, "bag", "seapointish", []string{"SEAPOINTISH_SMTP_HOST"}); err != nil {
+	if _, err := appconfig.Unset(ctx, s, "bag", "harbourmail", []string{"HARBOURMAIL_SMTP_HOST"}); err != nil {
 		t.Fatalf("Unset: %v", err)
 	}
 
-	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("repair Enable: %v", err)
 	}
 	if rec.Provisioned.Active {
 		t.Fatal("repair re-walk flipped the record back to active")
 	}
-	user := UserName("bag", "seapointish")
+	user := UserName("bag", "harbourmail")
 	k, ok := p.Users[user].Keys[rec.Provisioned.KeyID]
 	if !ok {
 		t.Fatalf("minted key %s does not exist at all", rec.Provisioned.KeyID)
@@ -132,11 +132,11 @@ func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
 // and could half-fail into a broken grant.
 func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, _ := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
-	user := UserName("bag", "seapointish")
+	rec, _ := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	user := UserName("bag", "harbourmail")
 	policyBefore := p.Users[user].Policy
 
-	paused, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now)
+	paused, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now)
 	if err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
@@ -150,7 +150,7 @@ func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 		t.Fatal("the pause rewrote the policy — it must only toggle the key")
 	}
 
-	resumed, err := SetPaused(ctx, s, p, "bag", "seapointish", false, "", now)
+	resumed, err := SetPaused(ctx, s, p, "bag", "harbourmail", false, "", now)
 	if err != nil {
 		t.Fatalf("SetPaused(false): %v", err)
 	}
@@ -163,19 +163,19 @@ func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 // previous credential, so pausing only the current one leaves it sending.
 func TestPauseTogglesBothKeysDuringARotationOverlap(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
-	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
-	user := UserName("bag", "seapointish")
+	user := UserName("bag", "harbourmail")
 	current := rec.Provisioned.KeyID
 	prev := rec.Provisioned.PrevKeyID
 	if prev == "" {
 		t.Fatal("fixture broken: expected a PrevKeyID after Rotate")
 	}
 
-	paused, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now)
+	paused, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now)
 	if err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
@@ -196,14 +196,14 @@ func TestPauseTogglesBothKeysDuringARotationOverlap(t *testing.T) {
 // laptop credential on the very domain the pause was meant to protect.
 func TestPauseReachesStandaloneCredentials(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
-	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
-		"laptop", "paul@rslw.com", now); err != nil {
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
+		"laptop", "owner@example.test", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
-	standaloneUser := StandaloneUserName("bag", "seapointish", "laptop")
+	standaloneUser := StandaloneUserName("bag", "harbourmail", "laptop")
 
-	rec, _, err := Get(ctx, s, "bag", "seapointish")
+	rec, _, err := Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestPauseReachesStandaloneCredentials(t *testing.T) {
 		t.Fatal("fixture broken: standalone entry missing from record")
 	}
 
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 	su, ok := p.Users[standaloneUser]
@@ -232,7 +232,7 @@ func TestPauseReachesStandaloneCredentials(t *testing.T) {
 		t.Fatal("pause did not reach the standalone credential — it can still send")
 	}
 
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", false, "", now); err != nil {
 		t.Fatalf("SetPaused(false): %v", err)
 	}
 	su, ok = p.Users[standaloneUser]
@@ -256,19 +256,19 @@ func TestPauseReachesStandaloneCredentials(t *testing.T) {
 // did not cover.
 func TestCreateStandaloneDoesNotBypassAPause(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 
-	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
-		"laptop", "paul@rslw.com", now)
+	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
+		"laptop", "owner@example.test", now)
 	if err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
-	standaloneUser := StandaloneUserName("bag", "seapointish", "laptop")
+	standaloneUser := StandaloneUserName("bag", "harbourmail", "laptop")
 	su, ok := p.Users[standaloneUser]
 	if !ok {
 		t.Fatalf("standalone user %s does not exist at all", standaloneUser)
@@ -287,23 +287,23 @@ func TestCreateStandaloneDoesNotBypassAPause(t *testing.T) {
 // paused.
 func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", true, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
-	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
-		"laptop", "paul@rslw.com", now); err != nil {
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
+		"laptop", "owner@example.test", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
 	// Re-mint the same name while still paused.
-	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
-		"laptop", "paul@rslw.com", now)
+	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
+		"laptop", "owner@example.test", now)
 	if err != nil {
 		t.Fatalf("CreateStandalone (re-mint): %v", err)
 	}
-	standaloneUser := StandaloneUserName("bag", "seapointish", "laptop")
+	standaloneUser := StandaloneUserName("bag", "harbourmail", "laptop")
 	su, ok := p.Users[standaloneUser]
 	if !ok {
 		t.Fatalf("standalone user %s does not exist at all", standaloneUser)
@@ -316,7 +316,7 @@ func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *t
 		t.Fatal("a re-mint while paused produced a LIVE key")
 	}
 
-	if _, err := SetPaused(ctx, s, p, "bag", "seapointish", false, "", now); err != nil {
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", false, "", now); err != nil {
 		t.Fatalf("SetPaused(false): %v", err)
 	}
 	su, ok = p.Users[standaloneUser]
@@ -337,10 +337,10 @@ func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *t
 // overlap. Sharing would work until the first rotation and then break it.
 func TestStandaloneGetsItsOwnUserAndDoesNotDisturbDelivery(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, _ := Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	rec, _ := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	delivered := rec.Provisioned.KeyID
 
-	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish", "laptop", "paul@rslw.com", now)
+	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail", "laptop", "owner@example.test", now)
 	if err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
@@ -350,22 +350,22 @@ func TestStandaloneGetsItsOwnUserAndDoesNotDisturbDelivery(t *testing.T) {
 	if creds.Host != "email-smtp.eu-west-1.amazonaws.com" || creds.Port != "587" {
 		t.Fatalf("standalone coordinates wrong: %+v", creds)
 	}
-	own := StandaloneUserName("bag", "seapointish", "laptop")
+	own := StandaloneUserName("bag", "harbourmail", "laptop")
 	if _, ok := p.Users[own]; !ok {
 		t.Fatal("standalone credential did not get its own IAM user")
 	}
 	// The delivered user still holds exactly its own key.
-	if len(p.Users[UserName("bag", "seapointish")].Keys) != 1 {
+	if len(p.Users[UserName("bag", "harbourmail")].Keys) != 1 {
 		t.Fatal("standalone minting touched the delivered user's key slots")
 	}
 
-	if err := RevokeStandalone(ctx, s, p, "bag", "seapointish", "laptop"); err != nil {
+	if err := RevokeStandalone(ctx, s, p, "bag", "harbourmail", "laptop"); err != nil {
 		t.Fatalf("RevokeStandalone: %v", err)
 	}
 	if _, ok := p.Users[own]; ok {
 		t.Fatal("revoke left the standalone user behind")
 	}
-	after, _, _ := Get(ctx, s, "bag", "seapointish")
+	after, _, _ := Get(ctx, s, "bag", "harbourmail")
 	if after.Provisioned.KeyID != delivered {
 		t.Fatal("revoking a standalone credential disturbed delivery")
 	}
@@ -375,8 +375,8 @@ func TestStandaloneGetsItsOwnUserAndDoesNotDisturbDelivery(t *testing.T) {
 // an env prefix, so ValidEnvPrefix must play no part in the guard (F5).
 func TestCreateStandaloneRefusesAnInvalidName(t *testing.T) {
 	ctx, s, p, _, now := enableFixture(t)
-	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
-		"Not Valid!", "paul@rslw.com", now); err == nil {
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
+		"Not Valid!", "owner@example.test", now); err == nil {
 		t.Fatal("CreateStandalone accepted an invalid name")
 	}
 }
@@ -385,10 +385,10 @@ func TestCreateStandaloneRefusesAnInvalidName(t *testing.T) {
 // Otherwise one app's teardown revokes a sibling's verified domain.
 func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 	// A sibling app joins the same domain.
 	if _, _, err := EnsureDomain(ctx, s, p, memWriterForTest(), testDeployment(),
-		"bag", "marketing", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "marketing", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("sibling EnsureDomain: %v", err)
 	}
 
@@ -397,20 +397,20 @@ func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 	// be visible to this test.
 	w := dnsrec.NewMemWriter()
 	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("re-publish into the inspectable writer: %v", err)
 	}
 	if len(w.Records) == 0 {
 		t.Fatal("fixture broken: no records published to inspect")
 	}
 
-	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "seapointish"); err != nil {
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail"); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
-	if _, ok := p.Identities[identityKey("eu-west-1", "seapointish.bag.oncarlos.com")]; !ok {
+	if _, ok := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]; !ok {
 		t.Fatal("teardown deleted an identity a sibling app still references")
 	}
-	dom, _, _ := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	dom, _, _ := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if len(dom.Apps) != 1 || dom.Apps[0] != "marketing" {
 		t.Fatalf("apps = %v, want [marketing]", dom.Apps)
 	}
@@ -426,9 +426,9 @@ func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 // destroyed out from under it.
 func TestTeardownDestroyDecisionSeesASiblingThatJoinsBetweenListAndDecision(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
 
-	domain := "seapointish.bag.oncarlos.com"
+	domain := "harbourmail.bag.oncarlos.com"
 	rs := &raceGetStore{
 		Store:   s,
 		key:     DomainKey("bag", domain),
@@ -444,7 +444,7 @@ func TestTeardownDestroyDecisionSeesASiblingThatJoinsBetweenListAndDecision(t *t
 		},
 	}
 
-	if err := Teardown(ctx, rs, p, memWriterForTest(), testDeployment(), "bag", "seapointish"); err != nil {
+	if err := Teardown(ctx, rs, p, memWriterForTest(), testDeployment(), "bag", "harbourmail"); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
 	if _, ok := p.Identities[identityKey("eu-west-1", domain)]; !ok {
@@ -492,12 +492,12 @@ func (r *raceGetStore) Get(ctx context.Context, key string) ([]byte, string, err
 // referrer.
 func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "seapointish", now)
-	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "seapointish",
-		"laptop", "paul@rslw.com", now); err != nil {
+	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
+		"laptop", "owner@example.test", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
-	standaloneUser := StandaloneUserName("bag", "seapointish", "laptop")
+	standaloneUser := StandaloneUserName("bag", "harbourmail", "laptop")
 	if _, ok := p.Users[standaloneUser]; !ok {
 		t.Fatal("fixture broken: standalone user was not created")
 	}
@@ -505,20 +505,20 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	// M3: thread a real, inspectable writer through.
 	w := dnsrec.NewMemWriter()
 	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("re-publish into the inspectable writer: %v", err)
 	}
 	if len(w.Records) == 0 {
 		t.Fatal("fixture broken: no records published to inspect")
 	}
 
-	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "seapointish"); err != nil {
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail"); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
-	if _, ok := p.Identities[identityKey("eu-west-1", "seapointish.bag.oncarlos.com")]; ok {
+	if _, ok := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]; ok {
 		t.Fatal("teardown left the identity behind after the last app went")
 	}
-	if _, ok := p.Users[UserName("bag", "seapointish")]; ok {
+	if _, ok := p.Users[UserName("bag", "harbourmail")]; ok {
 		t.Fatal("teardown left the delivered IAM user behind")
 	}
 	if _, ok := p.Users[standaloneUser]; ok {
@@ -527,7 +527,7 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	if len(w.Records) != 0 {
 		t.Fatalf("teardown left DNS records behind: %v", w.Records)
 	}
-	rec, _, err := Get(ctx, s, "bag", "seapointish")
+	rec, _, err := Get(ctx, s, "bag", "harbourmail")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}

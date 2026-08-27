@@ -75,7 +75,7 @@ func DomainKindFor(d Deployment, domain string) string {
 // platform names need no ownership check because they are "account-scoped
 // by construction". They are not — DomainKindFor matches only the
 // *suffix*, and nothing else compared the account to the name. Review
-// demonstrated account "bbb" claiming "seapointish.aaa.oncarlos.com" and
+// demonstrated account "bbb" claiming "harbourmail.aaa.oncarlos.com" and
 // getting a verified identity AND a published DNS record set for it,
 // without any DNS control of its own — CARLOS published the proof on the
 // attacker's behalf, which is strictly worse than the custom-domain case
@@ -84,7 +84,7 @@ func DomainKindFor(d Deployment, domain string) string {
 // apex.
 //
 // The fix: for a platform name, the label immediately left of the suffix —
-// "aaa" in "seapointish.aaa.oncarlos.com" — MUST equal the calling
+// "aaa" in "harbourmail.aaa.oncarlos.com" — MUST equal the calling
 // account's sqid, and the bare suffix is refused outright (there is no
 // label to check, so there is no account it could belong to). This check
 // is INDEPENDENT of, and runs ALONGSIDE, the global claim below: the claim
@@ -364,7 +364,7 @@ func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, a
 		return nil, fmt.Errorf("mail: From %q is not an address", from)
 	}
 	// Checked here, before anything is spent: From is delivered verbatim as
-	// SEAPOINTISH_SMTP_FROM, and an unrenderable byte caught only inside
+	// HARBOURMAIL_SMTP_FROM, and an unrenderable byte caught only inside
 	// writeSMTPEnv would fail AFTER MintKey has already run — stranding a
 	// key on every retry. The From address is not a secret, so it is safe
 	// to name in the error.

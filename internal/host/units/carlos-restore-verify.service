@@ -46,13 +46,13 @@ RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
 # Sized to sit ABOVE the largest single database, not to bound the process:
 # restored bytes are charged here either way (see the TMPDIR note). Measured
-# after the move to disk: tito's 27 replicas 141.3M (was 194.9M on tmpfs), the
-# flagship's 412M tenant 494.4M. Two earlier lessons are load-bearing and kept:
-# tito was OOM-killed at a "256.2M memory peak" on 2026-08-15 when restored
-# copies ACCUMULATED (RestoreVerify now deletes each once checked — see its
-# comment), and tmpfs is why unfitting files were fatal rather than slow.
+# after the move to disk: a fleet of ~30 small replicas peaks around 150M,
+# a single ~400M tenant database around 500M. Two earlier lessons are
+# load-bearing and kept: the service was OOM-killed at a ~256M peak when
+# restored copies ACCUMULATED (RestoreVerify now deletes each once checked
+# — see its comment), and tmpfs is why unfitting files were fatal rather
+# than slow.
 #
-# WATCH: seapointish.bag.oncarlos.com.db was 412M against this 512M on
-# 2026-08-16. It will throttle, not fail, when it crosses — but raise this
-# then.
+# WATCH: a single database approaching this ceiling will throttle, not
+# fail, when it crosses — raise this then.
 MemoryMax=512M
