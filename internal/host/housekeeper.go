@@ -378,6 +378,20 @@ func housekeeperHeld() bool { return theHousekeeper.Load().held() }
 // under — the gate every deployment-global duty consults.
 func housekeeperGate() (context.Context, bool) { return theHousekeeper.Load().gate() }
 
+// housekeeperContends reports whether this box takes part in the election at
+// all — mode sole or elect, decided once from the environment. The edge's
+// cert-backfill eligibility (edge.WithIssuerContender, #318): a fleet box
+// grandfathered with the bucket env is agent-run and gated, but mode
+// "never" — its disk holds a customer's certs, never this deployment's to
+// publish.
+func housekeeperContends() bool {
+	// Nil-safe like held()/gate(): several agent loops start before
+	// startHousekeeper, and a caller from one of them should read "does not
+	// contend", not panic.
+	hk := theHousekeeper.Load()
+	return hk != nil && hk.mode != housekeeperNever
+}
+
 // startHousekeeper arms the election for this process and returns its
 // stand-down. Called once from RunAgent, before the loops whose duties it
 // gates; the returned func MUST be called on the way out (RunAgent's
