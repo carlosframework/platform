@@ -429,6 +429,11 @@
      node's outline sitting on a filled body, invisible for a line that has
      to be followed across the page. */
   .archsvg .archedge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+  /* An alarm rides the node it watches (archlayout.go): a healthy one is a
+     quiet mark, a firing one takes the bad colour so it reads at a glance
+     rather than only in the words of its hover title. */
+  .archsvg .archalarm { fill: var(--good); }
+  .archsvg .archalarm-firing { fill: var(--bad); }
   .archbox {
     border: 1px solid var(--rule); border-radius: 0.6rem;
     padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 44rem;
