@@ -106,17 +106,17 @@ gets**: account existence is not probeable.
 emails anyone — as a single-use link that expires in 7 days and is revocable.
 Clicking it while signed in as that address creates the membership.
 
-**From the CLI.** Every app verb takes `-account`, a sqid or a name,
+**From the CLI.** Every app verb takes `--account`, a sqid or a name,
 defaulting to `ops`:
 
-    carlos auth login -console https://platform.carlosframework.com
-    carlos accounts create -name kass        # you own it
-    carlos accounts create -name kass -owner paul@keymail.dev   # headless
+    carlos auth login --console https://platform.carlosframework.com
+    carlos accounts create --name kass        # you own it
+    carlos accounts create --name kass --owner paul@keymail.dev   # headless
     carlos accounts list                     # sqid, name, app count
-    carlos apps create -account kass -app blog   # claim the name (rate limited;
+    carlos apps create --account kass --app blog   # claim the name (rate limited;
                                              # the console's New app form is not)
-    carlos ship -account kass -app blog ...
-    carlos add -account kass -app blog blog.example.com
+    carlos ship --account kass --app blog ...
+    carlos add --account kass --app blog blog.example.com
 
 **Colour.** The CLI colours its output when — and only when — it is writing
 to a terminal: a write that happened reads green, a dry run or a bypassed
@@ -158,9 +158,9 @@ origin), expires in 90 days, and is listed with a revoke button at
 through the console instead of the bucket directly — no
 `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's machine at all:
 
-    carlos ship -app blog -version $(git rev-parse --short HEAD) -target linux-arm64 blog-linux-arm64
-    carlos promote -app blog abc1234 canary/my-branch
-    carlos channels -app blog
+    carlos ship --app blog --version $(git rev-parse --short HEAD) --target linux-arm64 blog-linux-arm64
+    carlos promote --app blog abc1234 canary/my-branch
+    carlos channels --app blog
 
 Canary and edge promote exactly as before; **promoting onto `stable` is
 refused** — the console names itself in the refusal, because moving `stable`
@@ -179,17 +179,17 @@ long-lived token sitting on a box is a standing credential nobody is watching.
 Name the owner outright instead — it needs no identity of its own and takes
 precedence over any logged-in one:
 
-    carlos accounts create -name kass -owner paul@keymail.dev
+    carlos accounts create --name kass --owner paul@keymail.dev
 
 Either way an owner is named. `carlos accounts create` **refuses** with no
-login and no `-owner`: an account with no owner materializes into the console
+login and no `--owner`: an account with no owner materializes into the console
 with no members, which means nobody can open it, invite to it, or see the apps
 migrated into it.
 
 An exact sqid wins; otherwise a unique name match; an ambiguous name lists the
 candidates and refuses rather than guessing which tenant you meant.
 
-`-owner` is required and is recorded in the account manifest, which the console
+`--owner` is required and is recorded in the account manifest, which the console
 materializes into the account's first owner membership. Membership *is*
 authorization here, so an account created without one exists, holds its apps,
 and cannot be opened by anybody — a state the flagship reached for real during
@@ -201,9 +201,9 @@ the multi-account migration.
 keys and nothing else** (the legacy read-fallback was retired on 2026-08-03,
 once both deployments were migrated). Moving an app is a verb:
 
-    carlos accounts migrate -app kass -to <sqid> -dry-run   # prints the plan
-    carlos accounts migrate -app kass -to <sqid>
-    console migrate-app -app kass -to <sqid>                # on the console's box
+    carlos accounts migrate --app kass --to <sqid> --dry-run   # prints the plan
+    carlos accounts migrate --app kass --to <sqid>
+    console migrate-app --app kass --to <sqid>                # on the console's box
 
 It copies the objects and re-stamps the app's routes. The console keeps its
 own app→account row — console state is the console's authority, and the
@@ -216,9 +216,9 @@ account-less `apps/<app>/…` keys, which nothing reads any more — so the apps
 will go quiet rather than serve something stale, and every miss tells you so
 by name:
 
-    carlos accounts migrate -app <app> -from legacy -to bab   # -to <sqid> for a tenant
+    carlos accounts migrate --app <app> --from legacy --to bab   # --to <sqid> for a tenant
 
-That `-from legacy` source is permanent. However long a deployment sits on an
+That `--from legacy` source is permanent. However long a deployment sits on an
 old build, this is the way off those keys.
 
 **It never deletes a legacy object.** Deleting them is a separate operator
@@ -231,9 +231,9 @@ Per-app config lives in the deployment bucket
 sealed client-side via `carlos secrets` — the bucket never sees plaintext.
 
     carlos secrets genkey                            # mint CARLOS_SECRETS_KEY / CARLOS_SECRETS_PUBKEY
-    carlos env set -app keymail LOG_LEVEL=debug
-    carlos secrets set -app keymail SES_SECRET=...   # sealed with CARLOS_SECRETS_PUBKEY before upload
-    carlos secrets list -app keymail                 # key names only — a value is never readable again
+    carlos env set --app keymail LOG_LEVEL=debug
+    carlos secrets set --app keymail SES_SECRET=...   # sealed with CARLOS_SECRETS_PUBKEY before upload
+    carlos secrets list --app keymail                 # key names only — a value is never readable again
 
 Like `ship`/`promote` (see "From the CLI" above), `env` and `secrets` work
 through a logged-in console with no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on your
@@ -257,7 +257,7 @@ already reads) and restarts routes whose file changed. With it unset,
 config sync is inert — the same convention as every other optional loop.
 A write also reaches exec-backed instances in seconds rather than waiting
 for that hourly pass (issue #44) via the agent's own fast poll loop; run
-`carlos env sync -app <a>` to request convergence on demand.
+`carlos env sync --app <a>` to request convergence on demand.
 
 Operational notes:
 
@@ -347,7 +347,7 @@ publish an inflated instance count.
   checks stand down and health reads unknown, never a guess.
 
 **Canonical-host caveat**, stated honestly: an app that pins its own host
-(e.g. keymail's `-host keymail.dev`) will redirect or 404 on its platform
+(e.g. keymail's `--host keymail.dev`) will redirect or 404 on its platform
 domain — correct behavior. Rastrillo apps accept any granted host from day
 one; for legacy apps the platform domain is the pre-custom-domain bootstrap
 URL.
@@ -371,7 +371,7 @@ page: the page publishes only fleet-wide aggregates and band words
 never raw ratios, hostnames, or machine ids. An unknown reading publishes
 loudly as `null`, and a box that has stopped reporting renders `stale`,
 never silently dropped. App names are opt-in only, via `carlos add
--status-named`, and everything else folds into one honest `apps_unlisted`
+--status-named`, and everything else folds into one honest `apps_unlisted`
 count, so the aggregate never lies by omission.
 
 A route added this way is described by no bucket record, so nothing converges
@@ -435,10 +435,10 @@ no single reader owns the whole contract:
   consumed by ops/tofu to decide whether the edge fronts the bucket's
   `status/` prefix with a public hostname. `STATUS_PUBLIC=1` publishes the
   page at `STATUS_HOST`; leaving it unset keeps the feed private, visible
-  only to console operators (`console grant -operator <address>`).
+  only to console operators (`console grant --operator <address>`).
 
 **Dry run.** Before pointing a binary at a real bucket, `carlos status
--dry-run <dir>` runs the whole publish pipeline — `CollectBox` →
+--dry-run <dir>` runs the whole publish pipeline — `CollectBox` →
 `WriteBox` → `BuildFleet` → `PublishFleet` — against a scratch directory
 stuffed with fixture secrets (hostnames, a machine id, mid-band fractions),
 then reads every object it just published back out and fails loudly if any
@@ -544,7 +544,7 @@ it, but nothing materializes until an operator has granted it **on that
 specific box**, because the resource (a privileged port, the box's IAM role)
 is box-local, not fleet-wide.
 
-**Declaring a capability** rides `carlos ship -capabilities <file.json>`,
+**Declaring a capability** rides `carlos ship --capabilities <file.json>`,
 where the file holds exactly the `capabilities` object above (not a whole
 manifest). The same strict decoder and validation gate ship and adopt both
 run: an unknown capability name or field, a bad charset, a reserved
@@ -554,21 +554,21 @@ because a flag vocabulary would drift from `internal/caps`'s own.
 
 **Granting a capability** is `carlos route`, per route, per box:
 
-    carlos route -host keymail.dev -backing unit      # first: grants need it
-    carlos route -host keymail.dev -grant port:25
-    carlos route -host keymail.dev -grant host-role
-    carlos route -host keymail.dev -revoke port:25
-    carlos route -host keymail.dev -hibernate=false
+    carlos route --host keymail.dev --backing unit      # first: grants need it
+    carlos route --host keymail.dev --grant port:25
+    carlos route --host keymail.dev --grant host-role
+    carlos route --host keymail.dev --revoke port:25
+    carlos route --host keymail.dev --hibernate=false
 
-Each of `-backing`, `-grant`/`-revoke` and `-hibernate` is its own operation:
-they require `-host` (never `-app` — a bulk grant is precisely the operation
+Each of `--backing`, `--grant`/`--revoke` and `--hibernate` is its own operation:
+they require `--host` (never `--app` — a bulk grant is precisely the operation
 nobody should be able to type by accident), and none of them combines with
-another, or with `-channel`/`-environment`, in one invocation.
+another, or with `--channel`/`--environment`, in one invocation.
 
 The order above is not cosmetic. **A grant requires unit backing**: a route
 that is not a `kind=instance`, `backing=unit` row has nothing for a grant to
-materialize into, so `-grant`/`-revoke` are refused there, and grants cannot
-be staged ahead of a migration. `-backing unit` is the switch that moves a
+materialize into, so `--grant`/`--revoke` are refused there, and grants cannot
+be staged ahead of a migration. `--backing unit` is the switch that moves a
 route from an agent-run exec child onto a `carlos-app@<host>` systemd
 instance; an exec-backed route that declares capabilities materializes
 nothing and is advised once per pass until it is switched over (see the
@@ -598,7 +598,7 @@ which on a box is the instruction to REMOVE the drop-ins. The ship response
 therefore echoes the capability block it stored, and `carlos ship` fails hard
 when it sent a block and gets no echo back ("this console does not understand
 capability declarations — update the console binary first, or ship without
-`-capabilities`"). Update the console before shipping a capability-bearing
+`--capabilities`"). Update the console before shipping a capability-bearing
 release.
 
 **What refuses vs what leaves alone** — the distinction that matters most:

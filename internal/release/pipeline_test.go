@@ -229,6 +229,6 @@ func TestScopedKeyCannotSignPipelineChannel(t *testing.T) {
 	}
 	shipRelease(t, s, "bae", "web", "v1", "linux-arm64", []byte("bin v1"))
 	if _, err := sg.PromoteOnLadder(ctx, s, "bae", "web", "production", "v1", PromoteOptions{Hotfix: true}); err == nil {
-		t.Fatal("scoped key signed a pipeline channel pointer; want refusal even with -hotfix")
+		t.Fatal("scoped key signed a pipeline channel pointer; want refusal even with --hotfix")
 	}
 }

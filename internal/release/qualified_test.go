@@ -118,7 +118,7 @@ func TestQualifiedMissNamesTheMigrationCommand(t *testing.T) {
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("miss = %v, want os.ErrNotExist-wrapped", err)
 	}
-	if !strings.Contains(err.Error(), "carlos accounts migrate -app kass -from legacy -to kqmv") {
+	if !strings.Contains(err.Error(), "carlos accounts migrate --app kass --from legacy --to kqmv") {
 		t.Errorf("miss does not name the fix:\n%s", err)
 	}
 }
@@ -188,12 +188,12 @@ func TestLegacyOnlyAppIsInvisibleToTheRuntime(t *testing.T) {
 
 	if _, err := GetManifest(ctx, s, OpsAccount, "old", "v1"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("GetManifest resolved a legacy-only app: %v", err)
-	} else if !strings.Contains(err.Error(), "-from legacy") {
+	} else if !strings.Contains(err.Error(), "--from legacy") {
 		t.Errorf("GetManifest miss is not actionable:\n%s", err)
 	}
 	if _, err := Channel(ctx, s, pub, OpsAccount, "old", "stable"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("Channel resolved a legacy-only app: %v", err)
-	} else if !strings.Contains(err.Error(), "carlos accounts migrate -app old -from legacy -to bab") {
+	} else if !strings.Contains(err.Error(), "carlos accounts migrate --app old --from legacy --to bab") {
 		t.Errorf("Channel miss is not actionable:\n%s", err)
 	}
 	// Listing paths see nothing either, so the console and `carlos channels`
@@ -428,7 +428,7 @@ func TestAdoptSuggestsMigrationForAnUnmigratedApp(t *testing.T) {
 			t.Errorf("Pass: %v", err)
 		}
 	})
-	if !strings.Contains(out.String(), "carlos accounts migrate -app old -from legacy -to bab") {
+	if !strings.Contains(out.String(), "carlos accounts migrate --app old --from legacy --to bab") {
 		t.Errorf("an unmigrated app was not told how to migrate:\n%s", out.String())
 	}
 }
@@ -472,7 +472,7 @@ func TestPromoteOnLadderNamesTheMigrationForAnUnmigratedApp(t *testing.T) {
 	if err == nil {
 		t.Fatal("promoting an unmigrated app succeeded")
 	}
-	if !strings.Contains(err.Error(), "carlos accounts migrate -app old -from legacy -to bab") {
+	if !strings.Contains(err.Error(), "carlos accounts migrate --app old --from legacy --to bab") {
 		t.Errorf("the refusal does not name the fix:\n%v", err)
 	}
 	if strings.Contains(err.Error(), "no rung yet") {

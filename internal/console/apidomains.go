@@ -136,11 +136,11 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 	}
 	if len(recs) == 0 {
 		jsonError(w, http.StatusBadRequest,
-			"specify -route: the app has no instance records to default to — name the route hostname to attach to")
+			"specify --route: the app has no instance records to default to — name the route hostname to attach to")
 		return "", false
 	}
 	jsonError(w, http.StatusBadRequest,
-		"specify -route: the app has "+strconv.Itoa(len(recs))+" instances")
+		"specify --route: the app has "+strconv.Itoa(len(recs))+" instances")
 	return "", false
 }
 

@@ -3514,9 +3514,9 @@ func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) 
 		// host will have to live once they run it.
 		host = "<name>." + sqid + "." + appsDomain
 	}
-	create = "carlos instances create -app " + app + " -host " + host + " -channel " + channel
+	create = "carlos instances create --app " + app + " --host " + host + " --channel " + channel
 	if absent {
-		enable = "carlos instances enable -app " + app
+		enable = "carlos instances enable --app " + app
 	}
 	return create, enable
 }

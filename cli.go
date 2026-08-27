@@ -68,19 +68,20 @@ func reservedSlugs() map[string]bool {
 func runAdd(args []string) {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
-	app := fs.String("app", "", "app whose releases this route runs")
+	app := appFlag(fs, "app whose releases this route runs")
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
-	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	slug := fs.String("slug", "", "root-domain short name (optional)")
 	kind := fs.String("kind", "instance", "instance | service | static")
 	socket := fs.String("socket", "", "unix socket upstream")
 	addr := fs.String("addr", "", "TCP upstream host:port (whole-app tenants)")
-	channel := fs.String("channel", "stable", "release channel to follow")
+	channel := aliasedString(fs, "channel", "stable", "release channel to follow")
 	hibernate := fs.Bool("hibernate", false, "hibernate when idle")
 	statusNamed := fs.Bool("status-named", false, "opt this app into being named on the public status page")
 	backing := fs.String("backing", "", `process backing: "" (agent exec child) | "unit" (carlos-app@<host> systemd unit)`)
 	unit := fs.String("unit", "", "systemd unit that owns this route's process when it is neither an exec child nor a carlos-app@ tenant (e.g. console.service)")
 	dbPath := fs.String("db", "", "instance database path")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos add [flags] <host>")
@@ -93,13 +94,13 @@ func runAdd(args []string) {
 		log.Fatalf("backing %q: want \"\" or %q", *backing, registry.BackingUnit)
 	}
 	// Checked here, before anything is opened or written, for the same reason
-	// -backing is: registry.SetUnit would refuse it too, but a route created
+	// --backing is: registry.SetUnit would refuse it too, but a route created
 	// with a typo'd unit is a route whose adoption silently restarts nothing
 	// — the failure this column exists to end.
 	if !registry.ValidUnitName(*unit) {
 		log.Fatalf("add %s: unit %q: want a systemd service unit name (e.g. console.service)", host, *unit)
 	}
-	// The same combination `carlos route -unit` refuses (unitRail), refused at
+	// The same combination `carlos route --unit` refuses (unitRail), refused at
 	// the OTHER door onto these two columns — and this is the door that could
 	// mint the row from nothing. A route that is both unit-backed and
 	// unit-named is two answers to one question, and the dispatch resolves it
@@ -108,13 +109,13 @@ func runAdd(args []string) {
 	// tenant. Same wording as unitRail's, so an operator who meets it at one
 	// door recognises it at the other.
 	if *unit != "" && *backing == registry.BackingUnit {
-		log.Fatalf("add %s: -backing unit with -unit %s: a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
+		log.Fatalf("add %s: --backing unit with --unit %s: a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
 			"so a second unit name here would be two answers to one question — drop one of the two flags", host, *unit, host)
 	}
 	if *socket == "" && *addr == "" && *kind == "instance" {
 		if *backing == registry.BackingUnit {
 			// The carlos-app@<host>.socket unit's path — enable that unit
-			// alongside this route (or use -addr for a TCP-only app). Not a
+			// alongside this route (or use --addr for a TCP-only app). Not a
 			// provision.DefaultSocket concern: that helper names the
 			// exec-child convention, and a unit tenant's socket directory is
 			// a different (systemd-owned) tree entirely.
@@ -126,7 +127,7 @@ func runAdd(args []string) {
 	// No DB default for unit tenants: their data lives in the unit's
 	// StateDirectory (/var/lib/carlos-app/<host>), under a filename the APP
 	// chooses (no platform-wide convention the way dataDir/<host>.db is for
-	// exec children) — so there is no honest path to default to. -db stays
+	// exec children) — so there is no honest path to default to. --db stays
 	// an explicit operator choice there, and ops.FleetDBs (the box-wide
 	// litestream unit's config generator) only learns a unit tenant's
 	// database path from this flag; leave it unset and that tenant's data
@@ -136,25 +137,25 @@ func runAdd(args []string) {
 	}
 	// A hibernating unit tenant stops and starts with systemd, not the
 	// agent — box-wide litestream (root) is the ONLY thing that can
-	// replicate it, so skipping -db here is a genuine data-loss risk
+	// replicate it, so skipping --db here is a genuine data-loss risk
 	// (not just a missed nicety) the moment the unit is ever stopped for
 	// idleness. Require it. A non-hibernating unit tenant is always running
 	// and so has no equivalent forced moment of data being unreachable if
-	// unreplicated — -db is still strongly recommended there but stays the
+	// unreplicated — --db is still strongly recommended there but stays the
 	// operator's call, unenforced.
 	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
-		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
+		log.Fatalf("add %s: --backing unit --hibernate requires --db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
 	// An agent-exec child gets no STATE_DIRECTORY — the activation
-	// contract's "relative -db resolves inside $STATE_DIRECTORY" convention
-	// is systemd's half, real only under -backing unit. On the exec path the
+	// contract's "relative --db resolves inside $STATE_DIRECTORY" convention
+	// is systemd's half, real only under --backing unit. On the exec path the
 	// activator consumes the stored path verbatim (Restore, Seed, Start's
 	// --db flag, the replicator), so a relative path resolves against a cwd
 	// nobody chose and every wake dies as an edge 503 discoverable only in
 	// the journal (issue #70). Refuse it here, at the only door that can
 	// introduce one — every other mint path builds absolute paths.
 	if *backing != registry.BackingUnit && *dbPath != "" && !filepath.IsAbs(*dbPath) {
-		log.Fatalf("add %s: -db %q is relative, and agent-exec children get no STATE_DIRECTORY to resolve it in — pass an absolute path (the default here is %s), or use -backing unit, whose StateDirectory= makes relative paths real",
+		log.Fatalf("add %s: --db %q is relative, and agent-exec children get no STATE_DIRECTORY to resolve it in — pass an absolute path (the default here is %s), or use --backing unit, whose StateDirectory= makes relative paths real",
 			host, *dbPath, provision.DefaultDBPath(dataDir(), host))
 	}
 	account := resolveAccount(*reg, *acct, *acctID)
@@ -162,7 +163,7 @@ func runAdd(args []string) {
 	// owns the process (enable, start, restart-on-adopt), and hibernation is
 	// the activator stopping the very process that declaration exists to keep
 	// up. Refused HERE when the comparison resolves — but, unlike `carlos
-	// route -hibernate`, an UNRESOLVABLE comparison proceeds silently: this
+	// route --hibernate`, an UNRESOLVABLE comparison proceeds silently: this
 	// verb runs at provision time on a box with no release pubkey, no
 	// deployment store, and often no release shipped yet, and refusing there
 	// would break provisioning. The authoritative refusal is the converge
@@ -207,22 +208,22 @@ func runAdd(args []string) {
 		// Upsert's own CASE-preserved columns (environment, caps, tunnel, ...):
 		// an absent flag keeps what was already there.
 		//
-		// An explicit -addr is different, and deliberately NOT folded into
+		// An explicit --addr is different, and deliberately NOT folded into
 		// that same "flag wins" story when the row already carries an
 		// established Addrs set (Task 8 review, IMPORTANT 1): silently
-		// clearing Addrs here to let -addr win would build a row
+		// clearing Addrs here to let --addr win would build a row
 		// ValidateShape forbids in every other door ("addr and addrs both
 		// set"), and even if it didn't, AddrList and the edge already prefer
-		// Addrs over Addr — the -addr would be dead on arrival, and the next
+		// Addrs over Addr — the --addr would be dead on arrival, and the next
 		// converge tick would revert it anyway (convergeOwned re-derives Addr
 		// FROM the record's Addrs), the exact "success printed over nothing"
 		// shape issue #69 named. The record — not this box verb — owns
 		// multi-upstream shape, so the fix is a refusal that names the door
 		// that does: `carlos instances set-upstreams`.
 		if *addr != "" && existing.Addrs != "" {
-			log.Fatalf("add %s: -addr %s would coexist with the established multi-upstream set (%s) on this row — "+
+			log.Fatalf("add %s: --addr %s would coexist with the established multi-upstream set (%s) on this row — "+
 				"a route picks one upstream shape, and the record owns it, not this box verb. Repoint the set with "+
-				"`carlos instances set-upstreams -app %s -host %s -addrs ...` instead of -addr here", host, *addr, existing.Addrs, *app, host)
+				"`carlos instances set-upstreams --app %s --host %s --addrs ...` instead of --addr here", host, *addr, existing.Addrs, *app, host)
 		}
 		route.Addrs, route.Health = existing.Addrs, existing.Health
 		if *addr == "" {
@@ -249,6 +250,7 @@ func runAdd(args []string) {
 func runRemove(args []string) {
 	fs := flag.NewFlagSet("remove", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos remove <host>")
@@ -294,6 +296,7 @@ func runInstances(args []string) {
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	r, err := registry.Open(*reg)
 	if err != nil {
@@ -335,8 +338,8 @@ func runInstances(args []string) {
 // environment a route follows — the verb that exists so "move keymail.dev
 // off canary/keymail" or "bind demo.go.tito.io to the demo environment" is a
 // command instead of raw sqlite against a production registry. The two axes
-// are independent (2026-08-02-pipelines-design.md §2): -channel says how
-// mature a build is, -environment says what glue it's wired to
+// are independent (2026-08-02-pipelines-design.md §2): --channel says how
+// mature a build is, --environment says what glue it's wired to
 // (internal/appconfig's config.json default bundle, optionally overlaid by
 // a named apps/<acct>/<app>/environments/<name>.json bundle — see
 // appconfig.LoadMerged). At least one of the two flags is required; either
@@ -352,49 +355,49 @@ func runInstances(args []string) {
 // CARLOS_RELEASE_PUBKEY, the deployment store) and compares it — see
 // routeVersionCheck — against what the route is actually serving. Two
 // outcomes can be written: the versions agree (proceed unconditionally), or
-// they genuinely disagree and the operator passed -allow-version-change
+// they genuinely disagree and the operator passed --allow-version-change
 // (the one thing that flag means). Anything that leaves the comparison
 // UNPROVEN — no pubkey, an unresolvable channel, a bad signature — is
-// refused with NO override: -allow-version-change means "I know it's
+// refused with NO override: --allow-version-change means "I know it's
 // different, do it anyway," never "skip finding out."
 //
-// The environment rail is simpler and has no override: -environment names a
+// The environment rail is simpler and has no override: --environment names a
 // bundle that must already exist in the bucket for the route's app+account
 // (checked via appconfig.ListEnvironments, the same Store the channel rail
 // uses — unavailable store fails closed exactly like the channel rail's
 // missing-pubkey/missing-store cases), or the write is refused, naming
-// `carlos env set -app <a> -environment <name> ...` as the way to create
-// it first. "-environment -" (a literal single dash) clears the binding
+// `carlos env set --app <a> --environment <name> ...` as the way to create
+// it first. "--environment -" (a literal single dash) clears the binding
 // back to the app's default bundle and needs no bucket check — there is
 // nothing to prove exists.
 //
-// A third, independent axis, -tunnel, names the reverse channel a route is
+// A third, independent axis, --tunnel, names the reverse channel a route is
 // bound to at the edge (registry.Route.Tunnel — backing for later work in
-// the remote-host-agent feature, issue #53). It is simpler than -environment
+// the remote-host-agent feature, issue #53). It is simpler than --environment
 // in one way and matches it in another: shape is checked the same way
 // (registry.ValidTunnelName, same [a-z0-9-]{1,32} pattern as
 // ValidEnvironmentName), but there is no bucket to check EXISTENCE against
 // (a tunnel only becomes real once a host-agent dials in under that name) —
-// and it is -host only, since there is no bulk sibling to SetTunnel, so -app
-// + -tunnel is refused outright rather than silently doing nothing. Same
-// "-tunnel -" clear sentinel and the same platformCanaryOwnedRow refusal as
-// -channel/-environment, for the same structural reason. It writes through
-// its own SetTunnel call, independent of the -channel/-environment switch
+// and it is --host only, since there is no bulk sibling to SetTunnel, so --app
+// + --tunnel is refused outright rather than silently doing nothing. Same
+// "--tunnel -" clear sentinel and the same platformCanaryOwnedRow refusal as
+// --channel/--environment, for the same structural reason. It writes through
+// its own SetTunnel call, independent of the --channel/--environment switch
 // below — with only ever one candidate, there is no combined transaction for
 // it to join.
 //
-// When BOTH -channel and -environment are given, both rails must resolve cleanly before EITHER
+// When BOTH --channel and --environment are given, both rails must resolve cleanly before EITHER
 // axis writes: a single combined transaction (SetChannelsAndEnvironments)
 // commits both columns for every candidate together, so a combined move can
 // never leave a route repointed on one axis but not the other.
 //
-// -app's bulk form is all-or-nothing (2026-08-02 review, CRITICAL 1): every
+// --app's bulk form is all-or-nothing (2026-08-02 review, CRITICAL 1): every
 // matched route's rail(s) are resolved BEFORE any write, and a single
 // refusal — on EITHER axis — aborts the whole batch with every failure
 // printed — never a half-moved app. It also excludes Platform routes with a
 // printed reason, since a bulk sweep touching every tenant's minted route in
 // one command is a different, riskier operation than "move this app's
-// ordinary routes" — Platform routes stay opt-in, one -host at a time.
+// ordinary routes" — Platform routes stay opt-in, one --host at a time.
 //
 // A Platform+Canary route's Channel is a harder boundary: the domains
 // reconciler's canary-minting pass (internal/domains/reconcile.go) is
@@ -409,9 +412,9 @@ func runInstances(args []string) {
 // blanking version/status/dns/cert/ENVIRONMENT columns to mintedRoute's
 // zero values (mintedRoute never sets Environment — see its doc comment).
 // platformCanaryOwnedRow refuses this unconditionally, structurally, for
-// every candidate route in pass 1 below — not only in the -host branch —
-// so it holds even if a future change lets -app include Platform routes.
-// The SAME function guards the -environment axis (2026-08-02 review,
+// every candidate route in pass 1 below — not only in the --host branch —
+// so it holds even if a future change lets --app include Platform routes.
+// The SAME function guards the --environment axis (2026-08-02 review,
 // IMPORTANT 4): the re-mint above rebuilds the whole ROW from mintedRoute,
 // not just the channel it derives, so an environment binding on a
 // Platform+Canary route is a binding on a row this verb does not own.
@@ -420,9 +423,9 @@ func runInstances(args []string) {
 // reconciler" is not the same as "is owned by the operator", and an earlier
 // revision of this comment argued from "reconcile does not DERIVE
 // Environment", which was true and not the point. A plain Platform apex
-// (non-Canary) is still bindable via -host on either axis.
+// (non-Canary) is still bindable via --host on either axis.
 // (A static, non-Canary Platform apex has no such trap: its idempotency
-// guard, `hasApex`, never reads Channel at all, so -host may freely repoint
+// guard, `hasApex`, never reads Channel at all, so --host may freely repoint
 // one — though doing so while it happens to sit on a canary/* channel does
 // make that canary's own `followed` check false, which mints a fresh canary
 // host next pass. Additive, not reverted, but worth knowing.)
@@ -431,62 +434,63 @@ func runInstances(args []string) {
 // alone and short-circuits everything above (see runRouteGrant,
 // runRouteHibernate, runRouteBacking and runRouteUnit):
 //
-//	carlos route -host keymail.dev -grant port:25
-//	carlos route -host platform.carlosframework.com -grant host-role
-//	carlos route -host keymail.dev -revoke port:25
-//	carlos route -host keymail.dev -hibernate=false
-//	carlos route -host console.carloku.com -unit console.service
+//	carlos route --host keymail.dev --grant port:25
+//	carlos route --host platform.carlosframework.com --grant host-role
+//	carlos route --host keymail.dev --revoke port:25
+//	carlos route --host keymail.dev --hibernate=false
+//	carlos route --host console.carloku.com --unit console.service
 //
-// -unit is how an EXISTING route — the production consoles, addr-backed under
+// --unit is how an EXISTING route — the production consoles, addr-backed under
 // a bespoke console.service — tells the adopt pass which unit to cycle when
 // its version moves. Without it adoption stamped Version (and therefore the
 // edge's X-Carlos-Version header) over a process nothing had restarted, and
 // the deploy needed a hand-run `systemctl restart console.service` to become
-// true (issue #110). Like the other three it is -host only.
+// true (issue #110). Like the other three it is --host only.
 //
-// -grant/-revoke are the operator's door to the two operator-consented
+// --grant/--revoke are the operator's door to the two operator-consented
 // capabilities (spec §2 "Grants"): a manifest DECLARES `ports`/`host_role`,
 // and nothing materializes until an operator has granted it on THIS box.
-// They require -host and never accept -app — grants are per route per box by
+// They require --host and never accept --app — grants are per route per box by
 // design, and a bulk grant is precisely the operation nobody should be able
-// to type by accident. -hibernate is here because a `daemon` route may not
+// to type by accident. --hibernate is here because a `daemon` route may not
 // hibernate, and that refusal belongs at the same door as the flag.
 func runRoute(args []string) {
 	fs := flag.NewFlagSet("route", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	host := fs.String("host", "", "the one route to repoint")
-	app := fs.String("app", "", "repoint every non-platform route of this app")
-	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter -app routes by; "all" for every account`)
-	acctIDFilter := fs.String("account-id", "", "account sqid to filter -app routes by, matched as a sqid ONLY — supersedes -account")
-	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
-	environment := fs.String("environment", "",
+	app := appFlag(fs, "repoint every non-platform route of this app")
+	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter --app routes by; "all" for every account`)
+	acctIDFilter := fs.String("account-id", "", "account sqid to filter --app routes by, matched as a sqid ONLY — supersedes --account")
+	channel := channelFlag(fs, "release channel to subscribe the route(s) to")
+	environment := environmentFlag(fs,
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
 	grant := fs.String("grant", "", "capability token to grant this route ON THIS BOX: port:<n> (privileged, never 22/80/443) | host-role")
 	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
-	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; -hibernate=false stops it hibernating")
+	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; --hibernate=false stops it hibernating")
 	backing := fs.String("backing", "", `who owns this route's process: "unit" (a carlos-app@<host> systemd unit) | "" (an exec child of the agent)`)
 	unit := fs.String("unit", "",
-		`systemd unit that owns this route's process (e.g. console.service), so adoption can cycle it; "-" clears the stamp (host only, no -app)`)
+		`systemd unit that owns this route's process (e.g. console.service), so adoption can cycle it; "-" clears the stamp (host only, no --app)`)
 	tunnel := fs.String("tunnel", "",
-		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no -app)`)
+		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no --app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	// -hibernate has to be TRI-state: a plain flag.Bool cannot tell "the
+	// --hibernate has to be TRI-state: a plain flag.Bool cannot tell "the
 	// operator did not mention hibernation" from "the operator asked for
-	// -hibernate=false", and this verb must never flip a column nobody named.
+	// --hibernate=false", and this verb must never flip a column nobody named.
 	// fs.Visit reports only the flags actually present on the command line,
-	// which keeps the operator's syntax the natural `-hibernate` /
-	// `-hibernate=false` rather than a quoted tri-state string.
-	// -backing is tri-state for the same reason, and more sharply: "" is a
+	// which keeps the operator's syntax the natural `--hibernate` /
+	// `--hibernate=false` rather than a quoted tri-state string.
+	// --backing is tri-state for the same reason, and more sharply: "" is a
 	// LEGAL VALUE of that column (an exec child), so a flag left unmentioned
-	// and a flag set to "" cannot be told apart by the value alone. -unit is
+	// and a flag set to "" cannot be told apart by the value alone. --unit is
 	// tri-state on the same grounds — "" is that column's default, meaning
 	// "no unit owns this route's process" — though its CLEAR spelling is
-	// "-unit -", the sentinel -environment and -tunnel already use, so that a
-	// bare `-unit ""` reads as the mistake it almost certainly is rather than
+	// "--unit -", the sentinel --environment and --tunnel already use, so that a
+	// bare `--unit ""` reads as the mistake it almost certainly is rather than
 	// as a silent unstamp.
 	hibernateSet, backingSet, unitSet := false, false, false
 	fs.Visit(func(f *flag.Flag) {
@@ -500,53 +504,53 @@ func runRoute(args []string) {
 		}
 	})
 
-	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-tunnel <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-account-id <sqid>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included; -tunnel is -host only)\n" +
-		"   or: carlos route -host <host> (-grant | -revoke) <port:n|host-role> [-registry <db>] [-dry-run]\n" +
-		"   or: carlos route -host <host> -hibernate[=false] [-registry <db>] [-dry-run]\n" +
-		"   or: carlos route -host <host> -backing <unit|\"\"> [-registry <db>] [-dry-run]\n" +
-		`   or: carlos route -host <host> -unit <name.service|-> [-registry <db>] [-dry-run]`
+	const usage = "usage: carlos route --host <host> [--channel <channel>] [--environment <name>] [--tunnel <name>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
+		"   or: carlos route --app <app> [--channel <channel>] [--environment <name>] [--account <sqid|name|all>] [--account-id <sqid>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
+		"       (--account-id names ONE account by sqid and supersedes --account, \"all\" included; --tunnel is --host only)\n" +
+		"   or: carlos route --host <host> (--grant | --revoke) <port:n|host-role> [--registry <db>] [--dry-run]\n" +
+		"   or: carlos route --host <host> --hibernate[=false] [--registry <db>] [--dry-run]\n" +
+		"   or: carlos route --host <host> --backing <unit|\"\"> [--registry <db>] [--dry-run]\n" +
+		`   or: carlos route --host <host> --unit <name.service|-> [--registry <db>] [--dry-run]`
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
 	if *host != "" && *app != "" {
-		log.Fatal("route: -host and -app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
+		log.Fatal("route: --host and --app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
 	}
 	// The three single-route axes. Each is ITS OWN operation: a grant change
 	// is not a repoint, and combining two would put two unrelated writes
-	// behind two unrelated rails in one command. -channel and -environment
+	// behind two unrelated rails in one command. --channel and --environment
 	// keep their existing combinability (one transaction, both rails resolved
 	// first); everything below stands alone.
 	if *grant != "" && *revoke != "" {
-		log.Fatal("route: -grant and -revoke are mutually exclusive — a grant and a revoke of the same route are two operations, and typing both leaves it ambiguous which one you meant to happen")
+		log.Fatal("route: --grant and --revoke are mutually exclusive — a grant and a revoke of the same route are two operations, and typing both leaves it ambiguous which one you meant to happen")
 	}
 	grantAxis := *grant != "" || *revoke != ""
-	// -backing is a single-route axis exactly like the other two, and it is
+	// --backing is a single-route axis exactly like the other two, and it is
 	// held to the same exclusions (2026-08-03 review, I2). It was not, and
 	// each gap was a SILENT PARTIAL: the switch below runs grantAxis first,
-	// then hibernateSet, then -backing, so `-hibernate=false -backing unit`
+	// then hibernateSet, then --backing, so `--hibernate=false --backing unit`
 	// wrote the hibernate column and dropped the backing stamp on the floor
-	// without a word, and `-backing unit -channel canary/x` stamped the row
+	// without a word, and `--backing unit --channel canary/x` stamped the row
 	// and never repointed it. An operator who typed both wanted both; a
 	// command that does one of them and reports success is worse than one
 	// that refuses.
 	if grantAxis && hibernateSet {
-		log.Fatal("route: -grant/-revoke and -hibernate are mutually exclusive — run them as two commands, so each meets its own rail alone")
+		log.Fatal("route: --grant/--revoke and --hibernate are mutually exclusive — run them as two commands, so each meets its own rail alone")
 	}
 	if backingSet && (grantAxis || hibernateSet) {
-		log.Fatal("route: -backing is mutually exclusive with -grant/-revoke and -hibernate — run them as two commands, so each meets its own rail alone. " +
-			"The order is not arbitrary either: -backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
+		log.Fatal("route: --backing is mutually exclusive with --grant/--revoke and --hibernate — run them as two commands, so each meets its own rail alone. " +
+			"The order is not arbitrary either: --backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
 	}
 	if unitSet && (grantAxis || hibernateSet || backingSet) {
-		log.Fatal("route: -unit is mutually exclusive with -grant/-revoke, -hibernate and -backing — run them as two commands, so each meets its own rail alone. " +
-			"-unit and -backing in particular are two different answers to the same question (who owns this route's process), and a command that wrote both would leave the row saying both")
+		log.Fatal("route: --unit is mutually exclusive with --grant/--revoke, --hibernate and --backing — run them as two commands, so each meets its own rail alone. " +
+			"--unit and --backing in particular are two different answers to the same question (who owns this route's process), and a command that wrote both would leave the row saying both")
 	}
 	if (grantAxis || hibernateSet || backingSet || unitSet) && (*channel != "" || *environment != "" || *tunnel != "") {
-		log.Fatal("route: -grant/-revoke/-hibernate/-backing/-unit cannot be combined with -channel, -environment or -tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+		log.Fatal("route: --grant/--revoke/--hibernate/--backing/--unit cannot be combined with --channel, --environment or --tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
 	}
 	if (grantAxis || hibernateSet || backingSet || unitSet) && *host == "" {
-		log.Fatal("route: -grant/-revoke/-hibernate/-backing/-unit require -host, never -app: grants, process backing and the owning unit are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
+		log.Fatal("route: --grant/--revoke/--hibernate/--backing/--unit require --host, never --app: grants, process backing and the owning unit are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
 	}
 	// The token is checked BEFORE the registry is opened for writing: a typo
 	// should cost nothing and reach nothing.
@@ -559,11 +563,11 @@ func runRoute(args []string) {
 			log.Fatalf("route: %v", err)
 		}
 	}
-	// And so is -backing's value, for the same reason and at the same moment
+	// And so is --backing's value, for the same reason and at the same moment
 	// (2026-08-03 review, I1): runRouteBacking's doc comment already claimed
 	// this check ("the value is \"\" or BackingUnit, checked at the flag
 	// before the registry is even opened") while nothing performed it, and
-	// registry.SetBacking writes the column verbatim. `-backing unti` was
+	// registry.SetBacking writes the column verbatim. `--backing unti` was
 	// therefore accepted, wrote "unti", and left the route neither unit-backed
 	// (release.Adoptable compares against BackingUnit exactly) nor visibly
 	// wrong — the migration's one write, silently a no-op. Same wording as
@@ -571,12 +575,12 @@ func runRoute(args []string) {
 	if backingSet && *backing != "" && *backing != registry.BackingUnit {
 		log.Fatalf("route: backing %q: want %q (a carlos-app@<host> systemd unit) or \"\" (an exec child of the agent)", *backing, registry.BackingUnit)
 	}
-	// -unit's value gets the same treatment at the same moment, and for the
+	// --unit's value gets the same treatment at the same moment, and for the
 	// reason the column exists: an unvalidated name reaches the row verbatim
 	// and is discovered months later as an adopt pass that restarted nothing.
 	// "-" is the clear sentinel (checked first, exactly as envClear precedes
 	// ValidEnvironmentName), and it resolves to "" — the column's own default,
-	// which ValidUnitName accepts. A bare `-unit ""` is refused rather than
+	// which ValidUnitName accepts. A bare `--unit ""` is refused rather than
 	// treated as a clear: the doors that CLEAR say so out loud.
 	unitClear := *unit == "-"
 	resolvedUnit := *unit
@@ -585,17 +589,17 @@ func runRoute(args []string) {
 	}
 	if unitSet && !unitClear {
 		if *unit == "" {
-			log.Fatal(`route: -unit "" is refused — use "-unit -" to clear the stamp, or name the unit that owns this route's process (e.g. -unit console.service)`)
+			log.Fatal(`route: --unit "" is refused — use "--unit -" to clear the stamp, or name the unit that owns this route's process (e.g. --unit console.service)`)
 		}
 		if !registry.ValidUnitName(*unit) {
 			log.Fatalf("route: unit %q: want a systemd service unit name (e.g. console.service), or \"-\" to clear the stamp", *unit)
 		}
 	}
 	if *tunnel != "" && *app != "" {
-		log.Fatal("route: -tunnel is only supported with -host — bulk -app tunnel repointing is not implemented\n\n" + usage)
+		log.Fatal("route: --tunnel is only supported with --host — bulk --app tunnel repointing is not implemented\n\n" + usage)
 	}
 	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet && !unitSet {
-		log.Fatal(`route: at least one of -channel, -environment, -tunnel, -grant, -revoke, -hibernate, -backing or -unit is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+		log.Fatal(`route: at least one of --channel, --environment, --tunnel, --grant, --revoke, --hibernate, --backing or --unit is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -617,27 +621,27 @@ func runRoute(args []string) {
 	// only "refused" would not notice. Same wording as checkEnvironmentFlag's
 	// (appconfig_cli.go), which every `carlos env`/`secrets` verb uses.
 	if *environment == "default" {
-		log.Fatal(`route: -environment default is refused: "default" already names the base bundle ` +
-			"(config.json) every route gets when nothing is bound — use \"-environment -\" to clear a binding back to it")
+		log.Fatal(`route: --environment default is refused: "default" already names the base bundle ` +
+			"(config.json) every route gets when nothing is bound — use \"--environment -\" to clear a binding back to it")
 	}
 	if *environment != "" && !envClear && !appconfig.ValidEnvironmentName(*environment) {
 		log.Fatalf("route: %q is not a valid environment name — want [a-z0-9-]{1,32}", *environment)
 	}
 	// resolvedEnv is what actually lands in the registry column: "" either
-	// because -environment was never given (untouched — see the write step)
+	// because --environment was never given (untouched — see the write step)
 	// or because it was explicitly cleared.
 	resolvedEnv := *environment
 	if envClear {
 		resolvedEnv = ""
 	}
-	// tunnelClear is the same "-" clear sentinel as -environment's, checked
+	// tunnelClear is the same "-" clear sentinel as --environment's, checked
 	// before ValidTunnelName for the same reason envClear precedes
 	// ValidEnvironmentName above: a bare hyphen fits [a-z0-9-]{1,32} and
-	// would otherwise be treated as a real tunnel name. Unlike -environment
+	// would otherwise be treated as a real tunnel name. Unlike --environment
 	// there is no reserved name and no bucket to validate EXISTENCE against
 	// here — a tunnel name only becomes real once the host-agent dials in
 	// under it (later work in this feature) — but the shape itself is
-	// checked, same as -environment's, since this name is later matched
+	// checked, same as --environment's, since this name is later matched
 	// against a dialed-in identity and may build keys.
 	tunnelClear := *tunnel == "-"
 	if *tunnel != "" && !tunnelClear && !registry.ValidTunnelName(*tunnel) {
@@ -693,9 +697,9 @@ func runRoute(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		// -account-id supersedes -account here as everywhere, including
+		// --account-id supersedes --account here as everywhere, including
 		// over the "all" escape hatch: someone who names one account by
-		// its sqid means that account, not every account, whatever -account
+		// its sqid means that account, not every account, whatever --account
 		// happens to still hold from a script's defaults.
 		var wantAcct string
 		if strings.TrimSpace(*acctIDFilter) != "" {
@@ -714,35 +718,35 @@ func runRoute(args []string) {
 				// A bulk sweep changing every tenant's platform-minted route
 				// in one command is a different, riskier operation than
 				// "move this app's ordinary routes" — Platform routes stay
-				// opt-in, one -host at a time. (Platform+Canary routes are
-				// refused even via -host — see platformCanaryOwnedRow,
+				// opt-in, one --host at a time. (Platform+Canary routes are
+				// refused even via --host — see platformCanaryOwnedRow,
 				// applied structurally below for every candidate, not just
 				// here — so this exclusion is belt-and-braces for those, but
 				// load-bearing for a plain Platform apex.)
-				warnf(os.Stdout, "%s: skipped — platform-minted route; use -host %s to change it explicitly\n", rt.Host, rt.Host)
+				warnf(os.Stdout, "%s: skipped — platform-minted route; use --host %s to change it explicitly\n", rt.Host, rt.Host)
 				continue
 			}
 			candidates = append(candidates, rt)
 		}
 		if len(candidates) == 0 {
-			log.Fatalf("route: no non-platform routes for app %q (with the given -account filter, if any)", *app)
+			log.Fatalf("route: no non-platform routes for app %q (with the given --account filter, if any)", *app)
 		}
 	}
 
 	// Pass 1: resolve every candidate's rail(s) WITHOUT writing anything. A
-	// check-then-write-per-route loop can leave an -app bulk half-repointed
+	// check-then-write-per-route loop can leave an --app bulk half-repointed
 	// if a later route fails after earlier ones already wrote (CRITICAL 1) —
 	// so every route's verdict, on EVERY axis touched, is known before the
 	// first write happens.
 	//
 	// The Platform+Canary refusal is decided HERE, for every candidate,
-	// rather than only in the -host branch above — a shared function both
-	// forms go through — so it holds structurally even though only -host can
-	// reach a Platform+Canary route today (-app already excludes every
+	// rather than only in the --host branch above — a shared function both
+	// forms go through — so it holds structurally even though only --host can
+	// reach a Platform+Canary route today (--app already excludes every
 	// Platform route). See runRoute's doc comment for why this refusal has
 	// no override and applies to ANY channel change, not only leaving
 	// canary/* — and why it is Channel-specific, never blocking the
-	// -environment axis.
+	// --environment axis.
 	type verdictKind int
 	const (
 		vNeedsCheck    verdictKind = iota // routeVersionCheck resolves this below
@@ -759,7 +763,7 @@ func runRoute(args []string) {
 		kind verdictKind
 		note string
 	}
-	// chanVerdicts stays nil (len 0) when -channel was not given, so every
+	// chanVerdicts stays nil (len 0) when --channel was not given, so every
 	// loop below that ranges over it is naturally a no-op — that IS the
 	// "channel axis untouched" state, not a special case to guard against.
 	var chanVerdicts []verdict
@@ -786,7 +790,7 @@ func runRoute(args []string) {
 						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
 						"on every pass; a change here is reverted within seconds of the next serial bump.\n"+
 						"Change it where it lives:\n"+
-						"  carlos instances set-channel -app %s -host %s -channel %s",
+						"  carlos instances set-channel --app %s --host %s --channel %s",
 					from, release.RouteAccount(rt), rt.App, rt.Host,
 					rt.App, rt.Host, *channel)}
 			default:
@@ -856,14 +860,14 @@ func runRoute(args []string) {
 		envVerdicts = make([]envVerdict, len(candidates))
 		var store release.Store
 		// existsByApp caches one ListEnvironments call per distinct
-		// (account, app) among the candidates (an -app -account all sweep can
+		// (account, app) among the candidates (an --app --account all sweep can
 		// span several accounts), mirroring the channel rail's "resolve once"
 		// pattern — never opened at all when every candidate is already bound
 		// to the target or the operator is clearing (envClear needs no bucket
 		// check per the doc comment above). The key is BOTH halves of the
 		// query it caches: keyed on account alone (2026-08-02 review, MINOR
 		// 6) it would approve a bundle that exists for a different app in the
-		// same account. Unreachable today — -app fixes rt.App and -host has
+		// same account. Unreachable today — --app fixes rt.App and --host has
 		// one candidate — which is exactly why it is worth keying correctly
 		// now rather than after a future widening.
 		existsByApp := map[string]map[string]bool{}
@@ -913,7 +917,7 @@ func runRoute(args []string) {
 					envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
 				} else {
 					envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eMissing, note: fmt.Sprintf(
-						"environment %q does not exist for %s/%s — create it first with `carlos env set -app %s -environment %s ...`",
+						"environment %q does not exist for %s/%s — create it first with `carlos env set --app %s --environment %s ...`",
 						*environment, acct, rt.App, rt.App, *environment)}
 				}
 			}
@@ -922,7 +926,7 @@ func runRoute(args []string) {
 
 	// Pass 2: any refusal, on EITHER axis, aborts the WHOLE batch — print
 	// every one, write nothing. This is what makes the combined
-	// -channel/-environment invocation atomic: neither axis's write call
+	// --channel/--environment invocation atomic: neither axis's write call
 	// below is reached unless every candidate cleared both rails.
 	var refusals []string
 	var toWrite []string
@@ -936,14 +940,14 @@ func runRoute(args []string) {
 			if *allowVersionChange {
 				toWrite = append(toWrite, v.rt.Host)
 			} else {
-				refusals = append(refusals, fmt.Sprintf("%s: %s (use -allow-version-change to override)", v.rt.Host, v.note))
+				refusals = append(refusals, fmt.Sprintf("%s: %s (use --allow-version-change to override)", v.rt.Host, v.note))
 			}
 		case vUnproven:
 			refusals = append(refusals, fmt.Sprintf(
-				"%s: %s — refusing regardless of -allow-version-change: the comparison itself is unproven", v.rt.Host, v.note))
+				"%s: %s — refusing regardless of --allow-version-change: the comparison itself is unproven", v.rt.Host, v.note))
 		case vPlatformOwned, vRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
-				"%s: %s — refusing regardless of -allow-version-change: no flag overrides a column this verb does not own",
+				"%s: %s — refusing regardless of --allow-version-change: no flag overrides a column this verb does not own",
 				v.rt.Host, v.note))
 		}
 	}
@@ -961,8 +965,8 @@ func runRoute(args []string) {
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
 	}
-	// The tunnel rail: -host only (the -app refusal above guarantees exactly
-	// one candidate whenever -tunnel is set), and unlike -channel/-environment
+	// The tunnel rail: --host only (the --app refusal above guarantees exactly
+	// one candidate whenever --tunnel is set), and unlike --channel/--environment
 	// there is no existence check — a tunnel only becomes real once the
 	// host-agent dials in under that name, so there is no bucket store to
 	// consult yet. Same Platform+Canary refusal as the other two axes, for
@@ -1025,7 +1029,7 @@ func runRoute(args []string) {
 	}
 	// The tunnel axis writes independently of the channel/environment switch
 	// above — it has no bulk sibling to combine into their transactions (it
-	// is always exactly one candidate; see the -app refusal above), so there
+	// is always exactly one candidate; see the --app refusal above), so there
 	// is nothing for it to be atomic WITH.
 	if tunnelWillWrite && !*dryRun {
 		if err := r.SetTunnel(candidates[0].Host, resolvedTunnel); err != nil {
@@ -1085,8 +1089,8 @@ func runRoute(args []string) {
 // canary/*) makes `followed` false, and the next pass re-Upserts the whole
 // row from mintedRoute's derived values.
 //
-// One function, both axes: -channel because the reconciler re-derives that
-// column, -environment because it rebuilds the row the column lives on
+// One function, both axes: --channel because the reconciler re-derives that
+// column, --environment because it rebuilds the row the column lives on
 // (2026-08-02 review, IMPORTANT 4).
 func platformCanaryOwnedRow(rt registry.Route) bool {
 	return rt.Platform && rt.Canary
@@ -1126,7 +1130,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 		// Refuse rather than repair: this column is written only by SetCaps,
 		// so an unparseable value means a hand edit, and rewriting it here
 		// would silently decide which half of somebody's edit survived.
-		log.Fatalf("route: %s: %v — fix the row with `carlos route -host %s -grant/-revoke` from a known-good state, never by hand",
+		log.Fatalf("route: %s: %v — fix the row with `carlos route --host %s --grant/--revoke` from a known-good state, never by hand",
 			rt.Host, err, rt.Host)
 	}
 
@@ -1188,7 +1192,7 @@ func capsLabel(col string) string {
 	return col
 }
 
-// grantRail is everything a -grant/-revoke can be refused for from the ROW
+// grantRail is everything a --grant/--revoke can be refused for from the ROW
 // alone: the token's own validity, plus the two structural refusals. Pure, so
 // every refusal is table-testable without a registry.
 //
@@ -1241,7 +1245,7 @@ func portGrantConflict(routes []registry.Route, host, tok string) error {
 		}
 		if g.Has(tok) {
 			return fmt.Errorf("%s is already granted to %s on this box — a privileged port can be held by exactly one process on one machine; "+
-				"revoke it there first (`carlos route -host %s -revoke %s`)", tok, other.Host, other.Host, tok)
+				"revoke it there first (`carlos route --host %s --revoke %s`)", tok, other.Host, other.Host, tok)
 		}
 	}
 	return nil
@@ -1255,7 +1259,7 @@ func portGrantConflict(routes []registry.Route, host, tok string) error {
 // Resolution follows this verb's existing doctrine exactly. A PROVEN daemon
 // refuses; an UNPROVEN comparison (no pubkey, no store, an unresolvable
 // channel, a bad signature, an unreadable manifest) also refuses, because "I
-// could not find out" is never a licence. -hibernate=false needs no proof and
+// could not find out" is never a licence. --hibernate=false needs no proof and
 // always proceeds: stopping a route from hibernating can never contradict a
 // declaration.
 func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool) {
@@ -1271,7 +1275,7 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 		store, pub := deploymentReadSeam()
 		daemon, note, proven := routeDaemonCheck(context.Background(), store, pub, release.RouteAccount(rt), rt)
 		if !proven {
-			log.Fatalf("route: %s: -hibernate refused: %s — refusing regardless: the comparison itself is unproven, and %q is never a licence",
+			log.Fatalf("route: %s: --hibernate refused: %s — refusing regardless: the comparison itself is unproven, and %q is never a licence",
 				rt.Host, note, "I could not find out")
 		}
 		if daemon {
@@ -1313,7 +1317,7 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 //     anything to back. A service or static route has no ExecStart to move.
 //   - a UNIT-STAMPED row may not be moved TO unit backing. That is the same
 //     forbidden state unitRail guards from the other side, reached in the
-//     other order (`-unit X` first, `-backing unit` second), and it has to be
+//     other order (`--unit X` first, `--backing unit` second), and it has to be
 //     refused at both ends or the pair is only half-guarded.
 //   - the value is "" or BackingUnit, checked at the flag before the
 //     registry is even opened.
@@ -1373,7 +1377,7 @@ func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dr
 func backingRail(rt registry.Route, backing string) error {
 	if backing == registry.BackingUnit && rt.Unit != "" {
 		return fmt.Errorf("route names the unit %s — a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
-			"so a second unit name would be two answers to one question. Clear the stamp first: `carlos route -host %s -unit -`", rt.Unit, rt.Host, rt.Host)
+			"so a second unit name would be two answers to one question. Clear the stamp first: `carlos route --host %s --unit -`", rt.Unit, rt.Host, rt.Host)
 	}
 	if rt.Platform {
 		return fmt.Errorf("Platform route — a platform alias is a second name for one process, so a unit of its own would " +
@@ -1387,7 +1391,7 @@ func backingRail(rt registry.Route, backing string) error {
 }
 
 // runRouteUnit stamps the systemd unit that owns a route's process — the door
-// issue #110 needed. A console is an addr-backed route (`-addr
+// issue #110 needed. A console is an addr-backed route (`--addr
 // 127.0.0.1:8090`) under an operator-run console.service: the adopt pass's
 // restart dispatch could reach it by neither of its arms, so promote → adopt
 // stamped a new Version, and with it the edge's X-Carlos-Version header,
@@ -1455,7 +1459,7 @@ func runRouteUnit(r *registry.Registry, rt registry.Route, unit string, dryRun b
 func unitRail(rt registry.Route) error {
 	if rt.Backing == registry.BackingUnit {
 		return fmt.Errorf("unit-backed route — its process is the carlos-app@%s unit the platform derives and already restarts, "+
-			"so a second unit name here would be two answers to one question (drop the backing first with `carlos route -backing \"\"` if this route really is owned by a bespoke service)", rt.Host)
+			"so a second unit name here would be two answers to one question (drop the backing first with `carlos route --backing \"\"` if this route really is owned by a bespoke service)", rt.Host)
 	}
 	return nil
 }
@@ -1481,9 +1485,9 @@ func backingWord(backing string) string {
 }
 
 // daemonHibernateRefusal is the one sentence both doors say — `carlos route
-// -hibernate` and `carlos add -hibernate` — so an operator who meets it at
+// --hibernate` and `carlos add --hibernate` — so an operator who meets it at
 // one of them recognises it at the other.
-const daemonHibernateRefusal = "-hibernate is refused for a route whose release declares the `daemon` capability: " +
+const daemonHibernateRefusal = "--hibernate is refused for a route whose release declares the `daemon` capability: " +
 	"a daemon is long-running BY DECLARATION — the platform enables it, starts it and restarts it on adopt — " +
 	"and hibernating it would have the activator stop the very process that declaration exists to keep up"
 
@@ -1541,7 +1545,7 @@ func routeDaemonCheck(ctx context.Context, store release.Store, pub ed25519.Publ
 // openStore's log.Fatal is right for a verb that cannot do its job without a
 // store; it is wrong here, where "no store configured" is an ANSWER the
 // caller has to weigh — `carlos add` proceeds on it (provision time, no
-// bucket yet), `carlos route -hibernate` refuses on it.
+// bucket yet), `carlos route --hibernate` refuses on it.
 func deploymentReadSeam() (release.Store, ed25519.PublicKey) {
 	var pub ed25519.PublicKey
 	if b := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); b != "" {
@@ -1571,7 +1575,7 @@ func deploymentReadSeam() (release.Store, ed25519.PublicKey) {
 //   - safe=true: the comparison resolved and the two sides agree — proceed
 //     unconditionally, nothing changes.
 //   - safe=false, overridable=true: the comparison resolved and the two
-//     sides genuinely disagree — -allow-version-change is the intended door.
+//     sides genuinely disagree — --allow-version-change is the intended door.
 //   - safe=false, overridable=false: nothing here PROVES what would change
 //     (no pubkey, an unresolvable channel, a bad signature) — never
 //     overridable.
@@ -1581,7 +1585,7 @@ func deploymentReadSeam() (release.Store, ed25519.PublicKey) {
 // called for Kind == instance, though, so a static route (or an instance
 // never yet adopted) always has Version == "" — comparing that against a
 // resolved target would either garble the message or force
-// -allow-version-change unconditionally. For those, the only available proxy
+// --allow-version-change unconditionally. For those, the only available proxy
 // is what the route's CURRENT channel resolves to, compared against the
 // target — both sides read through the identical release.Channel path the
 // runtime itself uses.
@@ -1615,13 +1619,13 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 		current.Version, target.Version, fromChannel, current.Version, toChannel, target.Version), false, true
 }
 
-// accountFlags registers the -account/-account-id pair (and the -registry
-// seam) every app verb carries. -account takes a sqid OR a name, resolved
+// accountFlags registers the --account/--account-id pair (and the --registry
+// seam) every app verb carries. --account takes a sqid OR a name, resolved
 // symmetrically against the registry's materialized accounts — neither space
 // wins, so a name that collides with some other account's sqid is refused,
-// not silently redirected. -account-id is the way out of that refusal, and
+// not silently redirected. --account-id is the way out of that refusal, and
 // the reference a script should carry: a sqid, matched as a sqid only, never
-// looked up as a name. -account defaults to the built-in ops account, so a
+// looked up as a name. --account defaults to the built-in ops account, so a
 // single-tenant deployment never types either flag. Reads fall back to the
 // legacy unqualified keys either way, so an unmigrated app keeps working.
 //
@@ -1629,7 +1633,7 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 // resolved value alone, because resolution has to happen AFTER fs.Parse —
 // and it opens the registry, which a verb that never uses the account should
 // not pay for. The raw pointer exists for API mode (cli.go's four
-// console-API verbs): they must send the -account value verbatim (a
+// console-API verbs): they must send the --account value verbatim (a
 // developer laptop has no local registry to resolve it against, and the
 // console does its own resolution against the caller's memberships), and
 // reading it straight off this return value keeps that path from being
@@ -1641,8 +1645,8 @@ func accountFlags(fs *flag.FlagSet) (raw, rawID *string, resolve func() string) 
 	// resolveAccount reads "" as ops exactly as it always has, so box and
 	// script behavior is unchanged.
 	acct := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one; ops in direct mode)")
-	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
-	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves -account)")
+	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account; this is the flag an ambiguity error tells you to use")
+	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves --account)")
 	return acct, acctID, func() string { return resolveAccount(*regPath, *acct, *acctID) }
 }
 
@@ -1690,7 +1694,7 @@ func releaseSigner() release.Signer {
 	blob := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_GRANT"))
 	if blob == "" {
 		if release.IsScopedSeed(raw) {
-			log.Fatal("CARLOS_RELEASE_KEY holds a scoped key but CARLOS_RELEASE_GRANT is not set — a scoped key alone proves nothing; set the grant blob that was printed beside the key by `carlos release-keygen -scope`")
+			log.Fatal("CARLOS_RELEASE_KEY holds a scoped key but CARLOS_RELEASE_GRANT is not set — a scoped key alone proves nothing; set the grant blob that was printed beside the key by `carlos release-keygen --scope`")
 		}
 		return release.RootSigner(key)
 	}
@@ -1717,31 +1721,32 @@ func publicKey() ed25519.PublicKey {
 
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := fs.String("version", "", "version (git short sha); omit to mint the next iteration under the app's version target")
+	ver := versionFlag(fs, "version (git short sha); omit to mint the next iteration under the app's version target")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
 	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
 	notes := fs.String("notes", "", "changelog fragment for this release")
-	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with -notes)")
+	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	// -version is no longer required: with a version target set, the next
+	// --version is no longer required: with a version target set, the next
 	// iteration under it is inferable, and inferring it is the whole point of
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	usage := "usage: carlos ship -app <a> [-version <sha>] [-label <one line>] [-notes <text> | -notes-file <file>] [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>"
+	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] <files-or-site-dir>"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
 
-	// -notes and -notes-file are two spellings of ONE manifest field, so both
+	// --notes and --notes-file are two spellings of ONE manifest field, so both
 	// together is a refusal rather than a precedence rule nobody remembers.
 	if *notes != "" && *notesFile != "" {
-		log.Fatal("pass -notes or -notes-file, not both")
+		log.Fatal("pass --notes or --notes-file, not both")
 	}
 	noteText := *notes
 	if *notesFile != "" {
@@ -1768,10 +1773,10 @@ func runShip(args []string) {
 	// release.Ship and API mode again in the console, but neither of those is
 	// where a human is standing.
 	// Validated against the app NAME, which may still be empty here when
-	// -app is left to resolution — so with an omitted -app the read happens
+	// --app is left to resolution — so with an omitted --app the read happens
 	// again after resolution (below), and this pre-split pass only runs
 	// when the name is already known. Both doors still refuse the same
-	// bytes with the same message; an omitted -app just moves the moment.
+	// bytes with the same message; an omitted --app just moves the moment.
 	var capsSet *caps.Set
 	if *app != "" {
 		var err error
@@ -1790,8 +1795,8 @@ func runShip(args []string) {
 		// a muted "account: …" line — or the whole interactive chooser — on
 		// the terminal, and a prompt with no console named yet is a question
 		// with no context. The account is still resolved HERE, not inside
-		// runShipAPI: resolvedAccount fatals (on a name in -account-id, or
-		// an ambiguous omitted -account), and log.Fatal skips every deferred
+		// runShipAPI: resolvedAccount fatals (on a name in --account-id, or
+		// an ambiguous omitted --account), and log.Fatal skips every deferred
 		// function — which is the one thing runShipAPI exists to avoid (its
 		// static branch defers the cleanup of a scratch tarball up to
 		// 256MiB). Resolved before the call, the refusal lands before
@@ -1800,7 +1805,7 @@ func runShip(args []string) {
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
 		if *app == "" {
-			// -app came from resolution: the capability block is validated
+			// --app came from resolution: the capability block is validated
 			// now, against the real name.
 			capsSet, err = readCapabilities(*capsFile, app2)
 			if err != nil {
@@ -1865,7 +1870,7 @@ func runShip(args []string) {
 			log.Fatal(err)
 		}
 		if vt == nil {
-			log.Fatal("no -version and no version target set — set one with `carlos version target -app " + *app + " <semver>`, or pass -version")
+			log.Fatal("no --version and no version target set — set one with `carlos version target --app " + *app + " <semver>`, or pass --version")
 		}
 		t, ok := release.ParseSemVer(vt.Target)
 		if !ok {
@@ -1889,7 +1894,7 @@ func runShip(args []string) {
 		// labels and notes existed.
 		Label: *label,
 		Notes: noteText,
-		// nil when -capabilities was not given: omitempty then keeps the
+		// nil when --capabilities was not given: omitempty then keeps the
 		// manifest bytes byte-identical to what this verb wrote yesterday.
 		Capabilities: capsSet,
 	}
@@ -1911,7 +1916,7 @@ func runShip(args []string) {
 //
 // An empty path means no declaration: nil, and a manifest byte-identical to
 // yesterday's. An explicit `null` in the file is refused rather than folded
-// into nil — a human who passed -capabilities meant to declare something, and
+// into nil — a human who passed --capabilities meant to declare something, and
 // silently shipping nothing is the config-that-lies failure mode.
 func readCapabilities(path, app string) (*caps.Set, error) {
 	if path == "" {
@@ -1919,17 +1924,17 @@ func readCapabilities(path, app string) (*caps.Set, error) {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("ship: -capabilities: %w", err)
+		return nil, fmt.Errorf("ship: --capabilities: %w", err)
 	}
 	var set *caps.Set
 	if err := json.Unmarshal(raw, &set); err != nil {
-		return nil, fmt.Errorf("ship: -capabilities %s: %w", path, err)
+		return nil, fmt.Errorf("ship: --capabilities %s: %w", path, err)
 	}
 	if set == nil {
-		return nil, fmt.Errorf("ship: -capabilities %s: the file declares null — omit the flag to ship no capabilities", path)
+		return nil, fmt.Errorf("ship: --capabilities %s: the file declares null — omit the flag to ship no capabilities", path)
 	}
 	if err := caps.ValidCapabilities(app, set); err != nil {
-		return nil, fmt.Errorf("ship: -capabilities %s: %w", path, err)
+		return nil, fmt.Errorf("ship: --capabilities %s: %w", path, err)
 	}
 	for _, n := range set.Notes() {
 		fmt.Fprintf(stdout, "%s\n", n)
@@ -1940,12 +1945,12 @@ func readCapabilities(path, app string) (*caps.Set, error) {
 // shipTargetRe validates a binary artifact's part name client-side, against
 // the exact shape the server enforces (targetRe, internal/console/apicli.go)
 // — checked here too so a malformed name (a build filename shipped without
-// -target, say) is refused before a single byte crosses the wire, rather
+// --target, say) is refused before a single byte crosses the wire, rather
 // than after paying for the whole upload and hitting the server's own 400.
 var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
-// runShipAPI is runShip's API-mode body: acct is the caller's -account /
-// -account-id as apiAccount read them, and goes straight to the console
+// runShipAPI is runShip's API-mode body: acct is the caller's --account /
+// --account-id as apiAccount read them, and goes straight to the console
 // (never acctOf/resolveAccount — there is no local registry to resolve
 // against on a developer laptop). It arrives already resolved because
 // apiAccount can fatal, and nothing that fatals may run inside this
@@ -2010,7 +2015,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 		for name, path := range files {
 			if !shipTargetRe.MatchString(name) {
 				return fmt.Errorf("ship: invalid artifact name %q (from %s) — want a GOOS-GOARCH shape like linux-arm64 "+
-					"(pass -target to name a single file explicitly)", name, path)
+					"(pass --target to name a single file explicitly)", name, path)
 			}
 		}
 	}
@@ -2031,7 +2036,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if err != nil {
 		return err
 	}
-	// res.Version, never ver: when the caller passed no -version the CONSOLE
+	// res.Version, never ver: when the caller passed no --version the CONSOLE
 	// minted one from the app's target, and the response is the only place
 	// that name exists. It echoes the sent version verbatim otherwise, so
 	// this is the right thing to print on both paths rather than two.
@@ -2046,16 +2051,17 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 // runPromote points a channel at a shipped version, with the ladder enforced:
 // beta is entered from edge and stable from beta, so "it was signed off on
 // beta" means something. Canary channels are never refused (the fleet runs on
-// them), a repeated command is a no-op success, and -hotfix is the one
+// them), a repeated command is a no-op success, and --hotfix is the one
 // bypass — explicit, so it can be seen.
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos promote -app <a> [-hotfix] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <version> <channel>"
+	usage := "usage: carlos promote --app <a> [--hotfix] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <version> <channel>"
 	if fs.NArg() != 2 {
 		log.Fatal(usage)
 	}
@@ -2066,7 +2072,7 @@ func runPromote(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		// -hotfix now travels over the wire (release pipelines v2, Task 10):
+		// --hotfix now travels over the wire (release pipelines v2, Task 10):
 		// handleAPIPromote reads it strictly after its own rules decision
 		// (its doc comment), so this is never itself a way past a channel's
 		// declared rules — only past the ladder's ORDER check, exactly as it
@@ -2143,11 +2149,12 @@ func promoteActor() string {
 
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos channels -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos channels --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -2235,11 +2242,12 @@ func runChannels(args []string) {
 // program, typed by every install script there is.
 func runVersionTarget(args []string) {
 	fs := flag.NewFlagSet("version target", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read or set through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos version target -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [<semver>]"
+	usage := "usage: carlos version target --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [<semver>]"
 	if fs.NArg() > 1 {
 		log.Fatal(usage)
 	}
@@ -2258,7 +2266,7 @@ func runVersionTarget(args []string) {
 		// from "none".
 		unset := func() {
 			mutedf(stdout, "no version target set\n")
-			mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", app2)
+			mutedf(stdout, "  set one with: carlos version target --app %s 0.1.0\n", app2)
 		}
 		if fs.NArg() == 0 {
 			vt, err := sess.versionTarget(context.Background(), acct, app2)
@@ -2288,7 +2296,7 @@ func runVersionTarget(args []string) {
 	}
 	unset := func() {
 		mutedf(stdout, "no version target set\n")
-		mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", *app)
+		mutedf(stdout, "  set one with: carlos version target --app %s 0.1.0\n", *app)
 	}
 	acct := acctOf()
 	s := openStore()
@@ -2396,11 +2404,12 @@ func localReleases(ctx context.Context, s release.Store, acct, app string) ([]re
 // there to run".
 func runReleases(args []string) {
 	fs := flag.NewFlagSet("releases", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos releases -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos releases --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -2430,7 +2439,7 @@ func runReleases(args []string) {
 	}
 
 	if len(rows) == 0 {
-		mutedf(stdout, "no releases yet — carlos ship -app %s <files>\n", appName)
+		mutedf(stdout, "no releases yet — carlos ship --app %s <files>\n", appName)
 		return
 	}
 	w := newTable(stdout)
@@ -2447,11 +2456,12 @@ func runReleases(args []string) {
 
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
+	usage := "usage: carlos rollback --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <channel>"
+	fs.Usage = flagUsage(fs, usage)
 	fs.Parse(args)
-	usage := "usage: carlos rollback -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <channel>"
 	if fs.NArg() != 1 {
 		log.Fatal(usage)
 	}
@@ -2494,39 +2504,39 @@ func runRollback(args []string) {
 const ledgerUsage = `usage: carlos ledger <command>
 
 commands:
-  append  -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->
+  append  --app <a> [--account <acct>] [--account-id <sqid>] <ledger> <entry.json|->
                                        append one JSON entry to the chain —
                                        reads the file, or stdin with "-";
                                        validated as JSON before it is sent
-  head    -app <a> [-account <acct>] [-account-id <sqid>] <ledger>
+  head    --app <a> [--account <acct>] [--account-id <sqid>] <ledger>
                                        print the chain's HEAD.json verbatim
-  list    -app <a> [-account <acct>] [-account-id <sqid>]
+  list    --app <a> [--account <acct>] [--account-id <sqid>]
                                        list this app's ledger names and its
                                        publish manifest (what's public, if
                                        anything)
-  publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>...
+  publish --app <a> [--account <acct>] [--account-id <sqid>] [--public=true|false] [--title <t>] <ledger>...
                                        add these ledgers to what this app
                                        serves publicly (additive: the ones
                                        already public stay public, and an
-                                       omitted -title keeps the stored one);
-                                       -public=false removes just these,
+                                       omitted --title keeps the stored one);
+                                       --public=false removes just these,
                                        taking the app private only when
                                        nothing is left
-  blob    -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>...
+  blob    --app <a> [--account <acct>] [--account-id <sqid>] <ledger> <file>...
                                        upload one or more content-addressed
                                        blobs (create-only; re-upload of
                                        identical bytes is a no-op)
-  verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
+  verify  --app <a> --account <sqid> --url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
                                        NO credentials, so anyone can check a
-                                       published ledger. -account here is the
+                                       published ledger. --account here is the
                                        account SQID, not a name: the public
                                        status-host path is keyed by sqid.
 
-Every sub above except "verify -url" goes through the console API — this
+Every sub above except "verify --url" goes through the console API — this
 terminal never touches bucket credentials directly (open-ledgers design
-spec §2.3). [-console
+spec §2.3). [--console
 <origin>] picks which logged-in console when more than one is configured.
 `
 
@@ -2557,7 +2567,7 @@ func RunLedger(args []string) {
 
 // ledgerAPISession resolves this terminal's console session for a ledger
 // sub-verb that writes or reads through the console (every sub except
-// `verify -url`, which never calls this at all). Unlike promote/channels/
+// `verify --url`, which never calls this at all). Unlike promote/channels/
 // rollback/ship, ledgers have no direct-bucket mode to fall back to — spec
 // §2.3 is unconditional: a contributor machine gets no bucket credentials,
 // full stop. resolveMode returning (nil, nil) means CARLOS_DEPLOYMENT_BUCKET
@@ -2572,36 +2582,37 @@ func ledgerAPISession(consoleFlag string) *apiSession {
 	}
 	if sess == nil {
 		log.Fatal("carlos ledger always goes through the console API — no bucket credentials in a terminal " +
-			"(spec §2.3); run carlos auth login -console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
+			"(spec §2.3); run carlos auth login --console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
 	}
 	return sess
 }
 
 // ledgerAccountFlags registers the account flags a ledger verb has, in
-// place of accountFlags. accountFlags also registers -registry, the local
+// place of accountFlags. accountFlags also registers --registry, the local
 // registry database that resolves an account name in DIRECT-bucket mode —
 // and ledgerAPISession refuses direct mode outright (spec §2.3: no bucket
-// credentials in a terminal). A -registry flag on these verbs is therefore
+// credentials in a terminal). A --registry flag on these verbs is therefore
 // dead: nothing here ever opens a registry, and offering the flag advertises
 // a mode that does not exist. The account is resolved server-side, by the
-// console, against the caller's own memberships — which is why -account
+// console, against the caller's own memberships — which is why --account
 // takes a sqid OR a name here and needs no local database to do it —
-// and why -account-id needs no local database either: it rides the wire as
+// and why --account-id needs no local database either: it rides the wire as
 // ?exact=sqid, the console-side switch that makes the segment match as a
 // sqid only, so the console's own symmetric resolution can never name-match
 // it.
 func ledgerAccountFlags(fs *flag.FlagSet) (raw, rawID *string) {
 	return fs.String("account", "", "account (sqid or name) the app belongs to — resolved by the console (default: your only account, or the configured/chosen one)"),
-		fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+		fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 }
 
 func runLedgerAppend(args []string) {
 	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos ledger append -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->"
+	usage := "usage: carlos ledger append --app <a> [--account <acct>] [--account-id <sqid>] <ledger> <entry.json|->"
 	if fs.NArg() != 2 {
 		log.Fatal(usage)
 	}
@@ -2644,11 +2655,12 @@ func runLedgerAppend(args []string) {
 // a JSON blob.
 func runLedgerHead(args []string) {
 	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos ledger head -app <a> [-account <acct>] [-account-id <sqid>] <ledger>"
+	usage := "usage: carlos ledger head --app <a> [--account <acct>] [--account-id <sqid>] <ledger>"
 	if fs.NArg() != 1 {
 		log.Fatal(usage)
 	}
@@ -2673,11 +2685,12 @@ func runLedgerHead(args []string) {
 
 func runLedgerList(args []string) {
 	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos ledger list -app <a> [-account <acct>] [-account-id <sqid>]"
+	usage := "usage: carlos ledger list --app <a> [--account <acct>] [--account-id <sqid>]"
 
 	sess := ledgerAPISession(*consoleFlag)
 	printUsing(stdout, sess)
@@ -2721,13 +2734,14 @@ func runLedgerList(args []string) {
 
 func runLedgerPublish(args []string) {
 	fs := flag.NewFlagSet("ledger publish", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
-	public := fs.Bool("public", true, "serve these ledgers publicly (-public=false unpublishes)")
+	public := fs.Bool("public", true, "serve these ledgers publicly (--public=false unpublishes)")
 	title := fs.String("title", "", "display title for the published set")
 	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos ledger publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>..."
+	usage := "usage: carlos ledger publish --app <a> [--account <acct>] [--account-id <sqid>] [--public=true|false] [--title <t>] <ledger>..."
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -2766,11 +2780,12 @@ func runLedgerPublish(args []string) {
 
 func runLedgerBlob(args []string) {
 	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos ledger blob -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>..."
+	usage := "usage: carlos ledger blob --app <a> [--account <acct>] [--account-id <sqid>] <ledger> <file>..."
 	if fs.NArg() < 2 {
 		log.Fatal(usage)
 	}
@@ -2803,19 +2818,20 @@ func runLedgerBlob(args []string) {
 // runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a
 // published chain needs no console session and no credential at all (spec
 // §2.5): it is a plain HTTPS walk against the public status-host, which is
-// the entire point of publishing one. -account here is the account SQID,
+// the entire point of publishing one. --account here is the account SQID,
 // not a name — the public path is keyed by sqid (apimode.go's apiPath, by
 // contrast, accepts either, because the console resolves a name against the
 // caller's own memberships; there is no caller and no membership check
 // here).
 func runLedgerVerify(args []string) {
 	fs := flag.NewFlagSet("ledger verify", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	account := fs.String("account", "", "account SQID (not name) — the public status-host path is keyed by sqid")
 	urlBase := fs.String("url", "", "public status-host base URL, e.g. https://status.example.com — no credentials needed")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *app == "" || *account == "" || *urlBase == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos ledger verify -app <a> -account <sqid> -url <https://status-host> <ledger>")
+		log.Fatal("usage: carlos ledger verify --app <a> --account <sqid> --url <https://status-host> <ledger>")
 	}
 	name := fs.Arg(0)
 	if !ledger.ValidName(name) {
@@ -2839,11 +2855,11 @@ const defaultGrantTTL = 90 * 24 * time.Hour
 // runKeygen has two modes in one verb, because they mint the same kind of
 // thing for the same deployment.
 //
-// Without -scope it is what it has always been: a fresh root pair, printed as
+// Without --scope it is what it has always been: a fresh root pair, printed as
 // the two variables a deployment is configured with. Nothing about that
 // output or its meaning changes.
 //
-// With -scope it mints a SCOPED key: a fresh pair plus a grant signed by the
+// With --scope it mints a SCOPED key: a fresh pair plus a grant signed by the
 // root key read from CARLOS_RELEASE_KEY (same env discipline as promote — the
 // root key is read, never printed, never written). What comes out is the
 // scoped seed and the grant blob, which travel together. The deployment's
@@ -2855,13 +2871,14 @@ func runKeygen(args []string) {
 	scope := fs.String("scope", "", "mint a SCOPED key for these rungs, comma separated (canary,edge,beta) — stable is never delegable")
 	name := fs.String("name", "", "label for the scoped key; it appears in every refusal it causes")
 	expires := fs.Duration("expires", defaultGrantTTL, "how long the scoped key may sign for (max 8760h)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
 	if *scope == "" {
 		var stray []string
-		fs.Visit(func(f *flag.Flag) { stray = append(stray, "-"+f.Name) })
+		fs.Visit(func(f *flag.Flag) { stray = append(stray, "--"+f.Name) })
 		if len(stray) > 0 {
-			log.Fatalf("%s only apply with -scope; without it this mints the deployment's ROOT key", strings.Join(stray, " and "))
+			log.Fatalf("%s only apply with --scope; without it this mints the deployment's ROOT key", strings.Join(stray, " and "))
 		}
 		seed, pub, err := release.GenerateKey()
 		if err != nil {
@@ -2873,7 +2890,7 @@ func runKeygen(args []string) {
 	}
 
 	if *name == "" {
-		log.Fatal("usage: carlos release-keygen -scope <rungs> -name <label> [-expires <dur>]")
+		log.Fatal("usage: carlos release-keygen --scope <rungs> --name <label> [--expires <dur>]")
 	}
 	if release.IsScopedSeed(os.Getenv("CARLOS_RELEASE_KEY")) {
 		log.Fatal("CARLOS_RELEASE_KEY holds a scoped key: only the ROOT key can mint a grant, which is what makes a scoped key unable to widen itself")
@@ -2907,11 +2924,11 @@ func runKeygen(args []string) {
 // it never publishes. The fleet status page's PUBLISH loop (CollectBox ->
 // WriteBox on every box, BuildFleet -> PublishFleet on the lease holder) runs
 // inside the box agent's own 5-minute tick — there is deliberately no
-// "carlos status publish" here; -live only reads what those ticks wrote.
-const statusUsage = `usage: carlos status -dry-run <dir>
-       carlos status -live
+// "carlos status publish" here; --live only reads what those ticks wrote.
+const statusUsage = `usage: carlos status --dry-run <dir>
+       carlos status --live
 
-  -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
+  --dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
                    through the real CollectBox/WriteBox/BuildFleet/
                    PublishFleet path into <dir>, then read every published
@@ -2920,7 +2937,7 @@ const statusUsage = `usage: carlos status -dry-run <dir>
                    scratch directory before ever pointing this binary at a
                    real bucket.
 
-  -live            read status/boxes/*.json out of the status bucket and print
+  --live            read status/boxes/*.json out of the status bucket and print
                    one line per host: release, tunnel state, memory, load and
                    free disk — raw figures, never published on the public
                    status page. A host that has stopped reporting prints as
@@ -2938,6 +2955,7 @@ func RunStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
 	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
+	fs.Usage = flagUsage(fs, statusUsage)
 	fs.Parse(args)
 
 	if *liveFlag {

@@ -263,7 +263,7 @@ func TestAttachBackfillTakesChannelFromTheExistingRoute(t *testing.T) {
 	)
 	res, ref = fx.srv.attachDomain(context.Background(), acct, "story", other, "", "stable", "paul@keymail.dev")
 	if ref != nil {
-		t.Fatalf("attach with -channel stable: refused %+v", ref)
+		t.Fatalf("attach with --channel stable: refused %+v", ref)
 	}
 	if res.Channel != "stable" {
 		t.Errorf("Channel = %q, want the explicitly named stable", res.Channel)
@@ -537,7 +537,7 @@ func TestAttachAmbiguousChannelRefusesNamingAll(t *testing.T) {
 	// The same attach with the flag supplied goes through.
 	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "stable", "paul@keymail.dev")
 	if ref != nil {
-		t.Fatalf("attach with -channel stable: refused %+v", ref)
+		t.Fatalf("attach with --channel stable: refused %+v", ref)
 	}
 	if res.Channel != "stable" {
 		t.Errorf("Channel = %q, want the named stable", res.Channel)

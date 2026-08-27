@@ -16,7 +16,7 @@
 //	grant    operator-only: provision the declared store and deliver its
 //	         credentials. The one verb here that spends the deployment's
 //	         own money.
-//	rotate   mint a fresh credential; -finish retires the previous one.
+//	rotate   mint a fresh credential; --finish retires the previous one.
 //
 // The output-honesty rule every line here follows is restart.go's: say what
 // was REQUESTED or RECORDED, never what a box has since done with it. A grant
@@ -40,32 +40,32 @@ import (
 
 const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
 
-  create -app <a> [-env-prefix <PREFIX>]
+  create --app <a> [--env-prefix <PREFIX>]
                           declare that this app wants object storage, under
                           an env prefix (default CARLOS_STORE). A request,
                           not a provision: nothing exists in any cloud
                           account until an operator grants it.
-  status -app <a>         show what's declared, granted and provisioned,
+  status --app <a>         show what's declared, granted and provisioned,
                           which delivered variables have not reached the
                           app's config yet, and whether a rotation is only
                           half finished.
-  grant -app <a> [-bucket <name>]
+  grant --app <a> [--bucket <name>]
                           provision the declared store and deliver its
                           credentials. Needs a deployment operator
                           (CARLOS_STORE_OPERATORS) — a 403 for anyone else,
-                          member or not. -bucket adopts an existing bucket
+                          member or not. --bucket adopts an existing bucket
                           instead of minting one.
-  rotate -app <a> [-finish]
+  rotate --app <a> [--finish]
                           mint a fresh credential, leaving the old one live
-                          until -finish deletes it. A member verb: spends
+                          until --finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
 
-  -account <sqid|name>   account the app belongs to (default: your only
+  --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
                          resolved by the console against your own
                          memberships; signed-in mode only.
-  -account-id <sqid>     account sqid, matched as a sqid ONLY.
-  -console <origin>      which logged-in console to use (only needed with
+  --account-id <sqid>     account sqid, matched as a sqid ONLY.
+  --console <origin>      which logged-in console to use (only needed with
                          several)
 
 Signed-in only (carlos auth login): the store record lives in the console's
@@ -119,20 +119,21 @@ func requireStoreAPISession(consoleFlag string) *apiSession {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). store is a member/operator verb with\n" +
 			"no direct-bucket equivalent — the record lives in the console's deployment bucket, and grant\n" +
 			"and rotate call out to the deployment's own cloud account, an authority only the console can\n" +
-			"exercise. Unset the store env and run: carlos auth login -console <url>.")
+			"exercise. Unset the store env and run: carlos auth login --console <url>.")
 	}
 	return sess
 }
 
 func runStoreCreate(args []string) {
 	fs := flag.NewFlagSet("store create", flag.ExitOnError)
-	app := fs.String("app", "", "app to declare a store for")
+	app := appFlag(fs, "app to declare a store for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_STORE)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to declare through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store create -app <a> [-env-prefix <PREFIX>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	// Client-side gate before the server's, the same one every write verb in
 	// this file applies: a name the console is certain to refuse should cost
 	// a typo nothing.
@@ -155,12 +156,13 @@ func runStoreCreate(args []string) {
 
 func runStoreStatus(args []string) {
 	fs := flag.NewFlagSet("store status", flag.ExitOnError)
-	app := fs.String("app", "", "app whose store to show")
+	app := appFlag(fs, "app whose store to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store status -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos store status --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store status: %v", err)
@@ -180,13 +182,14 @@ func runStoreStatus(args []string) {
 
 func runStoreGrant(args []string) {
 	fs := flag.NewFlagSet("store grant", flag.ExitOnError)
-	app := fs.String("app", "", "app to grant a store for")
+	app := appFlag(fs, "app to grant a store for")
 	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to grant through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store grant -app <a> [-bucket <name>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store grant: %v", err)
@@ -206,13 +209,14 @@ func runStoreGrant(args []string) {
 
 func runStoreRotate(args []string) {
 	fs := flag.NewFlagSet("store rotate", flag.ExitOnError)
-	app := fs.String("app", "", "app whose store credential to rotate")
+	app := appFlag(fs, "app whose store credential to rotate")
 	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to rotate through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store rotate -app <a> [-finish] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos store rotate --app <a> [--finish] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store rotate: %v", err)
@@ -254,7 +258,7 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 	}
 	fmt.Fprintf(w, "%s %s under prefix %s — delivers %s\n",
 		c.ok("declared a store for"), res.App, prefix, strings.Join(res.EnvNames, ", "))
-	mutedf(w, "nothing is provisioned until a deployment operator grants it (carlos store grant -app %s)", res.App)
+	mutedf(w, "nothing is provisioned until a deployment operator grants it (carlos store grant --app %s)", res.App)
 	if res.Backend == "" {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets "+
 			"CARLOS_STORE_BACKEND) — the declaration will simply wait until one is")
@@ -283,7 +287,7 @@ func printStoreGrant(w io.Writer, res apiStoreReply) {
 }
 
 // printStoreRotate answers both `carlos store rotate` and `carlos store
-// rotate -finish` — two different confirmations of two different walks, kept
+// rotate --finish` — two different confirmations of two different walks, kept
 // in one function because they share the app name and the ok() styling and
 // nothing else worth factoring further.
 func printStoreRotate(w io.Writer, res apiStoreReply, finish bool) {
@@ -300,7 +304,7 @@ func printStoreRotate(w io.Writer, res apiStoreReply, finish bool) {
 		key = res.Provisioned.KeyID
 	}
 	fmt.Fprintf(w, "%s %s — new key %s\n", c.ok("rotated the store credential for"), res.App, key)
-	mutedf(w, "the old key stays active until `carlos store rotate -finish -app %s`", res.App)
+	mutedf(w, "the old key stays active until `carlos store rotate --finish --app %s`", res.App)
 }
 
 // printStoreStatus answers `carlos store status` — the one sub-verb a member
@@ -319,7 +323,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets CARLOS_STORE_BACKEND)")
 	}
 	if res.Declared == nil {
-		mutedf(w, "not declared — carlos store create -app %s", res.App)
+		mutedf(w, "not declared — carlos store create --app %s", res.App)
 		return
 	}
 	fmt.Fprintf(w, "  declared: prefix %s, by %s at %s\n",
@@ -341,14 +345,14 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		fmt.Fprintf(w, "  provisioned: bucket %s in %s, user %s, key %s — last credential change %s\n",
 			p.Bucket, p.Region, p.IAMUser, p.KeyID, p.At.Format(time.RFC3339))
 	} else {
-		mutedf(w, "  nothing is provisioned yet — waiting on a deployment operator (carlos store grant -app %s)", res.App)
+		mutedf(w, "  nothing is provisioned yet — waiting on a deployment operator (carlos store grant --app %s)", res.App)
 	}
 
 	if len(res.EnvNames) > 0 {
 		fmt.Fprintf(w, "  delivers: %s\n", strings.Join(res.EnvNames, ", "))
 	}
 	if res.PendingFinish {
-		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate -finish -app %s", res.App)
+		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
 	}
 	if len(res.MissingVars) > 0 {
 		// Named as drift, not as a fresh failure: this is the same state a
@@ -357,7 +361,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		// something is actually wrong once it persists — which this CLI has
 		// no way to know from one snapshot, so the line names the repair
 		// rather than pronouncing a verdict.
-		warnf(w, "drift: %s not yet delivered to this app's config — re-run `carlos store grant -app %s` to "+
+		warnf(w, "drift: %s not yet delivered to this app's config — re-run `carlos store grant --app %s` to "+
 			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), res.App)
 	}
 }

@@ -133,7 +133,7 @@ func TestAPISessionEconomicsBillNotFoundNamesOperatorBit(t *testing.T) {
 		t.Fatalf("error %q does not name the operator-bit cause", err)
 	}
 	if strings.Contains(err.Error(), "-account") {
-		t.Fatalf("error %q reuses notFoundErr's -account/-app text, which does not apply to this door", err)
+		t.Fatalf("error %q reuses notFoundErr's --account/--app text, which does not apply to this door", err)
 	}
 }
 
@@ -191,10 +191,10 @@ func TestEconomicsVerbRefusals(t *testing.T) {
 
 	out, err = run(nil, "economics", "bill", "-total", "1")
 	if err == nil {
-		t.Fatalf("bill with no -month exited 0:\n%s", out)
+		t.Fatalf("bill with no --month exited 0:\n%s", out)
 	}
 	if !strings.Contains(out, "usage: carlos economics bill") {
-		t.Fatalf("bill with no -month = %q, want the usage string", out)
+		t.Fatalf("bill with no --month = %q, want the usage string", out)
 	}
 
 	out, err = run(nil, "economics", "bill", "-month", "2026-08")
@@ -207,10 +207,10 @@ func TestEconomicsVerbRefusals(t *testing.T) {
 
 	out, err = run(nil, "economics", "bill", "-month", "2026-8", "-total", "1")
 	if err == nil {
-		t.Fatalf("bill with a malformed -month exited 0:\n%s", out)
+		t.Fatalf("bill with a malformed --month exited 0:\n%s", out)
 	}
 	if !strings.Contains(out, "YYYY-MM") {
-		t.Fatalf("bill with a malformed -month = %q, want the month-shape complaint", out)
+		t.Fatalf("bill with a malformed --month = %q, want the month-shape complaint", out)
 	}
 
 	out, err = run(nil, "economics", "bill", "-month", "2026-08", "-total", "-5")

@@ -76,22 +76,22 @@ type apiSession struct {
 // goes through the console named in the credential loggedInCredential
 // resolved, as the address that credential belongs to.
 //
-// consoleFlag is the verb's -console value ("" meaning "the only one" —
+// consoleFlag is the verb's --console value ("" meaning "the only one" —
 // pick's ordinary disambiguation rule, unchanged here).
 //
-// An explicit -console alongside either store env is refused outright
+// An explicit --console alongside either store env is refused outright
 // (design ruling, review round 2026-08-03) rather than silently winning as
 // direct mode: the spec's "the two modes never mix in one invocation" intent
-// (§1) would otherwise be violated invisibly — someone who typed -console
+// (§1) would otherwise be violated invisibly — someone who typed --console
 // meaning it gets bucket access instead, with no signal that their flag was
-// ignored. A BARE env with no -console still wins silently, unchanged: that
+// ignored. A BARE env with no --console still wins silently, unchanged: that
 // half of §1 (operators, CI, box-side scripts) is deliberately untouched.
 func resolveMode(consoleFlag string) (*apiSession, error) {
 	bucketSet := os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != ""
 	dirSet := os.Getenv("CARLOS_DEPLOYMENT_DIR") != ""
 	if consoleFlag != "" && (bucketSet || dirSet) {
-		return nil, errors.New("-console conflicts with CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR " +
-			"— unset the env to use the console, or drop -console")
+		return nil, errors.New("--console conflicts with CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR " +
+			"— unset the env to use the console, or drop --console")
 	}
 	if bucketSet || dirSet {
 		return nil, nil
@@ -99,7 +99,7 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 	cred, err := loggedInCredential(consoleFlag)
 	if err != nil {
 		// loggedInCredential's own errors already name their own fix (log in
-		// to the right console, re-log in, disambiguate with -console) —
+		// to the right console, re-log in, disambiguate with --console) —
 		// except the plain "there are no credentials at all" case (pick's
 		// exact, non-interpolated wording below), which never mentions
 		// direct mode because pick() has no idea direct mode exists. That's
@@ -116,7 +116,7 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 			// that nothing is configured at all.
 			if expired := expiredCredentialFirst(); expired != nil {
 				err = &notLoggedInError{Console: expired.Console, Expired: true,
-					msg: fmt.Sprintf("the credential for %s expired — run: carlos auth login -console %s",
+					msg: fmt.Sprintf("the credential for %s expired — run: carlos auth login --console %s",
 						expired.Console, expired.Console)}
 			} else {
 				err = errNoDeploymentTarget
@@ -143,7 +143,7 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 type consoleMovedError struct{ From, To string }
 
 func (e *consoleMovedError) Error() string {
-	return fmt.Sprintf("this console has moved: %s -> %s — run: carlos auth login -console %s",
+	return fmt.Sprintf("this console has moved: %s -> %s — run: carlos auth login --console %s",
 		e.From, e.To, e.To)
 }
 
@@ -202,7 +202,7 @@ func offerConsoleMoved(e *consoleMovedError) error {
 	if !promptYes(stdout, fmt.Sprintf("log in to %s now? [y/N] ", e.To)) {
 		return e
 	}
-	if err := authLogin(stdout, []string{"-console", e.To}); err != nil {
+	if err := authLogin(stdout, []string{"--console", e.To}); err != nil {
 		return err
 	}
 	if cfgConsole, src, err := configDefault(); err == nil && cfgConsole == e.From && src != "" {
@@ -225,7 +225,7 @@ func offerConsoleMoved(e *consoleMovedError) error {
 // by matching its wording.
 var errNoDeploymentTarget = errors.New("no deployment target configured: " +
 	"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
-	"or run carlos auth login -console <url> to work through a console")
+	"or run carlos auth login --console <url> to work through a console")
 
 // offerLogin is the interactive half of resolveMode's refusals (#162). On
 // a terminal, a refusal that names a console offers to run the device flow
@@ -268,14 +268,14 @@ func offerLogin(origErr error, consoleFlag string) (*credential, error) {
 	default:
 		return nil, origErr
 	}
-	if err := authLogin(stdout, []string{"-console", target}); err != nil {
+	if err := authLogin(stdout, []string{"--console", target}); err != nil {
 		return nil, err
 	}
 	return loggedInCredential(consoleFlag)
 }
 
 // noCredentialsMsg is (*credentialFile).pick's exact wording (auth.go) for
-// "no -console given (and no CARLOS_CONSOLE either) and there is nothing
+// "no --console given (and no CARLOS_CONSOLE either) and there is nothing
 // live to pick from" — the one pick() refusal that never mentions direct
 // mode, since pick has no idea direct mode exists. Matched by exact string
 // rather than a sentinel error because pick constructs a fresh error each
@@ -287,7 +287,7 @@ func offerLogin(origErr error, consoleFlag string) (*credential, error) {
 // filter excludes expired credentials before counting), which is why
 // resolveMode calls expiredCredentialFirst before treating it as "nothing
 // configured".
-const noCredentialsMsg = "not logged in — run: carlos auth login -console <url>"
+const noCredentialsMsg = "not logged in — run: carlos auth login --console <url>"
 
 // expiredCredentialFirst reports whether the credentials file holds at
 // least one entry and every one of them is expired, returning one such
@@ -369,7 +369,7 @@ type apiShipResult struct {
 	Version string
 }
 
-// apiAcct is one resolved -account/-account-id pair, API-mode: the segment
+// apiAcct is one resolved --account/--account-id pair, API-mode: the segment
 // the console will resolve, and whether it must match as a sqid only.
 type apiAcct struct {
 	Seg   string
@@ -377,11 +377,11 @@ type apiAcct struct {
 }
 
 // apiAccount is resolveAccount's API-mode counterpart. Names resolve
-// SERVER-side against the caller's memberships, so -account travels
-// verbatim; -account-id travels as the segment plus exact=sqid, so the
+// SERVER-side against the caller's memberships, so --account travels
+// verbatim; --account-id travels as the segment plus exact=sqid, so the
 // console never name-matches it. Both flags are trimmed exactly as
-// resolveAccount trims them, so `-account " ops "` means the same thing in
-// either mode, and -account-id passes the same checkAccountID gate — a name
+// resolveAccount trims them, so `--account " ops "` means the same thing in
+// either mode, and --account-id passes the same checkAccountID gate — a name
 // there is refused on this side of the wire, not turned into a 404 the
 // console cannot explain.
 func apiAccount(raw, rawID *string) apiAcct {
@@ -392,10 +392,10 @@ func apiAccount(raw, rawID *string) apiAcct {
 }
 
 // apiPath builds one /api/cli/apps/{account}/{app}/... path. The segment is
-// passed through verbatim (sqid or name, exactly what -account carried,
+// passed through verbatim (sqid or name, exactly what --account carried,
 // default "ops") — the console resolves it against the caller's own
 // memberships; this client must never resolve it against a local registry.
-// -account-id adds ?exact=sqid, the console-side switch that makes the
+// --account-id adds ?exact=sqid, the console-side switch that makes the
 // segment match as a sqid ONLY (internal/console/apicli.go). Plain string
 // concatenation is safe here because no tail this package builds carries a
 // query string of its own — every one is a bare path.
@@ -445,7 +445,7 @@ func (s *apiSession) listAccounts(ctx context.Context) (accts []apiAccountEntry,
 	return out.Accounts, true, nil
 }
 
-// defaultAccount answers an omitted -account in API mode (spec:
+// defaultAccount answers an omitted --account in API mode (spec:
 // docs/superpowers/specs/2026-08-12-account-default-resolution-design.md):
 // the config default when its file's console pairs with this session, else
 // the caller's one membership, else the chooser (terminal) or the naming
@@ -476,7 +476,7 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 	// really is a member of. saveConfigAccount always writes the pair, so
 	// only a hand-written file can even be consoleless.
 	if name != "" && fileConsole == s.console {
-		// The name travels verbatim, like a typed -account: the console
+		// The name travels verbatim, like a typed --account: the console
 		// resolves it against the caller's memberships, so a stale config
 		// value fails with the same membership 404 a typo would.
 		mutedf(stdout, "account: %s (the default from %s)", name, src)
@@ -497,7 +497,7 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 	}
 	switch len(accts) {
 	case 0:
-		return apiAcct{}, fmt.Errorf("your address belongs to no account on %s — create one with: carlos accounts create -name <name>", s.console)
+		return apiAcct{}, fmt.Errorf("your address belongs to no account on %s — create one with: carlos accounts create --name <name>", s.console)
 	case 1:
 		mutedf(stdout, "account: %s (%s)", accts[0].Name, accts[0].Sqid)
 		return apiAcct{Seg: accts[0].Sqid, Exact: true}, nil
@@ -506,7 +506,7 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 		return apiAcct{}, severalAccountsErr(accts)
 	}
 	// ./.carlos/config in the working directory — the same "run it where
-	// you want the file" rule as `auth default -project`. Except from
+	// you want the file" rule as `auth default --project`. Except from
 	// $HOME, where that path IS ~/.carlos/config: a y there would silently
 	// repoint the machine-wide default console from inside a ship, so the
 	// save is not offered at all.
@@ -545,10 +545,10 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 type noAppsError struct{ Account string }
 
 func (e *noAppsError) Error() string {
-	return fmt.Sprintf("account %s has no apps — create one with: carlos apps create -app <name>", e.Account)
+	return fmt.Sprintf("account %s has no apps — create one with: carlos apps create --app <name>", e.Account)
 }
 
-// defaultApp answers an omitted -app (2026-08-13 project-defaults spec):
+// defaultApp answers an omitted --app (2026-08-13 project-defaults spec):
 // the config default when its file's console pairs with this session,
 // else the resolved account's one app, else the chooser (terminal) or the
 // naming refusal (script). "" with a nil error means this console cannot
@@ -584,7 +584,7 @@ func (s *apiSession) defaultApp(ctx context.Context, acct apiAcct, offerSave boo
 		}
 	}
 	if entry == nil {
-		// An explicit -account this token's memberships don't name: the
+		// An explicit --account this token's memberships don't name: the
 		// verb's own request will answer that (the membership 404) — app
 		// resolution has nothing to add.
 		return "", nil
@@ -646,7 +646,7 @@ func offerSaveProjectDefaults(console, account string, extra map[string]any, que
 }
 
 // resolvedApp is defaultApp's verb-facing wrapper, resolvedAccount's rule
-// for the sibling flag: explicit -app travels verbatim; an empty one
+// for the sibling flag: explicit --app travels verbatim; an empty one
 // resolves or dies on the verb's own usage message when this console
 // cannot answer. Fatal for the same reason resolvedAccount is — every
 // caller's next line is the request itself.
@@ -699,7 +699,7 @@ func resolvedAccount(sess *apiSession, raw, rawID *string) apiAcct {
 // is a genuine server diagnosis, and apiErrorFromBody surfaces THAT text
 // instead — never rewritten into this one.
 func notFoundErr() error {
-	return errors.New("not found: check -account and -app, and that your token's address is a member")
+	return errors.New("not found: check --account and --app, and that your token's address is a member")
 }
 
 // apiErrorFromBody turns a non-2xx status and its raw body into an error.
@@ -916,7 +916,7 @@ type apiCreateAppResult struct {
 // `new` segment (mirroring /a/{sqid}/apps/new), which apiPath builds when
 // handed "new" as the app.
 //
-// place is "" or a "fleet/<name>" target (runAppsCreate's -place flag,
+// place is "" or a "fleet/<name>" target (runAppsCreate's --place flag,
 // already grammar-checked client-side before this is ever called) — the
 // server (handleAPICreateApp, internal/console/apicli.go) applies the SAME
 // two checks `carlos apps place` uses on its own target (grammar again,
@@ -933,9 +933,9 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 		return apiCreateAppResult{}, err
 	}
 	if status == http.StatusNotFound {
-		// Unlike every other verb's 404 there is no -app to second-guess:
+		// Unlike every other verb's 404 there is no --app to second-guess:
 		// the create door only 404s on the account.
-		return apiCreateAppResult{}, errors.New("not found: check -account, and that your token's address is a member")
+		return apiCreateAppResult{}, errors.New("not found: check --account, and that your token's address is a member")
 	}
 	if status != http.StatusOK {
 		return apiCreateAppResult{}, apiErrorFromBody(status, body)
@@ -1044,7 +1044,7 @@ func scheduleDoorNotFoundErr() error {
 // gate uses) — a probe must not be able to tell any of the three apart, so
 // the message names all of them, cheapest fix first.
 func scheduleNameNotFoundErr() error {
-	return fmt.Errorf("%w, or -name is not declared — or this console predates `carlos schedule` "+
+	return fmt.Errorf("%w, or --name is not declared — or this console predates `carlos schedule` "+
 		"(no schedule door on it at all), in which case redeploy the console first", notFoundErr())
 }
 
@@ -1416,7 +1416,7 @@ func (s *apiSession) restoreApp(ctx context.Context, a apiAcct, app string) (api
 		if status == http.StatusNotFound {
 			return apiRestoreResult{}, fmt.Errorf("%w — if %s was trashed headlessly (bucket-direct, no console), "+
 				"this console's own record of it may not have caught up yet; try again shortly, or restore it "+
-				"headlessly instead (CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR and -account-id)", notFoundErr(), app)
+				"headlessly instead (CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR and --account-id)", notFoundErr(), app)
 		}
 		return apiRestoreResult{}, apiErrorFromBody(status, body)
 	}
@@ -1488,7 +1488,7 @@ type apiStoreReply struct {
 // 200 decodes, anything else is apiErrorFromBody's job.
 //
 // The request omits env_prefix entirely (json:",omitempty") when envPrefix
-// is "", so a bare `carlos store create -app x` sends the literal `{}` body
+// is "", so a bare `carlos store create --app x` sends the literal `{}` body
 // handleAPIStoreCreate documents as its own default case — never a
 // zero-length body, which that door's readJSON would refuse as malformed.
 func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, envPrefix string) (apiStoreReply, error) {
@@ -1539,7 +1539,7 @@ func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app string) (apiSt
 //
 // bucket == "" mints a fresh bucket; a non-empty bucket asks the walk to
 // ADOPT that existing one instead. Same omitempty shape as storeCreate's
-// prefix: a bare `-app x` with no `-bucket` sends `{}`.
+// prefix: a bare `--app x` with no `--bucket` sends `{}`.
 func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket string) (apiStoreReply, error) {
 	in := struct {
 		Bucket string `json:"bucket,omitempty"`
@@ -1561,7 +1561,7 @@ func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket stri
 // storeRotate asks the console to cycle app's store credential
 // (`carlos store rotate`), or — with finish — to delete the previous key and
 // close the two-key window a rotation leaves open
-// (`carlos store rotate -finish`). Two different doors
+// (`carlos store rotate --finish`). Two different doors
 // (POST .../store/rotate vs POST .../store/rotate/finish), chosen here
 // rather than by a body field, matching the server's own route table
 // (internal/console/authcli.go) and restart's "no body, the whole request is
@@ -1609,7 +1609,7 @@ func (s *apiSession) ledgerAppend(ctx context.Context, a apiAcct, app, name stri
 // with a dedicated message rather than apiErrorFromBody's generic membership
 // text: an unknown LEDGER under an app the caller does belong to is a
 // different, much more common case ("nothing appended yet") than "check
-// -account and -app", and deserves to say so.
+// --account and --app", and deserves to say so.
 func (s *apiSession) ledgerHead(ctx context.Context, a apiAcct, app, name string) (ledger.Head, error) {
 	var out ledger.Head
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/head"))
@@ -1755,7 +1755,7 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 	// The one caller-side query append in this package: apiPath's own
 	// invariant ("no tail carries a query string") still holds — the tail
 	// here is a bare "/config" — but apiPath itself may have added
-	// ?exact=sqid for an -account-id call, so this append has to pick its
+	// ?exact=sqid for an --account-id call, so this append has to pick its
 	// separator instead of assuming "?".
 	path := apiPath(a, app, "/config")
 	if environment != "" {
@@ -2178,7 +2178,7 @@ type apiUpstreamState struct {
 // instanceProbeReq is the CLI's request-side spelling of provision.Health —
 // redeclared for the same reason apiInstanceRecord is (this client never
 // imports internal/provision): only the two fields `carlos instances
-// create`/`set-upstreams` expose (-health-path, -health-status) cross the
+// create`/`set-upstreams` expose (--health-path, --health-status) cross the
 // wire. Everything else the server-side Health struct carries keeps its
 // platform default, exactly as an omitted probe block always has.
 type instanceProbeReq struct {
@@ -2193,7 +2193,7 @@ type instanceProbeReq struct {
 // what a caller may choose.
 //
 // addrs and probe are the route-shape fields handleAPIInstanceCreate accepts
-// alongside host/region/channel (Task 8's -addr/-health-path/-health-status
+// alongside host/region/channel (Task 8's --addr/--health-path/--health-status
 // on `carlos instances create`): addrs nil means the platform's own default
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
@@ -2256,7 +2256,7 @@ func (s *apiSession) instanceSetChannel(ctx context.Context, a apiAcct, app, hos
 // a nil probe leaves its probe config alone — the caller may repoint one
 // without touching the other. addrs is a POINTER, not a plain slice, so
 // "flag not given" (nil, omitted from the wire) and an explicitly empty
-// -addrs (a pointer to an empty slice, sent as `"addrs":[]`, which clears
+// --addrs (a pointer to an empty slice, sent as `"addrs":[]`, which clears
 // the set) stay two
 // different requests the way the door's own *[]string distinguishes them —
 // the same precedent apiConfigApply's optional fields set. This client has
@@ -2481,7 +2481,7 @@ func (e *domainListError) Unwrap() error { return e.err }
 // flag into nil rather than a pointer to false. created is the caller's own
 // answer — false on a re-attach that changed nothing or only repointed the
 // route — and resolvedRoute is always the route the claim actually carries,
-// whatever this call sent: a caller that omitted -route learns what the
+// whatever this call sent: a caller that omitted --route learns what the
 // server defaulted it to. A 409 (another account or app already holds the
 // hostname) surfaces as "hostname unavailable" verbatim, and a 422 (bad
 // wildcard/catchall request) surfaces its own message verbatim too —
@@ -2587,7 +2587,7 @@ const shipTimeout = 15 * time.Minute
 // io.LimitReader(first, 8<<10) that a whitespace-heavy file could otherwise
 // blow. Nothing is lost — the fields a re-marshal drops are exactly the
 // unknown-inside-a-known ones the strict decoder already reported and
-// ignored. nil (no -capabilities) omits the key entirely, so the meta part's
+// ignored. nil (no --capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
 func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
@@ -2674,7 +2674,7 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 // prevents it; this is what makes breaking that order fail loudly at the
 // terminal, before a promote, instead of quietly on a box an hour later.
 //
-// Only when this client SENT a block. A ship with no -capabilities expects no
+// Only when this client SENT a block. A ship with no --capabilities expects no
 // echo, and demanding one would refuse every ordinary ship against a console
 // that has nothing to echo — the exact opposite of failing in the direction
 // that changes nothing.
@@ -2686,7 +2686,7 @@ func checkCapabilitiesEcho(sent *caps.Set, body []byte) error {
 	if sent == nil {
 		return nil
 	}
-	const updateFirst = "this console does not understand capability declarations — update the console binary first, or ship without -capabilities"
+	const updateFirst = "this console does not understand capability declarations — update the console binary first, or ship without --capabilities"
 	var echo struct {
 		Capabilities json.RawMessage `json:"capabilities"`
 	}
@@ -2736,7 +2736,7 @@ func writeFilePart(mw *multipart.Writer, name, path string) error {
 // fleet's identity is account + name, never account + app + anything. tail
 // is a bare path (any fleet/label segments the caller needs already
 // url.PathEscape'd into it) with no query string of its own — exactly
-// apiPath's own contract, for the same reason: -account-id's exact=sqid
+// apiPath's own contract, for the same reason: --account-id's exact=sqid
 // switch is appended by plain concatenation below.
 func fleetPath(a apiAcct, tail string) string {
 	p := "/api/cli/fleets/" + url.PathEscape(a.Seg) + tail
@@ -2909,7 +2909,7 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 // here is account + (name or listing id), never account + app. tail is a
 // bare path (any name/id segment the caller needs already
 // url.PathEscape'd into it) with no query string of its own — exactly
-// fleetPath's own contract, for the same reason: -account-id's exact=sqid
+// fleetPath's own contract, for the same reason: --account-id's exact=sqid
 // switch is appended by plain concatenation below.
 func servicePath(a apiAcct, tail string) string {
 	p := "/api/cli/services/" + url.PathEscape(a.Seg) + tail

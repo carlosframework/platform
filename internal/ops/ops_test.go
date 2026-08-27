@@ -107,7 +107,7 @@ func TestFleetDBsUnitTenantWithoutDBPathIsInvisible(t *testing.T) {
 	}
 	for _, p := range dbs {
 		if strings.Contains(p, "no-db") {
-			t.Fatalf("FleetDBs invented a path for a unit tenant with no -db: %v", dbs)
+			t.Fatalf("FleetDBs invented a path for a unit tenant with no --db: %v", dbs)
 		}
 	}
 }

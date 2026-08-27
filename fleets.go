@@ -9,7 +9,7 @@
 // boxes' tokens.
 //
 // `carlos apps place` — which repoints an EXISTING app onto a fleet, and
-// apps create's -place flag, which does the same at create time — live in
+// apps create's --place flag, which does the same at create time — live in
 // apps.go, not here: their subject is an app, and a fleet name is only ever
 // data in their request body (mirroring where the console itself put the
 // /place route — see fleets.go's package doc there).
@@ -29,7 +29,7 @@ import (
 
 const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|detach-box|ls> [flags]
 
-  create -bucket <bucket> [-account <sqid|name>] <name>
+  create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
                   that dial this console over a channel identified by
                   "<fleet>/<label>". <bucket> is the customer's OWN data
@@ -39,7 +39,7 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   name is taken" refusal on a retry does not necessarily mean
                   YOU took it.
 
-  add-box [-account <sqid|name>] <fleet> <label>
+  add-box [--account <sqid|name>] <fleet> <label>
                   register one box to a fleet and mint its bearer token. THE
                   TOKEN IS PRINTED EXACTLY ONCE, HERE — the console never
                   stores or re-shows the plaintext, so losing this output
@@ -52,37 +52,37 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   credential may be COMPROMISED needs detach-box, not
                   rotate-token.
 
-  rotate-token [-account <sqid|name>] <fleet> <label>
+  rotate-token [--account <sqid|name>] <fleet> <label>
                   mint a FRESH token for a box that already exists, printed
                   exactly once, same as add-box. THIS REFUSES THE BOX'S NEXT
                   DIAL-IN with the old token, but does NOT evict a channel it
                   is already connected on — a box whose credential may be
                   COMPROMISED needs detach-box, not this.
 
-  tag-box -tags <tags> [-account <sqid|name>] <fleet> <label>
+  tag-box --tags <tags> [--account <sqid|name>] <fleet> <label>
                   replace a box's tags IN FULL: comma-separated segments of
                   1-24 lowercase a-z/0-9/hyphen characters each (hyphens
                   interior only, never leading or trailing), max 8 tags.
-                  -tags "" clears every tag. This is a full replace, not a
+                  --tags "" clears every tag. This is a full replace, not a
                   merge — the tags sent are exactly the tags that land.
 
-  detach-box [-account <sqid|name>] <fleet> <label>
+  detach-box [--account <sqid|name>] <fleet> <label>
                   the hard revocation rotate-token is not: flips the box to
                   "detached", which refuses its next dial-in AND closes any
                   channel it already holds. This is what a compromised box
                   needs.
 
-  ls [-account <sqid|name>]
+  ls [--account <sqid|name>]
                   list every fleet the account owns, with each box's label,
                   status and tags.
 
-  -account <sqid|name>  account the fleet belongs to (default: your only
+  --account <sqid|name>  account the fleet belongs to (default: your only
                         account, or the configured/chosen one) —
                         resolved by the console against your own
                         memberships.
-  -account-id <sqid>    account sqid, matched as a sqid ONLY — supersedes
-                        -account
-  -console <origin>     which logged-in console to use (only needed with
+  --account-id <sqid>    account sqid, matched as a sqid ONLY — supersedes
+                        --account
+  --console <origin>     which logged-in console to use (only needed with
                         several)
 
 Every verb here is signed-in only (carlos auth login) — fleets are
@@ -128,7 +128,7 @@ func fleetsSignedInSession(consoleFlag string) *apiSession {
 		log.Fatal("fleets works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Fleets are console-tracked\n" +
 			"state with no bucket-direct fallback: unset the store env and run\n" +
-			"carlos auth login -console <url> instead.")
+			"carlos auth login --console <url> instead.")
 	}
 	return sess
 }
@@ -157,12 +157,13 @@ func runFleetsCreate(args []string) {
 	fs := flag.NewFlagSet("fleets create", flag.ExitOnError)
 	bucket := fs.String("bucket", "", "the customer's own data bucket (must already exist)")
 	acctRaw := fs.String("account", "", "account (sqid or name) to own the fleet (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 || strings.TrimSpace(*bucket) == "" {
-		log.Fatal("usage: carlos fleets create -bucket <bucket> [-account <sqid|name>] " +
-			"[-account-id <sqid>] [-console <origin>] <name>")
+		log.Fatal("usage: carlos fleets create --bucket <bucket> [--account <sqid|name>] " +
+			"[--account-id <sqid>] [--console <origin>] <name>")
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if err := validFleetName(name); err != nil {
@@ -184,12 +185,13 @@ func runFleetsCreate(args []string) {
 func runFleetsAddBox(args []string) {
 	fs := flag.NewFlagSet("fleets add-box", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to add the box through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		log.Fatal("usage: carlos fleets add-box [-account <sqid|name>] [-account-id <sqid>] " +
-			"[-console <origin>] <fleet> <label>")
+		log.Fatal("usage: carlos fleets add-box [--account <sqid|name>] [--account-id <sqid>] " +
+			"[--console <origin>] <fleet> <label>")
 	}
 	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
 	if err := validFleetName(fleet); err != nil {
@@ -212,12 +214,13 @@ func runFleetsAddBox(args []string) {
 func runFleetsRotateToken(args []string) {
 	fs := flag.NewFlagSet("fleets rotate-token", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to rotate through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		log.Fatal("usage: carlos fleets rotate-token [-account <sqid|name>] [-account-id <sqid>] " +
-			"[-console <origin>] <fleet> <label>")
+		log.Fatal("usage: carlos fleets rotate-token [--account <sqid|name>] [--account-id <sqid>] " +
+			"[--console <origin>] <fleet> <label>")
 	}
 	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
 	if err := validFleetName(fleet); err != nil {
@@ -263,11 +266,11 @@ func printFleetToken(fleet, label, token string, rotated bool) {
 // call — the same "a shape the server is certain to refuse should cost
 // nothing" principle validFleetName/validBoxLabel already state above.
 //
-// -tags is TRI-state, the exact hazard runAppsPlace's -target comment
+// --tags is TRI-state, the exact hazard runAppsPlace's --target comment
 // documents (apps.go): "" is a LEGAL, meaningful value here — it clears
 // every tag — so a flag left unmentioned and one explicitly set to "" are
 // not the same request, and the flag's own zero value cannot tell them
-// apart. Without a positive check, a forgotten `-tags` would silently wipe
+// apart. Without a positive check, a forgotten `--tags` would silently wipe
 // a box's tags and print "cleared" as if that were asked for. fs.Visit
 // reports only flags actually present on the command line, so — exactly
 // like runAppsPlace's targetSet — that is what decides "not named" from
@@ -275,12 +278,13 @@ func printFleetToken(fleet, label, token string, rotated bool) {
 func runFleetsTagBox(args []string) {
 	fs := flag.NewFlagSet("fleets tag-box", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to tag through (default: the only logged-in one)")
 	tags := fs.String("tags", "", `comma-separated tags, full replace ("" clears every tag) — required`)
+	const tagBoxUsage = "usage: carlos fleets tag-box --tags <tags> [--account <sqid|name>] [--account-id <sqid>] " +
+		"[--console <origin>] <fleet> <label>"
+	fs.Usage = flagUsage(fs, tagBoxUsage)
 	fs.Parse(args)
-	const tagBoxUsage = "usage: carlos fleets tag-box -tags <tags> [-account <sqid|name>] [-account-id <sqid>] " +
-		"[-console <origin>] <fleet> <label>"
 	if fs.NArg() != 2 {
 		log.Fatal(tagBoxUsage)
 	}
@@ -321,12 +325,13 @@ func runFleetsTagBox(args []string) {
 func runFleetsDetachBox(args []string) {
 	fs := flag.NewFlagSet("fleets detach-box", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to detach through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		log.Fatal("usage: carlos fleets detach-box [-account <sqid|name>] [-account-id <sqid>] " +
-			"[-console <origin>] <fleet> <label>")
+		log.Fatal("usage: carlos fleets detach-box [--account <sqid|name>] [--account-id <sqid>] " +
+			"[--console <origin>] <fleet> <label>")
 	}
 	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
 	if err := validFleetName(fleet); err != nil {
@@ -348,8 +353,9 @@ func runFleetsDetachBox(args []string) {
 func runFleetsList(args []string) {
 	fs := flag.NewFlagSet("fleets ls", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) to list fleets for (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
 	sess := fleetsSignedInSession(*consoleFlag)

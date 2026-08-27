@@ -140,7 +140,7 @@ func (v ServiceSecretView) DeliverCommand() string {
 	if v.App != "" {
 		app = v.App
 	}
-	return "carlos secrets set -app " + app + " CARLOS_SERVICE_TOKEN=<secret>"
+	return "carlos secrets set --app " + app + " CARLOS_SERVICE_TOKEN=<secret>"
 }
 
 // accountSettingsURL is where all three POSTs send a browser on an ordinary

@@ -186,10 +186,10 @@ func TestVerifyHibernatingHonoursTheCap(t *testing.T) {
 		routes("a.example.com", "b.example.com", "c.example.com"), 2, time.Now(), t.TempDir())
 
 	if calls != 2 {
-		t.Fatalf("restored %d replicas under -max 2", calls)
+		t.Fatalf("restored %d replicas under --max 2", calls)
 	}
 	if len(got) != 2 {
-		t.Fatalf("returned %d verdicts under -max 2: %v", len(got), got)
+		t.Fatalf("returned %d verdicts under --max 2: %v", len(got), got)
 	}
 }
 

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -177,19 +178,22 @@ func bootHealthz(ctx context.Context, bin []byte) error {
 	return fmt.Errorf("no 200 from /healthz within %s: %v", bootTimeout, last)
 }
 
+const vetUsage = "usage: carlos vet --app <a> --version <v> [--account <sqid>] [--boot]"
+
 // Run is the `carlos vet` verb: vet a shipped release against the store the
 // environment names.
 func Run(args []string) {
 	fs := flag.NewFlagSet("vet", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := cliflag.String(fs, "app", "", "app name")
 	// Sqid only, deliberately: vet has no -registry flag to resolve a name
 	// against, and guessing an account would vet the wrong app's bytes.
 	acct := fs.String("account", release.OpsAccount, "account sqid the app lives under")
-	ver := fs.String("version", "", "shipped version to vet")
+	ver := cliflag.String(fs, "version", "", "shipped version to vet")
 	boot := fs.Bool("boot", false, "also boot the binary with -socket and poll /healthz (binary kind)")
+	fs.Usage = cliflag.Usage(fs, vetUsage)
 	_ = fs.Parse(args)
 	if *app == "" || *ver == "" {
-		log.Fatal("usage: carlos vet -app <a> -version <v> [-account <sqid>] [-boot]")
+		log.Fatal(vetUsage)
 	}
 	if !release.ValidAccount(*acct) {
 		log.Fatalf("vet: invalid account sqid %q", *acct)

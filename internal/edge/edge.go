@@ -17,6 +17,8 @@
 package edge
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"bufio"
 	"context"
 	"crypto/ed25519"
@@ -2263,9 +2265,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
 	acmeCache := fs.String("acme-cache", filepath.Join(dataDir, "acme"), "autocert certificate cache dir (default $CARLOS_DATA_DIR/acme)")
 	httpsAddr := fs.String("https", ":443", "HTTPS listen address")
-	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in -dev mode, the only listener)")
+	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in --dev mode, the only listener)")
 	fallbackURL := fs.String("fallback", "", "redirect requests for unknown hosts here, e.g. an apex marketing site; empty keeps the plain 404")
-	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on -http with no TLS/ACME (local development only)")
+	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on --http with no TLS/ACME (local development only)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	reg, err := registry.Open(*registryPath)
@@ -2546,7 +2549,7 @@ func enableTunnelsFromEnv(e *Edge) error {
 	}
 	for _, name := range slices.Sorted(maps.Keys(clients)) {
 		if !registry.ValidTunnelName(name) {
-			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's -tunnel to carry anything", name)
+			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's --tunnel to carry anything", name)
 		}
 	}
 	e.EnableTunnels(NewTunnelHub(host, clients))

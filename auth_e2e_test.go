@@ -202,7 +202,7 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("carlos accounts create -owner: %v\n%s", err, out)
+		t.Fatalf("carlos accounts create --owner: %v\n%s", err, out)
 	}
 	if !strings.Contains(string(out), "paul@keymail.dev") {
 		t.Fatalf("create output does not name the owner:\n%s", out)
@@ -243,7 +243,7 @@ func TestAccountsCreateTrimsTheNameBeforeMinting(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("carlos accounts create -name ' kass ': %v\n%s", err, out)
+		t.Fatalf("carlos accounts create --name ' kass ': %v\n%s", err, out)
 	}
 	store := release.NewDirStore(storeDir)
 	keys, err := store.List(t.Context(), "accounts/")
