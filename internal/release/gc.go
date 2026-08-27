@@ -236,7 +236,7 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 	parents := map[string]bool{}
 	for _, c := range cs {
 		// Refuse paths outside the version store root.
-		if !strings.HasPrefix(c.Path, rootSep) && c.Path != root {
+		if !strings.HasPrefix(c.Path, rootSep) {
 			errs = append(errs, fmt.Errorf("gc: path outside version store: %s", c.Path))
 			continue
 		}
@@ -267,6 +267,10 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 		return strings.Count(ordered[i], string(os.PathSeparator)) > strings.Count(ordered[j], string(os.PathSeparator))
 	})
 	for _, d := range ordered {
+		// Two conditions guard against removing the root:
+		// d != root and HasPrefix(d, rootSep) are each independently sufficient,
+		// since HasPrefix(root, root+"/") is always false. Defence in depth, and
+		// documenting intent — remove either but understand neither is redundant alone.
 		for d != root && strings.HasPrefix(d, rootSep) {
 			if err := os.Remove(d); err != nil {
 				break // still occupied, unremovable, or already gone: stop climbing

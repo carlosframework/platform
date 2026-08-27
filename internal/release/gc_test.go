@@ -388,3 +388,48 @@ func TestCollectSkipsNowLiveTargets(t *testing.T) {
 		t.Errorf("live version was deleted: %v", err)
 	}
 }
+
+func TestCollectRefusesTheVersionStoreRootItself(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	// Stage a version so the store is not empty.
+	stage(t, opt, "bab", "v1", "console", week)
+
+	// Get the full path to the version store root.
+	root := filepath.Join(opt, "versions")
+
+	// First sweep empties it out.
+	candidates, err := GCEligible(opt, nil, time.Now(), DefaultGCGrace)
+	if err != nil {
+		t.Fatalf("GCEligible: %v", err)
+	}
+	if len(candidates) == 0 {
+		t.Fatalf("no candidates to collect, cannot empty the store")
+	}
+	_, _ = Collect(opt, candidates)
+
+	// Verify the store is now empty.
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("ReadDir root: %v", err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("store not empty after collection: %v", ents)
+	}
+
+	// Now try to collect the root itself. This must be refused.
+	freed, errs := Collect(opt, []Collectable{{Path: root, Bytes: 999}})
+
+	// Should refuse it and report an error.
+	if freed != 0 {
+		t.Errorf("freed = %d for store root, want 0", freed)
+	}
+	if len(errs) == 0 {
+		t.Fatalf("Collect accepted the version store root itself, expected error")
+	}
+
+	// Root must still exist (not removed).
+	if _, err := os.Stat(root); err != nil {
+		t.Errorf("version store root was removed: %v", err)
+	}
+}
