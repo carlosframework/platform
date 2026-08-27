@@ -96,8 +96,21 @@ func GCEligible(optDir string, routes []registry.Route, now time.Time, grace tim
 		if d.IsDir() || !d.Type().IsRegular() {
 			return nil
 		}
-		if strings.HasSuffix(path, stagedManifestSuffix) {
-			return nil // collected with its binary, never alone
+		isManifest := strings.HasSuffix(path, stagedManifestSuffix)
+		if isManifest {
+			// A manifest with a LIVING binary travels with it (Collect
+			// removes the sibling) and is never selected alone. But an
+			// ORPHAN — its binary already gone, from a past partial sweep or
+			// a hand sweep like tito's — is selected by nothing else, ever,
+			// and keeps its <ver>/<acct> directories unprunable. It falls
+			// through and is judged like a binary, under the BINARY's
+			// protections (below): a pinned version's orphan stays, since
+			// the dangling-link repair may be about to re-stage beside it.
+			if _, err := os.Stat(strings.TrimSuffix(path, stagedManifestSuffix)); err == nil {
+				return nil // collected with its binary, never alone
+			} else if !os.IsNotExist(err) {
+				return err // fail closed: an unanswerable sibling aborts the answer
+			}
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
@@ -111,7 +124,14 @@ func GCEligible(optDir string, routes []registry.Route, now time.Time, grace tim
 			return nil
 		}
 		clean := filepath.Clean(path)
-		if protected[clean] {
+		// An orphan manifest is protected exactly when its binary would be:
+		// the pin names the binary path, and what it is really protecting is
+		// the VERSION, sibling included.
+		protKey := clean
+		if isManifest {
+			protKey = strings.TrimSuffix(clean, stagedManifestSuffix)
+		}
+		if protected[protKey] {
 			return nil
 		}
 		info, err := d.Info()
@@ -205,7 +225,9 @@ func DanglingLiveLinks(optDir string) ([]string, error) {
 }
 
 // Collect unlinks each Collectable and its staged manifest sibling, then
-// removes any directory the removal left empty.
+// removes any directory the removal left empty. A Collectable may itself BE
+// an orphaned manifest (GCEligible selects those when their binary is gone);
+// its "sibling" removal is then a harmless no-op.
 //
 // Idempotent: an already-absent file counts as removed, so a re-run after a
 // partial failure — or a race with another sweep — finishes the job instead
@@ -252,8 +274,10 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 			break
 		}
 
-		// Refuse paths that are currently live.
-		if live[c.Path] {
+		// Refuse paths that are currently live — for a manifest Collectable,
+		// the liveness that matters is its binary sibling's (an orphan whose
+		// binary reappeared is an orphan no longer).
+		if live[strings.TrimSuffix(c.Path, stagedManifestSuffix)] {
 			errs = append(errs, fmt.Errorf("gc: path is live: %s", c.Path))
 			continue
 		}

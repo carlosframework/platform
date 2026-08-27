@@ -563,3 +563,53 @@ func TestGCEligibleLeavesOffDepthStraysAlone(t *testing.T) {
 		t.Errorf("in-shape old binary %s was NOT selected; got %v", inRange, got)
 	}
 }
+
+// TestGCEligibleSelectsOrphanedManifestSiblings (issue #221 final review,
+// item 6): a manifest is normally collected only as the sibling of a
+// selected binary, so one whose binary is already gone — a past partial
+// sweep, tito's hand sweep — was selected by nothing, ever, and kept its
+// <ver>/<acct> directories unprunable forever. An orphan older than grace
+// is now selected like a binary; one whose binary is present still never
+// travels alone; and an orphan of a still-pinned version stays, because the
+// dangling-link repair may be about to re-stage right next to it.
+func TestGCEligibleSelectsOrphanedManifestSiblings(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+
+	paired := stage(t, opt, "bab", "vpaired", "console", week)
+	orphan := stage(t, opt, "bab", "vgone", "console", week)
+	pinnedOrphan := stage(t, opt, "bab", "vpinned", "console", week)
+	for _, bin := range []string{orphan, pinnedOrphan} {
+		if err := os.Remove(bin); err != nil {
+			t.Fatalf("remove binary: %v", err)
+		}
+	}
+
+	routes := []registry.Route{{Host: "c.example.com", App: "console", Account: "bab", Version: "vpinned"}}
+	got, err := GCEligible(opt, routes, time.Now(), DefaultGCGrace)
+	if err != nil {
+		t.Fatalf("GCEligible: %v", err)
+	}
+	have := paths(got)
+	if !have[orphan+stagedManifestSuffix] {
+		t.Errorf("orphaned manifest %s was NOT selected; got %v", orphan+stagedManifestSuffix, got)
+	}
+	if have[paired+stagedManifestSuffix] {
+		t.Errorf("manifest with a living binary was selected alone: %v", got)
+	}
+	if have[pinnedOrphan+stagedManifestSuffix] {
+		t.Errorf("orphaned manifest of a PINNED version was selected: %v", got)
+	}
+
+	// And collecting it prunes the directories it was holding hostage.
+	freed, errs := Collect(opt, got)
+	if len(errs) != 0 {
+		t.Fatalf("Collect: %v", errs)
+	}
+	if freed <= 0 {
+		t.Errorf("freed = %d, want the manifest's bytes counted", freed)
+	}
+	if _, err := os.Stat(filepath.Join(opt, "versions", "vgone")); !os.IsNotExist(err) {
+		t.Errorf("vgone's directory survived its orphan manifest: %v", err)
+	}
+}
