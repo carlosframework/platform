@@ -596,13 +596,14 @@ func waitForDomainVerified(ctx context.Context, verify func(context.Context) (ap
 
 func runEmailEnable(args []string) {
 	fs := flag.NewFlagSet("email enable", flag.ExitOnError)
-	app := fs.String("app", "", "app to enable email for")
+	app := appFlag(fs, "app to enable email for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_SMTP)")
 	from := fs.String("from", "", "the From address this app sends as (default: noreply@ the domain)")
 	domain := fs.String("domain", "", "sending domain to ensure and verify (default: the domain half of -from)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for domain verification before giving up")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to enable through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos email enable -app <a> [-env-prefix <PREFIX>] [-from <addr>] [-domain <d>] [-timeout <dur>] " +
@@ -711,10 +712,11 @@ func runEmailDomains(args []string) {
 
 func runEmailDomainsAdd(args []string) {
 	fs := flag.NewFlagSet("email domains add", flag.ExitOnError)
-	app := fs.String("app", "", "app to add the domain for")
+	app := appFlag(fs, "app to add the domain for")
 	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for verification before giving up")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos email domains add -app <a> [-timeout <dur>] [-account <sqid-or-name>] " +
 		"[-account-id <sqid>] [-console <origin>] <domain>"
@@ -773,9 +775,10 @@ func printPendingRecords(w io.Writer, recs []apiDNSRecord) {
 
 func runEmailStatus(args []string) {
 	fs := flag.NewFlagSet("email status", flag.ExitOnError)
-	app := fs.String("app", "", "app whose email to show")
+	app := appFlag(fs, "app whose email to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos email status -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
@@ -936,10 +939,11 @@ func printEmailEnabled(w io.Writer, res apiEmailReply) {
 
 func runEmailTest(args []string) {
 	fs := flag.NewFlagSet("email test", flag.ExitOnError)
-	app := fs.String("app", "", "app to send a test message through")
+	app := appFlag(fs, "app to send a test message through")
 	to := fs.String("to", "", "address to send the test message to")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	toAddr := strings.TrimSpace(*to)
@@ -1141,10 +1145,11 @@ func runEmailCredentials(args []string) {
 
 func runEmailCredentialsCreate(args []string) {
 	fs := flag.NewFlagSet("email credentials create", flag.ExitOnError)
-	app := fs.String("app", "", "app to mint a standalone credential for")
+	app := appFlag(fs, "app to mint a standalone credential for")
 	credName := fs.String("name", "", "credential name (lowercase, digits, hyphens)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos email credentials create -app <a> -name <n> [-account <sqid-or-name>] " +
 		"[-account-id <sqid>] [-console <origin>]"
@@ -1186,9 +1191,10 @@ func printEmailCredentialsCreate(w io.Writer, res apiEmailCredsReply) {
 
 func runEmailCredentialsList(args []string) {
 	fs := flag.NewFlagSet("email credentials list", flag.ExitOnError)
-	app := fs.String("app", "", "app whose standalone credentials to list")
+	app := appFlag(fs, "app whose standalone credentials to list")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos email credentials list -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
@@ -1227,10 +1233,11 @@ func printEmailCredentialsList(w io.Writer, sa []apiEmailStandalone) {
 
 func runEmailCredentialsRevoke(args []string) {
 	fs := flag.NewFlagSet("email credentials revoke", flag.ExitOnError)
-	app := fs.String("app", "", "app whose standalone credential to revoke")
+	app := appFlag(fs, "app whose standalone credential to revoke")
 	credName := fs.String("name", "", "credential name to revoke")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos email credentials revoke -app <a> -name <n> [-account <sqid-or-name>] " +
 		"[-account-id <sqid>] [-console <origin>]"
@@ -1260,10 +1267,11 @@ func runEmailCredentialsRevoke(args []string) {
 
 func runEmailRotate(args []string) {
 	fs := flag.NewFlagSet("email rotate", flag.ExitOnError)
-	app := fs.String("app", "", "app whose delivered email credential to rotate")
+	app := appFlag(fs, "app whose delivered email credential to rotate")
 	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos email rotate -app <a> [-finish] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
@@ -1306,9 +1314,10 @@ func runEmailPause(args []string, paused bool) {
 		verb = "resume"
 	}
 	fs := flag.NewFlagSet("email "+verb, flag.ExitOnError)
-	app := fs.String("app", "", "app to "+verb)
+	app := appFlag(fs, "app to "+verb)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := fmt.Sprintf("usage: carlos email %s -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]", verb)

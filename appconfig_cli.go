@@ -201,10 +201,11 @@ func parseKV(args []string) (map[string]string, error) {
 
 func runEnvSet(args []string) {
 	fs := flag.NewFlagSet("env set", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to set in (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
@@ -244,10 +245,11 @@ func runEnvSet(args []string) {
 
 func runEnvUnset(args []string) {
 	fs := flag.NewFlagSet("env unset", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to remove from (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]"
 	if fs.NArg() == 0 {
@@ -284,10 +286,11 @@ func runEnvUnset(args []string) {
 
 func runEnvList(args []string) {
 	fs := flag.NewFlagSet("env list", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to list (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env list -app <a> [-environment <name>] [-console <origin>]"
 	checkEnvironmentFlag(*environment)
@@ -386,11 +389,12 @@ func printEnvList(app, environment, execDelivery string, vars map[string]string)
 // is refused there, by name, rather than accepted as a synonym.
 func runEnvExecDelivery(args []string) {
 	fs := flag.NewFlagSet("env exec-delivery", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "",
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs,
 		"named environment bundle to set the flag in (omit for the app's default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env exec-delivery -app <a> [-console <origin>] file|off\n" +
 		"   or: carlos env exec-delivery -app <a> -environment <name> [-console <origin>] file|inherit"
@@ -474,9 +478,10 @@ func bundleAppName(app string) string {
 
 func runEnvEnvironments(args []string) {
 	fs := flag.NewFlagSet("env environments", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env environments -app <a> [-console <origin>]"
 
@@ -527,9 +532,10 @@ func runEnvEnvironments(args []string) {
 // per-bundle" design (generation.go).
 func runEnvSync(args []string) {
 	fs := flag.NewFlagSet("env sync", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env sync -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 
@@ -648,10 +654,11 @@ func secretsPubKeyAPI(sess *apiSession, account apiAcct, app string) *ecdh.Publi
 
 func runSecretsSet(args []string) {
 	fs := flag.NewFlagSet("secrets set", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to set in (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos secrets set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
@@ -720,10 +727,11 @@ func runSecretsSet(args []string) {
 
 func runSecretsUnset(args []string) {
 	fs := flag.NewFlagSet("secrets unset", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to remove from (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos secrets unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]"
 	if fs.NArg() == 0 {
@@ -772,10 +780,11 @@ func printSecretsList(app, environment string, keys []string) {
 
 func runSecretsList(args []string) {
 	fs := flag.NewFlagSet("secrets list", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to list (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos secrets list -app <a> [-environment <name>] [-console <origin>]"
 	checkEnvironmentFlag(*environment)

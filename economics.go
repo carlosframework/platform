@@ -201,7 +201,7 @@ func runEconomicsBackhaul(args []string) {
 	fs := flag.NewFlagSet("economics backhaul", flag.ExitOnError)
 	period := fs.String("period", "", "mtd (default), last, or 7d")
 	consoleFlag := fs.String("console", "", "console to ask (default: the only logged-in one)")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, economicsBackhaulUsage) }
+	fs.Usage = flagUsage(fs, economicsBackhaulUsage)
 	fs.Parse(args)
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -289,6 +289,7 @@ func runEconomicsBill(args []string) {
 	lines := serviceLines{}
 	fs.Var(lines, "line", "one line item, repeatable: Service=usd")
 	consoleFlag := fs.String("console", "", "console to record through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, economicsUsage)
 	fs.Parse(args)
 
 	set := map[string]bool{}

@@ -159,6 +159,7 @@ func runFleetsCreate(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) to own the fleet (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 || strings.TrimSpace(*bucket) == "" {
 		log.Fatal("usage: carlos fleets create -bucket <bucket> [-account <sqid|name>] " +
@@ -186,6 +187,7 @@ func runFleetsAddBox(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to add the box through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
 		log.Fatal("usage: carlos fleets add-box [-account <sqid|name>] [-account-id <sqid>] " +
@@ -214,6 +216,7 @@ func runFleetsRotateToken(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to rotate through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
 		log.Fatal("usage: carlos fleets rotate-token [-account <sqid|name>] [-account-id <sqid>] " +
@@ -278,9 +281,10 @@ func runFleetsTagBox(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to tag through (default: the only logged-in one)")
 	tags := fs.String("tags", "", `comma-separated tags, full replace ("" clears every tag) — required`)
-	fs.Parse(args)
 	const tagBoxUsage = "usage: carlos fleets tag-box -tags <tags> [-account <sqid|name>] [-account-id <sqid>] " +
 		"[-console <origin>] <fleet> <label>"
+	fs.Usage = flagUsage(fs, tagBoxUsage)
+	fs.Parse(args)
 	if fs.NArg() != 2 {
 		log.Fatal(tagBoxUsage)
 	}
@@ -323,6 +327,7 @@ func runFleetsDetachBox(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to detach through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
 		log.Fatal("usage: carlos fleets detach-box [-account <sqid|name>] [-account-id <sqid>] " +
@@ -350,6 +355,7 @@ func runFleetsList(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) to list fleets for (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
 	sess := fleetsSignedInSession(*consoleFlag)

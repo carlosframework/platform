@@ -89,6 +89,7 @@ func runAccountsCreate(args []string) {
 	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
 		"and what to use when this terminal is not logged in")
 	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	*name = strings.TrimSpace(*name)
 	if *name == "" {
@@ -212,6 +213,7 @@ func runAccountsList(args []string) {
 	fs := flag.NewFlagSet("accounts list", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database (box mode)")
 	consoleFlag := fs.String("console", "", "list through a console instead (default: the box registry when one exists, else your logged-in console)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// Mode split by what exists, not by resolveMode: this verb predates the
 	// console API and must keep working on a box that has a registry and no
@@ -310,10 +312,11 @@ func runAccountsListRegistry(regPath string) {
 func runAccountsMigrate(args []string) {
 	fs := flag.NewFlagSet("accounts migrate", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
-	app := fs.String("app", "", "app to move")
+	app := appFlag(fs, "app to move")
 	to := fs.String("to", "", "destination account sqid")
 	from := fs.String("from", "", "source account sqid, or \"legacy\" for the pre-accounts keys (default: ops, then legacy)")
 	dryRun := fs.Bool("dry-run", false, "print the plan and touch nothing")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *app == "" || *to == "" {
 		log.Fatal("usage: carlos accounts migrate -app <a> -to <sqid> [-from <sqid>] [-dry-run]")

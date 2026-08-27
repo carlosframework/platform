@@ -74,18 +74,19 @@ until this is set (spec §3.1).
 
 func runInstancesEnable(args []string) {
 	fs := flag.NewFlagSet("instances enable", flag.ExitOnError)
-	app := fs.String("app", "", "app whose instances this enables")
+	app := appFlag(fs, "app whose instances this enables")
 	domain := fs.String("domain", "", "instance host domain suffix (store mode only)")
 	pool := fs.String("pool", "", "pool stamped into every record at create (store mode only)")
 	// Default "" so signed-in mode can tell "unset" from "asked for": an
 	// omitted -channel must preserve whatever the manifest already carries,
 	// not silently reset it to stable. Store mode applies the documented
 	// "stable" default below, so its behaviour is unchanged.
-	channel := fs.String("channel", "", "release channel stamped into every record at create")
+	channel := channelFlag(fs, "release channel stamped into every record at create")
 	regions := fs.String("regions", "", "comma-separated region allow-list (store mode only); empty = any shape-valid region")
 	seed := fs.String("seed", "", "argv of the app's first-boot init command, whitespace-split (strings.Fields)")
 	consoleFlag := fs.String("console", "", "console to enable through (signed-in mode only; default: the only logged-in one)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	fs.Usage = flagUsage(fs, instancesEnableUsage)
 	fs.Parse(args)
 	if *app != "" && !release.ValidApp(*app) {
 		log.Fatalf("carlos instances enable: %q is not a valid app name", *app)
@@ -292,10 +293,10 @@ func requireAPISession(verb, consoleFlag string) *apiSession {
 
 func runInstancesCreate(args []string) {
 	fs := flag.NewFlagSet("instances create", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
-	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
+	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then stable)")
 	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
 	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
@@ -303,6 +304,7 @@ func runInstancesCreate(args []string) {
 	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
@@ -377,12 +379,13 @@ func upstreamsCell(ups []apiUpstreamState) string {
 
 func runInstancesList(args []string) {
 	fs := flag.NewFlagSet("instances list", flag.ExitOnError)
-	app := fs.String("app", "", "app whose instance records to list")
+	app := appFlag(fs, "app whose instance records to list")
 	match := fs.String("match", "", "only hosts containing this substring")
 	health := fs.String("health", "", "only this state: running, serving, setting-up, asleep, no-readings, not-responding, failed")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	sess := requireAPISession("list", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -417,11 +420,12 @@ func runInstancesList(args []string) {
 
 func runInstancesDelete(args []string) {
 	fs := flag.NewFlagSet("instances delete", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose record to retire")
 	consoleFlag := fs.String("console", "", "console to delete through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
@@ -454,7 +458,7 @@ func runInstancesDelete(args []string) {
 // operator guidance, not something to summarize).
 func runInstancesSetUpstreams(args []string) {
 	fs := flag.NewFlagSet("instances set-upstreams", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose upstream set to repoint")
 	addrsFlag := fs.String("addrs", "", "comma-separated TCP upstream set, host:port each, replacing the record's whole upstream set; omitted leaves the existing set alone; an explicit -addrs \"\" clears it (400 for a kind:instance record — the DerivesPaths rail refuses that shape transition in place)")
 	healthPath := fs.String("health-path", "", "states the WHOLE probe block, replacing whatever was there — not a per-field update; a field neither flag names reverts to the platform's own default")
@@ -462,6 +466,7 @@ func runInstancesSetUpstreams(args []string) {
 	consoleFlag := fs.String("console", "", "console to update through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
@@ -565,11 +570,12 @@ opt-in, it does not turn steering ON for the fleet.
 // it here would throw that away.
 func runSteering(args []string) {
 	fs := flag.NewFlagSet("steering", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host to steer")
 	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, steeringUsage)
 	fs.Parse(args)
 	if *host == "" || fs.NArg() != 1 {
 		log.Fatal(steeringUsage)
@@ -611,12 +617,13 @@ func runSteering(args []string) {
 // next reconcile overwrites, and says so.
 func runInstancesSetChannel(args []string) {
 	fs := flag.NewFlagSet("instances set-channel", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose channel to change")
-	channel := fs.String("channel", "", "release channel the route should follow")
+	channel := channelFlag(fs, "release channel the route should follow")
 	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" || *channel == "" {
 		log.Fatal(instancesRecordsUsage)

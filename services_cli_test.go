@@ -553,27 +553,37 @@ func parseDeliverCommand(t *testing.T, line string) (verb, flags []string) {
 // family's own bare usage constant (secretsUsage etc.), neither of which
 // ever prints "Usage of <name>:" for the verb that was actually typed.
 func helpOutputIsForVerb(helpOut string, verb []string) bool {
-	want := "Usage of " + strings.Join(verb, " ") + ":"
+	// The shared printer's synopsis line: "usage: carlos <verb> ..." —
+	// matched to the verb WORDS, so the top-level page ("usage: carlos
+	// <command> [flags]") can never pass for "secrets set".
+	want := "usage: carlos " + strings.Join(verb, " ")
 	for _, line := range strings.Split(helpOut, "\n") {
-		if strings.TrimSpace(line) == want {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == want || strings.HasPrefix(trimmed, want+" ") {
 			return true
 		}
 	}
 	return false
 }
 
-// helpOutputHasFlag reports whether helpOut's flag.PrintDefaults output
-// lists EXACTLY flagName as a registered flag — a NAME match, never a
-// substring match (C46, review). Each flag prints as "  -name" or "  -name
-// type" at the START of its own line, so this checks that shape rather than
+// helpOutputHasFlag reports whether helpOut's flagUsage output lists
+// EXACTLY flagName as a registered flag — a NAME match, never a substring
+// match (C46, review). Each flag prints as "  --name <type>  usage" (or
+// "  --name, -n <type>  usage"; single-letter primaries as "  -n"), so
+// this compares the row head's dash-stripped first token rather than
 // searching for flagName anywhere in the text: a strings.Contains check
 // would let a search for -app pass against a renamed -application flag,
 // since "-application" begins with the plain substring "-app" — the exact
 // false positive the review demonstrated.
 func helpOutputHasFlag(helpOut, flagName string) bool {
+	name := strings.TrimLeft(flagName, "-")
 	for _, line := range strings.Split(helpOut, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == flagName || strings.HasPrefix(trimmed, flagName+" ") {
+		// A row's head is "--name" or "-n", optionally ", -alias", then
+		// " <type>". Take the first token and compare the NAME exactly.
+		head, _, _ := strings.Cut(trimmed, " ")
+		head = strings.TrimSuffix(head, ",")
+		if strings.TrimLeft(head, "-") == name && strings.HasPrefix(head, "-") {
 			return true
 		}
 	}
@@ -596,7 +606,7 @@ func TestHelpOutputIsForVerbRejectsFallThrough(t *testing.T) {
 		t.Fatal("helpOutputIsForVerb matched a fall-through top-level usage page, " +
 			"which happens to contain \"-app\" as a substring in an unrelated verb's description")
 	}
-	real := "Usage of secrets set:\n  -app string\n    \tapp name\n"
+	real := "usage: carlos secrets set [flags]\nflags:\n  --app, -a <string>  app name\n"
 	if !helpOutputIsForVerb(real, []string{"secrets", "set"}) {
 		t.Fatal("helpOutputIsForVerb did not match the real usage page for the verb it names")
 	}
@@ -608,14 +618,14 @@ func TestHelpOutputIsForVerbRejectsFallThrough(t *testing.T) {
 // search for -app pass against a hypothetically renamed -application flag,
 // since "-application" begins with the plain substring "-app".
 func TestHelpOutputHasFlagRejectsPrefixPreservingRename(t *testing.T) {
-	renamed := "Usage of secrets set:\n  -application string\n    \tapp name\n"
+	renamed := "usage: carlos secrets set [flags]\nflags:\n  --application <string>  app name\n"
 	if helpOutputHasFlag(renamed, "-app") {
 		t.Fatal("helpOutputHasFlag(-app) matched -application -- a substring match, not an exact one")
 	}
 	if !helpOutputHasFlag(renamed, "-application") {
 		t.Fatal("helpOutputHasFlag(-application) should match its own exact name")
 	}
-	if !helpOutputHasFlag("Usage of secrets set:\n  -app string\n    \tapp name\n", "-app") {
+	if !helpOutputHasFlag("usage: carlos secrets set [flags]\nflags:\n  --app, -a <string>  app name\n", "-app") {
 		t.Fatal("helpOutputHasFlag(-app) should match its own exact name")
 	}
 }

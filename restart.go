@@ -22,9 +22,10 @@ import (
 // write, and the object it touches means nothing without a fleet reading it.
 func runRestart(args []string) {
 	fs := flag.NewFlagSet("restart", flag.ExitOnError)
-	app := fs.String("app", "", "app whose instances to cycle")
+	app := appFlag(fs, "app whose instances to cycle")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to restart through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos restart -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"

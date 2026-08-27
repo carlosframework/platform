@@ -68,19 +68,20 @@ func reservedSlugs() map[string]bool {
 func runAdd(args []string) {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
-	app := fs.String("app", "", "app whose releases this route runs")
+	app := appFlag(fs, "app whose releases this route runs")
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	slug := fs.String("slug", "", "root-domain short name (optional)")
 	kind := fs.String("kind", "instance", "instance | service | static")
 	socket := fs.String("socket", "", "unix socket upstream")
 	addr := fs.String("addr", "", "TCP upstream host:port (whole-app tenants)")
-	channel := fs.String("channel", "stable", "release channel to follow")
+	channel := aliasedString(fs, "channel", "stable", "release channel to follow")
 	hibernate := fs.Bool("hibernate", false, "hibernate when idle")
 	statusNamed := fs.Bool("status-named", false, "opt this app into being named on the public status page")
 	backing := fs.String("backing", "", `process backing: "" (agent exec child) | "unit" (carlos-app@<host> systemd unit)`)
 	unit := fs.String("unit", "", "systemd unit that owns this route's process when it is neither an exec child nor a carlos-app@ tenant (e.g. console.service)")
 	dbPath := fs.String("db", "", "instance database path")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos add [flags] <host>")
@@ -249,6 +250,7 @@ func runAdd(args []string) {
 func runRemove(args []string) {
 	fs := flag.NewFlagSet("remove", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos remove <host>")
@@ -294,6 +296,7 @@ func runInstances(args []string) {
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	r, err := registry.Open(*reg)
 	if err != nil {
@@ -455,11 +458,11 @@ func runRoute(args []string) {
 	fs := flag.NewFlagSet("route", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	host := fs.String("host", "", "the one route to repoint")
-	app := fs.String("app", "", "repoint every non-platform route of this app")
+	app := appFlag(fs, "repoint every non-platform route of this app")
 	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter -app routes by; "all" for every account`)
 	acctIDFilter := fs.String("account-id", "", "account sqid to filter -app routes by, matched as a sqid ONLY — supersedes -account")
-	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
-	environment := fs.String("environment", "",
+	channel := channelFlag(fs, "release channel to subscribe the route(s) to")
+	environment := environmentFlag(fs,
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
 	grant := fs.String("grant", "", "capability token to grant this route ON THIS BOX: port:<n> (privileged, never 22/80/443) | host-role")
 	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
@@ -473,6 +476,7 @@ func runRoute(args []string) {
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// -hibernate has to be TRI-state: a plain flag.Bool cannot tell "the
 	// operator did not mention hibernation" from "the operator asked for
@@ -1717,16 +1721,17 @@ func publicKey() ed25519.PublicKey {
 
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := fs.String("version", "", "version (git short sha); omit to mint the next iteration under the app's version target")
+	ver := versionFlag(fs, "version (git short sha); omit to mint the next iteration under the app's version target")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
 	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
 	notes := fs.String("notes", "", "changelog fragment for this release")
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with -notes)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// -version is no longer required: with a version target set, the next
 	// iteration under it is inferable, and inferring it is the whole point of
@@ -2050,10 +2055,11 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 // bypass — explicit, so it can be seen.
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos promote -app <a> [-hotfix] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <version> <channel>"
 	if fs.NArg() != 2 {
@@ -2143,9 +2149,10 @@ func promoteActor() string {
 
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos channels -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 
@@ -2235,9 +2242,10 @@ func runChannels(args []string) {
 // program, typed by every install script there is.
 func runVersionTarget(args []string) {
 	fs := flag.NewFlagSet("version target", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read or set through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos version target -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [<semver>]"
 	if fs.NArg() > 1 {
@@ -2396,9 +2404,10 @@ func localReleases(ctx context.Context, s release.Store, acct, app string) ([]re
 // there to run".
 func runReleases(args []string) {
 	fs := flag.NewFlagSet("releases", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos releases -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 
@@ -2447,9 +2456,10 @@ func runReleases(args []string) {
 
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, ledgerUsage)
 	fs.Parse(args)
 	usage := "usage: carlos rollback -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <channel>"
 	if fs.NArg() != 1 {
@@ -2597,9 +2607,10 @@ func ledgerAccountFlags(fs *flag.FlagSet) (raw, rawID *string) {
 
 func runLedgerAppend(args []string) {
 	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger append -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->"
 	if fs.NArg() != 2 {
@@ -2644,9 +2655,10 @@ func runLedgerAppend(args []string) {
 // a JSON blob.
 func runLedgerHead(args []string) {
 	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger head -app <a> [-account <acct>] [-account-id <sqid>] <ledger>"
 	if fs.NArg() != 1 {
@@ -2673,9 +2685,10 @@ func runLedgerHead(args []string) {
 
 func runLedgerList(args []string) {
 	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger list -app <a> [-account <acct>] [-account-id <sqid>]"
 
@@ -2721,11 +2734,12 @@ func runLedgerList(args []string) {
 
 func runLedgerPublish(args []string) {
 	fs := flag.NewFlagSet("ledger publish", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	public := fs.Bool("public", true, "serve these ledgers publicly (-public=false unpublishes)")
 	title := fs.String("title", "", "display title for the published set")
 	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>..."
 	if fs.NArg() == 0 {
@@ -2766,9 +2780,10 @@ func runLedgerPublish(args []string) {
 
 func runLedgerBlob(args []string) {
 	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger blob -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>..."
 	if fs.NArg() < 2 {
@@ -2810,9 +2825,10 @@ func runLedgerBlob(args []string) {
 // here).
 func runLedgerVerify(args []string) {
 	fs := flag.NewFlagSet("ledger verify", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	account := fs.String("account", "", "account SQID (not name) — the public status-host path is keyed by sqid")
 	urlBase := fs.String("url", "", "public status-host base URL, e.g. https://status.example.com — no credentials needed")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *app == "" || *account == "" || *urlBase == "" || fs.NArg() != 1 {
 		log.Fatal("usage: carlos ledger verify -app <a> -account <sqid> -url <https://status-host> <ledger>")
@@ -2855,6 +2871,7 @@ func runKeygen(args []string) {
 	scope := fs.String("scope", "", "mint a SCOPED key for these rungs, comma separated (canary,edge,beta) — stable is never delegable")
 	name := fs.String("name", "", "label for the scoped key; it appears in every refusal it causes")
 	expires := fs.Duration("expires", defaultGrantTTL, "how long the scoped key may sign for (max 8760h)")
+	fs.Usage = flagUsage(fs, statusUsage)
 	fs.Parse(args)
 
 	if *scope == "" {
@@ -2938,6 +2955,7 @@ func RunStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
 	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
+	fs.Usage = flagUsage(fs, statusUsage)
 	fs.Parse(args)
 
 	if *liveFlag {

@@ -34,16 +34,17 @@ import (
 // never a box command, per the operate-via-API rule.
 func runDeploy(args []string) {
 	fs := flag.NewFlagSet("deploy", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to deploy through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := fs.String("version", "", "version (default: git rev-parse --short HEAD)")
+	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
-	channelFlag := fs.String("channel", "", "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
+	channelFlag := channelFlag(fs, "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
 	hostFlag := fs.String("host", "", "serve on this hostname instead of the app's own platform host (also scopes channel resolution and the watch to it)")
 	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
 		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +

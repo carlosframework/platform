@@ -21,12 +21,13 @@ import (
 
 func runReleasesRetention(args []string) {
 	fs := flag.NewFlagSet("releases retention", flag.ExitOnError)
-	app := fs.String("app", "", "app whose retention policy to read or write")
+	app := appFlag(fs, "app whose retention policy to read or write")
 	keep := fs.Int("keep", 0, fmt.Sprintf("retain the newest N releases (minimum %d)", release.KeepFloor))
 	off := fs.Bool("off", false, "clear the retention policy — keep releases forever again")
 	dryRun := fs.Bool("dry-run", false, "with -keep: list what would be pruned, write nothing")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos releases retention -app <a> [-keep <n> [-dry-run] | -off] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"

@@ -105,9 +105,10 @@ func requireScheduleAPISession(consoleFlag string) *apiSession {
 
 func runScheduleLs(args []string) {
 	fs := flag.NewFlagSet("schedule ls", flag.ExitOnError)
-	app := fs.String("app", "", "app whose schedules to list")
+	app := appFlag(fs, "app whose schedules to list")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleLsUsage)
 	fs.Parse(args)
 
 	sess := requireScheduleAPISession(*consoleFlag)
@@ -123,13 +124,14 @@ func runScheduleLs(args []string) {
 
 func runScheduleSet(args []string) {
 	fs := flag.NewFlagSet("schedule set", flag.ExitOnError)
-	app := fs.String("app", "", "app the schedule belongs to")
+	app := appFlag(fs, "app the schedule belongs to")
 	name := fs.String("name", "", "schedule name — [a-z0-9][a-z0-9-]{0,31}")
 	every := fs.String("every", "", "fire every duration, whole minutes only (1m to 720h) — give this or -cron, not both")
 	cron := fs.String("cron", "", `fire on a 5-field cron expression ("min hour dom mon dow") — give this or -every, not both`)
 	path := fs.String("path", "", "absolute path on the app's own instance to POST at each fire")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to record through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleSetUsage)
 	fs.Parse(args)
 
 	sc := schedule.Schedule{
@@ -171,10 +173,11 @@ func runScheduleSet(args []string) {
 
 func runScheduleRm(args []string) {
 	fs := flag.NewFlagSet("schedule rm", flag.ExitOnError)
-	app := fs.String("app", "", "app the schedule belongs to")
+	app := appFlag(fs, "app the schedule belongs to")
 	name := fs.String("name", "", "schedule name to remove")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to remove through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleRmUsage)
 	fs.Parse(args)
 	scheduleName := strings.TrimSpace(*name)
 	if scheduleName == "" {
@@ -194,10 +197,11 @@ func runScheduleRm(args []string) {
 
 func runScheduleRun(args []string) {
 	fs := flag.NewFlagSet("schedule run", flag.ExitOnError)
-	app := fs.String("app", "", "app the schedule belongs to")
+	app := appFlag(fs, "app the schedule belongs to")
 	name := fs.String("name", "", "schedule name to run now")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to run through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleRunUsage)
 	fs.Parse(args)
 	scheduleName := strings.TrimSpace(*name)
 	if scheduleName == "" {

@@ -126,10 +126,11 @@ func requireStoreAPISession(consoleFlag string) *apiSession {
 
 func runStoreCreate(args []string) {
 	fs := flag.NewFlagSet("store create", flag.ExitOnError)
-	app := fs.String("app", "", "app to declare a store for")
+	app := appFlag(fs, "app to declare a store for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_STORE)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to declare through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos store create -app <a> [-env-prefix <PREFIX>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
@@ -155,9 +156,10 @@ func runStoreCreate(args []string) {
 
 func runStoreStatus(args []string) {
 	fs := flag.NewFlagSet("store status", flag.ExitOnError)
-	app := fs.String("app", "", "app whose store to show")
+	app := appFlag(fs, "app whose store to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos store status -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
@@ -180,10 +182,11 @@ func runStoreStatus(args []string) {
 
 func runStoreGrant(args []string) {
 	fs := flag.NewFlagSet("store grant", flag.ExitOnError)
-	app := fs.String("app", "", "app to grant a store for")
+	app := appFlag(fs, "app to grant a store for")
 	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to grant through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos store grant -app <a> [-bucket <name>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
@@ -206,10 +209,11 @@ func runStoreGrant(args []string) {
 
 func runStoreRotate(args []string) {
 	fs := flag.NewFlagSet("store rotate", flag.ExitOnError)
-	app := fs.String("app", "", "app whose store credential to rotate")
+	app := appFlag(fs, "app whose store credential to rotate")
 	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to rotate through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	usage := "usage: carlos store rotate -app <a> [-finish] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"

@@ -180,6 +180,7 @@ func runAppsDelete(args []string) {
 	fs := flag.NewFlagSet("apps delete", flag.ExitOnError)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to delete through (signed-in mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos apps delete [-account <sqid|name>] [-account-id <sqid>] [-console <origin>] <app>")
@@ -300,6 +301,7 @@ func runAppsRestore(args []string) {
 	fs := flag.NewFlagSet("apps restore", flag.ExitOnError)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to restore through (signed-in mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal("usage: carlos apps restore [-account <sqid|name>] [-account-id <sqid>] [-console <origin>] <app>")
@@ -378,7 +380,7 @@ func validPlaceTarget(target string) error {
 
 func runAppsCreate(args []string) {
 	fs := flag.NewFlagSet("apps create", flag.ExitOnError)
-	app := fs.String("app", "", "app name to claim (lowercase letters, digits, dashes)")
+	app := appFlag(fs, "app name to claim (lowercase letters, digits, dashes)")
 	place := fs.String("place", "", `place the app on a customer fleet at create time — "" (default) or "fleet/<name>"`)
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
@@ -386,6 +388,7 @@ func runAppsCreate(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) to claim the app in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
 		log.Fatal("usage: carlos apps create -app <name> [-place fleet/<f>] [-account <sqid|name>] " +
@@ -471,7 +474,7 @@ func placementMismatchErr(app, requested, echoed string) error {
 // local refusal, not a spent write-rate-limit slot.
 func runAppsPlace(args []string) {
 	fs := flag.NewFlagSet("apps place", flag.ExitOnError)
-	app := fs.String("app", "", "app to place")
+	app := appFlag(fs, "app to place")
 	target := fs.String("target", "", `fleet target — "" clears placement, or "fleet/<name>"`)
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — placement is
@@ -479,9 +482,10 @@ func runAppsPlace(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to place through (default: the only logged-in one)")
-	fs.Parse(args)
 	const placeUsage = `usage: carlos apps place -app <name> -target fleet/<f>|"" [-account <sqid|name>] ` +
 		"[-account-id <sqid>] [-console <origin>]"
+	fs.Usage = flagUsage(fs, placeUsage)
+	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
 		log.Fatal(placeUsage)
 	}

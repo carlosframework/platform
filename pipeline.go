@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"strings"
 )
 
@@ -117,12 +116,12 @@ func pipelineSignedInSession(consoleFlag string) *apiSession {
 // subcommand, not just the one typed.
 func pipelineFlagSet(name string) (fs *flag.FlagSet, app, acctRaw, acctIDRaw, consoleFlag *string) {
 	fs = flag.NewFlagSet(name, flag.ExitOnError)
-	app = fs.String("app", "", "app name")
+	app = appFlag(fs, "")
 	// API mode never opens the local registry — the third return
 	// (accountFlags' direct-mode resolver) has no use here and is dropped.
 	acctRaw, acctIDRaw, _ = accountFlags(fs)
 	consoleFlag = fs.String("console", "", "console origin to work through (default: the only logged-in one)")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, pipelineUsage) }
+	fs.Usage = flagUsage(fs, pipelineUsage)
 	return fs, app, acctRaw, acctIDRaw, consoleFlag
 }
 
@@ -319,7 +318,7 @@ func pipelinePolicyFlags(fs *flag.FlagSet) (bake *string, passkey *bool, promote
 // a rule someone else set, and PUTs the whole list back.
 func runPipelineSet(args []string) {
 	fs, app, acctRaw, acctIDRaw, consoleFlag := pipelineFlagSet("pipeline set")
-	channel := fs.String("channel", "", "channel to edit")
+	channel := channelFlag(fs, "channel to edit")
 	bake, passkey, promoteApprovals, changeApprovals := pipelinePolicyFlags(fs)
 	fs.Parse(args)
 	usage := "usage: carlos pipeline set -channel <name> [-app <a>] [-bake <dur>] [-passkey[=false]] " +
@@ -382,7 +381,7 @@ func runPipelineSet(args []string) {
 // silently made the ENTRY channel, which -after edge would spell instead).
 func runPipelineAdd(args []string) {
 	fs, app, acctRaw, acctIDRaw, consoleFlag := pipelineFlagSet("pipeline add")
-	channel := fs.String("channel", "", "channel to add")
+	channel := channelFlag(fs, "channel to add")
 	after := fs.String("after", "", "insert immediately after this existing channel (default: append at the end)")
 	bake, passkey, promoteApprovals, changeApprovals := pipelinePolicyFlags(fs)
 	fs.Parse(args)
@@ -437,7 +436,7 @@ func runPipelineAdd(args []string) {
 // as it is the one place every other pipeline shape rule is enforced.
 func runPipelineRemove(args []string) {
 	fs, app, acctRaw, acctIDRaw, consoleFlag := pipelineFlagSet("pipeline remove")
-	channel := fs.String("channel", "", "channel to remove")
+	channel := channelFlag(fs, "channel to remove")
 	fs.Parse(args)
 	usage := "usage: carlos pipeline remove -channel <name> [-app <a>] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
 	if *channel == "" {

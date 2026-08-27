@@ -629,6 +629,7 @@ func authLogin(out io.Writer, args []string) error {
 	fs.SetOutput(out)
 	console := fs.String("console", "", "the console to log in to (default: the configured default, else "+defaultConsole+")")
 	label := fs.String("label", "", "what to call this terminal on the console (default: user@host)")
+	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -736,6 +737,7 @@ func authWhoami(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth whoami", flag.ContinueOnError)
 	fs.SetOutput(out)
 	console := fs.String("console", "", "which console (only needed with several)")
+	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -790,6 +792,7 @@ func authLogout(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth logout", flag.ContinueOnError)
 	fs.SetOutput(out)
 	console := fs.String("console", "", "which console (only needed with several)")
+	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -835,6 +838,7 @@ func authDefault(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth default", flag.ContinueOnError)
 	fs.SetOutput(out)
 	project := fs.Bool("project", false, "write ./.carlos/config (this directory) instead of ~/.carlos/config")
+	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

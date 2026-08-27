@@ -37,11 +37,12 @@ Signed-in only (carlos auth login). On a box, the local listing is
 
 func runRoutes(args []string) {
 	fs := flag.NewFlagSet("routes", flag.ExitOnError)
-	app := fs.String("app", "", "app whose routes to list")
+	app := appFlag(fs, "app whose routes to list")
 	match := fs.String("match", "", "only hosts containing this substring")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Usage = flagUsage(fs, routesUsage)
 	fs.Parse(args)
 	sess := requireAPISession("routes", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
