@@ -425,9 +425,16 @@ type certMirror struct {
 	// material on every poll.
 	local autocert.Cache
 
-	// issuing reports whether this box holds the issuer gate RIGHT NOW — the
-	// backfill's switch (see backfill). nil = never the issuer, which is the
-	// safe default for a mirror built without an Edge.
+	// mayBackfill reports whether this box may publish its disk's certs at
+	// all — the backfill's switch (see backfill): true on a box run under an
+	// agent (whose election makes it an accountable member of the
+	// deployment), false on a hand-run `carlos edge` and nil — never — for a
+	// mirror built without an Edge.
+	mayBackfill func() bool
+	// issuing reports whether this box holds the issuer gate RIGHT NOW —
+	// what remains single-writer inside backfill: seeding the ACME account
+	// key (#318 widened cert publishing to every agent-run box). nil = never
+	// the issuer, the safe default for a mirror built without an Edge.
 	issuing func() bool
 	// wildcardParents is the wildcard manager's current parent set, the
 	// bound on which wildcard PEMs backfill may publish. nil = no manager =
@@ -522,8 +529,15 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 	// exists for a name that passed it — now that the policy admits the
 	// deployment's remote-homed routes too (#277).
 	m.allowed = e.deploymentHost
-	// Strict: an ungated box (no agent, e.issuer nil) is "held" for serving
-	// but is nobody's issuer, and must not publish its disk.
+	// Backfill runs on any AGENT-run box (#318): the election in the process
+	// is what makes the box an accountable member of the deployment, whether
+	// or not it currently holds the lease. A hand-run `carlos edge` with a
+	// bucket but no agent is "held" for serving and must still NOT dump its
+	// disk into the deployment's prefix — that is this predicate, not the
+	// lease.
+	m.mayBackfill = func() bool { return e.issuer != nil }
+	// Strict: only the box holding the lease RIGHT NOW may seed the
+	// deployment's ACME account identity (see backfill's account-key rule).
 	m.issuing = func() bool {
 		if e.issuer == nil {
 			return false
@@ -788,8 +802,8 @@ func (m *certMirror) run(stop <-chan struct{}) {
 }
 
 // backfill publishes what this box's cache holds and the bucket does not —
-// the issuer's half of "every edge serves every cert" for material minted
-// BEFORE publishing existed (#291).
+// every box's half of "every edge serves every cert" for material minted
+// BEFORE publishing existed (#291), on whichever box's disk it sits (#318).
 //
 // publishingCache publishes on Put, which is to say on issuance and renewal.
 // A deployment that arms a second edge after a year of single-box service
@@ -805,13 +819,22 @@ func (m *certMirror) run(stop <-chan struct{}) {
 //
 // Rules, each doing work:
 //
-//   - Only while holding the issuer gate — the STRICT gate (m.issuing), not
-//     the serving-side "held or ungated" read: a hand-run `carlos edge`
-//     with a bucket but no agent is ungated for serving and must NOT dump
-//     its disk into the deployment's prefix. The gate is re-read per entry:
-//     a pass over fifty certs can outlive a holding, and the writer map
-//     gives control/certs/** to the housekeeper alone. Losing it ends the
-//     pass but still reports what the pass did.
+//   - Only on an agent-run box (m.mayBackfill), NOT only on the issuer.
+//     The 2026-08-27 rung-1 rehearsal (#318) found the issuer-only rule
+//     left every cert minted on a box that never held the lease since
+//     #291 sitting on that box's disk alone — exactly the bytes a
+//     failover loses with the box. Cert entries in control/certs/** are
+//     therefore multi-writer now, kept convergent by the freshness rules
+//     below (bytes-equal settles; an older leaf never displaces a newer
+//     one), and the writer map's housekeeper-only line for this prefix is
+//     amended to "any agent-run box, certs only". The serving-side "held
+//     or ungated" read is still the wrong predicate: a hand-run `carlos
+//     edge` with a bucket but no agent is ungated for serving and must
+//     NOT dump its disk into the deployment's prefix — m.mayBackfill is
+//     false exactly there. One consequence to hold in mind when a cert
+//     PURGE ever lands: any box's mirrored on-disk copy now resurrects a
+//     deleted bucket entry on its next pass, so a purge must tombstone or
+//     it will not stick.
 //   - Only a DirCache is walked. The mirror holds the cache as an
 //     autocert.Cache, and that interface cannot enumerate; the on-disk
 //     layout is the only backend that exists (certcache.go) and the one
@@ -826,11 +849,19 @@ func (m *certMirror) run(stop <-chan struct{}) {
 //     its leaf must cover it. Account keys are their own shape.
 //   - Challenge tokens never publish: they are seconds long, and a copy of
 //     a spent one is litter every edge would go on serving.
-//   - Account keys publish only when the bucket has none. The deployment's
-//     ACME identity is whichever key was published first (the mirror seeds
-//     it onto every box, and a takeover issuer orders under it); a box's
-//     own older key must never displace it, or the deployment would swap
-//     accounts on every failover.
+//   - Account keys publish only when the bucket has none, and only from
+//     the box holding the STRICT issuer gate (m.issuing) — the one
+//     backfill decision that stays single-writer. The deployment's ACME
+//     identity is whichever key was published first (the mirror seeds it
+//     onto every box, and a takeover issuer orders under it); a box's own
+//     older key must never displace it, or the deployment would swap
+//     accounts on every failover — and N agent boxes racing an EMPTY
+//     bucket with their own keys would leave certs ordered under one
+//     account stored beside another's key, which is why the widened cert
+//     rule above does not extend here. A non-issuer's unseeded key is
+//     deliberately NOT settled: the box may hold the lease on a later
+//     pass, and a settled stamp would sit on exactly the pass that could
+//     finally publish it.
 //   - A cert-shaped entry publishes when the bucket lacks it, or holds an
 //     older leaf (NotAfter earlier than this box's) — the renewed-before-
 //     the-gate case. Anything that does not parse, or has already expired,
@@ -840,7 +871,7 @@ func (m *certMirror) run(stop <-chan struct{}) {
 //     first-and-every-tenth cadence: a write-denied bucket must not say so
 //     every 30 seconds forever.
 func (m *certMirror) backfill(ctx context.Context) {
-	if m.issuing == nil || !m.issuing() || m.s == nil {
+	if m.mayBackfill == nil || !m.mayBackfill() || m.s == nil {
 		return
 	}
 	dir, ok := m.local.(autocert.DirCache)
@@ -883,9 +914,6 @@ func (m *certMirror) backfill(ctx context.Context) {
 		if m.settledAt(name) == stamp {
 			continue
 		}
-		if !m.issuing() {
-			break
-		}
 		body, err := os.ReadFile(filepath.Join(string(dir), name))
 		if err != nil {
 			failed++
@@ -902,6 +930,12 @@ func (m *certMirror) backfill(ctx context.Context) {
 		if accountKeyName(name) {
 			if inBucket {
 				m.markSettled(name, stamp)
+				continue
+			}
+			if m.issuing == nil || !m.issuing() {
+				// Only the elected issuer seeds the deployment's ACME
+				// identity (the rule above). Not settled, deliberately —
+				// see the same rule for why.
 				continue
 			}
 		} else {

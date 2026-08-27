@@ -23,6 +23,7 @@ import (
 func issuerMirror(t *testing.T, s release.Store, local autocert.Cache, held bool) *certMirror {
 	t.Helper()
 	m := newCertMirror(s, local)
+	m.mayBackfill = func() bool { return true } // an agent-run box
 	m.issuing = func() bool { return held }
 	// The registry: every *.example.com name except "gone".
 	m.allowed = func(host string) bool {
@@ -128,31 +129,46 @@ func (c *putCountingStore) Put(ctx context.Context, key string, body []byte, ifM
 	return c.Store.Put(ctx, key, body, ifMatch)
 }
 
-// A non-issuer's disk is never the truth: the writer map gives the prefix
-// to the housekeeper alone.
-func TestBackfillIsIssuerOnly(t *testing.T) {
+// #318: certs publish from ANY agent-run box, lease or no lease — the
+// rung-1 rehearsal found the issuer-only rule left every cert minted on a
+// box that never held the lease sitting on that box's disk alone, exactly
+// the bytes a failover loses. Only the agent-run predicate bars a mirror:
+// a hand-run edge, and a mirror built without an Edge, still never publish.
+func TestBackfillRunsOnANonIssuer(t *testing.T) {
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	s := release.NewDirStore(t.TempDir())
 	local := autocert.DirCache(t.TempDir())
 	putLocal(t, local, "a.example.com", hostCertPEM(t, "a.example.com", time.Now().Add(time.Hour)))
 
-	m := issuerMirror(t, s, local, false)
-	m.backfill(context.Background())
-	if _, ok := bucketHas(t, s, "a.example.com"); ok {
-		t.Fatal("a non-issuer published")
-	}
-
-	m2 := newCertMirror(s, local) // issuing nil: never the issuer
+	m2 := newCertMirror(s, local) // mayBackfill nil: no Edge, never publishes
 	m2.backfill(context.Background())
 	if _, ok := bucketHas(t, s, "a.example.com"); ok {
 		t.Fatal("a gate-less mirror published")
 	}
 
-	// The Edge wiring is STRICT: a box with a store but no agent gate is
-	// ungated for serving (issuerGate says held) yet is nobody's issuer.
+	m := issuerMirror(t, s, local, false) // agent-run, NOT holding the lease
+	m.backfill(context.Background())
+	if _, ok := bucketHas(t, s, "a.example.com"); !ok {
+		t.Fatal("an agent-run non-issuer did not publish its own cert")
+	}
+
+	// The Edge wiring: agent-run is e.issuer != nil, independent of held;
+	// a store-carrying edge with no agent (hand-run) may never backfill.
 	e := &Edge{staticStore: s}
 	m3 := e.newCertMirror(local)
+	if m3.mayBackfill() {
+		t.Fatal("a hand-run edge may backfill")
+	}
 	if m3.issuing() {
-		t.Fatal("an ungated edge counts as the issuer for backfill")
+		t.Fatal("an ungated edge counts as the issuer")
+	}
+	e.issuer = func() (context.Context, bool) { return context.Background(), false }
+	if !m3.mayBackfill() {
+		t.Fatal("an agent-run non-holder may not backfill")
+	}
+	if m3.issuing() {
+		t.Fatal("a non-holding edge counts as the issuer")
 	}
 	e.issuer = func() (context.Context, bool) { return context.Background(), true }
 	if !m3.issuing() {
@@ -160,28 +176,27 @@ func TestBackfillIsIssuerOnly(t *testing.T) {
 	}
 }
 
-// The gate is re-read per entry: a holding that ends mid-pass stops the
-// pass where it stands.
-func TestBackfillStopsWhenTheGateIsLostMidPass(t *testing.T) {
+// Seeding the deployment's ACME identity stays single-writer: a non-issuer
+// never offers its own key to an empty bucket — and the unseeded key is NOT
+// settled, so the same box publishes it on the first pass where it holds.
+func TestBackfillAccountKeySeedsOnlyFromTheIssuer(t *testing.T) {
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	s := release.NewDirStore(t.TempDir())
 	local := autocert.DirCache(t.TempDir())
-	later := time.Now().Add(time.Hour)
-	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
-		putLocal(t, local, h, hostCertPEM(t, h, later))
-	}
-	var buf strings.Builder
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	m := issuerMirror(t, s, local, true)
-	calls := 0
-	m.issuing = func() bool { calls++; return calls <= 2 } // the top check, then one entry
+	putLocal(t, local, "acme_account+key", []byte("MINE"))
+
+	held := false
+	m := issuerMirror(t, s, local, false)
+	m.issuing = func() bool { return held }
 	m.backfill(context.Background())
-	keys, _ := s.List(context.Background(), certPrefix)
-	if len(keys) != 1 {
-		t.Fatalf("published %v after the gate was lost; want exactly one", keys)
+	if _, ok := bucketHas(t, s, "acme_account+key"); ok {
+		t.Fatal("a non-issuer seeded the account key")
 	}
-	if !strings.Contains(buf.String(), "backfilled 1 cache entry") {
-		t.Fatalf("a pass cut short by the gate did not report what it published:\n%s", buf.String())
+	held = true // the same process later wins the lease: same stamps, same memo
+	m.backfill(context.Background())
+	if got, _ := bucketHas(t, s, "acme_account+key"); string(got) != "MINE" {
+		t.Fatalf("the new issuer did not seed the account key it holds: %q", got)
 	}
 }
 
@@ -427,6 +442,7 @@ func TestCertMirrorLoopBackfillsOnTheIssuer(t *testing.T) {
 	local := autocert.DirCache(t.TempDir())
 	putLocal(t, local, "a.example.com", hostCertPEM(t, "a.example.com", time.Now().Add(time.Hour)))
 	m := newCertMirror(s, local)
+	m.mayBackfill = func() bool { return true }
 	m.issuing = func() bool { return true }
 	m.allowed = func(string) bool { return true }
 	stop := make(chan struct{})
