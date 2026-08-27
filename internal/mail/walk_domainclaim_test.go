@@ -159,10 +159,10 @@ func TestEnsureDomainClaimsAPlatformDomainToo(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "aaa", "seapointish", "seapointish.aaa.oncarlos.com", now); err != nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "aaa", "harbourmail", "harbourmail.aaa.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
-	claim, err := getDomainClaim(ctx, s, "seapointish.aaa.oncarlos.com")
+	claim, err := getDomainClaim(ctx, s, "harbourmail.aaa.oncarlos.com")
 	if err != nil {
 		t.Fatalf("getDomainClaim: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestEnsureDomainRefusesAPlatformNameForAnotherAccount(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	_, _, err := EnsureDomain(ctx, s, p, w, d, "bbb", "evilapp", "seapointish.aaa.oncarlos.com", now)
+	_, _, err := EnsureDomain(ctx, s, p, w, d, "bbb", "evilapp", "harbourmail.aaa.oncarlos.com", now)
 	if err == nil {
 		t.Fatal("account bbb was allowed to claim account aaa's platform name")
 	}
@@ -238,7 +238,7 @@ func TestEnsureDomainRefusesAPlatformNameForAnotherAccount(t *testing.T) {
 	if len(w.Records) != 0 {
 		t.Fatalf("DNS was published for a platform name bbb does not own: %d records", len(w.Records))
 	}
-	if claim, err := getDomainClaim(ctx, s, "seapointish.aaa.oncarlos.com"); err != nil || claim != nil {
+	if claim, err := getDomainClaim(ctx, s, "harbourmail.aaa.oncarlos.com"); err != nil || claim != nil {
 		t.Fatalf("a refused platform-name attempt left a claim behind: %+v", claim)
 	}
 }
@@ -252,7 +252,7 @@ func TestEnsureDomainAcceptsItsOwnPlatformName(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	rec, _, err := EnsureDomain(ctx, s, p, w, d, "bbb", "myapp", "seapointish.bbb.oncarlos.com", now)
+	rec, _, err := EnsureDomain(ctx, s, p, w, d, "bbb", "myapp", "harbourmail.bbb.oncarlos.com", now)
 	if err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}

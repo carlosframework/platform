@@ -11,6 +11,9 @@ import (
 // invariant produces credentials SES rejects at auth time — hours later,
 // in someone else's deployment.
 func TestSMTPPasswordShape(t *testing.T) {
+	// wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY is AWS's own published
+	// documentation example secret access key, not a credential — the
+	// golden output below is pinned to this exact value.
 	got := SMTPPassword("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "eu-west-1")
 	raw, err := base64.StdEncoding.DecodeString(got)
 	if err != nil {

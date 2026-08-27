@@ -13,7 +13,6 @@ import (
 	"io"
 	"log"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"time"
@@ -21,29 +20,12 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 )
 
-const logsUsage = `usage: carlos logs -app <a> [flags]
+const logsUsage = `usage: carlos logs --app <a> [flags]
 
 Shows the newest lines first-to-last: the app's own stdout/stderr ("app")
 merged with the platform's events about it ("platform" — wakes, restarts,
 failures with the reason). A site served from files alone has no app
 stream; platform events still appear.
-
-flags:
-  -app        <a>     app whose logs to read (required)
-  -since      <t>     window start: a duration back from now (15m, 1h, 24h)
-                       or an RFC3339 time (default 1h)
-  -until      <t>     window end, same forms (default: now)
-  -stream     <s>     only one stream: app | platform | edge | release
-  -host       <h>     only one instance (its route host)
-  -level      <l>     minimum level: debug | info | warn | error — only lines
-                       that CARRY a level; plain text never claims one
-  -grep       <re>    only lines whose message matches this RE2 pattern
-  -field      k=v     only structured lines with this field (repeatable)
-  -n          <n>     at most this many lines (default 1000, max 5000)
-  -f                  follow: poll for new lines every 2s until interrupted
-  -account    <a>     account (sqid or name) the app belongs to (default "ops")
-  -account-id <id>    account sqid, matched as a sqid ONLY — supersedes -account
-  -console    <o>     console to read through (default: the only logged-in one)
 `
 
 // logsFollowInterval is the -f poll cadence — the serial poll's own 2s, the
@@ -55,7 +37,7 @@ var logsMaxPolls = 0
 
 func runLogs(args []string) {
 	fs := flag.NewFlagSet("logs", flag.ExitOnError)
-	app := fs.String("app", "", "app whose logs to read")
+	app := appFlag(fs, "app whose logs to read")
 	since := fs.String("since", "1h", "window start: duration back from now, or RFC3339")
 	until := fs.String("until", "", "window end (default: now)")
 	stream := fs.String("stream", "", "only one stream: app | platform | edge | release")
@@ -68,8 +50,8 @@ func runLogs(args []string) {
 	follow := fs.Bool("f", false, "follow: poll for new lines until interrupted")
 	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, logsUsage) }
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, logsUsage)
 	fs.Parse(args)
 
 	q := url.Values{}
@@ -98,7 +80,7 @@ func runLogs(args []string) {
 	}
 	printLogRecords(stdout, res.Records)
 	if len(res.Records) == 0 && !*follow {
-		mutedf(stdout, "no log lines in this window — platform events appear on wakes and restarts; try -since 24h")
+		mutedf(stdout, "no log lines in this window — platform events appear on wakes and restarts; try --since 24h")
 	}
 	if res.Truncated {
 		mutedf(stdout, "(showing the newest %d lines of this window — narrow it, or raise -n)", len(res.Records))

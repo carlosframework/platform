@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -36,11 +37,29 @@ func edgesFileKey(box string) string { return edgesFilePrefix + box + ".json" }
 // grow into without a wire-shape break.
 type edgeHost struct {
 	Role string `json:"role"`
+	// Platform marks a row the platform minted (registry Platform or
+	// Provisioned) — the class edge.currentHosts admits to wildcard-parent
+	// derivation. Additive; always emitted (never omitempty), so a file with
+	// no "platform" key at all is definitely a pre-mark publisher, not a box
+	// homing nothing platform-class. A reader seeing no flag treats the host
+	// as unclassed and derives no parent from it (#300).
+	Platform bool `json:"platform"`
+	// Alias marks an attached custom domain (route_aliases, #287) as opposed
+	// to a registry route. Additive (omitempty). The reader's fold lets a
+	// route beat an alias on a name collision across boxes: a tenant
+	// attaching an operator's hostname must never capture it fleet-wide.
+	Alias bool `json:"alias,omitempty"`
+	// Wildcard marks a delegated customer wildcard parent (wildcard_domains,
+	// #305): the key is "*.<parent>" and every edge should load the parent's
+	// mirrored wildcard PEM. With role "home" the box also serves the
+	// catch-all (dial target); with role "wildcard" it is the cert half
+	// alone. Additive (omitempty); never platform.
+	Wildcard bool `json:"wildcard,omitempty"`
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
 //
-//	{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}
+//	{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}
 //
 // Region is additive (Part 3, Task 4's steering converger needs it for
 // latency records): omitempty, absent entirely when it could not be
@@ -91,6 +110,10 @@ type edgesFile struct {
 // of the change gate like every other field except Generation: a region
 // relabel is a real change and must write, not be swallowed as a
 // timestamp-only refresh would be.
+// withheldAliasSaid throttles the not-published line in edgesFilePass to
+// once per alias per process (cleared when the alias publishes).
+var withheldAliasSaid sync.Map
+
 func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip, region string, last *[]byte) error {
 	routes, err := reg.List()
 	if err != nil {
@@ -116,7 +139,106 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		// answers must apply edge.go's lookupUpstream one-label wildcard
 		// rule itself: an exact match wins, and on a miss "*.<parent>"
 		// (the leading dot of the first label only) is tried next.
-		hosts[r.Host] = edgeHost{Role: "home"}
+		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned}
+	}
+	// Attached custom domains (#151) live in route_aliases, not routes, and
+	// were absent from this file (#287): a non-home edge neither backhauled
+	// them (Home missed) nor answered their validations or let the issuer
+	// order for them (KnownHost missed). Publish each alias whose primary is
+	// a served row above, under the alias's own name — the reader wants
+	// exact names, and every reader already does the right thing with one:
+	// Home dials the home box with the alias as SNI, and the home box's own
+	// upstream map serves it. Bounds, each doing work:
+	//
+	//   - only an alias whose DNS the sweep has stamped "pointing" (at one of
+	//     PLATFORM_EDGE_IPS). Attach needs no DNS proof, so the alias set is
+	//     tenant-chosen and unbounded; publishing every one would hand a
+	//     tenant an unbounded set of names the shared issuer will order for
+	//     (#277's amplification envelope covers routes, which the platform
+	//     provisions). A name that actually resolves to this deployment is
+	//     the name whose validations must be answerable everywhere;
+	//   - never platform-class: a customer's name derives no wildcard parent;
+	//   - marked alias: the reader lets a real route on another box beat it;
+	//   - no "*.parent" catch-all alias: a remote edge could dial it but has
+	//     no cert for it (delegated wildcard parents are box-local), so it
+	//     stays exactly as before — served on its home box only;
+	//   - an alias shadowed by a real route here is the route's, as
+	//     edge.Reload rules.
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		return fmt.Errorf("edges: list aliases: %w", err)
+	}
+	for _, a := range aliases {
+		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") {
+			continue
+		}
+		if _, served := hosts[a.Host]; !served {
+			continue
+		}
+		if a.DNSStatus != "pointing" {
+			// Withheld, and said so ONCE per name per process: an alias
+			// whose DNS resolves to an address outside PLATFORM_EDGE_IPS
+			// (a region EIP missing from that list is the usual cause) is
+			// otherwise served on its home box only, silently.
+			if _, said := withheldAliasSaid.LoadOrStore(a.Alias, true); !said {
+				log.Printf("edges: alias %s not published — dns_status %q, want \"pointing\" (does PLATFORM_EDGE_IPS list every armed edge?)", a.Alias, a.DNSStatus)
+			}
+			continue
+		}
+		withheldAliasSaid.Delete(a.Alias)
+		if _, taken := hosts[a.Alias]; taken {
+			continue
+		}
+		hosts[a.Alias] = edgeHost{Role: "home", Alias: true}
+	}
+
+	// Delegated customer wildcards (#305): the wildcard_domains rows are the
+	// parents this box obtains "*.<parent>" for (a claim with the Wildcard
+	// capability, primary homed here). Published as the catch-all key with
+	// its own class so a remote edge both dials one-label hosts under it
+	// (Home's rule) and loads the parent's mirrored wildcard PEM — the two
+	// halves #302 could not deliver from an alias row alone. Never platform.
+	wds, err := reg.ListWildcardDomains()
+	if err != nil {
+		return fmt.Errorf("edges: list wildcard domains: %w", err)
+	}
+	// Two halves, published separately: the CERT half (every edge loads the
+	// parent's PEM) always; the DIAL half (role home — remote edges backhaul
+	// one-label hosts under the parent) only when this box actually serves
+	// the catch-all, i.e. the claim has Catchall and its "*.<parent>" alias
+	// row points at a served primary. A Wildcard claim without Catchall
+	// serves only its exact aliases (published above, each on its own
+	// terms); advertising a dial target for it would have region edges
+	// terminate and backhaul any invented name under the parent to a box
+	// that answers 503.
+	catchallServed := map[string]bool{}
+	for _, a := range aliases {
+		if parent, ok := strings.CutPrefix(a.Alias, "*."); ok {
+			if _, served := hosts[a.Host]; served {
+				catchallServed[parent] = true
+			}
+		}
+	}
+	for _, wd := range wds {
+		if wd.Host == "" || strings.HasPrefix(wd.Host, "*.") {
+			continue
+		}
+		key := "*." + wd.Host
+		if prev, taken := hosts[key]; taken {
+			// A real route owns the key (its catch-all row, published above):
+			// the route keeps its role and class, and the parent's class is
+			// ADDED — the reader's fold merges classes the same way, and a
+			// parent whose PEM must load everywhere is a fact about the name,
+			// not about which row got there first.
+			prev.Wildcard = true
+			hosts[key] = prev
+			continue
+		}
+		role := "wildcard"
+		if catchallServed[wd.Host] {
+			role = "home"
+		}
+		hosts[key] = edgeHost{Role: role, Wildcard: true}
 	}
 
 	if eip == "" && *last != nil {

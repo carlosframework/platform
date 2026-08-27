@@ -37,7 +37,7 @@ func TestEdgeToStableIsRefusedAndNamesTheBypass(t *testing.T) {
 		t.Fatal("edge -> stable was allowed; the ladder means nothing")
 	}
 	if got := err.Error(); !contains(got, "-hotfix") {
-		t.Errorf("refusal %q does not name -hotfix", got)
+		t.Errorf("refusal %q does not name --hotfix", got)
 	}
 }
 

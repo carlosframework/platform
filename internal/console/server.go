@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
@@ -31,6 +32,7 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
@@ -249,6 +251,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	},
 	"sub": func(a, b float64) float64 { return a - b },
 	"mul": func(a, b float64) float64 { return a * b },
+	"div": func(a, b float64) float64 {
+		if b == 0 {
+			return 0
+		}
+		return a / b
+	},
 	// project is economics.Project (compute.go), exposed so the headline
 	// tiles' month-to-date figures can carry a "projected for the month"
 	// second line — the spec's "month-to-date with projection" promise. Only
@@ -434,8 +442,17 @@ type Config struct {
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry
 	// (view.go) — the same cached handle every reader here already uses.
-	Registry   string
-	Releases   release.Store     // the deployment bucket
+	Registry string
+	Releases release.Store // the deployment bucket
+	// Bucket is that same deployment bucket's NAME — CARLOS_DEPLOYMENT_BUCKET,
+	// the one bucket relationship this console can state as fact.
+	// /fleet/architecture draws the box -> bucket edge from it (archgraph.go's
+	// ArchInput.Bucket). It rides on Config rather than being read from the
+	// environment in the handler because it is a deployment fact, and a
+	// handler reaching for os.Getenv would hide it from every reader of this
+	// struct. "" is legal — a local CARLOS_DEPLOYMENT_DIR deployment has no
+	// bucket name to draw — and simply draws no bucket node.
+	Bucket     string
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
 	// nil is a legal deployment: the console runs read-only, the promotion
@@ -617,6 +634,24 @@ type Server struct {
 	ceClient     *costexplorer.Client
 	ceWarnOnce   sync.Once
 	ceDisabled   bool
+	// The infrastructure inventory seam (infrapass.go), built exactly like
+	// the Cost Explorer seam above it: tests set inventory to a fake, the
+	// real path lazily constructs an awsinv.Provider once. infraDisabled
+	// latches an auth-shaped failure off for the process — a deployment
+	// with no inventory IAM grant answers "ungranted" once, not hourly.
+	// Unlike ceDisabled above, this one IS reached from more than the
+	// single-goroutine hourly ticker: loadInventory reads it to serve an
+	// HTTP handler, and the refresh door (a later task) calls infraPass
+	// directly from another — so it is atomic.Bool, not a plain bool.
+	inventory     func(ctx context.Context) (infraview.Inventory, error)
+	infraOnce     sync.Once
+	infraProvider infraview.Provider
+	infraDisabled atomic.Bool
+	// infraRefreshing single-flights concurrent refresh-door callers
+	// against EACH OTHER only — it says nothing about the ticker, which is
+	// why infraDisabled above needs its own atomicity and this field
+	// cannot stand in for that fix.
+	infraRefreshing atomic.Bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing
@@ -775,6 +810,14 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
+	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
+	// registered WITHOUT a method prefix, for the reason spelled out below
+	// the economics doors: a "GET /path" pattern answers a POST with 405 +
+	// Allow, which distinguishes this route from an unrouted one to anyone
+	// who merely guessed the URL — the exact probe the gate exists to
+	// prevent. Each handler checks r.Method itself, first thing.
+	s.mux.HandleFunc("/fleet/architecture", s.handleArchitecture)
+	s.mux.HandleFunc("/fleet/architecture/refresh", s.handleArchitectureRefresh)
 	// Per-account table (Task 14): same gate, its own search/filter/cursor
 	// controls (econlistquery.go) over the same LoadEconomics rows.
 	s.mux.HandleFunc("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
@@ -790,6 +833,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
+	s.mux.HandleFunc("/api/economics/backhaul", s.handleAPIEconomicsBackhaul)
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
 	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
@@ -1078,6 +1122,19 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
+	// only on paths this handler never takes; ArchSVG is pre-rendered in Go
+	// rather than assembled in the template because the layout has to be
+	// deterministic and testable as a whole.
+	//
+	// ArchBoxesUnread is why the box list is empty: an empty Boxes with a
+	// failed fleet/host read behind it must say "could not be read", never
+	// "no box has reported". The distinction cannot be made from Boxes
+	// alone — both cases are len 0 — so the handler carries it here.
+	Arch            *ArchView
+	ArchSVG         template.HTML
+	ArchBoxesUnread bool
 
 	// /fleet/economics: the operator unit-economics dashboard (Task 13),
 	// from LoadEconomics (economicsview.go). nil only on a rendering path
@@ -1878,27 +1935,43 @@ func (s *Server) handleSignout(w http.ResponseWriter, r *http.Request) {
 
 // ---- fleet (operator-only) ---------------------------------------------------
 
-// handleFleet serves the private fleet view: everything status/fleet.json
-// carries, server-rendered, for signed-in operators only. Every non-operator
-// path — signed out, signed in but not an operator, or a store error reading
-// the operator bit — gets exactly http.NotFound, the identical response an
-// unregistered URL gets from this mux. Role existence is not probeable: a
-// styled "not found" page (like ownedApp's) would itself reveal that /fleet
-// is a real, gated route, so this deliberately skips renderMessage.
-func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+// operatorOnly is the gate every /fleet page and door shares: signed in,
+// and an operator. Every failure path — signed out, signed in but not an
+// operator, or a store error reading the operator bit — gets exactly
+// http.NotFound, the identical response an unregistered URL gets from this
+// mux. Role existence is not probeable: a styled "not found" page (like
+// ownedApp's) would itself reveal that /fleet is a real, gated route, so
+// this deliberately skips renderMessage.
+//
+// One copy rather than one per handler, because the promise being kept is
+// byte-identity with a missing route — a promise that only survives being
+// written once. ok=false means the response is already written and the
+// caller must return immediately.
+func (s *Server) operatorOnly(w http.ResponseWriter, r *http.Request) (address, rawToken string, ok bool) {
 	addr, raw, ok := s.session(r)
 	if !ok {
 		http.NotFound(w, r)
-		return
+		return "", "", false
 	}
 	isOp, err := s.store.IsOperator(addr)
 	if err != nil {
 		log.Printf("console: IsOperator %s: %v", addr, err)
 		http.NotFound(w, r)
-		return
+		return "", "", false
 	}
 	if !isOp {
 		http.NotFound(w, r)
+		return "", "", false
+	}
+	return addr, raw, true
+}
+
+// handleFleet serves the private fleet view: everything status/fleet.json
+// carries, server-rendered, for signed-in operators only — behind
+// operatorOnly's 404-to-everyone gate above.
+func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.operatorOnly(w, r)
+	if !ok {
 		return
 	}
 	f, err := FleetView(r.Context(), s.cfg.Releases)
@@ -1924,19 +1997,8 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 // same gate as handleFleet, same reasoning: every non-operator path is a
 // plain http.NotFound so the route's existence is not probeable.
 func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	isOp, err := s.store.IsOperator(addr)
-	if err != nil {
-		log.Printf("console: fleet metrics: is-operator: %v", err)
-		http.NotFound(w, r)
-		return
-	}
-	if !isOp {
-		http.NotFound(w, r)
 		return
 	}
 	boxes, alerts, err := s.LoadMetrics(r.Context())
@@ -1957,19 +2019,8 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 // (economicspass.go's handleEconomicsScenarioSave/handleEconomicsBillSave)
 // redirect back to.
 func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	isOp, err := s.store.IsOperator(addr)
-	if err != nil {
-		log.Printf("console: economics: is-operator: %v", err)
-		http.NotFound(w, r)
-		return
-	}
-	if !isOp {
-		http.NotFound(w, r)
 		return
 	}
 	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
@@ -3560,9 +3611,9 @@ func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) 
 		// host will have to live once they run it.
 		host = "<name>." + sqid + "." + appsDomain
 	}
-	create = "carlos instances create -app " + app + " -host " + host + " -channel " + channel
+	create = "carlos instances create --app " + app + " --host " + host + " --channel " + channel
 	if absent {
-		enable = "carlos instances enable -app " + app
+		enable = "carlos instances enable --app " + app
 	}
 	return create, enable
 }

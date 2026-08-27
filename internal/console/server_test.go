@@ -479,8 +479,8 @@ func TestCreateApp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Nothing shipped yet",
-		"carlos ship -app zephyr -version $(git rev-parse --short HEAD) -target linux-arm64",
-		"carlos ship -app zephyr -kind static -version v1",
+		"carlos ship --app zephyr --version $(git rev-parse --short HEAD) --target linux-arm64",
+		"carlos ship --app zephyr --kind static --version v1",
 		"promoted to channels from this page",
 	} {
 		if !strings.Contains(rbody, want) {
@@ -681,8 +681,8 @@ func TestInstancesEmptyStateHintsStable(t *testing.T) {
 	}
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/routeless/instances"))
-	if !strings.Contains(body, "-channel stable") {
-		t.Fatalf("routeless app's Running empty state missing -channel stable:\n%s", body)
+	if !strings.Contains(body, "--channel stable") {
+		t.Fatalf("routeless app's Running empty state missing --channel stable:\n%s", body)
 	}
 	if strings.Contains(body, "canary/") {
 		t.Fatalf("routeless app's Running empty state still points at a canary channel:\n%s", body)
@@ -1130,7 +1130,7 @@ func TestCanaryFlow(t *testing.T) {
 	// reader there — the whole point of the instances API path.
 	for _, want := range []string{
 		"Created canary rc", "no safety delay", "canary/rc",
-		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
+		"carlos instances enable --app kass", "carlos instances create --app kass", "--channel canary/rc",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("post-create page missing %q in:\n%s", want, body)

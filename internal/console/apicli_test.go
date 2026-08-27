@@ -432,7 +432,7 @@ func TestAPIAccountSqidNameCollisionRefused(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, "bab") || !strings.Contains(msg, "bac") || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("collision error = %q, want both candidates and -account-id named", msg)
+		t.Fatalf("collision error = %q, want both candidates and --account-id named", msg)
 	}
 
 	// -account-id settles it: as a sqid, "bab" is the ops account alone.
@@ -467,7 +467,7 @@ func TestAPIAccountAmbiguousNameRefused(t *testing.T) {
 		t.Fatalf("ambiguous-name error = %q, want both %q and %q named", msg, sqidA, sqidB)
 	}
 	if !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous-name error = %q, want it to name the -account-id flag", msg)
+		t.Fatalf("ambiguous-name error = %q, want it to name the --account-id flag", msg)
 	}
 }
 
@@ -498,7 +498,7 @@ func TestAPIAccountExactSqid(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, sqidA) || !strings.Contains(msg, sqidB) || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous error = %q, want both sqids and -account-id named", msg)
+		t.Fatalf("ambiguous error = %q, want both sqids and --account-id named", msg)
 	}
 
 	// The sqid, exactly, resolves to the account that holds the app.

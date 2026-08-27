@@ -27,21 +27,21 @@ import (
 
 const scheduleUsage = `usage: carlos schedule <ls|set|rm|run> [flags]
 
-  ls  -app <a> [flags]
+  ls  --app <a> [flags]
                   this app's declared schedules, plus what each instance
                   reports it will do next and what happened last
-  set -app <a> -name <n> (-every <dur> | -cron "<5 fields>") -path </p> [flags]
+  set --app <a> --name <n> (--every <dur> | --cron "<5 fields>") --path </p> [flags]
                   declare a schedule, or replace one already declared under
                   the same name
-  rm  -app <a> -name <n> [flags]
+  rm  --app <a> --name <n> [flags]
                   remove a declared schedule
-  run -app <a> -name <n> [flags]
+  run --app <a> --name <n> [flags]
                   request an out-of-band run on every instance now, on top
                   of its normal schedule
 
-  -account    <a>       account (sqid or name; default "ops")
-  -account-id <id>      account sqid, matched as a sqid ONLY
-  -console    <origin>  console to act through (default: the only logged-in one)
+  --account    <a>       account (sqid or name; default "ops")
+  --account-id <id>      account sqid, matched as a sqid ONLY
+  --console    <origin>  console to act through (default: the only logged-in one)
 
 Signed-in only (carlos auth login): a schedule is a console-authorized write,
 the same shape as carlos restart — boxes act on it within seconds. The write
@@ -49,16 +49,16 @@ itself wakes nothing; a box's runner wakes a hibernating instance when its
 tick is due (within ~15s of a run, or at the schedule's next occurrence).
 `
 
-const scheduleLsUsage = `usage: carlos schedule ls -app <a> [-account <a>] [-account-id <id>] [-console <origin>]
+const scheduleLsUsage = `usage: carlos schedule ls --app <a> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
-const scheduleSetUsage = `usage: carlos schedule set -app <a> -name <n> (-every <dur> | -cron "<5 fields>") -path </p> [-account <a>] [-account-id <id>] [-console <origin>]
+const scheduleSetUsage = `usage: carlos schedule set --app <a> --name <n> (--every <dur> | --cron "<5 fields>") --path </p> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
-const scheduleRmUsage = `usage: carlos schedule rm -app <a> -name <n> [-account <a>] [-account-id <id>] [-console <origin>]
+const scheduleRmUsage = `usage: carlos schedule rm --app <a> --name <n> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
-const scheduleRunUsage = `usage: carlos schedule run -app <a> -name <n> [-account <a>] [-account-id <id>] [-console <origin>]
+const scheduleRunUsage = `usage: carlos schedule run --app <a> --name <n> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
 // runSchedule dispatches the schedule sub-verbs. ls/set/rm/run are
@@ -98,16 +98,17 @@ func requireScheduleAPISession(consoleFlag string) *apiSession {
 		log.Fatal("carlos schedule works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). A schedule is a console-authorized\n" +
 			"write with an audit row and no direct-bucket equivalent. Unset the store env and run:\n" +
-			"carlos auth login -console <url>.")
+			"carlos auth login --console <url>.")
 	}
 	return sess
 }
 
 func runScheduleLs(args []string) {
 	fs := flag.NewFlagSet("schedule ls", flag.ExitOnError)
-	app := fs.String("app", "", "app whose schedules to list")
+	app := appFlag(fs, "app whose schedules to list")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleLsUsage)
 	fs.Parse(args)
 
 	sess := requireScheduleAPISession(*consoleFlag)
@@ -123,13 +124,14 @@ func runScheduleLs(args []string) {
 
 func runScheduleSet(args []string) {
 	fs := flag.NewFlagSet("schedule set", flag.ExitOnError)
-	app := fs.String("app", "", "app the schedule belongs to")
+	app := appFlag(fs, "app the schedule belongs to")
 	name := fs.String("name", "", "schedule name — [a-z0-9][a-z0-9-]{0,31}")
-	every := fs.String("every", "", "fire every duration, whole minutes only (1m to 720h) — give this or -cron, not both")
-	cron := fs.String("cron", "", `fire on a 5-field cron expression ("min hour dom mon dow") — give this or -every, not both`)
+	every := fs.String("every", "", "fire every duration, whole minutes only (1m to 720h) — give this or --cron, not both")
+	cron := fs.String("cron", "", `fire on a 5-field cron expression ("min hour dom mon dow") — give this or --every, not both`)
 	path := fs.String("path", "", "absolute path on the app's own instance to POST at each fire")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to record through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleSetUsage)
 	fs.Parse(args)
 
 	sc := schedule.Schedule{
@@ -164,17 +166,18 @@ func runScheduleSet(args []string) {
 	// schedule (scheduleAnswer), not just the one just set, and this value
 	// is already known client-side the moment Validate() succeeded.
 	fmt.Fprintf(stdout, "%s %s for %s/%s — %s → POST %s; first fire at %s (UTC); boxes pick it up within "+
-		"seconds — `carlos schedule ls -app %s` shows each instance's next run\n",
+		"seconds — `carlos schedule ls --app %s` shows each instance's next run\n",
 		colorFor(stdout).ok("recorded"), sc.Name, res.Account, res.App, sp.String(), sc.Path,
 		sp.Next(time.Now()).UTC().Format(time.RFC3339), res.App)
 }
 
 func runScheduleRm(args []string) {
 	fs := flag.NewFlagSet("schedule rm", flag.ExitOnError)
-	app := fs.String("app", "", "app the schedule belongs to")
+	app := appFlag(fs, "app the schedule belongs to")
 	name := fs.String("name", "", "schedule name to remove")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to remove through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleRmUsage)
 	fs.Parse(args)
 	scheduleName := strings.TrimSpace(*name)
 	if scheduleName == "" {
@@ -194,10 +197,11 @@ func runScheduleRm(args []string) {
 
 func runScheduleRun(args []string) {
 	fs := flag.NewFlagSet("schedule run", flag.ExitOnError)
-	app := fs.String("app", "", "app the schedule belongs to")
+	app := appFlag(fs, "app the schedule belongs to")
 	name := fs.String("name", "", "schedule name to run now")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to run through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, scheduleRunUsage)
 	fs.Parse(args)
 	scheduleName := strings.TrimSpace(*name)
 	if scheduleName == "" {
@@ -215,7 +219,7 @@ func runScheduleRun(args []string) {
 	// The CANONICAL account/app the console echoed back, ls/set/rm's own
 	// rule — the segment this terminal resolved and sent may have been a
 	// name, not the sqid the console actually stores.
-	fmt.Fprintf(stdout, "%s for %s on %s/%s — fires on every instance within ~15s; watch it with carlos logs -app %s -f\n",
+	fmt.Fprintf(stdout, "%s for %s on %s/%s — fires on every instance within ~15s; watch it with carlos logs --app %s -f\n",
 		colorFor(stdout).ok("run requested"), res.Name, res.Account, res.App, res.App)
 }
 
@@ -264,7 +268,7 @@ func fmtDur(d time.Duration) string {
 // does not fully control.
 func renderScheduleList(w io.Writer, res apiScheduleList, now time.Time) {
 	if len(res.Schedules) == 0 {
-		fmt.Fprintf(w, "no schedules declared for %s/%s — carlos schedule set -app %s -name <n> -every 6h -path /jobs/<n>\n",
+		fmt.Fprintf(w, "no schedules declared for %s/%s — carlos schedule set --app %s --name <n> --every 6h --path /jobs/<n>\n",
 			res.Account, res.App, res.App)
 	} else {
 		fmt.Fprintf(w, "schedules for %s/%s (updated %s)\n", res.Account, res.App, res.UpdatedAt)

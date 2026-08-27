@@ -165,7 +165,7 @@ func TestAppLogsPage(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("logs page: %d %s", status, body)
 	}
-	for _, want := range []string{"listening on socket", "wake failed", "carlos logs -app titogo -f"} {
+	for _, want := range []string{"listening on socket", "wake failed", "carlos logs --app titogo -f"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page missing %q", want)
 		}

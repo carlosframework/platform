@@ -161,13 +161,13 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 			if !ValidAddress(m.Owner) {
 				log.Printf("console: account %s names owner %q, which is not a keymail address — "+
 					"nobody could sign in as it, so no membership was created. Fix it with: "+
-					"console member -add <address> %s -role owner", m.Sqid, m.Owner, m.Sqid)
+					"console member --add <address> %s --role owner", m.Sqid, m.Owner, m.Sqid)
 			} else if err := st.AddMember(m.ID, strings.ToLower(m.Owner), RoleOwner, created); err != nil {
 				// Loud but not fatal: the account itself materialized, and an
 				// operator can still add the owner box-side. Failing the whole
 				// pass here would hide every other account behind one bad row.
 				log.Printf("console: account %s materialized but its owner %s could not be recorded: %v — "+
-					"add them with: console member -add %s %s -role owner", m.Sqid, m.Owner, err, m.Owner, m.Sqid)
+					"add them with: console member --add %s %s --role owner", m.Sqid, m.Owner, err, m.Owner, m.Sqid)
 			}
 		}
 		log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
@@ -231,7 +231,7 @@ func materializeOwner(st *Store, key string, m accountManifest, created time.Tim
 	}
 	if !domains.ValidAddress(owner) {
 		log.Printf("console: %s names owner %q, which is not a keymail address — "+
-			"materializing the account without it; give it one with `console member -add <address> %s -role owner`",
+			"materializing the account without it; give it one with `console member --add <address> %s --role owner`",
 			key, m.Owner, m.Sqid)
 		return
 	}

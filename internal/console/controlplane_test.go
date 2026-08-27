@@ -844,8 +844,8 @@ func TestControlPlaneShipRefusalNamesTheMintTrap(t *testing.T) {
 		t.Fatalf("minted ship of a control-plane app = %d %v, want 400", status, out)
 	}
 	msg := str(t, out, "error")
-	if !strings.Contains(msg, "-version") || !strings.Contains(msg, "minted") {
-		t.Fatalf("refusal %q must say the version was minted here and that -version is the way out", msg)
+	if !strings.Contains(msg, "--version") || !strings.Contains(msg, "minted") {
+		t.Fatalf("refusal %q must say the version was minted here and that --version is the way out", msg)
 	}
 	if _, err := release.GetManifest(ctx, fx.rel, release.OpsAccount, "console", "0.5.0-1"); err == nil {
 		t.Fatal("the minted release landed despite the refusal")

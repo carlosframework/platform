@@ -254,7 +254,7 @@ func TestPlacementMismatchErr(t *testing.T) {
 	}
 	if err := placementMismatchErr("titogo", "fleet/pi", ""); err == nil {
 		t.Fatal("empty echo against a real request = nil, want an error (swallowed write / old console)")
-	} else if !strings.Contains(err.Error(), "carlos apps place -app titogo -target fleet/pi") {
+	} else if !strings.Contains(err.Error(), "carlos apps place --app titogo --target fleet/pi") {
 		t.Fatalf("error %q does not name the exact remedy command", err)
 	}
 	if err := placementMismatchErr("titogo", "fleet/pi", "fleet/other"); err == nil {

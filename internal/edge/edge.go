@@ -17,6 +17,8 @@
 package edge
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"bufio"
 	"context"
 	"crypto/ed25519"
@@ -176,6 +178,10 @@ type Edge struct {
 	// every single-box deployment's behaviour to date: mint as always.
 	// Serving is never gated by it.
 	issuer IssuerGate
+	// contends reports whether this box takes part in the issuer election
+	// at all (WithIssuerContender) — the cert backfill's eligibility, a
+	// coarser question than the gate above answers. nil = does not contend.
+	contends func() bool
 	// box is this box's own label — the SAME derivation its edges file is
 	// published under (internal/host's metricsBoxLabel), handed down through
 	// WithBoxLabel for the reason the issuer gate is: that package imports
@@ -213,6 +219,16 @@ type RunOption func(*Edge)
 // the housekeeper's, in the agent role. Without it the edge issues exactly
 // as it always has. See IssuerGate (certsync.go).
 func WithIssuerGate(g IssuerGate) RunOption { return func(e *Edge) { e.issuer = g } }
+
+// WithIssuerContender tells the edge whether this box CONTENDS in the
+// deployment's issuer election at all — a different question from holding
+// it right now (the gate above answers that, moment to moment). The cert
+// backfill (certsync.go, #318) is allowed exactly on contenders: an
+// agent-run box whose housekeeper mode is "never" (a fleet box grandfathered
+// with the bucket env) carries a gate func that can never be held, and its
+// disk holds a customer's certs — not this deployment's to replicate. nil —
+// no agent handed one down — reads as "does not contend".
+func WithIssuerContender(c func() bool) RunOption { return func(e *Edge) { e.contends = c } }
 
 // WithBoxLabel hands the edge this box's own label, the one its edges file is
 // published under (internal/host's metricsBoxLabel — the same call the edges
@@ -726,6 +742,32 @@ func (e *Edge) currentHosts() []string {
 		}
 	}
 	return out
+}
+
+// deploymentHosts is currentHosts plus every exact platform-class name the
+// home map says another box homes — the input the wildcard manager's parent
+// set is built from (#300). Both halves apply the same class bound (the
+// publisher marks what currentHosts would admit); a box with no home map
+// (no deployment store) is its own deployment and gets currentHosts alone.
+// Not to be confused with deploymentHost (singular): that is the cert
+// gates' admission predicate and admits more (aliases, the tunnel host).
+func (e *Edge) deploymentHosts() []string {
+	own := e.currentHosts()
+	hm := e.homes.Load()
+	if hm == nil {
+		return own
+	}
+	seen := make(map[string]bool, len(own))
+	for _, h := range own {
+		seen[h] = true
+	}
+	for _, h := range hm.Hosts() {
+		if !seen[h] {
+			seen[h] = true
+			own = append(own, h)
+		}
+	}
+	return own
 }
 
 // UpstreamStates is the probe table as the rest of the process may see it:
@@ -2223,9 +2265,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
 	acmeCache := fs.String("acme-cache", filepath.Join(dataDir, "acme"), "autocert certificate cache dir (default $CARLOS_DATA_DIR/acme)")
 	httpsAddr := fs.String("https", ":443", "HTTPS listen address")
-	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in -dev mode, the only listener)")
+	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in --dev mode, the only listener)")
 	fallbackURL := fs.String("fallback", "", "redirect requests for unknown hosts here, e.g. an apex marketing site; empty keeps the plain 404")
-	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on -http with no TLS/ACME (local development only)")
+	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on --http with no TLS/ACME (local development only)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	reg, err := registry.Open(*registryPath)
@@ -2380,11 +2423,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if w := newWildcardFromEnv(e, certCache); w != nil {
 		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
-		if mirror != nil {
-			// A wildcard the ISSUER minted reaches this box's handshakes on the
-			// next poll rather than on this manager's 12h tick.
-			mirror.wake = w.refresh
-		}
+		attachWildcardToMirror(mirror, w)
+		// A remote box's edges file landing (or leaving) can add or drop a
+		// parent (#300): re-derive on the home map's poll, not the 12h tick.
+		e.homes.Load().setHostsWake(w.refresh)
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
@@ -2507,7 +2549,7 @@ func enableTunnelsFromEnv(e *Edge) error {
 	}
 	for _, name := range slices.Sorted(maps.Keys(clients)) {
 		if !registry.ValidTunnelName(name) {
-			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's -tunnel to carry anything", name)
+			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's --tunnel to carry anything", name)
 		}
 	}
 	e.EnableTunnels(NewTunnelHub(host, clients))

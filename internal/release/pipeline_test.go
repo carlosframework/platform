@@ -84,17 +84,17 @@ func TestSetGetPipelineRoundTrip(t *testing.T) {
 	if p, err := GetPipeline(ctx, s, pub, "bae", "web"); p != nil || err != nil {
 		t.Fatalf("missing pipeline = %v, %v; want nil, nil", p, err)
 	}
-	set, err := SetPipeline(ctx, s, priv, "bae", "web", DefaultPipelineChannels(), "paul@rslw.com")
+	set, err := SetPipeline(ctx, s, priv, "bae", "web", DefaultPipelineChannels(), "owner@example.test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := GetPipeline(ctx, s, pub, "bae", "web")
-	if err != nil || got == nil || got.Entry() != "edge" || got.Actor != "paul@rslw.com" {
+	if err != nil || got == nil || got.Entry() != "edge" || got.Actor != "owner@example.test" {
 		t.Fatalf("round trip = %+v, %v", got, err)
 	}
 	// Monotonic SetAt: an immediate rewrite must stamp strictly later.
 	set2, err := SetPipeline(ctx, s, priv, "bae", "web",
-		[]PipelineChannel{{Name: "edge"}, {Name: "production", Bake: "24h"}}, "paul@rslw.com")
+		[]PipelineChannel{{Name: "edge"}, {Name: "production", Bake: "24h"}}, "owner@example.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,6 +229,6 @@ func TestScopedKeyCannotSignPipelineChannel(t *testing.T) {
 	}
 	shipRelease(t, s, "bae", "web", "v1", "linux-arm64", []byte("bin v1"))
 	if _, err := sg.PromoteOnLadder(ctx, s, "bae", "web", "production", "v1", PromoteOptions{Hotfix: true}); err == nil {
-		t.Fatal("scoped key signed a pipeline channel pointer; want refusal even with -hotfix")
+		t.Fatal("scoped key signed a pipeline channel pointer; want refusal even with --hotfix")
 	}
 }

@@ -304,7 +304,7 @@ func TestAuthDefaultVerb(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(cwd, ".carlos", "config")); err != nil {
-		t.Fatalf("-project did not write ./.carlos/config: %v", err)
+		t.Fatalf("--project did not write ./.carlos/config: %v", err)
 	}
 	out.Reset()
 	if err := authDefault(&out, nil); err != nil {
@@ -320,7 +320,7 @@ func TestAuthDefaultVerb(t *testing.T) {
 		t.Fatal("setting an invalid console must fail")
 	}
 	if err := authDefault(&out, []string{"-project"}); err == nil {
-		t.Fatal("-project with no URL must be a usage error")
+		t.Fatal("--project with no URL must be a usage error")
 	}
 	if err := authDefault(&out, []string{"a", "b"}); err == nil {
 		t.Fatal("two positional args must be a usage error")

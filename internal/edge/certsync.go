@@ -30,6 +30,7 @@ package edge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -39,6 +40,8 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,7 +125,10 @@ var errNotIssuer = errors.New("acme: not available here")
 //     directly, and the door is the agent's client. A grandfathered fleet box
 //     that still carries the bucket env therefore reads control/certs/ over
 //     its own IAM, and is gated AND mirrored like any other non-issuer — a
-//     transition state, resolved by the rollout dropping that env;
+//     transition state, resolved by the rollout dropping that env. It also
+//     never BACKFILLS (#318): mayBackfill requires contending in the
+//     election, and a fleet box's housekeeper mode is "never" — its disk
+//     holds a customer's certs, not this deployment's;
 //   - boxes with neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR;
 //   - boxes with a bucket but no CARLOS_RELEASE_PUBKEY, where
 //     enableStaticFromEnv leaves staticStore nil.
@@ -267,11 +273,12 @@ func (p *publishingCache) Put(ctx context.Context, key string, data []byte) erro
 // serving.
 //
 // It is gated like Put, and that is a deliberate trade: an issuer that
-// stands down mid-order leaves its token behind in the bucket, because the
-// writer map gives control/certs/** to the housekeeper alone and a box that
-// is no longer the housekeeper does not get to delete there. The spec's
-// answer to that litter is a TTL stamp swept from the mirror side, not a
-// second writer.
+// stands down mid-order leaves its token behind in the bucket, because
+// ISSUANCE artifacts stay the housekeeper's to write and un-write (#318
+// widened only the backfill of settled cert entries, never tokens), and a
+// box that is no longer the housekeeper does not get to delete there. The
+// spec's answer to that litter is a TTL stamp swept from the mirror side,
+// not a second writer.
 func (p *publishingCache) Delete(ctx context.Context, key string) error {
 	err := p.inner.Delete(ctx, key)
 	if !p.publishes(key) {
@@ -332,11 +339,15 @@ func publishableCertName(name string) bool {
 // same reason (release.Store.Put with an empty ifMatch is create-only, so a
 // renewal would otherwise lose to its own previous cert).
 //
-// Last-writer-wins is the DESIGN here, not a compromise: one gated issuer
-// means there is normally no second writer at all, and the transient
-// double-holder the housekeeper's poll window allows writes an equally valid
-// cert for the same name. Whichever lands last is servable, and the next
-// renewal converges the pair.
+// Last-writer-wins is the DESIGN here, not a compromise. On the issuance
+// path, the transient double-holder the housekeeper's poll window allows
+// writes an equally valid cert for the same name, and whichever lands last
+// is servable. On the backfill path (#318: any contending box), a writer
+// racing a stale view can land an OLDER leaf — repaired, not prevented:
+// fileStamp's bucket-identity half un-settles the box holding the newer
+// one, whose next pass republishes it. A freshness check inside this
+// function would still race (check-then-put), so the repair loop is the
+// guarantee, and it converges because the NotAfter compare is monotone.
 func putCert(ctx context.Context, s release.Store, name string, body []byte) error {
 	key := certKey(name)
 	for attempt := 0; attempt < 3; attempt++ {
@@ -359,9 +370,10 @@ func putCert(ctx context.Context, s release.Store, name string, body []byte) err
 // ---- the mirror: every edge serves every cert --------------------------------
 //
 // certMirror is the serving half of the pair at the top of this file, and the
-// reason the issuance gate above is safe to shut. It POLLS control/certs/ (it
-// never writes there — the writer map gives that prefix to the housekeeper
-// alone) and keeps the whole prefix in memory, so any edge can answer a
+// reason the issuance gate above is safe to shut. It POLLS control/certs/
+// (its serving side never writes there; the one writer it carries is the
+// backfill below, bounded to cert entries this box owns — #318) and keeps
+// the whole prefix in memory, so any edge can answer a
 // handshake for a name some OTHER edge issued, and can answer an HTTP-01
 // challenge for an order some OTHER edge is running.
 //
@@ -422,6 +434,28 @@ type certMirror struct {
 	// back out to the bucket would have the issuer republishing its own
 	// material on every poll.
 	local autocert.Cache
+
+	// mayBackfill reports whether this box may publish its disk's certs at
+	// all — the backfill's switch (see backfill): true on a box run under an
+	// agent (whose election makes it an accountable member of the
+	// deployment), false on a hand-run `carlos edge` and nil — never — for a
+	// mirror built without an Edge.
+	mayBackfill func() bool
+	// issuing reports whether this box holds the issuer gate RIGHT NOW —
+	// what remains single-writer inside backfill: seeding the ACME account
+	// key (#318 widened cert publishing to every agent-run box). nil = never
+	// the issuer, the safe default for a mirror built without an Edge.
+	issuing func() bool
+	// wildcardParents is the wildcard manager's current parent set, the
+	// bound on which wildcard PEMs backfill may publish. nil = no manager =
+	// none.
+	wildcardParents func() []string
+	// settled memoes the stamp each on-disk entry was last found settled at
+	// (backfill); backfillFailures counts failed passes for the log
+	// cadence; backfillOnce guards the one-time "cannot walk" line.
+	settled          map[string]fileStamp
+	backfillFailures int
+	backfillOnce     sync.Once
 
 	// wake is called after a poll that changed wildcard material — the
 	// wildcard manager's refresh (R4), so a takeover propagates on the poll
@@ -505,7 +539,42 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 	// exists for a name that passed it — now that the policy admits the
 	// deployment's remote-homed routes too (#277).
 	m.allowed = e.deploymentHost
+	// Backfill runs on any box that CONTENDS in the deployment's issuer
+	// election (#318): contending is what makes the box an accountable
+	// member of the deployment, whether or not it currently holds the
+	// lease. Two box classes are excluded, each for its own reason: a
+	// hand-run `carlos edge` with a bucket but no agent is "held" for
+	// serving and must NOT dump its disk into the deployment's prefix
+	// (e.issuer nil, and no contender predicate was ever handed down); and
+	// a grandfathered FLEET box still carrying the bucket env is agent-run
+	// with a gate func, but its housekeeper mode is "never" — its disk
+	// holds a customer's certs, which are not this deployment's to
+	// replicate onto every platform edge (WithIssuerContender, and the
+	// armCertIssuance doc's grandfathered-fleet-box paragraph).
+	m.mayBackfill = func() bool { return e.issuer != nil && e.contends != nil && e.contends() }
+	// Strict: only the box holding the lease RIGHT NOW may seed the
+	// deployment's ACME account identity (see backfill's account-key rule).
+	m.issuing = func() bool {
+		if e.issuer == nil {
+			return false
+		}
+		_, held := e.issuer()
+		return held
+	}
 	return m
+}
+
+// attachWildcardToMirror is the mirror↔wildcard-manager wiring, in one place
+// so a test can see it: a wildcard the ISSUER minted reaches this box's
+// handshakes on the next poll rather than on the manager's 12h tick (wake),
+// and the manager's current parent set bounds which wildcard PEMs the
+// issuer's backfill may publish. Either side nil is a no-op.
+func attachWildcardToMirror(m *certMirror, w *wildcardManager) {
+	if m == nil || w == nil {
+		return
+	}
+	m.wake = w.refresh
+	m.wildcardParents = w.currentParents
 }
 
 func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
@@ -742,7 +811,273 @@ func (m *certMirror) run(stop <-chan struct{}) {
 			log.Printf("edge: cert mirror refresh recovered after %d failure(s)", errs)
 			errs = 0
 		}
+		ctx, cancel = context.WithTimeout(context.Background(), certMirrorTimeout)
+		m.backfill(ctx)
+		cancel()
 	}
+}
+
+// backfill publishes what this box's cache holds and the bucket does not —
+// every box's half of "every edge serves every cert" for material minted
+// BEFORE publishing existed (#291), on whichever box's disk it sits (#318).
+//
+// publishingCache publishes on Put, which is to say on issuance and renewal.
+// A deployment that arms a second edge after a year of single-box service
+// therefore starts with a bucket holding nothing but what was minted since
+// the gate went in: the flagship roll found 4 objects against 50 live
+// certs, and every handshake on a new region edge failed until renewal —
+// 30 to 60 days out. Renewal is the wrong repair for that; this is a
+// one-pass copy, run after every successful poll, that converges in one
+// tick. Steady state on the issuer is one directory listing per poll plus
+// a stat per entry: an entry whose size and mtime have not moved since it
+// was last settled — in sync with the bucket, or found not to be this
+// deployment's — is not re-read (m.settled).
+//
+// Rules, each doing work:
+//
+//   - Only on a box that contends in the election, NOT only on the issuer
+//     (m.mayBackfill: agent-run AND contending in the issuer election).
+//     The 2026-08-27 rung-1 rehearsal (#318) found the issuer-only rule
+//     left every cert minted on a box that never held the lease since
+//     #291 sitting on that box's disk alone — exactly the bytes a
+//     failover loses with the box. Cert entries in control/certs/** are
+//     therefore multi-writer now, kept convergent by the freshness rules
+//     below (bytes-equal settles; an older leaf never displaces a newer
+//     one), and the writer map's housekeeper-only line for this prefix is
+//     amended to "any contending box, certs only". A concurrent writer
+//     racing a stale view CAN transiently land an older leaf over a newer
+//     one; the identity half of fileStamp is what makes that transient —
+//     the box holding the newer leaf un-settles on the changed bucket sum
+//     and republishes next pass. The serving-side "held
+//     or ungated" read is still the wrong predicate: a hand-run `carlos
+//     edge` with a bucket but no agent is ungated for serving and must
+//     NOT dump its disk into the deployment's prefix — m.mayBackfill is
+//     false exactly there. One consequence to hold in mind when a cert
+//     PURGE ever lands: any box's mirrored on-disk copy now resurrects a
+//     deleted bucket entry on its next pass, so a purge must tombstone or
+//     it will not stick.
+//   - Only a DirCache is walked. The mirror holds the cache as an
+//     autocert.Cache, and that interface cannot enumerate; the on-disk
+//     layout is the only backend that exists (certcache.go) and the one
+//     whose entries ARE plain files named by cache key.
+//   - Only names this deployment owns publish. The disk of a long-lived box
+//     holds a cert for every route ever detached or renamed (autocert never
+//     deletes), and DirCache.Put leaves "<name><random>" temp files behind
+//     a kill mid-write — neither is the deployment's to replicate onto every
+//     edge. A per-host entry (<host>, <host>+rsa) must pass m.allowed, the
+//     same registry-backed exact check both read-throughs use; a wildcard
+//     PEM must be for a parent in the wildcard manager's current set and
+//     its leaf must cover it. Account keys are their own shape.
+//   - Challenge tokens never publish: they are seconds long, and a copy of
+//     a spent one is litter every edge would go on serving.
+//   - Account keys publish only when the bucket has none, and only from
+//     the box holding the STRICT issuer gate (m.issuing) — the one
+//     backfill decision that stays single-writer. The deployment's ACME
+//     identity is whichever key was published first (the mirror seeds it
+//     onto every box, and a takeover issuer orders under it); a box's own
+//     older key must never displace it, or the deployment would swap
+//     accounts on every failover — and N agent boxes racing an EMPTY
+//     bucket with their own keys would leave certs ordered under one
+//     account stored beside another's key, which is why the widened cert
+//     rule above does not extend here. A non-issuer's unseeded key is
+//     deliberately NOT settled: the box may hold the lease on a later
+//     pass, and a settled stamp would sit on exactly the pass that could
+//     finally publish it.
+//   - A cert-shaped entry publishes when the bucket lacks it, or holds an
+//     older leaf (NotAfter earlier than this box's) — the renewed-before-
+//     the-gate case. Anything that does not parse, or has already expired,
+//     stays on disk: a stale rehearsal name is nothing to distribute, and
+//     the expiry check is what keeps this from re-publishing it forever.
+//   - Failures are per-entry, retried next poll, and logged on the file's
+//     first-and-every-tenth cadence: a write-denied bucket must not say so
+//     every 30 seconds forever.
+func (m *certMirror) backfill(ctx context.Context) {
+	if m.mayBackfill == nil || !m.mayBackfill() || m.s == nil {
+		return
+	}
+	dir, ok := m.local.(autocert.DirCache)
+	if !ok {
+		m.backfillOnce.Do(func() {
+			log.Printf("certsync: backfill off — the local cert cache is not an on-disk cache and cannot be walked; only certs minted from now on reach %s*", certPrefix)
+		})
+		return
+	}
+	entries, err := os.ReadDir(string(dir))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			m.logBackfillFailure(0, err)
+		}
+		return
+	}
+	snap := m.snapshot()
+	now := time.Now()
+	var published, failed int
+	var lastErr error
+	for _, ent := range entries {
+		name := ent.Name()
+		if !ent.Type().IsRegular() || !publishableCertName(name) {
+			continue
+		}
+		if strings.HasSuffix(name, httpTokenSuffix) || strings.HasSuffix(name, alpnTokenSuffix) {
+			continue
+		}
+		remote, inBucket := snap.entries[name]
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		stamp := fileStamp{size: info.Size(), mtime: info.ModTime().UnixNano(), bucketSum: bucketSum(remote, inBucket)}
+		// Settled at this stamp on an earlier pass — in sync with the
+		// bucket, or not this deployment's to publish — and nothing has
+		// moved since. The bucket copy's IDENTITY is part of the stamp: an
+		// entry that was in sync but has since left the bucket, or been
+		// overwritten by another box, re-reads — that re-read is the #318
+		// repair path (see fileStamp). This is what keeps steady state at
+		// a listing plus a stat per entry.
+		if m.settledAt(name) == stamp {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(string(dir), name))
+		if err != nil {
+			failed++
+			lastErr = err
+			continue
+		}
+		if inBucket && bytes.Equal(remote, body) {
+			// Also the backstop for names the snapshot never parses: the
+			// freshness compare below cannot see those, and without this
+			// they would republish every poll.
+			m.markSettled(name, stamp)
+			continue
+		}
+		if accountKeyName(name) {
+			if inBucket {
+				m.markSettled(name, stamp)
+				continue
+			}
+			if m.issuing == nil || !m.issuing() {
+				// Only the elected issuer seeds the deployment's ACME
+				// identity (the rule above). Not settled, deliberately —
+				// see the same rule for why.
+				continue
+			}
+		} else {
+			cert, err := parseCertEntry(body)
+			if err != nil || !now.Before(cert.Leaf.NotAfter) || !m.ownsCertName(name, cert) {
+				// Expiry is a function of time, but a settled entry can only
+				// move from live to expired, never back; and ownership can
+				// return (a route re-attached), which is a registry change —
+				// so an entry settled as not-owned is re-examined only when
+				// its stamp moves. A re-attached route mints afresh anyway.
+				m.markSettled(name, stamp)
+				continue
+			}
+			if inBucket {
+				if have := snap.certs[name]; have != nil && !have.Leaf.NotAfter.Before(cert.Leaf.NotAfter) {
+					m.markSettled(name, stamp)
+					continue
+				}
+			}
+		}
+		if err := putCert(ctx, m.s, name, body); err != nil {
+			failed++
+			lastErr = err
+			continue
+		}
+		// Not settled: the bucket side of the stamp changes on the next
+		// poll, and the bytes.Equal path settles it then.
+		published++
+	}
+	if published > 0 {
+		log.Printf("certsync: backfilled %d cache entr%s from this box into %s* — every edge serves them on its next poll", published, plural(published, "y", "ies"), certPrefix)
+	}
+	if failed > 0 {
+		m.logBackfillFailure(failed, lastErr)
+	}
+}
+
+// ownsCertName reports whether a cert-shaped cache entry is one this
+// deployment should replicate: a per-host entry for a name the registry
+// still serves (m.allowed — nil admits nothing, the safe default for a
+// mirror built without an Edge), or a wildcard PEM for a parent in the
+// wildcard manager's CURRENT parent set (m.wildcardParents — nil, no
+// manager, admits none) whose leaf covers that parent.
+func (m *certMirror) ownsCertName(name string, cert *tls.Certificate) bool {
+	if parent, ok := strings.CutPrefix(name, "wildcard-"); ok && strings.HasSuffix(parent, ".pem") {
+		parent = strings.TrimSuffix(parent, ".pem")
+		if parent == "" || m.wildcardParents == nil || !slices.Contains(m.wildcardParents(), parent) {
+			return false
+		}
+		return slices.Contains(cert.Leaf.DNSNames, "*."+parent)
+	}
+	host := strings.TrimSuffix(name, "+rsa")
+	if m.allowed == nil || !m.allowed(host) {
+		return false
+	}
+	return cert.Leaf.VerifyHostname(host) == nil
+}
+
+// fileStamp is the state a backfill pass last settled an entry at: the
+// file's size+mtime, and the IDENTITY of the bucket's copy (a sha256 of
+// its bytes; zero = absent), not merely its presence. The local half is
+// not a hash: DirCache writes are atomic renames, so a changed body is a
+// changed stamp (nanosecond mtime, so a same-size rewrite within one
+// second on a coarse filesystem is the only alias, and autocert never
+// rewrites a name that fast). The bucket half MUST be identity: with
+// cert entries multi-writer (#318), another box racing a stale view can
+// land an older leaf over a newer one this box already settled against —
+// a presence bool would leave the settled box blind to the clobber
+// forever (its file unmoved, the name still "in bucket"), while the sum
+// changes with the clobber, un-settles exactly the box holding the newer
+// leaf, and its next pass republishes it. Convergence within a poll or
+// two, newest leaf wins.
+type fileStamp struct {
+	size      int64
+	mtime     int64
+	bucketSum [sha256.Size]byte
+}
+
+// bucketSum is fileStamp's bucket-identity half. The zero value means
+// "absent", which cannot collide with a real entry: nothing under
+// control/certs/ is ever zero bytes, and sha256 of any body is nonzero.
+func bucketSum(body []byte, inBucket bool) [sha256.Size]byte {
+	if !inBucket {
+		return [sha256.Size]byte{}
+	}
+	return sha256.Sum256(body)
+}
+
+func (m *certMirror) settledAt(name string) fileStamp {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settled[name]
+}
+
+func (m *certMirror) markSettled(name string, st fileStamp) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.settled == nil {
+		m.settled = map[string]fileStamp{}
+	}
+	m.settled[name] = st
+}
+
+// logBackfillFailure is logPartialPoll's cadence for the publish side.
+func (m *certMirror) logBackfillFailure(failed int, err error) {
+	m.mu.Lock()
+	m.backfillFailures++
+	n := m.backfillFailures
+	m.mu.Unlock()
+	if n == 1 || n%10 == 0 {
+		log.Printf("certsync: backfill: %d entr%s not published (#%d, last: %v) — retried on the next poll", failed, plural(failed, "y", "ies"), n, err)
+	}
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // syncLocal copies mirrored material into this box's OWN autocert cache. It

@@ -366,9 +366,9 @@ const storeTeardownTimeout = 60 * time.Second
 // the highest-authority gate in the API: it applies Unicode simple folding, in
 // which U+017F (ſ, long s) folds to "s" — and ſ is already lowercase, so it
 // survives every ToLower on the way in. ValidAddress permits it (anything
-// without whitespace and with an @). With a fold, paul@rſlw.com would match an
-// allowlist entry of paul@rslw.com and be handed the authority to spend the
-// deployment's money.
+// without whitespace and with an @). With a fold, owner@example.teſt would
+// match an allowlist entry of owner@example.test and be handed the authority
+// to spend the deployment's money.
 //
 // Empty list is fail-closed — the loop simply never matches — which is the
 // right direction for a gate on spending.

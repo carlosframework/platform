@@ -125,7 +125,7 @@ func migrationHint(key string) string {
 	}
 	return fmt.Sprintf(" — if this deployment predates account-scoped bucket keys its objects "+
 		"are still at %s, which the runtime no longer reads; move them once with: "+
-		"carlos accounts migrate -app %s -from legacy -to %s",
+		"carlos accounts migrate --app %s --from legacy --to %s",
 		legacyAppPrefix(app), app, acct)
 }
 

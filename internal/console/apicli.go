@@ -236,7 +236,7 @@ func (s *Server) apiPrincipalAccount(w http.ResponseWriter, r *http.Request) (Pr
 			alts[i] = fmt.Sprintf("%s (%q)", m.Sqid, m.Name)
 		}
 		jsonError(w, http.StatusConflict,
-			fmt.Sprintf("account %q is ambiguous — pass -account-id with one of: %s", seg, strings.Join(alts, ", ")))
+			fmt.Sprintf("account %q is ambiguous — pass --account-id with one of: %s", seg, strings.Join(alts, ", ")))
 		return Principal{}, nil, false
 	}
 	if acct == nil {
@@ -1638,7 +1638,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		}
 		if vt == nil {
 			jsonError(w, http.StatusBadRequest,
-				"no version given and no version target set — pass -version, or set a target with `carlos version target`")
+				"no version given and no version target set — pass --version, or set a target with `carlos version target`")
 			return
 		}
 		t, ok := release.ParseSemVer(vt.Target)
@@ -1819,7 +1819,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			// but a flagged app with a version target shipped through
 			// `carlos ship` does.
 			if minted {
-				msg += " — and this version was minted at the door, so no build could have carried it: pass -version explicitly for a control-plane app"
+				msg += " — and this version was minted at the door, so no build could have carried it: pass --version explicitly for a control-plane app"
 			}
 			jsonError(w, http.StatusBadRequest, msg)
 			return

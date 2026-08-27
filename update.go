@@ -48,8 +48,8 @@ var (
 	updateGOOS = runtime.GOOS
 
 	// cliUpdatePubKey verifies SHA256SUMS.txt.sig on self-replace: the
-	// public half of the dedicated CLI-update keypair (private half at SSM
-	// /carlos/cli-update-key — NOT the release key; different blast
+	// public half of the dedicated CLI-update keypair (private half lives in the deployment's
+	// secret store — NOT the release key; different blast
 	// radius, different rotation story).
 	cliUpdatePubKey = "R+EO3qQ47VsuKl9Qq/pkDXBucPYvzp5lU2ut4zpnJPc="
 )
@@ -214,6 +214,7 @@ func installMethod(exe string) string {
 func runUpdate(args []string) {
 	fs := flag.NewFlagSet("update", flag.ExitOnError)
 	yes := fs.Bool("y", false, "replace without asking (plain-binary installs only)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != "" || os.Getenv("CARLOS_DEPLOYMENT_DIR") != "" {
 		log.Fatal("carlos update is for workstation installs — a box's binary is rolled by update-platform-binary.sh and adoption")
