@@ -2460,8 +2460,10 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if pcs, err := s.store.PendingChangesFor(acct.ID, app, time.Now()); err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
-	} else {
-		p.Pending = pendingChangeViews(pcs)
+	} else if len(pcs) > 0 {
+		// One pipeline read for the whole card: the rows show the quorum
+		// EXECUTION will require, not the one they were proposed under.
+		p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, app))
 	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }

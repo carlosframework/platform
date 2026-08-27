@@ -825,7 +825,21 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	if err := sg.allows(channel, time.Now().UTC()); err != nil {
 		return res, fmt.Errorf("promote: %w", err)
 	}
-	res.To, _ = Rung(channel)
+	// The target, named: its RUNG when the channel is one of the frozen
+	// rungs (canary/x reports "canary" — the rung, not the channel, which is
+	// what the ladder's vocabulary means by "to"), else the channel's own
+	// name. Without the fallback an app-defined channel reported "", which is
+	// not merely a thin API answer: it is the To written into the Promotion
+	// record in the pointer's own audit trail, the permanent record of where
+	// a build went — and From on that same path already carries the channel
+	// name (VersionStage answers in channel names), so a pipelined app's
+	// trail read "edge -> " forever. Wire-additive in both places: a fuller
+	// string exactly where an empty one used to be.
+	if rung, ok := Rung(channel); ok {
+		res.To = rung
+	} else {
+		res.To = channel
+	}
 	pub := sg.verifyPub()
 
 	// A repeat is a no-op, checked before anything else: re-running a command
@@ -833,7 +847,11 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
 		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
 			res.NoOp = true
-			res.From, _ = Rung(channel)
+			// The same fallback res.To takes above, for the same reason: the
+			// build IS on this channel (that is what makes this a repeat), so
+			// an app-defined channel names itself here too rather than
+			// reporting "" for where the build already sits.
+			res.From = res.To
 			// A repeat still reports the tag — and cuts it if a previous
 			// attempt's write failed, so re-running the same command heals a
 			// stable release that ended up nameless.
@@ -885,12 +903,10 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	}
 	res.From = from
 	if !opt.Hotfix {
-		// A channel that is not a rung is named as itself in the refusal —
-		// "wip is not a rung" reads better than an empty target.
+		// res.To already names a channel that is not a rung as itself (see
+		// its fallback above) — "wip is not a rung" reads better in the
+		// refusal than an empty target.
 		to := res.To
-		if to == "" {
-			to = channel
-		}
 		if pipe != nil {
 			err = PipelinePromotionAllowed(pipe, from, channel)
 		} else {

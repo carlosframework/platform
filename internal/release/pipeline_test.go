@@ -232,3 +232,83 @@ func TestScopedKeyCannotSignPipelineChannel(t *testing.T) {
 		t.Fatal("scoped key signed a pipeline channel pointer; want refusal even with --hotfix")
 	}
 }
+
+// TestPipelinePromoteNamesTheChannelAsTo: PromoteResult.To was Rung(channel)
+// with no fallback, so a promotion onto an app-defined channel reported ""
+// — an empty "to" in the API's answer and, worse, an empty To in the
+// Promotion record written into the pointer's own audit trail, which is the
+// permanent record of where a build went. From already carried the channel
+// name on this path (VersionStage answers in channel names), so the trail
+// read "edge -> " for the app's whole history. The fallback is the channel's
+// own name; frozen rungs keep answering with the rung.
+func TestPipelinePromoteNamesTheChannelAsTo(t *testing.T) {
+	s, priv, pub := pipelineTestHarness(t)
+	ctx := context.Background()
+	if _, err := SetPipeline(ctx, s, priv, "bae", "web",
+		[]PipelineChannel{{Name: "edge"}, {Name: "production"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	shipRelease(t, s, "bae", "web", "v1", "linux-arm64", []byte("bin v1"))
+	if _, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "edge", "v1", PromoteOptions{}); err != nil {
+		t.Fatalf("promote to edge: %v", err)
+	}
+	res, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "production", "v1", PromoteOptions{Actor: "paul@keymail.dev"})
+	if err != nil {
+		t.Fatalf("promote to production: %v", err)
+	}
+	if res.To != "production" {
+		t.Errorf("PromoteResult.To = %q, want %q — an app-defined channel names itself", res.To, "production")
+	}
+	if res.From != "edge" {
+		t.Errorf("PromoteResult.From = %q, want %q", res.From, "edge")
+	}
+	p, err := Channel(ctx, s, pub, "bae", "web", "production")
+	if err != nil {
+		t.Fatalf("read pointer: %v", err)
+	}
+	if len(p.Audit) == 0 {
+		t.Fatalf("pointer carries no audit trail: %+v", p)
+	}
+	if got := p.Audit[len(p.Audit)-1]; got.To != "production" || got.From != "edge" {
+		t.Errorf("promotion record = %+v, want from edge to production", got)
+	}
+
+	// The repeat (a no-op) names the channel on BOTH sides: the build is on
+	// production, which is exactly what makes this a repeat, so reporting ""
+	// for where it sits would be the same empty answer one rung down.
+	again, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "production", "v1", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("repeat promote: %v", err)
+	}
+	if !again.NoOp {
+		t.Errorf("repeat promote = %+v, want NoOp", again)
+	}
+	if again.From != "production" || again.To != "production" {
+		t.Errorf("repeat promote from/to = %q/%q, want production/production", again.From, again.To)
+	}
+}
+
+// The frozen rungs are untouched: a legacy promote still reports the RUNG,
+// which is not always the channel name (canary/x reports "canary").
+func TestLegacyPromoteStillReportsTheRung(t *testing.T) {
+	s, priv, _ := pipelineTestHarness(t)
+	ctx := context.Background()
+	shipRelease(t, s, "bae", "web", "v1", "linux-arm64", []byte("bin v1"))
+	res, err := PromoteOnLadder(ctx, s, priv, "bae", "web", "canary/x", "v1", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("promote to canary/x: %v", err)
+	}
+	if res.To != RungCanary {
+		t.Errorf("PromoteResult.To = %q, want the rung %q", res.To, RungCanary)
+	}
+	// A different build for edge: v1 is on canary now, and the legacy ladder
+	// only lets a build with no rung yet enter at edge.
+	shipRelease(t, s, "bae", "web", "v2", "linux-arm64", []byte("bin v2"))
+	res, err = PromoteOnLadder(ctx, s, priv, "bae", "web", "edge", "v2", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("promote to edge: %v", err)
+	}
+	if res.To != RungEdge {
+		t.Errorf("PromoteResult.To = %q, want the rung %q", res.To, RungEdge)
+	}
+}

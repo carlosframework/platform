@@ -64,7 +64,25 @@ type KV struct{ K, V string }
 type Node struct {
 	ID, Kind, Title, Subtitle string
 	Detail                    []KV
-	X, Y, W, H                int
+	// Alarms are the alarms watching THIS node's subject. They ride the
+	// node rather than standing as nodes of their own, for two reasons an
+	// earlier draft learned the hard way: a satellite column placed
+	// between the IP and the box sits underneath every IP-to-box edge, and
+	// nodes paint after edges, so the line vanished behind it and the
+	// picture read as a request flowing THROUGH the alarm; and an alarm is
+	// not a hop a request takes, it is a property of the thing it watches.
+	// The Alarms resource table still lists every one of them in full.
+	Alarms     []NodeAlarm
+	X, Y, W, H int
+}
+
+// NodeAlarm is one alarm as its subject wears it: enough to say which
+// alarm and whether it is firing, and nothing else — the table below the
+// diagram carries the metric, the region and the ARN.
+type NodeAlarm struct {
+	Name   string
+	State  string
+	Firing bool
 }
 
 // Edge is one relationship the console can state as fact. Kind is the
@@ -152,7 +170,7 @@ func BuildArch(in ArchInput) ArchView {
 	addDNSNodes(&v, in.Inv, claimed)
 	addBoxNodes(&v, in)
 	addMachineNodes(&v, in.Inv, claimed)
-	addAlarmNodes(&v, in.Inv, claimed)
+	addAlarmBadges(&v, in.Inv, claimed)
 	v.Groups = resourceGroups(in.Inv)
 	// AFTER layout, not before: layout is what makes the node set final (it
 	// drops the satellite kinds the diagram lists in tables instead), so an
@@ -353,10 +371,19 @@ func buildBoxCards(in ArchInput) []BoxCard {
 			card.DiscoveredDiskGB = diskGBFor(in.Inv, m.ID)
 		}
 
+		// A box with no cloud machine behind it is somebody else's
+		// hardware — a customer's fleet box, the Pi on a desk. The rate
+		// card prices what THIS platform pays for, so putting a monthly
+		// figure on one of those is a claim about a bill we do not pay,
+		// and "priced by the default spec" is a warning about a pricing
+		// that should not be happening at all. Both are withheld; the
+		// card still says plainly that there is no cloud machine.
 		usd, spec, explicit := boxCost(in.Rates, label)
-		card.USDMonth = usd
-		card.Cores, card.MemGB, card.EBSGB = spec.Cores, spec.MemGB, spec.EBSGB
-		card.Drift = driftFor(card, spec, explicit)
+		if card.CloudID != "" {
+			card.USDMonth = usd
+			card.Cores, card.MemGB, card.EBSGB = spec.Cores, spec.MemGB, spec.EBSGB
+			card.Drift = driftFor(card, spec, explicit)
+		}
 		cards = append(cards, card)
 	}
 	return cards
@@ -574,24 +601,34 @@ func addMachineNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]s
 	}
 }
 
-// addAlarmNodes hangs each alarm off whatever it watches — the box when a
+// addAlarmBadges hangs each alarm on whatever it watches — the box when a
 // box reports that machine, the bare machine otherwise. An alarm naming
-// nothing this page draws is still listed in the resource groups.
-func addAlarmNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]string) {
+// nothing this page draws is still listed in the resource groups, and one
+// naming something the page DOES draw becomes a mark on that node rather
+// than a node in the flow (see Node.Alarms for why).
+func addAlarmBadges(v *ArchView, inv *infraview.Inventory, claimed map[string]string) {
 	if inv == nil {
 		return
+	}
+	at := map[string]int{}
+	for i := range v.Nodes {
+		at[v.Nodes[i].ID] = i
 	}
 	for _, a := range inv.ByKind(infraview.KindAlarm) {
 		to := targetOf(a.Attr("target"), claimed)
 		if to == "" {
 			continue
 		}
-		id := "alarm:" + a.ID
-		v.Nodes = append(v.Nodes, Node{
-			ID: id, Kind: "alarm", Title: firstNonEmpty(a.Name, a.ID),
-			Subtitle: strings.TrimSpace(a.Attr("metric") + " " + a.Attr("state")),
+		i, drawn := at[to]
+		if !drawn {
+			continue
+		}
+		state := a.Attr("state")
+		v.Nodes[i].Alarms = append(v.Nodes[i].Alarms, NodeAlarm{
+			Name:   a.Name,
+			State:  state,
+			Firing: state == "ALARM",
 		})
-		v.Edges = append(v.Edges, Edge{From: id, To: to, Kind: "watches"})
 	}
 }
 

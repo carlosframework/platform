@@ -77,6 +77,35 @@ func (v AppView) OneChannelPipeline() bool {
 	return v.Pipeline != nil && len(v.Pipeline.Channels) == 1
 }
 
+// RollbackChannels is the app's OWN declared channels that have somewhere to
+// roll back to — for the one-channel page, which hides the channel table the
+// rollback control normally rides in but must not hide the control itself: a
+// rollback is a pointer write, not channel vocabulary, and a one-channel app
+// is precisely the app with no promotion step to fall back on when a bad
+// build lands (spec §5 hides the VOCABULARY, not the actions).
+//
+// Declared channels only: canary/* is retired, never rolled back (its control
+// is the canary table's Retire button), and a channel the pipeline does not
+// name is not this app's to offer here. A row that failed to read, or has no
+// history, is left out — there is nothing to go back to.
+func (v AppView) RollbackChannels() []ChannelView {
+	if v.Pipeline == nil {
+		return nil
+	}
+	declared := make(map[string]bool, len(v.Pipeline.Channels))
+	for _, c := range v.Pipeline.Channels {
+		declared[c.Name] = true
+	}
+	var out []ChannelView
+	for _, ch := range v.Channels {
+		if ch.Err != "" || !ch.HasHistory || !declared[ch.Name] {
+			continue
+		}
+		out = append(out, ch)
+	}
+	return out
+}
+
 // MismatchedRoute is one route whose stamped account disagrees with the
 // account whose page is being viewed: host plus where it actually reads
 // releases from. The banner names these — a warning that says WHICH routes

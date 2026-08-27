@@ -229,7 +229,12 @@ three inputs and owns every join:
   box label (falling back to the `""` default spec, exactly as
   `AllocateBox` does), priced `HourUSD × 730 + EBSGB × EBSGBMonthUSD`.
   The discovered `machine.type` and summed `disk.size_gb` are shown
-  beside it.
+  beside it. A box with **no cloud machine behind it** — a customer's
+  fleet box, a Pi on a desk — is not priced at all (amended 2026-08-27):
+  the rate card prices what this platform pays for, so a monthly figure
+  there would be a claim about someone else's bill, and a "priced by the
+  default spec" chip would warn about a pricing that should not be
+  happening. The card still says plainly that there is no cloud machine.
 - **box → bucket**: every box that reports edges to the deployment bucket
   the console itself is configured with (`s.cfg.Releases`) — the one
   bucket relationship the console can state as fact. Per-box replication
@@ -259,18 +264,27 @@ A deterministic layered pass in Go, no JavaScript library, no CDN
 (the vendored-icons rule):
 
 1. **Layer by kind** — left to right: `zone`, `record`, `ip`,
-   `router`/`external`/`alarm`, `box`/`machine`, `apps`, `bucket`. Of the
-   satellites, `bucket` and `alarm` are DRAWN and `identity` is not:
-   `alarm` sits in the column immediately left of the box or machine it
-   watches — few enough per fleet (one auto-recover alarm per box) that an
-   armed alarm beside its box is worth the ink, and left of it so the
-   `watches` edge reads in the same direction as every other edge.
-   `identity`, and likewise `firewall`, `network`, `disk` and
-   `certificate`, are listed in the resource tables below the diagram
-   instead: a graph that draws every IAM role is a hairball. "Anchored to
-   its owner" in a layered layout means ordered by the row of the thing it
-   watches, which is what the barycentre sweep in (2) does — not pinned to
-   the same Y.
+   `router`/`external`, `box`/`machine`, `apps`, `bucket`. `bucket` is the
+   one satellite drawn as a node; `identity`, `firewall`, `network`,
+   `disk` and `certificate` are listed in the resource tables below the
+   diagram instead, because a graph that draws every IAM role is a
+   hairball.
+
+   **Alarms are drawn ON the node they watch, not as nodes of their own**
+   (amended 2026-08-27, after seeing the page rendered). They were first
+   given the column immediately left of the boxes — the only gap in the
+   flow — and that column is the one every IP-to-box edge crosses. Nodes
+   paint after edges, so each alarm covered the line running beneath it
+   and the picture read as a request reaching its box *through* an alarm.
+   The deeper problem was the modelling: an alarm is not a hop a request
+   takes, it is a property of the thing it watches. Each alarm is now a
+   mark on its subject's node, coloured when firing, with its name and
+   state in the node's hover title — which is what "anchored to its owner"
+   should have meant all along, and which no layer can put in the way of a
+   line. The Alarms table still lists every one in full.
+
+   The invariant this cost us is now enforced directly: **no node may sit
+   on an edge's path** unless it is one of that edge's endpoints.
 2. **Order within a layer** to reduce crossings: one barycentre sweep
    down and one up, then a stable sort by name so the same fleet always
    produces the same picture. A diagram that reshuffles between refreshes
