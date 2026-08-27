@@ -2,43 +2,34 @@ package main
 
 import (
 	"flag"
-	"fmt"
-	"strings"
+
+	"github.com/carlosframework/platform/internal/cliflag"
 )
 
-// flags.go is the single home of the CLI's claimed short-flag namespace
-// (spec 2026-08-19-cli-flag-conventions-design.md): four letters, four
-// helpers, one usage printer. --app is the documented face; -app parses
-// forever (Go's flag treats one and two dashes alike). Letters already
-// claimed elsewhere and untouched: -f (logs, follow), -n (logs, line
-// count), -y (update, skip prompt). -vv is reserved for a future verbose
-// mode so it can never quietly claim -v and collide with --version;
-// -console stays long-only by ruling.
+// flags.go is the carlos CLI's face of internal/cliflag (the spec's
+// claimed short-flag namespace: -a app, -c channel, -e environment,
+// -v version). The four helpers below are the only way the aliased
+// flags are registered in this package; sites with something bespoke to
+// say pass it through, and an empty usage takes the flag's common
+// wording. The table itself, the registrar, and the usage printer live
+// in internal/cliflag so out-of-package verbs (internal/vet) register
+// through the same table instead of open-coding an alias pair.
 
-// cliAliases maps a primary flag name to its short alias. flagWasSet
-// resolves through this same table, which is what keeps "did the user
-// type it" true no matter which spelling was typed.
-var cliAliases = map[string]string{
-	"app":         "a",
-	"channel":     "c",
-	"environment": "e",
-	"version":     "v",
-}
+// cliAliases is the claimed table, shared with every registrar caller.
+var cliAliases = cliflag.Aliases
 
-// aliasedString registers name and its short form against one variable.
-// The alias's StringVar assigns through the shared pointer, so both
-// registrations MUST pass the same default — repeating def here is the
-// reason this helper exists rather than two open-coded calls (a
-// mismatched alias default silently clobbers the primary's).
+// aliasedString registers name and its short form against one variable
+// with one default — see cliflag.String for the default-value trap this
+// signature exists to prevent.
 func aliasedString(fs *flag.FlagSet, name, def, usage string) *string {
-	p := fs.String(name, def, usage)
-	fs.StringVar(p, cliAliases[name], def, "alias for --"+name)
-	return p
+	return cliflag.String(fs, name, def, usage)
 }
 
-// The four helpers below are the only way the aliased flags are
-// registered. An empty usage takes the flag's common wording; sites with
-// something bespoke to say pass it through.
+// flagUsage renders a flag set with aliases folded into their primary
+// and -- canonical; see cliflag.Usage.
+func flagUsage(fs *flag.FlagSet, header string) func() {
+	return cliflag.Usage(fs, header)
+}
 
 func appFlag(fs *flag.FlagSet, usage string) *string {
 	if usage == "" {
@@ -84,63 +75,4 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 		}
 	})
 	return set
-}
-
-// flagUsage replaces the stock PrintDefaults face for every carlos flag
-// set: the alias folds into its primary ("--app, -a"), long flags render
-// with the documented double dash, single-letter primaries (-f, -n, -y)
-// keep their one dash, and alias registrations never print a row of
-// their own. Output derives from the live flag set, so help cannot
-// drift from what the parser accepts — the reason to generate rather
-// than hand-write 90 flag lists. header is the command's synopsis
-// ("usage: carlos ..."); empty derives one from the set's name.
-func flagUsage(fs *flag.FlagSet, header string) func() {
-	return func() {
-		w := fs.Output()
-		if header == "" {
-			header = "usage: carlos " + fs.Name() + " [flags]"
-		}
-		fmt.Fprintln(w, strings.TrimRight(header, "\n"))
-		aliasOf := make(map[string]string, len(cliAliases))
-		for primary, short := range cliAliases {
-			aliasOf[short] = primary
-		}
-		type row struct{ head, usage string }
-		var rows []row
-		width := 0
-		fs.VisitAll(func(f *flag.Flag) {
-			// Fold only pairs the table AND the set both know: a
-			// command registering a plain -a of its own without the
-			// helper would neither be hidden nor claim the fold.
-			if p, ok := aliasOf[f.Name]; ok && fs.Lookup(p) != nil {
-				return
-			}
-			head := "--" + f.Name
-			if len(f.Name) == 1 {
-				head = "-" + f.Name
-			}
-			if short := cliAliases[f.Name]; short != "" && fs.Lookup(short) != nil {
-				head += ", -" + short
-			}
-			arg, usage := flag.UnquoteUsage(f)
-			if arg != "" {
-				head += " <" + arg + ">"
-			}
-			switch f.DefValue {
-			case "", "false", "0":
-			default:
-				usage += " (default: " + f.DefValue + ")"
-			}
-			if len(head) > width {
-				width = len(head)
-			}
-			rows = append(rows, row{head, usage})
-		})
-		if len(rows) > 0 {
-			fmt.Fprintln(w, "flags:")
-		}
-		for _, r := range rows {
-			fmt.Fprintf(w, "  %-*s  %s\n", width, r.head, r.usage)
-		}
-	}
 }

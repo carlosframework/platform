@@ -149,11 +149,16 @@ func TestFlagUsageShowsRealDefaultsOnly(t *testing.T) {
 	fs := quietFlagSet("t")
 	aliasedString(fs, "channel", "stable", "release channel to follow")
 	fs.Int("n", 0, "at most this many lines")
+	var fields multiFlag
+	fs.Var(&fields, "field", "only structured lines with this k=v field (repeatable)")
 	out := printedUsage(fs, "")
 	if !strings.Contains(out, "(default: stable)") {
 		t.Errorf("stable default not shown:\n%s", out)
 	}
 	if strings.Contains(out, "default: 0") {
 		t.Errorf("zero default shown:\n%s", out)
+	}
+	if strings.Contains(out, "default: []") {
+		t.Errorf("empty repeatable default shown:\n%s", out)
 	}
 }
