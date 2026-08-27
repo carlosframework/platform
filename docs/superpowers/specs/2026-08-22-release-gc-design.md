@@ -72,6 +72,12 @@ Accepted costs, recorded so they are not rediscovered as bugs:
   before it cuts over — seconds, not minutes, and only on the first box.
 - A cold wake during an S3 outage may miss a local copy it would otherwise
   have had. `PrevVersion` pinning (§4) keeps the two versions that matter.
+- With #136's bucket retention active for an app, a rollback beyond the
+  route's `PrevVersion` may find no copy in the BUCKET either — the local
+  cache was collected here and the bucket object pruned there. The failure
+  is clean (`ensureStaged` reports a download error; nothing is pointed
+  live), but it is a consequence of running both retentions, recorded here
+  so it is met as a known cost rather than discovered as a bug.
 
 ## 4. Selection engine
 
@@ -246,10 +252,30 @@ deleting.
    `gofmt -l` clean on touched files.
 2. PR (never a local merge to `main`).
 3. Deploy the platform binary to both boxes.
-4. `carlos ops gc -dry-run` on tito **and** flagship. Read both lists before
-   anything is deleted — tito's is the empirical check on §4's assumption,
-   since its graveyard is already hand-swept and the remainder should be
-   almost entirely pinned.
+4. `carlos ops gc -dry-run` on tito **and** flagship, **immediately after
+   each box's binary lands** — the ambient sweep arms the moment the
+   platform binary rolls: the hourly `carlos-adopt.timer` and any
+   serial-bump-driven `carlos-adopt.path` fire will sweep without waiting
+   for anyone, so "read both lists before anything is deleted" is only
+   achievable in the minutes between the roll and the first trigger. Run
+   the dry-run as the next command after each deploy, before any promote
+   (a promote bumps the serial and can fire the path unit). If a longer
+   read window is wanted, `systemctl stop carlos-adopt.timer` for the
+   duration — noting that the path trigger stays armed, so the window
+   still closes on the first console-mediated write — and start it again
+   after. Tito's list is the empirical check on §4's assumption, since its
+   graveyard is already hand-swept and the remainder should be almost
+   entirely pinned.
+   **Tito pre-roll check — two registries.** `gcPass` reads only
+   `/data/registry.db` (the platform registry), but the box also runs
+   `/data/titogo/registry.db` (the titogo daemon's, mirrored by
+   route-sync). Before the roll, confirm (a) route-sync mirrors the titogo
+   routes' `Version`/`PrevVersion` into the registry GC reads, and (b) no
+   second adopt pass sweeps the same `/opt/carlos` against a different pin
+   set. A miss is bounded — live links still protect every running
+   version, so only rollback locality (`PrevVersion` re-download) is lost —
+   and the step-4 dry-run on tito is the empirical check: a titogo route's
+   `PrevVersion` appearing in the eligible list is the tell.
 5. Let the hourly timer take it from there; re-read `disk_free_bytes` in each
    box's status snapshot the next day.
 
