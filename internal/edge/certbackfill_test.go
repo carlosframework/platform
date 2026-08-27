@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -153,8 +154,10 @@ func TestBackfillRunsOnANonIssuer(t *testing.T) {
 		t.Fatal("an agent-run non-issuer did not publish its own cert")
 	}
 
-	// The Edge wiring: agent-run is e.issuer != nil, independent of held;
-	// a store-carrying edge with no agent (hand-run) may never backfill.
+	// The Edge wiring: eligibility is issuer-gate present AND contending
+	// in the election; a store-carrying edge with no agent (hand-run) may
+	// never backfill, and neither may an agent-run box whose housekeeper
+	// mode is "never" (the grandfathered fleet box).
 	e := &Edge{staticStore: s}
 	m3 := e.newCertMirror(local)
 	if m3.mayBackfill() {
@@ -164,8 +167,16 @@ func TestBackfillRunsOnANonIssuer(t *testing.T) {
 		t.Fatal("an ungated edge counts as the issuer")
 	}
 	e.issuer = func() (context.Context, bool) { return context.Background(), false }
+	if m3.mayBackfill() {
+		t.Fatal("an agent-run box that does not contend may backfill (fleet box)")
+	}
+	e.contends = func() bool { return false }
+	if m3.mayBackfill() {
+		t.Fatal("a contends()==false box may backfill (fleet box)")
+	}
+	e.contends = func() bool { return true }
 	if !m3.mayBackfill() {
-		t.Fatal("an agent-run non-holder may not backfill")
+		t.Fatal("an agent-run contender that does not hold the lease may not backfill")
 	}
 	if m3.issuing() {
 		t.Fatal("a non-holding edge counts as the issuer")
@@ -173,6 +184,17 @@ func TestBackfillRunsOnANonIssuer(t *testing.T) {
 	e.issuer = func() (context.Context, bool) { return context.Background(), true }
 	if !m3.issuing() {
 		t.Fatal("a holding edge is not the issuer")
+	}
+	// And end-to-end through backfill itself: the hand-run shape (gate
+	// present through serving-side wiring is irrelevant — no contender
+	// predicate) walks nothing and publishes nothing.
+	e2 := &Edge{staticStore: s}
+	putLocal(t, local, "handrun.example.com", hostCertPEM(t, "handrun.example.com", time.Now().Add(time.Hour)))
+	m4 := e2.newCertMirror(local)
+	m4.allowed = func(string) bool { return true }
+	m4.backfill(context.Background())
+	if _, ok := bucketHas(t, s, "handrun.example.com"); ok {
+		t.Fatal("a hand-run edge published through backfill")
 	}
 }
 
@@ -197,6 +219,64 @@ func TestBackfillAccountKeySeedsOnlyFromTheIssuer(t *testing.T) {
 	m.backfill(context.Background())
 	if got, _ := bucketHas(t, s, "acme_account+key"); string(got) != "MINE" {
 		t.Fatalf("the new issuer did not seed the account key it holds: %q", got)
+	}
+}
+
+// #318's repair loop: another box clobbers the bucket with an OLDER leaf
+// after this box settled against the newer one. The stamp carries the
+// bucket copy's identity, so the settled box un-settles on its next poll
+// and republishes the newer cert — the clobber is transient, not durable.
+func TestBackfillRepairsAnOlderLeafClobber(t *testing.T) {
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	s := release.NewDirStore(t.TempDir())
+	local := autocert.DirCache(t.TempDir())
+	newer := hostCertPEM(t, "a.example.com", time.Now().Add(48*time.Hour))
+	older := hostCertPEM(t, "a.example.com", time.Now().Add(1*time.Hour))
+	putLocal(t, local, "a.example.com", newer)
+
+	m := issuerMirror(t, s, local, false)
+	m.backfill(context.Background())
+	if got, _ := bucketHas(t, s, "a.example.com"); !bytes.Equal(got, newer) {
+		t.Fatal("setup: newer cert not published")
+	}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.backfill(context.Background()) // settles: disk == bucket == newer
+	if !strings.Contains(buf.String(), "backfilled 1 cache entry") {
+		t.Fatalf("the publishing pass did not report itself:\n%s", buf.String())
+	}
+
+	// Another box lands the older leaf (its view was stale).
+	putBucket(t, s, "a.example.com", older)
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.backfill(context.Background())
+	if got, _ := bucketHas(t, s, "a.example.com"); !bytes.Equal(got, newer) {
+		t.Fatal("the settled box did not repair an older-leaf clobber")
+	}
+}
+
+// A wildcard PEM on a non-issuer's disk publishes like any owned cert —
+// bounded by the manager's parent set exactly as on the issuer.
+func TestBackfillWildcardFromANonIssuer(t *testing.T) {
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	s := release.NewDirStore(t.TempDir())
+	local := autocert.DirCache(t.TempDir())
+	putLocal(t, local, "wildcard-acct.example.com.pem", hostCertPEM(t, "*.acct.example.com", time.Now().Add(time.Hour)))
+	putLocal(t, local, "wildcard-other.example.com.pem", hostCertPEM(t, "*.other.example.com", time.Now().Add(time.Hour)))
+
+	m := issuerMirror(t, s, local, false)
+	m.backfill(context.Background())
+	if _, ok := bucketHas(t, s, "wildcard-acct.example.com.pem"); !ok {
+		t.Fatal("a non-issuer did not publish the wildcard PEM for a current parent")
+	}
+	if _, ok := bucketHas(t, s, "wildcard-other.example.com.pem"); ok {
+		t.Fatal("a wildcard PEM outside the parent set published")
 	}
 }
 

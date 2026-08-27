@@ -405,6 +405,11 @@ func RunAgent(args []string) {
 		// stops being the housekeeper. Armed above, so this closure is live
 		// and correct by the time the edge reads it.
 		edge.WithIssuerGate(housekeeperGate),
+		// Whether this box contends in that election AT ALL — the cert
+		// backfill's eligibility (#318). Mode is decided once from the
+		// environment, so the closure is stable; see housekeeperContends
+		// for the fleet-box exclusion it exists to state.
+		edge.WithIssuerContender(housekeeperContends),
 		// This box's own label, for the home map's own-box exclusion
 		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
 		// edgesFileLoop publishes under, deliberately: the map excludes our

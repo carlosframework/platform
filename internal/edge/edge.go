@@ -176,6 +176,10 @@ type Edge struct {
 	// every single-box deployment's behaviour to date: mint as always.
 	// Serving is never gated by it.
 	issuer IssuerGate
+	// contends reports whether this box takes part in the issuer election
+	// at all (WithIssuerContender) — the cert backfill's eligibility, a
+	// coarser question than the gate above answers. nil = does not contend.
+	contends func() bool
 	// box is this box's own label — the SAME derivation its edges file is
 	// published under (internal/host's metricsBoxLabel), handed down through
 	// WithBoxLabel for the reason the issuer gate is: that package imports
@@ -213,6 +217,16 @@ type RunOption func(*Edge)
 // the housekeeper's, in the agent role. Without it the edge issues exactly
 // as it always has. See IssuerGate (certsync.go).
 func WithIssuerGate(g IssuerGate) RunOption { return func(e *Edge) { e.issuer = g } }
+
+// WithIssuerContender tells the edge whether this box CONTENDS in the
+// deployment's issuer election at all — a different question from holding
+// it right now (the gate above answers that, moment to moment). The cert
+// backfill (certsync.go, #318) is allowed exactly on contenders: an
+// agent-run box whose housekeeper mode is "never" (a fleet box grandfathered
+// with the bucket env) carries a gate func that can never be held, and its
+// disk holds a customer's certs — not this deployment's to replicate. nil —
+// no agent handed one down — reads as "does not contend".
+func WithIssuerContender(c func() bool) RunOption { return func(e *Edge) { e.contends = c } }
 
 // WithBoxLabel hands the edge this box's own label, the one its edges file is
 // published under (internal/host's metricsBoxLabel — the same call the edges
