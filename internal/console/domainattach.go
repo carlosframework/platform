@@ -24,6 +24,24 @@
 // would let two accounts each declare a record for one host and the loser
 // find out from the fleet.
 //
+// The fleet-wide deployment-route refusal lives in here for the same reason,
+// and with one extra rule: it sits IMMEDIATELY BEFORE each AttachClaim, below
+// every gate that could refuse for another reason. Byte-identical refusals
+// are only half of the neutrality — ORDER is the other half. A check placed
+// above attachChannel, say, is read apart from the ordinary "held by someone
+// else" 409 by a prober who deliberately sends a malformed channel: a
+// hostname a live box serves comes back 409, anything else comes back the
+// channel refusal, and the deployment's whole non-alias route set enumerates
+// one hostname at a time. So the two calls below are deliberately duplicated
+// rather than hoisted to the top of this function, and anything added to
+// either branch later belongs ABOVE them, never between them and the write.
+// (Task 5 review, rounds 1 and 2; the CLI door's own direct-AttachClaim path
+// carries the same guard under the same rule — apidomains.go.)
+//
+// Both refusals go through claimRefusal with domains.ErrHostUnavailable
+// rather than constructing a doorRefusal here, so they ARE the existing
+// refusal path rather than a second one that merely matches it today.
+//
 // audit + bumpSerial live in here rather than in the doors, so both doors
 // get them, in the right place, for free: strictly after the write they
 // announce — and gated on an ACTUAL write (#151's changed-gating rule): a
@@ -106,6 +124,9 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 
 	// --- alias attach: the app already has a route to serve from ---------
 	if route != "" {
+		if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
+			return attachResult{}, claimRefusal(host, domains.ErrHostUnavailable)
+		}
 		created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
 		if err != nil {
 			return attachResult{}, claimRefusal(host, err)
@@ -125,6 +146,9 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 	channel, ref := s.attachChannel(ctx, acct.Sqid, app, channelFlag, selfChannel)
 	if ref != nil {
 		return attachResult{}, ref
+	}
+	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
+		return attachResult{}, claimRefusal(host, domains.ErrHostUnavailable)
 	}
 	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
 	if err != nil {

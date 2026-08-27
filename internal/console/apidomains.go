@@ -253,21 +253,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	if in.Kind == "static" {
-		// Defence in depth for the fleet-wide route collision (see
-		// deploymentRouteTaken): the authoritative refusal is the box-side
-		// reconcile pass, which is the only place that can retro-clean a
-		// claim written before this rule existed. This one just stops the
-		// claim being written in the first place, so the tenant hears "no"
-		// at the door instead of watching a hostname sit permanently
-		// un-materialized.
-		//
-		// The first-route branch names no route, so resolveAliasRoute (the
-		// gate the alias branch below has to sit AFTER) never runs here and
-		// there is nothing earlier to order this against.
-		if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
-			jsonError(w, http.StatusConflict, hostUnavailableMsg)
-			return
-		}
+		// No deployment-route check here: this branch delegates to
+		// attachDomain, which carries the guard immediately before each of
+		// its own AttachClaim calls — below attachChannel and every other
+		// gate that can refuse first. One placed HERE would sit above them
+		// and be read apart from the ordinary 409 by a prober sending a
+		// deliberately malformed channel (Task 5 review round 2).
 		// The shared core decides alias-vs-first-route itself (readyRouteHost
 		// is ITS question — no pre-read here): a ready route makes this an
 		// ordinary alias claim naming it, none makes the host the app's

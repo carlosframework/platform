@@ -1367,6 +1367,20 @@ func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 		// "specify -route" 400 must come first. Needs no malformed input at
 		// all, which is what makes it the cheap version of this probe.
 		{"an absent route", func(host string) string { return attachBody(host, "") }},
+		// The kind=static branch, which takes no route and so has none of
+		// the gates above — its later gate is attachChannel, inside the
+		// shared attachDomain core. Round 1 left the guard at the top of
+		// this branch on the reasoning that there was nothing earlier to
+		// order against; there was nothing earlier, but there was something
+		// LATER, and that is just as readable. Round 2 moved the guard down
+		// into the core, immediately before each AttachClaim.
+		{"a malformed channel on the static branch", func(host string) string {
+			b, err := json.Marshal(map[string]string{"host": host, "kind": "static", "channel": "!!"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}},
 	} {
 		routeCode, routeBody := attach(probe.body("go.tito.io"))
 		unknownCode, unknownBody := attach(probe.body("never-heard-of.example"))
@@ -1382,6 +1396,33 @@ func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 				probe.what, routeCode, routeBody)
 		}
 	}
+
+	// (3) The kind=static branch actually REFUSES, not merely refuses in the
+	// right order. The ordering probes above cannot see this: with a
+	// malformed channel, attachChannel refuses BOTH hosts identically and
+	// the pair agrees whether or not the guard behind it exists at all. So
+	// probe once more with a VALID channel, where nothing stands between the
+	// guard and the claim write, and compare against the held hostname on
+	// the same branch.
+	staticBody := func(host string) string {
+		b, err := json.Marshal(map[string]string{"host": host, "kind": "static", "channel": "stable"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	staticRouteCode, staticRouteBody := attach(staticBody("go.tito.io"))
+	staticHeldCode, staticHeldBody := attach(staticBody("claimed-by-someone-else.com"))
+	if staticRouteCode != http.StatusConflict {
+		t.Errorf("kind=static attach of another box's route = %d %q, want 409 — the first-route "+
+			"branch reaches AttachClaim with no deployment-route guard in front of it",
+			staticRouteCode, staticRouteBody)
+	}
+	if staticRouteCode != staticHeldCode || staticRouteBody != staticHeldBody {
+		t.Errorf("kind=static refusal %d %q differs from the held-hostname refusal %d %q — that is an existence oracle",
+			staticRouteCode, staticRouteBody, staticHeldCode, staticHeldBody)
+	}
+
 	// Nothing was written by any probe.
 	claimAbsent(t, fx, "go.tito.io")
 	claimAbsent(t, fx, "never-heard-of.example")
