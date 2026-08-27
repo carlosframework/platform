@@ -218,3 +218,76 @@ func TestDanglingLiveLinksNamesBrokenRoutesAndProtectsNothing(t *testing.T) {
 		t.Fatalf("dangling link aborted selection: %v", err)
 	}
 }
+
+func TestCollectRemovesBinaryAndSiblingAndPrunesEmptyDirs(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	dead := stage(t, opt, "bae", "vdead", "blog", week)
+	keep := stage(t, opt, "bae", "vkeep", "blog", week)
+
+	freed, errs := Collect(opt, []Collectable{{Path: dead, Bytes: 12}})
+	if len(errs) != 0 {
+		t.Fatalf("Collect errors: %v", errs)
+	}
+	if freed != 12 {
+		t.Errorf("freed = %d, want 12", freed)
+	}
+	if _, err := os.Stat(dead); !os.IsNotExist(err) {
+		t.Errorf("binary survived: %v", err)
+	}
+	if _, err := os.Stat(dead + stagedManifestSuffix); !os.IsNotExist(err) {
+		t.Errorf("manifest sibling survived: %v", err)
+	}
+	// <ver>/<acct> and <ver> both emptied by that removal, so both go.
+	if _, err := os.Stat(filepath.Join(opt, "versions", "vdead")); !os.IsNotExist(err) {
+		t.Errorf("emptied version dir survived: %v", err)
+	}
+	// The untouched version is entirely intact.
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("unrelated version disturbed: %v", err)
+	}
+}
+
+func TestCollectKeepsAVersionDirAnotherAccountStillOccupies(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	mine := stage(t, opt, "bae", "v1", "blog", week)
+	theirs := stage(t, opt, "bdk", "v1", "blog", week)
+
+	if _, errs := Collect(opt, []Collectable{{Path: mine, Bytes: 1}}); len(errs) != 0 {
+		t.Fatalf("Collect errors: %v", errs)
+	}
+	if _, err := os.Stat(theirs); err != nil {
+		t.Fatalf("another account's binary in the same version dir was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(opt, "versions", "v1")); err != nil {
+		t.Fatalf("shared version dir removed while still occupied: %v", err)
+	}
+}
+
+func TestCollectIsIdempotent(t *testing.T) {
+	opt := t.TempDir()
+	dead := stage(t, opt, "bab", "vdead", "console", 7*24*time.Hour)
+	cs := []Collectable{{Path: dead, Bytes: 5}}
+	if _, errs := Collect(opt, cs); len(errs) != 0 {
+		t.Fatalf("first Collect: %v", errs)
+	}
+	freed, errs := Collect(opt, cs)
+	if len(errs) != 0 {
+		t.Fatalf("re-running Collect errored: %v", errs)
+	}
+	if freed != 5 {
+		t.Errorf("freed = %d on the idempotent re-run, want 5 (already-absent counts as removed)", freed)
+	}
+}
+
+func TestHumanBytes(t *testing.T) {
+	for _, tc := range []struct {
+		in   int64
+		want string
+	}{{512, "512B"}, {2048, "2.0KB"}, {5 << 20, "5.0MB"}, {3 << 30, "3.0GB"}} {
+		if got := HumanBytes(tc.in); got != tc.want {
+			t.Errorf("HumanBytes(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

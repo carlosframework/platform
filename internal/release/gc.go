@@ -203,3 +203,75 @@ func DanglingLiveLinks(optDir string) ([]string, error) {
 	sort.Strings(out)
 	return out, nil
 }
+
+// Collect unlinks each Collectable and its staged manifest sibling, then
+// removes any directory the removal left empty.
+//
+// Idempotent: an already-absent file counts as removed, so a re-run after a
+// partial failure — or a race with another sweep — finishes the job instead
+// of erroring. A per-file failure does NOT stop the sweep: one busy or
+// permission-odd file is no reason to leave the other eight hundred in place,
+// so the error is collected and the rest still runs.
+//
+// Directory pruning is os.Remove, NEVER os.RemoveAll. A version directory
+// that still holds another account's binary must survive by construction
+// rather than by a check that could be wrong — os.Remove simply fails on a
+// non-empty directory, and that failure is the guard. It climbs from the
+// deleted file's parent toward the version store root, stopping at the first
+// directory that will not go, and never removes the root itself.
+func Collect(optDir string, cs []Collectable) (int64, []error) {
+	root := filepath.Clean(versionsDir(optDir))
+	var freed int64
+	var errs []error
+	parents := map[string]bool{}
+	for _, c := range cs {
+		if err := removeIfPresent(c.Path); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		freed += c.Bytes
+		if err := removeIfPresent(c.Path + stagedManifestSuffix); err != nil {
+			errs = append(errs, err)
+		}
+		parents[filepath.Dir(c.Path)] = true
+	}
+	ordered := make([]string, 0, len(parents))
+	for d := range parents {
+		ordered = append(ordered, d)
+	}
+	// Deepest first, so <ver>/<acct> is tried before <ver>.
+	sort.Slice(ordered, func(i, j int) bool { return len(ordered[i]) > len(ordered[j]) })
+	for _, d := range ordered {
+		for d != root && strings.HasPrefix(d, root+string(os.PathSeparator)) {
+			if err := os.Remove(d); err != nil {
+				break // still occupied, or already gone: stop climbing
+			}
+			d = filepath.Dir(d)
+		}
+	}
+	return freed, errs
+}
+
+func removeIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("gc: remove %s: %w", path, err)
+	}
+	return nil
+}
+
+// HumanBytes renders a byte count for a log line or an operator's terminal.
+// cli.go carries a *int64 twin for status tables (it renders "-" for an
+// absent reading, which is a table concern, not this one).
+func HumanBytes(b int64) string {
+	f := float64(b)
+	switch {
+	case f >= 1<<30:
+		return fmt.Sprintf("%.1fGB", f/(1<<30))
+	case f >= 1<<20:
+		return fmt.Sprintf("%.1fMB", f/(1<<20))
+	case f >= 1<<10:
+		return fmt.Sprintf("%.1fKB", f/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", b)
+	}
+}
