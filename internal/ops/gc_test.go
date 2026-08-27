@@ -54,7 +54,7 @@ func TestGCReportCollectsWhenNotDryRun(t *testing.T) {
 	if _, err := os.Stat(dead); !os.IsNotExist(err) {
 		t.Errorf("file survived a non-dry-run sweep: %v", err)
 	}
-	if !strings.Contains(out.String(), "collected") {
+	if !strings.Contains(out.String(), "reclaimed") {
 		t.Errorf("output does not report the collection; got:\n%s", out.String())
 	}
 }
@@ -73,5 +73,33 @@ func TestGCReportHonoursRoutePins(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "nothing to collect") {
 		t.Errorf("output should say there was nothing to do; got:\n%s", out.String())
+	}
+}
+
+func TestGCReportFailsOnCollectionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	opt := t.TempDir()
+	dead := stageOld(t, opt, "vdead")
+
+	// Make parent dir read-only to force an unlink failure
+	parent := dead[:strings.LastIndex(dead, "/")]
+	if err := os.Chmod(parent, 0555); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	defer os.Chmod(parent, 0755)
+
+	var out bytes.Buffer
+	err := gcReport(&out, opt, nil, time.Now(), release.DefaultGCGrace, false)
+	if err == nil {
+		t.Errorf("gcReport should return error on collection failure")
+	}
+	output := out.String()
+	if !strings.Contains(output, "error(s)") {
+		t.Errorf("output should report error count; got:\n%s", output)
+	}
+	if strings.Contains(output, "collected 1") {
+		t.Errorf("output should not claim 1 file collected on error; got:\n%s", output)
 	}
 }

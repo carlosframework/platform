@@ -36,6 +36,9 @@ func runGC(args []string) {
 	if rp == "" {
 		rp = dataDir(*data) + "/registry.db"
 	}
+	if _, err := os.Stat(rp); err != nil {
+		log.Fatalf("gc: no registry at %s", rp)
+	}
 	reg, err := registry.Open(rp)
 	if err != nil {
 		log.Fatalf("gc: open registry %s: %v", rp, err)
@@ -75,8 +78,11 @@ func gcReport(w io.Writer, optDir string, routes []registry.Route, now time.Time
 	}
 	freed, errs := release.Collect(optDir, cs)
 	for _, e := range errs {
-		fmt.Fprintf(w, "gc: %v\n", e)
+		fmt.Fprintf(w, "%v\n", e)
 	}
-	fmt.Fprintf(w, "gc: collected %d file(s), %s reclaimed\n", len(cs), release.HumanBytes(freed))
+	fmt.Fprintf(w, "gc: %d file(s) eligible, %s reclaimed, %d error(s)\n", len(cs), release.HumanBytes(freed), len(errs))
+	if len(errs) > 0 {
+		return fmt.Errorf("gc: %d file(s) could not be collected", len(errs))
+	}
 	return nil
 }
