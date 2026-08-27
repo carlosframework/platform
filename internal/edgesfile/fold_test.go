@@ -1,9 +1,12 @@
 package edgesfile
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,3 +147,68 @@ func (brokenStore) Put(context.Context, string, []byte, string) (string, error) 
 func (brokenStore) List(context.Context, string) ([]string, error)     { return nil, errBrokenStore }
 func (brokenStore) ListDirs(context.Context, string) ([]string, error) { return nil, errBrokenStore }
 func (brokenStore) Delete(context.Context, string) error               { return errBrokenStore }
+
+// Edges files exist and NONE of them proved live: the answer degrades to the
+// env list with no error and nothing red, so the log line is the only thing
+// an operator can see. The likeliest cause is configuration rather than a
+// dead fleet — edges files are written through openDeployStore while box
+// snapshots go through openStatusStore, which honours CARLOS_STATUS_BUCKET
+// and CARLOS_STATUS_PREFIX, so the two halves of this join are the same
+// store by default but not by guarantee. Operational, not contractual: what
+// is pinned is that the line appears at all and names where to look.
+func TestEdgeIPsSaysSoWhenNothingJoined(t *testing.T) {
+	buf := captureLog(t)
+	s := foldTestStore(t)
+	now := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+	putEdgesFile(t, s, "annie", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{}}`)
+	putEdgesFile(t, s, "betty", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{}}`)
+	// No snapshots at all — exactly what a split-bucket deployment looks
+	// like from in here.
+	if got := EdgeIPs(context.Background(), s, []string{"9.9.9.9"}, now); !slices.Equal(got, []string{"9.9.9.9"}) {
+		t.Fatalf("EdgeIPs = %v, want env only", got)
+	}
+	line := buf.String()
+	if !strings.Contains(line, "no fresh box snapshot matched") {
+		t.Errorf("log = %q, want the total-miss tripwire", line)
+	}
+	if !strings.Contains(line, "CARLOS_STATUS_BUCKET") {
+		t.Errorf("log = %q, want it to name where to look", line)
+	}
+}
+
+// A deployment that has published no edges files yet is an ordinary state,
+// not a fault — and so is a partial miss, where one retired box drops out and
+// the rest join. Neither may cry wolf, or the line stops being read.
+func TestEdgeIPsStaysQuietWhenThereIsNothingToJoinOrSomethingDid(t *testing.T) {
+	now := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+
+	buf := captureLog(t)
+	empty := foldTestStore(t)
+	EdgeIPs(context.Background(), empty, []string{"9.9.9.9"}, now)
+	if strings.Contains(buf.String(), "no fresh box snapshot matched") {
+		t.Errorf("log = %q, want silence: no edges files is not a fault", buf.String())
+	}
+
+	buf2 := captureLog(t)
+	s := foldTestStore(t)
+	putEdgesFile(t, s, "annie", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{}}`)
+	putEdgesFile(t, s, "retired", `{"v":1,"box":"retired","eip":"3.3.3.3","hosts":{}}`)
+	putFreshBox(t, s, "annie", now)
+	putFreshBox(t, s, "retired", now.Add(-72*time.Hour))
+	EdgeIPs(context.Background(), s, nil, now)
+	if strings.Contains(buf2.String(), "no fresh box snapshot matched") {
+		t.Errorf("log = %q, want silence: one box joined, which is the rule working", buf2.String())
+	}
+}
+
+// captureLog redirects the standard logger for one test — the same
+// save/restore-under-Cleanup shape internal/steering's tests use.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev, flags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+	return &buf
+}
