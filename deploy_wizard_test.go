@@ -22,7 +22,7 @@ func TestFlagWasSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !flagWasSet(fs, "kind") || flagWasSet(fs, "target") {
-		t.Fatal("parsed -kind must report set; untyped -target must not")
+		t.Fatal("parsed --kind must report set; untyped --target must not")
 	}
 }
 
@@ -202,10 +202,10 @@ func TestResolvedAppExplicitFlagBypassesTheFetch(t *testing.T) {
 	captureStdout(t)
 	s, hits := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
 	if got := resolvedApp(s, apiAcct{Seg: "bdk", Exact: true}, "shop", "usage"); got != "shop" {
-		t.Fatalf("explicit -app = %q", got)
+		t.Fatalf("explicit --app = %q", got)
 	}
 	if *hits != 0 {
-		t.Fatalf("explicit -app must never consult the endpoint; hits = %d", *hits)
+		t.Fatalf("explicit --app must never consult the endpoint; hits = %d", *hits)
 	}
 }
 

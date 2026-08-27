@@ -100,7 +100,7 @@ func runLitestream(args []string) {
 	_ = fs.Parse(args)
 
 	if *bucket == "" || *prefix == "" {
-		log.Fatal("litestream: -bucket and -prefix are required")
+		log.Fatal("litestream: --bucket and --prefix are required")
 	}
 	dir := dataDir(*data)
 	rp := *regPath
@@ -134,11 +134,11 @@ func runLitestream(args []string) {
 			log.Fatalf(`litestream: REFUSING to write %s — it would stop replicating %d database(s) that %s names today:
   %s
 Nothing has been changed. Either make the registry describe them (a route with
--db, or a unit tenant's state directory), or pass -allow-shrink if they really
+--db, or a unit tenant's state directory), or pass --allow-shrink if they really
 should no longer be replicated.`,
 				*out, len(missing), *out, strings.Join(missing, "\n  "))
 		} else if len(missing) > 0 {
-			fmt.Fprintf(os.Stderr, "litestream: -allow-shrink: dropping %d database(s) from replication:\n  %s\n",
+			fmt.Fprintf(os.Stderr, "litestream: --allow-shrink: dropping %d database(s) from replication:\n  %s\n",
 				len(missing), strings.Join(missing, "\n  "))
 		}
 	}

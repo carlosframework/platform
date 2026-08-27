@@ -28,7 +28,7 @@ func runRestart(args []string) {
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos restart -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos restart --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		// Client-side gate before the server's, the same one `carlos apps create`
 		// applies: a name the console is certain to refuse should cost a typo
@@ -82,7 +82,7 @@ func requireRestartAPISession(consoleFlag string) *apiSession {
 		log.Fatal("carlos restart works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). restart is a member verb with no\n" +
 			"direct-bucket equivalent — the request is a console write the fleet listens for. Unset the\n" +
-			"store env and run: carlos auth login -console <url>.")
+			"store env and run: carlos auth login --console <url>.")
 	}
 	return sess
 }

@@ -8,7 +8,7 @@
 //
 // The flow, and why it is shaped this way:
 //
-//	carlos auth login -console https://platform.carlosframework.com
+//	carlos auth login --console https://platform.carlosframework.com
 //	  → POST /auth/cli/start          the console mints a short typed code
 //	                                  for the human and a long device code
 //	                                  for this process
@@ -50,31 +50,31 @@ import (
 
 const authUsage = `usage: carlos auth <login|whoami|logout|default>
 
-  login  [-console <url>]  log this terminal in to a deployment's console
+  login  [--console <url>]  log this terminal in to a deployment's console
                            (default: the configured default console, else
                            https://platform.carlosframework.com). Prints a
                            code; you approve it in a browser that is already
                            signed in to that console. No browser on this
                            machine is needed — the code travels.
-         [-label <name>]   what to call this terminal on the console's
+         [--label <name>]   what to call this terminal on the console's
                            command-line access page (default: user@host)
-  whoami [-console <url>]  ask the console who this terminal is
-  logout [-console <url>]  revoke this terminal's token and forget it
-  default [-project] [<url>]
+  whoami [--console <url>]  ask the console who this terminal is
+  logout [--console <url>]  revoke this terminal's token and forget it
+  default [--project] [<url>]
                            show the default console and where it is set, or
                            set it: writes ~/.carlos/config — or, with
-                           -project, ./.carlos/config, which overrides the
+                           --project, ./.carlos/config, which overrides the
                            global and is meant to be committed so a checkout
                            pins its own deployment
 
 The token lands in ~/.carlos/credentials (mode 0600), one entry per console
 origin — a laptop can hold credentials for the flagship and a self-hosted
-deployment at once. -console may be omitted when there is exactly one, or
+deployment at once. --console may be omitted when there is exactly one, or
 when a default is set.
 
 HEADLESS AND BOX-SIDE USE: do not log in. A box has no browser and no human,
 and a long-lived token on it is a standing credential nobody is watching.
-Pass -owner <address> to "carlos accounts create" instead — that is the
+Pass --owner <address> to "carlos accounts create" instead — that is the
 documented path, and it needs no identity of its own.
 `
 
@@ -247,7 +247,7 @@ func (f *credentialFile) remove(console string) bool {
 	return false
 }
 
-// pick resolves which credential a verb should use: an explicit -console,
+// pick resolves which credential a verb should use: an explicit --console,
 // else CARLOS_CONSOLE, else the configured default (.carlos/config walking
 // up from cwd, then ~/.carlos/config — config.go), else the only live
 // credential. Several with no default is a refusal rather than a guess —
@@ -273,7 +273,7 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 		}
 		if console != "" {
 			// Only a config-sourced console gets the clause: whoever typed
-			// -console or exported CARLOS_CONSOLE knows where it came from,
+			// --console or exported CARLOS_CONSOLE knows where it came from,
 			// but a default set weeks ago in a file needs naming.
 			from = fmt.Sprintf(" (the default from %s)", src)
 		}
@@ -286,11 +286,11 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 		c := f.find(want)
 		if c == nil {
 			return nil, &notLoggedInError{Console: want,
-				msg: fmt.Sprintf("not logged in to %s%s — run: carlos auth login -console %s", want, from, want)}
+				msg: fmt.Sprintf("not logged in to %s%s — run: carlos auth login --console %s", want, from, want)}
 		}
 		if c.Expired(time.Now()) {
 			return nil, &notLoggedInError{Console: want, Expired: true,
-				msg: fmt.Sprintf("the credential for %s%s expired %s — run: carlos auth login -console %s",
+				msg: fmt.Sprintf("the credential for %s%s expired %s — run: carlos auth login --console %s",
 					want, from, c.ExpiresAt.Format(time.RFC3339), want)}
 		}
 		return c, nil
@@ -306,13 +306,13 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 		return live[0], nil
 	case 0:
 		// EXACT wording — apimode.go's noCredentialsMsg matches this string.
-		return nil, errors.New("not logged in — run: carlos auth login -console <url>")
+		return nil, errors.New("not logged in — run: carlos auth login --console <url>")
 	default:
 		var names []string
 		for _, c := range live {
 			names = append(names, c.Console)
 		}
-		return nil, fmt.Errorf("logged in to several consoles — say which with -console, "+
+		return nil, fmt.Errorf("logged in to several consoles — say which with --console, "+
 			"or set a default with `carlos auth default <url>`: %s",
 			strings.Join(names, ", "))
 	}
@@ -831,7 +831,7 @@ func authLogout(out io.Writer, args []string) error {
 // configured default and which file said so (flag and env are not consulted
 // — this verb reports CONFIG, and someone with CARLOS_CONSOLE exported can
 // see their own shell). With a URL: write ~/.carlos/config, or
-// ./.carlos/config under -project — relative to the working directory,
+// ./.carlos/config under --project — relative to the working directory,
 // deliberately not "the repo root": the CLI has no VCS awareness, and
 // "run it where you want the file" beats guessing.
 func authDefault(out io.Writer, args []string) error {
@@ -845,7 +845,7 @@ func authDefault(out io.Writer, args []string) error {
 	switch fs.NArg() {
 	case 0:
 		if *project {
-			return errors.New("-project sets a default: carlos auth default -project <url>")
+			return errors.New("--project sets a default: carlos auth default --project <url>")
 		}
 		console, src, err := configDefault()
 		if err != nil {
@@ -855,7 +855,7 @@ func authDefault(out io.Writer, args []string) error {
 			fmt.Fprintf(out, "no default console configured.\n")
 			fmt.Fprintf(out, "`carlos auth login` defaults to %s; other commands use the\n", defaultConsole)
 			fmt.Fprintf(out, "only stored credential, or ask when there are several.\n")
-			fmt.Fprintf(out, "Set one with: carlos auth default <url>   (-project pins this directory)\n")
+			fmt.Fprintf(out, "Set one with: carlos auth default <url>   (--project pins this directory)\n")
 			return nil
 		}
 		fmt.Fprintf(out, "%s (from %s)\n", console, src)
@@ -881,7 +881,7 @@ func authDefault(out io.Writer, args []string) error {
 		fmt.Fprintf(out, "default console: %s (written to %s)\n", console, path)
 		return nil
 	default:
-		return errors.New("usage: carlos auth default [-project] [<url>]")
+		return errors.New("usage: carlos auth default [--project] [<url>]")
 	}
 }
 
@@ -889,7 +889,7 @@ func authDefault(out io.Writer, args []string) error {
 
 // loggedInCredential is the seam every other verb reaches through: the
 // credential for a console, or nil with the reason. Never fatal — the callers
-// have their own answer for "not logged in" (usually: name -owner).
+// have their own answer for "not logged in" (usually: name --owner).
 func loggedInCredential(console string) (*credential, error) {
 	f, err := loadCredentials()
 	if err != nil {

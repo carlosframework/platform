@@ -20,7 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 )
 
-const logsUsage = `usage: carlos logs -app <a> [flags]
+const logsUsage = `usage: carlos logs --app <a> [flags]
 
 Shows the newest lines first-to-last: the app's own stdout/stderr ("app")
 merged with the platform's events about it ("platform" — wakes, restarts,
@@ -50,7 +50,7 @@ func runLogs(args []string) {
 	follow := fs.Bool("f", false, "follow: poll for new lines until interrupted")
 	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, logsUsage)
 	fs.Parse(args)
 
@@ -80,7 +80,7 @@ func runLogs(args []string) {
 	}
 	printLogRecords(stdout, res.Records)
 	if len(res.Records) == 0 && !*follow {
-		mutedf(stdout, "no log lines in this window — platform events appear on wakes and restarts; try -since 24h")
+		mutedf(stdout, "no log lines in this window — platform events appear on wakes and restarts; try --since 24h")
 	}
 	if res.Truncated {
 		mutedf(stdout, "(showing the newest %d lines of this window — narrow it, or raise -n)", len(res.Records))

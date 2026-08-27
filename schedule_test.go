@@ -190,7 +190,7 @@ func TestAPISessionScheduleNameNotFound404(t *testing.T) {
 	if err == nil {
 		t.Fatal("a 404 must error")
 	}
-	if !strings.Contains(err.Error(), "-name is not declared") {
+	if !strings.Contains(err.Error(), "--name is not declared") {
 		t.Fatalf("error %q drops the undeclared-name explanation", err)
 	}
 	if !strings.Contains(err.Error(), "-account") || !strings.Contains(err.Error(), "predates") {
@@ -290,7 +290,7 @@ func TestRenderScheduleListEmpty(t *testing.T) {
 	var buf strings.Builder
 	renderScheduleList(&buf, res, now)
 
-	want := "no schedules declared for bab/app — carlos schedule set -app app -name <n> -every 6h -path /jobs/<n>\n" +
+	want := "no schedules declared for bab/app — carlos schedule set --app app --name <n> --every 6h --path /jobs/<n>\n" +
 		"\n" +
 		"instances\n" +
 		"  no instance has reported yet — boxes report within seconds of a schedule landing\n"
@@ -352,23 +352,23 @@ func TestScheduleVerbRefusals(t *testing.T) {
 	// "no deployment target configured" or a login prompt.
 	out, err = run(nil, "schedule", "set", "-app", "keymail", "-name", "sync", "-every", "30s", "-path", "/jobs/sync")
 	if err == nil {
-		t.Fatalf("schedule set -every 30s exited 0:\n%s", out)
+		t.Fatalf("schedule set --every 30s exited 0:\n%s", out)
 	}
 	if !strings.Contains(out, "shortest interval is 1m") {
-		t.Fatalf("schedule set -every 30s = %q, want the ValidEvery refusal, unreached network", out)
+		t.Fatalf("schedule set --every 30s = %q, want the ValidEvery refusal, unreached network", out)
 	}
 	if strings.Contains(out, "no deployment target") || strings.Contains(out, "auth login") {
-		t.Fatalf("schedule set -every 30s = %q, reached session resolution before validating", out)
+		t.Fatalf("schedule set --every 30s = %q, reached session resolution before validating", out)
 	}
 
 	// -every 90s is >= the 1m floor but not a whole minute — the OTHER
 	// ValidEvery clause ("whole minutes only"), also unreached network.
 	out, err = run(nil, "schedule", "set", "-app", "keymail", "-name", "sync", "-every", "90s", "-path", "/jobs/sync")
 	if err == nil {
-		t.Fatalf("schedule set -every 90s exited 0:\n%s", out)
+		t.Fatalf("schedule set --every 90s exited 0:\n%s", out)
 	}
 	if !strings.Contains(out, "whole minutes only") {
-		t.Fatalf("schedule set -every 90s = %q, want the whole-minutes refusal", out)
+		t.Fatalf("schedule set --every 90s = %q, want the whole-minutes refusal", out)
 	}
 
 	// Giving both -every and -cron is the same client-side gate
@@ -376,7 +376,7 @@ func TestScheduleVerbRefusals(t *testing.T) {
 	// network.
 	out, err = run(nil, "schedule", "set", "-app", "keymail", "-name", "sync", "-every", "1h", "-cron", "0 8 * * *", "-path", "/jobs/sync")
 	if err == nil {
-		t.Fatalf("schedule set with both -every and -cron exited 0:\n%s", out)
+		t.Fatalf("schedule set with both --every and --cron exited 0:\n%s", out)
 	}
 	if !strings.Contains(out, "not both") {
 		t.Fatalf("schedule set both = %q, want the give-one-or-the-other refusal", out)

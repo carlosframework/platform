@@ -28,8 +28,8 @@ import (
 	"time"
 )
 
-const economicsUsage = `usage: carlos economics bill -month <YYYY-MM> -total <usd> [-line Service=usd ...] [-console <origin>]
-       carlos economics backhaul [-period mtd|last|7d] [-console <origin>]
+const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> -total <usd> [-line Service=usd ...] [--console <origin>]
+       carlos economics backhaul [--period mtd|last|7d] [--console <origin>]
 
 Records one month's AWS bill for the economics dashboard. Operator only: the
 console answers a non-operator's token with the same bare 404 it gives an
@@ -37,13 +37,13 @@ unknown route (it must not be probeable), so "not found" here almost always
 means your account lacks the fleet-operator bit.
 
 flags:
-  -month   <YYYY-MM>     the billing month, e.g. 2026-08 (required)
+  --month   <YYYY-MM>     the billing month, e.g. 2026-08 (required)
   -total   <usd>         the invoice total in US dollars (required; must be
                           a finite, non-negative number)
   -line    Service=usd   one line item, repeatable — e.g.
                           -line AmazonEC2=55.00 -line AmazonS3=12.30
                           (amount must be finite and non-negative)
-  -console <origin>      console to record through (signed-in mode only;
+  --console <origin>      console to record through (signed-in mode only;
                           default: the only logged-in one)
 
 A manual entry always overwrites whatever the console already holds for that
@@ -106,7 +106,7 @@ func validAmount(v float64) error {
 	return nil
 }
 
-// validMonth checks -month against the same YYYY-MM shape the console
+// validMonth checks --month against the same YYYY-MM shape the console
 // parses with (time.Parse("2006-01"), handleAPIEconomicsBill) — checked
 // client-side too so a typo'd month fails at the terminal instead of
 // spending a round trip on a request the console is certain to refuse.
@@ -140,7 +140,7 @@ func runEconomics(args []string) {
 	}
 }
 
-const economicsBackhaulUsage = `usage: carlos economics backhaul [-period mtd|last|7d] [-console <origin>]
+const economicsBackhaulUsage = `usage: carlos economics backhaul [--period mtd|last|7d] [--console <origin>]
 
 Shows what serving through region edges costs the platform this period:
 the part of every account's egress that was backhauled from its home box
@@ -209,7 +209,7 @@ func runEconomicsBackhaul(args []string) {
 	}
 	if sess == nil {
 		log.Fatal("carlos economics backhaul works through a console, and this shell is in direct bucket mode\n" +
-			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run: carlos auth login -console <url>.")
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run: carlos auth login --console <url>.")
 	}
 	printUsing(stdout, sess)
 	rep, err := sess.economicsBackhaul(context.Background(), *period)
@@ -254,7 +254,7 @@ type economicsBillResult struct {
 // answers a non-operator's token and an unknown route with the SAME bare,
 // bodyless http.NotFound, on purpose — an operator-status probe must not be
 // distinguishable from a stale console. notFoundErr's own generic text
-// ("check -account and -app") does not fit here at all (this door has
+// ("check --account and --app") does not fit here at all (this door has
 // neither flag), so this is the one call in the package that writes its own
 // 404 message rather than reusing it.
 func (s *apiSession) economicsBill(ctx context.Context, month string, total float64, services map[string]float64) (economicsBillResult, error) {
@@ -311,7 +311,7 @@ func runEconomicsBill(args []string) {
 	if sess == nil {
 		log.Fatal("carlos economics bill works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). The bill is a console-authorized\n" +
-			"write with no bucket equivalent. Unset the store env and run: carlos auth login -console <url>.")
+			"write with no bucket equivalent. Unset the store env and run: carlos auth login --console <url>.")
 	}
 
 	printUsing(stdout, sess)

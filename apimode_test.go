@@ -191,13 +191,13 @@ func TestResolveModeConsoleFlagRefusedWithStoreEnv(t *testing.T) {
 
 			sess, err := resolveMode("https://a.example")
 			if sess != nil {
-				t.Fatalf("resolveMode with -console AND %s set = %+v, want nil session", tc.envVar, sess)
+				t.Fatalf("resolveMode with --console AND %s set = %+v, want nil session", tc.envVar, sess)
 			}
 			if err == nil {
-				t.Fatalf("resolveMode with -console AND %s set must error", tc.envVar)
+				t.Fatalf("resolveMode with --console AND %s set must error", tc.envVar)
 			}
 			if !strings.Contains(err.Error(), "-console") {
-				t.Fatalf("error %q does not mention -console", err)
+				t.Fatalf("error %q does not mention --console", err)
 			}
 			if !strings.Contains(err.Error(), tc.envVar) {
 				t.Fatalf("error %q does not mention %s", err, tc.envVar)
@@ -539,7 +539,7 @@ func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
 		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
 	}
-	if strings.Contains(err.Error(), "check -account and -app") {
+	if strings.Contains(err.Error(), "check --account and --app") {
 		t.Fatalf("promote 404 with a real diagnosis must not be replaced by the membership message: %v", err)
 	}
 }
@@ -578,7 +578,7 @@ func TestAPISessionChannelsNotFound(t *testing.T) {
 		t.Fatal("channels against a 404 must error")
 	}
 	if !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
-		t.Fatalf("channels 404 error = %q, want a message naming -account/-app", err)
+		t.Fatalf("channels 404 error = %q, want a message naming --account/--app", err)
 	}
 }
 
@@ -1212,10 +1212,10 @@ func TestPromoteVerbAPIModeAccountID(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&reqCount, 1)
 		if r.URL.Path != "/api/cli/apps/bah/titogo/promote" {
-			t.Errorf("path = %s, want the -account-id sqid as the segment", r.URL.Path)
+			t.Errorf("path = %s, want the --account-id sqid as the segment", r.URL.Path)
 		}
 		if got := r.URL.Query().Get("exact"); got != "sqid" {
-			t.Errorf("exact = %q, want %q — -account-id must never be name-matched", got, "sqid")
+			t.Errorf("exact = %q, want %q — --account-id must never be name-matched", got, "sqid")
 		}
 		json.NewEncoder(w).Encode(map[string]any{"result": "promoted"})
 	}))
@@ -1989,7 +1989,7 @@ func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
 
 	s := newTestSession(ts.URL)
 	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), nil); err != nil {
-		t.Fatalf("ship without -capabilities must not require an echo: %v", err)
+		t.Fatalf("ship without --capabilities must not require an echo: %v", err)
 	}
 }
 
@@ -2209,16 +2209,16 @@ func TestLedgerVerbsOfferNoRegistryFlag(t *testing.T) {
 	fs := flag.NewFlagSet("ledger", flag.ContinueOnError)
 	ledgerAccountFlags(fs)
 	if fs.Lookup("account") == nil {
-		t.Fatal("ledger verbs must still take -account")
+		t.Fatal("ledger verbs must still take --account")
 	}
 	// -account-id is the way out of an ambiguity the console reports (409),
 	// so a ledger verb that offered -account without it would name a fix-up
 	// flag its own caller cannot type.
 	if fs.Lookup("account-id") == nil {
-		t.Fatal("ledger verbs must take -account-id — it is what the console's ambiguity 409 tells the caller to use")
+		t.Fatal("ledger verbs must take --account-id — it is what the console's ambiguity 409 tells the caller to use")
 	}
 	if f := fs.Lookup("registry"); f != nil {
-		t.Fatalf("ledger verbs register -registry (%q) — direct-bucket mode is refused, not configured", f.Usage)
+		t.Fatalf("ledger verbs register --registry (%q) — direct-bucket mode is refused, not configured", f.Usage)
 	}
 }
 
@@ -2753,16 +2753,16 @@ func TestEnvListVerbAPIModeAccountIDAndEnvironment(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&reqCount, 1)
 		if want := "/api/cli/apps/bah/titogo/config"; r.URL.Path != want {
-			t.Errorf("path = %s, want %s (the -account-id sqid as the segment)", r.URL.Path, want)
+			t.Errorf("path = %s, want %s (the --account-id sqid as the segment)", r.URL.Path, want)
 		}
 		if got := r.URL.Query().Get("exact"); got != "sqid" {
-			t.Errorf("exact = %q, want %q — -account-id must never be name-matched", got, "sqid")
+			t.Errorf("exact = %q, want %q — --account-id must never be name-matched", got, "sqid")
 		}
 		if got := r.URL.Query().Get("environment"); got != "staging" {
 			t.Errorf("environment = %q, want %q", got, "staging")
 		}
 		if strings.Contains(r.URL.String(), apiTestAccount) {
-			t.Errorf("url %s carries the superseded -account name", r.URL.String())
+			t.Errorf("url %s carries the superseded --account name", r.URL.String())
 		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"bundle":       "staging",
@@ -3058,7 +3058,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 
 	status = http.StatusNotFound
 	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul", ""); err == nil ||
-		!strings.Contains(err.Error(), "check -account,") {
+		!strings.Contains(err.Error(), "check --account,") {
 		t.Fatalf("404 err = %v, want create's account-only wording", err)
 	}
 }
@@ -3163,7 +3163,7 @@ func TestDefaultAccountSeveralNonTTY(t *testing.T) {
 	// No terminal: several memberships take the non-interactive refusal —
 	// which names every account.
 	_, err := s.defaultAccount(context.Background())
-	want := "you belong to several accounts — say which with -account: tom@keymail.dev (bdk), acme (bce)"
+	want := "you belong to several accounts — say which with --account: tom@keymail.dev (bdk), acme (bce)"
 	if err == nil || err.Error() != want {
 		t.Fatalf("several = %v\nwant %q", err, want)
 	}
@@ -3339,7 +3339,7 @@ func TestConsoleMovedDetection(t *testing.T) {
 		e.To != "https://console.example" {
 		t.Fatalf("308 = %+v, want console.example", e)
 	}
-	want := "this console has moved: https://dashboard.example -> https://console.example — run: carlos auth login -console https://console.example"
+	want := "this console has moved: https://dashboard.example -> https://console.example — run: carlos auth login --console https://console.example"
 	if e := consoleMoved(from, 301, "https://console.example/"); e == nil || e.Error() != want {
 		t.Fatalf("moved error = %v\nwant %q", e, want)
 	}
@@ -3534,7 +3534,7 @@ func TestResolveModeOfferDeclinedKeepsTheError(t *testing.T) {
 
 	_, err := resolveMode("")
 	if err == nil || !strings.Contains(err.Error(), "not logged in to "+fc.ts.URL) ||
-		!strings.Contains(err.Error(), "carlos auth login -console "+fc.ts.URL) {
+		!strings.Contains(err.Error(), "carlos auth login --console "+fc.ts.URL) {
 		t.Fatalf("declined offer = %v, want the original refusal verbatim", err)
 	}
 }
@@ -3652,7 +3652,7 @@ func TestDefaultAppSeveralNonTTY(t *testing.T) {
 		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","apps":["shop","blog"]}]}`)
 
 	_, err := s.defaultApp(context.Background(), apiAcct{Seg: "bdk", Exact: true}, false)
-	want := "account tom@keymail.dev has several apps — say which with -app: shop, blog"
+	want := "account tom@keymail.dev has several apps — say which with --app: shop, blog"
 	if err == nil || err.Error() != want {
 		t.Fatalf("several = %v\nwant %q", err, want)
 	}
@@ -3723,11 +3723,11 @@ func TestResolvedAccountExplicitFlagsBypass(t *testing.T) {
 
 	raw, rawID := "acme", ""
 	if a := resolvedAccount(s, &raw, &rawID); a.Seg != "acme" || a.Exact {
-		t.Fatalf("-account acme = %+v", a)
+		t.Fatalf("--account acme = %+v", a)
 	}
 	raw, rawID = "", "bdk"
 	if a := resolvedAccount(s, &raw, &rawID); a.Seg != "bdk" || !a.Exact {
-		t.Fatalf("-account-id bdk = %+v", a)
+		t.Fatalf("--account-id bdk = %+v", a)
 	}
 	if *hits != 0 {
 		t.Fatalf("explicit flags must never consult the endpoint; hits = %d", *hits)

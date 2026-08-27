@@ -447,7 +447,7 @@ func TestPrintEmailRotateNamesFinishCommand(t *testing.T) {
 	var buf bytes.Buffer
 	printEmailRotate(&buf, apiEmailReply{App: "app", Provisioned: &apiEmailProvisioned{KeyID: "AKIA2"}}, false)
 	out := buf.String()
-	if !strings.Contains(out, "AKIA2") || !strings.Contains(out, "carlos email rotate -finish -app app") {
+	if !strings.Contains(out, "AKIA2") || !strings.Contains(out, "carlos email rotate --finish --app app") {
 		t.Fatalf("rotate output = %q", out)
 	}
 }
@@ -702,7 +702,7 @@ func TestRunEmailEnableFlowCustomDomainPrintsRecordsAndPolls(t *testing.T) {
 		t.Fatalf("verifyCalls = %d, want at least 2 (must actually poll, not accept the first pending answer)", fc.verifyCalls)
 	}
 	if fc.declaredVia.From != "noreply@x.com" {
-		t.Fatalf("From defaulted to %q, want noreply@x.com derived from -domain", fc.declaredVia.From)
+		t.Fatalf("From defaulted to %q, want noreply@x.com derived from --domain", fc.declaredVia.From)
 	}
 }
 
@@ -733,7 +733,7 @@ func TestRunEmailEnableFlowNoFromNoDomainRefusesCleanly(t *testing.T) {
 	var buf bytes.Buffer
 	err := runEmailEnableFlow(context.Background(), &buf, sess, apiAcct{Seg: "aaa"}, "harbourmail", "", "", "", time.Second)
 	if err == nil {
-		t.Fatal("want an error when neither -from nor -domain is given and nothing was declared before")
+		t.Fatal("want an error when neither --from nor --domain is given and nothing was declared before")
 	}
 }
 
@@ -1060,7 +1060,7 @@ func TestPrintEmailStatusNamesADomainWithNoEventDestination(t *testing.T) {
 	}
 	// The no-infra rule (CLAUDE.md): the fix must be a carlos verb, never
 	// "go look in the AWS console".
-	if !strings.Contains(out, "carlos email domains add -app harbourmail harbourmail.bag.oncarlos.com") {
+	if !strings.Contains(out, "carlos email domains add --app harbourmail harbourmail.bag.oncarlos.com") {
 		t.Fatalf("status output does not name the verb that repairs it:\n%s", out)
 	}
 }

@@ -184,7 +184,7 @@ func bootstrap(root string, consumers []string) error {
 		// but timers never armed.
 		for _, u := range consumers {
 			if _, err := user.Lookup(u); err != nil {
-				return fmt.Errorf("-socket-consumer %s: no such user (create the host app's user first): %w", u, err)
+				return fmt.Errorf("--socket-consumer %s: no such user (create the host app's user first): %w", u, err)
 			}
 		}
 	}
@@ -283,7 +283,7 @@ func bootstrap(root string, consumers []string) error {
 	fmt.Printf("  wrote %s\n", tmpfilesPath)
 
 	if !live {
-		fmt.Printf("bootstrap: staged under %s — on a real box (-root /) it would also:\n", root)
+		fmt.Printf("bootstrap: staged under %s — on a real box (--root /) it would also:\n", root)
 		// Printed, never run: a staging root is how a LIVE box refreshes its
 		// unit files (pinfra's update-platform-binary.sh stages into
 		// /tmp/carlos-unitstage), so arming anything from here would reach out

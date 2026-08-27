@@ -123,8 +123,8 @@ func fencedCarlosVerbs(body string) []string {
 // nothing.
 func TestFencedCarlosVerbsIgnoresNoise(t *testing.T) {
 	body := strings.Join([]string{
-		"carlos ship -app hello ./dist",
-		"$ carlos promote -app hello abc123 edge",
+		"carlos ship --app hello ./dist",
+		"$ carlos promote --app hello abc123 edge",
 		"/opt/carlos/carlos adopt",
 		"# run carlos deploy afterwards",
 		"carlos -h",
@@ -145,7 +145,7 @@ func TestFencedCarlosVerbsIgnoresNoise(t *testing.T) {
 // TestFencedCarlosVerbsCompoundLines verifies the extractor finds
 // multiple carlos invocations on a single line (Finding 1 fix).
 func TestFencedCarlosVerbsCompoundLines(t *testing.T) {
-	body := "carlos ship -app hello ./dist && carlos promote -app hello abc123 edge"
+	body := "carlos ship --app hello ./dist && carlos promote --app hello abc123 edge"
 	got := fencedCarlosVerbs(body)
 	want := []string{"ship", "promote"}
 	if len(got) != len(want) {
@@ -161,7 +161,7 @@ func TestFencedCarlosVerbsCompoundLines(t *testing.T) {
 // TestFencedCarlosVerbsURLFragment verifies the extractor does not
 // mistake URL fragments for comments (Finding 2 fix).
 func TestFencedCarlosVerbsURLFragment(t *testing.T) {
-	body := "curl -s https://carlosframework.com/docs/#cli && carlos ship -app website ./dist"
+	body := "curl -s https://carlosframework.com/docs/#cli && carlos ship --app website ./dist"
 	got := fencedCarlosVerbs(body)
 	want := []string{"ship"}
 	if len(got) != len(want) {

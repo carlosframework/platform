@@ -128,7 +128,7 @@ func TestRestartVerbRefusals(t *testing.T) {
 	// longer required.
 	out, err := run(nil, "restart")
 	if err == nil {
-		t.Fatalf("restart with no -app exited 0:\n%s", out)
+		t.Fatalf("restart with no --app exited 0:\n%s", out)
 	}
 	if !strings.Contains(out, "no deployment target configured") {
 		t.Fatalf("bare restart = %q, want the no-target refusal", out)

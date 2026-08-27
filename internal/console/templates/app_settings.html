@@ -93,7 +93,7 @@ the certificate is minted on the first request and renews on its own.</p>
 <p class="small">{{if not .IsOwner}}Moving the record is the account owner's
 to do{{else if not .Settings.TargetKnown}}The routes name an account this
 console does not know{{else}}You are not a member of that account{{end}} —
-the operator path is <code>console migrate-app -app {{.Detail.App}} -to
+the operator path is <code>console migrate-app --app {{.Detail.App}} -to
 {{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
 {{else}}{{if .IsOwner}}
@@ -130,7 +130,7 @@ bucket was claimed but no credentials are recorded yet. Running the grant again
 repairs it — an operator of this deployment does that.</p>{{end}}
 {{if .PendingFinish}}<p class="small">A rotation is half-finished — two keys open
 this bucket until you retire the old one:</p>
-<pre><code>carlos store rotate -finish -app {{$.Detail.App}}</code></pre>{{end}}
+<pre><code>carlos store rotate --finish --app {{$.Detail.App}}</code></pre>{{end}}
 {{if $.IsOwner}}
 <h3 class="danger-head">Destroy this store</h3>
 {{if .CanDestroy}}
@@ -154,7 +154,7 @@ credentials — an operator of this deployment has to tear it down.</p>
 {{end}}
 {{end}}
 {{else}}
-<p class="small">No object store. Ask for one with <code>carlos store create -app
+<p class="small">No object store. Ask for one with <code>carlos store create --app
 {{$.Detail.App}}</code>; an operator of this deployment then creates the bucket
 and delivers its credentials into this app's config.</p>
 {{end}}
@@ -189,14 +189,14 @@ resume it.{{end}}</p>
 {{end}}
 {{if .PendingFinish}}<p class="small">A rotation is half-finished — two keys
 open this credential until you retire the old one:</p>
-<pre><code>carlos email rotate -finish -app {{$.Detail.App}}</code></pre>{{end}}
+<pre><code>carlos email rotate --finish --app {{$.Detail.App}}</code></pre>{{end}}
 {{if and .Declared (not .Granted) (not .Provisioned)}}<p class="small">Declared
 and waiting on a verified sending domain — add one with
-<code>carlos email domains add -app {{$.Detail.App}} &lt;domain&gt;</code>,
-then <code>carlos email enable -app {{$.Detail.App}}</code>.</p>{{end}}
+<code>carlos email domains add --app {{$.Detail.App}} &lt;domain&gt;</code>,
+then <code>carlos email enable --app {{$.Detail.App}}</code>.</p>{{end}}
 {{if and .Granted (not .Provisioned)}}<p class="small">Authorised to send but
 not provisioned yet — run
-<code>carlos email enable -app {{$.Detail.App}}</code> to finish it.</p>{{end}}
+<code>carlos email enable --app {{$.Detail.App}}</code> to finish it.</p>{{end}}
 {{if .Standalone}}
 <h3>Standalone credentials</h3>
 <div class="tablewrap">
@@ -217,7 +217,7 @@ none on the record; it was handed over once, at creation.</p>
 {{else}}
 {{if .Available}}
 <p class="small">No email for this app yet — get it with
-<code>carlos email enable -app {{$.Detail.App}}</code>.</p>
+<code>carlos email enable --app {{$.Detail.App}}</code>.</p>
 {{else}}
 <p class="small">Email is not available on this deployment.</p>
 {{end}}

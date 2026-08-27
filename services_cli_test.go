@@ -374,7 +374,7 @@ func TestServicesCreatePrintsTheSecretAndTheDoors(t *testing.T) {
 		}
 	}
 	if !strings.Contains(out, "account-wide") {
-		t.Fatalf("stdout missing the account-wide scope label for an -app-less create:\n%s", out)
+		t.Fatalf("stdout missing the account-wide scope label for an --app-less create:\n%s", out)
 	}
 }
 
@@ -393,13 +393,13 @@ func TestServicesCreateAppScopedSaysSoNextToTheDoors(t *testing.T) {
 		t.Fatalf("stdout missing the app scope:\n%s", out)
 	}
 	if strings.Contains(out, "account-wide") {
-		t.Fatalf("stdout claims account-wide for an -app-scoped credential:\n%s", out)
+		t.Fatalf("stdout claims account-wide for an --app-scoped credential:\n%s", out)
 	}
 	// Review finding (minor 1): the deliver line itself should interpolate
 	// the real app rather than leave the generic "<app>" placeholder when
 	// it is already known — only the secret stays a placeholder.
-	if got := deliverLineFromOutput(t, out); !strings.Contains(got, "-app titogo") {
-		t.Fatalf("deliver line = %q, want it to name the real app (-app titogo)", got)
+	if got := deliverLineFromOutput(t, out); !strings.Contains(got, "--app titogo") {
+		t.Fatalf("deliver line = %q, want it to name the real app (--app titogo)", got)
 	}
 }
 
@@ -490,7 +490,7 @@ func TestServicesRotateSaysWhatRotationIsNot(t *testing.T) {
 	// Review finding (minor 2): the revoke hint must name the REAL account
 	// this session resolved, not a generic "<sqid|name>" placeholder —
 	// create already did; rotate has acct in hand too.
-	if !strings.Contains(out, "carlos services revoke -account bab amadan-hub") {
+	if !strings.Contains(out, "carlos services revoke --account bab amadan-hub") {
 		t.Fatalf("stdout revoke hint does not name the real account (bab):\n%s", out)
 	}
 	// C45 (review): rotation is the moment a RUNNING service's secret stops
@@ -600,11 +600,11 @@ func helpOutputHasFlag(helpOut, flagName string) bool {
 func TestHelpOutputIsForVerbRejectsFallThrough(t *testing.T) {
 	topLevelFallThrough := "usage: carlos <command> [flags]\n\n" +
 		"  version target  the semver ship counts iterations under: print it, or set\n" +
-		"                   it -- \"carlos version target -app <a> 0.5.0\"\n" +
+		"                   it -- \"carlos version target --app <a> 0.5.0\"\n" +
 		"  secrets         sealed per-app secrets: set | unset | list | genkey\n"
 	if helpOutputIsForVerb(topLevelFallThrough, []string{"secrets", "set"}) {
 		t.Fatal("helpOutputIsForVerb matched a fall-through top-level usage page, " +
-			"which happens to contain \"-app\" as a substring in an unrelated verb's description")
+			"which happens to contain \"--app\" as a substring in an unrelated verb's description")
 	}
 	real := "usage: carlos secrets set [flags]\nflags:\n  --app, -a <string>  app name\n"
 	if !helpOutputIsForVerb(real, []string{"secrets", "set"}) {
@@ -620,13 +620,13 @@ func TestHelpOutputIsForVerbRejectsFallThrough(t *testing.T) {
 func TestHelpOutputHasFlagRejectsPrefixPreservingRename(t *testing.T) {
 	renamed := "usage: carlos secrets set [flags]\nflags:\n  --application <string>  app name\n"
 	if helpOutputHasFlag(renamed, "-app") {
-		t.Fatal("helpOutputHasFlag(-app) matched -application -- a substring match, not an exact one")
+		t.Fatal("helpOutputHasFlag(--app) matched -application -- a substring match, not an exact one")
 	}
 	if !helpOutputHasFlag(renamed, "-application") {
 		t.Fatal("helpOutputHasFlag(-application) should match its own exact name")
 	}
 	if !helpOutputHasFlag("usage: carlos secrets set [flags]\nflags:\n  --app, -a <string>  app name\n", "-app") {
-		t.Fatal("helpOutputHasFlag(-app) should match its own exact name")
+		t.Fatal("helpOutputHasFlag(--app) should match its own exact name")
 	}
 }
 

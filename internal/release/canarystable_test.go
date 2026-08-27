@@ -16,7 +16,7 @@ func TestCanaryToStableIsRefused(t *testing.T) {
 		t.Fatal("canary -> stable was ALLOWED — the ladder is decorative")
 	}
 	if !strings.Contains(err.Error(), "-hotfix") {
-		t.Errorf("refusal %q does not name -hotfix", err)
+		t.Errorf("refusal %q does not name --hotfix", err)
 	}
 	t.Logf("refusal: %v", err)
 	// And the same jump for beta, for completeness.

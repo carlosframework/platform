@@ -694,7 +694,7 @@ func TestAPIConfigUnsetOnlyNonexistentBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(names) != 0 {
-		t.Fatalf("environment bundles = %v, want none — a phantom bundle satisfies the route -environment rail", names)
+		t.Fatalf("environment bundles = %v, want none — a phantom bundle satisfies the route --environment rail", names)
 	}
 }
 

@@ -514,7 +514,7 @@ func TestGrantHolderAdviceIsCopyPasteable(t *testing.T) {
 		// gone: the manifest owner materializes into the membership, which is
 		// the point — a step an operator can skip is a step that produces an
 		// account nobody can open, as it did in production.
-		"carlos accounts create -name <name> -owner <address>", "console migrate-app",
+		"carlos accounts create --name <name> --owner <address>", "console migrate-app",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("advice does not mention %q: %s", want, msg)

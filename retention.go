@@ -24,13 +24,13 @@ func runReleasesRetention(args []string) {
 	app := appFlag(fs, "app whose retention policy to read or write")
 	keep := fs.Int("keep", 0, fmt.Sprintf("retain the newest N releases (minimum %d)", release.KeepFloor))
 	off := fs.Bool("off", false, "clear the retention policy — keep releases forever again")
-	dryRun := fs.Bool("dry-run", false, "with -keep: list what would be pruned, write nothing")
+	dryRun := fs.Bool("dry-run", false, "with --keep: list what would be pruned, write nothing")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos releases retention -app <a> [-keep <n> [-dry-run] | -off] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos releases retention --app <a> [--keep <n> [--dry-run] | --off] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("releases retention: %v", err)
@@ -39,15 +39,15 @@ func runReleasesRetention(args []string) {
 	// Client-side gates before the server's: a request the console is
 	// certain to refuse should cost a typo nothing.
 	if *off && (*keep != 0 || *dryRun) {
-		log.Fatal("releases retention: -off cannot be combined with -keep or -dry-run")
+		log.Fatal("releases retention: --off cannot be combined with --keep or --dry-run")
 	}
 	if !*off && *keep != 0 && *keep < release.KeepFloor {
-		log.Fatalf("releases retention: -keep must be at least %d — the CLI and console always "+
+		log.Fatalf("releases retention: --keep must be at least %d — the CLI and console always "+
 			"show the newest %d releases, and a pruned hole must never appear inside that window",
 			release.KeepFloor, release.KeepFloor)
 	}
 	if *dryRun && *keep == 0 {
-		log.Fatal("releases retention: -dry-run needs -keep <n> to preview")
+		log.Fatal("releases retention: --dry-run needs --keep <n> to preview")
 	}
 
 	sess := requireRetentionAPISession(*consoleFlag)
@@ -70,7 +70,7 @@ func runReleasesRetention(args []string) {
 		}
 		if res.Keep == 0 {
 			mutedf(stdout, "retention for %s: off — releases are kept forever\n", res.App)
-			mutedf(stdout, "enable with: carlos releases retention -app %s -keep <n>\n", res.App)
+			mutedf(stdout, "enable with: carlos releases retention --app %s --keep <n>\n", res.App)
 			return
 		}
 		fmt.Fprintf(stdout, "retention for %s: keep %d\n", res.App, res.Keep)
@@ -85,7 +85,7 @@ func runReleasesRetention(args []string) {
 			fmt.Fprintf(stdout, "  %s\n", v)
 		}
 		printEligible(res)
-		mutedf(stdout, "nothing was written; drop -dry-run to set the policy\n")
+		mutedf(stdout, "nothing was written; drop --dry-run to set the policy\n")
 	default:
 		res, err := sess.setRetention(ctx, acct, name, *keep, false, false)
 		if err != nil {
@@ -96,7 +96,7 @@ func runReleasesRetention(args []string) {
 		fmt.Fprintf(stdout, "%s for %s/%s: keep %d\n",
 			colorFor(stdout).ok("retention set"), res.Account, res.App, res.Keep)
 		printEligible(res)
-		mutedf(stdout, "verify later with: carlos releases -app %s\n", res.App)
+		mutedf(stdout, "verify later with: carlos releases --app %s\n", res.App)
 	}
 }
 
@@ -124,7 +124,7 @@ func requireRetentionAPISession(consoleFlag string) *apiSession {
 	if sess == nil {
 		log.Fatal("carlos releases retention works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). The policy is a console write with an\n" +
-			"audit row and a console-side preview. Unset the store env and run: carlos auth login -console <url>.")
+			"audit row and a console-side preview. Unset the store env and run: carlos auth login --console <url>.")
 	}
 	return sess
 }
