@@ -2477,6 +2477,20 @@ func RunAdopt(args []string) {
 		log.Printf("adopt: capability pass: %v", err)
 	}
 
+	// Release GC (issue #221, spec §5): collect the on-box version store —
+	// BEFORE release.Pass, never after.
+	//
+	// The ordering is load-bearing. release.Pass is fatal on error, so a sweep
+	// below it would be skipped on exactly the boxes this exists to rescue: a
+	// full disk is itself a cause of staging failure, and the tito IE box that
+	// motivated this wedged at 97% with 900 stale versions on it. restartPass
+	// sits above that call for the same reason. Running first also means the
+	// pass downloads into reclaimed space rather than competing with the
+	// graveyard for it.
+	//
+	// Never fatal — a box that cannot collect must still converge.
+	gcPass(reg, release.OptDir(), release.DefaultGCGrace)
+
 	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
 	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
