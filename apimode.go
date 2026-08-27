@@ -2452,6 +2452,34 @@ type apiDomainRecord struct {
 	Catchall         bool   `json:"catchall"`
 	DelegationStatus string `json:"delegation_status,omitempty"`
 	Guidance         string `json:"guidance,omitempty"`
+	// State is the door's single derived lifecycle word (#299): pending-dns,
+	// misdirected, issuing-cert, live or unknown, with Reason (a stable
+	// machine slug) and Detail (a human sentence). Every first-party surface
+	// reads THIS, not Status.
+	//
+	// Status above is legacy and frozen: it only ever meant "some non-stale
+	// box reported ANY reading", so a row can carry status "live" while its
+	// state is "misdirected". Empty from a console that predates the field —
+	// callers must treat "" as "this console does not derive state" and fall
+	// back, never as a state in its own right.
+	State   string               `json:"state,omitempty"`
+	Reason  string               `json:"reason,omitempty"`
+	Detail  string               `json:"detail,omitempty"`
+	Records []apiDomainDNSRecord `json:"records,omitempty"`
+}
+
+// apiDomainDNSRecord is one record the member must create (#299 §2b) — the
+// structured form of Guidance. Records sharing a Set are ONE alternative
+// (with steering the door offers a CNAME or a set of A records); a client
+// picks one set per name and creates every record in it. Required marks a
+// record needed whichever alternative is chosen.
+type apiDomainDNSRecord struct {
+	Type     string `json:"type"`
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	TTL      int    `json:"ttl"`
+	Set      string `json:"set"`
+	Required bool   `json:"required,omitempty"`
 }
 
 // domainListError wraps a domainList failure with the one extra fact its

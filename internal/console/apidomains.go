@@ -581,6 +581,20 @@ type domainListItem struct {
 	// deployment has no delegation zone configured, or the claim doesn't
 	// have Wildcard: there is nothing to report in either case.
 	DelegationStatus string `json:"delegation_status,omitempty"`
+	// State is #299's single derived lifecycle word, with Reason (a stable
+	// machine slug) and Detail (a human sentence) beside it. Always present.
+	//
+	// Status above is now LEGACY and frozen: it means "some non-stale box
+	// reported ANY reading", which is why a row can read status "live" while
+	// state is "misdirected". Both are kept because the wire is additive, but
+	// every first-party surface reads State.
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	// Records is the structured form of Guidance — the same advice as data,
+	// so an app need not parse the sentence. Records sharing a "set" are one
+	// alternative; a client picks one set per name.
+	Records []dnsRecord `json:"records,omitempty"`
 }
 
 // handleAPIDomainList answers `carlos domains list`: this app's claims, each
@@ -604,7 +618,11 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list the hostnames")
 		return
 	}
-	readings := aliasReadings(ctx, s.cfg.Releases, time.Now())
+	now := time.Now()
+	readings := aliasReadings(ctx, s.cfg.Releases, now)
+	// Read ONCE per call, not per claim: dnsTargets folds the deployment's
+	// edge set, and a per-claim read would refold it for every hostname.
+	targets := s.dnsTargets()
 	// This app's claims, host-sorted BEFORE the loop below — not just for
 	// the answer's own stable order (the Store.List contract makes no
 	// promise, and a terminal listing that shuffles between calls reads as
@@ -623,17 +641,23 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	for _, c := range mine {
 		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
 			Wildcard: c.Wildcard, Catchall: c.Catchall}
-		if reading, ok := readings[c.Host]; ok {
+		reading, seen := readings[c.Host]
+		if seen {
 			item.Status = "live"
 			item.DNSStatus = reading.DNSStatus
 			item.CertExpiresAt = reading.CertExpiresAt
 		}
+		item.State, item.Reason, item.Detail = domainState(reading, seen, now)
 		// "unresolved" means the lookup FAILED (our resolver, not the
 		// customer's record) — pointing them at "create this record"
 		// guidance would blame them for our outage. Only "" (no answer
 		// yet) and "elsewhere" (a real, wrong answer) earn guidance.
 		if item.DNSStatus != "pointing" && item.DNSStatus != "unresolved" {
-			item.Guidance = domainGuidance(c.Host, s.dnsTargets())
+			item.Guidance = domainGuidance(c.Host, targets)
+			// The structured form of the SAME advice, emitted under exactly
+			// the same condition so the two can never disagree about whether
+			// there is anything for the member to do.
+			item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
 		}
 		// Each stamp is a live, sequential, uncancellable-per-call DNS round
 		// trip on the request path (lookupCNAME) — capped at
@@ -653,7 +677,13 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"domains": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domains": out,
+		// The self-describing block (#299 §2c). An app reads managed_domains
+		// to know the platform owns verification and certificates here, and
+		// stops implementing them itself.
+		"deployment": s.domainCapability(),
+	})
 }
 
 // domainListCNAMELookupCap bounds how many live CNAME lookups one

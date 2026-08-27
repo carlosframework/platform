@@ -957,6 +957,10 @@ func isConnectionClassFailure(err error) bool {
 //   - DNSStatus != "pointing" (elsewhere, or never checked) WITH guidance:
 //     the DNS-not-pointing report, the console's own Create: text verbatim.
 //
+// When the door sends a derived state (#299) it is used instead: it names
+// "the certificate is coming" directly, where the DNSStatus arms below could
+// only infer it. The arms below remain for consoles that predate state.
+//
 // A host absent from domains, present with DNSStatus != "pointing" and no
 // guidance yet (checked, but the console has nothing to say), or stamped
 // "unresolved" (OUR lookup failed — not an answer about the member's
@@ -967,6 +971,48 @@ func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcc
 	for _, d := range domains {
 		if d.Host != host {
 			continue
+		}
+		// The door's derived state, when it sends one (#299). It says
+		// directly what the DNS columns could only be reverse-engineered
+		// into: "issuing-cert" is DNS-is-right-cert-is-coming, which the
+		// old DNSStatus check could not distinguish from "pointing but
+		// something else is broken". Older consoles send no state and fall
+		// through to the DNSStatus arms below, unchanged.
+		switch {
+		case d.State == stateIssuingCert:
+			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
+				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy shortly — the shipped release is already promoted.",
+				host, app, acct.Seg), true
+		case d.State == stateLive:
+			// DNS and certificate are both fine, so a connection failure is
+			// something else entirely and this function has nothing honest
+			// to add.
+			return "", false
+		case d.Reason == "lookup-failed":
+			// OUR resolver failed. Not an answer about the member's record,
+			// so "Create: ..." would blame them for our outage.
+			return "", false
+		case d.State == statePendingDNS || d.State == stateMisdirected || d.State == stateChecking:
+			// checking belongs HERE, not with the silent cases: a domain
+			// attached seconds ago has genuinely not been looked at by any
+			// box yet, and the records to create are exactly what its member
+			// needs. Silence would be a regression against the pre-state
+			// behaviour, which offered guidance whenever DNS was not
+			// confirmed pointing.
+			if d.Guidance == "" && len(d.Records) == 0 {
+				return "", false
+			}
+			msg := fmt.Sprintf("DNS for %s is not pointing at this deployment yet.", host)
+			if d.Guidance != "" {
+				msg += " Create: " + d.Guidance
+			} else if recs := formatDomainRecords(d.Records); recs != "" {
+				msg += " " + recs
+			}
+			return msg + fmt.Sprintf(" Watch with 'carlos domains list --app %s --account %s'; "+
+				"re-run this deploy any time — the shipped release is already promoted.", app, acct.Seg), true
+		case d.State != "":
+			// A state this build does not interpret (a newer console).
+			return "", false
 		}
 		switch {
 		case d.DNSStatus == "pointing":
@@ -1284,4 +1330,40 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 		}
 		time.Sleep(interval)
 	}
+}
+
+// The domain lifecycle states the door derives (#299 §2a). Mirrored here as
+// constants rather than compared as string literals so a typo is a build
+// error; the door is the authority on the vocabulary and publishes it in the
+// list answer's capability block.
+const (
+	statePendingDNS  = "pending-dns"
+	stateMisdirected = "misdirected"
+	stateIssuingCert = "issuing-cert"
+	stateLive        = "live"
+	stateChecking    = "checking"
+	stateUnknown     = "unknown"
+)
+
+// formatDomainRecords renders the door's structured records as one short
+// line for a deploy exit. Alternatives are joined with "or" — a member who
+// created both a CNAME and A records for one name would publish an illegal
+// pair, which is exactly what the set marker exists to prevent.
+func formatDomainRecords(recs []apiDomainDNSRecord) string {
+	if len(recs) == 0 {
+		return ""
+	}
+	var order []string
+	groups := map[string][]string{}
+	for _, r := range recs {
+		if _, seen := groups[r.Set]; !seen {
+			order = append(order, r.Set)
+		}
+		groups[r.Set] = append(groups[r.Set], fmt.Sprintf("%s %s -> %s", r.Type, r.Name, r.Value))
+	}
+	var alts []string
+	for _, set := range order {
+		alts = append(alts, strings.Join(groups[set], ", "))
+	}
+	return "Create: " + strings.Join(alts, " — or — ") + "."
 }

@@ -463,7 +463,7 @@ func TestRunDomainsListPrintsTable(t *testing.T) {
 
 	out := buf.String()
 	for _, want := range []string{
-		"HOST", "ROUTE", "STATUS", "DNS", "CERT-EXPIRES", "WILDCARD", "CATCHALL", "DELEGATION", "GUIDANCE",
+		"HOST", "ROUTE", "STATE", "DNS", "CERT-EXPIRES", "WILDCARD", "CATCHALL", "DELEGATION", "GUIDANCE",
 		"tickets.example.com", "slug.go.tito.io", "live", "pointing", "2027-01-15",
 		"new.example.com", "pending",
 		"guide.example.com", "elsewhere",
