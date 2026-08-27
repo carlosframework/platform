@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -104,5 +105,55 @@ func TestFlagWasSetSeesEverySpelling(t *testing.T) {
 	}
 	if flagWasSet(fs, "kind") {
 		t.Error("kind reported set when only -a was typed")
+	}
+}
+
+func printedUsage(fs *flag.FlagSet, header string) string {
+	var b strings.Builder
+	fs.SetOutput(&b)
+	flagUsage(fs, header)()
+	return b.String()
+}
+
+// One row per flag: the alias folds into its primary, long names render
+// with --, claimed single-letter primaries (-f, -n, -y) keep one dash,
+// and the alias never gets a row of its own.
+func TestFlagUsageFoldsAliases(t *testing.T) {
+	fs := quietFlagSet("t")
+	appFlag(fs, "")
+	fs.Bool("f", false, "follow: poll for new lines until interrupted")
+	fs.String("console", "", "console to work through")
+	out := printedUsage(fs, "usage: carlos logs [flags] <app>")
+	for _, want := range []string{
+		"usage: carlos logs [flags] <app>",
+		"--app, -a <string>",
+		"app name",
+		"--console <string>",
+		"\n  -f ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "alias for") {
+		t.Errorf("alias got its own row:\n%s", out)
+	}
+	if strings.Contains(out, "--f") {
+		t.Errorf("single-letter primary rendered double-dash:\n%s", out)
+	}
+}
+
+// Non-zero defaults are shown; zero-value defaults ("" / false / 0) are
+// noise and are not.
+func TestFlagUsageShowsRealDefaultsOnly(t *testing.T) {
+	fs := quietFlagSet("t")
+	aliasedString(fs, "channel", "stable", "release channel to follow")
+	fs.Int("n", 0, "at most this many lines")
+	out := printedUsage(fs, "")
+	if !strings.Contains(out, "(default: stable)") {
+		t.Errorf("stable default not shown:\n%s", out)
+	}
+	if strings.Contains(out, "default: 0") {
+		t.Errorf("zero default shown:\n%s", out)
 	}
 }
