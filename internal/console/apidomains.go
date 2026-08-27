@@ -688,6 +688,14 @@ func aliasReadings(ctx context.Context, s release.Store, now time.Time) map[stri
 			continue
 		}
 		for host, reading := range b.Metrics.Aliases {
+			// Freshest stamp wins. An alias whose primary is everywhere-class
+			// materializes on several boxes, and map iteration order is not a
+			// tie-break — without this a box that has stopped stamping can
+			// deterministically overwrite a live box's reading with a frozen
+			// one. Ties keep the incumbent, so the fold is stable.
+			if prior, ok := readings[host]; ok && prior.DNSCheckedAt >= reading.DNSCheckedAt {
+				continue
+			}
 			readings[host] = reading
 		}
 	}

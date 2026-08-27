@@ -1455,3 +1455,45 @@ func TestAPIDomainAttachStillConvergesTheCallersOwnDeploymentRoute(t *testing.T)
 		t.Fatalf("re-attach of the caller's own hostname = %+v, want 200 created=false", got)
 	}
 }
+
+// readingsTestStore is a bare release store for aliasReadings tests that
+// don't need a full consoleFixture — same DirStore-over-TempDir pattern
+// status_test.go's teststore uses.
+func readingsTestStore(t *testing.T) release.Store {
+	t.Helper()
+	return release.NewDirStore(t.TempDir())
+}
+
+// writeBoxWithAlias publishes one box whose Metrics.Aliases carries a single
+// reading, all under the fixed hostname "shop.customer.com" — the tests
+// using this helper are about the FOLD across boxes (freshest stamp wins),
+// not about hostname routing, so every box in a given test contends for the
+// same key on purpose.
+func writeBoxWithAlias(t *testing.T, s release.Store, label string, now time.Time, reading status.AliasReading) {
+	t.Helper()
+	if err := status.WriteBox(context.Background(), s, status.Box{
+		Label: label, GeneratedAt: now,
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"shop.customer.com": reading,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two boxes can both carry an alias (an everywhere-class primary). The fold
+// must take the FRESHEST stamp, not whichever box the map happened to yield
+// last — otherwise a frozen reading deterministically overwrites a live one.
+func TestAliasReadingsPrefersTheFreshestStamp(t *testing.T) {
+	s := readingsTestStore(t)
+	now := time.Unix(1756300060, 0)
+	writeBoxWithAlias(t, s, "annie", now, status.AliasReading{
+		Route: "app.example.com", DNSStatus: "elsewhere", DNSCheckedAt: 1756200000})
+	writeBoxWithAlias(t, s, "betty", now, status.AliasReading{
+		Route: "app.example.com", DNSStatus: "pointing", DNSCheckedAt: 1756300000})
+
+	got := aliasReadings(context.Background(), s, now)
+	if got["shop.customer.com"].DNSStatus != "pointing" {
+		t.Fatalf("reading = %+v, want the freshest box's stamp", got["shop.customer.com"])
+	}
+}
