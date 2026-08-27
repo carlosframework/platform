@@ -440,7 +440,7 @@ have to match the sha256 and size it claims.
 carlos vet --app hello --version a1b2c3d --boot
 ```
 
-`--boot` goes further and runs the binary: it must accept `--socket <path>`,
+`--boot` goes further and runs the binary: it must accept `-socket <path>`,
 serve HTTP on that socket, and answer `GET /healthz` with a 200 within ten
 seconds. That is the entire app contract, and this is the cheapest place to
 find out you have broken it.
@@ -610,7 +610,7 @@ Records one month's AWS bill so the console's economics dashboard has a real
 number to divide by.
 
 ```sh
-carlos economics bill --month 2026-08 -total 412.55 -line AmazonEC2=55.00
+carlos economics bill --month 2026-08 --total 412.55 --line AmazonEC2=55.00
 ```
 
 Operator only, and the console answers everyone else with the same bare 404

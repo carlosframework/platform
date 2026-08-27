@@ -93,7 +93,7 @@ the certificate is minted on the first request and renews on its own.</p>
 <p class="small">{{if not .IsOwner}}Moving the record is the account owner's
 to do{{else if not .Settings.TargetKnown}}The routes name an account this
 console does not know{{else}}You are not a member of that account{{end}} —
-the operator path is <code>console migrate-app --app {{.Detail.App}} -to
+the operator path is <code>console migrate-app --app {{.Detail.App}} --to
 {{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
 {{else}}{{if .IsOwner}}

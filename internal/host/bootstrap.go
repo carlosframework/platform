@@ -10,6 +10,8 @@
 package host
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"embed"
 	"flag"
 	"fmt"
@@ -116,6 +118,7 @@ func RunBootstrap(args []string) {
 	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
 	var consumers repeatableFlag
 	fs.Var(&consumers, "socket-consumer", "host-app user to enroll in the "+socketsGroup+" group (repeatable); members may dial every instance socket on the box")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	if *offcloud {
 		if err := bootstrapOffcloud(*root, consumers); err != nil {

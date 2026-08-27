@@ -61,18 +61,23 @@ func Usage(fs *flag.FlagSet, header string) func() {
 		type row struct{ head, usage string }
 		var rows []row
 		width := 0
+		isAlias := func(short, primary string) bool {
+			f := fs.Lookup(short)
+			return f != nil && f.Usage == "alias for --"+primary
+		}
 		fs.VisitAll(func(f *flag.Flag) {
-			// Fold only pairs the table AND the set both know: a
-			// command registering a plain -a of its own without the
-			// registrar would neither be hidden nor claim the fold.
-			if p, ok := aliasOf[f.Name]; ok && fs.Lookup(p) != nil {
+			// Fold only pairs String itself registered — recognised by
+			// the alias's marker usage, not by name alone, so a command
+			// registering a plain -a of its own is neither hidden nor
+			// folded into a primary it does not share a value with.
+			if p, ok := aliasOf[f.Name]; ok && isAlias(f.Name, p) && fs.Lookup(p) != nil {
 				return
 			}
 			head := "--" + f.Name
 			if len(f.Name) == 1 {
 				head = "-" + f.Name
 			}
-			if short := Aliases[f.Name]; short != "" && fs.Lookup(short) != nil {
+			if short := Aliases[f.Name]; short != "" && isAlias(short, f.Name) {
 				head += ", -" + short
 			}
 			arg, usage := flag.UnquoteUsage(f)
@@ -80,7 +85,7 @@ func Usage(fs *flag.FlagSet, header string) func() {
 				head += " <" + arg + ">"
 			}
 			switch f.DefValue {
-			case "", "false", "0", "[]":
+			case "", "false", "0", "0s", "[]":
 			default:
 				usage += " (default: " + f.DefValue + ")"
 			}

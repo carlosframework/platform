@@ -2459,9 +2459,9 @@ func runRollback(args []string) {
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
-	fs.Usage = flagUsage(fs, ledgerUsage)
-	fs.Parse(args)
 	usage := "usage: carlos rollback --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <channel>"
+	fs.Usage = flagUsage(fs, usage)
+	fs.Parse(args)
 	if fs.NArg() != 1 {
 		log.Fatal(usage)
 	}
@@ -2871,12 +2871,12 @@ func runKeygen(args []string) {
 	scope := fs.String("scope", "", "mint a SCOPED key for these rungs, comma separated (canary,edge,beta) — stable is never delegable")
 	name := fs.String("name", "", "label for the scoped key; it appears in every refusal it causes")
 	expires := fs.Duration("expires", defaultGrantTTL, "how long the scoped key may sign for (max 8760h)")
-	fs.Usage = flagUsage(fs, statusUsage)
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
 	if *scope == "" {
 		var stray []string
-		fs.Visit(func(f *flag.Flag) { stray = append(stray, "-"+f.Name) })
+		fs.Visit(func(f *flag.Flag) { stray = append(stray, "--"+f.Name) })
 		if len(stray) > 0 {
 			log.Fatalf("%s only apply with --scope; without it this mints the deployment's ROOT key", strings.Join(stray, " and "))
 		}

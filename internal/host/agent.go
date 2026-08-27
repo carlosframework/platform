@@ -131,6 +131,8 @@
 package host
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -449,6 +451,7 @@ func peekRegistryPath(args []string, dd string) string {
 	fs.String("http", "", "")
 	fs.String("fallback", "", "")
 	fs.Bool("dev", false, "")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	return *regPath
 }
@@ -1414,6 +1417,7 @@ func peekAcmeCache(args []string) string {
 	fs.String("http", "", "")
 	fs.String("fallback", "", "")
 	fs.Bool("dev", false, "")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	return *acme
 }
@@ -2528,6 +2532,7 @@ func RunAdopt(args []string) {
 	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
 	stageOnly := fs.Bool("stage-only", false, "adopt releases without the canary nag: the agent-requested pass (carlos-stage.service)")
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {

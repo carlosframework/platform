@@ -28,23 +28,13 @@ import (
 	"time"
 )
 
-const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> -total <usd> [-line Service=usd ...] [--console <origin>]
+const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> --total <usd> [--line Service=usd ...] [--console <origin>]
        carlos economics backhaul [--period mtd|last|7d] [--console <origin>]
 
 Records one month's AWS bill for the economics dashboard. Operator only: the
 console answers a non-operator's token with the same bare 404 it gives an
 unknown route (it must not be probeable), so "not found" here almost always
 means your account lacks the fleet-operator bit.
-
-flags:
-  --month   <YYYY-MM>     the billing month, e.g. 2026-08 (required)
-  -total   <usd>         the invoice total in US dollars (required; must be
-                          a finite, non-negative number)
-  -line    Service=usd   one line item, repeatable — e.g.
-                          -line AmazonEC2=55.00 -line AmazonS3=12.30
-                          (amount must be finite and non-negative)
-  --console <origin>      console to record through (signed-in mode only;
-                          default: the only logged-in one)
 
 A manual entry always overwrites whatever the console already holds for that
 month — a previous Cost Explorer pull or an earlier manual entry alike.
@@ -301,7 +291,7 @@ func runEconomicsBill(args []string) {
 		log.Fatalf("economics bill: %v", err)
 	}
 	if err := validAmount(*total); err != nil {
-		log.Fatalf("economics bill: -total %v", err)
+		log.Fatalf("economics bill: --total %v", err)
 	}
 
 	sess, err := resolveMode(*consoleFlag)

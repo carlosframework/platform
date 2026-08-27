@@ -162,3 +162,23 @@ func TestFlagUsageShowsRealDefaultsOnly(t *testing.T) {
 		t.Errorf("empty repeatable default shown:\n%s", out)
 	}
 }
+
+// A command that registers its own single-letter flag colliding with a
+// claimed letter — without the registrar — must get honest help: no fold
+// (the pair shares no value), and both rows printed. The fold is
+// recognised by the alias's marker usage, not by name alone.
+func TestFlagUsageDoesNotFoldAnImpostorLetter(t *testing.T) {
+	fs := quietFlagSet("t")
+	fs.String("version", "", "version to act on")
+	fs.Bool("v", false, "chatty output")
+	out := printedUsage(fs, "")
+	if !strings.Contains(out, "--version <string>") {
+		t.Errorf("--version row missing or wrongly folded:\n%s", out)
+	}
+	if strings.Contains(out, "--version, -v") {
+		t.Errorf("folded -v into --version though they share no value:\n%s", out)
+	}
+	if !strings.Contains(out, "\n  -v ") {
+		t.Errorf("-v row hidden:\n%s", out)
+	}
+}

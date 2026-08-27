@@ -44,44 +44,18 @@ store-mode flags and are refused here.
 Store mode (CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR set): every field
 is the operator's call, and --domain is required.
 
-flags:
-  --app        <a>         app whose instances this enables (required)
-  --domain     <d>          every instance host must be exactly one DNS label
-                           + "." + this domain (store mode: required;
-                           signed-in mode: refused — the console pins it)
-  --pool       <p>          pool stamped into every record at create (store
-                           mode only; default: "", the shared pool)
-  --channel    <c>          release channel stamped into every record at
-                           create (store-mode default "stable"; signed-in
-                           mode: omitted = preserve what the manifest holds)
-  --regions    <r1,r2,...>  allow-list for a record's region (store mode
-                           only); empty (default) = any shape-valid region
-  --seed       "args..."    argv of the app's first-boot init command,
-                           whitespace-split via strings.Fields — shell-word
-                           semantics (quoting, escaping) are deliberately NOT
-                           supported here; anything richer belongs in the app
-  --account    <a>          account (sqid or name) the app belongs to
-                           (default "ops")
-  --account-id <id>         account sqid, matched as a sqid ONLY — supersedes
-                           --account
-  --console    <origin>     console to enable through (signed-in mode only;
-                           default: the only logged-in one)
-
-Writing this manifest is the app's opt-in to instance provisioning: absence
-means the feature does not exist for the app, and the API refuses creates
-until this is set (spec §3.1).
 `
 
 func runInstancesEnable(args []string) {
 	fs := flag.NewFlagSet("instances enable", flag.ExitOnError)
 	app := appFlag(fs, "app whose instances this enables")
-	domain := fs.String("domain", "", "instance host domain suffix (store mode only)")
+	domain := fs.String("domain", "", "instance host domain suffix (store mode: required; signed-in mode: refused — the console pins it)")
 	pool := fs.String("pool", "", "pool stamped into every record at create (store mode only)")
 	// Default "" so signed-in mode can tell "unset" from "asked for": an
 	// omitted --channel must preserve whatever the manifest already carries,
 	// not silently reset it to stable. Store mode applies the documented
 	// "stable" default below, so its behaviour is unchanged.
-	channel := channelFlag(fs, "release channel stamped into every record at create")
+	channel := channelFlag(fs, "release channel stamped into every record at create (store-mode default stable; signed-in mode: omitted preserves the manifest's)")
 	regions := fs.String("regions", "", "comma-separated region allow-list (store mode only); empty = any shape-valid region")
 	seed := fs.String("seed", "", "argv of the app's first-boot init command, whitespace-split (strings.Fields)")
 	consoleFlag := fs.String("console", "", "console to enable through (signed-in mode only; default: the only logged-in one)")
@@ -91,9 +65,6 @@ func runInstancesEnable(args []string) {
 	if *app != "" && !release.ValidApp(*app) {
 		log.Fatalf("carlos instances enable: %q is not a valid app name", *app)
 	}
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
 		log.Fatal(err)
@@ -103,16 +74,16 @@ func runInstancesEnable(args []string) {
 		// ignored — a flag that silently did nothing would read as policy
 		// applied.
 		for _, f := range []string{"domain", "pool", "regions"} {
-			if set[f] {
+			if flagWasSet(fs, f) {
 				log.Fatalf("carlos instances enable: -%s is an operator, store-mode flag — the console pins the manifest to your account's platform subdomain. Set CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR to enable in store mode instead", f)
 			}
 		}
 		var channelReq *string
-		if set["channel"] {
+		if flagWasSet(fs, "channel") {
 			channelReq = channel
 		}
 		var seedReq *[]string
-		if set["seed"] {
+		if flagWasSet(fs, "seed") {
 			// parseSeed("") is an empty (non-nil after this) argv: an explicit
 			// --seed "" clears the manifest's seed, matching --channel's
 			// explicit-vs-absent split.
@@ -138,14 +109,17 @@ func runInstancesEnable(args []string) {
 	// the documented "stable" default, while an explicitly empty one stays
 	// the "not a valid channel" refusal it has always been (the flag's
 	// default moved from "stable" to "" for the signed-in mode's
-	// preserve-vs-replace split; set[] is what keeps the two cases apart).
+	// preserve-vs-replace split; flagWasSet is what keeps the two cases
+	// apart, and it must be flagWasSet, not a raw fs.Visit set: Visit
+	// reports the spelling typed, so -c would read as "absent" and the
+	// user's explicit channel would be silently dropped).
 	if *app == "" {
 		log.Fatal(instancesEnableUsage)
 	}
 	if *domain == "" {
 		log.Fatal(instancesEnableUsage)
 	}
-	if *channel == "" && !set["channel"] {
+	if *channel == "" && !flagWasSet(fs, "channel") {
 		*channel = "stable"
 	}
 	// A domain is dot-joined labels with no suffix of its own to check
@@ -215,34 +189,7 @@ const instancesRecordsUsage = `usage: carlos instances create --app <a> --host <
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
-box's reconcile pass materializes the route. Common flags:
-
-  --account    <a>       account (sqid or name; default "ops")
-  --account-id <id>      account sqid, matched as a sqid ONLY
-  --console    <origin>  console to act through (default: the only logged-in one)
-
-create-only flags:
-
-  --kind          <k>        route class: instance (default) | service | static.
-                             A static record serves a file tree straight off
-                             its channel pointer — no process, no upstream —
-                             which is what "carlos deploy --kind static" mints
-                             for an app's platform host
-  --addr          <a:p,...>  comma-separated TCP upstream set, host:port each
-                             (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means
-                             the platform's own default upstream
-  --health-path   <p>        states the WHOLE probe alongside --health-status
-                             (default "/"); honoured for a single --addr too
-                             — that is exactly how you probe one
-  --health-status <n>        probe's expected response status (default 200);
-                             fields neither flag names take the platform's
-                             own defaults, not "unset"
-
-list-only flags:
-
-  --match  <substr>  only hosts containing this substring
-  --health <slug>    only this state: running, serving, setting-up, asleep,
-                     no-readings, not-responding, failed
+box's reconcile pass materializes the route.
 
 set-channel moves ONE route onto a different release channel. The channel
 lives in the instance record, which the box converges the route from every
@@ -531,13 +478,6 @@ requester at all.
   latency   opt into a Route53 latency record per armed edge — the nearest
             edge answers, instead of today's single static answer
   off       clear the opt-in — back to today's static per-host answer
-
-flags:
-  --app        <a>       app the instance belongs to
-  --host       <h>       instance host to steer
-  --account    <a>       account (sqid or name; default "ops")
-  --account-id <id>      account sqid, matched as a sqid ONLY
-  --console    <origin>  console to act through (default: the only logged-in one)
 
 v1 constraint: steering requires the shared pool (--pool "" on the app's
 instances manifest). A pool-scoped route is refused with a 409 naming this —

@@ -5,6 +5,8 @@
 package ops
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"context"
 	"errors"
 	"flag"
@@ -97,6 +99,7 @@ func runLitestream(args []string) {
 	out := fs.String("out", defaultConfigPath, "config file to write")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary to check the snapshot policy against (pinned release "+litestreamVersion+")")
 	allowShrink := fs.Bool("allow-shrink", false, "permit a config that replicates FEWER databases than the one it replaces")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	if *bucket == "" || *prefix == "" {
@@ -179,6 +182,7 @@ func runRestoreVerify(args []string) {
 	fs := flag.NewFlagSet("ops restore-verify", flag.ExitOnError)
 	cfgPath := fs.String("config", defaultConfigPath, "generated litestream config to read the database set from")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary (pinned release "+litestreamVersion+")")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	tmp, err := os.MkdirTemp("", "carlos-restore")
@@ -223,6 +227,7 @@ func runHibernateVerify(args []string) {
 	regPath := fs.String("registry", "", "registry database (default <data>/registry.db)")
 	data := fs.String("data", "", "data directory (default $CARLOS_DATA_DIR or "+defaultDataDir+")")
 	max := fs.Int("max", defaultHibernateMax, "most replicas to restore in one run (0 = no cap)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	ctx := context.Background()
