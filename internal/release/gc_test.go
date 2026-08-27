@@ -169,6 +169,34 @@ func TestGCEligibleResolvesRelativeLiveLinks(t *testing.T) {
 	}
 }
 
+func TestGCEligibleProtectsAccountScopedPins(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+
+	v9 := stage(t, opt, "bae", "v9", "blog", week)
+	v8 := stage(t, opt, "bae", "v8", "blog", week)
+	unreferenced := stage(t, opt, "bae", "vold", "blog", week)
+
+	routes := []registry.Route{{
+		Host: "b.example.com", App: "blog", Account: "bae",
+		Version: "v9", PrevVersion: "v8",
+	}}
+
+	got, err := GCEligible(opt, routes, time.Now(), DefaultGCGrace)
+	if err != nil {
+		t.Fatalf("GCEligible: %v", err)
+	}
+	have := paths(got)
+	for name, p := range map[string]string{"v9": v9, "v8": v8} {
+		if have[p] {
+			t.Errorf("pinned %s version was selected for collection", name)
+		}
+	}
+	if !have[unreferenced] {
+		t.Errorf("unreferenced version %s was NOT selected; got %v", unreferenced, got)
+	}
+}
+
 func TestDanglingLiveLinksNamesBrokenRoutesAndProtectsNothing(t *testing.T) {
 	opt := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(opt, "live"), 0o755); err != nil {
