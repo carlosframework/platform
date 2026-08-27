@@ -291,3 +291,100 @@ func TestHumanBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectDoesNotRemoveVersionStoreRoot(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	// Stage the ONLY version in the store (with the OpsAccount).
+	dead := stage(t, opt, "bab", "vonly", "console", week)
+
+	// Collect the only staged version.
+	freed, errs := Collect(opt, []Collectable{{Path: dead, Bytes: 100}})
+	if len(errs) != 0 {
+		t.Fatalf("Collect errors: %v", errs)
+	}
+	if freed != 100 {
+		t.Errorf("freed = %d, want 100", freed)
+	}
+
+	// The versions root itself must survive, even though all its contents are gone.
+	versionRoot := filepath.Join(opt, "versions")
+	if _, err := os.Stat(versionRoot); err != nil {
+		t.Errorf("version store root was removed: %v", err)
+	}
+
+	// Verify the versions root is actually empty (proving all contents were pruned).
+	ents, err := os.ReadDir(versionRoot)
+	if err != nil {
+		t.Errorf("ReadDir versions root: %v", err)
+	}
+	if len(ents) != 0 {
+		t.Errorf("versions root not empty after collection: %v", ents)
+	}
+
+	// Nothing above opt itself should be touched (opt dir still exists).
+	if _, err := os.Stat(opt); err != nil {
+		t.Errorf("temp dir above version store was removed: %v", err)
+	}
+}
+
+func TestCollectRefusesPathsOutsideVersionStore(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	stage(t, opt, "bab", "vgood", "console", week)
+
+	// Try to collect a path outside the version store.
+	outsidePath := filepath.Join(opt, "live", "somewhere")
+	freed, errs := Collect(opt, []Collectable{{Path: outsidePath, Bytes: 50}})
+
+	// Should error and collect nothing.
+	if freed != 0 {
+		t.Errorf("freed = %d for out-of-store path, want 0", freed)
+	}
+	if len(errs) == 0 {
+		t.Fatalf("Collect accepted out-of-store path, expected error")
+	}
+
+	// The in-store version should be untouched.
+	goodPath := filepath.Join(opt, "versions", "vgood", "console")
+	if _, err := os.Stat(goodPath); err != nil {
+		t.Errorf("unrelated in-store version was disturbed: %v", err)
+	}
+}
+
+func TestCollectSkipsNowLiveTargets(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	old := stage(t, opt, "bab", "vold", "console", week)
+	live := stage(t, opt, "bab", "vlive", "console", week)
+
+	// Point a live symlink at the version we're about to try to collect.
+	if err := PointLive(opt, "h.example.com", "bab", "vlive", "console"); err != nil {
+		t.Fatalf("PointLive: %v", err)
+	}
+
+	// Try to collect both old (unreferenced) and live (now pointed at).
+	freed, errs := Collect(opt, []Collectable{
+		{Path: old, Bytes: 60},
+		{Path: live, Bytes: 80},
+	})
+
+	if freed != 60 {
+		t.Errorf("freed = %d, want 60 (only old, not live)", freed)
+	}
+
+	// Should have an error about the live path.
+	if len(errs) != 1 {
+		t.Errorf("got %d errors, want 1 (the live path)", len(errs))
+	}
+
+	// Old version should be gone.
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("old unreferenced version survived: %v", err)
+	}
+
+	// Live version must still exist.
+	if _, err := os.Stat(live); err != nil {
+		t.Errorf("live version was deleted: %v", err)
+	}
+}

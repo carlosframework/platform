@@ -213,18 +213,40 @@ func DanglingLiveLinks(optDir string) ([]string, error) {
 // permission-odd file is no reason to leave the other eight hundred in place,
 // so the error is collected and the rest still runs.
 //
-// Directory pruning is os.Remove, NEVER os.RemoveAll. A version directory
-// that still holds another account's binary must survive by construction
-// rather than by a check that could be wrong — os.Remove simply fails on a
-// non-empty directory, and that failure is the guard. It climbs from the
-// deleted file's parent toward the version store root, stopping at the first
-// directory that will not go, and never removes the root itself.
+// Refuses any path outside the version store root and any path that is
+// currently live. Directory pruning is os.Remove, NEVER os.RemoveAll. A
+// version directory that still holds another account's binary must survive by
+// construction rather than by a check that could be wrong — os.Remove simply
+// fails on a non-empty directory, and that failure is the guard. It climbs
+// from the deleted file's parent toward the version store root, stopping at
+// the first directory that will not go, and never removes the root itself.
 func Collect(optDir string, cs []Collectable) (int64, []error) {
 	root := filepath.Clean(versionsDir(optDir))
+	rootSep := root + string(os.PathSeparator)
+
+	// Re-check live targets at collection time. If liveTargets returns an error,
+	// fail closed: collect nothing and return the error.
+	live, err := liveTargets(optDir)
+	if err != nil {
+		return 0, []error{err}
+	}
+
 	var freed int64
 	var errs []error
 	parents := map[string]bool{}
 	for _, c := range cs {
+		// Refuse paths outside the version store root.
+		if !strings.HasPrefix(c.Path, rootSep) && c.Path != root {
+			errs = append(errs, fmt.Errorf("gc: path outside version store: %s", c.Path))
+			continue
+		}
+
+		// Refuse paths that are currently live.
+		if live[c.Path] {
+			errs = append(errs, fmt.Errorf("gc: path is live: %s", c.Path))
+			continue
+		}
+
 		if err := removeIfPresent(c.Path); err != nil {
 			errs = append(errs, err)
 			continue
@@ -240,11 +262,14 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 		ordered = append(ordered, d)
 	}
 	// Deepest first, so <ver>/<acct> is tried before <ver>.
-	sort.Slice(ordered, func(i, j int) bool { return len(ordered[i]) > len(ordered[j]) })
+	// Sort by path separator count to identify directory depth.
+	sort.Slice(ordered, func(i, j int) bool {
+		return strings.Count(ordered[i], string(os.PathSeparator)) > strings.Count(ordered[j], string(os.PathSeparator))
+	})
 	for _, d := range ordered {
-		for d != root && strings.HasPrefix(d, root+string(os.PathSeparator)) {
+		for d != root && strings.HasPrefix(d, rootSep) {
 			if err := os.Remove(d); err != nil {
-				break // still occupied, or already gone: stop climbing
+				break // still occupied, unremovable, or already gone: stop climbing
 			}
 			d = filepath.Dir(d)
 		}
