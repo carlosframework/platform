@@ -374,18 +374,6 @@ func projectArtifact(dsrc, artifact string) (string, error) {
 	return resolved, nil
 }
 
-// flagWasSet reports whether the user typed a flag — the wizard and the
-// saved deploy block must never override an explicit -kind or -target.
-func flagWasSet(fs *flag.FlagSet, name string) bool {
-	set := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == name {
-			set = true
-		}
-	})
-	return set
-}
-
 // deployArtifactWizard is first-run zero-arg deploy's one real question:
 // WHAT ships. A conventional site directory (public/, dist/, _site/) only
 // ever pre-fills the prompt — the human confirms; detection never decides.

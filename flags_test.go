@@ -79,3 +79,30 @@ func TestHelperDefaultUsage(t *testing.T) {
 		t.Fatalf("bespoke usage lost: %q", got)
 	}
 }
+
+// fs.Visit reports the spelling actually typed, so asking about the
+// primary alone goes false when -a was given. flagWasSet must be true
+// for every spelling — the deploy wizard's call sites depend on it.
+func TestFlagWasSetSeesEverySpelling(t *testing.T) {
+	for _, args := range [][]string{
+		{"-app", "blah"}, {"--app", "blah"}, {"-a", "blah"},
+	} {
+		fs := quietFlagSet("t")
+		appFlag(fs, "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		if !flagWasSet(fs, "app") {
+			t.Errorf("%v: flagWasSet(app) = false", args)
+		}
+	}
+	fs := quietFlagSet("t")
+	appFlag(fs, "")
+	fs.String("kind", "", "artifact kind")
+	if err := fs.Parse([]string{"-a", "blah"}); err != nil {
+		t.Fatal(err)
+	}
+	if flagWasSet(fs, "kind") {
+		t.Error("kind reported set when only -a was typed")
+	}
+}

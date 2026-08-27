@@ -63,3 +63,21 @@ func versionFlag(fs *flag.FlagSet, usage string) *string {
 	}
 	return aliasedString(fs, "version", "", usage)
 }
+
+// flagWasSet reports whether the user typed a flag, by its primary name
+// OR its short alias — the wizard and the saved deploy block must never
+// override an explicit choice. fs.Visit reports the spelling actually
+// typed (measured in the spec), so matching the primary alone would go
+// false when -a was given: a wizard that then re-prompts for a value
+// the user just named. alias is "" for unaliased names, and f.Name is
+// never "", so the extra compare is inert there.
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	alias := cliAliases[name]
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name || f.Name == alias {
+			set = true
+		}
+	})
+	return set
+}
