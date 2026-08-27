@@ -416,7 +416,7 @@ func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host st
 // diffed against each other to learn anything either one refuses to say.
 func claimRefusal(host string, err error) *doorRefusal {
 	if errors.Is(err, domains.ErrHostUnavailable) {
-		return &doorRefusal{http.StatusConflict, "hostname unavailable"}
+		return &doorRefusal{http.StatusConflict, hostUnavailableMsg}
 	}
 	log.Printf("console: attach %s: claim write: %v", host, err)
 	return &doorRefusal{http.StatusInternalServerError,

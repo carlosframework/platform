@@ -212,3 +212,105 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
 	return &buf
 }
+
+// DeploymentRoutes is the evidence a hostname claim is checked against
+// before it may materialize as an alias, so what it counts and what it
+// ignores is the whole rule: NON-alias home entries on LIVE boxes, and
+// nothing else.
+//
+// The alias exclusion is the load-bearing half. An alias IS a materialized
+// claim, so counting one would make every claim reserve its own hostname
+// against itself and no re-derivation would ever succeed again — the
+// self-poisoning failure this exclusion exists to prevent.
+func TestDeploymentRoutesCountsRealRoutesAndIgnoresAliases(t *testing.T) {
+	s := foldTestStore(t)
+	now := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+	putEdgesFile(t, s, "annie", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{
+		"go.tito.io":{"role":"home"},
+		"tickets.example.com":{"role":"home","alias":true},
+		"app.bab.oncarlos.com":{"role":"home","platform":true}}}`)
+	putFreshBox(t, s, "annie", now)
+
+	got := DeploymentRoutes(context.Background(), s, now)
+	if !got["go.tito.io"] {
+		t.Errorf("routes = %v, want the operator-minted route counted", got)
+	}
+	if got["tickets.example.com"] {
+		t.Errorf("routes = %v, want the ALIAS entry ignored — counting it would make every claim reserve its own hostname against itself", got)
+	}
+	// A platform mint is still a real route: its hostname is genuinely
+	// served and is not a claim's own output.
+	if !got["app.bab.oncarlos.com"] {
+		t.Errorf("routes = %v, want a platform-minted route counted", got)
+	}
+}
+
+// A retired box's lingering edges file must not go on reserving hostnames
+// forever — the same staleness rule EdgeIPs uses, for the same reason, and
+// with sharper consequences: here a phantom entry is a REFUSAL, so a dead
+// box would permanently block a hostname nobody serves.
+func TestDeploymentRoutesDropsABoxWhoseSnapshotIsStale(t *testing.T) {
+	s := foldTestStore(t)
+	now := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+	putEdgesFile(t, s, "annie", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"live.example":{"role":"home"}}}`)
+	putEdgesFile(t, s, "retired", `{"v":1,"box":"retired","eip":"3.3.3.3","hosts":{"dead.example":{"role":"home"}}}`)
+	putFreshBox(t, s, "annie", now)
+	putFreshBox(t, s, "retired", now.Add(-72*time.Hour))
+
+	got := DeploymentRoutes(context.Background(), s, now)
+	if got["dead.example"] {
+		t.Errorf("routes = %v, want the retired box's hostnames dropped", got)
+	}
+	if !got["live.example"] {
+		t.Errorf("routes = %v, want the live box's hostname kept", got)
+	}
+}
+
+// Best-effort by contract: a store that cannot be read, and no store at all,
+// both answer nil — "nothing known", which callers treat as permissive.
+// Fail-OPEN is deliberate here even though this is a security guard: a
+// bucket that cannot be listed must not take every tenant's custom domain
+// down with it, and the per-box route check plus the fold's own route
+// preference are the layers underneath.
+func TestDeploymentRoutesIsNilWhenNothingCanBeRead(t *testing.T) {
+	now := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+	if got := DeploymentRoutes(context.Background(), nil, now); got != nil {
+		t.Errorf("nil store: routes = %v, want nil", got)
+	}
+	if got := DeploymentRoutes(context.Background(), brokenStore{}, now); got != nil {
+		t.Errorf("broken store: routes = %v, want nil", got)
+	}
+}
+
+// The total-miss tripwire, EdgeIPs' line and then some: there a total miss
+// degrades to the operator's configured edge list, which is merely the
+// pre-fold behaviour. Here it degrades to "no hostname is anyone's", which
+// silently DISARMS the guard — an empty map, no error, nothing red, and
+// every claim materializing exactly as it did before the rule existed. The
+// same three causes (split buckets, every box dark, box-name drift) and the
+// same invisibility, so the log line is all an operator gets.
+func TestDeploymentRoutesSaysSoWhenNothingJoined(t *testing.T) {
+	buf := captureLog(t)
+	s := foldTestStore(t)
+	now := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+	putEdgesFile(t, s, "annie", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"go.tito.io":{"role":"home"}}}`)
+	// No snapshots at all — what a split-bucket deployment looks like here.
+	if got := DeploymentRoutes(context.Background(), s, now); len(got) != 0 {
+		t.Fatalf("routes = %v, want empty", got)
+	}
+	line := buf.String()
+	if !strings.Contains(line, "no fresh box snapshot matched") {
+		t.Errorf("log = %q, want the total-miss tripwire", line)
+	}
+	if !strings.Contains(line, "CARLOS_STATUS_BUCKET") {
+		t.Errorf("log = %q, want it to name where to look", line)
+	}
+
+	// And silence when there is nothing to join: an empty deployment is an
+	// ordinary state, not a fault, or the line stops being read.
+	buf2 := captureLog(t)
+	DeploymentRoutes(context.Background(), foldTestStore(t), now)
+	if strings.Contains(buf2.String(), "no fresh box snapshot matched") {
+		t.Errorf("log = %q, want silence: no edges files is not a fault", buf2.String())
+	}
+}

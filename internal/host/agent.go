@@ -1318,7 +1318,15 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 			if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 				log.Printf("agent: fast converge reconcile: %v", err)
 			}
-			if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+			// Folded once per pass and handed in, never re-read inside the
+			// loop: this leg runs on every serial bump (a seconds cadence),
+			// and the fold is a LoadBoxes plus a List plus one Get per edges
+			// file. On a fleet of under a dozen boxes that is a handful of
+			// Gets per bump, which is accepted here rather than cached — a
+			// cache would need its own staleness rule, and a STALE route set
+			// is the one thing a security guard must not have.
+			deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
+			if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
 				log.Printf("agent: fast converge alias pass: %v", err)
 			}
 			if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
@@ -1776,7 +1784,8 @@ func instancesLoop(reg *registry.Registry) {
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {

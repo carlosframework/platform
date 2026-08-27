@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1280,5 +1281,86 @@ func TestLegacyAppTokensHaveSeparateWildFailBudgets(t *testing.T) {
 		`{"host":"retry2.pages.example","route":"hub.pages.example","wildcard":true}`)
 	if code != http.StatusUnprocessableEntity {
 		t.Fatalf("widgets' app token after titogo's exhausted its budget = %d: %s, want 422 (separate budget)", code, out)
+	}
+}
+
+// TestAPIDomainAttachRefusesADeploymentRouteNeutrally: defence in depth for
+// the fleet-wide route collision. An operator-minted route carries no
+// instance record, so this door has never been able to see it and
+// deliberately does not verify that a route exists — which left a hostname
+// another box already SERVES free for anyone to claim. Now that aliases
+// publish fleet-wide, such a claim captures that traffic on every remote
+// edge, so the door refuses it.
+//
+// The refusal must be byte-identical to the "someone else holds it" 409
+// asserted in TestAPIDomainAttachConflictNeutral: a distinct status or body
+// here would turn the door into an existence oracle for operator routes,
+// which is exactly the neutrality this file exists to keep. Both refusals
+// are compared against each other, not against a literal, so they cannot
+// drift apart without this failing.
+func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
+	ctx := context.Background()
+	fx, member := instanceFixture(t, "code-dom-deproute")
+
+	// go.tito.io is a real, NON-ALIAS route published by a live box called
+	// "annie". Both halves are required: DeploymentRoutes drops any edges
+	// file whose box has no fresh status snapshot.
+	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
+		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"go.tito.io":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// A hostname held by a different account: the existing refusal, and the
+	// yardstick the new one is measured against.
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "claimed-by-someone-else.com", Account: "cdef", App: "widgets",
+		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	takenCode, _, takenBody := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		attachBody("go.tito.io", "two.go.tito.io"))
+	unavailCode, _, unavailBody := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		attachBody("claimed-by-someone-else.com", "two.go.tito.io"))
+
+	if takenCode != http.StatusConflict {
+		t.Fatalf("attach of another box's route = %d %s, want 409", takenCode, takenBody)
+	}
+	if takenCode != unavailCode || strings.TrimSpace(takenBody) != strings.TrimSpace(unavailBody) {
+		t.Fatalf("refusal %d %q differs from the existing unavailable %d %q — that is an existence oracle",
+			takenCode, takenBody, unavailCode, unavailBody)
+	}
+	// And nothing was written for the refused host.
+	claimAbsent(t, fx, "go.tito.io")
+}
+
+// A hostname this very app ALREADY holds the claim on stays attachable. This
+// is not a softening of the rule above, it is what makes it survive a
+// first-route attach: such an attach materializes the host as a REAL route
+// on the claimant's own box, so from the second call onward the fold reports
+// the caller's own route back at them. titogo's router re-attaches every
+// hostname on each reload pass, so without this the steady state would be a
+// permanent 409 on hostnames this deployment itself granted.
+func TestAPIDomainAttachStillConvergesTheCallersOwnDeploymentRoute(t *testing.T) {
+	ctx := context.Background()
+	fx, member := instanceFixture(t, "code-dom-ownroute")
+	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
+		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"mine.example.com":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "mine.example.com", Account: "bab", App: "titogo",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := attachDomain(t, fx, member, "mine.example.com", "go.tito.io"); got.Created {
+		t.Fatalf("re-attach of the caller's own hostname = %+v, want 200 created=false", got)
 	}
 }

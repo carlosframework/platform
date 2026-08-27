@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -251,6 +252,21 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// Defence in depth for the fleet-wide route collision (see
+	// deploymentRouteTaken): the authoritative refusal is the box-side
+	// reconcile pass, which is the only place that can retro-clean a claim
+	// written before this rule existed. This one just stops the claim being
+	// written in the first place, so the tenant hears "no" at the door
+	// instead of watching a hostname sit permanently un-materialized.
+	//
+	// Byte-identical to the "held by someone else" 409 below, on purpose: a
+	// distinct status or message here would make the door an existence
+	// oracle for operator-minted routes, which is precisely the neutrality
+	// this file's header commits to.
+	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
+		jsonError(w, http.StatusConflict, hostUnavailableMsg)
+		return
+	}
 	if in.Kind == "static" {
 		// The shared core decides alias-vs-first-route itself (readyRouteHost
 		// is ITS question — no pre-read here): a ready route makes this an
@@ -293,7 +309,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
 		// distinguishing "held by another app of yours" from "held by a
 		// stranger" — would make this door a hostname-ownership oracle.
-		jsonError(w, http.StatusConflict, "hostname unavailable")
+		jsonError(w, http.StatusConflict, hostUnavailableMsg)
 		return
 	} else if err != nil {
 		log.Printf("console: api domains attach %s/%s %s: %v", acct.Sqid, app, host, err)
@@ -659,4 +675,56 @@ func aliasReadings(ctx context.Context, s release.Store, now time.Time) map[stri
 		}
 	}
 	return readings
+}
+
+// hostUnavailableMsg is the ONE refusal string behind every "you cannot have
+// this hostname" answer this package gives: the claim already belongs to
+// someone else, or a live box in this deployment already serves it as a real
+// route. Both reasons answer 409 with these exact bytes and nothing else.
+//
+// It is a constant rather than three literals because the neutrality is the
+// security property. The moment two of these refusals differ — a different
+// status, a different message, even different whitespace — a caller can
+// binary-search the deployment's hostnames: attach, read the shape of the
+// no, learn whether an operator-minted route exists for a name it does not
+// own. domains.ErrHostUnavailable carries the same string for the same
+// reason (claims.go).
+const hostUnavailableMsg = "hostname unavailable"
+
+// deploymentRouteTaken reports whether host is a REAL route — a non-alias
+// home entry — published by some live box in this deployment, and therefore
+// not this caller's to claim.
+//
+// Why the door needs this at all. An account can name any hostname it likes;
+// the claim's bucket key is the cross-account gate, so a name nobody has
+// CLAIMED is free even when a box is already serving it as an operator- or
+// reconciler-minted route. Those rows carry no provision record, so the door
+// has never been able to see them: it deliberately does not verify that a
+// route exists. Until aliases were published fleet-wide that was inert —
+// a claim on another box's route materialized only on the claimant's own
+// box, which did not serve the name. It is not inert now.
+//
+// A host this app ALREADY holds the claim on is its own and is allowed
+// through. That is not a softening of the rule, it is what makes the rule
+// survive contact with the first-route attach: such an attach materializes
+// the host as a real route on the claimant's own box, so from the second
+// call onward the fold reports the caller's own route back at them. Without
+// this, every re-attach would 409 — and titogo's router re-attaches every
+// hostname on each reload pass, so the steady state would be a permanent
+// refusal on hostnames this deployment itself granted.
+//
+// Best-effort, like the fold under it: an unreadable bucket answers "no
+// conflict", and the box-side reconcile pass stays the authoritative gate.
+// An unreadable CLAIM is likewise treated as "not ours" — the conservative
+// direction here is to refuse, and the caller who genuinely owns it loses
+// nothing but a retry.
+func (s *Server) deploymentRouteTaken(ctx context.Context, host, sqid, app string) bool {
+	if !edgesfile.DeploymentRoutes(ctx, s.cfg.Releases, time.Now())[host] {
+		return false
+	}
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	if err == nil && c != nil && c.Account == sqid && c.App == app {
+		return false
+	}
+	return true
 }
