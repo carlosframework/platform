@@ -30,7 +30,7 @@ import (
 
 const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
 
-  create -role <publish|instance|operate|admin> [-app <app>] [-account <sqid|name>] <name>
+  create --role <publish|instance|operate|admin> [--app <app>] [--account <sqid|name>] <name>
                   mint a credential a SERVER holds, bound to this account —
                   not to you. Unlike your own CLI token, its reach is fixed
                   at mint: adding you to another account later does not widen
@@ -38,39 +38,39 @@ const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
                   yours.
                   THE SECRET IS PRINTED EXACTLY ONCE, HERE. Only its hash is
                   stored, so losing this output means rotate, not a re-run.
-                  -role admin INCLUDES ` + "`store grant`" + `, which mints a
+                  --role admin INCLUDES ` + "`store grant`" + `, which mints a
                   path-scoped IAM user. It is a real handover, not a
                   convenience bundle. Prefer the narrowest role that works.
-                  -app binds it to ONE app, which also means it cannot create
-                  apps. Omit -app for an account-scoped credential.
+                  --app binds it to ONE app, which also means it cannot create
+                  apps. Omit --app for an account-scoped credential.
 
-  ls [-account <sqid|name>]
+  ls [--account <sqid|name>]
                   list every LIVE credential the account owns — name, role,
                   scope, when it was minted and last rotated and used, and
                   who minted it. A revoked credential does not appear; there
                   is no history view here.
 
-  rotate [-account <sqid|name>] <name>
+  rotate [--account <sqid|name>] <name>
                   mint a FRESH secret for a credential that already exists,
                   printed exactly once. This refuses the credential's NEXT
                   call with the old secret. ROTATION IS NOT REVOCATION: it
                   does not stop work already in flight, and a credential that
                   may be COMPROMISED needs revoke.
 
-  revoke [-account <sqid|name>] <name-or-id>
+  revoke [--account <sqid|name>] <name-or-id>
                   the hard stop rotate is not: the credential's next call
                   fails, whatever secret it holds. Idempotent — revoking a
                   name twice, or one that never existed, answers the same.
                   Takes a credential's name, or the listing id ` + "`ls`" + ` shows
                   (the only handle a nameless legacy credential has).
 
-  -account <sqid|name>  account the credential belongs to (default: your only
+  --account <sqid|name>  account the credential belongs to (default: your only
                         account, or the configured/chosen one) —
                         resolved by the console against your own
                         memberships.
-  -account-id <sqid>    account sqid, matched as a sqid ONLY — supersedes
-                        -account
-  -console <origin>     which logged-in console to use (only needed with
+  --account-id <sqid>    account sqid, matched as a sqid ONLY — supersedes
+                        --account
+  --console <origin>     which logged-in console to use (only needed with
                         several)
 
 Every verb here is signed-in only (carlos auth login), owner-only, and
@@ -114,7 +114,7 @@ func servicesSignedInSession(consoleFlag string) *apiSession {
 		log.Fatal("services works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Service credentials are\n" +
 			"console-tracked state with no bucket-direct fallback: unset the store env and run\n" +
-			"carlos auth login -console <url> instead.")
+			"carlos auth login --console <url> instead.")
 	}
 	return sess
 }
@@ -155,13 +155,14 @@ func validServiceHandle(handle string) error {
 func runServicesCreate(args []string) {
 	fs := flag.NewFlagSet("services create", flag.ExitOnError)
 	role := fs.String("role", "", "role: publish, instance, operate or admin (required)")
-	app := fs.String("app", "", "bind the credential to one app (default: account-wide)")
+	app := appFlag(fs, "bind the credential to one app (default: account-wide)")
 	acctRaw := fs.String("account", "", "account (sqid or name) to mint the credential in (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	const usageMsg = "usage: carlos services create -role <publish|instance|operate|admin> [-app <app>] " +
-		"[-account <sqid|name>] [-account-id <sqid>] [-console <origin>] <name>"
+	const usageMsg = "usage: carlos services create --role <publish|instance|operate|admin> [--app <app>] " +
+		"[--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <name>"
 	if fs.NArg() != 1 || strings.TrimSpace(*role) == "" {
 		log.Fatal(usageMsg)
 	}
@@ -201,7 +202,7 @@ func roleNames() []string {
 // deliverLine composes the ONE command this file ever tells an operator to
 // run to get a minted secret into a running app — shared by create and
 // rotate so the two cannot drift apart on it again. C43 (review): the
-// original text here was `carlos env set -app <app> -secret
+// original text here was `carlos env set --app <app> -secret
 // CARLOS_SERVICE_TOKEN=<secret>` — env set has no -secret flag at all, so
 // an operator who copied it verbatim got "flag provided but not defined"
 // while holding a secret that had just been printed and could never be
@@ -212,7 +213,7 @@ func roleNames() []string {
 // credential.
 //
 // appHint is the real app name when the caller already has it (create,
-// straight from -app) and "" when it does not (rotate: handleAPIServiceRotate's
+// straight from --app) and "" when it does not (rotate: handleAPIServiceRotate's
 // response carries name/account/token only, no app) — in which case a
 // generic "<app>" placeholder is printed instead, exactly like the secret
 // itself. Never the token: only ever the literal "<secret>" placeholder,
@@ -223,7 +224,7 @@ func deliverLine(appHint string) string {
 	if appHint != "" {
 		app = appHint
 	}
-	return "carlos secrets set -app " + app + " CARLOS_SERVICE_TOKEN=<secret>"
+	return "carlos secrets set --app " + app + " CARLOS_SERVICE_TOKEN=<secret>"
 }
 
 // printServiceCreated is the ONE place a service credential's secret
@@ -265,14 +266,15 @@ func printServiceCreated(acctSeg, name, role, app, token string, doors []string)
 	}
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "deliver it:  "+deliverLine(app))
-	fmt.Fprintf(stdout, "revoke it:   carlos services revoke -account %s %s\n", acctSeg, name)
+	fmt.Fprintf(stdout, "revoke it:   carlos services revoke --account %s %s\n", acctSeg, name)
 }
 
 func runServicesList(args []string) {
 	fs := flag.NewFlagSet("services ls", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) to list credentials for (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
 	sess := servicesSignedInSession(*consoleFlag)
@@ -318,12 +320,13 @@ func runServicesList(args []string) {
 func runServicesRotate(args []string) {
 	fs := flag.NewFlagSet("services rotate", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the credential belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to rotate through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		log.Fatal("usage: carlos services rotate [-account <sqid|name>] [-account-id <sqid>] " +
-			"[-console <origin>] <name>")
+		log.Fatal("usage: carlos services rotate [--account <sqid|name>] [--account-id <sqid>] " +
+			"[--console <origin>] <name>")
 	}
 	name := strings.TrimSpace(fs.Arg(0))
 	if err := validServiceName(name); err != nil {
@@ -358,7 +361,7 @@ func printServiceRotated(acctSeg, name, token string) {
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "ROTATION IS NOT REVOCATION: this refuses the credential's NEXT call with the OLD")
 	fmt.Fprintln(stdout, "secret, but does not stop work already in flight — a credential that may be")
-	fmt.Fprintf(stdout, "COMPROMISED needs `carlos services revoke -account %s %s`, not another rotate.\n", acctSeg, name)
+	fmt.Fprintf(stdout, "COMPROMISED needs `carlos services revoke --account %s %s`, not another rotate.\n", acctSeg, name)
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "deliver it:  "+deliverLine(""))
 }
@@ -366,12 +369,13 @@ func printServiceRotated(acctSeg, name, token string) {
 func runServicesRevoke(args []string) {
 	fs := flag.NewFlagSet("services revoke", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the credential belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to revoke through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		log.Fatal("usage: carlos services revoke [-account <sqid|name>] [-account-id <sqid>] " +
-			"[-console <origin>] <name-or-id>")
+		log.Fatal("usage: carlos services revoke [--account <sqid|name>] [--account-id <sqid>] " +
+			"[--console <origin>] <name-or-id>")
 	}
 	handle := strings.TrimSpace(fs.Arg(0))
 	if err := validServiceHandle(handle); err != nil {

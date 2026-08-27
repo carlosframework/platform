@@ -599,8 +599,8 @@ func TestDaemonPlusHibernateIsRefused(t *testing.T) {
 	svcPath, sockPath := DropInPaths(o.EtcDir, p.Host)
 	mustNotExist(t, svcPath)
 	mustNotExist(t, sockPath)
-	if !hasLog(*logs, "carlos route -host keymail.dev -hibernate=false") {
-		t.Fatalf("logs = %v, want the -hibernate=false fix", *logs)
+	if !hasLog(*logs, "carlos route --host keymail.dev --hibernate=false") {
+		t.Fatalf("logs = %v, want the --hibernate=false fix", *logs)
 	}
 }
 

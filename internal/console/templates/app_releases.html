@@ -91,12 +91,19 @@
 </details>
 {{else}}
 <p>Nothing shipped yet. Ship your first release from your repo:</p>
-<pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
-carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
+<pre><code>carlos ship --app {{.Detail.App}} --version $(git rev-parse --short HEAD) --target linux-arm64 &lt;binary&gt;
+carlos ship --app {{.Detail.App}} --kind static --version v1 &lt;site-dir&gt;</code></pre>
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
 {{end}}
 
-{{if not .Detail.OneChannelPipeline}}
+{{if .Detail.OneChannelPipeline}}
+<details class="reveal">
+<summary>Test versions and rolling back</summary>
+{{template "solorollback" .}}
+{{template "canaries" .}}
+{{template "apptags" .}}
+</details>
+{{else}}
 <details class="reveal">
 <summary>Release pipeline — channels, test versions, and the promotion ladder</summary>
 {{template "ladder" .}}
@@ -131,7 +138,24 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 <p class="small">Go-live times are estimates — each copy keeps its own clock. Rollbacks skip the delay.</p>
 {{else}}<p class="small">No channels yet — ship a release, then promote it below to create the first one.</p>{{end}}
 
-<h2>Canaries</h2>
+{{template "canaries" .}}
+{{template "apptags" .}}
+</details>
+{{end}}
+{{if .Detail.OneChannelPipeline}}
+<p class="small">This app has one channel — <code>carlos deploy</code> ships straight to it, with no
+promotion step in between. <a href="{{.Nav}}/apps/{{.Detail.App}}/pipeline">Set up a pipeline</a> to
+add more.</p>
+{{end}}
+{{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
+{{template "bottom" .}}{{end}}
+
+{{/* The canary section and the tag list are NOT channel vocabulary, so both
+     app shapes get them: canary/* lives outside the pipeline entirely and is
+     always allowed (release pipelines v2 §2), and a tag names a release, not
+     a rung. Shared through one definition so the two shapes cannot drift into
+     different canary controls. */}}
+{{define "canaries"}}<h2>Canaries</h2>
 {{if .Detail.Canaries}}
 <div class="tablewrap">
 <table>
@@ -177,9 +201,9 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 {{else}}<pre><code>{{.AttachCmd}}</code></pre>
 <p class="small">The address comes live within a couple of minutes.</p>
 {{end}}
-{{end}}
+{{end}}{{end}}
 
-{{if .Tags}}
+{{define "apptags"}}{{if .Tags}}
 <h2>Tags</h2>
 {{range .Tags}}
 <details>
@@ -187,13 +211,24 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
   <pre class="changelog">{{.Changelog}}</pre>
 </details>
 {{end}}
+{{end}}{{end}}
+
+{{/* The one-channel app's rollback control. A rollback is not channel
+     vocabulary — it is the pointer write that puts the previous build back,
+     and a one-channel app is exactly the app with no promotion step to fall
+     back on when a bad build lands. It names no channel on screen (the name
+     rides in the hidden field the door needs), draws no table and offers no
+     promote; the ladder stays hidden. RollbackChannels is empty until the
+     channel actually has somewhere to go back to. */}}
+{{define "solorollback"}}{{if .CanPromote}}{{with .Detail.RollbackChannels}}
+<h2>Rolling back</h2>
+<p class="small">Puts the previous build back in front of everyone straight away — rollbacks skip the safety delay. You'll be asked to confirm, and told which build it lands on.</p>
+{{range .}}
+<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="channel" value="{{.Name}}">
+  <input type="hidden" name="back" value="releases">
+  <button type="submit" class="btn-sm btn-danger">Roll back</button>
+</form>
 {{end}}
-</details>
-{{end}}
-{{if .Detail.OneChannelPipeline}}
-<p class="small">This app has one channel — <code>carlos deploy</code> ships straight to it, with no
-promotion step in between. <a href="{{.Nav}}/apps/{{.Detail.App}}/pipeline">Set up a pipeline</a> to
-add more.</p>
-{{end}}
-{{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
-{{template "bottom" .}}{{end}}
+{{end}}{{end}}{{end}}

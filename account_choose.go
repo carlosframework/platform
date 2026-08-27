@@ -1,4 +1,4 @@
-// The interactive account chooser: what an omitted -account means when the
+// The interactive account chooser: what an omitted --account means when the
 // caller belongs to several accounts and a human is at the terminal. The
 // non-interactive shape of the same question is severalAccountsErr — a
 // script cannot answer a prompt, and refusing loudly beats hanging; the
@@ -27,14 +27,14 @@ type apiAccountEntry struct {
 	Apps []string `json:"apps"`
 }
 
-// severalAccountsErr refuses an ambiguous omitted -account, naming every
+// severalAccountsErr refuses an ambiguous omitted --account, naming every
 // membership so the refusal itself answers "what could I have said".
 func severalAccountsErr(accts []apiAccountEntry) error {
 	names := make([]string, 0, len(accts))
 	for _, a := range accts {
 		names = append(names, fmt.Sprintf("%s (%s)", a.Name, a.Sqid))
 	}
-	return fmt.Errorf("you belong to several accounts — say which with -account: %s",
+	return fmt.Errorf("you belong to several accounts — say which with --account: %s",
 		strings.Join(names, ", "))
 }
 
@@ -108,15 +108,15 @@ func chooseOne(in io.Reader, out io.Writer, intro, noun string, items []string, 
 	return "", refuse
 }
 
-// severalAppsErr refuses an ambiguous omitted -app, naming every app so
+// severalAppsErr refuses an ambiguous omitted --app, naming every app so
 // the refusal itself answers "what could I have said" — severalAccountsErr
 // for the sibling flag.
 func severalAppsErr(account string, apps []string) error {
-	return fmt.Errorf("account %s has several apps — say which with -app: %s",
+	return fmt.Errorf("account %s has several apps — say which with --app: %s",
 		account, strings.Join(apps, ", "))
 }
 
-// chooseAccount asks which account an omitted -account means, then — when
+// chooseAccount asks which account an omitted --account means, then — when
 // saveDest names a file — whether to remember the answer there (the caller
 // writes the config; this function only asks). An empty saveDest skips the
 // save prompt entirely: from $HOME the "project" file would be the global

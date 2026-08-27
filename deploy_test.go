@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,7 +30,7 @@ func TestResolveDeployChannel(t *testing.T) {
 	}
 	recs[1].Channel = "edge"
 	if _, _, err := resolveDeployChannel(recs, "", ""); err == nil {
-		t.Fatal("two channels with no -channel/-host must error")
+		t.Fatal("two channels with no --channel/--host must error")
 	}
 	ch, hosts, err = resolveDeployChannel(recs, "b.test", "")
 	if err != nil || ch != "edge" || len(hosts) != 1 || hosts[0] != "b.test" {
@@ -75,7 +76,7 @@ func TestFilterChannelHosts(t *testing.T) {
 		t.Fatalf("b.test follows beta, not edge — must not appear: %v", hosts)
 	}
 	if _, err := filterChannelHosts(recs, "edge", "typo.test"); err == nil {
-		t.Fatal("a -host naming no instance at all must error")
+		t.Fatal("a --host naming no instance at all must error")
 	} else if !strings.Contains(err.Error(), "typo.test") {
 		t.Fatalf("error must name the offending host: %v", err)
 	}
@@ -90,20 +91,20 @@ func TestFilterChannelHosts(t *testing.T) {
 func TestStaticDeployHosts(t *testing.T) {
 	hosts, err := staticDeployHosts("carlosframework.com", nil)
 	if err != nil || len(hosts) != 1 || hosts[0] != "carlosframework.com" {
-		t.Fatalf("with -host: %v %v", hosts, err)
+		t.Fatalf("with --host: %v %v", hosts, err)
 	}
 	recs := []apiInstanceRecord{{Host: "a.example.test", Kind: "static"}, {Host: "b.example.test", Kind: "static"}}
 	hosts, err = staticDeployHosts("", recs)
 	if err != nil || len(hosts) != 2 || hosts[0] != "a.example.test" || hosts[1] != "b.example.test" {
-		t.Fatalf("no -host, records present: %v %v, want both record hosts watched", hosts, err)
+		t.Fatalf("no --host, records present: %v %v, want both record hosts watched", hosts, err)
 	}
 	_, err = staticDeployHosts("", nil)
 	if err == nil {
-		t.Fatal("an app with no records and no -host must be refused")
+		t.Fatal("an app with no records and no --host must be refused")
 	}
 	for _, want := range []string{
 		"no instance records",
-		"-host carlosframework.com",
+		"--host carlosframework.com",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal must mention %q:\n%s", want, err)
@@ -120,7 +121,7 @@ func TestStaticDeployChannel(t *testing.T) {
 	}
 	_, err = staticDeployChannel(nil)
 	if err == nil || !strings.Contains(err.Error(), "-channel") {
-		t.Fatalf("no channels must be refused, asking for -channel: %v", err)
+		t.Fatalf("no channels must be refused, asking for --channel: %v", err)
 	}
 	// A single channel the console could not verify is NOT a resolution: the
 	// channels endpoint reports it as a row with an error, and promoting onto
@@ -193,11 +194,11 @@ func TestDeployTargetsStaticVsBinary(t *testing.T) {
 	// Static, no instances, explicit -channel: the channels API is not needed.
 	ch, _, static, err = deployTargets(nil, "static", "canary/other", "site.test", noChannels)
 	if err != nil || ch != "canary/other" || !static {
-		t.Fatalf("static/-channel: %q %v %v", ch, static, err)
+		t.Fatalf("static/--channel: %q %v %v", ch, static, err)
 	}
 	// Static, no instances, no -host: refused.
 	if _, _, _, err = deployTargets(nil, "static", "canary/site", "", noChannels); err == nil {
-		t.Fatal("static with no instances and no -host must be refused")
+		t.Fatal("static with no instances and no --host must be refused")
 	}
 
 	// BINARY, no instances, explicit -channel: unchanged from before #112 —
@@ -205,10 +206,10 @@ func TestDeployTargetsStaticVsBinary(t *testing.T) {
 	// hosts so runDeploy prints "promoted, nothing to watch" and exits 0.
 	ch, hosts, static, err = deployTargets(nil, "binary", "canary/dev", "", noChannels)
 	if err != nil {
-		t.Fatalf("binary/no-instances/-channel must not error: %v", err)
+		t.Fatalf("binary/no-instances/--channel must not error: %v", err)
 	}
 	if ch != "canary/dev" || len(hosts) != 0 || static {
-		t.Fatalf("binary/no-instances/-channel: %q %v static=%v", ch, hosts, static)
+		t.Fatalf("binary/no-instances/--channel: %q %v static=%v", ch, hosts, static)
 	}
 	// BINARY, no instances, no -channel, NO pipeline: still the old "create
 	// one" refusal, never the static one — the channels API IS now
@@ -509,7 +510,7 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 			asked = append(asked, host)
 			return "wake failed: nothing is promoted for this instance's channel"
 		},
-		logsHint: "carlos logs -app lpay -account bde -stream platform",
+		logsHint: "carlos logs --app ledgerpay --account bde --stream platform",
 	}
 	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
 		50*time.Millisecond, 10*time.Millisecond, diag)
@@ -518,7 +519,7 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 	}
 	for _, want := range []string{
 		"wake failed: nothing is promoted",
-		"full timeline: carlos logs -app lpay -account bde -stream platform",
+		"full timeline: carlos logs --app ledgerpay --account bde --stream platform",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("timeout report missing %q:\n%v", want, err)
@@ -1032,7 +1033,7 @@ func TestDeployExitsHonestlyWhenDNSIsNotPointingYet(t *testing.T) {
 		t.Fatalf("DNS-not-pointing deploy exited 0:\n%s", out)
 	}
 	want := "DNS for " + host + " is not pointing at this deployment yet. Create: " + guide +
-		". Watch with 'carlos domains list -app " + app + " -account ops'; re-run this deploy any time — the shipped release is already promoted."
+		". Watch with 'carlos domains list --app " + app + " --account ops'; re-run this deploy any time — the shipped release is already promoted."
 	if !strings.Contains(string(out), want) {
 		t.Fatalf("exit text = %q, want it to contain %q", out, want)
 	}
@@ -1076,7 +1077,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	for _, want := range []string{
 		"DNS for x.test is pointing here, but the certificate is not issued yet",
 		"re-run this deploy shortly",
-		"carlos domains list -app sitely -account ops",
+		"carlos domains list --app sitely --account ops",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("pointing-arm message = %q, missing %q", msg, want)
@@ -1095,7 +1096,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	for _, want := range []string{
 		"DNS for x.test is not pointing at this deployment yet. Create: create a CNAME",
 		"re-run this deploy any time",
-		"carlos domains list -app sitely -account ops",
+		"carlos domains list --app sitely --account ops",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("not-pointing-arm message = %q, missing %q", msg, want)
@@ -1329,10 +1330,10 @@ func TestDeployTargetsStaticKindAware(t *testing.T) {
 	channelsCalled = false
 	ch, hosts, static, err = deployTargets([]apiInstanceRecord{staticRec}, "static", "", "", channels)
 	if err != nil || !static || len(hosts) != 1 || hosts[0] != "site.example.test" || ch != "canary/site" {
-		t.Fatalf("no -host = ch %q hosts %v static %v err %v, want the record's host watched on the record's channel", ch, hosts, static, err)
+		t.Fatalf("no --host = ch %q hosts %v static %v err %v, want the record's host watched on the record's channel", ch, hosts, static, err)
 	}
 	if channelsCalled {
-		t.Fatal("no -host redeploy consulted the channels listing — the records already agree on a channel")
+		t.Fatal("no --host redeploy consulted the channels listing — the records already agree on a channel")
 	}
 
 	// Records DISAGREEING on a channel resolve nothing: fall through to the
@@ -1549,4 +1550,162 @@ func TestDeployPromoteProposedExitsCleanly(t *testing.T) {
 		t.Fatalf("stdout = %q, must never reach the watch loop (nothing converges until the proposal is confirmed)", out)
 	}
 	checkNoRegistry()
+}
+
+// TestDeployTargetsStaticNoHostIsTyped pins the refusal runDeploy answers by
+// MINTING the app's platform host (static-platform-host design §3.2). It is
+// typed for errAmbiguousChannel's reason: a refusal matched by text would
+// eventually mint in answer to a different sentence that merely mentioned a
+// hostname.
+func TestDeployTargetsStaticNoHostIsTyped(t *testing.T) {
+	_, _, static, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{PipelineEntry: "edge"}, nil
+	})
+	if !static {
+		t.Fatal("static = false, want true")
+	}
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+}
+
+// The mint needs a channel, and the only place it can come from is the
+// resolution deployTargets already does — so errNoStaticHost travels WITH a
+// usable channel.
+func TestDeployTargetsStaticNoHostCarriesResolvedChannel(t *testing.T) {
+	channel, hosts, _, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{PipelineEntry: "edge"}, nil
+	})
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+	if channel != "edge" {
+		t.Fatalf("channel = %q, want %q — the mint needs it", channel, "edge")
+	}
+	if len(hosts) != 0 {
+		t.Fatalf("hosts = %v, want none", hosts)
+	}
+}
+
+// Both unresolved: the host refusal names something the member can supply,
+// so it is the one that surfaces.
+func TestDeployTargetsStaticNoHostNoChannelPrefersHostRefusal(t *testing.T) {
+	channel, _, _, err := deployTargets(nil, "static", "", "", func() (apiChannelsResult, error) {
+		return apiChannelsResult{}, nil
+	})
+	if !errors.Is(err, errNoStaticHost) {
+		t.Fatalf("err = %v, want errNoStaticHost", err)
+	}
+	// And the channel is EMPTY here, which is the whole reason runDeploy
+	// guards its mint on one: a record written with no channel is defaulted
+	// to stable by the door, and nothing can change it afterwards.
+	if channel != "" {
+		t.Fatalf("channel = %q, want empty — runDeploy must have nothing to mint onto", channel)
+	}
+}
+
+// Unchanged: a -host whose static record names a channel resolves from the
+// record and never lists channels.
+func TestDeployTargetsStaticHostRecordChannelSkipsListing(t *testing.T) {
+	recs := []apiInstanceRecord{{Host: "site.example.com", Kind: "static", Channel: "beta"}}
+	channel, hosts, static, err := deployTargets(recs, "static", "", "site.example.com", func() (apiChannelsResult, error) {
+		t.Error("channels() called; the record already names the channel")
+		return apiChannelsResult{}, nil
+	})
+	if err != nil || !static || channel != "beta" || len(hosts) != 1 || hosts[0] != "site.example.com" {
+		t.Fatalf("got %q %v %v %v", channel, hosts, static, err)
+	}
+}
+
+// TestMintPlatformHostSendsKindAndChannel pins the two fields the mint
+// cannot get wrong: the record's kind, and an EXPLICIT channel (an omitted
+// one is defaulted to stable by the door, and no door can change a record's
+// channel afterwards).
+func TestMintPlatformHostSendsKindAndChannel(t *testing.T) {
+	var create map[string]any
+	var enabled bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/instances-manifest"):
+			enabled = true
+			io.WriteString(w, `{"app":"mysite","domain":"bab.oncarlos.test"}`)
+		case strings.HasSuffix(r.URL.Path, "/instances"):
+			if err := json.NewDecoder(r.Body).Decode(&create); err != nil {
+				t.Errorf("decode create: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"host":"mysite.bab.oncarlos.test","kind":"static","channel":"edge"}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	out := captureStdout(t)
+	host, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	if err != nil {
+		t.Fatalf("mintPlatformHost: %v", err)
+	}
+	if !enabled {
+		t.Fatal("the manifest was never written; the create door refuses without one")
+	}
+	if host != "mysite.bab.oncarlos.test" {
+		t.Fatalf("host = %q, want the app's label under the manifest's domain", host)
+	}
+	if create["kind"] != "static" {
+		t.Fatalf("create kind = %#v, want static", create["kind"])
+	}
+	if create["channel"] != "edge" {
+		t.Fatalf("create channel = %#v, want an EXPLICIT edge", create["channel"])
+	}
+	if got := out.String(); !strings.Contains(got, "minted") || !strings.Contains(got, host) {
+		t.Fatalf("stdout = %q, want it to name what was minted", got)
+	}
+}
+
+// A deployment with no platform namespace (503) and one whose instance
+// domain an operator pinned elsewhere (409) both mean the same thing: this
+// deployment will not mint a platform host for this app. Classified by
+// STATUS, never by reading the message.
+func TestMintPlatformHostUnavailableIsClassifiedByStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"no apps domain", http.StatusServiceUnavailable,
+			`{"error":"this console has no platform apps domain configured"}`},
+		{"operator-pinned domain", http.StatusConflict,
+			`{"error":"instances for mysite are managed under go.tito.io"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
+			_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+			if err == nil {
+				t.Fatal("want a refusal")
+			}
+			if !enableUnavailable(err) {
+				t.Fatalf("err = %v, want it classified unavailable", err)
+			}
+		})
+	}
+}
+
+// Every other failure is a real one and must NOT be classified as "this
+// deployment has no platform host" — a 403 means the credential lost
+// authority, which is worth stopping the deploy for.
+func TestMintPlatformHostForbiddenIsNotUnavailable(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"error":"not a member"}`)
+	}))
+	defer ts.Close()
+	_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	if err == nil || enableUnavailable(err) {
+		t.Fatalf("err = %v, want an unclassified failure", err)
+	}
 }

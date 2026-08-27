@@ -17,6 +17,20 @@ type EdgeRow struct {
 	App      string `json:"app"`
 	Requests int64  `json:"requests"`
 	BytesOut int64  `json:"bytes_out"`
+	// HopRequests/HopBytesOut are the SUBSET of Requests/BytesOut that
+	// arrived over a verified backhaul hop (multi-region spec Part 3) — an
+	// annotation inside the totals, never an addition to them: a consumer
+	// that sums BytesOut already includes every hop byte, and must never add
+	// HopBytesOut on top. They exist so the platform can see which traffic
+	// crossed a region (its own egress is doubled by a hop) and so backhaul
+	// can be priced later without a shape change; nothing bills them today.
+	//
+	// Additive and omitempty: a day object written before these existed
+	// parses with both zero, one written after them is ignored field-for-
+	// field by an older binary, and a single-region deployment's objects
+	// stay byte-identical to what it wrote yesterday.
+	HopRequests int64 `json:"hop_requests,omitempty"`
+	HopBytesOut int64 `json:"hop_bytes_out,omitempty"`
 }
 
 // EdgeDay is usage/edge/<box>/days/<date>.json — a box's edge traffic for
@@ -59,6 +73,8 @@ func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
 		row.Account, row.App = delta.Account, delta.App
 		row.Requests += delta.Requests
 		row.BytesOut += delta.BytesOut
+		row.HopRequests += delta.HopRequests
+		row.HopBytesOut += delta.HopBytesOut
 		rows[host] = row
 	}
 }

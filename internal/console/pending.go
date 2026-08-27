@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -26,6 +27,21 @@ import (
 // PendingChangeTTL bounds how long a proposed change waits for quorum before
 // it can no longer be confirmed or executed.
 const PendingChangeTTL = 7 * 24 * time.Hour
+
+// ConfirmChange's three refusals, as values. The console maps them onto the
+// wire (refuseConfirm: 404 / 410 / 409), and it does so with errors.Is — the
+// substring matching this replaced meant a reworded message silently became a
+// 500 telling a member to "try again" about a change that can never succeed.
+// A refusal that has to be recognised by another package's grep is not a
+// contract; these are.
+//
+// Each is wrapped with the change's id at the raise site, so the log and the
+// operator keep the detail while callers keep the value.
+var (
+	ErrNoPendingChange       = errors.New("console: no such pending change")
+	ErrPendingChangeExpired  = errors.New("console: pending change has expired")
+	ErrPendingChangeExecuted = errors.New("console: pending change has already been executed")
+)
 
 // PendingChange is one proposed, quorum-gated action.
 type PendingChange struct {
@@ -152,13 +168,13 @@ func (s *Store) ConfirmChange(id, address string, now time.Time) (*PendingChange
 		return nil, false, err
 	}
 	if pc == nil {
-		return nil, false, fmt.Errorf("console: no such pending change %q", id)
+		return nil, false, fmt.Errorf("%w: %q", ErrNoPendingChange, id)
 	}
 	if now.Unix() >= pc.ExpiresAt.Unix() {
-		return nil, false, fmt.Errorf("console: pending change %q has expired", id)
+		return nil, false, fmt.Errorf("%w: %q", ErrPendingChangeExpired, id)
 	}
 	if !executedAtZero(tx, id) {
-		return nil, false, fmt.Errorf("console: pending change %q has already been executed", id)
+		return nil, false, fmt.Errorf("%w: %q", ErrPendingChangeExecuted, id)
 	}
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO pending_confirms (change_id, address, confirmed_at) VALUES (?, ?, ?)`,
 		id, address, now.Unix()); err != nil {
@@ -252,6 +268,39 @@ func (s *Store) PendingChange(id string, now time.Time) (*PendingChange, error) 
 		return nil, err
 	}
 	return pc, nil
+}
+
+// MemberConfirms is a change's confirming addresses filtered to those that
+// are STILL members of the account — the tally EXECUTION must count (spec §4:
+// "quorum is N distinct MEMBERS"). A confirmation is an act of standing
+// authority, and an address that has left the account has none: without this
+// filter, removing somebody from an account would leave their approvals
+// working on their way out, and an account could be brought to quorum by
+// people who are no longer in it.
+//
+// The rows are KEPT, not deleted. Who confirmed what is a true fact about the
+// past and the trail says so; what changes is only whether it still counts.
+// Confirms (the display tally on the card and the CLI list) deliberately
+// keeps showing every row — the gap between the two numbers is the honest
+// picture, and a card that quietly dropped a name would make a stuck change
+// unexplainable.
+func (s *Store) MemberConfirms(accountID int64, id string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT c.address FROM pending_confirms c
+JOIN memberships m ON m.address = c.address AND m.account_id = ?
+WHERE c.change_id = ? ORDER BY c.confirmed_at, c.address`, accountID, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // MarkExecuted stamps a change as carried out, so it stops appearing as

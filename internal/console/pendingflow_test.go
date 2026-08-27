@@ -941,3 +941,289 @@ func TestHotfixBypassesOrderNotRules(t *testing.T) {
 		t.Fatalf("production serves %q, want abc1234", got.Version)
 	}
 }
+
+// TestExecutionMeetsTheCURRENTQuorum: a proposal carries the quorum that was
+// in force when it was made, and a week can pass before it is confirmed. If
+// the channel's rule was TIGHTENED in between — 2 approvals to 3 — executing
+// at the stored 2 would let a stale proposal be the way past the new rule.
+// Execution therefore re-reads the pipeline and requires max(stored, current).
+// The refusal is an error, not a consumption: the change stays listed and
+// stays retryable, so the third member can still meet it.
+func TestExecutionMeetsTheCURRENTQuorum(t *testing.T) {
+	fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 2}})
+
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("owner proposal = %d -> %q:\n%s", status, loc, body)
+	}
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Quorum != 2 {
+		t.Fatalf("pending = %+v, want one promote needing 2", pending)
+	}
+	pc := pending[0]
+
+	// The rule is raised while the proposal waits.
+	setPipeline(t, fx, "widget",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 3}})
+
+	kim := newBrowser(t)
+	fx.setUser("kim@keymail.dev")
+	signUp(t, fx, kim, "code-kim-tightened")
+	kimCSRF := sessionToken(t, fx, kim)
+	before := serial(t, fx)
+	status, loc, body = postGated(t, fx, kim,
+		fx.u("/apps/widget/pending/"+pc.ID+"/confirm"), url.Values{"csrf": {kimCSRF}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("second confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+	channelAbsent(t, fx, "widget", "production")
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial = %d, want it unmoved at %d — nothing may be written under a quorum that is no longer enough", got, before)
+	}
+	left, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 1 || left[0].ID != pc.ID {
+		t.Fatalf("pending after the refusal = %+v, want the change still listed and retryable", left)
+	}
+	if len(left[0].Confirms) != 2 {
+		t.Fatalf("confirmations = %v, want both kept — a refusal must not discard them", left[0].Confirms)
+	}
+
+	// The third member meets the new rule, and THAT lands it.
+	alice := newBrowser(t)
+	fx.setUser("alice@keymail.dev")
+	signUp(t, fx, alice, "code-alice-tightened")
+	aliceCSRF := sessionToken(t, fx, alice)
+	status, loc, body = postGated(t, fx, alice,
+		fx.u("/apps/widget/pending/"+pc.ID+"/confirm"), url.Values{"csrf": {aliceCSRF}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("third confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+	if got := fx.channelVersion(t, "widget", "production"); got.Version != "abc1234" {
+		t.Fatalf("production serves %q after the raised quorum was met, want abc1234", got.Version)
+	}
+}
+
+// TestPendingTalliesShowWhatExecutionRequires: the card, the CLI list and the
+// confirm flash must not promise a quorum execution will refuse. With the
+// rule raised from 2 to 3 underneath a live proposal, every surface has to
+// read 2 of 3 — a change sitting at "2 of 2" beside a Confirm button that
+// refuses every time it is pressed is worse than no card at all (PR #258
+// review, I3). And a confirmation from a departed member has to stop counting
+// on those same surfaces, for the same reason.
+func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
+	fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 2}})
+
+	if status, loc, body := postGated(t, fx, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
+		t.Fatalf("owner proposal = %d -> %q:\n%s", status, loc, body)
+	}
+	// Before the tightening the card reads 1/2 — pending.html's own format,
+	// asserted here so the checks after the tightening are known to be
+	// looking at the card and not at some flash that happens to say "of".
+	_, _, body := get(t, c, fx.u("/apps/widget"))
+	if !strings.Contains(body, "1/2 confirmed") {
+		t.Fatalf("card does not show 1/2 confirmed before the tightening:\n%s", body)
+	}
+
+	setPipeline(t, fx, "widget",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 3}})
+
+	// The card.
+	_, _, body = get(t, c, fx.u("/apps/widget"))
+	if !strings.Contains(body, "1/3 confirmed") {
+		t.Errorf("card shows the stored quorum, not the one execution now requires:\n%s", body)
+	}
+	if strings.Contains(body, "1/2 confirmed") {
+		t.Errorf("card still shows the superseded 1/2:\n%s", body)
+	}
+	// The CLI list.
+	token := cliToken(t, fx, "paul@keymail.dev", "code-tally-list")
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pending", token)
+	if status != http.StatusOK {
+		t.Fatalf("pending list = %d %v", status, out)
+	}
+	list, _ := out["pending"].([]any)
+	if len(list) != 1 {
+		t.Fatalf("pending list = %v, want one row", out["pending"])
+	}
+	row, _ := list[0].(map[string]any)
+	if num(t, row, "needed") != 3 || num(t, row, "confirmed") != 1 {
+		t.Errorf("CLI row = %v, want 1 of 3", row)
+	}
+
+	// The confirm flash, and the audit row behind it: kim's confirmation
+	// takes it to 2 of 3, not "2 of 2, executed".
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kim := newBrowser(t)
+	fx.setUser("kim@keymail.dev")
+	signUp(t, fx, kim, "code-kim-tally")
+	kimCSRF := sessionToken(t, fx, kim)
+	if status, loc, body := postGated(t, fx, kim,
+		fx.u("/apps/widget/pending/"+pending[0].ID+"/confirm"), url.Values{"csrf": {kimCSRF}}); status != http.StatusSeeOther {
+		t.Fatalf("second confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+	_, _, kimBody := get(t, kim, fx.u("/apps/widget"))
+	if !strings.Contains(kimBody, "2/3 confirmed") {
+		t.Errorf("after the second confirmation the card does not read 2/3:\n%s", kimBody)
+	}
+	events, err := fx.st.Events(OpsAccountID, "widget", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range events {
+		if e.Action == "confirmed" && strings.Contains(e.Detail, "2 of 3 confirmations") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no audit row recording 2 of 3 confirmations: %+v", events)
+	}
+
+	// And a departed member's row stops counting on the surfaces too.
+	if err := fx.st.RemoveMember(OpsAccountID, "kim@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/widget"))
+	if !strings.Contains(body, "1/3 confirmed") {
+		t.Errorf("card counts a departed member's confirmation:\n%s", body)
+	}
+}
+
+// TestLoosenedRuleDoesNotLowerAStoredQuorum: the ratchet only goes one way.
+// A proposal made at 3 approvals is not executable at 2 because somebody
+// lowered the rule afterwards — the confirmers agreed to a change that needed
+// three of them, and lowering the rule is not their confirmation.
+func TestLoosenedRuleDoesNotLowerAStoredQuorum(t *testing.T) {
+	fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 3}})
+
+	if status, loc, body := postGated(t, fx, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
+		t.Fatalf("owner proposal = %d -> %q:\n%s", status, loc, body)
+	}
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Quorum != 3 {
+		t.Fatalf("pending = %+v, want one promote needing 3", pending)
+	}
+	pc := pending[0]
+
+	setPipeline(t, fx, "widget",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 2}})
+
+	kim := newBrowser(t)
+	fx.setUser("kim@keymail.dev")
+	signUp(t, fx, kim, "code-kim-loosened")
+	kimCSRF := sessionToken(t, fx, kim)
+	if status, loc, body := postGated(t, fx, kim,
+		fx.u("/apps/widget/pending/"+pc.ID+"/confirm"), url.Values{"csrf": {kimCSRF}}); status != http.StatusSeeOther {
+		t.Fatalf("second confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+	channelAbsent(t, fx, "widget", "production")
+	left, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 1 {
+		t.Fatalf("pending after the loosened rule = %+v, want the change still waiting on its own quorum of 3", left)
+	}
+}
+
+// TestDepartedMemberConfirmDoesNotCount: a quorum is N distinct MEMBERS. An
+// address that has since left the account is not one, so its row must not
+// carry a change over the line — otherwise removing somebody from an account
+// would leave their standing approvals working on their way out. The row is
+// kept (the trail of who confirmed what stays true); it simply stops counting.
+func TestDepartedMemberConfirmDoesNotCount(t *testing.T) {
+	fx, c, csrf := memberFixture(t) // paul owns, kim is a member
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pipelinedApp(t, fx, "widget", "abc1234",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 3}})
+
+	if status, loc, body := postGated(t, fx, c, fx.u("/apps/widget/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
+		t.Fatalf("owner proposal = %d -> %q:\n%s", status, loc, body)
+	}
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending = %+v, want one", pending)
+	}
+	pc := pending[0]
+
+	kim := newBrowser(t)
+	fx.setUser("kim@keymail.dev")
+	signUp(t, fx, kim, "code-kim-departed")
+	kimCSRF := sessionToken(t, fx, kim)
+	if status, loc, body := postGated(t, fx, kim,
+		fx.u("/apps/widget/pending/"+pc.ID+"/confirm"), url.Values{"csrf": {kimCSRF}}); status != http.StatusSeeOther {
+		t.Fatalf("kim's confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+
+	// Kim leaves the account, with her confirmation still on the row.
+	if err := fx.st.RemoveMember(OpsAccountID, "kim@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := newBrowser(t)
+	fx.setUser("alice@keymail.dev")
+	signUp(t, fx, alice, "code-alice-departed")
+	aliceCSRF := sessionToken(t, fx, alice)
+	before := serial(t, fx)
+	if status, loc, body := postGated(t, fx, alice,
+		fx.u("/apps/widget/pending/"+pc.ID+"/confirm"), url.Values{"csrf": {aliceCSRF}}); status != http.StatusSeeOther {
+		t.Fatalf("alice's confirmation = %d -> %q:\n%s", status, loc, body)
+	}
+	channelAbsent(t, fx, "widget", "production")
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial = %d, want it unmoved at %d — a departed member's row must not carry a change over the line", got, before)
+	}
+	left, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 1 || left[0].ID != pc.ID {
+		t.Fatalf("pending after the refusal = %+v, want the change still listed", left)
+	}
+	if len(left[0].Confirms) != 3 {
+		t.Fatalf("confirmations = %v, want all three rows KEPT — they simply do not all count", left[0].Confirms)
+	}
+}

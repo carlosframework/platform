@@ -5,6 +5,8 @@
 package ops
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"context"
 	"errors"
 	"flag"
@@ -97,10 +99,11 @@ func runLitestream(args []string) {
 	out := fs.String("out", defaultConfigPath, "config file to write")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary to check the snapshot policy against (pinned release "+litestreamVersion+")")
 	allowShrink := fs.Bool("allow-shrink", false, "permit a config that replicates FEWER databases than the one it replaces")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	if *bucket == "" || *prefix == "" {
-		log.Fatal("litestream: -bucket and -prefix are required")
+		log.Fatal("litestream: --bucket and --prefix are required")
 	}
 	dir := dataDir(*data)
 	rp := *regPath
@@ -134,11 +137,11 @@ func runLitestream(args []string) {
 			log.Fatalf(`litestream: REFUSING to write %s — it would stop replicating %d database(s) that %s names today:
   %s
 Nothing has been changed. Either make the registry describe them (a route with
--db, or a unit tenant's state directory), or pass -allow-shrink if they really
+--db, or a unit tenant's state directory), or pass --allow-shrink if they really
 should no longer be replicated.`,
 				*out, len(missing), *out, strings.Join(missing, "\n  "))
 		} else if len(missing) > 0 {
-			fmt.Fprintf(os.Stderr, "litestream: -allow-shrink: dropping %d database(s) from replication:\n  %s\n",
+			fmt.Fprintf(os.Stderr, "litestream: --allow-shrink: dropping %d database(s) from replication:\n  %s\n",
 				len(missing), strings.Join(missing, "\n  "))
 		}
 	}
@@ -179,6 +182,7 @@ func runRestoreVerify(args []string) {
 	fs := flag.NewFlagSet("ops restore-verify", flag.ExitOnError)
 	cfgPath := fs.String("config", defaultConfigPath, "generated litestream config to read the database set from")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary (pinned release "+litestreamVersion+")")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	tmp, err := os.MkdirTemp("", "carlos-restore")
@@ -223,6 +227,7 @@ func runHibernateVerify(args []string) {
 	regPath := fs.String("registry", "", "registry database (default <data>/registry.db)")
 	data := fs.String("data", "", "data directory (default $CARLOS_DATA_DIR or "+defaultDataDir+")")
 	max := fs.Int("max", defaultHibernateMax, "most replicas to restore in one run (0 = no cap)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	ctx := context.Background()

@@ -112,7 +112,7 @@ func TestCredentialSelection(t *testing.T) {
 	}
 	f.put(credential{Console: "https://b.example", Address: "b@keymail.dev", Token: "t2", ExpiresAt: now.Add(time.Hour)})
 	if _, err := f.pick(""); err == nil || !strings.Contains(err.Error(), "-console") {
-		t.Fatalf("pick with two credentials = %v, want a refusal naming -console", err)
+		t.Fatalf("pick with two credentials = %v, want a refusal naming --console", err)
 	}
 	if c, err := f.pick("https://b.example/"); err != nil || c.Token != "t2" {
 		t.Fatalf("explicit pick = %+v %v", c, err)

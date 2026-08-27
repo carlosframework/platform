@@ -25,7 +25,7 @@ import (
 	"strings"
 )
 
-const routesUsage = `usage: carlos routes -app <a> [-account <sqid|name>] [-match <substr>] [-console <origin>]
+const routesUsage = `usage: carlos routes --app <a> [--account <sqid|name>] [--match <substr>] [--console <origin>]
 
 Lists this app's routes on the console's deployment: where each one sends
 traffic, which release channel it follows, and which named config
@@ -37,11 +37,12 @@ Signed-in only (carlos auth login). On a box, the local listing is
 
 func runRoutes(args []string) {
 	fs := flag.NewFlagSet("routes", flag.ExitOnError)
-	app := fs.String("app", "", "app whose routes to list")
+	app := appFlag(fs, "app whose routes to list")
 	match := fs.String("match", "", "only hosts containing this substring")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, routesUsage)
 	fs.Parse(args)
 	sess := requireAPISession("routes", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)

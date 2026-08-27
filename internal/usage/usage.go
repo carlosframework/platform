@@ -23,6 +23,19 @@ const (
 	MeterInstanceHours       = "instance_hours"
 	MeterFleetBoxHoursServer = "fleet_box_hours_server"
 	MeterFleetBoxHoursDevice = "fleet_box_hours_device"
+	// MeterBackhaulGB is the hop SUBSET of MeterEgressGB (usage.EdgeRow's
+	// HopBytesOut): bytes that left a home box for a region edge before
+	// reaching the client. It rides in statements and the economics sweep
+	// as data (#288) and is priced in NO account's cost, revenue or bill —
+	// #284's ruling is absorb. A billing engine iterating meters generically
+	// must skip it, as economics.PriceAccount's usage check does; its priced
+	// terms name their meters. The platform's own cost for it is the
+	// inter-region leg, RateCard.InterRegionGBUSD.
+	MeterBackhaulGB = "backhaul_gb"
+	// MeterBackhaulRequests1k is the request-count twin of MeterBackhaulGB:
+	// requests that crossed a region before being served. Informational,
+	// unpriced, same posture.
+	MeterBackhaulRequests1k = "backhaul_requests_1k"
 )
 
 // DayOf is the UTC date label used in every usage key.

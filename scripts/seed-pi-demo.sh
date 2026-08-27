@@ -44,10 +44,10 @@ done
 
 echo
 echo "Apps are fleet-placed at create. Records provision on the fleet's boxes"
-echo "automatically once the Pi is joined (runbook: infra/dev/region-pi.md)."
+echo "automatically once the Pi is joined (runbook: platform-infrastructure repo)."
 echo
 echo "Placement does not yet mint a platform-edge route: on the dev edge box,"
 echo "for each app above, run 'carlos add <hostname-of-app>' (NO -tunnel flag"
 echo "— placement already supplies the channel once the route row exists and"
 echo "this script's -place stamped Region) until fleet-route materialization"
-echo "lands (runbook: infra/dev/region-pi.md)."
+echo "lands (runbook: platform-infrastructure repo)."

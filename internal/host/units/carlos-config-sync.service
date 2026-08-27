@@ -22,7 +22,7 @@ StartLimitIntervalSec=0
 Type=oneshot
 # CARLOS_DEPLOYMENT_BUCKET/_DIR + CARLOS_SECRETS_KEY live here.
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/opt/carlos/carlos adopt -config-only
+ExecStart=/opt/carlos/carlos adopt --config-only
 
 # --- hardening ---
 # Runs as ROOT deliberately, exactly like carlos-adopt.service: this pass

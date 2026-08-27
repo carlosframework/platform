@@ -124,6 +124,12 @@ var closedDoors = []string{
 	// It also raises the daily cap in the same request, which is an
 	// authority grant rather than a runtime toggle.
 	"POST /api/cli/apps/{account}/{app}/email/pause",
+	// Moving a route between channels decides what that route SERVES, which
+	// is release authority wearing a config-shaped hat: a credential the app
+	// itself holds must not be able to walk its own route onto a channel
+	// whose rules it never met. Shut for the same reason the manifest door
+	// is — an app may not rewrite the bounds it runs inside.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -617,6 +623,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{fleet}", "edge",
 			"{label}", "box1",
 			"{name}", "hub",
+			"{host}", "web.go.tito.io",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -634,8 +641,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 16 {
-		t.Errorf("walked %d closed doors, want all %d (and 16 today: instance-token, the routes door, instances-manifest, six fleets, four services, two email credentials, email pause)",
+	if seen != len(closedDoors) || seen != 17 {
+		t.Errorf("walked %d closed doors, want all %d (and 17 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause)",
 			seen, len(closedDoors))
 	}
 }

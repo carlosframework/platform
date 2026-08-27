@@ -348,9 +348,14 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// name like edge its ZERO legacy window back). A channel with no memory
 	// keeps the fail-closed DefaultHolds resolution — the old-binary
 	// posture (spec §3's old-binary edge), whose production: true co-write
-	// remains the mitigation for a MEMORY-LESS box only. The production-
-	// flag machinery still applies to an errored app exactly as to any
-	// legacy app. The error is NEVER folded into the ratchet as a nil: nil
+	// remains the mitigation for a MEMORY-LESS box only. Where memory DOES
+	// exist, the floor is enforcement in full: the bake VERDICT rides on
+	// the same memory (bakeIgnore below never ignores an app whose ratchet
+	// is still live — which is a WIDER condition than "the memory raises a
+	// window", deliberately, since an app-defined channel's ratchet
+	// normally raises nothing at all), so nothing here depends on the
+	// console having managed the co-write.
+	// The error is NEVER folded into the ratchet as a nil: nil
 	// means verified-absent only (ObservePipeline's contract), and a
 	// corrupt object must not masquerade as a deletion — a deletion RATCHETS
 	// each remembered channel down to its legacy default over one old-window
@@ -379,7 +384,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			// non-tampering trigger too: on a GetObject-without-ListBucket
 			// fleet a GET of an ABSENT key answers 403, not 404, and every
 			// app would land here every pass.
-			fmt.Printf("  %s/%s: pipeline unreadable (%v) — legacy holds and the production flag apply\n", ak.acct, ak.app, perr)
+			fmt.Printf("  %s/%s: pipeline unreadable (%v) — remembered windows still apply; anything unremembered falls to legacy holds\n", ak.acct, ak.app, perr)
 		}
 	}
 
@@ -429,13 +434,22 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// the pipeline does take that 72h (spec §3: a channel with no pipeline
 	// entry keeps the fail-closed default), including rung names like beta
 	// whose DefaultHolds entry no longer applies.
+	//
+	// floored is the SEPARATE question the bake verdict asks: does this box
+	// hold pipeline evidence for the app at all (see bakeIgnore)? It is a
+	// membership set, never derived from the overlay above — a ratchet can
+	// be live while raising nothing, which is the ordinary state of every
+	// app-defined channel name (holdMemory.liveRatchet has the full
+	// argument).
 	appHolds := map[acctApp]map[string]time.Duration{}
+	floored := map[acctApp]bool{}
 	for ak, ps := range pipes {
 		switch {
 		case ps.err == nil && ps.p != nil:
 			h := bake.HoldsForApp(ak.acct, ak.app, ps.p)
 			h["canary/*"] = 0
 			appHolds[ak] = h
+			floored[ak] = true
 		default:
 			// The memory floor — for an ERRORED read and for VERIFIED
 			// ABSENCE alike. Overrides overlay a COPY of DefaultHolds,
@@ -449,16 +463,31 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			// account, an app name nor a non-canary channel can contain
 			// clockSep or "/" (channelClockKey's own injectivity argument).
 			//
-			// For verified absence the floor is what makes the deletion
-			// ratchet (ObservePipeline's p == nil branch, folded above)
-			// ENFORCED: during the ratchet-down cycle a remembered channel's
-			// window still exceeds its legacy default, so deleting the
-			// object cannot adopt a held head this pass. Once the cycle
-			// lands the memory at legacy, nothing exceeds the default, no
-			// map is built, and the app is back on the bare-DefaultHolds
-			// path. An app with no memory at all — every legacy app, every
-			// pass — takes that bare path byte-identically, and the len
-			// check keeps the fleet-wide no-pipeline case allocation-free.
+			// For verified absence the floor is half of what makes the
+			// deletion ratchet (ObservePipeline's p == nil branch, folded
+			// above) ENFORCED: while a remembered channel's window still
+			// exceeds its legacy default, deleting the object cannot adopt
+			// a held head this pass. That covers the names whose legacy
+			// default is NARROWER than what was enforced (edge, 0); the
+			// other half — an app-defined name, whose legacy default is the
+			// 72h fallback and therefore lands instantly, raising nothing —
+			// is carried by the verdict alone (floored below,
+			// holdMemory.DeletedAt). Once every remembered channel has
+			// finished ratcheting, nothing exceeds the default, no map is
+			// built, and the app is back on the bare-DefaultHolds path. An
+			// app with no memory at all — every legacy app, every pass —
+			// takes that bare path byte-identically, and the len check
+			// keeps the fleet-wide no-pipeline case allocation-free.
+			//
+			// The overlay is NOT the pass's answer to "is this app
+			// pipelined as far as this box knows" — floored below is, and
+			// the two are deliberately separate. A raised window is only
+			// one shape a live ratchet takes: an app-defined channel like
+			// "production" resolves to HoldFor's 72h fail-closed default
+			// under DefaultHolds, so a declared 24h ratchets DOWN to a
+			// window BELOW legacy and raises nothing at all. Deriving the
+			// verdict from this overlay would have found no evidence for
+			// exactly that app and fallen to the production flag.
 			if len(bake.Holds) == 0 {
 				break
 			}
@@ -475,6 +504,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 				name := strings.TrimPrefix(key, prefix)
 				if name == key || name == "" {
 					continue
+				}
+				if mem.liveRatchet(name, bake.Jitter, now) {
+					floored[ak] = true
 				}
 				if mem.Window > HoldFor(DefaultHolds, name) {
 					if h == nil {
@@ -513,7 +545,8 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// backoff window at worst, not one per tick. A PIPELINED app's held
 	// head pays the read as well even though its verdict never consults the
 	// flag (bakeIgnore below): the fold keeps the legacy latch fresh for
-	// the day the pipeline is deleted and the app falls back to it.
+	// the day the pipeline is deleted AND its deletion ratchet has landed,
+	// which is when the app falls back to the flag for real.
 	type prodState struct {
 		flag *ProductionFlag
 		err  error // non-nil: the object exists but would not read or verify
@@ -627,11 +660,37 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		ak := acctApp{RouteAccount(rt), rt.App}
 		// A PIPELINED app never consults the flag: its bake policy is the
 		// pipeline's alone (spec §3) — never ignore, and a zero-window
-		// channel holds nothing anyway. The flag stays meaningful for
-		// legacy apps, and for THIS app on a pass whose pipeline read
-		// errored, which takes exactly that legacy verdict path (its
-		// WINDOWS are memory-floored above; the verdict is unchanged).
-		if ps := pipes[ak]; ps.err == nil && ps.p != nil {
+		// channel holds nothing anyway.
+		//
+		// "Pipelined" here is every app this pass found pipeline EVIDENCE
+		// for (floored), not only the apps whose read verified this pass:
+		// a verified pipeline, or a ratchet this box is still running for
+		// the app (holdMemory.liveRatchet — a window that differs from the
+		// name's legacy resolution in EITHER direction, a pending
+		// loosening, or a deletion whose cycle has not run out). That
+		// memory IS the evidence the app was pipelined, and it is
+		// deliberately NOT the appHolds overlay: the overlay only ever
+		// RAISES a window above legacy, and an app-defined channel name
+		// resolves to HoldFor's 72h fail-closed default, so a declared 24h
+		// on "production" raises nothing while being the very policy the
+		// hold exists to enforce. Reading the overlay collapsed exactly
+		// that app (PR #258 review, C1). Riding the
+		// verdict on the console's production: true CO-WRITE instead would
+		// make enforcement depend on a bucket write this box can never
+		// confirm happened: an app pipelined before the co-write existed, an
+		// app whose flag was deleted, a direct-bucket pipeline write — each
+		// leaves a flagless app whose held heads would adopt the instant one
+		// GET of pipeline.json errored, or the instant the object was
+		// deleted, defeating the very floor computed above. The co-write
+		// keeps its own job, which was always the MEMORY-LESS box (spec §3's
+		// old-binary edge — any box that never saw the pipeline).
+		//
+		// The flag path is left to apps with no pipeline signal at all —
+		// every legacy app, byte-identically — and to a once-pipelined app
+		// whose every remembered channel has finished ratcheting back to
+		// its legacy default: nothing is live then, the set is empty for
+		// the app, and it is a legacy app again in full.
+		if floored[ak] {
 			return false
 		}
 		return !bake.ProductionBake(ak.acct, ak.app, prod[ak].err, bakeable[ak], DefaultHolds, now)
@@ -764,12 +823,15 @@ func RouteAccount(rt registry.Route) string {
 // holds is the enforced per-channel window map the caller resolved for this
 // route's app: a verified pipeline's ratcheted HoldsForApp map (canary/*
 // stitched back in at zero), DefaultHolds floored by the ratchet memory for
-// an app whose pipeline read errored, else DefaultHolds — never consulted
-// app-blind.
+// an app whose pipeline read errored or is verified-absent mid-ratchet, else
+// DefaultHolds — never consulted app-blind.
 //
 // ignore is the app-level bake verdict from ProductionBake — the LEGACY
 // production flag's doing, never a publisher field, and constant false for
-// a pipelined app, whose windows come from holds alone (spec §3). True
+// any app this box carries pipeline evidence for: a verified pipeline, or a
+// ratchet this box is still running for it (holdMemory.liveRatchet, which is
+// NOT the same question as "does the memory raise a window" — see
+// bakeIgnore). Such an app's windows come from holds alone (spec §3). True
 // means the supply-chain window does not CURRENTLY apply to this app on
 // this box (not declared production, or declared off and past the ratchet);
 // the caller computes it once per route from the flag it read this pass.

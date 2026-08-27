@@ -119,6 +119,38 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatalf("record = %+v, want beta/titogo created by %s", rec, addr)
 	}
 
+	// --- create -kind static: the flag reaches the record ------------------
+	// The shape `carlos deploy` mints for a static app's platform host. Here
+	// only to prove the FLAG is wired to the wire field the door has always
+	// read; the door's own acceptance of it is pinned console-side.
+	staticHost := "site." + domain
+	buf.Reset()
+	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", staticHost, "-kind", "static"})
+	staticRec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", staticHost)
+	if err != nil {
+		t.Fatalf("record after create --kind static: %v", err)
+	}
+	if staticRec.Kind != "static" {
+		t.Fatalf("record = %+v, want kind static", staticRec)
+	}
+
+	// --- set-channel: the record is where a route's channel lives ----------
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "edge"})
+	if want := "moved " + host + " to edge"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("set-channel stdout = %q, want %q", buf.String(), want)
+	}
+	moved, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", host)
+	if err != nil {
+		t.Fatalf("record after set-channel: %v", err)
+	}
+	if moved.Channel != "edge" {
+		t.Fatalf("record channel = %q, want edge", moved.Channel)
+	}
+	// And back, so the rest of this test still sees the channel it set up.
+	buf.Reset()
+	runInstancesSetChannel([]string{"-app", "titogo", "-account", "ops", "-host", host, "-channel", "beta"})
+
 	// --- list ----------------------------------------------------------------
 	buf.Reset()
 	runInstancesList([]string{"-app", "titogo", "-account", "ops"})
@@ -142,14 +174,14 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", haHost,
 		"-addr", "10.0.0.1:8090,10.0.0.2:8090", "-health-path", "/healthz", "-health-status", "204"})
 	if want := "created instance " + haHost; !strings.Contains(buf.String(), want) {
-		t.Fatalf("create -addr stdout = %q, want %q", buf.String(), want)
+		t.Fatalf("create --addr stdout = %q, want %q", buf.String(), want)
 	}
 	haRec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", haHost)
 	if err != nil {
-		t.Fatalf("record after create -addr: %v", err)
+		t.Fatalf("record after create --addr: %v", err)
 	}
 	if len(haRec.Addrs) != 2 || haRec.Addrs[0] != "10.0.0.1:8090" || haRec.Addrs[1] != "10.0.0.2:8090" {
-		t.Fatalf("record.Addrs = %v, want the two -addr entries", haRec.Addrs)
+		t.Fatalf("record.Addrs = %v, want the two --addr entries", haRec.Addrs)
 	}
 	if haRec.Health == nil || haRec.Health.Path != "/healthz" || haRec.Health.Status != 204 {
 		t.Fatalf("record.Health = %+v, want {Path: /healthz, Status: 204}", haRec.Health)

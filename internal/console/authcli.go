@@ -482,6 +482,17 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
+	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
+	// recurring work, take it back, and make it fire now. The RESTART class,
+	// not the publish one — operating a running app rather than moving a
+	// version pointer — so the same Operate role reaches all four. `delete`
+	// and `run` are literal segments after the {name} wildcard, so a schedule
+	// named "delete" is still just a name; the mux prefers the literal
+	// regardless of registration order.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/schedules", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleSet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules/{name}/delete", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleRemove)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/schedules/{name}/run", svcrole.Allow(svcrole.Operate), s.handleAPIScheduleRun)
 	// `carlos releases retention` (issue #136): a member's ambient-prune
 	// policy — read, set, clear, preview. Same identity gates as every
 	// door here; the safety list in release.PruneEligible is what keeps a
@@ -556,6 +567,12 @@ func (s *Server) registerCLIRoutes() {
 	// door, the ANSWER a credential gets here moves from 401 to 403.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Set{}, s.handleAPIInstanceEnable)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceList)
+	// Moving a route between channels (channelmove.go). The zero Set, for
+	// the manifest door's reason: this decides what a route SERVES, and a
+	// credential the app itself holds must not be able to walk its own route
+	// onto a channel whose rules it never met. Widening it later is easy;
+	// narrowing an authority already granted is not.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/channel", svcrole.Set{}, s.handleAPIInstanceChannel)
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)
@@ -777,7 +794,7 @@ func bearer(r *http.Request) string {
 // exist", which is the whole property the person-only doors hold.
 // Pinned by TestCLIRouteUnauthorizedMatchesCLIUser.
 func (s *Server) cliNotSignedIn(w http.ResponseWriter) {
-	jsonError(w, http.StatusUnauthorized, "not signed in — run: carlos auth login -console "+s.cfg.Origin)
+	jsonError(w, http.StatusUnauthorized, "not signed in — run: carlos auth login --console "+s.cfg.Origin)
 }
 
 // cliUser authenticates a CLI request AS A PERSON. Every failure is the same
@@ -1313,7 +1330,7 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	if !domains.ValidAccountName(name) {
 		jsonError(w, http.StatusBadRequest,
-			"an account name appears in URLs and -account: 1-63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen")
+			"an account name appears in URLs and --account: 1-63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)

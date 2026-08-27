@@ -610,13 +610,13 @@ func TestAPIStoreGrantNeedsADeploymentOperator(t *testing.T) {
 // the canonical (ASCII-lowercased) address every entry point in this codebase
 // writes — not a Unicode fold. U+017F (ſ) folds to "s" and is already
 // lowercase, so it sails through every ToLower on the way in and ValidAddress
-// accepts it; under strings.EqualFold, paul@rſlw.com would be handed the
-// authority to spend this deployment's money on behalf of paul@rslw.com.
+// accepts it; under strings.EqualFold, owner@example.teſt would be handed the
+// authority to spend this deployment's money on behalf of owner@example.test.
 func TestAPIStoreGrantAllowlistDoesNotFold(t *testing.T) {
 	fx, fake, token, _ := storeArmed(t, "code-store-grant-fold")
 	declareStore(t, fx, token)
-	fx.srv.cfg.StoreOperators = []string{"paul@rslw.com"}
-	const homoglyph = "paul@rſlw.com" // paul@rſlw.com
+	fx.srv.cfg.StoreOperators = []string{"owner@example.test"}
+	const homoglyph = "owner@example.teſt" // owner@example.teſt
 	if err := fx.st.AddMember(OpsAccountID, homoglyph, RoleMember, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestAPIStoreGrantAllowlistDoesNotFold(t *testing.T) {
 
 	status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{}, impostor)
 	if status != http.StatusForbidden {
-		t.Fatalf("grant as %q against an allowlist of paul@rslw.com = %d %v, want 403", homoglyph, status, out)
+		t.Fatalf("grant as %q against an allowlist of owner@example.test = %d %v, want 403", homoglyph, status, out)
 	}
 	untouched(t, fake, "a fold-matched grant")
 	if rec := storedRecord(t, fx, "titogo"); rec.Grant != nil {

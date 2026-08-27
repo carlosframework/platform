@@ -3,3 +3,8 @@ platform
 *.tfstate*
 .terraform/
 .claude/worktrees/
+
+# Pinned MinIO/mc binaries cached by .amadan/ci.d/30-minio-contract.
+# amadan reuses one workspace per repo across jobs, so an untracked
+# directory in the checkout is that step's cache — see the step for why.
+.amadan-cache/

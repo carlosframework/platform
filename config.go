@@ -205,7 +205,7 @@ func configDefault() (console, source string, err error) {
 // file's console ("" when it names none): the pairing rule lives at the
 // caller (apimode.go defaultAccount), which honors a file's account only
 // for the console the file itself names — a config pair points at one
-// stack, and -console to a different stack must not drag the other stack's
+// stack, and --console to a different stack must not drag the other stack's
 // account along.
 func configAccount() (account, source, fileConsole string, err error) {
 	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.Account != "" })
