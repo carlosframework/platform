@@ -13,7 +13,7 @@ func seedDomain(t *testing.T, s release.Store, p *MemProvisioner) time.Time {
 	t.Helper()
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	if _, _, err := EnsureDomain(context.Background(), s, p, dnsrec.NewMemWriter(),
-		testDeployment(), "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		testDeployment(), "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	return now
@@ -27,9 +27,9 @@ func TestVerifyRequiresEveryAxis(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "PENDING", Sending: "SUCCESS"})
-	rec, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -37,9 +37,9 @@ func TestVerifyRequiresEveryAxis(t *testing.T) {
 		t.Fatal("a domain with an unconverged MAIL FROM was marked verified")
 	}
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err = VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err = VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -55,9 +55,9 @@ func TestVerifyRecordsAPermanentFailure(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "FAILED", MailFrom: "PENDING", Sending: "PENDING"})
-	rec, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -73,12 +73,12 @@ func TestVerifyCanRecoverFromFailed(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "FAILED", MailFrom: "PENDING", Sending: "PENDING"})
-	VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -98,9 +98,9 @@ func TestVerifyLeavesVerifiedWhenSESRegresses(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -108,9 +108,9 @@ func TestVerifyLeavesVerifiedWhenSESRegresses(t *testing.T) {
 		t.Fatalf("status = %q, want verified", rec.Regions["eu-west-1"].Status)
 	}
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "FAILED", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err = VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err = VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestVerifyRefusesAnUnknownRegion(t *testing.T) {
 	ctx := context.Background()
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
-	if _, err := VerifyDomain(ctx, s, p, "bag", "seapointish.bag.oncarlos.com", "ap-south-1", now); err == nil {
+	if _, err := VerifyDomain(ctx, s, p, "bag", "harbourmail.bag.oncarlos.com", "ap-south-1", now); err == nil {
 		t.Fatal("verifying a region the domain has no identity in returned success")
 	}
 }

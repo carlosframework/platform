@@ -48,8 +48,8 @@ var (
 	updateGOOS = runtime.GOOS
 
 	// cliUpdatePubKey verifies SHA256SUMS.txt.sig on self-replace: the
-	// public half of the dedicated CLI-update keypair (private half at SSM
-	// /carlos/cli-update-key — NOT the release key; different blast
+	// public half of the dedicated CLI-update keypair (private half lives in the deployment's
+	// secret store — NOT the release key; different blast
 	// radius, different rotation story).
 	cliUpdatePubKey = "R+EO3qQ47VsuKl9Qq/pkDXBucPYvzp5lU2ut4zpnJPc="
 )

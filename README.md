@@ -9,7 +9,7 @@ immutable, content-addressed release; the platform places it on instances,
 routes to it through a shared edge, and surrounds it with platform-level
 glue. One deployment is **one object-store bucket + N hosts running the
 `carlos` binary + DNS** — the whole self-hosting story in one sentence. See
-[`docs/superpowers/specs/2026-08-01-carlos-platform-design.md`](docs/superpowers/specs/2026-08-01-carlos-platform-design.md)
+the `2026-08-01-carlos-platform-design.md` design spec (private `platform-infrastructure` repo)
 for the full design.
 
 ## Build & test
@@ -478,7 +478,7 @@ Operator-grade monitoring layered on top of fleet status: real CPU, memory,
 and disk numbers per host and per process, with history, alerting, and a
 console dashboard — needles where the public status page shows only band
 words. See
-[`docs/superpowers/specs/2026-08-02-host-process-monitoring-design.md`](docs/superpowers/specs/2026-08-02-host-process-monitoring-design.md)
+the `2026-08-02-host-process-monitoring-design.md` design spec (private `platform-infrastructure` repo)
 for the full design.
 
 **Bucket layout:**
@@ -519,7 +519,7 @@ privileged port, the box's cloud instance role. Rather than hand-provision a
 bespoke unit per app, a release **declares** what it needs and the platform
 decides how — and whether — to provide it, from a closed vocabulary of seven
 names. See
-[`docs/superpowers/specs/2026-08-03-app-capabilities-design.md`](docs/superpowers/specs/2026-08-03-app-capabilities-design.md)
+the `2026-08-03-app-capabilities-design.md` design spec (private `platform-infrastructure` repo)
 for the full design; this section is the operator-facing summary.
 
 **The manifest shape** — an optional `capabilities` object on the release

@@ -15,14 +15,14 @@ import (
 func TestTierRecomputeDoesNotClobberAnOperatorGrant(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
-		"n@x.com", "paul@rslw.com", now); err != nil {
+	if _, err := Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP",
+		"n@x.com", "owner@example.test", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 5000, "operator", "paul@rslw.com", now); err != nil {
+	if _, err := ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 5000, "operator", "owner@example.test", now); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 50, "tier:free", "tier", now)
+	rec, err := ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 50, "tier:free", "tier", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,9 +36,9 @@ func TestTierRecomputeDoesNotClobberAnOperatorGrant(t *testing.T) {
 func TestTierRecomputeMovesATierGrant(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "n@x.com", "paul@rslw.com", now)
-	ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 50, "tier:free", "tier", now)
-	rec, err := ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 1000, "tier:starter", "tier", now)
+	Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", "n@x.com", "owner@example.test", now)
+	ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 50, "tier:free", "tier", now)
+	rec, err := ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 1000, "tier:starter", "tier", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestTierRecomputeMovesATierGrant(t *testing.T) {
 
 func TestGrantRefusesAnUndeclaredApp(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
-	if _, err := ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 50, "tier:free", "tier", time.Now().UTC()); err != ErrNotDeclared {
+	if _, err := ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 50, "tier:free", "tier", time.Now().UTC()); err != ErrNotDeclared {
 		t.Fatalf("= %v, want ErrNotDeclared", err)
 	}
 }
@@ -59,9 +59,9 @@ func TestGrantRefusesAnUndeclaredApp(t *testing.T) {
 func TestOperatorCanOverrideTierGrant(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "n@x.com", "paul@rslw.com", now)
-	ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 50, "tier:free", "tier", now)
-	rec, err := ApplyGrant(ctx, s, "bag", "seapointish", []string{"x.com"}, 5000, "operator", "paul@rslw.com", now)
+	Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", "n@x.com", "owner@example.test", now)
+	ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 50, "tier:free", "tier", now)
+	rec, err := ApplyGrant(ctx, s, "bag", "harbourmail", []string{"x.com"}, 5000, "operator", "owner@example.test", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +75,8 @@ func TestOperatorCanOverrideTierGrant(t *testing.T) {
 func TestGrantSortsDomains(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP", "n@x.com", "paul@rslw.com", now)
-	rec, err := ApplyGrant(ctx, s, "bag", "seapointish", []string{"z.com", "a.com", "m.com"}, 50, "tier:free", "tier", now)
+	Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", "n@x.com", "owner@example.test", now)
+	rec, err := ApplyGrant(ctx, s, "bag", "harbourmail", []string{"z.com", "a.com", "m.com"}, 50, "tier:free", "tier", now)
 	if err != nil {
 		t.Fatal(err)
 	}

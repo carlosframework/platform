@@ -37,7 +37,7 @@ func emitEvent(sink EventSink, rt registry.Route, level, msg string) {
 
 // absPathToken matches an absolute-path token: box filesystem layout,
 // which a member-safe message must not carry (#131). Replacement keeps the
-// base name — "…/lpay.bde.oncarlos.com.sock" still tells the member WHICH
+// base name — "…/ledgerpay.bde.oncarlos.com.sock" still tells the member WHICH
 // socket without telling them where the box keeps it.
 var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 

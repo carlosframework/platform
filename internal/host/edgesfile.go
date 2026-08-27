@@ -59,7 +59,7 @@ type edgeHost struct {
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
 //
-//	{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}
+//	{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}
 //
 // Region is additive (Part 3, Task 4's steering converger needs it for
 // latency records): omitempty, absent entirely when it could not be

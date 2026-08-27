@@ -17,10 +17,10 @@ func testDeployment() Deployment {
 
 func TestDomainKindSplitsOnWhoOwnsTheZone(t *testing.T) {
 	d := testDeployment()
-	if got := DomainKindFor(d, "seapointish.bag.oncarlos.com"); got != KindPlatform {
+	if got := DomainKindFor(d, "harbourmail.bag.oncarlos.com"); got != KindPlatform {
 		t.Fatalf("kind = %q, want platform", got)
 	}
-	if got := DomainKindFor(d, "seapointish.com"); got != KindCustom {
+	if got := DomainKindFor(d, "harbourmail.com"); got != KindCustom {
 		t.Fatalf("kind = %q, want custom", got)
 	}
 	// A lookalike must NOT be treated as ours — suffix matching has to be
@@ -39,7 +39,7 @@ func TestEnsureDomainPublishesPlatformDNS(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 
 	rec, pending, err := EnsureDomain(ctx, s, p, w, testDeployment(),
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now)
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now)
 	if err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestEnsureDomainPublishesPlatformDNS(t *testing.T) {
 	if st.Status != StatusPending {
 		t.Fatalf("status = %q, want pending — DNS is written, SES has not converged", st.Status)
 	}
-	if st.MailFrom != "mail-eu-west-1.seapointish.bag.oncarlos.com" {
+	if st.MailFrom != "mail-eu-west-1.harbourmail.bag.oncarlos.com" {
 		t.Fatalf("MailFrom = %q", st.MailFrom)
 	}
 }
@@ -71,7 +71,7 @@ func TestEnsureDomainEmitsCustomRecordsAndWritesNothing(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 
 	rec, pending, err := EnsureDomain(ctx, s, p, w, testDeployment(),
-		"bag", "seapointish", "seapointish.com", now)
+		"bag", "harbourmail", "harbourmail.com", now)
 	if err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
@@ -95,11 +95,11 @@ func TestEnsureDomainIsIdempotent(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	first, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now)
+	first, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now)
 	if err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	second, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now)
+	second, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now)
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestEnsureDomainAddsASecondAppWithoutRecreating(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	first, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "shared.com", now)
+	first, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "shared.com", now)
 	if err != nil {
 		t.Fatalf("first app: %v", err)
 	}
@@ -148,16 +148,16 @@ func TestEnsureDomainRepairsAHalfFailedPublish(t *testing.T) {
 	d := testDeployment()
 
 	w.FailNext["EnsureRecord"] = errors.New("route53 down")
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err == nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err == nil {
 		t.Fatal("EnsureDomain succeeded despite a DNS write failure")
 	}
 	// A failed publish must leave NO record — the record must never claim
 	// DNS that was not actually written. This is what pins the ordering:
 	// create-identity, then publish, then record, in that order.
-	if rec, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com"); err != nil || rec != nil {
+	if rec, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com"); err != nil || rec != nil {
 		t.Fatalf("a failed publish left a record claiming DNS that is not there: %+v", rec)
 	}
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("re-run did not repair: %v", err)
 	}
 	if len(w.Records) != 6 {
@@ -175,13 +175,13 @@ func TestEnsureDomainPreservesVerifiedStatus(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 
 	// Simulate SES having converged: mark the region verified directly on
 	// the persisted record, the way a status-check walk would.
-	got, etag, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	got, etag, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestEnsureDomainPreservesVerifiedStatus(t *testing.T) {
 		t.Fatalf("PutDomain: %v", err)
 	}
 
-	second, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now)
+	second, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now)
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestEnsureDomainLeavesConfigSetEmptyWithoutSNS(t *testing.T) {
 	d := testDeployment()
 	d.SNSTopicARN = ""
 
-	rec, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now)
+	rec, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now)
 	if err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
@@ -231,10 +231,10 @@ func TestEnsureDomainWithSNSStampsTheIdentitysConfigSet(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment() // carries an SNSTopicARN
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
-	id, ok := p.Identities[identityKey(d.Region, "seapointish.bag.oncarlos.com")]
+	id, ok := p.Identities[identityKey(d.Region, "harbourmail.bag.oncarlos.com")]
 	if !ok {
 		t.Fatal("no identity recorded at the provisioner")
 	}
@@ -256,10 +256,10 @@ func TestEnsureDomainWithoutSNSStampsNoIdentityConfigSet(t *testing.T) {
 	d := testDeployment()
 	d.SNSTopicARN = ""
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
-	id, ok := p.Identities[identityKey(d.Region, "seapointish.bag.oncarlos.com")]
+	id, ok := p.Identities[identityKey(d.Region, "harbourmail.bag.oncarlos.com")]
 	if !ok {
 		t.Fatal("no identity recorded at the provisioner")
 	}
@@ -277,7 +277,7 @@ func TestEnsureDomainRefusesInvalidAccount(t *testing.T) {
 	s, p, w := release.NewDirStore(t.TempDir()), NewMemProvisioner("1"), dnsrec.NewMemWriter()
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(), "../evil", "seapointish", "seapointish.bag.oncarlos.com", now); err == nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(), "../evil", "harbourmail", "harbourmail.bag.oncarlos.com", now); err == nil {
 		t.Fatal("EnsureDomain accepted an invalid account")
 	}
 	if p.Tenants["../evil"] || p.Tenants[TenantName("../evil")] {
@@ -296,7 +296,7 @@ func TestEnsureDomainCreatesPrefixedTenant(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 
 	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
 	if !p.Tenants["carlos-bag"] {
@@ -312,7 +312,7 @@ func TestEnsureDomainRefusesInvalidApp(t *testing.T) {
 	s, p, w := release.NewDirStore(t.TempDir()), NewMemProvisioner("1"), dnsrec.NewMemWriter()
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(), "bag", "../evil", "seapointish.bag.oncarlos.com", now); err == nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(), "bag", "../evil", "harbourmail.bag.oncarlos.com", now); err == nil {
 		t.Fatal("EnsureDomain accepted an invalid app")
 	}
 }
@@ -353,17 +353,17 @@ func TestEnsureDomainRepairsAPartialPublish(t *testing.T) {
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	d := testDeployment()
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err == nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err == nil {
 		t.Fatal("EnsureDomain succeeded despite a mid-publish failure")
 	}
 	if len(inner.Records) != 3 {
 		t.Fatalf("published %d records before the failure, want 3", len(inner.Records))
 	}
-	if rec, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com"); err != nil || rec != nil {
+	if rec, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com"); err != nil || rec != nil {
 		t.Fatalf("a partial publish left a record claiming DNS that is not fully there: %+v", rec)
 	}
 
-	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+	if _, _, err := EnsureDomain(ctx, s, p, w, d, "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("re-run did not repair: %v", err)
 	}
 	if len(inner.Records) != 6 {
