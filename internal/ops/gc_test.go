@@ -103,3 +103,43 @@ func TestGCReportFailsOnCollectionError(t *testing.T) {
 		t.Errorf("output should not claim 1 file collected on error; got:\n%s", output)
 	}
 }
+
+func TestResolveRegistryPathRefusesAbsent(t *testing.T) {
+	_, err := resolveRegistryPath("", "")
+	if err == nil {
+		t.Errorf("resolveRegistryPath should refuse missing registry")
+	}
+	if !strings.Contains(err.Error(), "no registry") {
+		t.Errorf("error should name the missing registry; got: %v", err)
+	}
+}
+
+func TestResolveRegistryPathAcceptsExistent(t *testing.T) {
+	dir := t.TempDir()
+	regFile := dir + "/registry.db"
+	if err := os.WriteFile(regFile, []byte{}, 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rp, err := resolveRegistryPath(regFile, "")
+	if err != nil {
+		t.Errorf("resolveRegistryPath should accept existent registry: %v", err)
+	}
+	if rp != regFile {
+		t.Errorf("should return path unchanged; got %s want %s", rp, regFile)
+	}
+}
+
+func TestResolveRegistryPathFallsBackToData(t *testing.T) {
+	dir := t.TempDir()
+	regFile := dir + "/registry.db"
+	if err := os.WriteFile(regFile, []byte{}, 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rp, err := resolveRegistryPath("", dir)
+	if err != nil {
+		t.Errorf("resolveRegistryPath should resolve from data dir: %v", err)
+	}
+	if rp != regFile {
+		t.Errorf("should resolve to <data>/registry.db; got %s want %s", rp, regFile)
+	}
+}

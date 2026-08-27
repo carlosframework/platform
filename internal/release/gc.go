@@ -283,7 +283,7 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 
 func removeIfPresent(path string) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("gc: remove %s: %w", path, err)
+		return fmt.Errorf("gc: %w", err)
 	}
 	return nil
 }

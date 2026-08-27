@@ -32,12 +32,9 @@ func runGC(args []string) {
 	optDir := fs.String("opt", release.OptDir(), "on-box install root holding versions/ and live/")
 	_ = fs.Parse(args)
 
-	rp := *regPath
-	if rp == "" {
-		rp = dataDir(*data) + "/registry.db"
-	}
-	if _, err := os.Stat(rp); err != nil {
-		log.Fatalf("gc: no registry at %s", rp)
+	rp, err := resolveRegistryPath(*regPath, *data)
+	if err != nil {
+		log.Fatalf("%v", err)
 	}
 	reg, err := registry.Open(rp)
 	if err != nil {
@@ -49,8 +46,24 @@ func runGC(args []string) {
 		log.Fatalf("gc: list routes: %v", err)
 	}
 	if err := gcReport(os.Stdout, *optDir, routes, time.Now(), *grace, *dryRun); err != nil {
-		log.Fatalf("gc: %v", err)
+		log.Fatalf("%v", err)
 	}
+}
+
+// resolveRegistryPath picks the registry the sweep will read its pins from and
+// refuses one that does not exist. registry.Open would CREATE a missing
+// database, and an empty registry means "nothing is pinned" to a verb whose
+// only job is deletion — so a mistyped -registry would quietly widen the
+// sweep to every PrevVersion rollback binary not currently symlinked.
+func resolveRegistryPath(regPath, data string) (string, error) {
+	rp := regPath
+	if rp == "" {
+		rp = dataDir(data) + "/registry.db"
+	}
+	if _, err := os.Stat(rp); err != nil {
+		return "", fmt.Errorf("gc: no registry at %s", rp)
+	}
+	return rp, nil
 }
 
 // gcReport is the verb's testable core: select, print, and (unless dryRun)
@@ -82,7 +95,7 @@ func gcReport(w io.Writer, optDir string, routes []registry.Route, now time.Time
 	}
 	fmt.Fprintf(w, "gc: %d file(s) eligible, %s reclaimed, %d error(s)\n", len(cs), release.HumanBytes(freed), len(errs))
 	if len(errs) > 0 {
-		return fmt.Errorf("gc: %d file(s) could not be collected", len(errs))
+		return fmt.Errorf("%d file(s) could not be collected", len(errs))
 	}
 	return nil
 }
