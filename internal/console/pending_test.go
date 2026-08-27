@@ -1,6 +1,10 @@
 package console
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"sort"
 	"strings"
@@ -181,5 +185,70 @@ func TestPendingChangeExpiryAndExecution(t *testing.T) {
 	}
 	if got, err := s.PendingChange(pc3.ID, now); err != nil || got != nil {
 		t.Fatalf("PendingChange after DeleteChange = %v, %v, want nil, nil", got, err)
+	}
+}
+
+// TestConfirmChangeRefusalsAreSentinels: ConfirmChange's three refusals are
+// values a caller can test for, not prose it has to grep. The HTTP mapping
+// (refuseConfirm) turns them into 404 / 410 / 409, and a reworded message
+// must not be able to silently downgrade any of those to a 500 that tells a
+// member to "try again" about something that can never succeed.
+func TestConfirmChangeRefusalsAreSentinels(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	accountID := testAccountID()
+
+	if _, _, err := s.ConfirmChange("nosuchid", "paul@keymail.dev", now); !errors.Is(err, ErrNoPendingChange) {
+		t.Errorf("ConfirmChange on an unknown id = %v, want ErrNoPendingChange", err)
+	}
+
+	expiring, err := s.ProposeChange(accountID, "kass", "promote", []byte(`{}`), 2, "paul@keymail.dev", true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = s.ConfirmChange(expiring.ID, "bob@keymail.dev", expiring.ExpiresAt.Add(time.Second))
+	if !errors.Is(err, ErrPendingChangeExpired) {
+		t.Errorf("ConfirmChange past expiry = %v, want ErrPendingChangeExpired", err)
+	}
+	// The id stays in the message: a sentinel is for the caller, the text is
+	// for the log.
+	if err == nil || !strings.Contains(err.Error(), expiring.ID) {
+		t.Errorf("expiry error %v does not name the change", err)
+	}
+
+	done, err := s.ProposeChange(accountID, "kass", "promote", []byte(`{}`), 2, "paul@keymail.dev", true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkExecuted(done.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConfirmChange(done.ID, "bob@keymail.dev", now); !errors.Is(err, ErrPendingChangeExecuted) {
+		t.Errorf("ConfirmChange on an executed change = %v, want ErrPendingChangeExecuted", err)
+	}
+}
+
+// TestRefuseConfirmMapsSentinels: the status each sentinel earns, pinned
+// against errors.Is rather than the wording — the wording here is deliberately
+// nothing like the store's, which is exactly the case substring matching used
+// to get wrong.
+func TestRefuseConfirmMapsSentinels(t *testing.T) {
+	fx := newConsoleFixture(t)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"unknown", fmt.Errorf("wrapped in something else entirely: %w", ErrNoPendingChange), http.StatusNotFound},
+		{"expired", fmt.Errorf("wrapped in something else entirely: %w", ErrPendingChangeExpired), http.StatusGone},
+		{"executed", fmt.Errorf("wrapped in something else entirely: %w", ErrPendingChangeExecuted), http.StatusConflict},
+		{"other", errors.New("database is locked"), http.StatusInternalServerError},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/a/bab/apps/widget/pending/x/confirm", nil)
+		fx.srv.refuseConfirm(rec, req, tc.err)
+		if rec.Code != tc.want {
+			t.Errorf("refuseConfirm(%s) = %d, want %d", tc.name, rec.Code, tc.want)
+		}
 	}
 }

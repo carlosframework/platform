@@ -46,12 +46,24 @@ type PendingChangeView struct {
 // pendingChangeViews folds a store listing into the card's rows, oldest
 // first — PendingChangesFor's own order, unchanged, so the card and the
 // CLI's `carlos pipeline` listing (Task 10) read the same queue the same way.
-func pendingChangeViews(pcs []PendingChange) []PendingChangeView {
+//
+// The two numbers are the ones EXECUTION will use, not the ones the row was
+// written with (PR #258 review, I3): Needed is max(stored quorum, the target
+// channel's current rule) and Confirmed counts only confirmations from
+// current members. Showing the raw row instead let a change sit at "2 of 2"
+// with a live Confirm button and refuse every time it was pressed — a card
+// that says a change is ready when it is not is worse than no card.
+//
+// pipe is the app's pipeline, read ONCE by the caller for the whole listing
+// (nil is fine — a legacy app, or a read that failed: the tally then degrades
+// to the stored quorum, which is exactly what it was before this existed).
+func (s *Server) pendingChangeViews(pcs []PendingChange, pipe *release.Pipeline) []PendingChangeView {
 	out := make([]PendingChangeView, len(pcs))
 	for i, pc := range pcs {
+		confirmed, needed := s.pendingTally(pc, pipe)
 		out[i] = PendingChangeView{
 			ID: pc.ID, Kind: pc.Kind, Summary: pendingSummary(pc),
-			Confirmed: len(pc.Confirms), Needed: pc.Quorum,
+			Confirmed: confirmed, Needed: needed,
 		}
 	}
 	return out
