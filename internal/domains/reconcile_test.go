@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -540,7 +541,7 @@ func TestReconcileStampsDNS(t *testing.T) {
 		case "elsewhere.test":
 			return []string{"198.51.100.9"}, nil
 		default:
-			return nil, errors.New("NXDOMAIN or worse")
+			return nil, errors.New("server misbehaving") // not a *net.DNSError: our lookup failed, not an authoritative answer
 		}
 	}
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
@@ -553,7 +554,9 @@ func TestReconcileStampsDNS(t *testing.T) {
 	for host, want := range map[string]string{
 		"points.test":    "pointing",
 		"elsewhere.test": "elsewhere",
-		"broken.test":    "", // resolver failure is UNKNOWN, never a guess
+		// A non-DNSError resolver failure is OURS, not an authoritative
+		// "no such name" — it must not read as "the customer has no record".
+		"broken.test": "unresolved",
 	} {
 		got := mustGet(t, reg, host)
 		if got.DNSStatus != want {
@@ -734,7 +737,7 @@ func TestReconcileStampsAliasDNS(t *testing.T) {
 		case "elsewhere-alias.test":
 			return []string{"198.51.100.9"}, nil
 		default:
-			return nil, errors.New("NXDOMAIN or worse")
+			return nil, errors.New("server misbehaving") // not a *net.DNSError: our lookup failed, not an authoritative answer
 		}
 	}
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
@@ -747,7 +750,9 @@ func TestReconcileStampsAliasDNS(t *testing.T) {
 	for alias, want := range map[string]string{
 		"points-alias.test":    "pointing",
 		"elsewhere-alias.test": "elsewhere",
-		"broken-alias.test":    "", // resolver failure is UNKNOWN, never a guess
+		// A non-DNSError resolver failure is OURS, not an authoritative
+		// "no such name" — it must not read as "the customer has no record".
+		"broken-alias.test": "unresolved",
 	} {
 		got := aliasByName(t, reg, alias)
 		if got.DNSStatus != want {
@@ -1304,9 +1309,12 @@ func TestStampHealthStandsAlone(t *testing.T) {
 	}
 }
 
-// A resolver failure never overwrites a verdict: the last known verdict
-// and its stamp time stay, so a bad DNS tick cannot unpublish a working
-// custom domain (#287's gate) or launder staleness into "never checked".
+// OUR failure never overwrites a verdict: the last known verdict and its
+// stamp time stay, so a bad DNS tick cannot unpublish a working custom
+// domain (#287's gate) or launder staleness into "never checked".
+//
+// An authoritative NXDOMAIN is the opposite case and DOES stamp — the
+// resolver answered, and the answer is that the record is gone.
 func TestStampHealthHoldsLastVerdictOnResolverFailure(t *testing.T) {
 	reg := regWith(t, registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
 	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "www.customer.test", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
@@ -1331,13 +1339,29 @@ func TestStampHealthHoldsLastVerdictOnResolverFailure(t *testing.T) {
 	if len(aliases) != 1 || aliases[0].DNSStatus != "pointing" || aliases[0].DNSCheckedAt != 1000 {
 		t.Errorf("alias after resolver failure = %+v; want pointing @1000", aliases)
 	}
-	// A never-checked row still records unknown, so "unknown" stays honest.
+	// A never-checked row records that we could not check — "unresolved",
+	// not "" — so the operator can tell our outage from a missing record.
 	fresh := regWith(t, registry.Route{Host: "new.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
 	if err := domains.StampHealth(context.Background(), fresh, broken, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustGet(t, fresh, "new.acct.oncarlos.test"); got.DNSStatus != "" || got.DNSCheckedAt != 2000 {
-		t.Errorf("fresh row = %q @%d; want \"\" @2000", got.DNSStatus, got.DNSCheckedAt)
+	if got := mustGet(t, fresh, "new.acct.oncarlos.test"); got.DNSStatus != "unresolved" || got.DNSCheckedAt != 2000 {
+		t.Errorf("fresh row = %q @%d; want unresolved @2000", got.DNSStatus, got.DNSCheckedAt)
+	}
+
+	// And the case the guard must NOT swallow: the customer deleted the
+	// record. NXDOMAIN is an answer, so "pointing" gives way to it. Without
+	// this, a domain that stopped resolving would read "pointing" forever.
+	gone := good
+	gone.Resolve = func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	gone.Now = func() time.Time { return time.Unix(3000, 0) }
+	if err := domains.StampHealth(context.Background(), reg, gone, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "" || got.DNSCheckedAt != 3000 {
+		t.Errorf("route after NXDOMAIN = %q @%d; want \"\" @3000 — an authoritative answer is news", got.DNSStatus, got.DNSCheckedAt)
 	}
 }
 

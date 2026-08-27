@@ -555,11 +555,13 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 // "live" or "pending" and never absent; the two reading columns omit when
 // unstamped, the same unknown-stays-absent convention status.AliasReading
 // itself uses. Guidance is the point-your-DNS-here instruction, present
-// exactly when DNSStatus is anything but "pointing" — the same words and
-// the same condition as the console Settings page (domainGuidance, view.go),
-// so `carlos deploy`'s DNS-guidance exit and the page a member opens next
-// can never tell them two different stories. Additive: a client that
-// predates it simply never decodes it.
+// exactly when DNSStatus is "" (no answer yet) or "elsewhere" (a real,
+// wrong answer) — never "pointing" (nothing to fix) and never "unresolved"
+// (our lookup failed; telling the member to create a record would blame
+// them for our outage). Same condition as the console Settings page
+// (domainGuidance, view.go), so `carlos deploy`'s DNS-guidance exit and the
+// page a member opens next can never tell them two different stories.
+// Additive: a client that predates it simply never decodes it.
 type domainListItem struct {
 	Host          string `json:"host"`
 	Route         string `json:"route"`
@@ -626,7 +628,11 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 			item.DNSStatus = reading.DNSStatus
 			item.CertExpiresAt = reading.CertExpiresAt
 		}
-		if item.DNSStatus != "pointing" {
+		// "unresolved" means the lookup FAILED (our resolver, not the
+		// customer's record) — pointing them at "create this record"
+		// guidance would blame them for our outage. Only "" (no answer
+		// yet) and "elsewhere" (a real, wrong answer) earn guidance.
+		if item.DNSStatus != "pointing" && item.DNSStatus != "unresolved" {
 			item.Guidance = domainGuidance(c.Host, s.dnsTargets())
 		}
 		// Each stamp is a live, sequential, uncancellable-per-call DNS round

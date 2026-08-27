@@ -316,6 +316,13 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 					{"host": "guide.example.com", "route": "default.go.tito.io", "status": "pending",
 						"dns_status": "elsewhere",
 						"guidance":   "Point an A record for guide.example.com at 203.0.113.5. Checks run every few minutes."},
+					// flaky.example.com's lookup FAILED on the box (our resolver,
+					// not the member's record) — the door sends "unresolved" with
+					// no guidance, and TestRunDomainsListRendersUnresolvedHonestly
+					// pins that the CLI prints it as such, never as "pending" (no
+					// answer yet) and never with a "Create:" instruction.
+					{"host": "flaky.example.com", "route": "default.go.tito.io", "status": "live",
+						"dns_status": "unresolved"},
 				},
 			})
 		default:
@@ -381,6 +388,26 @@ func TestRunDomainsAttachPrintsDNSGuidanceWhenNotPointing(t *testing.T) {
 	want := "DNS: elsewhere — Point an A record for guide.example.com at 203.0.113.5. Checks run every few minutes."
 	if out := buf.String(); !strings.Contains(out, want) {
 		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+}
+
+// TestRunDomainsAttachPrintsUnresolvedHonestly: an attach onto a host whose
+// DNS lookup FAILED (our resolver — flaky.example.com's fixed "unresolved"
+// row, no guidance) must complete with that literal status, never with a
+// "Create:" instruction telling the member to fix a record we never even
+// managed to check.
+func TestRunDomainsAttachPrintsUnresolvedHonestly(t *testing.T) {
+	domainsCLIFixture(t)
+	buf := captureStdout(t)
+
+	runDomains([]string{"attach", "-app", "tito", "-route", "default.go.tito.io", "flaky.example.com"})
+
+	out := buf.String()
+	if !strings.Contains(out, "DNS: unresolved") {
+		t.Fatalf("stdout = %q, want a plain \"DNS: unresolved\" line", out)
+	}
+	if strings.Contains(out, "Create:") {
+		t.Fatalf("stdout = %q, must not print guidance for a lookup WE failed", out)
 	}
 }
 
@@ -479,6 +506,42 @@ func TestRunDomainsListPrintsTable(t *testing.T) {
 	}
 	if strings.Contains(plainLine, "yes") {
 		t.Fatalf("pending row = %q, want no wildcard/catchall yes when both are false", plainLine)
+	}
+}
+
+// TestRunDomainsListRendersUnresolvedHonestly pins the CLI's half of the
+// consumer sweep: "unresolved" means the LOOKUP failed on the box (our
+// resolver), not that the member's record is missing — the DNS column must
+// print the literal status, never fall back to "pending" (which means "no
+// answer yet", a different and better state), and the GUIDANCE column must
+// stay "-" since the door sends none for it.
+func TestRunDomainsListRendersUnresolvedHonestly(t *testing.T) {
+	domainsCLIFixture(t)
+	buf := captureStdout(t)
+
+	runDomains([]string{"list", "-app", "tito"})
+
+	var flakyLine string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "flaky.example.com") {
+			flakyLine = l
+		}
+	}
+	if flakyLine == "" {
+		t.Fatal("no row for flaky.example.com")
+	}
+	fields := strings.Fields(flakyLine)
+	if len(fields) < 4 {
+		t.Fatalf("flaky row = %q, too few columns", flakyLine)
+	}
+	if dns := fields[3]; dns != "unresolved" {
+		t.Fatalf("flaky row DNS column = %q, want the literal \"unresolved\" status (not \"pending\")", dns)
+	}
+	if guidance := fields[len(fields)-1]; guidance != "-" {
+		t.Fatalf("flaky row GUIDANCE column = %q, want \"-\" — our lookup failure is not the member's problem to fix", guidance)
+	}
+	if strings.Contains(flakyLine, "Create:") || strings.Contains(flakyLine, "Point an A record") {
+		t.Fatalf("flaky row = %q, must not tell the member to (re)point DNS we failed to check", flakyLine)
 	}
 }
 

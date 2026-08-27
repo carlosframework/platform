@@ -416,6 +416,56 @@ func TestAPIDomainList(t *testing.T) {
 	}
 }
 
+// TestAPIDomainListSuppressesGuidanceForUnresolvedDNS pins the honesty rule
+// this task adds: "unresolved" means the DNS LOOKUP FAILED (our resolver),
+// not that the member's record is missing or wrong. The door must not print
+// "point your DNS here" guidance for it — that would blame the member for
+// our outage. "elsewhere" (a real, wrong answer) still earns guidance, so
+// the suppression is specific to "unresolved" and not a blanket regression.
+func TestAPIDomainListSuppressesGuidanceForUnresolvedDNS(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-unresolved")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "broken.example.com", "go.tito.io")
+	attachDomain(t, fx, member, "wrong.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"broken.example.com": {Route: "go.tito.io", DNSStatus: "unresolved"},
+			"wrong.example.com":  {Route: "go.tito.io", DNSStatus: "elsewhere"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s, want 200", code, out)
+	}
+	var got struct {
+		Domains []struct {
+			Host      string `json:"host"`
+			DNSStatus string `json:"dns_status"`
+			Guidance  string `json:"guidance"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	byHost := map[string]string{}
+	for _, d := range got.Domains {
+		if d.DNSStatus != map[string]string{"broken.example.com": "unresolved", "wrong.example.com": "elsewhere"}[d.Host] {
+			t.Fatalf("%s dns_status = %q, unexpected", d.Host, d.DNSStatus)
+		}
+		byHost[d.Host] = d.Guidance
+	}
+	if g := byHost["broken.example.com"]; g != "" {
+		t.Fatalf("unresolved host got guidance %q, want none — our lookup failure is not the member's problem to fix", g)
+	}
+	if g := byHost["wrong.example.com"]; g == "" {
+		t.Fatal("a real wrong-answer (elsewhere) host must still get point-your-DNS guidance")
+	}
+}
+
 // domainEvents counts this app's audit rows whose action starts "domain-".
 func domainEvents(t *testing.T, fx *consoleFixture) int {
 	t.Helper()

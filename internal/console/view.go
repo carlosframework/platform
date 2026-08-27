@@ -225,7 +225,10 @@ func domainView(rt registry.Route, dns DNSTargets) DomainView {
 	dv := DomainView{Domain: rt.Host, Type: typ, DNS: rt.DNSStatus, TLS: tls}
 	// Guidance only for custom + non-pointing: platform domains are ours to
 	// fix, and a pointing custom domain needs no pointing instructions.
-	if !rt.Platform && rt.DNSStatus != "pointing" {
+	// "unresolved" is excluded too — that means OUR lookup failed, not that
+	// the member's record is missing or wrong, so telling them to (re)point
+	// it would blame them for our outage.
+	if !rt.Platform && rt.DNSStatus != "pointing" && rt.DNSStatus != "unresolved" {
 		dv.Guidance = domainGuidance(rt.Host, dns)
 	}
 	return dv

@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -436,16 +438,23 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			log.Printf("domains: no edge addresses known this pass — DNS stamping stands down rather than stamping every host elsewhere")
 		} else {
 			now := cfg.Now().Unix()
-			// A resolver failure is UNKNOWN (""), and unknown never overwrites a
-			// verdict: one bad DNS tick must not flip a working domain to
-			// "never checked" — the edges-file publisher gates on "pointing"
-			// (#287), so that flip would unpublish every alias fleet-wide for a
-			// cadence. The stamp time is left alone too, so staleness stays
-			// visible (dns_checked_at stops advancing) rather than being
-			// laundered into a fresh unknown.
+			// OUR failure never overwrites a verdict. "unresolved" means the
+			// lookup itself failed (SERVFAIL, timeout, no resolver) — one bad
+			// DNS tick must not flip a working domain, because the edges-file
+			// publisher gates on "pointing" (#287), so that flip would
+			// unpublish every alias fleet-wide for a cadence. The stamp time
+			// is left alone too, so staleness stays visible (dns_checked_at
+			// stops advancing) rather than being laundered into a fresh
+			// unknown.
+			//
+			// An authoritative NXDOMAIN ("") is NOT that case and DOES stamp:
+			// the resolver answered, and the answer is that the record is
+			// gone. A customer who deletes their record must stop reading
+			// "pointing" — refusing that news would be the same lie in the
+			// opposite direction.
 			for _, rt := range routes {
 				status := dnsStatus(cfg.Resolve, rt.Host, edge)
-				if status == "" && rt.DNSStatus != "" {
+				if status == unresolvedDNS && rt.DNSStatus != "" {
 					continue
 				}
 				if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
@@ -454,7 +463,7 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			}
 			for _, a := range aliases {
 				status := dnsStatus(cfg.Resolve, a.Alias, edge)
-				if status == "" && a.DNSStatus != "" {
+				if status == unresolvedDNS && a.DNSStatus != "" {
 					continue
 				}
 				if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
@@ -482,14 +491,32 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 	return nil
 }
 
-// dnsStatus resolves host through resolve and classifies the answer against
-// edge: a resolver failure is UNKNOWN ("") — never a guess — an edge-IP match
-// is "pointing", anything else is "elsewhere". Shared by the route and alias
-// loops in section 4 so the two verdicts can never drift apart.
+// unresolvedDNS is the stamp for "we could not look this up" as distinct
+// from "the resolver says there is no such record". The distinction is the
+// difference between blaming the customer and owning the outage.
+const unresolvedDNS = "unresolved"
+
+// dnsStatus resolves host and classifies the answer against edge. Three
+// distinct unknowns, deliberately:
+//
+//   - "" — the resolver answered authoritatively that the name does not
+//     exist. The customer has not created the record yet; guidance is right.
+//   - unresolvedDNS — the lookup FAILED (SERVFAIL, timeout, no resolver).
+//     That is OUR problem, and telling the customer their record is missing
+//     would blame them for our outage. Section 4 never lets it overwrite an
+//     existing verdict.
+//   - "elsewhere"/"pointing" — a real answer, judged against the set.
+//
+// Shared by the route and alias loops in section 4 so the two verdicts can
+// never drift apart.
 func dnsStatus(resolve func(host string) ([]string, error), host string, edge map[string]bool) string {
 	ips, err := resolve(host)
 	if err != nil {
-		return ""
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return ""
+		}
+		return unresolvedDNS
 	}
 	for _, ip := range ips {
 		if edge[ip] {
@@ -843,6 +870,10 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 // covering wildcard file, so the apex never matches its own wildcard.
 func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
 	perHost := certExpiry(filepath.Join(acmeDir, host))
+	rsa := certExpiry(filepath.Join(acmeDir, host+"+rsa"))
+	if rsa > perHost {
+		perHost = rsa
+	}
 	wildcard := int64(0)
 	if i := strings.IndexByte(host, '.'); i > 0 {
 		parent := strings.ToLower(host[i+1:])

@@ -15,9 +15,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -112,6 +114,53 @@ func TestCertExpiryWildcardFallback(t *testing.T) {
 	// The apex itself must NOT match its own wildcard.
 	if got := hostCertExpiry(dir, "woodstar.app", "oncarlos.com"); got != 0 {
 		t.Fatalf("apex must not claim the wildcard: got %d, want 0", got)
+	}
+}
+
+// A host whose only cert is the RSA variant (autocert writes <host>+rsa
+// alongside <host> when a client can't do ECDSA) has a cert. Reading it as
+// certless would hold it at "issuing cert" forever.
+func TestHostCertExpiryFindsTheRSAVariant(t *testing.T) {
+	dir := t.TempDir()
+	notAfter := time.Now().Add(45 * 24 * time.Hour).Truncate(time.Second)
+	writeWildcardPEM(t, filepath.Join(dir, "shop.customer.com+rsa"), "shop.customer.com", notAfter)
+	if got := hostCertExpiry(dir, "shop.customer.com", "oncarlos.com"); got != notAfter.Unix() {
+		t.Fatalf("hostCertExpiry = %d, want %d (rsa variant)", got, notAfter.Unix())
+	}
+
+	// The ECDSA per-host file, when it also exists and is LATER, still wins.
+	later := time.Now().Add(80 * 24 * time.Hour).Truncate(time.Second)
+	writeWildcardPEM(t, filepath.Join(dir, "shop.customer.com"), "shop.customer.com", later)
+	if got := hostCertExpiry(dir, "shop.customer.com", "oncarlos.com"); got != later.Unix() {
+		t.Fatalf("hostCertExpiry with later ecdsa file = %d, want %d", got, later.Unix())
+	}
+}
+
+// An authoritative "no such name" is the customer's record not existing yet.
+// A resolver FAILURE is ours. Collapsing both to "" makes the status machine
+// blame the customer for our outage.
+func TestDNSStatusSeparatesNoRecordFromLookupFailure(t *testing.T) {
+	edge := map[string]bool{"1.1.1.1": true}
+
+	notFound := func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	if got := dnsStatus(notFound, "absent.customer.com", edge); got != "" {
+		t.Fatalf("NXDOMAIN = %q, want \"\" (no record yet)", got)
+	}
+
+	servfail := func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+	}
+	if got := dnsStatus(servfail, "unknown.customer.com", edge); got != "unresolved" {
+		t.Fatalf("resolver failure = %q, want \"unresolved\" — our fault, not the customer's", got)
+	}
+
+	plain := func(string) ([]string, error) {
+		return nil, errors.New("boom")
+	}
+	if got := dnsStatus(plain, "other.customer.com", edge); got != "unresolved" {
+		t.Fatalf("non-DNSError failure = %q, want \"unresolved\"", got)
 	}
 }
 

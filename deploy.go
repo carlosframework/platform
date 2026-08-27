@@ -957,8 +957,10 @@ func isConnectionClassFailure(err error) bool {
 //   - DNSStatus != "pointing" (elsewhere, or never checked) WITH guidance:
 //     the DNS-not-pointing report, the console's own Create: text verbatim.
 //
-// A host absent from domains, or present with DNSStatus != "pointing" and
-// no guidance yet (checked, but the console has nothing to say), is
+// A host absent from domains, present with DNSStatus != "pointing" and no
+// guidance yet (checked, but the console has nothing to say), or stamped
+// "unresolved" (OUR lookup failed — not an answer about the member's
+// record, so "Create: ..." would blame them for our outage), is
 // deliberately ok=false — a guessed-at guidance line this call cannot back
 // up would be worse than the generic timeout report already in hand.
 func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcct) (msg string, ok bool) {
@@ -971,6 +973,8 @@ func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcc
 			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
 				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy shortly — the shipped release is already promoted.",
 				host, app, acct.Seg), true
+		case d.DNSStatus == "unresolved":
+			return "", false
 		case d.DNSStatus != "pointing" && d.Guidance != "":
 			return fmt.Sprintf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
 				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy any time — the shipped release is already promoted.",
