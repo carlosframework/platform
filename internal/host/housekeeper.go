@@ -384,7 +384,13 @@ func housekeeperGate() (context.Context, bool) { return theHousekeeper.Load().ga
 // grandfathered with the bucket env is agent-run and gated, but mode
 // "never" — its disk holds a customer's certs, never this deployment's to
 // publish.
-func housekeeperContends() bool { return theHousekeeper.Load().mode != housekeeperNever }
+func housekeeperContends() bool {
+	// Nil-safe like held()/gate(): several agent loops start before
+	// startHousekeeper, and a caller from one of them should read "does not
+	// contend", not panic.
+	hk := theHousekeeper.Load()
+	return hk != nil && hk.mode != housekeeperNever
+}
 
 // startHousekeeper arms the election for this process and returns its
 // stand-down. Called once from RunAgent, before the loops whose duties it
