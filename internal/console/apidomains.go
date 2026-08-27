@@ -52,8 +52,9 @@ import (
 )
 
 // deniedDomains is the deny list every attach is checked against: the
-// operator's own CONSOLE_DENY_DOMAINS entries, plus the three names this
-// console can derive without being told (spec §5: "all derived from
+// operator's CONSOLE_DENY_DOMAINS entries (cmd/console folds the tunnel
+// hostname into those), plus the names this console can derive without
+// being told (spec §5: "all derived from
 // console/deployment config, not hardcoded").
 //
 // The derived three are not optional and not the operator's to forget:
@@ -135,11 +136,11 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 	}
 	if len(recs) == 0 {
 		jsonError(w, http.StatusBadRequest,
-			"specify -route: the app has no instance records to default to — name the route hostname to attach to")
+			"specify --route: the app has no instance records to default to — name the route hostname to attach to")
 		return "", false
 	}
 	jsonError(w, http.StatusBadRequest,
-		"specify -route: the app has "+strconv.Itoa(len(recs))+" instances")
+		"specify --route: the app has "+strconv.Itoa(len(recs))+" instances")
 	return "", false
 }
 

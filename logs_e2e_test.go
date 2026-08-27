@@ -126,7 +126,7 @@ func TestE2ELogsThroughConsole(t *testing.T) {
 	buf.Reset()
 	runLogs([]string{"-app", "titogo", "-account", "ops", "-stream", "platform"})
 	if out := buf.String(); strings.Contains(out, "listening on socket") || !strings.Contains(out, "wake failed") {
-		t.Fatalf("-stream platform: %q", out)
+		t.Fatalf("--stream platform: %q", out)
 	}
 
 	// -f follows: a line shipped between polls arrives; the poll cap is the

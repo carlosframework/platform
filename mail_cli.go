@@ -11,7 +11,7 @@
 //
 //   - `enable` and `domains add` do not return the moment SES accepts a
 //     domain — they POLL verification until SES actually says "verified",
-//     or a -timeout expires. A member who ran this command and got exit 0
+//     or a --timeout expires. A member who ran this command and got exit 0
 //     must be able to trust that email works; finding out otherwise from a
 //     bounced sign-in link is exactly the failure the rule exists to
 //     prevent, so a timeout is log.Fatal, never a quiet "started
@@ -57,26 +57,26 @@ import (
 
 const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|rotate|pause|resume> [flags]
 
-  enable -app <a> [-env-prefix <PREFIX>] [-from <addr>] [-domain <d>] [-timeout <dur>]
+  enable --app <a> [--env-prefix <PREFIX>] [--from <addr>] [--domain <d>] [--timeout <dur>]
                           declare, ensure a sending domain, wait for it to
                           verify, then enable delivery — the one-command
-                          path. -domain defaults to the domain half of
-                          -from; -from defaults to noreply@<domain> when
-                          only -domain is given. On a custom domain, the
+                          path. --domain defaults to the domain half of
+                          --from; --from defaults to noreply@<domain> when
+                          only --domain is given. On a custom domain, the
                           record set to publish is printed once, then this
-                          keeps polling (default 10m, -timeout to change)
+                          keeps polling (default 10m, --timeout to change)
                           until SES confirms it or the wait gives up — a
                           gave-up wait exits non-zero naming what SES has
                           not confirmed (DKIM, MAIL FROM, or sending).
-  domains add -app <a> [-timeout <dur>] <domain>
+  domains add --app <a> [--timeout <dur>] <domain>
                           the domain half of enable on its own: ensure a
                           sending domain for an app already declared, print
                           the record set on a custom domain, and poll to
                           verified the same way.
-  status -app <a>         domains and their per-region verification state,
+  status --app <a>         domains and their per-region verification state,
                           today's counts against the cap, and the pause
                           state.
-  test -app <a> -to <addr>
+  test --app <a> --to <addr>
                           send a REAL message and report the result — the
                           verify half of the no-infra rule: this is the
                           command that proves email actually works, not
@@ -85,27 +85,27 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
                           and revoked around the send; it never touches the
                           delivered credential's password, which this CLI
                           cannot read back out.
-  credentials create -app <a> -name <n>
+  credentials create --app <a> --name <n>
                           mint a standalone credential for something not
                           running on CARLOS — a laptop, a cron box. Shown
                           ONCE, on this command's stdout, and nowhere else.
-  credentials list -app <a>
+  credentials list --app <a>
                           the standalone credentials that exist — names and
                           key ids, never a password (status carries this
                           too; a memorable second entry point for it).
-  credentials revoke -app <a> -name <n>
+  credentials revoke --app <a> --name <n>
                           delete one standalone credential and its own IAM
                           principal.
-  rotate -app <a> [-finish]
+  rotate --app <a> [--finish]
                           mint a fresh delivered credential, leaving the old
-                          one live until -finish deletes it.
-  pause -app <a>          stop this app's sending — operator only.
-  resume -app <a>         resume it.
+                          one live until --finish deletes it.
+  pause --app <a>          stop this app's sending — operator only.
+  resume --app <a>         resume it.
 
-  -account <sqid|name>   account the app belongs to (default: your only
+  --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one).
-  -account-id <sqid>     account sqid, matched as a sqid ONLY.
-  -console <origin>      which logged-in console to use (only needed with
+  --account-id <sqid>     account sqid, matched as a sqid ONLY.
+  --console <origin>      which logged-in console to use (only needed with
                          several).
 
 Signed-in only (carlos auth login): email lives in the console's own
@@ -156,7 +156,7 @@ func requireMailAPISession(consoleFlag string) *apiSession {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). email is a member/operator verb with\n" +
 			"no direct-bucket equivalent — the record lives in the console's deployment bucket, and enabling\n" +
 			"or adding a domain calls out to the deployment's own SES estate, an authority only the console\n" +
-			"can exercise. Unset the store env and run: carlos auth login -console <url>.")
+			"can exercise. Unset the store env and run: carlos auth login --console <url>.")
 	}
 	return sess
 }
@@ -359,7 +359,7 @@ func (s *apiSession) emailStatus(ctx context.Context, a apiAcct, app string) (ap
 	if status != http.StatusOK {
 		// Even the "not declared" 404 carries the app's default sending
 		// host (I4, review follow-up) — `carlos email enable` with no
-		// -from needs it on the very FIRST call, before anything has ever
+		// --from needs it on the very FIRST call, before anything has ever
 		// been declared, which is exactly when this branch fires. Best
 		// effort: an unparseable body just leaves DefaultHost empty, same
 		// as a deployment with no platform suffix configured.
@@ -519,7 +519,7 @@ func pathEscape(s string) string {
 // domainVerifyInterval bounds polling frequency: the domain-verify door is
 // rate-limited at 30 writes/minute per address (cliWriteBurst,
 // authcli.go), shared with declare and domain-ensure's own calls in the
-// same run. 5s keeps a full -timeout worth of polling (up to 120 calls over
+// same run. 5s keeps a full --timeout worth of polling (up to 120 calls over
 // the default 10m) comfortably under that budget every window, with room
 // left for the other calls this same invocation makes.
 const domainVerifyInterval = 5 * time.Second
@@ -577,11 +577,11 @@ func waitForDomainVerified(ctx context.Context, verify func(context.Context) (ap
 			return nil
 		case "failed":
 			return fmt.Errorf("verification FAILED for %s — SES could not confirm DKIM or MAIL FROM; "+
-				"check the published records and re-run `carlos email domains add -app <a> %s`", domain, domain)
+				"check the published records and re-run `carlos email domains add --app <a> %s`", domain, domain)
 		}
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("timed out after %s waiting for %s to verify — DKIM, MAIL FROM, or sending "+
-				"is still pending at SES; check again with `carlos email status -app <a>`", timeout, domain)
+				"is still pending at SES; check again with `carlos email status --app <a>`", timeout, domain)
 		}
 		wait := domainVerifyInterval
 		if remaining := time.Until(deadline); remaining < wait {
@@ -597,17 +597,18 @@ func waitForDomainVerified(ctx context.Context, verify func(context.Context) (ap
 
 func runEmailEnable(args []string) {
 	fs := flag.NewFlagSet("email enable", flag.ExitOnError)
-	app := fs.String("app", "", "app to enable email for")
+	app := appFlag(fs, "app to enable email for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_SMTP)")
 	from := fs.String("from", "", "the From address this app sends as (default: noreply@ the domain)")
-	domain := fs.String("domain", "", "sending domain to ensure and verify (default: the domain half of -from)")
+	domain := fs.String("domain", "", "sending domain to ensure and verify (default: the domain half of --from)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for domain verification before giving up")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to enable through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos email enable -app <a> [-env-prefix <PREFIX>] [-from <addr>] [-domain <d>] [-timeout <dur>] " +
-		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email enable --app <a> [--env-prefix <PREFIX>] [--from <addr>] [--domain <d>] [--timeout <dur>] " +
+		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("email enable: %v", err)
@@ -633,7 +634,7 @@ func runEmailEnable(args []string) {
 // without a subprocess.
 func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct apiAcct, app, envPrefix, from, domain string, timeout time.Duration) error {
 	// Read first: a re-run after an earlier declare (or a manual `carlos
-	// email domains add`) should not need -from/-domain repeated, and must
+	// email domains add`) should not need --from/--domain repeated, and must
 	// never re-declare a DIFFERENT env prefix once delivered (the door's
 	// own 409 — see handleAPIEmailDeclare's "fixed once delivered" gate).
 	cur, err := sess.emailStatus(ctx, acct, app)
@@ -656,8 +657,8 @@ func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct
 	}
 	// Spec §3's default identity — the app's own host — computed
 	// console-side and carried on cur (I4, review follow-up). Only when
-	// NEITHER -from NOR -domain named anything, and no prior declaration
-	// supplied one either: this is what makes `carlos email enable -app
+	// NEITHER --from NOR --domain named anything, and no prior declaration
+	// supplied one either: this is what makes `carlos email enable --app
 	// X`, with no other flags at all, a one-command story. Empty when
 	// this deployment has no platform suffix configured, in which case
 	// the explicit error below still fires, exactly as before this fix.
@@ -666,7 +667,7 @@ func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct
 		from = "noreply@" + domain
 	}
 	if from == "" {
-		return errors.New("no From address to declare — pass -from, or -domain (defaults From to noreply@<domain>)")
+		return errors.New("no From address to declare — pass --from, or --domain (defaults From to noreply@<domain>)")
 	}
 
 	if _, err := sess.emailDeclare(ctx, acct, app, envPrefix, from); err != nil {
@@ -712,13 +713,14 @@ func runEmailDomains(args []string) {
 
 func runEmailDomainsAdd(args []string) {
 	fs := flag.NewFlagSet("email domains add", flag.ExitOnError)
-	app := fs.String("app", "", "app to add the domain for")
+	app := appFlag(fs, "app to add the domain for")
 	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for verification before giving up")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos email domains add -app <a> [-timeout <dur>] [-account <sqid-or-name>] " +
-		"[-account-id <sqid>] [-console <origin>] <domain>"
+	usage := "usage: carlos email domains add --app <a> [--timeout <dur>] [--account <sqid-or-name>] " +
+		"[--account-id <sqid>] [--console <origin>] <domain>"
 	if fs.NArg() != 1 {
 		log.Fatal(usage)
 	}
@@ -774,12 +776,13 @@ func printPendingRecords(w io.Writer, recs []apiDNSRecord) {
 
 func runEmailStatus(args []string) {
 	fs := flag.NewFlagSet("email status", flag.ExitOnError)
-	app := fs.String("app", "", "app whose email to show")
+	app := appFlag(fs, "app whose email to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos email status -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email status --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("email status: %v", err)
@@ -811,11 +814,11 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 		fmt.Fprintf(w, "  declared: prefix %s, from %s, by %s at %s\n",
 			res.Declared.EnvPrefix, res.Declared.From, res.Declared.By, res.Declared.At.Format(time.RFC3339))
 	} else {
-		mutedf(w, "  not declared — carlos email enable -app %s", res.App)
+		mutedf(w, "  not declared — carlos email enable --app %s", res.App)
 	}
 
 	if len(res.Domains) == 0 {
-		mutedf(w, "  no sending domains yet — carlos email domains add -app %s <domain>", res.App)
+		mutedf(w, "  no sending domains yet — carlos email domains add --app %s <domain>", res.App)
 	}
 	for _, d := range res.Domains {
 		regions := make([]string, 0, len(d.Regions))
@@ -859,7 +862,8 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 		if len(eventless) > 0 {
 			warnf(w, "    no SES event destination in %s — sends, bounces and complaints are never counted for this domain, so the daily cap and the automatic pause cannot fire",
 				strings.Join(eventless, ", "))
-			mutedf(w, "    re-run `carlos email domains add -app %s %s` to bind one — it is idempotent and leaves a verified identity verified",
+			mutedf(w, "    re-run `carlos email domains add --app %s %s` to bind one — it binds the event "+
+				"destination and refreshes this app's sending policy together, and leaves a verified identity verified",
 				res.App, d.Domain)
 		}
 	}
@@ -899,10 +903,10 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 			}
 		}
 		if res.PendingFinish {
-			warnf(w, "  a rotation is pending finish — the previous key is still live: carlos email rotate -finish -app %s", res.App)
+			warnf(w, "  a rotation is pending finish — the previous key is still live: carlos email rotate --finish --app %s", res.App)
 		}
 	} else {
-		mutedf(w, "  not enabled yet — carlos email enable -app %s", res.App)
+		mutedf(w, "  not enabled yet — carlos email enable --app %s", res.App)
 	}
 
 	fmt.Fprintf(w, "  today: %d/%d sends, %d delivered, %d bounces, %d complaints, %d rejects\n",
@@ -937,14 +941,15 @@ func printEmailEnabled(w io.Writer, res apiEmailReply) {
 
 func runEmailTest(args []string) {
 	fs := flag.NewFlagSet("email test", flag.ExitOnError)
-	app := fs.String("app", "", "app to send a test message through")
+	app := appFlag(fs, "app to send a test message through")
 	to := fs.String("to", "", "address to send the test message to")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
 	toAddr := strings.TrimSpace(*to)
-	usage := "usage: carlos email test -app <a> -to <addr> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email test --app <a> --to <addr> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if !strings.Contains(toAddr, "@") {
 		log.Fatal(usage)
 	}
@@ -1027,7 +1032,7 @@ func runEmailTestFlow(ctx context.Context, w io.Writer, sess *apiSession, acct a
 	defer func() {
 		if _, rerr := sess.emailCredentialsRevoke(ctx, acct, app, credName); rerr != nil {
 			warnf(w, "could not revoke the temporary test credential %q — remove it with "+
-				"`carlos email credentials revoke -app %s -name %s`: %v", credName, app, credName, rerr)
+				"`carlos email credentials revoke --app %s --name %s`: %v", credName, app, credName, rerr)
 		}
 	}()
 
@@ -1142,13 +1147,14 @@ func runEmailCredentials(args []string) {
 
 func runEmailCredentialsCreate(args []string) {
 	fs := flag.NewFlagSet("email credentials create", flag.ExitOnError)
-	app := fs.String("app", "", "app to mint a standalone credential for")
+	app := appFlag(fs, "app to mint a standalone credential for")
 	credName := fs.String("name", "", "credential name (lowercase, digits, hyphens)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos email credentials create -app <a> -name <n> [-account <sqid-or-name>] " +
-		"[-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email credentials create --app <a> --name <n> [--account <sqid-or-name>] " +
+		"[--account-id <sqid>] [--console <origin>]"
 	name := strings.TrimSpace(*app)
 	if strings.TrimSpace(*credName) == "" {
 		log.Fatal(usage)
@@ -1187,12 +1193,13 @@ func printEmailCredentialsCreate(w io.Writer, res apiEmailCredsReply) {
 
 func runEmailCredentialsList(args []string) {
 	fs := flag.NewFlagSet("email credentials list", flag.ExitOnError)
-	app := fs.String("app", "", "app whose standalone credentials to list")
+	app := appFlag(fs, "app whose standalone credentials to list")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos email credentials list -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email credentials list --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("email credentials list: %v", err)
@@ -1228,13 +1235,14 @@ func printEmailCredentialsList(w io.Writer, sa []apiEmailStandalone) {
 
 func runEmailCredentialsRevoke(args []string) {
 	fs := flag.NewFlagSet("email credentials revoke", flag.ExitOnError)
-	app := fs.String("app", "", "app whose standalone credential to revoke")
+	app := appFlag(fs, "app whose standalone credential to revoke")
 	credName := fs.String("name", "", "credential name to revoke")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos email credentials revoke -app <a> -name <n> [-account <sqid-or-name>] " +
-		"[-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email credentials revoke --app <a> --name <n> [--account <sqid-or-name>] " +
+		"[--account-id <sqid>] [--console <origin>]"
 	name := strings.TrimSpace(*app)
 	if strings.TrimSpace(*credName) == "" {
 		log.Fatal(usage)
@@ -1261,13 +1269,14 @@ func runEmailCredentialsRevoke(args []string) {
 
 func runEmailRotate(args []string) {
 	fs := flag.NewFlagSet("email rotate", flag.ExitOnError)
-	app := fs.String("app", "", "app whose delivered email credential to rotate")
+	app := appFlag(fs, "app whose delivered email credential to rotate")
 	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos email rotate -app <a> [-finish] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos email rotate --app <a> [--finish] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("email rotate: %v", err)
@@ -1296,7 +1305,7 @@ func printEmailRotate(w io.Writer, res apiEmailReply, finish bool) {
 		key = res.Provisioned.KeyID
 	}
 	fmt.Fprintf(w, "%s %s — new key %s\n", c.ok("rotated the email credential for"), res.App, key)
-	mutedf(w, "the old key stays active until `carlos email rotate -finish -app %s`", res.App)
+	mutedf(w, "the old key stays active until `carlos email rotate --finish --app %s`", res.App)
 }
 
 // ---- pause / resume ----------------------------------------------------------
@@ -1307,12 +1316,13 @@ func runEmailPause(args []string, paused bool) {
 		verb = "resume"
 	}
 	fs := flag.NewFlagSet("email "+verb, flag.ExitOnError)
-	app := fs.String("app", "", "app to "+verb)
+	app := appFlag(fs, "app to "+verb)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := fmt.Sprintf("usage: carlos email %s -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]", verb)
+	usage := fmt.Sprintf("usage: carlos email %s --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]", verb)
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("email %s: %v", verb, err)

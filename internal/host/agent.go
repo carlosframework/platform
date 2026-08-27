@@ -131,6 +131,8 @@
 package host
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -266,6 +268,13 @@ func RunAgent(args []string) {
 			Cache:       cache,
 			Materialize: materializeHook(reg, dd),
 			Cgroups:     cgm,
+			// The scheduled-work verbs on every spawned instance's control
+			// socket write to the SAME registry this agent's converger and
+			// runner read (schedule spec §7.2): an app that asks for a
+			// once-timer from inside itself is asking this box's timer table,
+			// so the row is due-indexed by the next tick with nothing in
+			// between. reg satisfies schedule.TimerStore directly.
+			Timers: reg,
 		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
@@ -305,8 +314,39 @@ func RunAgent(args []string) {
 		go publishResidentFleetBindings(fleetStore, identity.Fleet, identity.Label, reg)
 	}
 
-	go adoptLoop(reg, svc)
-	go fastConvergeLoop(reg, svc)
+	// Scheduled work (schedule spec §6.2/§6.3), built ONCE here and shared by
+	// all three legs below: the seed and the fast leg in fastConvergeLoop, the
+	// hourly leg in adoptLoop, and the runner started here. One converger is a
+	// correctness requirement, not tidiness — its etag memory is what makes a
+	// declaration change cheap and a run signal exactly-once, and a second
+	// instance elsewhere would replay or swallow one. The three legs run in
+	// two different goroutines and do overlap (an hourly pass mid-flight when
+	// a console bump fires the fast one); Converger.Pass serializes itself on
+	// its own mutex, so no call site here needs one.
+	//
+	// The two halves arm on different conditions — armSchedule
+	// (schedule_wiring.go) is that switch, and carries the why. In short:
+	// declared schedules live in the bucket, so the converger needs the
+	// deploy store; the RUNNER needs only the registry, because once-timers
+	// are registered by instances on their control socket (mounted above,
+	// Timers: reg, whenever the activator is armed) straight into this box's
+	// rows, and a box that mounts the verb must also fire what it accepts.
+	//
+	// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
+	// a nil one handed to an interface parameter is NOT a nil interface —
+	// the same trap the activator's Logs assignment above avoids.
+	var sink activator.EventSink
+	if logSink != nil {
+		sink = logSink
+	}
+	schedStore, schedErr := openDeployStore(context.Background())
+	sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
+	if sd != nil {
+		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
+	}
+
+	go adoptLoop(reg, svc, sd)
+	go fastConvergeLoop(reg, svc, sd)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
@@ -367,6 +407,11 @@ func RunAgent(args []string) {
 		// stops being the housekeeper. Armed above, so this closure is live
 		// and correct by the time the edge reads it.
 		edge.WithIssuerGate(housekeeperGate),
+		// Whether this box contends in that election AT ALL — the cert
+		// backfill's eligibility (#318). Mode is decided once from the
+		// environment, so the closure is stable; see housekeeperContends
+		// for the fleet-box exclusion it exists to state.
+		edge.WithIssuerContender(housekeeperContends),
 		// This box's own label, for the home map's own-box exclusion
 		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
 		// edgesFileLoop publishes under, deliberately: the map excludes our
@@ -406,6 +451,7 @@ func peekRegistryPath(args []string, dd string) string {
 	fs.String("http", "", "")
 	fs.String("fallback", "", "")
 	fs.Bool("dev", false, "")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	return *regPath
 }
@@ -459,7 +505,11 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 // The activator is taken so the pass can cycle exec-backed instances the way
 // only this process can (see makeRestartRoute); nil is fine — a box with no
 // hibernation armed simply has no children to bounce.
-func adoptLoop(reg *registry.Registry, svc *activator.Service) {
+//
+// sd carries the scheduled-work converger; this loop is its HOURLY floor (the
+// fast one rides the serial in fastConvergeLoop). sd.converge is a no-op when
+// the box has no deploy store — the agent logged that once at arming.
+func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -512,6 +562,13 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart)); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
+		}
+		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
+		// release pass: an app whose schedules.json arrived with a new version
+		// gets its rows against the version that is actually staged. Die-free
+		// per app inside Pass — the joined error is one log line, never fatal.
+		if err := sd.converge(ctx); err != nil {
+			log.Printf("agent: schedule converge (hourly): %v", err)
 		}
 	}
 }
@@ -971,6 +1028,7 @@ type fastDeps struct {
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
+	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1114,6 +1172,8 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     fullPass because it is not release convergence — it restarts what is
 //     already correct — and because it must still run on a box with no
 //     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
+//     The schedule converge (schedule spec §6.2) is a third leg on that same
+//     move, last, for both of the same reasons — see the call site.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -1143,6 +1203,16 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			d.fullPass(ctx)
 			if d.restartLeg != nil {
 				d.restartLeg(ctx)
+			}
+			// The schedule converge rides the same move, after the pass set for
+			// the same reason the restart leg does: a bump can carry a promote
+			// and a `carlos schedule set` at once, and converging schedules
+			// before the version they belong to has staged would write rows
+			// against the outgoing build. Also a separate leg rather than a
+			// member of fullPass — it is not release convergence, and it must
+			// still run on a box with no CARLOS_SECRETS_KEY.
+			if d.scheduleLeg != nil {
+				d.scheduleLeg(ctx)
 			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
@@ -1190,7 +1260,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -1219,6 +1289,16 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	restartCache := map[[2]string]string{}
 	restartSeed(ctx, reg, store, dd, restartCache)
 	restartBounce := bounceFn(svc)
+	// The schedule converge's own seed, on restartSeed's precedent and for the
+	// same shape of reason: the leg below runs only on a serial MOVE, so
+	// without one pass here a box that booted after the bump would carry no
+	// timer rows (and report no status) until the hourly floor in adoptLoop —
+	// up to an hour of a schedule silently not running. It also seeds the
+	// converger's etag memory, which is what makes a run signal older than this
+	// process read as history rather than as a fresh request to run.
+	if err := sd.converge(ctx); err != nil {
+		log.Printf("agent: schedule converge (start): %v", err)
+	}
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
@@ -1253,6 +1333,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 			}
 			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 		},
+		// The schedule leg: converge this box's timer rows from the apps'
+		// declarations. Nil when the box has no scheduled work armed, which
+		// fastTick tolerates.
+		scheduleLeg: scheduleLegFor(sd),
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
 	for {
@@ -1333,6 +1417,7 @@ func peekAcmeCache(args []string) string {
 	fs.String("http", "", "")
 	fs.String("fallback", "", "")
 	fs.Bool("dev", false, "")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	return *acme
 }
@@ -1553,7 +1638,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: %v", err)
 		return
 	}
-	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v", cfg.AppsDomain, cfg.EdgeIPs)
+	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v — health stamps every tick; claims reconcile only while this box holds the housekeeper lease", cfg.AppsDomain, cfg.EdgeIPs)
 	// One line, and it must name the REAL cause: a typo'd key and an absent
 	// one are different problems with different fixes, and this is the only
 	// place an operator learns that purging is not happening.
@@ -1562,14 +1647,50 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	} else if cfg.ReleasePub == nil {
 		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
 	}
+	duty := domainsDuty(func(ctx context.Context) error {
+		return domains.Reconcile(ctx, store, reg, cfg)
+	})
+	fleetBox := shouldSkipPublisherElection(os.Getenv)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := domains.Reconcile(ctx, store, reg, cfg); err != nil {
-			log.Printf("agent: domains pass: %v", err)
+		// The deployment-global half, gated; then the per-box half on EVERY
+		// platform box (#303): DNS and TLS health stamp this box's own
+		// registry from this box's own view, no lease involved, ONCE per
+		// tick — after the duties so a host section 3 just minted is
+		// stamped in the same tick it appeared. Never on a fleet box: it
+		// never contends for the lease for the same reason (housekeeperNever),
+		// and its EdgeIPs fall back to its own address, which would judge
+		// every row "elsewhere".
+		runHousekeeperDuties(housekeeperGate, duty)
+		if !fleetBox {
+			if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
+				log.Printf("agent: domains health: %v", err)
+			}
 		}
 	}
+}
+
+// domainsDuty wraps one domains reconcile pass as a housekeeper duty. The
+// pass is deployment-wide state — materializing routes from claims, minting
+// platform-domain and canary hosts, purging trashed apps — with one correct
+// writer, and since multi-region (spec 2026-08-20) every platform box in a
+// deployment carries PLATFORM_APPS_DOMAIN (the per-account wildcards and the
+// steering probe need it), so an ungated loop would be N reconcilers racing
+// over the same records. Gating on the lease is what makes the env safe to
+// set fleet-wide. (The DNS/TLS health stamps are NOT in this pass: they are
+// per-box, domains.StampHealth, run by domainsLoop on every box — #303.) Single-box
+// deployments are unchanged: the one box always holds the lease. A box that
+// never contends (a fleet box) never runs the pass — which is right, the
+// pass is a platform-box job.
+func domainsDuty(pass func(context.Context) error) housekeeperDuty {
+	return housekeeperDuty{"domains reconcile", func(ctx context.Context) error {
+		if pass == nil {
+			return nil
+		}
+		return pass(ctx)
+	}}
 }
 
 // instancesLoop runs the instance-provisioning reconcile pass forever on the
@@ -2411,6 +2532,7 @@ func RunAdopt(args []string) {
 	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
 	stageOnly := fs.Bool("stage-only", false, "adopt releases without the canary nag: the agent-requested pass (carlos-stage.service)")
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {

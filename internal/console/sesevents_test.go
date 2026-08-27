@@ -712,32 +712,32 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 // the abuse pause: a second, independent way spec §9 stops working.
 
 func TestDomainMatchesEventAcceptsTheIdentitysOwnDomain(t *testing.T) {
-	d := &mail.DomainRecord{Domain: "seapointish.bag.oncarlos.com"}
-	if !domainMatchesEvent(d, "seapointish.bag.oncarlos.com") {
+	d := &mail.DomainRecord{Domain: "harbourmail.bag.oncarlos.com"}
+	if !domainMatchesEvent(d, "harbourmail.bag.oncarlos.com") {
 		t.Fatal("the identity's own domain must match")
 	}
 }
 
 func TestDomainMatchesEventAcceptsTheRecordedMailFromForAnyRegion(t *testing.T) {
 	d := &mail.DomainRecord{
-		Domain: "seapointish.bag.oncarlos.com",
+		Domain: "harbourmail.bag.oncarlos.com",
 		Regions: map[string]*mail.RegionState{
-			"eu-west-1": {MailFrom: "mail-eu-west-1.seapointish.bag.oncarlos.com"},
-			"us-east-1": {MailFrom: "mail-us-east-1.seapointish.bag.oncarlos.com"},
+			"eu-west-1": {MailFrom: "mail-eu-west-1.harbourmail.bag.oncarlos.com"},
+			"us-east-1": {MailFrom: "mail-us-east-1.harbourmail.bag.oncarlos.com"},
 		},
 	}
-	if !domainMatchesEvent(d, "mail-eu-west-1.seapointish.bag.oncarlos.com") {
+	if !domainMatchesEvent(d, "mail-eu-west-1.harbourmail.bag.oncarlos.com") {
 		t.Fatal("the eu-west-1 MAIL FROM subdomain must match")
 	}
-	if !domainMatchesEvent(d, "mail-us-east-1.seapointish.bag.oncarlos.com") {
+	if !domainMatchesEvent(d, "mail-us-east-1.harbourmail.bag.oncarlos.com") {
 		t.Fatal("a second region's MAIL FROM subdomain must match too")
 	}
 }
 
 func TestDomainMatchesEventRefusesAnUnrelatedDomain(t *testing.T) {
 	d := &mail.DomainRecord{
-		Domain:  "seapointish.bag.oncarlos.com",
-		Regions: map[string]*mail.RegionState{"eu-west-1": {MailFrom: "mail-eu-west-1.seapointish.bag.oncarlos.com"}},
+		Domain:  "harbourmail.bag.oncarlos.com",
+		Regions: map[string]*mail.RegionState{"eu-west-1": {MailFrom: "mail-eu-west-1.harbourmail.bag.oncarlos.com"}},
 	}
 	if domainMatchesEvent(d, "unrelated.example.com") {
 		t.Fatal("an unrelated domain must not match — this must stay a match against RECORDED values, never a prefix-strip heuristic")
@@ -751,17 +751,17 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	now := time.Now()
-	if _, err := fx.st.CreateAppIn(OpsAccountID, "seapointish", "paul@keymail.dev", now); err != nil {
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "harbourmail", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
 	rec := &mail.DomainRecord{
-		Domain: "seapointish.bag.oncarlos.com",
+		Domain: "harbourmail.bag.oncarlos.com",
 		Kind:   mail.KindPlatform,
-		Apps:   []string{"seapointish"},
+		Apps:   []string{"harbourmail"},
 		Regions: map[string]*mail.RegionState{
 			"eu-west-1": {
-				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com",
-				MailFrom:    "mail-eu-west-1.seapointish.bag.oncarlos.com",
+				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/harbourmail.bag.oncarlos.com",
+				MailFrom:    "mail-eu-west-1.harbourmail.bag.oncarlos.com",
 				Status:      mail.StatusVerified,
 			},
 		},
@@ -771,11 +771,11 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 		t.Fatal(err)
 	}
 
-	ev := mail.Event{Type: mail.EventSend, Domain: "mail-eu-west-1.seapointish.bag.oncarlos.com", At: now}
+	ev := mail.Event{Type: mail.EventSend, Domain: "mail-eu-west-1.harbourmail.bag.oncarlos.com", At: now}
 	fx.srv.recordAndEnforceMail(ctx, ev)
 
 	day := now.UTC().Format("2006-01-02")
-	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "seapointish", day)
+	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "harbourmail", day)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,9 +16,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -26,22 +28,13 @@ import (
 	"time"
 )
 
-const economicsUsage = `usage: carlos economics bill -month <YYYY-MM> -total <usd> [-line Service=usd ...] [-console <origin>]
+const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> --total <usd> [--line Service=usd ...] [--console <origin>]
+       carlos economics backhaul [--period mtd|last|7d] [--console <origin>]
 
 Records one month's AWS bill for the economics dashboard. Operator only: the
 console answers a non-operator's token with the same bare 404 it gives an
 unknown route (it must not be probeable), so "not found" here almost always
 means your account lacks the fleet-operator bit.
-
-flags:
-  -month   <YYYY-MM>     the billing month, e.g. 2026-08 (required)
-  -total   <usd>         the invoice total in US dollars (required; must be
-                          a finite, non-negative number)
-  -line    Service=usd   one line item, repeatable — e.g.
-                          -line AmazonEC2=55.00 -line AmazonS3=12.30
-                          (amount must be finite and non-negative)
-  -console <origin>      console to record through (signed-in mode only;
-                          default: the only logged-in one)
 
 A manual entry always overwrites whatever the console already holds for that
 month — a previous Cost Explorer pull or an earlier manual entry alike.
@@ -103,7 +96,7 @@ func validAmount(v float64) error {
 	return nil
 }
 
-// validMonth checks -month against the same YYYY-MM shape the console
+// validMonth checks --month against the same YYYY-MM shape the console
 // parses with (time.Parse("2006-01"), handleAPIEconomicsBill) — checked
 // client-side too so a typo'd month fails at the terminal instead of
 // spending a round trip on a request the console is certain to refuse.
@@ -122,11 +115,113 @@ func validMonth(month string) error {
 // exit 2), not the flag-validation log.Fatal (exit 1) every verb below this
 // dispatch uses for its OWN bad arguments.
 func runEconomics(args []string) {
-	if len(args) == 0 || args[0] != "bill" {
+	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, economicsUsage)
 		os.Exit(2)
 	}
-	runEconomicsBill(args[1:])
+	switch args[0] {
+	case "bill":
+		runEconomicsBill(args[1:])
+	case "backhaul":
+		runEconomicsBackhaul(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, economicsUsage)
+		os.Exit(2)
+	}
+}
+
+const economicsBackhaulUsage = `usage: carlos economics backhaul [--period mtd|last|7d] [--console <origin>]
+
+Shows what serving through region edges costs the platform this period:
+the part of every account's egress that was backhauled from its home box
+(usage.EdgeRow's hop subset — inside the egress totals, never on top),
+priced at the rate card's inter-region $/GB (the extra leg; the home box's
+bytes are already egress) and ABSORBED — it is in nobody's bill (#284).
+Operator only; a non-operator's token gets the same bare 404 an unknown
+route gets.
+`
+
+type backhaulReport struct {
+	Period           string            `json:"period"`
+	CoveredDays      int               `json:"covered_days"`
+	PeriodDays       int               `json:"period_days"`
+	EgressGB         float64           `json:"egress_gb"`
+	BackhaulGB       float64           `json:"backhaul_gb"`
+	BackhaulReq1k    float64           `json:"backhaul_requests_1k"`
+	ShareOfEgress    float64           `json:"share_of_egress"`
+	InterRegionGBUSD float64           `json:"inter_region_gb_usd"`
+	AbsorbedUSD      float64           `json:"absorbed_usd"`
+	Accounts         []backhaulAccount `json:"accounts"`
+}
+
+type backhaulAccount struct {
+	Account       string  `json:"account"`
+	Name          string  `json:"name,omitempty"`
+	EgressGB      float64 `json:"egress_gb"`
+	BackhaulGB    float64 `json:"backhaul_gb"`
+	BackhaulReq1k float64 `json:"backhaul_requests_1k"`
+	ShareOfEgress float64 `json:"share_of_egress"`
+	AbsorbedUSD   float64 `json:"absorbed_usd"`
+}
+
+func (s *apiSession) economicsBackhaul(ctx context.Context, period string) (backhaulReport, error) {
+	path := "/api/economics/backhaul"
+	if period != "" {
+		path += "?period=" + url.QueryEscape(period)
+	}
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return backhaulReport{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return backhaulReport{}, errors.New("not found — this needs the fleet-operator bit on your account, " +
+				"or this console predates `carlos economics backhaul` (deploy a console built from current main)")
+		}
+		return backhaulReport{}, apiErrorFromBody(status, body)
+	}
+	var out backhaulReport
+	if err := json.Unmarshal(body, &out); err != nil {
+		return backhaulReport{}, fmt.Errorf("economics backhaul: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+func runEconomicsBackhaul(args []string) {
+	fs := flag.NewFlagSet("economics backhaul", flag.ExitOnError)
+	period := fs.String("period", "", "mtd (default), last, or 7d")
+	consoleFlag := fs.String("console", "", "console to ask (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, economicsBackhaulUsage)
+	fs.Parse(args)
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos economics backhaul works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run: carlos auth login --console <url>.")
+	}
+	printUsing(stdout, sess)
+	rep, err := sess.economicsBackhaul(context.Background(), *period)
+	if err != nil {
+		log.Fatalf("economics backhaul: %v", err)
+	}
+	printBackhaulReport(stdout, rep)
+}
+
+func printBackhaulReport(w io.Writer, rep backhaulReport) {
+	fmt.Fprintf(w, "backhaul %s (%d/%d days covered): %.2f GB of %.2f GB egress (%.1f%%), %.1fk requests — inter-region leg ≈ $%.2f at $%.3f/GB, absorbed\n",
+		rep.Period, rep.CoveredDays, rep.PeriodDays, rep.BackhaulGB, rep.EgressGB, rep.ShareOfEgress*100, rep.BackhaulReq1k, rep.AbsorbedUSD, rep.InterRegionGBUSD)
+	if len(rep.Accounts) == 0 {
+		fmt.Fprintln(w, "no account backhauled anything this period")
+		return
+	}
+	tw := newTable(w)
+	fmt.Fprintln(tw, "ACCOUNT\tNAME\tEGRESS GB\tBACKHAUL GB\tSHARE\tREQ (k)\tABSORBED")
+	for _, a := range rep.Accounts {
+		fmt.Fprintf(tw, "%s\t%s\t%.2f\t%.2f\t%.1f%%\t%.1f\t$%.2f\n", a.Account, a.Name, a.EgressGB, a.BackhaulGB, a.ShareOfEgress*100, a.BackhaulReq1k, a.AbsorbedUSD)
+	}
+	tw.Flush()
 }
 
 // economicsBillResult mirrors handleAPIEconomicsBill's success shape: the
@@ -149,7 +244,7 @@ type economicsBillResult struct {
 // answers a non-operator's token and an unknown route with the SAME bare,
 // bodyless http.NotFound, on purpose — an operator-status probe must not be
 // distinguishable from a stale console. notFoundErr's own generic text
-// ("check -account and -app") does not fit here at all (this door has
+// ("check --account and --app") does not fit here at all (this door has
 // neither flag), so this is the one call in the package that writes its own
 // 404 message rather than reusing it.
 func (s *apiSession) economicsBill(ctx context.Context, month string, total float64, services map[string]float64) (economicsBillResult, error) {
@@ -184,6 +279,7 @@ func runEconomicsBill(args []string) {
 	lines := serviceLines{}
 	fs.Var(lines, "line", "one line item, repeatable: Service=usd")
 	consoleFlag := fs.String("console", "", "console to record through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, economicsUsage)
 	fs.Parse(args)
 
 	set := map[string]bool{}
@@ -195,7 +291,7 @@ func runEconomicsBill(args []string) {
 		log.Fatalf("economics bill: %v", err)
 	}
 	if err := validAmount(*total); err != nil {
-		log.Fatalf("economics bill: -total %v", err)
+		log.Fatalf("economics bill: --total %v", err)
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -205,7 +301,7 @@ func runEconomicsBill(args []string) {
 	if sess == nil {
 		log.Fatal("carlos economics bill works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). The bill is a console-authorized\n" +
-			"write with no bucket equivalent. Unset the store env and run: carlos auth login -console <url>.")
+			"write with no bucket equivalent. Unset the store env and run: carlos auth login --console <url>.")
 	}
 
 	printUsing(stdout, sess)

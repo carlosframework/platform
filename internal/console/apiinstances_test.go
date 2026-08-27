@@ -1978,3 +1978,53 @@ func TestAPIInstanceStoreFailure(t *testing.T) {
 		t.Fatalf("delete refusal leaks the store's error text: %s", out)
 	}
 }
+
+// TestAPIInstanceCreateStaticAtOwnApex pins the shape `carlos deploy -kind
+// static` mints for an app with no route: a kind:static record at the app's
+// OWN platform apex, carrying an explicit channel.
+//
+// The channel is the half worth a test of its own. An omitted channel is
+// defaulted to the manifest's, then to "stable" — and a fresh app's pipeline
+// entry is "edge", so a mint that let the default stand would write a route
+// that follows a channel nothing ever promotes to, with no door able to
+// change it afterwards (the hello.bdn incident, 2026-08-22).
+func TestAPIInstanceCreateStaticAtOwnApex(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-apex")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("static apex create = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Kind != "static" {
+		t.Fatalf("echoed Kind = %q, want static", rec.Kind)
+	}
+	if rec.Channel != "edge" {
+		t.Fatalf("echoed Channel = %q, want the requested edge — an omitted channel falls to stable", rec.Channel)
+	}
+
+	// The bucket copy is what the reconcile pass mints the route from, so it
+	// is the one that has to carry both.
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Kind != "static" || stored.Channel != "edge" {
+		t.Fatalf("stored record = %+v, want kind static on channel edge", stored)
+	}
+	// A static record with no upstream and no unit is the shape ValidateShape
+	// requires; anything the door let through that carried one would wedge
+	// the host.
+	if len(stored.Addrs) != 0 || stored.Unit != "" {
+		t.Fatalf("stored record = %+v, want no upstream and no unit", stored)
+	}
+}

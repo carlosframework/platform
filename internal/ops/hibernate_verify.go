@@ -118,7 +118,7 @@ func VerifyHibernating(ctx context.Context, cfg *activator.Config, hosts []Hiber
 	}
 	if max > 0 && len(hosts) > max {
 		// A silent cap reads as full coverage — say what was left.
-		fmt.Printf("hibernate-verify: %d of %d hosts this run (-max %d); the rest keep their previous verdict\n",
+		fmt.Printf("hibernate-verify: %d of %d hosts this run (--max %d); the rest keep their previous verdict\n",
 			max, len(hosts), max)
 	}
 	return out

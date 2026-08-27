@@ -21,7 +21,7 @@ func logshipFixture(t *testing.T) (release.Store, *applog.Sink) {
 // immutable chunks, each under its own app prefix, decodable and complete.
 func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 	s, sink := logshipFixture(t)
-	sink.App("bde", "lpay", "lpay.bde.oncarlos.com", "hello")
+	sink.App("bde", "ledgerpay", "ledgerpay.bde.oncarlos.com", "hello")
 	sink.Event("bab", "kass", "kass.example.com", applog.LevelInfo, "instance woke")
 
 	pending := make(map[applog.AppKey][]applog.Record)
@@ -31,7 +31,7 @@ func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 		t.Fatalf("flushed apps still pending: %v", pending)
 	}
 
-	for _, app := range []applog.AppKey{{Acct: "bde", App: "lpay"}, {Acct: "bab", App: "kass"}} {
+	for _, app := range []applog.AppKey{{Acct: "bde", App: "ledgerpay"}, {Acct: "bab", App: "kass"}} {
 		keys, err := s.List(context.Background(), applog.Prefix(app.Acct, app.App))
 		if err != nil || len(keys) != 1 {
 			t.Fatalf("chunks for %v: %v (%v)", app, keys, err)
@@ -56,17 +56,17 @@ func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 // bounds that holding.
 func TestLogshipFlushKeepsRecordsWhenTheBucketRefuses(t *testing.T) {
 	_, sink := logshipFixture(t)
-	sink.App("bde", "lpay", "h", "precious")
+	sink.App("bde", "ledgerpay", "h", "precious")
 	pending := make(map[applog.AppKey][]applog.Record)
 	logshipGather(sink, pending)
 	logshipFlush(context.Background(), failingStore{}, pending)
-	k := applog.AppKey{Acct: "bde", App: "lpay"}
+	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
 	if len(pending[k]) != 1 || pending[k][0].Msg != "precious" {
 		t.Fatalf("records lost on failed flush: %v", pending)
 	}
 	// Cap: a long outage trims oldest, keeps the freshest tail.
 	for i := 0; i < logshipMaxPending+10; i++ {
-		sink.App("bde", "lpay", "h", "line")
+		sink.App("bde", "ledgerpay", "h", "line")
 	}
 	logshipGather(sink, pending)
 	if len(pending[k]) != logshipMaxPending {
@@ -84,7 +84,7 @@ func TestLogshipPrune(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
-	k := applog.AppKey{Acct: "bde", App: "lpay"}
+	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
 
 	put := func(box, hour string, seq uint64, size int) string {
 		key := applog.ChunkKey(k.Acct, k.App, box, hour, seq, size)
@@ -117,7 +117,7 @@ func (failingStore) Put(context.Context, string, []byte, string) (string, error)
 
 // TestHourNameOf pins the prefix→name extraction.
 func TestHourNameOf(t *testing.T) {
-	if got := hourNameOf("apps/bde/lpay/logs/box1/2026-08-10-11/"); got != "2026-08-10-11" {
+	if got := hourNameOf("apps/bde/ledgerpay/logs/box1/2026-08-10-11/"); got != "2026-08-10-11" {
 		t.Fatalf("hourNameOf = %q", got)
 	}
 }
@@ -127,7 +127,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
-	k := applog.AppKey{Acct: "bde", App: "lpay"}
+	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
 	key := applog.ChunkKey(k.Acct, k.App, "box1", "2026-08-10-11", 1, 10)
 	if _, err := s.Put(ctx, key, make([]byte, 10), ""); err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	if _, _, err := s.Get(ctx, key); err != nil {
 		t.Fatalf("live chunk pruned: %v", err)
 	}
-	if !strings.HasPrefix(key, "apps/bde/lpay/logs/") {
+	if !strings.HasPrefix(key, "apps/bde/ledgerpay/logs/") {
 		t.Fatalf("key layout drifted: %s", key)
 	}
 }

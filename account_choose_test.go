@@ -9,7 +9,7 @@ import (
 func TestSeveralAccountsErr(t *testing.T) {
 	err := severalAccountsErr([]apiAccountEntry{
 		{Name: "tom@keymail.dev", Sqid: "bdk"}, {Name: "acme", Sqid: "bce"}})
-	want := "you belong to several accounts — say which with -account: tom@keymail.dev (bdk), acme (bce)"
+	want := "you belong to several accounts — say which with --account: tom@keymail.dev (bdk), acme (bce)"
 	if err.Error() != want {
 		t.Fatalf("severalAccountsErr = %q\nwant %q", err, want)
 	}

@@ -99,7 +99,7 @@ func ParseGrants(col string) (Grants, error) {
 			return Grants{}, fmt.Errorf("caps column %q: %w", col, err)
 		}
 		if g.Has(tok) {
-			return Grants{}, fmt.Errorf("caps column %q: %q appears more than once — this column is written only by `carlos route -grant`, so a duplicate means a hand edit", col, tok)
+			return Grants{}, fmt.Errorf("caps column %q: %q appears more than once — this column is written only by `carlos route --grant`, so a duplicate means a hand edit", col, tok)
 		}
 		if tok == HostRoleToken {
 			g.HostRole = true

@@ -760,6 +760,56 @@ func TestBackhaulE2EAcrossTwoEdges(t *testing.T) {
 	})
 }
 
+// ---- attribution: the hop annotation, end to end -----------------------------
+
+// The attribution half of the egress ruling, on the real two-edge scene: a
+// backhauled request is metered ONCE, on the box that holds the route's
+// authoritative row, and that one row also carries the hop annotation. The
+// sending edge records nothing at all for the host — it has no route row and
+// therefore no account or app to bill, which is exactly why the annotation
+// lives here and not there.
+func TestHopServedRequestMetersOnceWithHopCounters(t *testing.T) {
+	s := newBackhaulScene(t)
+	s.converge(t)
+
+	home, sender := NewUsageMeter(), NewUsageMeter()
+	s.a.edge.EnableUsage(home)
+	s.b.edge.EnableUsage(sender)
+
+	resp, body := s.get(t, s.b, "https://"+e2eHomedHost+"/deep?q=1", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if seen := e2eParseApp(t, body); seen.marker != e2eHomeMarker {
+		t.Fatalf("marker = %q, want the home edge's app", seen.marker)
+	}
+
+	rows := home.Drain()
+	row, ok := rows[e2eHomedHost]
+	if !ok {
+		t.Fatalf("the home edge metered nothing for %s: %+v", e2eHomedHost, rows)
+	}
+	if row.Requests != 1 {
+		t.Fatalf("row = %+v, want exactly one request — a hop is ONE metered exchange, not two", row)
+	}
+	if row.BytesOut == 0 {
+		t.Fatalf("row = %+v, want the wire bytes the home edge sent", row)
+	}
+	if row.HopRequests != 1 || row.HopBytesOut != row.BytesOut {
+		t.Fatalf("row = %+v, want the whole exchange annotated as hopped (hop_bytes_out == bytes_out)", row)
+	}
+	if row.HopBytesOut > row.BytesOut || row.HopRequests > row.Requests {
+		t.Fatalf("row = %+v — the hop counters are a subset of the totals", row)
+	}
+
+	// The sending edge is meterless for this host BY DESIGN: no route row, no
+	// identity, so anything it wrote would be unattributed — and a second
+	// Record for one exchange is the double count this arrangement refuses.
+	if got, ok := sender.Drain()[e2eHomedHost]; ok {
+		t.Fatalf("the sending edge metered %+v for a host it has no route for", got)
+	}
+}
+
 // ---- the single-box regression pin -------------------------------------------
 
 // Everything above is dormant on a deployment with one platform box, and this

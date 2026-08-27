@@ -280,7 +280,7 @@ func TestAPIDomainAttachRouteDefault(t *testing.T) {
 		t.Fatalf("ambiguous attach = %d %s, want 400", code, out)
 	}
 	if !strings.Contains(out, "-route") {
-		t.Fatalf("ambiguous attach body = %s, want it to name the -route flag", out)
+		t.Fatalf("ambiguous attach body = %s, want it to name the --route flag", out)
 	}
 	claimAbsent(t, fx, "other.example.com")
 }

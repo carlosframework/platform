@@ -13,8 +13,8 @@ import (
 // is region-specific, so an unqualified "mail." could never hold a second
 // region without ambiguity (spec §7, §8).
 func TestMailFromDomainCarriesTheRegion(t *testing.T) {
-	got := MailFromDomain("seapointish.bag.oncarlos.com", "eu-west-1")
-	want := "mail-eu-west-1.seapointish.bag.oncarlos.com"
+	got := MailFromDomain("harbourmail.bag.oncarlos.com", "eu-west-1")
+	want := "mail-eu-west-1.harbourmail.bag.oncarlos.com"
 	if got != want {
 		t.Fatalf("MailFromDomain = %q, want %q", got, want)
 	}
@@ -27,7 +27,7 @@ func TestMailFromDomainCarriesTheRegion(t *testing.T) {
 // there, and an email record sharing that name could fight it — this is a
 // permanent invariant, not an implementation detail (spec §7).
 func TestNoRecordSitsAtTheDomainApex(t *testing.T) {
-	const domain = "seapointish.bag.oncarlos.com"
+	const domain = "harbourmail.bag.oncarlos.com"
 	for _, r := range RecordSet(domain, "eu-west-1", []string{"t1", "t2", "t3"}, "") {
 		if r.Name == domain {
 			t.Fatalf("record %s %s sits at the apex — it would fight the edge's A record", r.Type, r.Name)
@@ -36,20 +36,20 @@ func TestNoRecordSitsAtTheDomainApex(t *testing.T) {
 }
 
 func TestRecordSetGolden(t *testing.T) {
-	got := RecordSet("seapointish.bag.oncarlos.com", "eu-west-1",
+	got := RecordSet("harbourmail.bag.oncarlos.com", "eu-west-1",
 		[]string{"tok1", "tok2", "tok3"}, "")
 	want := []dnsrec.Record{
-		{Name: "tok1._domainkey.seapointish.bag.oncarlos.com", Type: dnsrec.TypeCNAME,
+		{Name: "tok1._domainkey.harbourmail.bag.oncarlos.com", Type: dnsrec.TypeCNAME,
 			Values: []string{"tok1.dkim.amazonses.com"}, TTL: 300},
-		{Name: "tok2._domainkey.seapointish.bag.oncarlos.com", Type: dnsrec.TypeCNAME,
+		{Name: "tok2._domainkey.harbourmail.bag.oncarlos.com", Type: dnsrec.TypeCNAME,
 			Values: []string{"tok2.dkim.amazonses.com"}, TTL: 300},
-		{Name: "tok3._domainkey.seapointish.bag.oncarlos.com", Type: dnsrec.TypeCNAME,
+		{Name: "tok3._domainkey.harbourmail.bag.oncarlos.com", Type: dnsrec.TypeCNAME,
 			Values: []string{"tok3.dkim.amazonses.com"}, TTL: 300},
-		{Name: "mail-eu-west-1.seapointish.bag.oncarlos.com", Type: dnsrec.TypeMX,
+		{Name: "mail-eu-west-1.harbourmail.bag.oncarlos.com", Type: dnsrec.TypeMX,
 			Values: []string{"10 feedback-smtp.eu-west-1.amazonses.com"}, TTL: 300},
-		{Name: "mail-eu-west-1.seapointish.bag.oncarlos.com", Type: dnsrec.TypeTXT,
+		{Name: "mail-eu-west-1.harbourmail.bag.oncarlos.com", Type: dnsrec.TypeTXT,
 			Values: []string{"v=spf1 include:amazonses.com ~all"}, TTL: 300},
-		{Name: "_dmarc.seapointish.bag.oncarlos.com", Type: dnsrec.TypeTXT,
+		{Name: "_dmarc.harbourmail.bag.oncarlos.com", Type: dnsrec.TypeTXT,
 			Values: []string{"v=DMARC1; p=none; adkim=s; aspf=s"}, TTL: 300},
 	}
 	if len(got) != len(want) {

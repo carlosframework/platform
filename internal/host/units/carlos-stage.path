@@ -7,7 +7,7 @@
 # noticed it immediately — the canary loop's 2-second cadence buys nothing,
 # because the step it is racing to perform is the one it is forbidden.
 #
-# It starts carlos-stage.service — `carlos adopt -stage-only` — deliberately
+# It starts carlos-stage.service — `carlos adopt --stage-only` — deliberately
 # NOT carlos-adopt.service: that unit also prints the canary-TTL nag, an
 # HOURLY visibility feature, and this trigger fires per agent request. Same
 # split, and the same reason, as carlos-adopt.path pointing at

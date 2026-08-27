@@ -311,7 +311,7 @@ func TestConfigE2EThroughConsole(t *testing.T) {
 	if _, err := outsiderSess.configApply(context.Background(), apiAcct{Seg: acctFlag}, app,
 		apiConfigApply{Set: map[string]appconfig.Var{"X": {Kind: "env", Value: "1"}}}); err == nil {
 		t.Fatal("configApply for a non-member address must refuse")
-	} else if !strings.Contains(err.Error(), "not found: check -account and -app") {
+	} else if !strings.Contains(err.Error(), "not found: check --account and --app") {
 		t.Fatalf("non-member refusal = %q, want the membership message", err.Error())
 	}
 }

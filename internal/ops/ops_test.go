@@ -107,7 +107,7 @@ func TestFleetDBsUnitTenantWithoutDBPathIsInvisible(t *testing.T) {
 	}
 	for _, p := range dbs {
 		if strings.Contains(p, "no-db") {
-			t.Fatalf("FleetDBs invented a path for a unit tenant with no -db: %v", dbs)
+			t.Fatalf("FleetDBs invented a path for a unit tenant with no --db: %v", dbs)
 		}
 	}
 }
@@ -710,7 +710,7 @@ func TestReplicaURLsAreUniquePerPath(t *testing.T) {
 // The dataDir glob takes every *.db it finds, which means the box-wide
 // replicator will happily stream anything that lands there — including things
 // that are not tenant databases at all. The flagship has a 410M
-// seapointish-purge-backup.db sitting in /data: a leftover from a purge, owned
+// harbourmail-purge-backup.db sitting in /data: a leftover from a purge, owned
 // by root, matching the glob exactly. Today it is not replicated only because
 // that box's config is hand-written; the moment the generator takes over it
 // would join the replication set and start costing storage forever.
@@ -727,7 +727,7 @@ func TestFleetDBsSkipsUnclaimedFilesAndSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 	claimed := filepath.Join(dir, "app.example.com.db")
-	stray := filepath.Join(dir, "seapointish-purge-backup.db")
+	stray := filepath.Join(dir, "harbourmail-purge-backup.db")
 	for _, p := range []string{claimed, stray} {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)

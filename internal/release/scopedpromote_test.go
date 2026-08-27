@@ -96,7 +96,7 @@ func TestHotfixDoesNotWidenAGrant(t *testing.T) {
 	_, err := sg.PromoteOnLadder(context.Background(), trapStore{t}, "bab", "kass", "stable", "9f3c1ad",
 		PromoteOptions{Hotfix: true})
 	if err == nil {
-		t.Fatal("-hotfix let a canary/edge key promote to stable")
+		t.Fatal("--hotfix let a canary/edge key promote to stable")
 	}
 	assertNamesTheScope(t, err, "stable")
 }

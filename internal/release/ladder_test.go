@@ -99,7 +99,7 @@ func TestPromotionAllowedRefusesSkipsAndNamesHotfix(t *testing.T) {
 			continue
 		}
 		if !strings.Contains(err.Error(), "-hotfix") {
-			t.Errorf("PromotionAllowed(%q, %q) = %q, want the refusal to name -hotfix", c.from, c.to, err)
+			t.Errorf("PromotionAllowed(%q, %q) = %q, want the refusal to name --hotfix", c.from, c.to, err)
 		}
 	}
 }

@@ -71,7 +71,7 @@ func TestReadCapabilitiesRefusals(t *testing.T) {
 	}
 
 	if _, err := readCapabilities(filepath.Join(t.TempDir(), "nope.json"), "keymail"); err == nil {
-		t.Fatal("a missing -capabilities file must be an error, not a silent nil")
+		t.Fatal("a missing --capabilities file must be an error, not a silent nil")
 	}
 
 	// The app name reaches the gate: host_role derives a system user from it,
@@ -88,7 +88,7 @@ func TestReadCapabilitiesRefusals(t *testing.T) {
 func TestReadCapabilitiesHappy(t *testing.T) {
 	got, err := readCapabilities("", "keymail")
 	if err != nil || got != nil {
-		t.Fatalf("no -capabilities = (%+v, %v), want (nil, nil)", got, err)
+		t.Fatalf("no --capabilities = (%+v, %v), want (nil, nil)", got, err)
 	}
 
 	got, err = readCapabilities(writeCapsFile(t,
@@ -152,7 +152,7 @@ func TestShipDirectModeEmbedsTheCapabilityFile(t *testing.T) {
 		t.Fatalf("read the flagless manifest: %v", err)
 	}
 	if strings.Contains(string(raw), "capabilities") {
-		t.Fatalf("a ship with no -capabilities grew a key:\n%s", raw)
+		t.Fatalf("a ship with no --capabilities grew a key:\n%s", raw)
 	}
 }
 
@@ -455,7 +455,7 @@ func TestBackingRailRefusesUnitBackingOnAStampedRow(t *testing.T) {
 	}
 	// The operator has to be told which flag to undo, or the refusal is a
 	// dead end.
-	if !strings.Contains(err.Error(), "-unit -") {
+	if !strings.Contains(err.Error(), "--unit -") {
 		t.Errorf("refusal %q does not name the clear command", err)
 	}
 	if err := backingRail(stamped, ""); err != nil {
@@ -558,29 +558,29 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 	// A typo must cost nothing and reach nothing.
 	out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "console.servcie")
 	if err == nil {
-		t.Fatalf("route -unit console.servcie: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("route --unit console.servcie: want non-zero exit, got 0\n%s", out)
 	}
 	if got := unitOf("console.carloku.com"); got != "" {
-		t.Fatalf("a refused -unit still wrote %q", got)
+		t.Fatalf("a refused --unit still wrote %q", got)
 	}
 
 	// -dry-run runs the rail and prints the plan, writing nothing.
 	out, err = run("route", "-registry", regPath, "-host", "console.carloku.com",
 		"-unit", "console.service", "-dry-run")
 	if err != nil {
-		t.Fatalf("route -unit -dry-run: %v\n%s", err, out)
+		t.Fatalf("route --unit --dry-run: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "console.service") {
 		t.Errorf("dry run output = %q, want it to name the unit", out)
 	}
 	if got := unitOf("console.carloku.com"); got != "" {
-		t.Fatalf("-dry-run wrote %q", got)
+		t.Fatalf("--dry-run wrote %q", got)
 	}
 
 	// The real stamp — the command the deploy runs on each box.
 	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
 		"-unit", "console.service"); err != nil {
-		t.Fatalf("route -unit console.service: %v\n%s", err, out)
+		t.Fatalf("route --unit console.service: %v\n%s", err, out)
 	}
 	if got := unitOf("console.carloku.com"); got != "console.service" {
 		t.Fatalf("Unit = %q after the stamp, want console.service", got)
@@ -627,10 +627,10 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 
 	// And the clear door, so a mis-stamp is reversible.
 	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
-		t.Fatalf("route -unit -: %v\n%s", err, out)
+		t.Fatalf("route --unit -: %v\n%s", err, out)
 	}
 	if got := unitOf("console.carloku.com"); got != "" {
-		t.Fatalf("Unit = %q after -unit -, want it cleared", got)
+		t.Fatalf("Unit = %q after --unit -, want it cleared", got)
 	}
 
 	// The pair rail through the real binary, in both orders. Neither door may
@@ -640,7 +640,7 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 	out, err = run("add", "-registry", regPath, "-app", "kass", "-backing", "unit",
 		"-unit", "bespoke.service", "-db", filepath.Join(tmp, "t.db"), "pair.example.com")
 	if err == nil {
-		t.Fatalf("add -backing unit -unit bespoke.service: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("add --backing unit --unit bespoke.service: want non-zero exit, got 0\n%s", out)
 	}
 	if !strings.Contains(out, "carlos-app@") {
 		t.Errorf("add refusal = %q, want it to name the unit that already owns the process", out)
@@ -651,7 +651,7 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 	}
 	out, err = run("route", "-registry", regPath, "-host", "tenant.example.com", "-unit", "bespoke.service")
 	if err == nil {
-		t.Fatalf("route -unit on a unit-backed route: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("route --unit on a unit-backed route: want non-zero exit, got 0\n%s", out)
 	}
 	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
 		"-unit", "console.service"); err != nil {
@@ -659,9 +659,9 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 	}
 	out, err = run("route", "-registry", regPath, "-host", "console.carloku.com", "-backing", "unit")
 	if err == nil {
-		t.Fatalf("route -backing unit on a unit-stamped route: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("route --backing unit on a unit-stamped route: want non-zero exit, got 0\n%s", out)
 	}
-	if !strings.Contains(out, "-unit -") {
+	if !strings.Contains(out, "--unit -") {
 		t.Errorf("backing refusal = %q, want it to name the clear command", out)
 	}
 	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
@@ -674,10 +674,10 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 		name string
 		args []string
 	}{
-		{"with -channel", []string{"-host", "console.carloku.com", "-unit", "console.service", "-channel", "stable"}},
-		{"with -backing", []string{"-host", "console.carloku.com", "-unit", "console.service", "-backing", "unit"}},
-		{"with -hibernate", []string{"-host", "console.carloku.com", "-unit", "console.service", "-hibernate"}},
-		{"bulk -app", []string{"-app", "console", "-unit", "console.service"}},
+		{"with --channel", []string{"-host", "console.carloku.com", "-unit", "console.service", "-channel", "stable"}},
+		{"with --backing", []string{"-host", "console.carloku.com", "-unit", "console.service", "-backing", "unit"}},
+		{"with --hibernate", []string{"-host", "console.carloku.com", "-unit", "console.service", "-hibernate"}},
+		{"bulk --app", []string{"-app", "console", "-unit", "console.service"}},
 		{"empty value", []string{"-host", "console.carloku.com", "-unit", ""}},
 		{"unknown host", []string{"-host", "nosuch.example.com", "-unit", "console.service"}},
 	} {
@@ -763,7 +763,7 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	out, err := run("add", "-registry", regPath, "-app", "kass",
 		"-addr", "127.0.0.1:9001", host)
 	if err == nil {
-		t.Fatalf("re-add with -addr over an established Addrs set: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("re-add with --addr over an established Addrs set: want non-zero exit, got 0\n%s", out)
 	}
 	if !strings.Contains(out, "carlos instances set-upstreams") {
 		t.Errorf("refusal = %q, want it to name carlos instances set-upstreams", out)
@@ -784,7 +784,7 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	// this box-local verb only carries what its own flags set, and the
 	// refusal above is -addr-specific, not a blanket lockout of the host.
 	if out, err := run("add", "-registry", regPath, "-app", "kass", host); err != nil {
-		t.Fatalf("re-add with no -addr: %v\n%s", err, out)
+		t.Fatalf("re-add with no --addr: %v\n%s", err, out)
 	}
 	rt, err = reg.Get(host)
 	if err != nil || rt == nil {
@@ -810,14 +810,14 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	}
 	if out, err := run("add", "-registry", regPath, "-app", "kass",
 		"-addr", "127.0.0.1:9200", solo); err != nil {
-		t.Fatalf("re-add solo with -addr (no established Addrs set): %v\n%s", err, out)
+		t.Fatalf("re-add solo with --addr (no established Addrs set): %v\n%s", err, out)
 	}
 	soloRt, err := reg.Get(solo)
 	if err != nil || soloRt == nil {
 		t.Fatalf("get solo: %+v, %v", soloRt, err)
 	}
 	if soloRt.Addr != "127.0.0.1:9200" {
-		t.Errorf("solo Addr = %q, want the second -addr to have won", soloRt.Addr)
+		t.Errorf("solo Addr = %q, want the second --addr to have won", soloRt.Addr)
 	}
 }
 
@@ -900,7 +900,7 @@ func TestShipMintsFromTargetDirect(t *testing.T) {
 		t.Fatalf("manifest label = %q, want %q", m.Label, "fixing modals")
 	}
 	if m.Notes != "modals close on escape now" {
-		t.Fatalf("manifest notes = %q, want the -notes text", m.Notes)
+		t.Fatalf("manifest notes = %q, want the --notes text", m.Notes)
 	}
 
 	// The counter comes off what has been SHIPPED, so a second ship under the
@@ -922,7 +922,7 @@ func TestShipNoTargetNoVersionFatal(t *testing.T) {
 	run, _ := versioningCLI(t)
 	out, err := run("ship", "-app", "kass", versioningArtifact(t, "build one"))
 	if err == nil {
-		t.Fatalf("ship with no -version and no target succeeded:\n%s", out)
+		t.Fatalf("ship with no --version and no target succeeded:\n%s", out)
 	}
 	if !strings.Contains(out, "carlos version target") {
 		t.Fatalf("refusal does not name `carlos version target`:\n%s", out)
@@ -1058,9 +1058,9 @@ func TestNotesFileAndNotesConflict(t *testing.T) {
 	out, err := run("ship", "-app", "kass", "-version", "9f3c1ad",
 		"-notes", "inline", "-notes-file", notes, versioningArtifact(t, "build one"))
 	if err == nil {
-		t.Fatalf("ship accepted both -notes and -notes-file:\n%s", out)
+		t.Fatalf("ship accepted both --notes and --notes-file:\n%s", out)
 	}
 	if !strings.Contains(out, "-notes-file") {
-		t.Fatalf("refusal does not name -notes-file:\n%s", out)
+		t.Fatalf("refusal does not name --notes-file:\n%s", out)
 	}
 }

@@ -30,31 +30,31 @@ func TestAttachCommands(t *testing.T) {
 		// is the platform pin or a custom domain, and no enable step is owed.
 		name: "enabled platform domain", domain: "bab.oncarlos.test",
 		appsDomain: "oncarlos.test", sqid: "bab",
-		wantCreate: "carlos instances create -app echo -host <name>.bab.oncarlos.test -channel canary/rc",
+		wantCreate: "carlos instances create --app echo --host <name>.bab.oncarlos.test --channel canary/rc",
 	}, {
 		name: "enabled custom domain", domain: "go.tito.io",
 		appsDomain: "oncarlos.test", sqid: "bab",
-		wantCreate: "carlos instances create -app echo -host <name>.go.tito.io -channel canary/rc",
+		wantCreate: "carlos instances create --app echo --host <name>.go.tito.io --channel canary/rc",
 	}, {
 		// Proven absent: lead with enable, and name the host shape the enable
 		// door will pin — the account's own platform subdomain.
 		name: "absent with apps domain", absent: true,
 		appsDomain: "oncarlos.test", sqid: "bab",
-		wantCreate: "carlos instances create -app echo -host <name>.bab.oncarlos.test -channel canary/rc",
-		wantEnable: "carlos instances enable -app echo",
+		wantCreate: "carlos instances create --app echo --host <name>.bab.oncarlos.test --channel canary/rc",
+		wantEnable: "carlos instances enable --app echo",
 	}, {
 		// Absent and the deployment has no platform apps domain: the enable
 		// door itself refuses (503), so there is no host shape to promise.
 		name: "absent without apps domain", absent: true, sqid: "bab",
-		wantCreate: "carlos instances create -app echo -host <host> -channel canary/rc",
-		wantEnable: "carlos instances enable -app echo",
+		wantCreate: "carlos instances create --app echo --host <host> --channel canary/rc",
+		wantEnable: "carlos instances enable --app echo",
 	}, {
 		// Unreadable manifest: neither enabled nor proven absent. The enable
 		// step must NOT appear — that door is guarded and answers 409 over a
 		// standing manifest, so a transient bucket error must not send an
 		// operator at a refusal.
 		name: "unreadable", appsDomain: "oncarlos.test", sqid: "bab",
-		wantCreate: "carlos instances create -app echo -host <host> -channel canary/rc",
+		wantCreate: "carlos instances create --app echo --host <host> --channel canary/rc",
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			create, enable := attachCommands("echo", "canary/rc", tc.domain, tc.appsDomain, tc.sqid, tc.absent)
@@ -116,7 +116,7 @@ func TestAppPageNamesAPIBackedAttach(t *testing.T) {
 
 	// html/template escapes the <name> placeholder, so assert around it.
 	for _, want := range []string{
-		"carlos instances create -app kass -host ", "bab.oncarlos.test -channel canary/",
+		"carlos instances create --app kass --host ", "bab.oncarlos.test --channel canary/",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, body)

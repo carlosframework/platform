@@ -358,10 +358,10 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string) (dbs []string, 
 	// THE GLOB PROPOSES, THE REGISTRY DISPOSES. A *.db under dataDir is
 	// replicated when a route claims it, or when it is the box's own registry
 	// or console. Anything else is somebody's leftover, and streaming leftovers
-	// off-box costs storage forever: the flagship has a 410M
-	// seapointish-purge-backup.db in /data, root-owned, matching this glob
-	// exactly, which today escapes replication only because that box's config
-	// is still hand-written.
+	// off-box costs storage forever: a box with a hand-written config can
+	// accumulate a large, root-owned, unrelated *.db file in /data that
+	// matches this glob exactly and would otherwise escape replication
+	// silently.
 	//
 	// Skipped files are NAMED to the caller, never dropped in silence — a
 	// database that someone did want, quietly left out, is the precise failure

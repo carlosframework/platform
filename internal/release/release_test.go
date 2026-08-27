@@ -322,7 +322,7 @@ func TestPromoteOnLadderEnforcesOrdering(t *testing.T) {
 		t.Fatalf("v2 (on no rung) -> stable was allowed")
 	}
 	if !strings.Contains(err.Error(), "-hotfix") {
-		t.Fatalf("refusal = %q, want it to name -hotfix", err)
+		t.Fatalf("refusal = %q, want it to name --hotfix", err)
 	}
 	if p, _ := Channel(ctx, s, pub, "bab", "myapp", "stable"); p.Version != "v1" {
 		t.Fatalf("stable moved to %s on a refused promotion", p.Version)
@@ -338,7 +338,7 @@ func TestPromoteOnLadderEnforcesOrdering(t *testing.T) {
 	// -hotfix places it anyway, and says so.
 	res, err = promote("v2", "stable", PromoteOptions{Hotfix: true})
 	if err != nil {
-		t.Fatalf("v2 -> stable -hotfix: %v", err)
+		t.Fatalf("v2 -> stable --hotfix: %v", err)
 	}
 	if !res.Hotfix || res.To != RungStable {
 		t.Fatalf("hotfix result = %+v", res)
@@ -449,7 +449,7 @@ func TestPromotionRecordsAnAuditEntry(t *testing.T) {
 	// A hotfix says so, and the trail keeps what came before it, newest first.
 	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "beta", "v2",
 		PromoteOptions{Actor: "james@keymail.dev", Hotfix: true}); err != nil {
-		t.Fatalf("v2 -> beta -hotfix: %v", err)
+		t.Fatalf("v2 -> beta --hotfix: %v", err)
 	}
 	p, err = Channel(ctx, s, pub, "bab", "myapp", "beta")
 	if err != nil {

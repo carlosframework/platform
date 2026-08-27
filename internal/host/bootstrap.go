@@ -10,6 +10,8 @@
 package host
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"embed"
 	"flag"
 	"fmt"
@@ -116,6 +118,7 @@ func RunBootstrap(args []string) {
 	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
 	var consumers repeatableFlag
 	fs.Var(&consumers, "socket-consumer", "host-app user to enroll in the "+socketsGroup+" group (repeatable); members may dial every instance socket on the box")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	if *offcloud {
 		if err := bootstrapOffcloud(*root, consumers); err != nil {
@@ -184,7 +187,7 @@ func bootstrap(root string, consumers []string) error {
 		// but timers never armed.
 		for _, u := range consumers {
 			if _, err := user.Lookup(u); err != nil {
-				return fmt.Errorf("-socket-consumer %s: no such user (create the host app's user first): %w", u, err)
+				return fmt.Errorf("--socket-consumer %s: no such user (create the host app's user first): %w", u, err)
 			}
 		}
 	}
@@ -283,7 +286,7 @@ func bootstrap(root string, consumers []string) error {
 	fmt.Printf("  wrote %s\n", tmpfilesPath)
 
 	if !live {
-		fmt.Printf("bootstrap: staged under %s — on a real box (-root /) it would also:\n", root)
+		fmt.Printf("bootstrap: staged under %s — on a real box (--root /) it would also:\n", root)
 		// Printed, never run: a staging root is how a LIVE box refreshes its
 		// unit files (pinfra's update-platform-binary.sh stages into
 		// /tmp/carlos-unitstage), so arming anything from here would reach out
