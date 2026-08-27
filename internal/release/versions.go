@@ -148,6 +148,12 @@ func StageArtifact(optDir, acct, ver, app string, data []byte) error {
 	return WriteFileAtomic(VersionPath(optDir, acct, ver, app), data, 0o755)
 }
 
+// stagedManifestSuffix is what a staged binary's manifest sibling is named,
+// relative to the binary itself. Named once because gc.go must recognise a
+// sibling to avoid collecting it alone, and a second spelling of ".manifest
+// .json" would let the two drift into disagreeing about what a sibling IS.
+const stagedManifestSuffix = ".manifest.json"
+
 // StagedManifestPath is the staged binary's SIBLING file:
 //
 //	<opt>/versions/<ver>/[<acct>/]<app>.manifest.json
@@ -156,7 +162,7 @@ func StageArtifact(optDir, acct, ver, app string, data []byte) error {
 // directory shape changes. This is what lets the converge pass read a
 // RUNNING version's capabilities without a bucket round-trip on every tick.
 func StagedManifestPath(optDir, acct, ver, app string) string {
-	return VersionPath(optDir, acct, ver, app) + ".manifest.json"
+	return VersionPath(optDir, acct, ver, app) + stagedManifestSuffix
 }
 
 // StageManifest writes the manifest bytes atomically beside the binary,

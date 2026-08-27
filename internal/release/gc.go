@@ -1,0 +1,205 @@
+// On-box version-store collection (issue #221, spec
+// 2026-08-22-release-gc-design.md §4): which staged binaries under
+// <opt>/versions are safe to unlink, and the unlinking itself.
+//
+// prune.go is the bucket sibling — same posture, different store. Everything
+// here is FAIL CLOSED: any error listing live/, reading the registry, or
+// walking versions/ aborts the whole answer and collects nothing. "Collect
+// what we could see" is exactly the bug that posture prevents, because a
+// live/ that fails to list would otherwise read as "nothing is referenced"
+// and take the running fleet's binaries with it.
+//
+// The ruling this file implements: the version store is a disposable CACHE of
+// the bucket, not a local rollback archive. ensureStaged re-downloads and
+// sha256-verifies any missing version, so retention here is expressed as
+// "referenced or recent" rather than as prune.go's keep-N.
+package release
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// DefaultGCGrace protects anything staged more recently than this, whatever
+// references it. It is the race guard: ensureStaged writes the binary BEFORE
+// the live symlink is swapped, so a sweep landing in that gap would otherwise
+// delete the very version it is about to point at. A day is far above the
+// hourly adopt cadence, so a stage whose symlink swap failed gets many passes
+// to retry before its bytes are ever considered.
+const DefaultGCGrace = 24 * time.Hour
+
+// Collectable is one staged file the sweep may remove: its absolute path and
+// the bytes it occupies, so a dry-run totals them without a second stat pass.
+type Collectable struct {
+	Path  string
+	Bytes int64
+}
+
+// GCEligible returns the staged files under <opt>/versions that are safe to
+// delete, oldest first — a deterministic order, so two dry-runs of an
+// unchanged box print the same list.
+//
+// A file is protected if it is any of:
+//
+//   - the target of any symlink under <opt>/live (running units, exec
+//     children, cold-wake materialization, and the alias links adoption mints
+//     that nothing execs — every execution path in the tree resolves one)
+//   - named by any route's Version or PrevVersion, the same pins
+//     retentionPass hands PruneEligible as alsoProtected
+//   - newer than grace
+//
+// Manifest siblings are never selected on their own: they travel with their
+// binary in Collect. An absent version store is not an error — a box that has
+// never adopted anything has nothing to collect.
+func GCEligible(optDir string, routes []registry.Route, now time.Time, grace time.Duration) ([]Collectable, error) {
+	root := versionsDir(optDir)
+	if _, err := os.Stat(root); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("gc: version store: %w", err)
+	}
+	protected, err := liveTargets(optDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, rt := range routes {
+		if rt.App == "" {
+			continue
+		}
+		acct := RouteAccount(rt)
+		for _, v := range []string{rt.Version, rt.PrevVersion} {
+			if v == "" {
+				continue
+			}
+			protected[filepath.Clean(VersionPath(optDir, acct, v, rt.App))] = true
+		}
+	}
+
+	cutoff := now.Add(-grace)
+	type candidate struct {
+		c   Collectable
+		mod time.Time
+	}
+	var cands []candidate
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err // fail closed: an unreadable subtree aborts the answer
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		if strings.HasSuffix(path, stagedManifestSuffix) {
+			return nil // collected with its binary, never alone
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		// <ver>/<app> (ops) or <ver>/<acct>/<app> (everyone else). Any other
+		// depth is not a shape this store writes, so it is not ours to delete.
+		switch len(strings.Split(filepath.ToSlash(rel), "/")) {
+		case 2, 3:
+		default:
+			return nil
+		}
+		clean := filepath.Clean(path)
+		if protected[clean] {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.ModTime().After(cutoff) {
+			return nil
+		}
+		cands = append(cands, candidate{Collectable{Path: clean, Bytes: info.Size()}, info.ModTime()})
+		return nil
+	})
+	if walkErr != nil {
+		return nil, fmt.Errorf("gc: walk version store: %w", walkErr)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].mod.Equal(cands[j].mod) {
+			return cands[i].c.Path < cands[j].c.Path
+		}
+		return cands[i].mod.Before(cands[j].mod)
+	})
+	out := make([]Collectable, len(cands))
+	for i, c := range cands {
+		out[i] = c.c
+	}
+	return out, nil
+}
+
+// liveTargets reads every symlink under <opt>/live and returns the cleaned
+// paths they point at.
+//
+// os.Readlink, deliberately NOT filepath.EvalSymlinks: a DANGLING link must
+// not error the sweep. Its target is already gone, so it protects nothing,
+// and EvalSymlinks would turn one broken route into a refusal to collect
+// anything on the box. DanglingLiveLinks reports them separately so they are
+// named rather than silently skipped.
+//
+// An absent live dir yields an empty set, not an error: a box with staged
+// versions and no live dir has nothing running out of the store, and the
+// registry pins plus the grace window still apply.
+func liveTargets(optDir string) (map[string]bool, error) {
+	dir := liveDir(optDir)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]bool{}, nil
+		}
+		return nil, fmt.Errorf("gc: read live dir: %w", err)
+	}
+	out := make(map[string]bool, len(ents))
+	for _, e := range ents {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("gc: readlink %s: %w", e.Name(), err)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		out[filepath.Clean(target)] = true
+	}
+	return out, nil
+}
+
+// DanglingLiveLinks reports live links whose target no longer exists. Such a
+// route has no binary to exec, which is worth a log line: this sweep is the
+// one pass positioned to notice. It never affects what GCEligible selects.
+func DanglingLiveLinks(optDir string) ([]string, error) {
+	dir := liveDir(optDir)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("gc: read live dir: %w", err)
+	}
+	var out []string
+	for _, e := range ents {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		link := filepath.Join(dir, e.Name())
+		if _, err := os.Stat(link); err != nil && os.IsNotExist(err) {
+			out = append(out, link)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
