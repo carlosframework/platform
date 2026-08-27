@@ -55,14 +55,22 @@ type Collectable struct {
 //     retentionPass hands PruneEligible as alsoProtected
 //   - newer than grace
 //
-// Manifest siblings are never selected on their own: they travel with their
-// binary in Collect. An absent version store is not an error — a box that has
-// never adopted anything has nothing to collect.
+// Manifest siblings with a living binary are never selected on their own:
+// they travel with their binary in Collect. An ORPHANED manifest — binary
+// already gone — is selected like a binary, or nothing would ever remove it.
+// An absent version store is not an error — a box that has never adopted
+// anything has nothing to collect.
+//
+// Shape contract a test leans on (TestGCEligibleFailsClosedOnUnreadableLiveDir
+// asserts the nil half): success-with-nothing returns an EMPTY, NON-NIL
+// slice; every error path returns a nil one. Keep the asymmetry — it is what
+// lets "found nothing" and "could not answer" be told apart without
+// re-reading err.
 func GCEligible(optDir string, routes []registry.Route, now time.Time, grace time.Duration) ([]Collectable, error) {
 	root := versionsDir(optDir)
 	if _, err := os.Stat(root); err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return []Collectable{}, nil
 		}
 		return nil, fmt.Errorf("gc: version store: %w", err)
 	}
@@ -118,6 +126,11 @@ func GCEligible(optDir string, routes []registry.Route, now time.Time, grace tim
 		}
 		// <ver>/<app> (ops) or <ver>/<acct>/<app> (everyone else). Any other
 		// depth is not a shape this store writes, so it is not ours to delete.
+		//
+		// A stale <app>.tmp from a crashed WriteFileAtomic sits at these same
+		// depths and is INTENTIONALLY collectable: an in-flight one is
+		// grace-protected by its fresh mtime, so only crashed orphans age
+		// into eligibility — a decision, not an accident of the filter.
 		switch len(strings.Split(filepath.ToSlash(rel), "/")) {
 		case 2, 3:
 		default:
@@ -286,6 +299,13 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 			errs = append(errs, err)
 			continue
 		}
+		// freed is deliberately approximate, in BOTH directions — do not
+		// "fix" one side into a lie in the other. It counts c.Bytes for an
+		// already-absent file (removeIfPresent treats absent as removed, so
+		// an idempotent re-run OVERSTATES), and the manifest sibling removed
+		// just below is unlinked but never counted (UNDERSTATES — its size
+		// was never stat'd, and a second stat pass is what Collectable.Bytes
+		// exists to avoid).
 		freed += c.Bytes
 		if err := removeIfPresent(c.Path + stagedManifestSuffix); err != nil {
 			errs = append(errs, err)

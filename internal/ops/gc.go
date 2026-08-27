@@ -95,7 +95,7 @@ func gcReport(w io.Writer, optDir string, routes []registry.Route, now time.Time
 	}
 	fmt.Fprintf(w, "gc: %d file(s) eligible, %s reclaimed, %d error(s)\n", len(cs), release.HumanBytes(freed), len(errs))
 	if len(errs) > 0 {
-		return fmt.Errorf("%d file(s) could not be collected", len(errs))
+		return fmt.Errorf("gc: %d file(s) could not be collected", len(errs))
 	}
 	return nil
 }

@@ -56,6 +56,10 @@ func gcPass(reg *registry.Registry, optDir string, grace time.Duration) {
 		return
 	}
 	if len(cs) == 0 {
+		// Unconditional summary even when there is nothing to do: "ran,
+		// found nothing" and "never ran" must not read identically in the
+		// journal of a box an operator is watching fill up.
+		log.Printf("adopt: gc: nothing eligible under %s", optDir)
 		return
 	}
 	freed, errs := release.Collect(optDir, cs)
