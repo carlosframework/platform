@@ -1292,12 +1292,25 @@ func TestLegacyAppTokensHaveSeparateWildFailBudgets(t *testing.T) {
 // publish fleet-wide, such a claim captures that traffic on every remote
 // edge, so the door refuses it.
 //
-// The refusal must be byte-identical to the "someone else holds it" 409
-// asserted in TestAPIDomainAttachConflictNeutral: a distinct status or body
-// here would turn the door into an existence oracle for operator routes,
-// which is exactly the neutrality this file exists to keep. Both refusals
-// are compared against each other, not against a literal, so they cannot
-// drift apart without this failing.
+// The refusal must be indistinguishable from the "someone else holds it"
+// 409 in TWO ways, and this test asserts both:
+//
+//  1. SAME BYTES. Status and body are compared against the pre-existing
+//     refusal itself, not against a literal, so the two cannot drift apart.
+//
+//  2. SAME REACHABILITY. Byte-identical bodies are worthless if the new
+//     check runs EARLIER than the old one, because a prober can then
+//     deliberately fail a later gate and read the two apart by which
+//     refusal comes back first (Task 5 review). So the probes below use a
+//     BAD route and an ABSENT route — request shapes that must be refused
+//     by resolveAliasRoute before the hostname is ever considered — and
+//     assert a deployment-route host and a never-heard-of host answer
+//     IDENTICALLY. With the guard ordered above resolveAliasRoute these
+//     read 409 vs 400 and the deployment's whole non-alias route set can be
+//     enumerated one host at a time, side-effect-free, inside the ceiling.
+//
+// A test that only probes with a VALID route (as the first version of this
+// one did) cannot see failure mode 2 at all.
 func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 	ctx := context.Background()
 	fx, member := instanceFixture(t, "code-dom-deproute")
@@ -1312,8 +1325,8 @@ func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	// A hostname held by a different account: the existing refusal, and the
-	// yardstick the new one is measured against.
+	// A hostname held by a different account: the pre-existing refusal, and
+	// the yardstick the new one is measured against.
 	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
 		Host: "claimed-by-someone-else.com", Account: "cdef", App: "widgets",
 		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -1321,20 +1334,57 @@ func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	takenCode, _, takenBody := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
-		attachBody("go.tito.io", "two.go.tito.io"))
-	unavailCode, _, unavailBody := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
-		attachBody("claimed-by-someone-else.com", "two.go.tito.io"))
+	attach := func(body string) (int, string) {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
+		return code, strings.TrimSpace(out)
+	}
 
+	// (1) Same bytes: with a perfectly valid route, both refused hostnames
+	// answer the identical neutral 409.
+	takenCode, takenBody := attach(attachBody("go.tito.io", "two.go.tito.io"))
+	heldCode, heldBody := attach(attachBody("claimed-by-someone-else.com", "two.go.tito.io"))
 	if takenCode != http.StatusConflict {
 		t.Fatalf("attach of another box's route = %d %s, want 409", takenCode, takenBody)
 	}
-	if takenCode != unavailCode || strings.TrimSpace(takenBody) != strings.TrimSpace(unavailBody) {
+	if takenCode != heldCode || takenBody != heldBody {
 		t.Fatalf("refusal %d %q differs from the existing unavailable %d %q — that is an existence oracle",
-			takenCode, takenBody, unavailCode, unavailBody)
+			takenCode, takenBody, heldCode, heldBody)
 	}
-	// And nothing was written for the refused host.
 	claimAbsent(t, fx, "go.tito.io")
+
+	// (2) Same reachability. "never-heard-of.example" is not a deployment
+	// route, is claimed by nobody, and is not denied — the ONLY thing that
+	// differs between the two probes in each pair is whether a live box
+	// serves the hostname. That difference must not be observable.
+	for _, probe := range []struct {
+		what string
+		body func(host string) string
+	}{
+		// A malformed route: resolveAliasRoute's 400 must come first.
+		{"a malformed route", func(host string) string { return attachBody(host, "!!") }},
+		// No route at all, from an app with zero instance records: the
+		// "specify -route" 400 must come first. Needs no malformed input at
+		// all, which is what makes it the cheap version of this probe.
+		{"an absent route", func(host string) string { return attachBody(host, "") }},
+	} {
+		routeCode, routeBody := attach(probe.body("go.tito.io"))
+		unknownCode, unknownBody := attach(probe.body("never-heard-of.example"))
+		if routeCode != unknownCode || routeBody != unknownBody {
+			t.Errorf("with %s, a deployment-route host answered %d %q but an unknown host answered %d %q — "+
+				"the deployment-route check is ordered ABOVE the gate that should refuse first, "+
+				"so this door enumerates every non-alias route in the fleet",
+				probe.what, routeCode, routeBody, unknownCode, unknownBody)
+		}
+		if routeCode == http.StatusConflict {
+			t.Errorf("with %s, the request was refused as a conflict (%d %q) — a request that "+
+				"cannot name a route must never get as far as deciding whether the hostname is free",
+				probe.what, routeCode, routeBody)
+		}
+	}
+	// Nothing was written by any probe.
+	claimAbsent(t, fx, "go.tito.io")
+	claimAbsent(t, fx, "never-heard-of.example")
 }
 
 // A hostname this very app ALREADY holds the claim on stays attachable. This

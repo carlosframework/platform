@@ -252,22 +252,22 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	// Defence in depth for the fleet-wide route collision (see
-	// deploymentRouteTaken): the authoritative refusal is the box-side
-	// reconcile pass, which is the only place that can retro-clean a claim
-	// written before this rule existed. This one just stops the claim being
-	// written in the first place, so the tenant hears "no" at the door
-	// instead of watching a hostname sit permanently un-materialized.
-	//
-	// Byte-identical to the "held by someone else" 409 below, on purpose: a
-	// distinct status or message here would make the door an existence
-	// oracle for operator-minted routes, which is precisely the neutrality
-	// this file's header commits to.
-	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
-		jsonError(w, http.StatusConflict, hostUnavailableMsg)
-		return
-	}
 	if in.Kind == "static" {
+		// Defence in depth for the fleet-wide route collision (see
+		// deploymentRouteTaken): the authoritative refusal is the box-side
+		// reconcile pass, which is the only place that can retro-clean a
+		// claim written before this rule existed. This one just stops the
+		// claim being written in the first place, so the tenant hears "no"
+		// at the door instead of watching a hostname sit permanently
+		// un-materialized.
+		//
+		// The first-route branch names no route, so resolveAliasRoute (the
+		// gate the alias branch below has to sit AFTER) never runs here and
+		// there is nothing earlier to order this against.
+		if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
+			jsonError(w, http.StatusConflict, hostUnavailableMsg)
+			return
+		}
 		// The shared core decides alias-vs-first-route itself (readyRouteHost
 		// is ITS question — no pre-read here): a ready route makes this an
 		// ordinary alias claim naming it, none makes the host the app's
@@ -289,6 +289,32 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	route, ok := s.resolveAliasRoute(ctx, w, acct, app, in.Route)
 	if !ok {
+		return
+	}
+	// The deployment-route refusal sits HERE, immediately before the claim
+	// write and strictly AFTER resolveAliasRoute — never above it.
+	//
+	// Byte-identical bodies are not enough on their own; ORDER is half of
+	// the neutrality (Task 5 review). When this check ran before
+	// resolveAliasRoute, the pre-existing "someone else holds it" 409 was
+	// reachable only after it, so a prober could tell the two apart by
+	// deliberately failing the LATER gate and reading which refusal came
+	// back first:
+	//
+	//	{"host":"<probe>","route":"!!"}  -> 409 if <probe> is a live route,
+	//	                                   400 "invalid route hostname" if not
+	//	{"host":"<probe>"} from an app with no instance records
+	//	                                -> 409 if <probe> is a live route,
+	//	                                   400 "specify -route: ..." if not
+	//
+	// Both are side-effect-free and enumerate the deployment's non-alias
+	// route set one hostname at a time, inside the ceiling — exactly the
+	// existence oracle this file's header forbids. Behind every gate that
+	// can refuse first, the two 409s are indistinguishable in status, body
+	// AND reachability. Anything added to this branch later belongs above
+	// this line, not below it.
+	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
+		jsonError(w, http.StatusConflict, hostUnavailableMsg)
 		return
 	}
 	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
