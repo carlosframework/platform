@@ -633,6 +633,18 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		backfillManifest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host)
 	}
 	if cur == ver {
+		// Up to date by the link's own word — but the word is a Readlink,
+		// and the TARGET can be gone: the GC/rollback race (a sweep unlinks
+		// a selected file in the readlink-to-unlink microseconds after the
+		// fast loop re-points at it), or an operator's hand sweep — tito's
+		// graveyard was cleared by hand before the sweep existed. With the
+		// channel head unchanged no other line in the platform ever looks
+		// again, so an unrepaired dangling link 503s on the next restart or
+		// wake until a human re-promotes. One os.Stat on a link that
+		// resolves is the whole steady-state cost of noticing.
+		if _, err := os.Stat(LiveLink(optDir, rt.Host)); err != nil && os.IsNotExist(err) {
+			repairLiveTarget(ctx, s, optDir, rt, ver, cfg)
+		}
 		return // up to date — stay quiet on the periodic tick
 	}
 	// Two independent waivers, both root-signed in origin: ignore is the
@@ -836,6 +848,62 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	} else {
 		fmt.Printf("  %s: updated %s -> %s (%s)\n", rt.Host, cur, ver, channel)
 	}
+}
+
+// repairLiveTarget re-stages and re-points a live link whose target is gone
+// while the registry, the link, and the channel head all still agree on ver —
+// the state a GC/rollback race or a hand sweep of /opt/carlos leaves behind
+// (issue #221 final review, item 1b). Best-effort by contract: a repair that
+// fails is a log line (and, on a sandboxed loop, a stage relay), never a
+// failed pass.
+//
+// It deliberately re-stages DIRECTLY and returns, rather than falling through
+// adoptHost's remaining path, because that path is built for a version
+// CHANGE and every stage of it is wrong for a byte restore of the version
+// already adopted:
+//
+//   - Hold would re-open the supply-chain bake window for bytes that already
+//     served it (or were waived) when they first went live. If the bake clock
+//     was lost too, that would hold an already-dead production route dark for
+//     the full window — delay with no safety, since nothing new reaches the
+//     box.
+//   - poisoned marks a build that bounced a RESTART on another host this
+//     pass; this repair restarts nothing, so there is nothing the poison
+//     protects.
+//   - The capability converge already ran for ver when it was adopted; the
+//     unit shape on disk matches it. Re-running could only refuse (a
+//     host-shaped port conflict) and block the byte restore.
+//   - reg.SetVersions(host, ver, cur) with cur == ver would stamp
+//     PrevVersion = Version, destroying the rollback pin that GC protection
+//     and rollback locality both hang off. The registry is already correct;
+//     it is the disk that is wrong.
+//   - The restart callback has nothing to cycle: a running process holds the
+//     old inode of the SAME bytes, and a dead one execs the repaired link on
+//     its next start or wake — which is exactly the 503 being fixed.
+//
+// What it does share with the ordinary path is the staging itself:
+// ensureStaged is the one sha256-verifying download path in the tree, and the
+// stageBlocked relay keeps the sandboxed fast loops honest — they cannot
+// write /opt, so their repair is relayed to the root pass the same way their
+// ordinary staging is.
+func repairLiveTarget(ctx context.Context, s Store, optDir string, rt registry.Route, ver string, cfg passConfig) {
+	fmt.Printf("  %s: live link names %s but the staged binary is gone — re-staging\n", rt.Host, ver)
+	if _, err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host); err != nil {
+		fmt.Printf("  %s: re-stage %s: %v\n", rt.Host, ver, err)
+		if cfg.stageBlocked != nil && stageBlocked(err) {
+			cfg.stageBlocked(rt.Host, ver, err)
+		}
+		return
+	}
+	// Re-point even though the link already reads ver: the dangling target
+	// may not be the canonical VersionPath for the route's CURRENT account,
+	// and PointLive both normalizes it and verifies the staged binary is
+	// really there before swapping.
+	if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App); err != nil {
+		fmt.Printf("  %s: re-point %s after re-staging: %v\n", rt.Host, ver, err)
+		return
+	}
+	fmt.Printf("  %s: repaired live link for %s (re-staged a binary that had been removed)\n", rt.Host, ver)
 }
 
 // capabilityPlan turns a route plus the manifest of the version being

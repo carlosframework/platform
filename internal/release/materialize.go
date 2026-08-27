@@ -26,13 +26,16 @@ import (
 // And judged by a link that RESOLVES, not merely one that exists. The caller
 // is ExecBackend.ensureLiveLink, which reaches this hook whenever os.Stat of
 // the link fails — and os.Stat FOLLOWS symlinks, so "link present, staged
-// version gone" (an operator's /opt cleanup, a partially restored volume)
-// arrives here exactly like "link absent". The pass cannot repair that state
-// on its own: with the channel head unchanged, adoptHost's cur == ver
-// short-circuit sees the dangling link's version via os.Readlink and returns
-// having staged nothing. So a dangling link is reported as the error it is,
-// naming the missing target — never as success the caller would answer by
-// exec'ing a path that does not resolve.
+// version gone" (a GC/rollback race, an operator's /opt cleanup, a partially
+// restored volume) arrives here exactly like "link absent". The pass REPAIRS
+// that state (issue #221 final review, 1b): adoptHost's cur == ver path stats
+// the link and, when the target is gone, re-stages the same version through
+// ensureStaged and re-points — so a cold wake over a dangling link normally
+// heals itself right here. The stat below is the check that the repair
+// actually landed: it can still fail (bucket unreachable, or the version
+// pruned from the bucket by #136 retention), and then the dangling link is
+// reported as the error it is, naming the missing target — never as success
+// the caller would answer by exec'ing a path that does not resolve.
 //
 // dataDir is where the bake clock lives (BakeDir; /data in production), so
 // the window a cold wake observes is the same one the hourly root pass
@@ -60,7 +63,7 @@ func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub e
 	// The link is there; stat FOLLOWS it, so this is the question the caller
 	// actually has — is there a binary at the end of it?
 	if _, err := os.Stat(link); err != nil {
-		return fmt.Errorf("materialize %s: live link %s points at %s, which does not resolve (%v) — the staged version was removed; re-promote the channel or run `carlos adopt` on the box", host, link, target, err)
+		return fmt.Errorf("materialize %s: live link %s points at %s, which does not resolve (%v) — the staged version was removed and the pass could not re-stage it (see its log; is the version still in the bucket?); re-promote the channel", host, link, target, err)
 	}
 	return nil
 }

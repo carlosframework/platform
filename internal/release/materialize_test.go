@@ -117,12 +117,13 @@ func TestMaterializeHostUnknownHost(t *testing.T) {
 // partially restored volume) arrives here indistinguishably from "link
 // absent".
 //
-// The pass cannot repair it while the channel head is unchanged: adoptHost
-// reads the version off the dangling link with os.Readlink, sees cur == ver,
-// and returns having staged nothing. So the only honest answer is an error
-// naming the target — a nil here would be answered by the activator exec'ing
-// a path that does not resolve, which is the confusing failure this whole
-// function exists to remove.
+// Since issue #221's final review (1b) the pass REPAIRS it: adoptHost's
+// cur == ver path stats the link and re-stages the gone target, so this now
+// asserts the success branch — the link must genuinely resolve again. The
+// error branch below is kept for the day the repair has nothing to fetch:
+// a nil with a still-dangling link would be answered by the activator
+// exec'ing a path that does not resolve, which is the confusing failure this
+// whole function exists to remove.
 func TestMaterializeHostDanglingLiveLink(t *testing.T) {
 	env := newMatFixture(t)
 	ctx := context.Background()

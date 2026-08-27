@@ -433,3 +433,90 @@ func TestCollectRefusesTheVersionStoreRootItself(t *testing.T) {
 		t.Errorf("version store root was removed: %v", err)
 	}
 }
+
+// TestCollectRechecksLivenessBeforeEachUnlink pins the per-unlink re-read of
+// live/ (issue #221 final review, item 1a). The real race is cross-process —
+// the agent's fast-converge loop repoints live/<host> on a 2s poll while the
+// root sweep unlinks — so it cannot be staged deterministically here; the
+// readLiveTargets seam stands in for the other process by repointing between
+// the first and second unlink.
+func TestCollectRechecksLivenessBeforeEachUnlink(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	first := stage(t, opt, "bab", "v1", "console", week)
+	second := stage(t, opt, "bab", "v2", "console", week)
+
+	calls := 0
+	orig := readLiveTargets
+	defer func() { readLiveTargets = orig }()
+	readLiveTargets = func(optDir string) (map[string]bool, error) {
+		calls++
+		if calls == 2 {
+			// "The fast loop just rolled the route back onto v2."
+			if err := PointLive(opt, "h.example.com", "bab", "v2", "console"); err != nil {
+				t.Fatalf("PointLive: %v", err)
+			}
+		}
+		return liveTargets(optDir)
+	}
+
+	freed, errs := Collect(opt, []Collectable{
+		{Path: first, Bytes: 10},
+		{Path: second, Bytes: 20},
+	})
+
+	if calls != 2 {
+		t.Fatalf("live/ read %d time(s), want once per unlink (2)", calls)
+	}
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Errorf("first (never live) survived: %v", err)
+	}
+	if _, err := os.Stat(second); err != nil {
+		t.Errorf("second was unlinked AFTER live/ started naming it: %v", err)
+	}
+	if freed != 10 {
+		t.Errorf("freed = %d, want 10 (the never-live file alone)", freed)
+	}
+	if len(errs) != 1 {
+		t.Errorf("got %d error(s), want 1 (the now-live refusal): %v", len(errs), errs)
+	}
+}
+
+// TestCollectFailsClosedWhenLivenessReadBreaksMidSweep: if live/ stops
+// answering between two unlinks, everything not yet unlinked stays — no
+// answer from live/ means nothing more is provably unreferenced.
+func TestCollectFailsClosedWhenLivenessReadBreaksMidSweep(t *testing.T) {
+	opt := t.TempDir()
+	week := 7 * 24 * time.Hour
+	first := stage(t, opt, "bab", "v1", "console", week)
+	second := stage(t, opt, "bab", "v2", "console", week)
+
+	calls := 0
+	orig := readLiveTargets
+	defer func() { readLiveTargets = orig }()
+	readLiveTargets = func(optDir string) (map[string]bool, error) {
+		calls++
+		if calls == 2 {
+			return nil, os.ErrPermission
+		}
+		return liveTargets(optDir)
+	}
+
+	freed, errs := Collect(opt, []Collectable{
+		{Path: first, Bytes: 10},
+		{Path: second, Bytes: 20},
+	})
+
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Errorf("first (unlinked before the failure) survived: %v", err)
+	}
+	if _, err := os.Stat(second); err != nil {
+		t.Errorf("second was unlinked with no liveness answer: %v", err)
+	}
+	if freed != 10 {
+		t.Errorf("freed = %d, want 10", freed)
+	}
+	if len(errs) != 1 {
+		t.Errorf("got %d error(s), want 1: %v", len(errs), errs)
+	}
+}

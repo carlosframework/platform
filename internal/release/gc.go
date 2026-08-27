@@ -224,13 +224,6 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 	root := filepath.Clean(versionsDir(optDir))
 	rootSep := root + string(os.PathSeparator)
 
-	// Re-check live targets at collection time. If liveTargets returns an error,
-	// fail closed: collect nothing and return the error.
-	live, err := liveTargets(optDir)
-	if err != nil {
-		return 0, []error{err}
-	}
-
 	var freed int64
 	var errs []error
 	parents := map[string]bool{}
@@ -239,6 +232,24 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 		if !strings.HasPrefix(c.Path, rootSep) {
 			errs = append(errs, fmt.Errorf("gc: path outside version store: %s", c.Path))
 			continue
+		}
+
+		// Re-read live/ immediately before EACH unlink, never from a snapshot
+		// taken at selection or even at Collect entry. The agent's
+		// fast-converge loop repoints live/<host> from a DIFFERENT process on
+		// a 2s poll, so a rollback — a channel re-promoted to a version staged
+		// more than grace ago — can land a link on a selected file mid-sweep,
+		// and a single stale snapshot would then unlink a binary live/ names.
+		// adoptHost's dangling-link repair heals the residual
+		// readlink-to-unlink microsecond window; this check is what keeps the
+		// window microseconds instead of a whole sweep. Tens of readlinks per
+		// file at this call frequency is nothing.
+		live, err := readLiveTargets(optDir)
+		if err != nil {
+			// Fail closed for everything not yet unlinked: with no answer
+			// from live/, nothing more is provably unreferenced.
+			errs = append(errs, err)
+			break
 		}
 
 		// Refuse paths that are currently live.
@@ -280,6 +291,11 @@ func Collect(optDir string, cs []Collectable) (int64, []error) {
 	}
 	return freed, errs
 }
+
+// readLiveTargets is Collect's per-unlink liveness read. A var, not a call,
+// so a test can interleave a repoint between two unlinks — the real race is
+// cross-process and cannot be staged deterministically in-process.
+var readLiveTargets = liveTargets
 
 func removeIfPresent(path string) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

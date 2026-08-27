@@ -2743,3 +2743,121 @@ func TestPassProductionOffStillRatchets(t *testing.T) {
 		t.Fatalf("production memory = %+v, want a latched app with an off-sighting recorded", mem)
 	}
 }
+
+// TestPassRepairsDanglingLiveLink is issue #221's final-review item 1b: a
+// live link whose staged target is GONE while the channel head is unchanged.
+// Before the repair, adoptHost's cur == ver short-circuit read the version
+// off the dangling link and returned having staged nothing — every pass,
+// forever — so the state produced by a GC/rollback race or an operator's
+// hand sweep (tito's was) 503'd on the next restart or wake until a human
+// re-promoted. A pass must now notice the target does not resolve, re-stage
+// the same version, and re-point — without restarting anything and without
+// clobbering the registry's PrevVersion rollback pin.
+func TestPassRepairsDanglingLiveLink(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	addRoute(t, reg, "h.example.com", "myapp", "canary/x", false)
+	restarted := 0
+	restart := func(host string) error { restarted++; return nil }
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass 1: %v", err)
+	}
+	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("build two"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass 2: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "v2" {
+		t.Fatalf("fixture: live = %q, want v2", v)
+	}
+
+	// The damage: v2's staged binary (and sibling) vanish while live/<host>
+	// still names them and the registry still says Version=v2.
+	bin := VersionPath(opt, "bab", "v2", "myapp")
+	if err := os.Remove(bin); err != nil {
+		t.Fatalf("remove staged binary: %v", err)
+	}
+	_ = os.Remove(bin + stagedManifestSuffix)
+	if _, err := os.Stat(LiveLink(opt, "h.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("fixture: live link should dangle, stat err = %v", err)
+	}
+
+	restarted = 0
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass 3 (repair): %v", err)
+	}
+
+	if _, err := os.Stat(LiveLink(opt, "h.example.com")); err != nil {
+		t.Fatalf("live link still does not resolve after a repair pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "v2" {
+		t.Errorf("live = %q after repair, want v2", v)
+	}
+	if got, _ := os.ReadFile(VersionPath(opt, "bab", "v2", "myapp")); string(got) != "build two" {
+		t.Errorf("re-staged bytes = %q, want the shipped build", got)
+	}
+	if restarted != 0 {
+		t.Errorf("repair cycled %d restart(s); it restores bytes, it does not bounce processes", restarted)
+	}
+	rt, err := reg.Get("h.example.com")
+	if err != nil {
+		t.Fatalf("reg.Get: %v", err)
+	}
+	if rt.Version != "v2" || rt.PrevVersion != "v1" {
+		t.Errorf("registry = %s/%s after repair, want v2/v1 — the PrevVersion rollback pin must survive", rt.Version, rt.PrevVersion)
+	}
+}
+
+// TestPassRepairFailureDoesNotFailThePass: the same dangling state, but the
+// bucket cannot serve the version back (its artifact is gone — #136 bucket
+// retention can do this for real). The repair must degrade to a log line:
+// the pass still returns nil and every other route still converges.
+func TestPassRepairFailureDoesNotFailThePass(t *testing.T) {
+	storeDir := t.TempDir()
+	s := NewDirStore(storeDir)
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "h.example.com", "myapp", "canary/x", false)
+	if err := Pass(ctx, reg, s, pub, opt, nil); err != nil {
+		t.Fatalf("Pass 1: %v", err)
+	}
+
+	// Lose the staged copy AND the bucket's: the repair has nothing to fetch.
+	m, err := GetManifest(ctx, s, "bab", "myapp", "v1")
+	if err != nil {
+		t.Fatalf("GetManifest: %v", err)
+	}
+	bin := VersionPath(opt, "bab", "v1", "myapp")
+	if err := os.Remove(bin); err != nil {
+		t.Fatalf("remove staged binary: %v", err)
+	}
+	_ = os.Remove(bin + stagedManifestSuffix)
+	artPath := filepath.Join(storeDir, filepath.FromSlash(ArtifactKey("bab", "myapp", "v1", m.Artifacts[adoptPlatform].File)))
+	if err := os.Remove(artPath); err != nil {
+		t.Fatalf("remove bucket artifact %s: %v", artPath, err)
+	}
+
+	if err := Pass(ctx, reg, s, pub, opt, nil); err != nil {
+		t.Fatalf("a failed repair must not fail the pass: %v", err)
+	}
+	if _, err := os.Stat(LiveLink(opt, "h.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("link should still dangle when the repair had nothing to stage; stat err = %v", err)
+	}
+}
