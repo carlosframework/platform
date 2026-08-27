@@ -48,5 +48,5 @@ func gcPass(reg *registry.Registry, optDir string, grace time.Duration) {
 	for _, e := range errs {
 		log.Printf("adopt: gc: %v", e)
 	}
-	log.Printf("adopt: gc: collected %d staged file(s), %s reclaimed", len(cs), release.HumanBytes(freed))
+	log.Printf("adopt: gc: %d file(s) eligible, %s reclaimed, %d error(s)", len(cs), release.HumanBytes(freed), len(errs))
 }

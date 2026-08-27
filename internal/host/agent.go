@@ -2489,7 +2489,13 @@ func RunAdopt(args []string) {
 	// graveyard for it.
 	//
 	// Never fatal — a box that cannot collect must still converge.
-	gcPass(reg, release.OptDir(), release.DefaultGCGrace)
+	//
+	// -stage-only excluded: the agent-requested pass sits on cold-wake's
+	// critical path (spec §5), and a store walk of 900 entries on the wake path
+	// contradicts the exclusion.
+	if !*stageOnly {
+		gcPass(reg, release.OptDir(), release.DefaultGCGrace)
+	}
 
 	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
