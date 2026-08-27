@@ -1,0 +1,16 @@
+{
+  "sections": [
+    {
+      "title": "Start here",
+      "pages": [
+        { "slug": "getting-started", "label": "Getting started", "blurb": "Install it and deploy something." }
+      ]
+    },
+    {
+      "title": "Reference",
+      "pages": [
+        { "slug": "reference/cli", "label": "The CLI", "blurb": "Every command." }
+      ]
+    }
+  ]
+}

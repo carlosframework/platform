@@ -432,7 +432,7 @@ func TestAPIAccountSqidNameCollisionRefused(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, "bab") || !strings.Contains(msg, "bac") || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("collision error = %q, want both candidates and -account-id named", msg)
+		t.Fatalf("collision error = %q, want both candidates and --account-id named", msg)
 	}
 
 	// -account-id settles it: as a sqid, "bab" is the ops account alone.
@@ -467,7 +467,7 @@ func TestAPIAccountAmbiguousNameRefused(t *testing.T) {
 		t.Fatalf("ambiguous-name error = %q, want both %q and %q named", msg, sqidA, sqidB)
 	}
 	if !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous-name error = %q, want it to name the -account-id flag", msg)
+		t.Fatalf("ambiguous-name error = %q, want it to name the --account-id flag", msg)
 	}
 }
 
@@ -498,7 +498,7 @@ func TestAPIAccountExactSqid(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, sqidA) || !strings.Contains(msg, sqidB) || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous error = %q, want both sqids and -account-id named", msg)
+		t.Fatalf("ambiguous error = %q, want both sqids and --account-id named", msg)
 	}
 
 	// The sqid, exactly, resolves to the account that holds the app.
@@ -594,6 +594,42 @@ func TestAPIPromoteHappy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("events = %v, want a promote row whose detail names the CLI", events)
+	}
+}
+
+// TestAPIPromotePipelinedChannelNamesItselfInTo: the promote door's "to"
+// field is PromoteResult.To, which was the target channel's RUNG — and an
+// app-defined channel is not a rung, so a pipelined promotion answered with
+// "to": "". The CLI does not print it (it prints what it asked for), but the
+// field is the API's own record of where the build went, and "" is a worse
+// answer than the channel's name for every other client. Wire-additive: a
+// fuller string where an empty one used to sit.
+func TestAPIPromotePipelinedChannelNamesItselfInTo(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-pipelined")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "piped"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	if status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/pipeline",
+		map[string]any{"channels": []map[string]any{{"name": "edge"}, {"name": "production"}}}, token); status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+	shipVersion(t, fx, "piped", "abc1234")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/promote",
+		map[string]string{"version": "abc1234", "channel": "edge"}, token); status != http.StatusOK {
+		t.Fatalf("promote to edge = %d %v", status, out)
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/promote",
+		map[string]string{"version": "abc1234", "channel": "production"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("promote to production = %d %v", status, out)
+	}
+	if got := str(t, out, "to"); got != "production" {
+		t.Errorf("promote body to = %q, want %q: %v", got, "production", out)
+	}
+	if got := str(t, out, "from"); got != "edge" {
+		t.Errorf("promote body from = %q, want %q: %v", got, "edge", out)
 	}
 }
 

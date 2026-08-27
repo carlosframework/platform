@@ -67,6 +67,8 @@ func main() {
 		runRestart(args)
 	case "steering":
 		runSteering(args)
+	case "schedule":
+		runSchedule(args)
 	case "economics":
 		runEconomics(args)
 	case "store":
@@ -144,20 +146,22 @@ func main() {
 func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: carlos <command> [flags]
 
-One binary, three roles. "carlos <command> -h" prints a command's own flags.
+One binary, three roles. "carlos <command> -h" prints a command's own
+flags; --app, the flag on nearly every app verb, shortens to -a.
 
 Your apps — ship and run software on a CARLOS deployment
   auth            log in, see who this terminal is, log out
-  apps            create | place | delete | restore an app name — -place
+  apps            create | place | delete | restore an app name — --place
                    fleet/<f> claims and places in one step, and "apps place"
                    repoints an app's routes and instances onto a customer
                    fleet or back to ""
-  ship            publish a release of an app — -label and -notes name it,
-                   and -version is optional once a version target is set
+  ship            publish a release of an app — --label and --notes name it,
+                   and --version is optional once a version target is set
   promote         move a version up the ladder: canary → edge → beta → stable
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
+  schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
   email           tenant email sending: enable | domains add | status | test |
                    credentials create/list/revoke | rotate | pause | resume
@@ -166,13 +170,14 @@ Your apps — ship and run software on a CARLOS deployment
   pipeline        show or shape an app's release channels
   releases        every version shipped, newest first, with labels and tags
   version target  the semver ship counts iterations under: print it, or set
-                   it — "carlos version target -app <a> 0.5.0"
+                   it — "carlos version target --app <a> 0.5.0"
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
-                   set-upstreams
+                   set-upstreams | set-channel — set-channel is the only
+                   door onto which channel a route follows
   steering        opt an instance into DNS latency steering, or back off —
-                   -app <a> -host <h> latency|off (shared pool only, v1)
+                   --app <a> --host <h> latency|off (shared pool only, v1)
   routes          an app's routes and what each is bound to: upstream,
                    channel, config environment, status
   domains         a customer's own hostname attached to an app's route:
@@ -203,8 +208,9 @@ Your deployment — stand up and administer boxes, routes and accounts
                    revoke a capability, hibernate it, change its backing
   instances       with no sub-verb: list THIS box's registry routes
   release-keygen  mint the root signing key, or a scoped signing key
-  economics       record the month's AWS bill for the economics dashboard
-  status          -live: what every box last reported; -dry-run: leak check
+  economics       bill: record the month's AWS bill; backhaul: what region
+                   edges cost us this period
+  status          --live: what every box last reported; --dry-run: leak check
 
 On the host — what systemd runs; rarely typed by hand
   edge            the mesh front door (router)

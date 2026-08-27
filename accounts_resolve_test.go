@@ -50,7 +50,7 @@ func TestPickAccount(t *testing.T) {
 	for _, want := range []string{"amadan", "bah"} {
 		_, err := pickAccount(accts, want)
 		if err == nil || !strings.Contains(err.Error(), "-account-id") {
-			t.Errorf("pickAccount(%q) = %v, want ambiguity error naming -account-id", want, err)
+			t.Errorf("pickAccount(%q) = %v, want ambiguity error naming --account-id", want, err)
 		}
 	}
 	if _, err := pickAccount(accts, "bah"); err == nil ||
@@ -75,17 +75,17 @@ func TestPickAccount(t *testing.T) {
 func TestAccountIDShape(t *testing.T) {
 	for _, want := range []string{"bab", "zzz", "baf"} {
 		if !domains.ValidSqid(want) {
-			t.Errorf("-account-id %q must be accepted — it is shaped like something Sqid emits", want)
+			t.Errorf("--account-id %q must be accepted — it is shaped like something Sqid emits", want)
 		}
 		// The accept path IS reachable in-process: only a refusal exits.
 		empty, id := "", want
 		if a := apiAccount(&empty, &id); a.Seg != want || !a.Exact {
-			t.Errorf("apiAccount(-account-id %q) = %+v, want {%s true}", want, a, want)
+			t.Errorf("apiAccount(--account-id %q) = %+v, want {%s true}", want, a, want)
 		}
 	}
 	for _, bad := range []string{"ops", "oil", "ill", "ba", "BAB", "ba1", ""} {
 		if domains.ValidSqid(bad) {
-			t.Errorf("-account-id %q must be refused — it is a name, not a sqid", bad)
+			t.Errorf("--account-id %q must be refused — it is a name, not a sqid", bad)
 		}
 	}
 	// The specific trap the reviewer caught: release.ValidAccount would have
@@ -100,23 +100,23 @@ func TestApiAccountExact(t *testing.T) {
 	acct, id := "ops", "bah"
 	a := apiAccount(&acct, &id)
 	if a.Seg != "bah" || !a.Exact {
-		t.Errorf("apiAccount with -account-id = %+v, want {bah true}", a)
+		t.Errorf("apiAccount with --account-id = %+v, want {bah true}", a)
 	}
 	id = ""
 	a = apiAccount(&acct, &id)
 	if a.Seg != "ops" || a.Exact {
-		t.Errorf("apiAccount without -account-id = %+v, want {ops false}", a)
+		t.Errorf("apiAccount without --account-id = %+v, want {ops false}", a)
 	}
 	// Both flags are trimmed the way resolveAccount trims them, so a value
 	// that picked up whitespace from a shell means the same thing in either
 	// mode — API mode used to send " ops " to the console verbatim.
 	padded, id := "  ops  ", "  bah  "
 	if a := apiAccount(&padded, &id); a.Seg != "bah" || !a.Exact {
-		t.Errorf("apiAccount(padded -account-id) = %+v, want {bah true}", a)
+		t.Errorf("apiAccount(padded --account-id) = %+v, want {bah true}", a)
 	}
 	id = "   "
 	if a := apiAccount(&padded, &id); a.Seg != "ops" || a.Exact {
-		t.Errorf("apiAccount(padded -account, blank -account-id) = %+v, want {ops false}", a)
+		t.Errorf("apiAccount(padded --account, blank --account-id) = %+v, want {ops false}", a)
 	}
 	if p := apiPath(apiAcct{Seg: "bah", Exact: true}, "web", "/channels"); !strings.HasSuffix(p, "?exact=sqid") {
 		t.Errorf("apiPath exact = %q, want ?exact=sqid suffix", p)

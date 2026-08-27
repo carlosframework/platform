@@ -77,7 +77,7 @@ func Rung(channel string) (string, bool) {
 // maturity may stop a canary shipping.
 func PromotionAllowed(from, to string) error {
 	if RungIndex(to) < 0 {
-		return fmt.Errorf("%q is not a rung (%s) — use -hotfix to point a channel outside the ladder",
+		return fmt.Errorf("%q is not a rung (%s) — use --hotfix to point a channel outside the ladder",
 			to, strings.Join(rungs, ", "))
 	}
 	switch {
@@ -94,10 +94,10 @@ func PromotionAllowed(from, to string) error {
 		return nil
 	}
 	if to == RungEdge {
-		return fmt.Errorf("nothing is promoted onto edge — merging to main is what puts a build there, and this one is on %s; use -hotfix to override",
+		return fmt.Errorf("nothing is promoted onto edge — merging to main is what puts a build there, and this one is on %s; use --hotfix to override",
 			describeRung(from))
 	}
-	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use -hotfix to bypass the ladder",
+	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use --hotfix to bypass the ladder",
 		to, rungs[RungIndex(to)-1], describeRung(from))
 }
 

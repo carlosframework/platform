@@ -17,6 +17,8 @@
 package edge
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"bufio"
 	"context"
 	"crypto/ed25519"
@@ -176,6 +178,10 @@ type Edge struct {
 	// every single-box deployment's behaviour to date: mint as always.
 	// Serving is never gated by it.
 	issuer IssuerGate
+	// contends reports whether this box takes part in the issuer election
+	// at all (WithIssuerContender) — the cert backfill's eligibility, a
+	// coarser question than the gate above answers. nil = does not contend.
+	contends func() bool
 	// box is this box's own label — the SAME derivation its edges file is
 	// published under (internal/host's metricsBoxLabel), handed down through
 	// WithBoxLabel for the reason the issuer gate is: that package imports
@@ -194,6 +200,13 @@ type Edge struct {
 	// backhaul target, and keying per host would let a stranger's stream of
 	// invented hostnames grow this map without limit.
 	backhaulTransports sync.Map
+	// backhaulInflight counts the hops currently in flight toward each home
+	// box — the containment half of the egress ruling (backhaulAcquire).
+	// Keyed by BOX for the same reason backhaulTransports is keyed by EIP: a
+	// catch-all row in another box's edges file makes every invented
+	// subdomain a backhaul target, so a per-host key would let a stranger
+	// grow this map without limit. Bounded by the deployment's box count.
+	backhaulInflight sync.Map // box → *atomic.Int64
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -206,6 +219,16 @@ type RunOption func(*Edge)
 // the housekeeper's, in the agent role. Without it the edge issues exactly
 // as it always has. See IssuerGate (certsync.go).
 func WithIssuerGate(g IssuerGate) RunOption { return func(e *Edge) { e.issuer = g } }
+
+// WithIssuerContender tells the edge whether this box CONTENDS in the
+// deployment's issuer election at all — a different question from holding
+// it right now (the gate above answers that, moment to moment). The cert
+// backfill (certsync.go, #318) is allowed exactly on contenders: an
+// agent-run box whose housekeeper mode is "never" (a fleet box grandfathered
+// with the bucket env) carries a gate func that can never be held, and its
+// disk holds a customer's certs — not this deployment's to replicate. nil —
+// no agent handed one down — reads as "does not contend".
+func WithIssuerContender(c func() bool) RunOption { return func(e *Edge) { e.contends = c } }
 
 // WithBoxLabel hands the edge this box's own label, the one its edges file is
 // published under (internal/host's metricsBoxLabel — the same call the edges
@@ -688,15 +711,23 @@ func (e *Edge) current() map[string]upstream {
 	return nil
 }
 
-// currentHosts lists the hosts of PLATFORM-minted routes only
-// (upstream.route.Platform == true) — the wildcard manager's view of the
-// route table for parent derivation. Not every served host: parents are
-// derived from these hosts, and if a custom domain shaped like
-// x.y.<apps-domain> ever entered the route table, it would mint a wildcard
+// currentHosts lists the hosts of platform-minted routes — rows the console
+// minted directly (Platform) or the provisioning reconciler minted from a
+// bucket record (Provisioned) — the wildcard manager's view of the route
+// table for parent derivation. Not every served host: parents are derived
+// from these hosts, and if a custom domain shaped like x.y.<apps-domain>
+// ever entered the route table by some other path, it would mint a wildcard
 // parent and burn a Let's Encrypt issuance on something the wildcard was
-// never meant to cover. Platform-minted app routes set Platform:true; static
-// parents (e.g. tito's go.tito.io) come from CARLOS_WILDCARD_DOMAINS via env,
-// so they are unaffected by this filter.
+// never meant to cover. Provisioned rows are admitted since 2026-08-24: a
+// box whose routes are ALL records-provisioned (every multi-region edge, and
+// any new account on a single box) derived no parents at all and could not
+// serve a single mirrored wildcard — found on the first three-region
+// flagship roll. A provisioned CUSTOM domain (a static record like
+// story.carlosframework.com) is harmless here: parentsFor only mints a
+// parent for hosts exactly two labels under the apps domain, and custom
+// domains under the apps domain are refused at the console. Static parents
+// (e.g. tito's go.tito.io) come from CARLOS_WILDCARD_DOMAINS via env, so
+// they are unaffected by this filter.
 //
 // Attached hostnames (#151) are excluded by the !up.alias half: an alias
 // entry carries the PRIMARY's route row verbatim, Platform flag included, so
@@ -706,11 +737,37 @@ func (e *Edge) currentHosts() []string {
 	m := e.current()
 	out := make([]string, 0, len(m))
 	for h, up := range m {
-		if up.route.Platform && !up.alias {
+		if (up.route.Platform || up.route.Provisioned) && !up.alias {
 			out = append(out, h)
 		}
 	}
 	return out
+}
+
+// deploymentHosts is currentHosts plus every exact platform-class name the
+// home map says another box homes — the input the wildcard manager's parent
+// set is built from (#300). Both halves apply the same class bound (the
+// publisher marks what currentHosts would admit); a box with no home map
+// (no deployment store) is its own deployment and gets currentHosts alone.
+// Not to be confused with deploymentHost (singular): that is the cert
+// gates' admission predicate and admits more (aliases, the tunnel host).
+func (e *Edge) deploymentHosts() []string {
+	own := e.currentHosts()
+	hm := e.homes.Load()
+	if hm == nil {
+		return own
+	}
+	seen := make(map[string]bool, len(own))
+	for _, h := range own {
+		seen[h] = true
+	}
+	for _, h := range hm.Hosts() {
+		if !seen[h] {
+			seen[h] = true
+			own = append(own, h)
+		}
+	}
+	return own
 }
 
 // UpstreamStates is the probe table as the rest of the process may see it:
@@ -758,6 +815,37 @@ func (e *Edge) Allowed(host string) bool {
 	// ACME quota for every tenant on it.
 	_, ok := e.current()[host]
 	return ok
+}
+
+// deploymentHost reports whether host is served HERE (Allowed) or is exactly
+// named by another box's edges file (homeMap.KnownHost) — the admission bound
+// for the three cert-adjacent gates in certsync.go: issuerHostPolicy's order
+// gate and the HTTP-01 and tls-alpn-01 read-throughs.
+//
+// The widening exists because Allowed alone was the wrong bound the moment a
+// deployment grew a second edge (#277): DNS for a home-boxed route can point
+// at any edge, the backhaul then dials the home box with the real SNI, the
+// home box orders — and the CA validates against whichever edge DNS names,
+// which refused every challenge for a host outside its OWN registry. Five
+// such failures burn the name's Let's Encrypt per-hostname budget in minutes
+// while the route is down. Both halves are registry-backed and
+// deployment-controlled: the home map is folded from control/edges/<box>.json,
+// which each box writes from its own registry (internal/host's edgesFilePass),
+// so a stranger cannot add a name to it without a control-bucket write.
+//
+// EXACT only, on both halves: Allowed refuses the wildcard key and consults
+// the exact route map, KnownHost refuses "*." and skips Home()'s one-label
+// fallback. That is PR #180's rule, unchanged and merely widened from "this
+// box's routes" to "this deployment's exactly-named routes" — an
+// attacker-chosen label under a catch-all must never drive an ACME order or a
+// bucket read.
+//
+// Both halves take the same normalized form: serverName/requestHost lowercase
+// and punycode into the shape registry rows, and therefore edges files, are
+// written in. e.homes may hold nil before the map arms; KnownHost is
+// nil-receiver-safe, matching Home's pattern.
+func (e *Edge) deploymentHost(host string) bool {
+	return e.Allowed(host) || e.homes.Load().KnownHost(host)
 }
 
 // lookupUpstream resolves host to its upstream entry — the request-routing
@@ -871,10 +959,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// returns above (edge.go:531-544) — that hostname isn't a registry
 	// route, so up.route isn't defined yet there, and neither one is
 	// billable traffic.
+	//
+	// hopped is the ATTRIBUTION half of the backhaul egress ruling
+	// (2026-08-24): a request that arrived over a verified hop is metered
+	// here exactly once, as it always was, and additionally annotated into
+	// the row's subset hop counters — so every backhauled byte is attributed
+	// to the route, account and app that caused it, on the box that holds
+	// the authoritative row. The sending edge stays meterless by design: it
+	// has no route row for the host and so no identity to bill. Nothing
+	// about the wrapper stack moves for this — recorder above the
+	// compressor, this counter below it — because the annotation changes
+	// WHAT is written at drain, never WHERE the bytes are counted.
 	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
 		var bytes int64
 		w = &countingWriter{ResponseWriter: w, n: &bytes}
-		defer func() { m.Record(up.route, 1, bytes) }()
+		defer func() { m.Record(up.route, 1, bytes, hopped) }()
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
@@ -1454,6 +1553,12 @@ func versionHeader(ver string, next http.Handler) http.Handler {
 	})
 }
 
+// UnixProxy is unixProxy for callers outside this package — the scheduled-work
+// runner in internal/host, which delivers a tick to a route's own socket and
+// must NOT take it through the edge's cache, compression or usage layers: a
+// tick is platform traffic, not a visitor's request.
+func UnixProxy(socketPath string) http.Handler { return unixProxy(socketPath) }
+
 // unixProxy reverse-proxies to a backend listening on a unix socket,
 // preserving the client's Host header (so the backend sees the real hostname)
 // and passing WebSocket upgrades straight through.
@@ -1785,6 +1890,86 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 // every request and this whole path is dead code until a second box publishes
 // its edges file.
 
+// backhaulMaxInflight is the containment ruling of 2026-08-24: at most this
+// many backhauled requests may be in flight toward any ONE home box at a
+// time, counted on the SENDING edge. At the limit the sender answers 503 +
+// Retry-After: 2 (backhaul, below) rather than dialling.
+//
+// A concurrency bound and not a rate: cross-region egress is (concurrent
+// streams × per-stream bandwidth), so a request-rate cap would neither bound
+// a handful of long-lived streams — a hop carries WebSockets and has no
+// whole-body deadline by design — nor tolerate a legitimate burst. This
+// degrades the other way round: short requests flow at full rate forever, and
+// only slow, sustained streams pile into the cap.
+//
+// Sender-side because every backhauled byte traverses BOTH legs (home →
+// sender, sender → client), so one cap here bounds both boxes' egress at
+// once; the home box needs no twin, its inbound hops being bounded by the sum
+// of its siblings' caps.
+//
+// A var, not a const, so a test can shorten it — the same reason backhaulPort
+// is one. There is deliberately no "off" value: an unbounded cross-region
+// path is the thing this closes.
+//
+// Atomic rather than a plain int because it is READ on the request path by
+// every backhauling goroutine: it is written once today, before any listener
+// binds, but a future env re-read (or a second Edge composed in one process)
+// would turn a plain int into a real data race rather than a stale read.
+var backhaulMaxInflight atomic.Int64
+
+const defaultBackhaulMaxInflight = 64
+
+func init() { backhaulMaxInflight.Store(defaultBackhaulMaxInflight) }
+
+// backhaulInflightFromEnv reads CARLOS_BACKHAUL_MAX_INFLIGHT. Unset,
+// unparseable or ≤ 0 all mean the default: a typo'd knob must not silently
+// uncap (or, worse, zero-cap) a deployment's backhaul.
+func backhaulInflightFromEnv() int {
+	raw := strings.TrimSpace(os.Getenv("CARLOS_BACKHAUL_MAX_INFLIGHT"))
+	if raw == "" {
+		return defaultBackhaulMaxInflight
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		log.Printf("edge: CARLOS_BACKHAUL_MAX_INFLIGHT=%q is not a positive integer — using the default of %d concurrent backhauled requests per home box", raw, defaultBackhaulMaxInflight)
+		return defaultBackhaulMaxInflight
+	}
+	return n
+}
+
+// backhaulAcquire reserves one in-flight slot toward box, or reports
+// saturation. releaseSlot must be called exactly once when the hop's
+// ServeHTTP returns — a streaming or upgraded response holds its slot for the
+// life of the stream, deliberately: a long-lived stream IS sustained
+// cross-region egress, which is the thing being bounded.
+//
+// The counter is per home BOX and the map is never keyed by anything a
+// stranger controls (backhaulInflight's own doc). The count is incremented
+// FIRST and rolled back on refusal, so the cap can never be exceeded: two
+// requests racing at the limit both see the excess and both refuse, and a
+// request arriving inside another's rollback window can be refused while a
+// slot is in fact free. Both errors are in the safe direction — a refusal is
+// a 503 the client retries in two seconds, where an over-admission would be
+// cross-region bytes the cap exists to prevent.
+func (e *Edge) backhaulAcquire(box string) (releaseSlot func(), ok bool) {
+	// Load first, like backhaulTransport: LoadOrStore would allocate a
+	// counter per backhauled request just to throw it away on the hit path.
+	v, hit := e.backhaulInflight.Load(box)
+	if !hit {
+		v, _ = e.backhaulInflight.LoadOrStore(box, new(atomic.Int64))
+	}
+	n := v.(*atomic.Int64)
+	if n.Add(1) > backhaulMaxInflight.Load() {
+		n.Add(-1)
+		return nil, false
+	}
+	// Once-guarded because a slot released twice would let the cap drift
+	// upwards for the life of the process — the one failure mode of a
+	// hand-released semaphore, and cheaper to make impossible than to audit.
+	var once sync.Once
+	return func() { once.Do(func() { n.Add(-1) }) }, true
+}
+
 // backhaulPort is the port a home edge answers on. Always 443 in production —
 // an edges file publishes a bare EIP (Task 1) and every edge's front door is
 // 443 — and a var only so a test can point the dial at an httptest server, the
@@ -1852,6 +2037,25 @@ func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) boo
 		e.logThrottled("backhaul-no-mesh-key", fmt.Sprintf("%s is homed on %s but no mesh key is mirrored — not dialling (the request gets the unknown-host answer until the key lands)", host, box))
 		return false
 	}
+	// Containment (the egress ruling, 2026-08-24), between the last guard and
+	// the dial: a saturated home box is answered here, with no dial and no
+	// bytes crossing a region. 503 + Retry-After: 2 is this package's
+	// established "come back shortly" (staleHopRefusal, fleetProxy) and is
+	// deliberately NOT the unknown-host answer — that is a 302 on a fallback
+	// edge, which would lie to a legitimate client about where its app lives.
+	// The log key is per home BOX, like "backhaul-error "+box below and for
+	// the same bounded-key reason.
+	releaseSlot, ok := e.backhaulAcquire(box)
+	if !ok {
+		e.logThrottled("backhaul-saturated "+box,
+			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
+		return true
+	}
+	// Held until the hop's ServeHTTP returns, which for a stream or an
+	// upgraded connection is the life of the stream (backhaulAcquire).
+	defer releaseSlot()
 	// The MAC is over the CONCRETE request host — never the wildcard map key
 	// that may have matched it — because the home edge verifies against its own
 	// literal request host (hopMAC canonicalizes both, mesh.go).
@@ -2061,9 +2265,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
 	acmeCache := fs.String("acme-cache", filepath.Join(dataDir, "acme"), "autocert certificate cache dir (default $CARLOS_DATA_DIR/acme)")
 	httpsAddr := fs.String("https", ":443", "HTTPS listen address")
-	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in -dev mode, the only listener)")
+	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in --dev mode, the only listener)")
 	fallbackURL := fs.String("fallback", "", "redirect requests for unknown hosts here, e.g. an apex marketing site; empty keeps the plain 404")
-	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on -http with no TLS/ACME (local development only)")
+	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on --http with no TLS/ACME (local development only)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
 	reg, err := registry.Open(*registryPath)
@@ -2094,6 +2299,11 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err := enableTunnelsFromEnv(e); err != nil {
 		log.Fatalf("edge: tunnels: %v", err)
 	}
+
+	// The backhaul in-flight cap, read from the environment once here rather
+	// than per request (backhaulMaxInflight). Inert on a single-box
+	// deployment, where nothing is ever backhauled at all.
+	backhaulMaxInflight.Store(int64(backhaulInflightFromEnv()))
 
 	go e.Watch(make(chan struct{})) // process-lifetime; never stopped
 
@@ -2213,11 +2423,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if w := newWildcardFromEnv(e, certCache); w != nil {
 		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
-		if mirror != nil {
-			// A wildcard the ISSUER minted reaches this box's handshakes on the
-			// next poll rather than on this manager's 12h tick.
-			mirror.wake = w.refresh
-		}
+		attachWildcardToMirror(mirror, w)
+		// A remote box's edges file landing (or leaving) can add or drop a
+		// parent (#300): re-derive on the home map's poll, not the 12h tick.
+		e.homes.Load().setHostsWake(w.refresh)
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
@@ -2340,7 +2549,7 @@ func enableTunnelsFromEnv(e *Edge) error {
 	}
 	for _, name := range slices.Sorted(maps.Keys(clients)) {
 		if !registry.ValidTunnelName(name) {
-			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's -tunnel to carry anything", name)
+			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's --tunnel to carry anything", name)
 		}
 	}
 	e.EnableTunnels(NewTunnelHub(host, clients))

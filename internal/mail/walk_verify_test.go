@@ -14,7 +14,7 @@ func seedDomain(t *testing.T, s release.Store, p *MemProvisioner) time.Time {
 	t.Helper()
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	if _, _, err := EnsureDomain(context.Background(), s, p, dnsrec.NewMemWriter(),
-		testDeployment(), "bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		testDeployment(), "bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	return now
@@ -28,9 +28,9 @@ func TestVerifyRequiresEveryAxis(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "PENDING", Sending: "SUCCESS"})
-	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -38,9 +38,9 @@ func TestVerifyRequiresEveryAxis(t *testing.T) {
 		t.Fatal("a domain with an unconverged MAIL FROM was marked verified")
 	}
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err = VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err = VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -56,9 +56,9 @@ func TestVerifyRecordsAPermanentFailure(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "FAILED", MailFrom: "PENDING", Sending: "PENDING"})
-	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -74,12 +74,12 @@ func TestVerifyCanRecoverFromFailed(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "FAILED", MailFrom: "PENDING", Sending: "PENDING"})
-	VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -99,9 +99,9 @@ func TestVerifyLeavesVerifiedWhenSESRegresses(t *testing.T) {
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -109,9 +109,9 @@ func TestVerifyLeavesVerifiedWhenSESRegresses(t *testing.T) {
 		t.Fatalf("status = %q, want verified", rec.Regions["eu-west-1"].Status)
 	}
 
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "harbourmail.bag.oncarlos.com",
 		Status{DKIM: "FAILED", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	rec, err = VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now)
+	rec, err = VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "eu-west-1", now)
 	if err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestVerifyRefusesAnUnknownRegion(t *testing.T) {
 	ctx := context.Background()
 	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
 	now := seedDomain(t, s, p)
-	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "ap-south-1", now); err == nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "harbourmail.bag.oncarlos.com", "ap-south-1", now); err == nil {
 		t.Fatal("verifying a region the domain has no identity in returned success")
 	}
 }
@@ -143,19 +143,19 @@ func TestVerifyDomainRebindsADriftedConfigSet(t *testing.T) {
 
 	// Something unbinds the set out of band — exactly what an operator
 	// reaching for the AWS console does.
-	if err := p.SetIdentityConfigSet(ctx, d.Region, "seapointish.bag.oncarlos.com", ""); err != nil {
+	if err := p.SetIdentityConfigSet(ctx, d.Region, "harbourmail.bag.oncarlos.com", ""); err != nil {
 		t.Fatalf("unbind: %v", err)
 	}
-	got, err := p.IdentityStatus(ctx, d.Region, "seapointish.bag.oncarlos.com")
+	got, err := p.IdentityStatus(ctx, d.Region, "harbourmail.bag.oncarlos.com")
 	if err != nil || got.ConfigSet != "" {
 		t.Fatalf("precondition: identity still reports config set %q (err %v)", got.ConfigSet, err)
 	}
 
-	if _, err := VerifyDomain(ctx, s, p, d, "bag", "seapointish.bag.oncarlos.com", d.Region, now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, d, "bag", "harbourmail.bag.oncarlos.com", d.Region, now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
 
-	got, err = p.IdentityStatus(ctx, d.Region, "seapointish.bag.oncarlos.com")
+	got, err = p.IdentityStatus(ctx, d.Region, "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("IdentityStatus: %v", err)
 	}
@@ -174,13 +174,13 @@ func TestVerifyDomainUnbindsWhenTheDeploymentHasNoTopic(t *testing.T) {
 	withSNS := testDeployment()
 	noSNS := Deployment{Region: withSNS.Region, PlatformSuffix: withSNS.PlatformSuffix}
 
-	if got, _ := p.IdentityStatus(ctx, withSNS.Region, "seapointish.bag.oncarlos.com"); got.ConfigSet == "" {
+	if got, _ := p.IdentityStatus(ctx, withSNS.Region, "harbourmail.bag.oncarlos.com"); got.ConfigSet == "" {
 		t.Fatal("precondition: the fixture never bound a config set")
 	}
-	if _, err := VerifyDomain(ctx, s, p, noSNS, "bag", "seapointish.bag.oncarlos.com", noSNS.Region, now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, noSNS, "bag", "harbourmail.bag.oncarlos.com", noSNS.Region, now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
-	got, err := p.IdentityStatus(ctx, noSNS.Region, "seapointish.bag.oncarlos.com")
+	got, err := p.IdentityStatus(ctx, noSNS.Region, "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("IdentityStatus: %v", err)
 	}
@@ -196,28 +196,28 @@ func TestVerifyDomainUnbindsWhenTheDeploymentHasNoTopic(t *testing.T) {
 func TestVerifyDomainRefreshesPoliciesWhenItRebinds(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
 	d := testDeployment()
-	if _, err := Enable(ctx, s, p, pub, d, "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, pub, d, "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	// Strip the config-set ARN back out of the policy, as it would be on an
 	// app enabled before the set existed.
-	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	dom, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
-	if _, err := p.EnsureUser(ctx, UserName("bag", "seapointish"), UserPath,
-		dom.VerifiedARNs(), nil, []string{"seapointish.bag.oncarlos.com"}); err != nil {
+	if _, err := p.EnsureUser(ctx, UserName("bag", "harbourmail"), UserPath,
+		dom.VerifiedARNs(), nil, []string{"harbourmail.bag.oncarlos.com"}); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
-	if err := p.SetIdentityConfigSet(ctx, d.Region, "seapointish.bag.oncarlos.com", ""); err != nil {
+	if err := p.SetIdentityConfigSet(ctx, d.Region, "harbourmail.bag.oncarlos.com", ""); err != nil {
 		t.Fatalf("unbind: %v", err)
 	}
 
-	if _, err := VerifyDomain(ctx, s, p, d, "bag", "seapointish.bag.oncarlos.com", d.Region, now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, d, "bag", "harbourmail.bag.oncarlos.com", d.Region, now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
 
-	dom, _, err = GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	dom, _, err = GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestVerifyDomainRefreshesPoliciesWhenItRebinds(t *testing.T) {
 	if len(want) == 0 {
 		t.Fatal("nothing was bound, so this test proves nothing")
 	}
-	policy := p.Users[UserName("bag", "seapointish")].Policy
+	policy := p.Users[UserName("bag", "harbourmail")].Policy
 	for _, arn := range want {
 		if !strings.Contains(policy, arn) {
 			t.Errorf("policy does not grant %s after the rebind — repairing the binding without the policy is a 554\npolicy = %s", arn, policy)

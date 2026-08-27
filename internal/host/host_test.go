@@ -205,8 +205,8 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(stageSvc), "carlos adopt -stage-only") {
-		t.Error("carlos-stage.service must run `carlos adopt -stage-only` — the full pass would nag per request")
+	if !strings.Contains(string(stageSvc), "carlos adopt --stage-only") {
+		t.Error("carlos-stage.service must run `carlos adopt --stage-only` — the full pass would nag per request")
 	}
 	// A SECTION header, not any mention: the unit's own comment explains why
 	// it has no [Install], and a substring match would fail on the
@@ -223,7 +223,7 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"ExecStart=/opt/carlos/carlos adopt -config-only",
+		"ExecStart=/opt/carlos/carlos adopt --config-only",
 		"Type=oneshot",
 		"EnvironmentFile=-/etc/carlos/host.env",
 		// A path-triggered unit must never latch into start-limit-hit after a

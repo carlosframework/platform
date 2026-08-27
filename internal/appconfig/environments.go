@@ -191,7 +191,7 @@ func LoadMerged(ctx context.Context, s release.Store, acct, app, envName string)
 		return nil, err
 	}
 	if !envFound {
-		return nil, fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set -app %s -environment %s ...`)", envName, acct, app, app, envName)
+		return nil, fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set --app %s --environment %s ...`)", envName, acct, app, app, envName)
 	}
 	merged := &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}
 	if defFound {

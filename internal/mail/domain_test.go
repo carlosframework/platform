@@ -9,15 +9,15 @@ import (
 )
 
 func TestDomainKeyIsAccountScoped(t *testing.T) {
-	got := DomainKey("bag", "seapointish.bag.oncarlos.com")
-	want := "accounts/bag/email/domains/seapointish.bag.oncarlos.com.json"
+	got := DomainKey("bag", "harbourmail.bag.oncarlos.com")
+	want := "accounts/bag/email/domains/harbourmail.bag.oncarlos.com.json"
 	if got != want {
 		t.Fatalf("DomainKey = %q, want %q", got, want)
 	}
 }
 
 func TestValidDomainRefusesWhatWouldEscapeTheKey(t *testing.T) {
-	for _, ok := range []string{"seapointish.bag.oncarlos.com", "example.com", "a-b.example.co.uk"} {
+	for _, ok := range []string{"harbourmail.bag.oncarlos.com", "example.com", "a-b.example.co.uk"} {
 		if !ValidDomain(ok) {
 			t.Fatalf("ValidDomain(%q) = false, want true", ok)
 		}
@@ -44,17 +44,17 @@ func TestRegionsAreIndependent(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	rec := &DomainRecord{
-		Domain: "seapointish.bag.oncarlos.com",
+		Domain: "harbourmail.bag.oncarlos.com",
 		Kind:   KindPlatform,
-		Apps:   []string{"seapointish"},
+		Apps:   []string{"harbourmail"},
 		Regions: map[string]*RegionState{
-			"eu-west-1": {IdentityARN: "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com",
+			"eu-west-1": {IdentityARN: "arn:aws:ses:eu-west-1:1:identity/harbourmail.bag.oncarlos.com",
 				DKIMTokens: []string{"a", "b", "c"},
-				MailFrom:   "mail-eu-west-1.seapointish.bag.oncarlos.com",
+				MailFrom:   "mail-eu-west-1.harbourmail.bag.oncarlos.com",
 				Status:     StatusVerified, CheckedAt: now},
-			"us-east-1": {IdentityARN: "arn:aws:ses:us-east-1:1:identity/seapointish.bag.oncarlos.com",
+			"us-east-1": {IdentityARN: "arn:aws:ses:us-east-1:1:identity/harbourmail.bag.oncarlos.com",
 				DKIMTokens: []string{"d", "e", "f"},
-				MailFrom:   "mail-us-east-1.seapointish.bag.oncarlos.com",
+				MailFrom:   "mail-us-east-1.harbourmail.bag.oncarlos.com",
 				Status:     StatusPending, CheckedAt: now},
 		},
 		CreatedAt: now,
@@ -62,7 +62,7 @@ func TestRegionsAreIndependent(t *testing.T) {
 	if _, err := PutDomain(ctx, s, "bag", rec, ""); err != nil {
 		t.Fatalf("PutDomain: %v", err)
 	}
-	out, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	out, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
@@ -91,14 +91,14 @@ func TestVerifiedARNsSkipsPendingAndFailed(t *testing.T) {
 // The apps set is what makes account-scoping worth its cost: teardown of
 // one app must never revoke a sibling's verified domain (spec §6a).
 func TestAppsSetGuardsSiblingTeardown(t *testing.T) {
-	rec := &DomainRecord{Apps: []string{"seapointish"}}
+	rec := &DomainRecord{Apps: []string{"harbourmail"}}
 	if !rec.AddApp("marketing") {
 		t.Fatal("AddApp returned false for a new app")
 	}
 	if rec.AddApp("marketing") {
 		t.Fatal("AddApp returned true for an app already present")
 	}
-	if !rec.RemoveApp("seapointish") {
+	if !rec.RemoveApp("harbourmail") {
 		t.Fatal("RemoveApp returned false for a present app")
 	}
 	if len(rec.Apps) != 1 || rec.Apps[0] != "marketing" {

@@ -26,14 +26,24 @@ func NewUsageMeter() *UsageMeter {
 	return &UsageMeter{m: map[string]usage.EdgeRow{}}
 }
 
-// Record adds one served exchange for rt.
-func (u *UsageMeter) Record(rt registry.Route, requests, bytes int64) {
+// Record adds one served exchange for rt. hopped says the request arrived
+// over a verified backhaul hop from a sibling edge (homemap.go) — the same
+// exchange is then ALSO added to the row's hop counters, which are a subset
+// annotation inside Requests/BytesOut and never a second exchange (see
+// usage.EdgeRow). One method rather than a separate RecordHop: two methods
+// for one exchange invite calling both, which is exactly the double count
+// this arrangement exists to make impossible.
+func (u *UsageMeter) Record(rt registry.Route, requests, bytes int64, hopped bool) {
 	u.mu.Lock()
 	row := u.m[rt.Host]
 	row.Account = release.RouteAccount(rt)
 	row.App = rt.App
 	row.Requests += requests
 	row.BytesOut += bytes
+	if hopped {
+		row.HopRequests += requests
+		row.HopBytesOut += bytes
+	}
 	u.m[rt.Host] = row
 	u.mu.Unlock()
 }

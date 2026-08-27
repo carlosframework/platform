@@ -34,26 +34,27 @@ import (
 // never a box command, per the operate-via-API rule.
 func runDeploy(args []string) {
 	fs := flag.NewFlagSet("deploy", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to deploy through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := fs.String("version", "", "version (default: git rev-parse --short HEAD)")
+	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
-	channelFlag := fs.String("channel", "", "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
-	hostFlag := fs.String("host", "", "scope channel resolution and the watch to one instance host (required for an app with no instances, e.g. a static site)")
+	channelFlag := channelFlag(fs, "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
+	hostFlag := fs.String("host", "", "serve on this hostname instead of the app's own platform host (also scopes channel resolution and the watch to it)")
 	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
-		"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
-		"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>\n" +
+	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
+		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] " +
+		"[--channel <ch>] [--host <host>] [--timeout 120s] <files-or-site-dir>\n" +
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy"
 	if *ver == "" {
 		*ver = gitShortHead()
 	}
 	// A bad capability file is still refused before anything ships — but the
-	// app name may be left to resolution now, so with an omitted -app the
+	// app name may be left to resolution now, so with an omitted --app the
 	// read happens again once the name is known (ship's rule).
 	var capsSet *caps.Set
 	var err error
@@ -148,7 +149,7 @@ func runDeploy(args []string) {
 				newly["target"] = *target
 			}
 		} else {
-			log.Fatal("deploy: nothing to ship — pass -app and a binary or site directory, " +
+			log.Fatal("deploy: nothing to ship — pass --app and a binary or site directory, " +
 				"or run carlos deploy once at a terminal to save this project's defaults")
 		}
 		fi, err := os.Stat(artifact)
@@ -162,7 +163,7 @@ func runDeploy(args []string) {
 			*kind = "static"
 		}
 		// "--" so an artifact path starting with "-" is a PATH, never a
-		// flag: without it a config value like "-kind=static" would mutate
+		// flag: without it a config value like "--kind=static" would mutate
 		// the deploy's shape instead of being shipped (or refused).
 		fs.Parse([]string{"--", artifact})
 	}
@@ -179,13 +180,39 @@ func runDeploy(args []string) {
 	channel, hosts, staticDeploy, err := deployTargets(recs, *kind, *channelFlag, *hostFlag,
 		func() (apiChannelsResult, error) { return sess.channels(ctx, acct, *app) })
 	if errors.Is(err, errAmbiguousChannel) && *channelFlag == "" && interactiveTerminal() {
-		// The refusal's own advice is "name one with -channel" — at a
+		// The refusal's own advice is "name one with --channel" — at a
 		// terminal, ask instead of quoting the flag back. Typed, never
 		// text-matched: only a genuine several-channels ambiguity may be
 		// answered this way (a no-instances refusal must stay a refusal).
 		if picked, ok := chooseDeployChannel(ctx, sess, acct, *app); ok {
 			channel, hosts, staticDeploy, err = deployTargets(recs, *kind, picked, *hostFlag,
 				func() (apiChannelsResult, error) { return sess.channels(ctx, acct, *app) })
+		}
+	}
+	// A static app with nothing serving it yet: mint its platform host
+	// rather than refusing (#186's static half). Typed, never text-matched,
+	// and BEFORE the ship — attachUnclaimedHost's ordering, so a failed mint
+	// never leaves a published version with nothing to serve it.
+	//
+	// The channel guard is load-bearing, not defensive: deployTargets
+	// returns this refusal with an empty channel when the app has no
+	// resolvable channel EITHER, and minting a record with no channel is
+	// exactly the stable-defaulted route this path exists to avoid. With no
+	// channel there is nothing to mint onto, so the refusal stands and names
+	// --host, which is the step that makes --channel askable next.
+	if errors.Is(err, errNoStaticHost) && channel != "" {
+		host, mintErr := mintPlatformHost(ctx, sess, acct, *app, channel)
+		switch {
+		case mintErr == nil:
+			hosts, err = []string{host}, nil
+		case enableUnavailable(mintErr):
+			// This deployment has no platform host to give — no apps domain,
+			// or an operator-pinned instance domain. The original refusal is
+			// the actionable one; the door's own reason rides along so the
+			// member is not left wondering why nothing was offered.
+			mutedf(stdout, "%v\n", mintErr)
+		default:
+			log.Fatalf("deploy: mint the platform host: %v", mintErr)
 		}
 	}
 	if err != nil {
@@ -203,7 +230,7 @@ func runDeploy(args []string) {
 	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false); err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
-	// `carlos deploy` carries no -hotfix flag of its own — it always ships in
+	// `carlos deploy` carries no --hotfix flag of its own — it always ships in
 	// order, so this is a plain false, never a refusal.
 	res, err := sess.promote(ctx, acct, *app, *ver, channel, false)
 	if err != nil {
@@ -266,7 +293,7 @@ func runDeploy(args []string) {
 			}
 			return res.Records[len(res.Records)-1].Msg
 		},
-		logsHint: fmt.Sprintf("carlos logs -app %s -account %s -stream platform", *app, acct.Seg),
+		logsHint: fmt.Sprintf("carlos logs --app %s --account %s --stream platform", *app, acct.Seg),
 	}
 	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, diag); err != nil {
 		if staticDeploy && *hostFlag != "" && isConnectionClassFailure(err) {
@@ -276,7 +303,7 @@ func runDeploy(args []string) {
 	}
 }
 
-// defaultDeployTimeout is how long -timeout watches a URL before failing,
+// defaultDeployTimeout is how long --timeout watches a URL before failing,
 // unless the operator says otherwise. It has to outlast one static recheck
 // window with room to spare, or a static deploy that was always going to land
 // times out first — TestDefaultDeployTimeoutOutlastsAStaticRecheck pins that,
@@ -346,18 +373,6 @@ func projectArtifact(dsrc, artifact string) (string, error) {
 		return "", escapeErr
 	}
 	return resolved, nil
-}
-
-// flagWasSet reports whether the user typed a flag — the wizard and the
-// saved deploy block must never override an explicit -kind or -target.
-func flagWasSet(fs *flag.FlagSet, name string) bool {
-	set := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == name {
-			set = true
-		}
-	})
-	return set
 }
 
 // deployArtifactWizard is first-run zero-arg deploy's one real question:
@@ -443,7 +458,7 @@ func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noA
 	return res.App
 }
 
-// chooseDeployChannel is the interactive form of "say which with -channel":
+// chooseDeployChannel is the interactive form of "say which with --channel":
 // the app's verified channels, numbered. ok=false (no terminal answer, or
 // fewer than two clean channels to choose between) sends the caller back
 // to the original refusal — the chooser must never invent an option the
@@ -495,63 +510,50 @@ func (s *apiSession) accountName(acct apiAcct) string {
 // Zero instance records mean different things per kind, and the split matters:
 //   - static: there are no records BY DESIGN — the edge serves the route off
 //     the channel pointer and nothing is ever adopted — so host and channel
-//     have to come from -host and -channel/the app's channels (issue #112).
+//     have to come from --host and --channel/the app's channels (issue #112).
 //   - binary: the records simply aren't there yet, which is the pre-existing
 //     "no instance follows this channel — promoted, nothing to watch" shape.
-//     It keeps its old behaviour verbatim: this branch must not demand -host
+//     It keeps its old behaviour verbatim: this branch must not demand --host
 //     from a binary app, nor tell it about static recheck windows.
 //
 // "No records" is judged KIND-AWARE, not by len(recs) == 0: a first-route
 // domain attach (#82) writes a Kind=="static" provision record, so the very
-// first `deploy -kind static -host <h>` leaves a record behind and every
+// first `deploy --kind static --host <h>` leaves a record behind and every
 // redeploy after it would otherwise fall off the static path — losing the
 // recheck note and the DNS-guidance exit, and refusing a SECOND static
 // host with "no instance with host". Static records ARE static-deploy
-// targets; only a real instance/service record pulls a -kind static deploy
+// targets; only a real instance/service record pulls a --kind static deploy
 // onto the instance path.
 func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 	channels func() (apiChannelsResult, error)) (channel string, hosts []string, static bool, err error) {
 	if kind == "static" && staticOnlyRecords(recs) {
-		hosts, err := staticDeployHosts(hostFlag, recs)
-		if err != nil {
-			return "", nil, true, err
+		// Hosts and channel are resolved INDEPENDENTLY, because the mint
+		// path needs the channel precisely when the host is missing: the
+		// record this deploy is about to create has to name a channel, and
+		// an omitted one is defaulted to stable by the door
+		// (internal/console/apiinstances.go) — a route that serves nothing,
+		// with no door to change it afterwards.
+		//
+		// So errNoStaticHost travels WITH a usable channel: the one place
+		// this function returns both a value and an error, and the reason
+		// the two resolutions are no longer nested.
+		hosts, herr := staticDeployHosts(hostFlag, recs)
+		channel, cerr := staticChannel(channelFlag, hostFlag, recs, channels)
+		if cerr != nil {
+			// Both unresolved: the host refusal is the one that names
+			// something the member can actually supply, so it wins.
+			if herr != nil {
+				return "", nil, true, herr
+			}
+			return "", nil, true, cerr
 		}
-		if channelFlag != "" {
-			return channelFlag, hosts, true, nil
-		}
-		// A static record that names the deploy's own -host already knows
-		// its channel — the record the first deploy's attach wrote. Same
-		// convenience the instance path has always had (resolveDeployChannel
-		// resolves from the -host record); a host with no record yet — the
-		// SECOND static domain — falls through to the channels listing.
-		if ch := staticRecordChannel(recs, hostFlag); ch != "" {
-			return ch, hosts, true, nil
-		}
-		res, err := channels()
-		if err != nil {
-			return "", nil, true, fmt.Errorf("list channels: %w", err)
-		}
-		// No channels at all AND a declared pipeline: this is spec §2's
-		// entry channel doing its job — a brand-new one-channel app's
-		// FIRST deploy just lands on it, rather than being refused for a
-		// channel that (being pipelined) was never going to be created any
-		// other way. A pipeline whose channels have ALREADY been promoted
-		// onto is not this case — staticDeployChannel below resolves it
-		// exactly as before, unambiguous or not.
-		if len(res.Channels) == 0 && res.PipelineEntry != "" {
-			return res.PipelineEntry, hosts, true, nil
-		}
-		channel, err := staticDeployChannel(res.Channels)
-		if err != nil {
-			return "", nil, true, err
-		}
-		return channel, hosts, true, nil
+		return channel, hosts, true, herr
 	}
 	if channelFlag != "" {
 		// Explicit channel: no ambiguity to resolve. Watch the instances that
 		// follow it (none is fine — promote still lands; the watch is skipped
 		// with a note, since there is nothing that will serve this channel).
-		// -host is still validated against the instance list even here: a
+		// --host is still validated against the instance list even here: a
 		// typo'd host must be its own error, not silently absorbed into "no
 		// instance follows this channel" once ship and promote have already
 		// run (finding 3, task-9 review).
@@ -563,7 +565,7 @@ func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 	}
 	// The no-instances case is the only one a pipeline can rescue: every
 	// other refusal resolveDeployChannel can return (several channels among
-	// existing instances, an unknown -host) is a genuine ambiguity or typo a
+	// existing instances, an unknown --host) is a genuine ambiguity or typo a
 	// pipeline's entry channel has no business papering over. So the
 	// channels round trip only happens here, once, and only when there is
 	// nothing else to resolve from.
@@ -578,7 +580,7 @@ func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 }
 
 // staticOnlyRecords reports whether recs holds nothing but Kind=="static"
-// records — the condition under which a -kind static deploy stays on the
+// records — the condition under which a --kind static deploy stays on the
 // static path. Zero records is trivially true (the original no-records
 // static shape, issue #112); any instance/service record pulls the deploy
 // onto the instance path exactly as before this predicate existed.
@@ -593,15 +595,15 @@ func staticOnlyRecords(recs []apiInstanceRecord) bool {
 
 // staticRecordChannel resolves a static-path deploy's channel from the
 // records themselves — the record a first-route attach wrote already knows
-// what its domain follows, so a redeploy needs no -channel and no
-// channels-listing round trip. With -host, it is that host's record's
+// what its domain follows, so a redeploy needs no --channel and no
+// channels-listing round trip. With --host, it is that host's record's
 // channel; without, it is the single distinct non-empty channel the records
 // agree on — the no-host redeploy is watching THOSE hosts, so their own
 // channel is the only one that keeps the promote and the watch pointed at
 // the same thing (a channels listing that happened to hold one OTHER
 // channel would promote onto it while watching hosts following another).
 // "" — host unrecorded, records disagreeing, or nothing recorded — sends
-// the caller to the channels listing (and its refusal names -channel).
+// the caller to the channels listing (and its refusal names --channel).
 func staticRecordChannel(recs []apiInstanceRecord, host string) string {
 	if host != "" {
 		for _, r := range recs {
@@ -619,13 +621,13 @@ func staticRecordChannel(recs []apiInstanceRecord, host string) string {
 		if channel == "" {
 			channel = r.Channel
 		} else if r.Channel != channel {
-			return "" // disagreeing records: a human picks, via -channel
+			return "" // disagreeing records: a human picks, via --channel
 		}
 	}
 	return channel
 }
 
-// staticDeployHosts resolves the hosts a static-path deploy watches. -host
+// staticDeployHosts resolves the hosts a static-path deploy watches. --host
 // names one explicitly (an unrecorded host is fine — it is the SECOND
 // static domain, about to be attached on the way through). Without the
 // flag, the app's own static records are the next best source: each one
@@ -651,16 +653,51 @@ func staticDeployHosts(hostFlag string, recs []apiInstanceRecord) ([]string, err
 	if len(hosts) > 0 {
 		return hosts, nil
 	}
-	return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
-		"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
-		"Name the hostname the site answers on, so the deploy can watch it:\n" +
-		"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
+	return nil, fmt.Errorf("%w: this app has no instance records — a static site is served by the edge straight from its\n"+
+		"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n"+
+		"Name the hostname the site answers on, so the deploy can watch it:\n"+
+		"  carlos deploy --app <a> --kind static --host carlosframework.com <site-dir>", errNoStaticHost)
+}
+
+// staticChannel resolves the channel a static deploy promotes onto, in the
+// order the flag, the record and the app's channels earn it. Split out of
+// deployTargets' static branch so the MINT path can resolve a channel on the
+// very path where the host resolution fails — the two answers are
+// independent, and only their nesting ever made them look otherwise.
+func staticChannel(channelFlag, hostFlag string, recs []apiInstanceRecord,
+	channels func() (apiChannelsResult, error)) (string, error) {
+	if channelFlag != "" {
+		return channelFlag, nil
+	}
+	// A static record that names the deploy's own --host already knows its
+	// channel — the record the first deploy's attach wrote. Same convenience
+	// the instance path has always had (resolveDeployChannel resolves from
+	// the --host record); a host with no record yet — the SECOND static
+	// domain — falls through to the channels listing.
+	if ch := staticRecordChannel(recs, hostFlag); ch != "" {
+		return ch, nil
+	}
+	res, err := channels()
+	if err != nil {
+		return "", fmt.Errorf("list channels: %w", err)
+	}
+	// No channels at all AND a declared pipeline: this is the pipelines
+	// spec's entry channel doing its job — a brand-new one-channel app's
+	// FIRST deploy just lands on it, rather than being refused for a channel
+	// that (being pipelined) was never going to be created any other way. A
+	// pipeline whose channels have ALREADY been promoted onto is not this
+	// case — staticDeployChannel resolves it exactly as before, unambiguous
+	// or not.
+	if len(res.Channels) == 0 && res.PipelineEntry != "" {
+		return res.PipelineEntry, nil
+	}
+	return staticDeployChannel(res.Channels)
 }
 
 // staticDeployChannel picks the channel a NO-INSTANCE deploy promotes to,
 // from the app's own channels — the only record of what this app releases
 // onto once instance records are off the table. One channel is unambiguous;
-// zero and several are both for a human to settle with -channel, in
+// zero and several are both for a human to settle with --channel, in
 // resolveDeployChannel's style: name what was found, name the flag that
 // breaks the tie, guess at nothing.
 //
@@ -676,27 +713,68 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 	if len(names) == 1 {
 		if chans[0].Err != "" {
 			return "", fmt.Errorf("this app's only channel %s is unreadable (%s) — resolving to it would promote onto "+
-				"a pointer the console cannot verify; fix it, or name a channel with -channel", chans[0].Channel, chans[0].Err)
+				"a pointer the console cannot verify; fix it, or name a channel with --channel", chans[0].Channel, chans[0].Err)
 		}
 		return names[0], nil
 	}
 	if len(names) == 0 {
 		return "", errors.New("this app has no channels yet, and no instances to resolve one from — " +
-			"pass -channel to name the channel to promote onto")
+			"pass --channel to name the channel to promote onto")
 	}
 	sort.Strings(names)
 	return "", fmt.Errorf("%w: this app has several channels and no instances to resolve one from — "+
-		"pass -channel to pick one: %s", errAmbiguousChannel, strings.Join(names, ", "))
+		"pass --channel to pick one: %s", errAmbiguousChannel, strings.Join(names, ", "))
 }
 
 // errAmbiguousChannel marks the two refusals that mean "several channels,
 // pick one" — the ONLY refusals the interactive chooser may answer for.
 // Matching on error text once turned the no-instances refusal (which merely
-// MENTIONS -channel) into a ship+promote after an unrelated question
+// MENTIONS --channel) into a ship+promote after an unrelated question
 // (review 2026-08-13, finding 2).
 var errAmbiguousChannel = errors.New("ambiguous channel")
 
-// attachUnclaimedHost auto-attaches -host before shipping, when this deploy
+// errNoStaticHost marks the refusal "this static app has nothing serving it
+// yet". Typed for errAmbiguousChannel's reason, and the stakes are the same
+// shape: runDeploy answers THIS refusal by minting the app's platform host
+// (static-platform-host design §3.2), and a refusal matched by text would
+// eventually mint a hostname in answer to a different sentence that merely
+// mentioned one.
+var errNoStaticHost = errors.New("no static host")
+
+// mintPlatformHost gives an app its platform hostname —
+// <app>.<sqid>.<apps-domain> — and the static route record that serves it.
+// This is the whole of what #186's static half was missing: DNS already
+// resolves every name under the apps domain to the edge, and the edge
+// derives its own per-account wildcard cert from the live route table, so a
+// record is the only thing standing between a fresh static app and a URL.
+//
+// Two existing doors, in order, and no new authority anywhere. The manifest
+// PUT is an idempotent upsert — it CREATES when absent and otherwise
+// preserves every field, since nil channel and nil seed both mean "leave it"
+// — and it answers with the domain the console pins to the account, so this
+// client never has to know the deployment's apps domain to build the host.
+//
+// Then the record, carrying the kind and — the rail that must not bend — an
+// EXPLICIT channel. An omitted one is defaulted by the door to the
+// manifest's, then to "stable", while a fresh app's pipeline entry is
+// "edge": that record would follow a channel nothing ever promotes to, and
+// no door can change a record's channel afterwards. Repairing exactly that
+// took a raw bucket write (hello.bdn, 2026-08-22).
+func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string) (string, error) {
+	m, err := sess.instancesEnable(ctx, acct, app, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", nil, nil)
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprintf(stdout, "%s %s (static, channel %s)\n",
+		colorFor(stdout).ok("minted"), rec.Host, rec.Channel)
+	return rec.Host, nil
+}
+
+// attachUnclaimedHost auto-attaches --host before shipping, when this deploy
 // is targeting a fresh static host with no route of its own yet (self-serve
 // custom domains, #82/#151): the app's first deploy to a brand-new hostname
 // should not need a separate `carlos domains attach` first. recs is the
@@ -861,7 +939,7 @@ func domainListDegradable(err error) bool {
 // that simply isn't serving the right version yet. watchVersion reports one
 // combined string, not a structured per-host reason, so a substring check is
 // what there is to go on here — precise enough because deploy only ever
-// reaches this with -host naming the single target that timed out.
+// reaches this with --host naming the single target that timed out.
 func isConnectionClassFailure(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "unreachable:")
 }
@@ -891,11 +969,11 @@ func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcc
 		switch {
 		case d.DNSStatus == "pointing":
 			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
-				"Watch with 'carlos domains list -app %s -account %s'; re-run this deploy shortly — the shipped release is already promoted.",
+				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy shortly — the shipped release is already promoted.",
 				host, app, acct.Seg), true
 		case d.DNSStatus != "pointing" && d.Guidance != "":
 			return fmt.Sprintf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
-				"Watch with 'carlos domains list -app %s -account %s'; re-run this deploy any time — the shipped release is already promoted.",
+				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy any time — the shipped release is already promoted.",
 				host, d.Guidance, app, acct.Seg), true
 		default:
 			return "", false
@@ -940,37 +1018,37 @@ func requireDeployAPISession(consoleFlag string) *apiSession {
 	if sess == nil {
 		log.Fatal("carlos deploy works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). deploy is a member verb with no\n" +
-			"direct-bucket equivalent; unset the store env and run: carlos auth login -console <url>,\n" +
+			"direct-bucket equivalent; unset the store env and run: carlos auth login --console <url>,\n" +
 			"or use carlos ship + carlos promote, which both still work in this mode.")
 	}
 	return sess
 }
 
-// gitShortHead resolves -version's default: the working directory's short
+// gitShortHead resolves --version's default: the working directory's short
 // git SHA. Fatal here (rather than a returned error) matches every other
 // "this environment is wrong" refusal in this binary — there is no sane
-// fallback value, only the operator's own -version.
+// fallback value, only the operator's own --version.
 func gitShortHead() string {
 	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
-		log.Fatal("not in a git repository — pass -version")
+		log.Fatal("not in a git repository — pass --version")
 	}
 	return strings.TrimSpace(string(out))
 }
 
 // resolveDeployChannel picks the channel `carlos deploy` promotes to, and the
 // hosts it then watches, from the app's own instance records (spec §6 step
-// 2). -host (hostFlag) narrows to one instance's own channel with nothing
+// 2). --host (hostFlag) narrows to one instance's own channel with nothing
 // left to resolve. With no host, every instance must already agree on one
 // channel — several distinct channels is treated as ambiguity for a human to
-// break with -channel or -host, not something this verb should guess at.
+// break with --channel or --host, not something this verb should guess at.
 //
 // pipelineEntry is deployTargets' pipeline-entry fallback (release pipelines
 // v2, Task 11): the zero-records case used to be an unconditional refusal —
 // it still is for a legacy app (pipelineEntry == "") — but a pipelined app's
 // entry channel is exactly where spec §2 says a fresh deploy lands, so a
 // brand-new one-channel app's first `carlos deploy` just works, no
-// -channel, no `carlos instances create` first. hosts stays nil either way:
+// --channel, no `carlos instances create` first. hosts stays nil either way:
 // there is nothing to watch until something is adopted onto the entry
 // channel.
 func resolveDeployChannel(recs []apiInstanceRecord, hostFlag, pipelineEntry string) (channel string, hosts []string, err error) {
@@ -978,7 +1056,7 @@ func resolveDeployChannel(recs []apiInstanceRecord, hostFlag, pipelineEntry stri
 		if pipelineEntry != "" {
 			return pipelineEntry, nil, nil
 		}
-		return "", nil, errors.New("no instances — create one: carlos instances create -app <a> -host <h> -channel <ch>")
+		return "", nil, errors.New("no instances — create one: carlos instances create --app <a> --host <h> --channel <ch>")
 	}
 	if hostFlag != "" {
 		for _, r := range recs {
@@ -1002,7 +1080,7 @@ func resolveDeployChannel(recs []apiInstanceRecord, hostFlag, pipelineEntry stri
 	}
 	sort.Strings(order)
 	var b strings.Builder
-	b.WriteString("instances follow different channels — pass -channel or -host to pick one: ")
+	b.WriteString("instances follow different channels — pass --channel or --host to pick one: ")
 	for i, ch := range order {
 		if i > 0 {
 			b.WriteString("; ")
@@ -1012,10 +1090,10 @@ func resolveDeployChannel(recs []apiInstanceRecord, hostFlag, pipelineEntry stri
 	return "", nil, fmt.Errorf("%w: %s", errAmbiguousChannel, b.String())
 }
 
-// filterChannelHosts computes the hosts an EXPLICIT -channel deploy should
+// filterChannelHosts computes the hosts an EXPLICIT --channel deploy should
 // watch: instance records whose Channel matches, further scoped to hostFlag
 // if given. hostFlag is validated against the instance list up front —
-// independent of channel — so a typo'd -host is its own error before ship
+// independent of channel — so a typo'd --host is its own error before ship
 // and promote ever run, rather than silently producing zero hosts and
 // surfacing as "no instance follows <channel>" once the writes have already
 // landed (task-9 review, finding 3). This mirrors resolveDeployChannel's own

@@ -1006,12 +1006,12 @@ func TestSettingsPageShowsTheStoreCard(t *testing.T) {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
 	for _, want := range []string{
-		objstore.DefaultEnvPrefix,               // the env set the app reads
-		bucket,                                  // the bucket its data is in
-		keyID,                                   // the key that opens it
-		"last credential change",                // what the age actually means
-		"carlos store rotate -finish -app kass", // the half-done rotation nag
-		`id="store-destroy-confirm"`,            // the destroy form
+		objstore.DefaultEnvPrefix, // the env set the app reads
+		bucket,                    // the bucket its data is in
+		keyID,                     // the key that opens it
+		"last credential change",  // what the age actually means
+		"carlos store rotate --finish --app kass", // the half-done rotation nag
+		`id="store-destroy-confirm"`,              // the destroy form
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("the store card is missing %q:\n%s", want, body)
@@ -1055,7 +1055,7 @@ func TestSettingsPageOffersAttachFormNotBoxInstructions(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
-	if strings.Contains(body, "carlos add -host") {
+	if strings.Contains(body, "carlos add --host") {
 		t.Fatalf("the settings page still tells the owner to attach on the box:\n%s", body)
 	}
 	if !strings.Contains(body, `action="/a/bab/apps/sprout/domains/attach"`) {
@@ -1413,7 +1413,7 @@ func TestSettingsPageShowsTheEmailCard(t *testing.T) {
 	// gets the command that can actually run.
 	freshApp(t, fx, "sprout")
 	_, _, body = get(t, c, fx.u("/apps/sprout/settings"))
-	if !strings.Contains(body, "carlos email enable -app sprout") {
+	if !strings.Contains(body, "carlos email enable --app sprout") {
 		t.Fatalf("an undeclared app is not told how to ask for email:\n%s", body)
 	}
 }

@@ -97,6 +97,16 @@ func (p *Pipeline) ChannelNamed(name string) (PipelineChannel, bool) {
 	return PipelineChannel{}, false
 }
 
+// Names is the pipeline's channel names in promotion order — what a refusal
+// lists when it has to say which channels an app actually has.
+func (p *Pipeline) Names() []string {
+	out := make([]string, len(p.Channels))
+	for i, c := range p.Channels {
+		out[i] = c.Name
+	}
+	return out
+}
+
 // MaxApprovals is the largest quorum any channel demands — the console
 // refuses to store a pipeline whose MaxApprovals exceeds the account's
 // member count (spec §4).
@@ -325,22 +335,22 @@ func PipelinePromotionAllowed(p *Pipeline, from, to string) error {
 	i := p.Index(to)
 	if i < 0 {
 		if len(p.Channels) == 1 {
-			return fmt.Errorf("%q is not one of this app's channels — it has one channel (%s); `carlos pipeline` sets up more, or -hotfix points outside the pipeline",
+			return fmt.Errorf("%q is not one of this app's channels — it has one channel (%s); `carlos pipeline` sets up more, or --hotfix points outside the pipeline",
 				to, p.Entry())
 		}
-		return fmt.Errorf("%q is not one of this app's channels (%s) — use -hotfix to point a channel outside the pipeline",
+		return fmt.Errorf("%q is not one of this app's channels (%s) — use --hotfix to point a channel outside the pipeline",
 			to, strings.Join(names, ", "))
 	}
 	if i == 0 {
 		if from == "" {
 			return nil // a fresh build entering the pipeline — deploys land here
 		}
-		return fmt.Errorf("nothing is promoted onto %s — deploys land there, and this build is already on %s; use -hotfix to override",
+		return fmt.Errorf("nothing is promoted onto %s — deploys land there, and this build is already on %s; use --hotfix to override",
 			to, from)
 	}
 	if from == p.Channels[i-1].Name {
 		return nil
 	}
-	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use -hotfix to bypass the order",
+	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use --hotfix to bypass the order",
 		to, p.Channels[i-1].Name, describeRung(from))
 }

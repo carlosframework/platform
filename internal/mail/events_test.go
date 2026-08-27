@@ -12,7 +12,7 @@ func TestParseEventAttributesByDomain(t *testing.T) {
 	  "mail": {
 	    "timestamp": "2026-08-19T12:00:00.000Z",
 	    "messageId": "0100abc",
-	    "source": "noreply@seapointish.bag.oncarlos.com"
+	    "source": "noreply@harbourmail.bag.oncarlos.com"
 	  }
 	}`)
 	ev, err := ParseEvent(body)
@@ -22,7 +22,7 @@ func TestParseEventAttributesByDomain(t *testing.T) {
 	if ev.Type != EventBounce {
 		t.Fatalf("Type = %q, want %q", ev.Type, EventBounce)
 	}
-	if ev.Domain != "seapointish.bag.oncarlos.com" {
+	if ev.Domain != "harbourmail.bag.oncarlos.com" {
 		t.Fatalf("Domain = %q", ev.Domain)
 	}
 	if ev.MessageID != "0100abc" {
@@ -114,7 +114,7 @@ func TestParseEventAcceptsDisplayNameWithComma(t *testing.T) {
 		{`Smith, Bob <bob@example.com>`, `example.com`},
 		{`Bob <bob@example.com>`, `example.com`},
 		{`noreply+tag@example.com`, `example.com`},
-		{`noreply@mail-eu-west-1.seapointish.bag.oncarlos.com`, `mail-eu-west-1.seapointish.bag.oncarlos.com`},
+		{`noreply@mail-eu-west-1.harbourmail.bag.oncarlos.com`, `mail-eu-west-1.harbourmail.bag.oncarlos.com`},
 	}
 	for _, tc := range testCases {
 		ev, err := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"` + tc.source + `"}}`))

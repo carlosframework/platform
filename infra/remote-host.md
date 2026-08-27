@@ -71,9 +71,9 @@ route first, then back it with the tunnel channel:
 
 ## Fleet boxes (customer fleets)
 
-Fleet boxes use the same agent with the fleet env contract documented in
-`infra/dev/region-pi.md` (the worked example) and specified in
-`docs/superpowers/specs/2026-08-05-customer-fleets-design.md`. The `carlos add`
+Fleet boxes use the same agent with the fleet env contract specified in the
+customer-fleets design spec (private `platform-infrastructure` repo, which
+also holds the worked Pi example). The `carlos add`
 and `carlos route -tunnel` ceremony documented above applies only to platform
 remote boxes (tito hq), NOT fleet boxes — fleet instances are placed at app
 create time and boxes auto-join fleet registries.
@@ -103,6 +103,6 @@ never point `CARLOS_TUNNEL_URL` at an HTTP edge outside a dev sandbox.
 ## Related
 
 The hq PHYSICAL half (racking, power, network uplink for a region-hq box)
-lands separately in `infra/tito/region-hq.md`. For the dev-platform Pi
-instantiation of this runbook (concrete values, seeding), see
-`infra/dev/region-pi.md`.
+lands separately in `infra/tito/region-hq.md`. For a concrete Pi
+instantiation of this runbook (values, seeding), see the private
+`platform-infrastructure` repo.

@@ -533,8 +533,8 @@ func grantHolderAdvice(holders []GrantHolder) string {
 	// flagship — and the surest way to stop a step being skipped is to not need
 	// it. The -owner flag is REQUIRED, so it has to appear here or the copied
 	// command fails.
-	b.WriteString(". Give each one their own with: carlos accounts create -name <name> -owner <address> " +
-		"&& console migrate-app -app <app> -to <sqid>")
+	b.WriteString(". Give each one their own with: carlos accounts create --name <name> --owner <address> " +
+		"&& console migrate-app --app <app> --to <sqid>")
 	return b.String()
 }
 
