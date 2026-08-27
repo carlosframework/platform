@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -691,6 +693,45 @@ type Server struct {
 	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
 	// and full chain verification. Zero value is ready to use.
 	snsCerts snsCertCache
+	// edgeFold caches the deployment's folded live edge addresses — every
+	// box's control/edges/<box>.json joined against its status snapshot —
+	// so the guidance strings can name every armed edge rather than only
+	// the ones this console's own PLATFORM_EDGE_IPS lists. Cached because
+	// dnsTargets is on the request path and is called once PER CLAIM inside
+	// the domains-list loop: an uncached fold would put a LoadBoxes sweep
+	// plus one Get per edges file behind every row of every listing. Zero
+	// value is ready to use.
+	edgeFold edgeFoldCache
+	// foldEdgeIPs is edgeFoldCache's test seam: nil means the real fold
+	// over cfg.Releases (s.realFoldEdgeIPs). Tests inject a counter so the
+	// TTL can be proven without a bucket, the same way storeSizer and
+	// ceCosts stand in for AWS above.
+	foldEdgeIPs func(ctx context.Context) []string
+}
+
+// edgeFoldTTL is how long one fold of the deployment's edges files stands
+// for. Edges arm and retire on the scale of a deployment, not a request, and
+// every box republishes its own file on a 5min+jitter loop — so a minute is
+// far below the rate at which the answer can actually change while still
+// keeping the domains-list door off the bucket for all but one request a
+// minute.
+const edgeFoldTTL = time.Minute
+
+// edgeFoldTimeout bounds one fold, mirroring the agent's own closure.
+// dnsTargets takes no context of its own (it is called from deep inside view
+// assembly), so without this a hung store would stall the domains-list door
+// indefinitely rather than degrading to the configured list.
+const edgeFoldTimeout = 30 * time.Second
+
+// edgeFoldCache is the folded set plus the instant it was folded. The mutex
+// is held ACROSS the refresh deliberately: it is what makes concurrent
+// callers share one fold instead of stampeding the bucket, and the fold is
+// bounded by edgeFoldTimeout so the worst case is a bounded wait, not a
+// wedge.
+type edgeFoldCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	ips []string
 }
 
 // dnsTargets is what every custom-domain guidance string in this console is
@@ -699,7 +740,72 @@ type Server struct {
 // page and the /domains API can never disagree about where a member should
 // point DNS.
 func (s *Server) dnsTargets() DNSTargets {
-	return DNSTargets{EdgeIPs: s.cfg.EdgeIPs, SteeringHost: s.steeringHost}
+	return DNSTargets{EdgeIPs: s.edgeIPs(), SteeringHost: s.steeringHost}
+}
+
+// edgeIPs is the deployment's edge addresses as this console will tell a
+// member to point at: the operator's configured list UNIONED with the live
+// fold, configured addresses first.
+//
+// Union, not replacement, in both directions. A console whose bucket read
+// fails still offers PLATFORM_EDGE_IPS rather than none — an empty guidance
+// string is worse than a partial one. And a multi-region deployment's other
+// edges appear even though this console's env var predates them, which is
+// the whole point: the same set the domains reconcile pass now judges
+// "pointing" against, so guidance and verdict cannot disagree.
+func (s *Server) edgeIPs() []string {
+	out := append([]string(nil), s.cfg.EdgeIPs...)
+	for _, ip := range s.foldedEdgeIPs() {
+		if ip != "" && !slices.Contains(out, ip) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// foldedEdgeIPs answers the cached fold, refreshing it when it has aged past
+// edgeFoldTTL.
+//
+// A refresh that comes back with NOTHING leaves the previous answer standing:
+// an empty fold is a bucket that could not be read this minute far more often
+// than it is a deployment that lost every edge, and emptying the set would
+// silently narrow the guidance every member is shown. The timestamp still
+// moves, so a persistent outage costs one bounded attempt per TTL rather than
+// one per request.
+func (s *Server) foldedEdgeIPs() []string {
+	c := &s.edgeFold
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < edgeFoldTTL {
+		return c.ips
+	}
+	fold := s.foldEdgeIPs
+	if fold == nil {
+		fold = s.realFoldEdgeIPs
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), edgeFoldTimeout)
+	defer cancel()
+	ips := fold(ctx)
+	c.at = time.Now()
+	if len(ips) > 0 {
+		c.ips = ips
+	}
+	return c.ips
+}
+
+// realFoldEdgeIPs folds the deployment bucket's edges files. env is nil here,
+// not cfg.EdgeIPs: edgeIPs above does the union, so the configured list is
+// added exactly once and the cache holds only what was actually read from the
+// bucket — which is what lets an empty fold be recognised as a failed read.
+// Sorted so a listing's guidance sentence does not reshuffle between calls on
+// the store's arbitrary iteration order.
+func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
+	if s.cfg.Releases == nil {
+		return nil
+	}
+	ips := edgesfile.EdgeIPs(ctx, s.cfg.Releases, nil, time.Now())
+	slices.Sort(ips)
+	return ips
 }
 
 // normalizeSteeringHost lowercases, trims and shape-validates the steering

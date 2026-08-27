@@ -27,9 +27,14 @@ type Config struct {
 	// manifests read, zero registry writes — the litestream convention:
 	// unconfigured means the feature does not exist.
 	AppsDomain string
-	// EdgeIPs are this deployment's edge addresses; a host resolving to any
-	// of them is "pointing".
-	EdgeIPs []string
+	// EdgeIPs answers this deployment's current edge addresses; a host
+	// resolving to any of them is "pointing". A FUNC, not a slice: the set
+	// moves at runtime as edges arm and retire, while the agent's config is
+	// built once at loop arm — a boot-frozen list is exactly the bug this
+	// replaced (a correctly-pointed domain steered to another region's edge
+	// read as pointing elsewhere). nil, or a func returning nothing, leaves
+	// DNS stamping standing down for that pass — see section 4.
+	EdgeIPs func() []string
 	// Resolve is the DNS seam (net resolver in production, a fake in
 	// tests); nil skips DNS stamping entirely.
 	Resolve func(host string) ([]string, error)
@@ -458,35 +463,51 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 	}
 
 	// --- 4. DNS health --------------------------------------------------------
-	if cfg.Resolve != nil {
+	// The edge set is asked for ONCE PER PASS, not once per box start: under
+	// latency steering a customer's correctly-pointed domain resolves to
+	// whichever region's edge the resolver is nearest, so the comparison set
+	// has to be the deployment's live one.
+	if cfg.Resolve != nil && cfg.EdgeIPs != nil {
 		edge := map[string]bool{}
-		for _, ip := range cfg.EdgeIPs {
+		for _, ip := range cfg.EdgeIPs() {
 			edge[ip] = true
 		}
-		now := cfg.Now().Unix()
-		// A resolver failure is UNKNOWN (""), and unknown never overwrites a
-		// verdict: one bad DNS tick must not flip a working domain to
-		// "never checked" — the edges-file publisher gates on "pointing"
-		// (#287), so that flip would unpublish every alias fleet-wide for a
-		// cadence. The stamp time is left alone too, so staleness stays
-		// visible (dns_checked_at stops advancing) rather than being
-		// laundered into a fresh unknown.
-		for _, rt := range routes {
-			status := dnsStatus(cfg.Resolve, rt.Host, edge)
-			if status == "" && rt.DNSStatus != "" {
-				continue
+		// Load-bearing: stamping against an empty set would mark every host
+		// in the deployment `elsewhere` at once — a fleet-wide lying red
+		// raised by a bucket read that failed, not by anyone's DNS. Unknown
+		// is not a verdict this pass is allowed to guess at, so it stands
+		// down and leaves the previous stamps alone until it knows again.
+		//
+		// This is the SET-level case of the same rule the per-host loop
+		// below applies: what we do not know, we do not stamp.
+		if len(edge) == 0 {
+			log.Printf("domains: no edge addresses known this pass — DNS stamping stands down rather than stamping every host elsewhere")
+		} else {
+			now := cfg.Now().Unix()
+			// A resolver failure is UNKNOWN (""), and unknown never overwrites a
+			// verdict: one bad DNS tick must not flip a working domain to
+			// "never checked" — the edges-file publisher gates on "pointing"
+			// (#287), so that flip would unpublish every alias fleet-wide for a
+			// cadence. The stamp time is left alone too, so staleness stays
+			// visible (dns_checked_at stops advancing) rather than being
+			// laundered into a fresh unknown.
+			for _, rt := range routes {
+				status := dnsStatus(cfg.Resolve, rt.Host, edge)
+				if status == "" && rt.DNSStatus != "" {
+					continue
+				}
+				if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
+					log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
+				}
 			}
-			if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
-				log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
-			}
-		}
-		for _, a := range aliases {
-			status := dnsStatus(cfg.Resolve, a.Alias, edge)
-			if status == "" && a.DNSStatus != "" {
-				continue
-			}
-			if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
-				log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
+			for _, a := range aliases {
+				status := dnsStatus(cfg.Resolve, a.Alias, edge)
+				if status == "" && a.DNSStatus != "" {
+					continue
+				}
+				if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
+					log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
+				}
 			}
 		}
 	}

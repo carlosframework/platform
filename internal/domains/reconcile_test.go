@@ -73,11 +73,16 @@ func putKey(t *testing.T, s release.Store, key string) {
 
 // cfg is the standard reconcile config: apps domain set, a fake resolver
 // saying every host points at the edge, DNS/TLS seams otherwise defaulted.
+//
+// EdgeIPs is a func because the live set moves under the pass (in production
+// it folds every box's published edges file each pass); a fixture that
+// answers the same one address every time keeps every existing assertion
+// here reading exactly as it did when the field was a slice.
 func cfg(t *testing.T) domains.Config {
 	t.Helper()
 	return domains.Config{
 		AppsDomain: "oncarlos.test",
-		EdgeIPs:    []string{"203.0.113.7"},
+		EdgeIPs:    func() []string { return []string{"203.0.113.7"} },
 		Resolve:    func(host string) ([]string, error) { return []string{"203.0.113.7"}, nil },
 		Now:        func() time.Time { return time.Unix(1754000000, 0) },
 	}
@@ -556,6 +561,71 @@ func TestReconcileStampsDNS(t *testing.T) {
 		}
 		if got.DNSCheckedAt != now {
 			t.Errorf("%s dns_checked_at = %d, want %d", host, got.DNSCheckedAt, now)
+		}
+	}
+}
+
+// The edge set is now asked for once PER PASS, not fixed at box start: under
+// latency steering a correctly-pointed customer domain resolves to whichever
+// region's edge is nearest, so a set frozen at boot reads a healthy domain as
+// "elsewhere" the moment another region arms. This pins that the pass reads
+// the CURRENT answer — a second pass with a widened set restamps.
+func TestReconcileReadsTheEdgeSetEveryPass(t *testing.T) {
+	reg := regWith(t,
+		registry.Route{Host: "faraway.test", Kind: "static", Status: "ready"},
+	)
+	c := cfg(t)
+	c.Resolve = func(host string) ([]string, error) { return []string{"198.51.100.9"}, nil }
+	calls := 0
+	// A second region's edge arms between the two passes.
+	c.EdgeIPs = func() []string {
+		calls++
+		if calls > 1 {
+			return []string{"203.0.113.7", "198.51.100.9"}
+		}
+		return []string{"203.0.113.7"}
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "faraway.test"); got.DNSStatus != "elsewhere" {
+		t.Fatalf("pass 1: dns_status = %q, want elsewhere — that edge is not armed yet", got.DNSStatus)
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "faraway.test"); got.DNSStatus != "pointing" {
+		t.Fatalf("pass 2: dns_status = %q, want pointing — the set is read per pass, not frozen at arm", got.DNSStatus)
+	}
+}
+
+// A pass that knows NO edge addresses stands down rather than stamping.
+// Stamping against an empty set would mark every host in the deployment
+// "elsewhere" at once — a fleet-wide lying red raised by a failed bucket
+// read, not by anybody's DNS. Existing stamps are left exactly as they were:
+// the last thing this pass actually knew beats a verdict it had to guess.
+func TestReconcileStandsDownWithNoEdgeIPs(t *testing.T) {
+	reg := regWith(t,
+		registry.Route{Host: "points.test", Kind: "static", Status: "ready"},
+	)
+	if err := domains.StampHealth(ctx, reg, cfg(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "points.test"); got.DNSStatus != "pointing" {
+		t.Fatalf("setup: dns_status = %q, want pointing", got.DNSStatus)
+	}
+
+	for name, edge := range map[string]func() []string{
+		"an empty fold":  func() []string { return nil },
+		"no func at all": nil,
+	} {
+		c := cfg(t)
+		c.EdgeIPs = edge
+		if err := domains.StampHealth(ctx, reg, c, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := mustGet(t, reg, "points.test"); got.DNSStatus != "pointing" {
+			t.Errorf("%s: dns_status = %q, want the previous stamp left standing", name, got.DNSStatus)
 		}
 	}
 }
@@ -1206,7 +1276,7 @@ func TestStampHealthStandsAlone(t *testing.T) {
 	}
 	cfg := domains.Config{
 		AppsDomain: "oncarlos.test",
-		EdgeIPs:    []string{"203.0.113.7"},
+		EdgeIPs:    func() []string { return []string{"203.0.113.7"} },
 		Resolve: func(host string) ([]string, error) {
 			if host == "www.customer.test" {
 				return []string{"203.0.113.7"}, nil
@@ -1242,7 +1312,7 @@ func TestStampHealthHoldsLastVerdictOnResolverFailure(t *testing.T) {
 	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "www.customer.test", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
 		t.Fatal(err)
 	}
-	good := domains.Config{AppsDomain: "oncarlos.test", EdgeIPs: []string{"203.0.113.7"},
+	good := domains.Config{AppsDomain: "oncarlos.test", EdgeIPs: func() []string { return []string{"203.0.113.7"} },
 		Resolve: func(string) ([]string, error) { return []string{"203.0.113.7"}, nil },
 		Now:     func() time.Time { return time.Unix(1000, 0) }}
 	if err := domains.StampHealth(context.Background(), reg, good, nil); err != nil {
