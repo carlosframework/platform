@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -37,6 +40,45 @@ import (
 //
 // Every step is idempotent; a box that dies mid-cut resumes at the top and
 // falls through the already-done steps.
+
+// armedMoveCfg is RunAgent's one write; runMovesPass' reads are its only
+// other touch. An atomic pointer rather than plain assignment because the
+// arm happens on RunAgent's goroutine and the passes run on the converge
+// and instances loops.
+var armedMoveCfg atomic.Pointer[moveCfg]
+
+// armMovesPass wires the worker with what only RunAgent has in hand: the
+// activator's hibernate coordinates (the own-bucket side of every mirror),
+// the data dir the cut purges, the registry the cut quiesces through, and
+// the service that answers whether a child is down. Called once, before
+// svc.Start.
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service) {
+	cfg := moveCfg{
+		Region:    strings.TrimSpace(os.Getenv("CARLOS_REGION")),
+		OwnBucket: hib.Bucket,
+		OwnPrefix: hib.Prefix,
+		DataDir:   dataDir,
+		Mirror: func(ctx context.Context, dstRegion string) (lease.MirrorStore, error) {
+			return lease.NewS3Mirror(ctx, hib.Region, dstRegion)
+		},
+		Quiesced:  svc.Quiesced,
+		SetStatus: reg.SetStatus,
+		Now:       time.Now,
+	}
+	armedMoveCfg.Store(&cfg)
+}
+
+// runMovesPass is the loops' call: inert until armed (no activator = no
+// exec instances = nothing this box could ever move).
+func runMovesPass(ctx context.Context, s release.Store) {
+	cfg := armedMoveCfg.Load()
+	if cfg == nil || s == nil {
+		return
+	}
+	if err := movesPass(ctx, s, *cfg); err != nil {
+		log.Printf("agent: moves pass: %v", err)
+	}
+}
 
 // moveCfg carries what the worker needs, injectable for tests.
 type moveCfg struct {

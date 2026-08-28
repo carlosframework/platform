@@ -307,6 +307,18 @@ func RunAgent(args []string) {
 		if logSink != nil {
 			svc.Logs = logSink
 		}
+		// The residence-move machinery (issue #331), armed with the
+		// activator: the staging-fallback restore needs a same-region
+		// mirror client, and the move worker needs the service's quiesce
+		// answer. Both are best-effort — a mirror client that cannot
+		// build logs and leaves the fallback dark, exactly like every
+		// other optional duty here.
+		if m, err := lease.NewS3Mirror(context.Background(), cfg.Region, cfg.Region); err != nil {
+			log.Printf("agent: staging-fallback mirror client: %v (restore fallback disarmed)", err)
+		} else {
+			eb.Mirror = m
+		}
+		armMovesPass(*cfg, dd, reg, svc)
 		svc.Start()
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
@@ -1451,6 +1463,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 			log.Printf("agent: fast converge reconcile: %v", err)
 		}
+		runMovesPass(ctx, store)
 		// Folded once per pass and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
 		// and the fold is a LoadBoxes plus a List plus one Get per edges
@@ -1916,6 +1929,7 @@ func instancesLoop(reg *registry.Registry) {
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
+		runMovesPass(ctx, store)
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
 		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
