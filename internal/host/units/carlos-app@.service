@@ -57,6 +57,9 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryDenyWriteExecute=yes
 MemoryMax=512M
+# Throttle-and-reclaim before the kill — the same band the exec path's
+# memory.high gives (internal/cgroup applyLimit, 90% of max).
+MemoryHigh=460M
 TasksMax=256
 
 [Install]

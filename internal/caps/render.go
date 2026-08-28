@@ -91,6 +91,10 @@ func RenderService(app string, s *Set, g Grants) ([]byte, error) {
 			"KillMode=control-group",
 			"TasksMax=1024",
 			"MemoryMax=1G",
+			// Throttle-and-reclaim before the kill, like the exec path's
+			// memory.high (internal/cgroup applyLimit): the same declared
+			// capability behaves the same on both backings.
+			"MemoryHigh=920M",
 		)
 	}
 
