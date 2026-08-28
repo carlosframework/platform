@@ -222,10 +222,21 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // the domains list answer that role has always reached, so this discloses
 // nothing the list does not. The WRITE beside it is admin-only, and
 // TestAPIFeaturesRoles pins that an instance credential never reaches it.
+// The three move doors (#331) are the fourth, fifth and sixth, together:
+// they did not exist before service principals, so listing them in `want`
+// would make the legacy map lie. The instance role reaches them
+// DELIBERATELY — the tenant's ROUTER drives a move with the app-held
+// CARLOS_INSTANCE_TOKEN (the residence design's stated caller), and a
+// credential that may already CREATE and DELETE instances (both in `want`)
+// is not gaining authority by relocating one. TestAPIInstanceMoveVerbs
+// pins what the doors themselves refuse.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps": true,
-	"GET /api/cli/apps/{account}/{app}/domains/{host}": true,
-	"GET /api/cli/apps/{account}/{app}/features":       true,
+	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
+	"GET /api/cli/apps/{account}/{app}/features":                   true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
+	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec

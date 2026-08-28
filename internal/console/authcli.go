@@ -583,6 +583,14 @@ func (s *Server) registerCLIRoutes() {
 	// keeps serving. Same {host} wildcard, same gate, same byte-identical
 	// 404 as its GET and DELETE siblings.
 	s.cliRoute("PATCH /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceUpdate)
+	// The residence-move doors (issue #331): requested by the tenant's
+	// ROUTER with the app-held instance token (titogo's residence design —
+	// never by an instance about itself... which the role system cannot yet
+	// express; the Instance role is the same authority the create and
+	// delete doors already grant this credential).
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveRequest)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveCut)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveAbort)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
 	// The zero Set, deliberately: a credential may never mint a credential,
 	// including itself. This is the escalation cut (spec §3). It takes no
