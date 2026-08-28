@@ -40,6 +40,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -591,6 +592,13 @@ type domainListItem struct {
 	State  string `json:"state"`
 	Reason string `json:"reason,omitempty"`
 	Detail string `json:"detail,omitempty"`
+	// CheckedAt is when the reporting box last RESOLVED this hostname (unix
+	// seconds), carried through from the box stamp. It is what makes a
+	// mirrored state ageable: without it a consumer cannot tell a state
+	// confirmed a minute ago from one confirmed before an outage began, and
+	// "live" is not monotonic — a customer can change their DNS after the
+	// fact. Omitted when no box has stamped a check yet.
+	CheckedAt int64 `json:"checked_at,omitempty"`
 	// Records is the structured form of Guidance — the same advice as data,
 	// so an app need not parse the sentence. Records sharing a "set" are one
 	// alternative; a client picks one set per name.
@@ -639,49 +647,123 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	out := make([]domainListItem, 0, len(mine))
 	lookups := 0
 	for _, c := range mine {
-		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
-			Wildcard: c.Wildcard, Catchall: c.Catchall}
-		reading, seen := readings[c.Host]
-		if seen {
-			item.Status = "live"
-			item.DNSStatus = reading.DNSStatus
-			item.CertExpiresAt = reading.CertExpiresAt
-		}
-		item.State, item.Reason, item.Detail = domainState(reading, seen, now)
-		// "unresolved" means the lookup FAILED (our resolver, not the
-		// customer's record) — pointing them at "create this record"
-		// guidance would blame them for our outage. Only "" (no answer
-		// yet) and "elsewhere" (a real, wrong answer) earn guidance.
-		if item.DNSStatus != "pointing" && item.DNSStatus != "unresolved" {
-			item.Guidance = domainGuidance(c.Host, targets)
-			// The structured form of the SAME advice, emitted under exactly
-			// the same condition so the two can never disagree about whether
-			// there is anything for the member to do.
-			item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
-		}
-		// Each stamp is a live, sequential, uncancellable-per-call DNS round
-		// trip on the request path (lookupCNAME) — capped at
+		// Each delegation stamp is a live, sequential, uncancellable-per-call
+		// DNS round trip on the request path (lookupCNAME) — capped at
 		// domainListCNAMELookupCap per list call so an app with dozens of
 		// wildcard-enabled hostnames cannot turn one `carlos domains list`
 		// into dozens of resolver round trips. Hosts beyond the cap (in the
 		// same host-sorted order the answer itself uses) simply omit
 		// delegation_status — the same "nothing to report yet" reading a
 		// disabled wildcard or an unset zone already gets, never an error.
-		if c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap {
+		delegation := c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap
+		if delegation {
 			lookups++
-			if s.delegationCNAMEDelegated(ctx, c.Host) {
-				item.DelegationStatus = "delegated"
-			} else {
-				item.DelegationStatus = "missing"
-			}
 		}
-		out = append(out, item)
+		out = append(out, s.domainItem(ctx, c, readings, targets, now, delegation))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domains": out,
 		// The self-describing block (#299 §2c). An app reads managed_domains
 		// to know the platform owns verification and certificates here, and
 		// stops implementing them itself.
+		"deployment": s.domainCapability(),
+	})
+}
+
+// domainItem builds ONE claim's answer row: the claim joined to what the
+// fleet reports for it, plus the derived state, guidance and records.
+//
+// Shared by the list door and the per-host door deliberately. The two answer
+// the same question about the same hostname and must never derive it two
+// ways — a consumer that refreshes one host and compares it against a listed
+// row has to see the same verdict, or a mirrored status flaps for reasons
+// that have nothing to do with the domain.
+//
+// delegation says whether to spend a live CNAME lookup on this row. The list
+// door caps how many it will spend per call; the per-host door always can,
+// because it is answering about exactly one host.
+func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[string]status.AliasReading, targets DNSTargets, now time.Time, delegation bool) domainListItem {
+	item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
+		Wildcard: c.Wildcard, Catchall: c.Catchall}
+	reading, seen := readings[c.Host]
+	if seen {
+		item.Status = "live"
+		item.DNSStatus = reading.DNSStatus
+		item.CertExpiresAt = reading.CertExpiresAt
+		item.CheckedAt = reading.DNSCheckedAt
+	}
+	item.State, item.Reason, item.Detail = domainState(reading, seen, now)
+	// "unresolved" means the lookup FAILED (our resolver, not the customer's
+	// record) — pointing them at "create this record" guidance would blame
+	// them for our outage. Only "" (no answer yet) and "elsewhere" (a real,
+	// wrong answer) earn guidance.
+	if item.DNSStatus != "pointing" && item.DNSStatus != "unresolved" {
+		item.Guidance = domainGuidance(c.Host, targets)
+		// The structured form of the SAME advice, emitted under exactly the
+		// same condition so the two can never disagree about whether there is
+		// anything for the member to do.
+		item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
+	}
+	if delegation {
+		if s.delegationCNAMEDelegated(ctx, c.Host) {
+			item.DelegationStatus = "delegated"
+		} else {
+			item.DelegationStatus = "missing"
+		}
+	}
+	return item
+}
+
+// handleAPIDomainGet answers ONE hostname — the per-host read (#299 §2e).
+//
+// It exists because the list door cannot carry a refresh loop: ListClaims is
+// one List plus one Get per claim in the WHOLE deployment, filtered by
+// account and app afterwards, so a caller refreshing one hostname pays for
+// every custom domain anyone has attached. This reads exactly one object by
+// key, which is what makes an on-demand refresh — or a light per-host
+// re-check — defensible rather than something to warn callers off.
+//
+// A host this app does not own answers 404, byte-identical to a host nobody
+// has claimed. That is deliberate: the claims keyspace is GLOBAL (the key is
+// the cross-account uniqueness gate), so distinguishing "someone else holds
+// this" from "unclaimed" would turn this door into an existence oracle over
+// every hostname in the deployment. AttachClaim already refuses in the same
+// neutral way, and this must not be the door that leaks what that one
+// protects.
+func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	// Shape-checked BEFORE the key builder, exactly as the detach door does:
+	// a {host} segment arrives percent-decoded, so "..%2f..%2finstances.json"
+	// would reach ClaimKey as a path with separators in it. There is no path
+	// through this handler on which an unnormalized host reaches the store.
+	host, ok := domains.NormalizeAliasHost(r.PathValue("host"))
+	if !ok {
+		jsonError(w, http.StatusBadRequest, "invalid hostname")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	// An ABSENT claim is not an error here, and collapsing it into the same
+	// 404 the wrong-owner case gets is the whole isolation property. Left as
+	// a 502, "nobody has claimed this" would be distinguishable from
+	// "somebody else holds it" — which is precisely the existence oracle the
+	// neutral 404 exists to prevent. Only a real read failure is a 502.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("console: api domain get %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the hostname")
+		return
+	}
+	if err != nil || c == nil || c.Account != acct.Sqid || c.App != app {
+		jsonError(w, http.StatusNotFound, "no such hostname")
+		return
+	}
+	now := time.Now()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":     s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now), s.dnsTargets(), now, c.Wildcard && s.delegationZone != ""),
 		"deployment": s.domainCapability(),
 	})
 }

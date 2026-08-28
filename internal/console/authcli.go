@@ -604,6 +604,10 @@ func (s *Server) registerCLIRoutes() {
 	// Same for logs, above. Pinned by
 	// TestInstanceRoleMatchesTodaysAppTokenReach; spec §5.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainList)
+	// The per-host read (#299): same roles as the list it narrows — it
+	// discloses strictly less (one hostname the caller already owns), so it
+	// cannot need a role the list does not.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainGet)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
 	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`

@@ -205,8 +205,18 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // map lie about what LEGACY reach is — an app token could not reach this
 // door before service principals existed, so it is new access granted
 // deliberately, not compatibility being preserved.
+//
+// GET .../domains/{host} is the second, and for the same reason. It is the
+// per-host read (#299 §2e) and it did not exist before service principals,
+// so no app token has ever reached it and listing it in `want` would make
+// that map lie about what LEGACY reach is. The instance role reaches it
+// DELIBERATELY: an app's router refreshes one hostname's managed state with
+// its CARLOS_INSTANCE_TOKEN, which is the entire reason the door was added.
+// It discloses strictly less than the list door beside it — one hostname the
+// caller already owns — so it cannot need a role that list does not have.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps": true,
+	"GET /api/cli/apps/{account}/{app}/domains/{host}": true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
