@@ -266,6 +266,10 @@ func RunAgent(args []string) {
 			Cache:       cache,
 			Materialize: materializeHook(reg, dd),
 			Cgroups:     cgm,
+			// The memory tier for each spawned child's cgroup, read off the
+			// staged manifest of the route's live version (memory-pressure
+			// spec §2.3): 512M, or 1G for a family that declares children.
+			Tier: memTier(stagedManifestOfLiveVersion(release.OptDir())),
 			// The scheduled-work verbs on every spawned instance's control
 			// socket write to the SAME registry this agent's converger and
 			// runner read (schedule spec §7.2): an app that asks for a

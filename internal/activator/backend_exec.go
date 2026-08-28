@@ -71,6 +71,12 @@ type ExecBackend struct {
 	// metrics sampler can account it (exec-child accounting spec). Nil — no
 	// delegation: old unit file, tests, darwin — spawns exactly as before.
 	Cgroups *cgroup.Manager
+	// Tier, when non-nil, picks the memory cap for a route's carlos-exec@
+	// cgroup (memory-pressure spec §2.3). The box wiring reads the staged
+	// manifest of the live version; tests leave it nil and get the default
+	// tier. Instance, seed and sidecar share the cgroup, so they share the
+	// tier — a seed's first-boot cost is that instance's work.
+	Tier func(registry.Route) cgroup.Limit
 	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
 	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
 	// byte it got before. Nil (tests, a box without the shipping loop)
@@ -115,6 +121,14 @@ func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 }
 
 var _ Backend = (*ExecBackend)(nil)
+
+// tier is Tier with the nil default applied.
+func (b *ExecBackend) tier(rt registry.Route) cgroup.Limit {
+	if b.Tier == nil {
+		return cgroup.TierDefault
+	}
+	return b.Tier(rt)
+}
 
 func (b *ExecBackend) liveDir() string             { return filepath.Join(b.OptDir, "live") }
 func (b *ExecBackend) liveLink(host string) string { return filepath.Join(b.liveDir(), host) }
@@ -311,7 +325,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	// cost is that instance's work. No CleanupHost here — the instance spawn
 	// reuses the dir moments later, and its exit path (or the next agent
 	// start's sweep) removes it.
-	cmd, err := b.Cgroups.Start(host, cgroup.Limit{}, func() *exec.Cmd {
+	cmd, err := b.Cgroups.Start(host, b.tier(rt), func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
 		// The control-channel vars are agent-owned in BOTH directions here too
 		// (Start's discipline, see withoutVars), and here they are always
@@ -619,7 +633,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
-	cmd, err := b.Cgroups.Start(host, cgroup.Limit{}, func() *exec.Cmd {
+	cmd, err := b.Cgroups.Start(host, b.tier(rt), func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
@@ -822,7 +836,7 @@ func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, 
 	// Same host cgroup as the instance: a sidecar's load is that instance's
 	// work, and attributing it elsewhere would be a lie in the other
 	// direction.
-	cmd, err := b.Cgroups.Start(rt.Host, cgroup.Limit{}, func() *exec.Cmd {
+	cmd, err := b.Cgroups.Start(rt.Host, b.tier(rt), func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams
