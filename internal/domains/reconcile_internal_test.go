@@ -1,25 +1,32 @@
 package domains
 
-// Internal-package tests for hostCertExpiry: reconcile_test.go
-// is package domains_test and cannot reach these unexported helpers, so this
-// file follows slugname_test.go's existing convention of a same-package test
-// file living alongside it.
+// Internal-package tests for reconcile.go's unexported helpers
+// (hostCertExpiry, mintedRoute, materializeAccounts): reconcile_test.go
+// is package domains_test and cannot reach these, so this file follows
+// slugname_test.go's existing convention of a same-package test file living
+// alongside it.
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
+	"log"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // writeWildcardPEM writes a self-signed cert for name valid until notAfter,
@@ -110,6 +117,53 @@ func TestCertExpiryWildcardFallback(t *testing.T) {
 	}
 }
 
+// A host whose only cert is the RSA variant (autocert writes <host>+rsa
+// alongside <host> when a client can't do ECDSA) has a cert. Reading it as
+// certless would hold it at "issuing cert" forever.
+func TestHostCertExpiryFindsTheRSAVariant(t *testing.T) {
+	dir := t.TempDir()
+	notAfter := time.Now().Add(45 * 24 * time.Hour).Truncate(time.Second)
+	writeWildcardPEM(t, filepath.Join(dir, "shop.customer.com+rsa"), "shop.customer.com", notAfter)
+	if got := hostCertExpiry(dir, "shop.customer.com", "oncarlos.com"); got != notAfter.Unix() {
+		t.Fatalf("hostCertExpiry = %d, want %d (rsa variant)", got, notAfter.Unix())
+	}
+
+	// The ECDSA per-host file, when it also exists and is LATER, still wins.
+	later := time.Now().Add(80 * 24 * time.Hour).Truncate(time.Second)
+	writeWildcardPEM(t, filepath.Join(dir, "shop.customer.com"), "shop.customer.com", later)
+	if got := hostCertExpiry(dir, "shop.customer.com", "oncarlos.com"); got != later.Unix() {
+		t.Fatalf("hostCertExpiry with later ecdsa file = %d, want %d", got, later.Unix())
+	}
+}
+
+// An authoritative "no such name" is the customer's record not existing yet.
+// A resolver FAILURE is ours. Collapsing both to "" makes the status machine
+// blame the customer for our outage.
+func TestDNSStatusSeparatesNoRecordFromLookupFailure(t *testing.T) {
+	edge := map[string]bool{"1.1.1.1": true}
+
+	notFound := func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	if got := dnsStatus(notFound, "absent.customer.com", edge); got != "" {
+		t.Fatalf("NXDOMAIN = %q, want \"\" (no record yet)", got)
+	}
+
+	servfail := func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+	}
+	if got := dnsStatus(servfail, "unknown.customer.com", edge); got != "unresolved" {
+		t.Fatalf("resolver failure = %q, want \"unresolved\" — our fault, not the customer's", got)
+	}
+
+	plain := func(string) ([]string, error) {
+		return nil, errors.New("boom")
+	}
+	if got := dnsStatus(plain, "other.customer.com", edge); got != "unresolved" {
+		t.Fatalf("non-DNSError failure = %q, want \"unresolved\"", got)
+	}
+}
+
 // TestMintedRouteCarriesRegionAndDropsSocketWhenFleetPlaced: a minted
 // platform apex must carry its source's Region so the edge dispatches it
 // through the same fleet channel — but when that Region is a fleet
@@ -150,5 +204,53 @@ func TestMintedRouteCarriesRegionAndDropsSocketWhenFleetPlaced(t *testing.T) {
 	}
 	if rt2.Socket != src2.Socket {
 		t.Fatalf("mintedRoute Socket = %q, want %q — a non-fleet source's socket is still copied", rt2.Socket, src2.Socket)
+	}
+}
+
+// A failed LOCAL row write does not unmake an account. The manifest is the
+// authority on which accounts exist; the registry row is only this box's copy
+// of that fact. known is what makes an apps/<sqid>/<app>/… key path
+// unambiguous, so dropping the sqid on a write failure would make this box
+// read every one of that account's keys as legacy for the rest of the pass —
+// silently skipping its trash markers, route linkage and canary pointers
+// until some later pass happened to get the row written.
+func TestMaterializeAccountsKeepsAnAccountKnownWhenTheRowWriteFails(t *testing.T) {
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	const id = 793481920157
+	sqid := Sqid(id)
+	body := []byte(`{"id":793481920157,"sqid":"` + sqid + `","name":"Kass","created_at":"2026-08-02T09:00:00Z"}`)
+	if _, err := s.Put(ctx, "accounts/"+sqid+"/account.json", body, ""); err != nil {
+		t.Fatal(err)
+	}
+	acctKeys, err := s.List(ctx, "accounts/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil { // every write from here on fails
+		t.Fatal(err)
+	}
+	if err := reg.PutAccount(id, sqid, "Kass"); err == nil {
+		t.Fatal("a closed registry accepted PutAccount — this test injects nothing")
+	}
+
+	known := materializeAccounts(ctx, s, acctKeys, reg)
+
+	if !known[sqid] {
+		t.Fatalf("account %s missing from the set: %v — a failed local row write does not unmake an account whose identity already checked out", sqid, known)
+	}
+	// And the consequence that actually matters: the account's app keys still
+	// read as qualified, so the rest of the pass still sees its objects.
+	acct, app, _, ok := appKeyOwner("apps/"+sqid+"/kass/deleted.json", known)
+	if !ok || acct != sqid || app != "kass" {
+		t.Fatalf("appKeyOwner = (%q, %q, %v); want the key read as qualified under %s", acct, app, ok, sqid)
 	}
 }

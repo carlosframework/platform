@@ -1509,7 +1509,9 @@ func TestAppPageBackfillsAccountManifest(t *testing.T) {
 
 // TestDomainViewStates is the pure Domains-row builder over route fixtures:
 // type from the platform flag, unknown DNS as "" (rendered em-dash),
-// guidance ONLY for non-pointing custom domains, canary labeling preserved.
+// guidance ONLY for non-pointing custom domains — except "unresolved" (our
+// lookup failed; guidance would blame the member for our outage) — canary
+// labeling preserved.
 func TestDomainViewStates(t *testing.T) {
 	edge := DNSTargets{EdgeIPs: []string{"203.0.113.7", "198.51.100.9"}}
 	renew := time.Date(2026, 10, 12, 3, 0, 0, 0, time.UTC).Unix()
@@ -1539,6 +1541,10 @@ func TestDomainViewStates(t *testing.T) {
 			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "pointing"},
 			edge,
 			DomainView{Domain: "kass.training", Type: "custom", DNS: "pointing", TLS: "ready"}},
+		{"custom unresolved: our lookup failed, no guidance — not the member's problem",
+			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "unresolved"},
+			edge,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "unresolved", TLS: "ready"}},
 		{"platform elsewhere: never guided (we made this domain; guidance is for THEIR dns)",
 			registry.Route{Host: "kass.bab.oncarlos.com", Platform: true, Status: "ready", DNSStatus: "elsewhere"},
 			edge,

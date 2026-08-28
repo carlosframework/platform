@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // TestAppDomainAttachHappyPathAliases exercises the default fixture's kass
@@ -209,5 +211,86 @@ func TestAppDomainDetachIsOwnerOnly(t *testing.T) {
 	}
 	if _, err := domains.GetClaim(context.Background(), fx.rel, host); err != nil {
 		t.Errorf("claim after a member's refused detach: %v, want it untouched", err)
+	}
+}
+
+// TestAppDomainAttachRefusesADeploymentRouteNeutrally: the BROWSER door's
+// half of the fleet-wide route collision (Task 5 review round 2). Both doors
+// share attachDomain, which is where the guard now lives — immediately
+// before each of its two AttachClaim calls — so this door is covered by the
+// same move that closed the CLI's kind=static branch. This test is what
+// makes that coverage a fact rather than an inference.
+//
+// The property is the one the CLI door keeps: a hostname a live box already
+// serves as a REAL route is refused with the refusal a hostname held by
+// another account gets, and the two are indistinguishable. Compared page
+// against page, not against a literal, so they cannot drift apart.
+func TestAppDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// go.tito.io is a real, NON-ALIAS route published by a live box. Both
+	// halves are required: DeploymentRoutes drops any edges file whose box
+	// has no fresh status snapshot.
+	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
+		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"go.tito.io":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// The yardstick: a hostname held by a different account entirely.
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "claimed-by-someone-else.com", Account: "cdef", App: "widgets",
+		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	routeStatus, _, routeBody := postForm(t, c, fx.u("/apps/kass/domains/attach"),
+		url.Values{"csrf": {csrf}, "host": {"go.tito.io"}})
+	heldStatus, _, heldBody := postForm(t, c, fx.u("/apps/kass/domains/attach"),
+		url.Values{"csrf": {csrf}, "host": {"claimed-by-someone-else.com"}})
+
+	if routeStatus != http.StatusConflict {
+		t.Fatalf("browser attach of another box's route = %d, want 409:\n%s", routeStatus, routeBody)
+	}
+	if routeStatus != heldStatus || routeBody != heldBody {
+		t.Fatalf("browser refusal %d differs from the held-hostname refusal %d — that is an existence oracle:\n--- route ---\n%s\n--- held ---\n%s",
+			routeStatus, heldStatus, routeBody, heldBody)
+	}
+	claimAbsent(t, fx, "go.tito.io")
+}
+
+// The browser door's own version of the ownership exemption: a hostname this
+// app ALREADY holds the claim on stays attachable, because a first-route
+// attach makes the host a real route and the fold would otherwise report the
+// caller's own route back at them forever.
+func TestAppDomainAttachStillConvergesTheCallersOwnDeploymentRoute(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
+		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"mine.example.com":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "mine.example.com", Account: fx.sqid, App: "kass",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, loc, body := postForm(t, c, fx.u("/apps/kass/domains/attach"),
+		url.Values{"csrf": {csrf}, "host": {"mine.example.com"}})
+	if st != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("re-attach of the caller's own hostname = %d -> %q, want 303 -> settings:\n%s", st, loc, body)
 	}
 }

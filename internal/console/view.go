@@ -142,14 +142,19 @@ type DomainView struct {
 // only on a deployment that STEERS (multi-region ingress spec, Part 4) —
 // the steering hostname a non-apex host may CNAME to instead.
 type DNSTargets struct {
-	// EdgeIPs is PLATFORM_EDGE_IPS, read at console start. nil is legal:
-	// guidance then says "this deployment's edge IP" rather than inventing
-	// an address.
+	// EdgeIPs is PLATFORM_EDGE_IPS unioned with the deployment's live fold
+	// of every box's edges file (Server.edgeIPs). nil is legal: guidance
+	// then says "this deployment's edge IP" rather than inventing an
+	// address.
 	//
 	// Once a deployment steers, this list must name EVERY armed edge's EIP,
 	// not just the local box's: the DNS check that stamps "pointing"
 	// compares a resolved address against it, and a steered name resolves
-	// to whichever edge the resolver is nearest.
+	// to whichever edge the resolver is nearest. The fold is what makes
+	// that true without the operator re-setting an env var on every box
+	// each time a region arms — and it is the SAME fold the domains
+	// reconcile pass judges "pointing" with, so what a member is told to do
+	// and what the platform then grades them on cannot drift apart.
 	EdgeIPs []string
 	// SteeringHost is the deployment's steering hostname (edge.<apps-domain>,
 	// itself latency-routed with one record per armed edge). "" — every
@@ -249,7 +254,10 @@ func domainView(rt registry.Route, dns DNSTargets) DomainView {
 	dv := DomainView{Domain: rt.Host, Type: typ, DNS: rt.DNSStatus, TLS: tls}
 	// Guidance only for custom + non-pointing: platform domains are ours to
 	// fix, and a pointing custom domain needs no pointing instructions.
-	if !rt.Platform && rt.DNSStatus != "pointing" {
+	// "unresolved" is excluded too — that means OUR lookup failed, not that
+	// the member's record is missing or wrong, so telling them to (re)point
+	// it would blame them for our outage.
+	if !rt.Platform && rt.DNSStatus != "pointing" && rt.DNSStatus != "unresolved" {
 		dv.Guidance = domainGuidance(rt.Host, dns)
 	}
 	return dv

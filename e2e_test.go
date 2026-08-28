@@ -420,7 +420,7 @@ func TestEndToEndSmoke(t *testing.T) {
 	acctSqid := release.OpsAccount
 	dcfg := domains.Config{
 		AppsDomain: "oncarlos.test",
-		EdgeIPs:    []string{"203.0.113.7"},
+		EdgeIPs:    func() []string { return []string{"203.0.113.7"} },
 		Resolve:    func(host string) ([]string, error) { return []string{"203.0.113.7"}, nil },
 		Now:        time.Now,
 	}

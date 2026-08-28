@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 func edgesTestRegistry(t *testing.T) *registry.Registry {
@@ -766,5 +768,43 @@ func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
 	// class is added — the reader must still load the PEM everywhere.
 	if h := f.Hosts["*.taken.example"]; !h.Platform || !h.Wildcard || h.Role != "home" {
 		t.Errorf("route-owned key = %+v; want platform AND wildcard, role home", h)
+	}
+}
+
+// The whole EIP fold rests on ONE identity: the `box` name this loop
+// publishes under and the `label` the status snapshot is written under must
+// be the same string, or edgesfile.EdgeIPs' liveness join drops every edge
+// silently and the deployment's edge set degrades to env-only forever — a
+// failure with no error, no log line and no red test.
+//
+// They are the same today because both resolve through metricsBoxLabel over
+// the same machine id: edgesFileLoop calls it directly, and statusTick's
+// snapshot label is status.Label(Probes.MachineID), which is exactly what
+// metricsBoxLabel falls through to off a fleet box. (A fleet box never gets
+// here: edgesFileLoop returns early on shouldSkipPublisherElection.) This
+// test is the tripwire on that, end to end through the real fold.
+func TestEdgesFileBoxNameJoinsTheStatusSnapshotLabel(t *testing.T) {
+	const machineID = "ip-10-0-0-7"
+	notAFleetBox := func(string) string { return "" }
+
+	box := metricsBoxLabel(notAFleetBox, machineID)
+	snapshot := status.CollectBox(nil, status.Probes{MachineID: machineID}, time.Now())
+	if box != snapshot.Label {
+		t.Fatalf("edges file box %q vs status snapshot label %q — the fold's liveness join needs one name", box, snapshot.Label)
+	}
+
+	ctx := context.Background()
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	if err := edgesFilePass(ctx, s, reg, box, "203.0.113.7", "eu-west-1", &last); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, s, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	got := edgesfile.EdgeIPs(ctx, s, nil, time.Now())
+	if len(got) != 1 || got[0] != "203.0.113.7" {
+		t.Fatalf("fold = %v, want this box's own EIP — the two writers disagree about its name", got)
 	}
 }

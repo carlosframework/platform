@@ -427,6 +427,38 @@ func (m *homeMap) Hosts() []string {
 	return out
 }
 
+// ServedHosts lists every EXACT hostname any box in this deployment homes —
+// routes and attached custom domains alike, with no class filter.
+//
+// Deliberately NOT Hosts(): that one applies parentInput, which keeps only
+// platform-class rows because its consumer derives wildcard PARENTS from
+// them. The cert warm's question is the opposite one — "what exact names does
+// this deployment answer for?" — and a custom domain is precisely the
+// non-platform row Hosts() drops. Filtering by class here would warm every
+// canary and no customer domain, which is backwards.
+//
+// Catch-all "*." keys are excluded: they are covered by a wildcard PEM, and
+// autocert refuses the wildcard label anyway (Allowed). Only dial-able
+// entries count — a cert-only wildcard row homes nothing.
+//
+// An unlabelled box (self == "") reports nothing, as Home does: an edge that
+// cannot tell its own rows from another box's must not answer at all.
+func (m *homeMap) ServedHosts() []string {
+	if m == nil || m.self == "" {
+		return nil
+	}
+	snap := m.snapshot()
+	out := make([]string, 0, len(snap.hosts))
+	for h, e := range snap.hosts {
+		if !e.dial || strings.HasPrefix(h, "*.") {
+			continue
+		}
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // setHostsWake installs the callback a changed host set fires (Refresh).
 // Under the map's own lock: run() is already polling when the wildcard
 // manager is wired in after it.

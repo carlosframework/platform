@@ -47,6 +47,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -2415,12 +2416,18 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if mirror != nil {
 		getCert = mirror.wrapGetCertificate(getCert)
 	}
+	// The per-host path, captured before the wildcard wrap goes on top of it:
+	// this is what the cert warm below calls. Calling the WRAPPED chain would
+	// let the wildcard answer for a covered name and order nothing.
+	perHostCert := getCert
 	// Wildcard certs (wildcard.go, ACME DNS-01): covered names — one label
 	// under a per-account or configured parent — are served the wildcard;
 	// everything else (custom domains, canary hosts, parents not yet
 	// obtained) stays on autocert's per-host HTTP-01 above. nil = not
 	// configured = exactly the pre-wildcard edge.
+	var wm *wildcardManager
 	if w := newWildcardFromEnv(e, certCache); w != nil {
+		wm = w
 		getCert = wrapGetCertificate(w, getCert)
 		e.OnReload(w.refresh)
 		attachWildcardToMirror(mirror, w)
@@ -2431,6 +2438,38 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
 			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
+	}
+	// Cert warm (#299 stage 3, certwarm.go): the platform ORDERS and RENEWS
+	// custom domains' certs instead of waiting for a visitor's handshake.
+	//
+	// It calls perHostCert — the chain as it stood BEFORE the wildcard wrap —
+	// because the warm's set already excludes every wildcard-covered name,
+	// and a wrapped call would be answered by the wildcard and order nothing.
+	//
+	// Armed only with a deployment store: an agent-less `carlos edge` is
+	// ungated (issuerGate nil means yes), and would otherwise start placing
+	// proactive ACME orders on a hobbyist's box.
+	if e.staticStore != nil {
+		appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
+		parents := func() []string { return nil }
+		if wm != nil {
+			parents = wm.currentParents
+		}
+		envIPs := splitDomains(os.Getenv("PLATFORM_EDGE_IPS"))
+		store := e.staticStore
+		edgeIPs := func() []string {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return edgesfile.EdgeIPs(ctx, store, envIPs, time.Now())
+		}
+		warm := newCertWarm(
+			func() []string { return e.warmSet(appsDomain, parents) },
+			perHostCert,
+			dnsGate(warmResolver, edgeIPs),
+			e.issuerGate,
+		)
+		go warm.run()
+		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
 	}
 	tlsCfg.GetCertificate = getCert
 	if mirror != nil {
