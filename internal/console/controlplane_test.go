@@ -1071,3 +1071,142 @@ func TestControlPlaneInstanceRefusalIsNotAnOracle(t *testing.T) {
 		assertNotFound(t, c.what, want, status, h, out)
 	}
 }
+
+// --- The detach doors --------------------------------------------------------
+//
+// The NINTH door, and the same fuse as the eighth: handleAPIDomainDetach's
+// first-route branch calls the very provision.DeleteRecord the instance
+// delete does, on the same app, and the route is registered
+// svcrole.Allow(svcrole.Publish, svcrole.Instance) — so a service credential
+// reaches it. Its browser twin is detachDomain, shared by
+// handleAppDomainDetach.
+//
+// Refused OUTRIGHT rather than only on the record-deleting branch. A
+// conditional guard would have to re-derive "does this claim mint the app's
+// route" ahead of the code that derives it, and the two would drift; and
+// releasing a hostname the fleet reaches the control plane by is not
+// something to do in passing.
+
+// cpDetachFixture attaches a hostname to `kass` through the shared core and
+// THEN sets the flag — the order a real control plane arrives in (the console
+// had its hostname long before anyone thought to mark it), and the only order
+// in which the attach half is reachable at all.
+//
+// The control in these tests is the SAME app with the flag cleared rather
+// than a sibling app, deliberately: it isolates the flag as the only variable
+// between a refusal and a 200, which a second app with its own routes and
+// claims could not do as cleanly.
+func cpDetachFixture(t *testing.T, label, host string) (*consoleFixture, string) {
+	t.Helper()
+	fx := newConsoleFixture(t)
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("fixture account %s: %v", fx.sqid, err)
+	}
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "kass", host, "", "", "paul@keymail.dev"); ref != nil {
+		t.Fatalf("attach setup: refused %+v", ref)
+	}
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", true); err != nil {
+		t.Fatal(err)
+	}
+	return fx, cliToken(t, fx, "paul@keymail.dev", label)
+}
+
+// TestControlPlaneAppRefusesDomainDetach: the API door. Refused for a person
+// and for BOTH service roles the route admits, the claim survives, and
+// clearing the flag is the only way through — which is what proves the
+// refusal is the flag's and nothing else's.
+func TestControlPlaneAppRefusesDomainDetach(t *testing.T) {
+	const host = "docs.example.com"
+	fx, token := cpDetachFixture(t, "code-cp-detach", host)
+	u := fx.ts.URL + "/api/cli/apps/bab/kass/domains/" + host
+
+	status, _, out := rawReq(t, http.MethodDelete, u, token, "")
+	if status != http.StatusForbidden {
+		t.Fatalf("a PERSON detaching a control-plane app's domain = %d %s, want 403", status, out)
+	}
+	if !strings.Contains(out, "control plane") {
+		t.Fatalf("refusal %q does not name the flag the operator has to clear", out)
+	}
+	if !strings.Contains(out, "/a/bab/apps/kass/settings") {
+		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", out)
+	}
+	claimOf(t, fx, host)
+
+	// Both roles the route admits, since either would otherwise walk round
+	// the instance family's guard by taking this door instead.
+	for _, role := range []svcrole.Role{svcrole.Publish, svcrole.Instance} {
+		svc := serviceToken(t, fx.st, OpsAccountID, "ci-"+string(role), "kass", role)
+		if status, _, out := rawReq(t, http.MethodDelete, u, svc, ""); status != http.StatusForbidden {
+			t.Fatalf("a SERVICE (%s) detaching a control-plane app's domain = %d %s, want 403", role, status, out)
+		}
+	}
+	claimOf(t, fx, host)
+
+	// A malformed host answers the SAME 403, not the hostname check's 400:
+	// on a flagged app this door's answer is constant, so it leaks nothing
+	// about which hosts are even well-shaped here.
+	if status, _, out := rawReq(t, http.MethodDelete,
+		fx.ts.URL+"/api/cli/apps/bab/kass/domains/..%2f..%2fclaims", token, ""); status != http.StatusForbidden {
+		t.Fatalf("malformed host on a flagged app = %d %s, want the flag's 403", status, out)
+	}
+
+	// Clear the flag and the identical call goes through. The flag is the
+	// only variable between these two lines.
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", false); err != nil {
+		t.Fatal(err)
+	}
+	status, _, out = rawReq(t, http.MethodDelete, u, token, "")
+	if status != http.StatusOK || !strings.Contains(out, `"removed":true`) {
+		t.Fatalf("detach once the flag is cleared = %d %s, want 200 removed true", status, out)
+	}
+	claimAbsent(t, fx, host)
+}
+
+// TestControlPlaneAppRefusesBrowserDomainDetach: the browser twin deletes the
+// same record through the same core, so a guard only on the API door would
+// leave the route retirable by a form post. Rendered as a page, like every
+// other browser refusal, and ahead of the claim read.
+func TestControlPlaneAppRefusesBrowserDomainDetach(t *testing.T) {
+	const host = "docs.example.com"
+	fx, _ := cpDetachFixture(t, "code-cp-detach-browser", host)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, _, body := postForm(t, c, fx.u("/apps/kass/domains/detach"),
+		url.Values{"csrf": {csrf}, "host": {host}, "confirm": {host}})
+	if status != http.StatusForbidden {
+		t.Fatalf("owner detaching a control-plane app's domain in a browser = %d, want 403:\n%s", status, body)
+	}
+	if !strings.Contains(body, "control plane") {
+		t.Fatalf("browser refusal does not name the flag:\n%s", body)
+	}
+	if !strings.Contains(body, "/a/bab/apps/kass/settings") {
+		t.Fatalf("browser refusal does not point at the settings card that can clear the flag:\n%s", body)
+	}
+	claimOf(t, fx, host)
+
+	// Cleared, the same form post lands.
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", false); err != nil {
+		t.Fatal(err)
+	}
+	if status, loc, body := postForm(t, c, fx.u("/apps/kass/domains/detach"),
+		url.Values{"csrf": {csrf}, "host": {host}, "confirm": {host}}); status != http.StatusSeeOther ||
+		loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("browser detach once the flag is cleared = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
+	}
+	claimAbsent(t, fx, host)
+}
+
+// TestControlPlaneDomainDetachRefusalIsNotAnOracle: the guard sits after
+// domainsGate, so a stranger meets the family's byte-identical 404 and never
+// the sentence that would tell them this account holds a control-plane app.
+func TestControlPlaneDomainDetachRefusalIsNotAnOracle(t *testing.T) {
+	const host = "docs.example.com"
+	fx, _ := cpDetachFixture(t, "code-cp-detach-oracle", host)
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-cp-detach-eve")
+	status, h, out := rawReq(t, http.MethodDelete,
+		fx.ts.URL+"/api/cli/apps/bab/kass/domains/"+host, eve, "")
+	assertNotFound(t, "non-member detach on a flagged app", canonicalNotFound(t), status, h, out)
+	claimOf(t, fx, host)
+}

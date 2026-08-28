@@ -375,7 +375,7 @@ declared target and what was found; a binary whose embedded build ≠ `-version`
 is refused naming both; a matching artifact ships; a non-control-plane app is
 unaffected; a non-ELF artifact (a static tarball) is unaffected.
 
-## 6. The control-plane flag gates DESTRUCTION, not promotion
+## 6. The control-plane flag gates DESTRUCTION, not promotion — and narrows a service principal's authority
 
 ```sql
 ALTER TABLE apps ADD COLUMN control_plane INTEGER NOT NULL DEFAULT 0;
@@ -435,11 +435,18 @@ no-box-commands corollary. It is set at claim time: `carlos apps create` gains
 does not).
 
 **Test:** trash/purge/rename/transfer on a flagged app are refused naming the
-flag; a service principal's promote is refused; a person's promote at any rung
-succeeds with ordinary membership; clearing the flag requires fresh auth;
-setting it requires owner; an unflagged app is unaffected in every case; the
-refusal sits behind the existing 404 so it does not leak the flag's existence
-to a non-member.
+flag; the instance-record DELETE is refused for a person AND for a service, and
+the record survives; a domain detach is refused for a person and a service at
+the API door and for the owner at the browser door, and the claim survives; a
+service principal's promote, retention change, instance create and instance
+patch are each refused; a person's promote at any rung succeeds with ordinary
+membership, and a person can still CREATE and PATCH the flagged app's instance
+record — asserted on the stored record, not on a status code, because that half
+is the runbook step the flag must not break; clearing the flag requires fresh
+auth; setting it requires owner; an unflagged app is unaffected in every case;
+and every refusal sits behind the existing 404, so a non-member probing any of
+these doors gets the byte-identical not-found and never learns the flag's
+existence.
 
 ## 7. The version stamp and the dirty tree
 

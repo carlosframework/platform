@@ -223,6 +223,17 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if ref := s.bucketRefusal(); ref != nil {
 		return ref
 	}
+	// The browser twin of handleAPIDomainDetach's control-plane refusal, and
+	// it has to be here rather than in the door above it: this core is what
+	// deletes the provision record, so a guard the browser path did not
+	// share would leave the same route retirable by the same mechanism
+	// through a form post. Refused outright for a flagged app, for the
+	// reasons the API door's comment gives, and BEFORE the claim is read —
+	// its own caller (handleAppDomainDetach) has already spent the session,
+	// CSRF and owner gates, so a non-member never reaches this sentence.
+	if msg, status := s.controlPlaneRefusal(acct, app, "detached"); msg != "" {
+		return &doorRefusal{status, msg}
+	}
 	notAttached := &doorRefusal{http.StatusNotFound, "not attached to this app"}
 	// A host that is not even a hostname cannot be a claim key: refuse it
 	// here rather than handing it to a store as a key segment.

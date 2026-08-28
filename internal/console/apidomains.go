@@ -508,6 +508,30 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The NINTH control-plane door, and the same fuse as the instance
+	// delete: the first-route branch below calls the very
+	// provision.DeleteRecord that retires a route, on the same app, and this
+	// door is reachable by a service credential (svcrole.Publish OR
+	// svcrole.Instance). Guarding the instance family and leaving this open
+	// would be a guard with a published way round it, which reads as
+	// protection and is not — the same reasoning the account-deletion
+	// refusal was built on.
+	//
+	// OUTRIGHT, and NOT conditional on the record-deleting branch. Two
+	// reasons. A conditional guard is a bug surface: it would have to
+	// re-derive "does this claim mint the route" ahead of the code that
+	// derives it, and the two would drift. And detaching a domain from the
+	// control plane is not an act anyone should perform without clearing the
+	// flag first — a hostname the fleet reaches the console by is not
+	// released in passing.
+	//
+	// Straight after domainsGate — after the family's byte-identical 404,
+	// before the hostname is even normalized — so no branch reaches a write
+	// without passing it, and a flagged app's answer here is CONSTANT across
+	// valid and malformed hosts rather than leaking shape-validity.
+	if s.refuseControlPlane(w, acct, app, "detached") {
+		return
+	}
 	principal := auditActor(p, acct)
 	// Shape-checked before the key builder, not after: a {host} segment
 	// arrives percent-decoded, so "..%2f..%2finstances.json" reaches this
