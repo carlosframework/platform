@@ -163,22 +163,45 @@ func TestRestoreStagingFallback(t *testing.T) {
 		t.Fatalf("staging not dropped after a clean restore: %v", staged)
 	}
 
-	// Precedence: own prefix present → staging never consulted, never
-	// dropped.
-	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/b/snapshot", "e9")
+	// STAGING WINS (review round 1): a fresh staged copy beside a stale
+	// own lineage is the boomerang landing — the staged bytes replace the
+	// own prefix and are what gets restored.
+	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/b/newer-snapshot", "e9")
 	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
 	restoredFrom = nil
 	if _, err := b.Restore(ctx, rt); err != nil {
 		t.Fatal(err)
 	}
-	staged, _ = f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/")
-	if len(staged) != 1 {
-		t.Fatalf("staging touched despite an existing own lineage: %v", staged)
+	own, _ = f.List(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
+	if len(own) != 1 {
+		t.Fatalf("own prefix after boomerang promote = %v, want exactly the staged copy", own)
 	}
+	for k := range own {
+		if !strings.Contains(k, "newer-snapshot") {
+			t.Fatalf("own prefix kept the stale lineage: %v", own)
+		}
+	}
+	staged, _ = f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/")
+	if len(staged) != 0 {
+		t.Fatalf("staging not dropped after the boomerang restore: %v", staged)
+	}
+
+	// A staging-fallback ERROR fails the wake — never a fresh boot + seed
+	// that would shadow the staged data forever.
+	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/c/snapshot", "eA")
+	f.failList = true
+	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
+	if _, err := b.Restore(ctx, rt); err == nil {
+		t.Fatal("List failure in the staging fallback did not fail the restore")
+	}
+	f.failList = false
 }
 
 // fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→etag.
-type fakeMirrorStore struct{ buckets map[string]map[string]string }
+type fakeMirrorStore struct {
+	buckets  map[string]map[string]string
+	failList bool
+}
 
 func newFakeMirrorStore() *fakeMirrorStore {
 	return &fakeMirrorStore{buckets: map[string]map[string]string{}}
@@ -190,6 +213,9 @@ func (f *fakeMirrorStore) put(bucket, key, etag string) {
 	f.buckets[bucket][key] = etag
 }
 func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]string, error) {
+	if f.failList {
+		return nil, context.DeadlineExceeded
+	}
 	out := map[string]string{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {

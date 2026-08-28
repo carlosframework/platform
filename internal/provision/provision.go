@@ -695,6 +695,13 @@ const (
 	MovePreparing = "preparing"
 	MoveReady     = "ready"
 	MoveCutting   = "cutting"
+	// MoveAborting is abort's in-flight half (review round 1): the console
+	// marks it, the SOURCE box deletes the staged copy from the target
+	// bucket and then clears Move — because a staged replica left behind by
+	// a bare clear would win a LATER landing on that box (staging-wins,
+	// backend_exec.go's promoteStagedReplica) with data from an abandoned
+	// move.
+	MoveAborting = "aborting"
 )
 
 // ErrMoveConflict is a transition refused because the record's current move
@@ -784,14 +791,31 @@ func MoveMarkCutting() func(*Record) error {
 	}
 }
 
-// MoveAbort clears a move that has not passed the point of no return.
+// MoveAbort marks a move for abort — legal before the point of no return.
+// The clear itself is the source box's (MoveAbortComplete), after it has
+// deleted the staged copy.
 func MoveAbort() func(*Record) error {
 	return func(rec *Record) error {
 		if rec.Move == nil {
 			return fmt.Errorf("%w: no move in flight", ErrMoveConflict)
 		}
-		if rec.Move.State == MoveCutting {
+		switch rec.Move.State {
+		case MoveCutting:
 			return fmt.Errorf("%w: past the point of no return — the cut completes forward", ErrMoveConflict)
+		case MoveAborting:
+			return fmt.Errorf("%w: already aborting", ErrMoveConflict)
+		}
+		rec.Move.State = MoveAborting
+		return nil
+	}
+}
+
+// MoveAbortComplete is the source box's half of an abort: staging is gone,
+// the move field clears.
+func MoveAbortComplete() func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move == nil || rec.Move.State != MoveAborting {
+			return fmt.Errorf("%w: abort-complete is only legal from aborting", ErrMoveConflict)
 		}
 		rec.Move = nil
 		return nil

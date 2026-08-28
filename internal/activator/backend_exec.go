@@ -247,7 +247,12 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 	if b.Mirror != nil {
 		var err error
 		if promoted, err = b.promoteStagedReplica(ctx, host); err != nil {
-			log.Printf("activator: %s: staging fallback: %v (continuing without it)", host, err)
+			// HARD failure, same rule as restoreReplica's own error paths
+			// (review round 1): "continuing without it" here would fall
+			// through to a FRESH boot + seed, and once that empty database
+			// replicates, the staged data is shadowed forever. A failed
+			// wake retries; a seeded ghost does not.
+			return false, fmt.Errorf("staging fallback for %s: %w", host, err)
 		}
 	}
 
@@ -1055,13 +1060,18 @@ func PurgeLocalDBArtifacts(dbPath string, full bool) {
 // box's OWN bucket when — and only when — the ordinary prefix is empty. A
 // no-op (nil error) when there is nothing staged.
 func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (bool, error) {
-	own, err := b.Mirror.List(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
-	if err != nil {
-		return false, err
-	}
-	if len(own) > 0 {
-		return false, nil // the ordinary lineage exists; staging never wins
-	}
+	// STAGING WINS when present (review round 1). A staged replica exists
+	// only while an inbound move is landing or has just landed: it was
+	// mirrored from the then-live data at cut, so it is by construction
+	// newer than any lineage this box kept from a PREVIOUS residence — the
+	// boomerang case (ie→uk→ie) that "own lineage never loses" restored
+	// months-stale data from. An abandoned move's staging can't linger to
+	// poison this: abort is two-phase, and the source deletes staging
+	// before the move clears (MoveAborting).
+	//
+	// The trailing slash on the guard listing matters: hibernatePrefix has
+	// none (path.Join), and a slashless List would let app.example.com's
+	// keys answer for app.example.co.
 	staged, err := b.Mirror.List(ctx, b.Cfg.Bucket, MovesPrefix(host))
 	if err != nil {
 		return false, err

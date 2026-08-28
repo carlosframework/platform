@@ -54,22 +54,29 @@ type moveHarness struct {
 	cfg      moveCfg
 	statuses []string
 	quiet    bool
+	owns     bool
 }
 
 func newMoveHarness(t *testing.T) *moveHarness {
 	t.Helper()
-	h := &moveHarness{s: release.NewDirStore(t.TempDir()), f: newFakeMoveMirror(), quiet: true}
+	h := &moveHarness{s: release.NewDirStore(t.TempDir()), f: newFakeMoveMirror(), quiet: true, owns: true}
 	h.cfg = moveCfg{
-		Region:    "ie",
-		OwnBucket: "data-ie",
-		OwnPrefix: "instances",
-		DataDir:   t.TempDir(),
+		Region:          "ie",
+		OwnBucket:       "data-ie",
+		OwnBucketRegion: "eu-west-1",
+		OwnPrefix:       "instances",
+		DataDir:         t.TempDir(),
 		Mirror: func(_ context.Context, dstRegion string) (lease.MirrorStore, error) {
 			return h.f, nil
 		},
 		Quiesced:  func(string) bool { return h.quiet },
 		SetStatus: func(host, status string) error { h.statuses = append(h.statuses, host+"="+status); return nil },
-		Now:       time.Now,
+		OwnsRoute: func(host string) bool { return h.owns },
+		Checkpoint: func(_ context.Context, dbPath string) error {
+			h.f.ops = append(h.f.ops, "checkpoint "+filepath.Base(dbPath))
+			return nil
+		},
+		Now: time.Now,
 	}
 	// The target's edges file: uk publishes a data bucket.
 	if _, err := h.s.Put(context.Background(), "control/edges/uk-box.json",
@@ -172,10 +179,24 @@ func TestMovesPassCutSequence(t *testing.T) {
 		t.Fatalf("mirror ran before quiesce: %v", h.f.ops)
 	}
 
-	// Quiesced: the whole tail runs, in order.
+	// Quiesced: the whole tail runs, in order — the final own-bucket
+	// checkpoint strictly BEFORE the mirror round (the mirror of a stale
+	// replica is faithful and useless).
 	h.quiet = true
 	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
 		t.Fatal(err)
+	}
+	ckIdx, cpIdx := -1, -1
+	for i, op := range h.f.ops {
+		if strings.HasPrefix(op, "checkpoint ") && ckIdx == -1 {
+			ckIdx = i
+		}
+		if strings.HasPrefix(op, "copy ") && cpIdx == -1 {
+			cpIdx = i
+		}
+	}
+	if ckIdx == -1 || cpIdx == -1 || ckIdx > cpIdx {
+		t.Fatalf("cut op order = %v, want checkpoint before the mirror copy", h.f.ops)
 	}
 	got := h.read(t, host)
 	if got.Region != "uk" || got.Move != nil {
@@ -216,3 +237,58 @@ func TestMovesPassSkipsWithoutTargetCoords(t *testing.T) {
 
 func writeFileForTest(path, content string) error { return os.WriteFile(path, []byte(content), 0o600) }
 func fileExistsForTest(path string) bool          { _, err := os.Stat(path); return err == nil }
+
+// The rails and the ownership gate (review round 1): pooled, non-hibernate,
+// non-instance, and not-my-route records are skipped untouched.
+func TestMovesPassRailsAndOwnership(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+
+	// Not this box's route (a standby sharing the region): untouched.
+	h.owns = false
+	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.f.ops) != 0 || h.read(t, host).Move.State != provision.MovePreparing {
+		t.Fatalf("a non-owning box acted: ops=%v", h.f.ops)
+	}
+	h.owns = true
+
+	// A pooled sibling with a move field: skipped (the platform box holds
+	// none of its data — a round here would promote ready over nothing).
+	pooled := "p.go.example.com"
+	rec := provision.Record{Schema: 1, Host: pooled, Slug: "p", App: "app", Account: "bab",
+		Region: "ie", Pool: "dedicated-x", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := provision.CreateRecord(context.Background(), h.s, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", pooled, provision.MoveRequest("uk", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if h.read(t, pooled).Move.State != provision.MovePreparing {
+		t.Fatal("a pooled record's move advanced on the platform box")
+	}
+}
+
+// Abort's box half: staging deleted, then the field cleared.
+func TestMovesPassAbortPhase(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MoveAbort())
+	h.f.put("data-uk", "moves/"+host+"/generations/g/snapshot", "e1")
+	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+		t.Fatal(err)
+	}
+	staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/")
+	if len(staged) != 0 {
+		t.Fatalf("staging survived the abort: %v", staged)
+	}
+	if got := h.read(t, host); got.Move != nil || got.Region != "ie" {
+		t.Fatalf("after abort phase: %+v region=%q", got.Move, got.Region)
+	}
+}

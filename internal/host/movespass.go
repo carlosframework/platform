@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,16 +55,30 @@ var armedMoveCfg atomic.Pointer[moveCfg]
 // svc.Start.
 func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service) {
 	cfg := moveCfg{
-		Region:    strings.TrimSpace(os.Getenv("CARLOS_REGION")),
-		OwnBucket: hib.Bucket,
-		OwnPrefix: hib.Prefix,
-		DataDir:   dataDir,
+		Region:          strings.TrimSpace(os.Getenv("CARLOS_REGION")),
+		OwnBucket:       hib.Bucket,
+		OwnBucketRegion: hib.Region,
+		OwnPrefix:       hib.Prefix,
+		DataDir:         dataDir,
 		Mirror: func(ctx context.Context, dstRegion string) (lease.MirrorStore, error) {
 			return lease.NewS3Mirror(ctx, hib.Region, dstRegion)
 		},
 		Quiesced:  svc.Quiesced,
 		SetStatus: reg.SetStatus,
-		Now:       time.Now,
+		OwnsRoute: func(host string) bool {
+			rt, err := reg.Get(host)
+			return err == nil && rt != nil && rt.Provisioned
+		},
+		Checkpoint: func(ctx context.Context, dbPath string) error {
+			host := strings.TrimSuffix(filepath.Base(dbPath), ".db")
+			rep, err := lease.ReplicateWithLease(ctx, dbPath, hib.Bucket, activator.HibernatePrefix(hib.Prefix, host), hib.Region)
+			if err != nil {
+				return err
+			}
+			defer rep.Close(ctx)
+			return rep.SyncAndWait(ctx)
+		},
+		Now: time.Now,
 	}
 	armedMoveCfg.Store(&cfg)
 }
@@ -82,14 +97,27 @@ func runMovesPass(ctx context.Context, s release.Store) {
 
 // moveCfg carries what the worker needs, injectable for tests.
 type moveCfg struct {
-	Region    string // this box's placement code, "" included (the home)
-	OwnBucket string // CARLOS_HIBERNATE_BUCKET
-	OwnPrefix string // CARLOS_HIBERNATE_PREFIX ("instances" in production)
-	DataDir   string // /data — where the local DB lives
-	Mirror    func(ctx context.Context, dstRegion string) (lease.MirrorStore, error)
-	Quiesced  func(host string) bool
-	SetStatus func(host, status string) error
-	Now       func() time.Time
+	Region          string // this box's placement code, "" included (the home)
+	OwnBucket       string // CARLOS_HIBERNATE_BUCKET
+	OwnBucketRegion string // CARLOS_HIBERNATE_REGION
+	OwnPrefix       string // CARLOS_HIBERNATE_PREFIX ("instances" in production)
+	DataDir         string // /data — where the local DB lives
+	Mirror          func(ctx context.Context, dstRegion string) (lease.MirrorStore, error)
+	Quiesced        func(host string) bool
+	SetStatus       func(host, status string) error
+	// OwnsRoute answers whether THIS box's registry serves the host
+	// (review round 1): region equality alone would let a standby or
+	// second same-region box drive a cut whose child runs on its sibling —
+	// each box has its OWN registry, so the sibling's Quiesced is
+	// trivially, wrongly true. The box that owns the route owns the move.
+	OwnsRoute func(host string) bool
+	// Checkpoint re-replicates the LOCAL DB to the own bucket and waits
+	// (review round 1): the activator's stop logs — and swallows — a failed
+	// final checkpoint, because pre-move the local warm cache made that
+	// safe. The cut deletes the warm cache, so it must first prove the own
+	// replica really carries the tail. Nil skips (tests without S3).
+	Checkpoint func(ctx context.Context, dbPath string) error
+	Now        func() time.Time
 }
 
 // moveTarget is one box's coordinates as its edges file publishes them.
@@ -113,6 +141,18 @@ func movesPass(ctx context.Context, s release.Store, cfg moveCfg) error {
 		if rec.Move == nil || rec.Region != cfg.Region {
 			continue
 		}
+		// The rails the console's moveGate also holds (and this side must
+		// re-hold — records have other writers): only an activator-managed
+		// exec instance's state is this worker's to ship. A pooled record's
+		// data lives on the pool's box, not this one (v1 refuses the whole
+		// class), and a non-hibernating instance runs OUTSIDE the activator
+		// — Quiesced would answer true over a live, writing process.
+		if rec.Pool != "" || !rec.HibernateOrDefault() || (rec.Kind != "" && rec.Kind != "instance") {
+			continue
+		}
+		if cfg.OwnsRoute != nil && !cfg.OwnsRoute(rec.Host) {
+			continue // another box's child; its owner drives the move
+		}
 		if targets == nil {
 			if targets, err = moveTargets(ctx, s); err != nil {
 				log.Printf("moves: %v — every in-flight move waits for the next pass", err)
@@ -120,8 +160,11 @@ func movesPass(ctx context.Context, s release.Store, cfg moveCfg) error {
 			}
 		}
 		if err := runMoveRound(ctx, s, cfg, rec, targets); err != nil {
-			// One move's trouble must not starve its neighbours.
-			log.Printf("moves: %s: %v", rec.Host, err)
+			// One move's trouble must not starve its neighbours — and a
+			// PERSISTENT one (an unapplied staging grant's AccessDenied,
+			// review round 1) must not flood the journal at the fast
+			// converge loop's cadence: once a minute per host is plenty.
+			logMoveTrouble(rec.Host, err)
 		}
 	}
 	return nil
@@ -177,6 +220,26 @@ func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provisi
 		}
 		return nil
 
+	case provision.MoveAborting:
+		// Abort's box half: delete the staged copy, THEN clear the move —
+		// a lingering staging would win a later landing on the target
+		// (staging-wins, activator.promoteStagedReplica).
+		staged, err := m.List(ctx, tgt.DataBucket, dstPrefix)
+		if err != nil {
+			return err
+		}
+		for k := range staged {
+			if err := m.Delete(ctx, tgt.DataBucket, k); err != nil {
+				return err
+			}
+		}
+		err = provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveAbortComplete())
+		if err != nil && !isMoveConflict(err) {
+			return err
+		}
+		log.Printf("moves: %s: abort complete — staged copy deleted, instance stays in %q", rec.Host, rec.Region)
+		return nil
+
 	case provision.MoveCutting:
 		// Step 1+2: quiesce. SetStatus is idempotent; a route already
 		// "moving" (a resumed cut) just re-writes the word.
@@ -186,13 +249,27 @@ func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provisi
 		if !cfg.Quiesced(rec.Host) {
 			return nil // the retire is in flight; next pass re-enters here
 		}
-		// Step 3: the byte-final mirror round.
+		// Step 3: prove the own replica carries the tail. The activator's
+		// stop SWALLOWS a failed final checkpoint (safe pre-move: the warm
+		// cache stood behind it; fatal here: step 5 deletes that cache).
+		// Re-checkpointing an already-synced DB is cheap and idempotent; a
+		// held lease (the child not fully released) or an S3 blip returns
+		// an error and the pass retries.
+		dbPath := filepath.Join(cfg.DataDir, rec.Host+".db")
+		if cfg.Checkpoint != nil {
+			if _, statErr := os.Stat(dbPath); statErr == nil {
+				if err := cfg.Checkpoint(ctx, dbPath); err != nil {
+					return fmt.Errorf("final checkpoint: %w", err)
+				}
+			}
+		}
+		// Step 4: the byte-final mirror round.
 		if _, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix); err != nil {
 			return err
 		}
-		// Step 4: the warm-cache purge.
-		activator.PurgeLocalDBArtifacts(filepath.Join(cfg.DataDir, rec.Host+".db"), true)
-		// Step 5: the last act — Region flips, Move clears, one write.
+		// Step 5: the warm-cache purge.
+		activator.PurgeLocalDBArtifacts(dbPath, true)
+		// Step 6: the last act — Region flips, Move clears, one write.
 		err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveComplete())
 		if err != nil && !isMoveConflict(err) {
 			return err
@@ -201,6 +278,18 @@ func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provisi
 		return nil
 	}
 	return nil
+}
+
+// logMoveTrouble rate-limits per-host move errors to one line a minute.
+var moveTroubleLast sync.Map // host → time.Time
+
+func logMoveTrouble(host string, err error) {
+	now := time.Now()
+	if last, ok := moveTroubleLast.Load(host); ok && now.Sub(last.(time.Time)) < time.Minute {
+		return
+	}
+	moveTroubleLast.Store(host, now)
+	log.Printf("moves: %s: %v", host, err)
 }
 
 func isMoveConflict(err error) bool {

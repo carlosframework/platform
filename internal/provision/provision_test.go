@@ -947,7 +947,8 @@ func TestSetRecordMoveTransitions(t *testing.T) {
 	if got := read(); got.Region != "uk" || got.Move != nil {
 		t.Fatalf("after complete: region=%q move=%+v, want uk/nil in one write", got.Region, got.Move)
 	}
-	// Abort round-trip from ready on a fresh move.
+	// Abort is two-phase: ready → aborting (cut and promote both refuse
+	// there) → cleared only by MoveAbortComplete.
 	if err := mv(MoveRequest("ie", now)); err != nil {
 		t.Fatal(err)
 	}
@@ -957,8 +958,20 @@ func TestSetRecordMoveTransitions(t *testing.T) {
 	if err := mv(MoveAbort()); err != nil {
 		t.Fatal(err)
 	}
+	if got := read(); got.Move == nil || got.Move.State != MoveAborting {
+		t.Fatalf("after abort: %+v, want aborting", got.Move)
+	}
+	if err := mv(MoveMarkCutting()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("cut from aborting = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveAbort()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("double abort = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveAbortComplete()); err != nil {
+		t.Fatal(err)
+	}
 	if got := read(); got.Move != nil || got.Region != "uk" {
-		t.Fatalf("after abort: %+v region=%q", got.Move, got.Region)
+		t.Fatalf("after abort-complete: %+v region=%q", got.Move, got.Region)
 	}
 }
 

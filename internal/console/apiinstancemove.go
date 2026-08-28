@@ -63,6 +63,14 @@ func (s *Server) moveGate(w http.ResponseWriter, r *http.Request) (acct *Account
 		jsonError(w, http.StatusBadRequest, "fleet-placed instances keep state-does-not-follow semantics — move is for platform regions")
 		return nil, "", "", nil, false
 	}
+	if rec.Pool != "" {
+		jsonError(w, http.StatusBadRequest, "pooled instances do not move in v1 — their data lives on the pool's own box")
+		return nil, "", "", nil, false
+	}
+	if !rec.HibernateOrDefault() {
+		jsonError(w, http.StatusBadRequest, "a non-hibernating instance runs outside the activator — nothing manages its data, nothing can move it")
+		return nil, "", "", nil, false
+	}
 	return acct, app, host, rec, true
 }
 
@@ -135,10 +143,14 @@ func (s *Server) handleAPIInstanceMoveCut(w http.ResponseWriter, r *http.Request
 	s.moveTransition(w, r, acct, app, host, provision.MoveMarkCutting(), http.StatusAccepted)
 }
 
+// Abort is two-phase (review round 1): this door marks MoveAborting and the
+// SOURCE box deletes the staged copy before clearing the field — a bare
+// clear would leave staging behind to win a later landing on the target
+// (staging-wins). 202, like its siblings: the caller polls the record.
 func (s *Server) handleAPIInstanceMoveAbort(w http.ResponseWriter, r *http.Request) {
 	acct, app, host, _, ok := s.moveGate(w, r)
 	if !ok {
 		return
 	}
-	s.moveTransition(w, r, acct, app, host, provision.MoveAbort(), http.StatusOK)
+	s.moveTransition(w, r, acct, app, host, provision.MoveAbort(), http.StatusAccepted)
 }

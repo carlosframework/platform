@@ -20,6 +20,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-move")
 	m := titoManifest()
 	m.Regions = nil
+	m.Pool = "" // pooled records are refused at the move door — separate rail, pinned below
 	enableInstances(t, fx, "titogo", m)
 	u := instancesURL(fx, "bab", "titogo")
 	put := func(key, body string) {
@@ -72,16 +73,27 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict {
 		t.Fatalf("cut from preparing = %d %s, want 409", code, out)
 	}
-	// Abort from preparing → 200, move cleared; GET shows no move.
-	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusOK {
-		t.Fatalf("abort = %d %s, want 200", code, out)
+	// Abort from preparing → 202 aborting (two-phase: the SOURCE box
+	// deletes staging, then clears the field).
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusAccepted || !strings.Contains(out, provision.MoveAborting) {
+		t.Fatalf("abort = %d %s, want 202 aborting", code, out)
+	}
+	// A second abort while aborting → 409; a new request while aborting →
+	// 409 (still in flight).
+	if code, _, _ := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict {
+		t.Fatalf("double abort = %d, want 409", code)
+	}
+	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict {
+		t.Fatalf("request while aborting = %d, want 409", code)
+	}
+	// The box's half clears it; then a fresh request proceeds.
+	if err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
+		t.Fatal(err)
 	}
 	code, _, out = rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, "")
 	if code != http.StatusOK || strings.Contains(out, `"move"`) {
-		t.Fatalf("after abort: %d %s, want no move key", code, out)
+		t.Fatalf("after abort-complete: %d %s, want no move key", code, out)
 	}
-	// Promote to ready out-of-band (the box's act), then cut succeeds and
-	// abort refuses.
 	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
 		t.Fatal("re-request")
 	}
@@ -109,6 +121,7 @@ func TestAPIInstanceMoveClassRails(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-move-rails")
 	m := titoManifest()
 	m.Regions = nil
+	m.Pool = ""
 	enableInstances(t, fx, "titogo", m)
 	u := instancesURL(fx, "bab", "titogo")
 	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
@@ -151,4 +164,21 @@ func TestAPIInstanceMoveClassRails(t *testing.T) {
 		t.Fatalf("move fleet-placed = %d %s, want 400 mentioning fleet", code, out)
 	}
 	_ = fmt.Sprint()
+	_ = provisionPooledMoveRefusal(t, fx, token, u)
+}
+
+// provisionPooledMoveRefusal pins the pool rail: a pooled record's data
+// lives on the pool's box, and v1 refuses the class at the door.
+func provisionPooledMoveRefusal(t *testing.T, fx *consoleFixture, token, u string) bool {
+	t.Helper()
+	rec := provision.Record{Schema: 1, Host: "pooled.go.tito.io", Slug: "pooled", App: "titogo",
+		Account: "bab", Pool: "dedicated-x", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := provision.CreateRecord(context.Background(), fx.rel, rec); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodPost, u+"/pooled.go.tito.io/move", token, `{"region":"uk"}`)
+	if code != http.StatusBadRequest || !strings.Contains(out, "pool") {
+		t.Fatalf("move pooled = %d %s, want 400 mentioning the pool rail", code, out)
+	}
+	return true
 }
