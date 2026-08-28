@@ -105,3 +105,76 @@ func TestAppsRebuildPreservesEveryRow(t *testing.T) {
 		t.Fatalf("same name in another account = %v %v, want it to be free", created, err)
 	}
 }
+
+// TestAppFlagsSurviveTheAppsKeyRebuild: control_plane and build_probe are
+// added by the ALTER block, which runs BEFORE migrateAppsKey's table rebuild
+// (store.go:189 vs :231). The rebuild copies an ENUMERATED column list, so a
+// column missing from apps_new is silently dropped on any database that has
+// not been rebuilt yet — a self-hoster jumping versions. deleted_at and
+// placement are in both places for this reason (store.go:280); these must be
+// too, and this test is what proves it rather than a comment.
+func TestAppFlagsSurviveTheAppsKeyRebuild(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.db")
+
+	// A pre-rebuild database: PRIMARY KEY(app), the shape migrateAppsKey exists
+	// to replace. Built by hand because no released binary produces it any more.
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE apps (
+  app        TEXT PRIMARY KEY,
+  account_id INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  deleted_at INTEGER NOT NULL DEFAULT 0,
+  placement  TEXT NOT NULL DEFAULT ''
+);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO apps (app, account_id, created_by, created_at)
+VALUES ('console', 1, 'paul@keymail.dev', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open (which runs migrate) on a pre-rebuild database: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.SetAppControlPlane(OpsAccountID, "console", true); err != nil {
+		t.Fatalf("SetAppControlPlane: %v — the column did not survive the rebuild", err)
+	}
+	if err := st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatalf("SetAppBuildProbe: %v", err)
+	}
+	cp, probe, err := st.AppFlags(OpsAccountID, "console")
+	if err != nil {
+		t.Fatalf("AppFlags: %v", err)
+	}
+	if !cp || probe != "/healthz" {
+		t.Fatalf("AppFlags = %v %q, want true \"/healthz\"", cp, probe)
+	}
+}
+
+// TestAppFlagsDefaultOff: every row that existed before this change means
+// "not the control plane, no probe" — the additive-default idiom the kind and
+// service-principal columns used.
+func TestAppFlagsDefaultOff(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cp, probe, err := fx.st.AppFlags(OpsAccountID, "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp || probe != "" {
+		t.Fatalf("a freshly claimed app = %v %q, want false \"\"", cp, probe)
+	}
+}

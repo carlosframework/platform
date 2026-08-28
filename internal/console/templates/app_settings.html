@@ -13,7 +13,11 @@
 <p class="small"><a href="{{.Base}}/apps/{{.Detail.App}}/pipeline">Release pipeline</a> — the channels a
 release moves through, and what each one takes to promote onto.</p>
 {{if .IsOwner}}
-{{if .Settings.CanRename}}
+{{if .Settings.ControlPlane}}
+<p class="small">This app is marked as the <strong>control plane</strong> — it
+is this deployment&rsquo;s own platform. Renaming, moving and deleting it are
+refused while the flag is set, and a service credential cannot promote it.</p>
+{{else if .Settings.CanRename}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/rename" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label class="visually-hidden" for="rename-to">New name</label>
@@ -223,6 +227,36 @@ none on the record; it was handed over once, at creation.</p>
 {{end}}
 {{end}}
 {{end}}{{end}}
+{{if and .Settings .IsOwner}}
+
+<h2 class="danger-head">Control plane</h2>
+{{if .Settings.ControlPlane}}
+<p class="small">{{.Detail.App}} is marked as the control plane: it is what
+serves this deployment, so its release history is what the fleet is running.
+Clearing the flag removes that protection — trash, permanent deletion, rename
+and the account move all become available, and a service credential can promote
+it again.</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/control-plane/clear" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" class="btn-sm btn-danger">Clear the control-plane flag</button>
+</form>
+<p class="small">Confirms with your passkey — clearing is the dangerous
+direction, so it is the one that asks. Marking an app again does not.</p>
+{{else}}
+<p class="small">{{.Detail.App}} is an ordinary app. Marking it as the control
+plane says it IS this deployment&rsquo;s platform: trashing, permanent
+deletion, renaming and the account move are then refused, the account holding
+it cannot be retired, and a service credential can neither promote it nor
+shorten its release history. A person with ops membership still deploys it
+exactly as before.</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/control-plane/set" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" class="btn-sm">Mark as control plane</button>
+</form>
+<p class="small">No passkey: marking only adds refusals, and it is undone from
+this same card.</p>
+{{end}}
+{{end}}
 {{if .IsOwner}}
 
 <h2 class="danger-head">Delete this app</h2>

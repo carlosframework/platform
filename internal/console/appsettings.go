@@ -50,6 +50,14 @@ type SettingsView struct {
 	CanRename     bool
 	RenameBlocked string
 
+	// ControlPlane: this app IS the platform, so its destructive verbs are
+	// refused until the flag is cleared (controlplane.go). Read straight
+	// from the row rather than derived, and false when the row cannot be
+	// read — the PAGE showing no card is the right failure, since the
+	// handler re-decides everything anyway and the refusals do not depend
+	// on this being rendered.
+	ControlPlane bool
+
 	// The account-move repair: MismatchTarget is the account the app's
 	// routes say it belongs to ("" when console and routes agree),
 	// TargetKnown whether this console has that account at all, and
@@ -192,6 +200,11 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	// with no bucket configured (s.cfg.Releases == nil), which used to
 	// return before reaching them and show "No domains yet" under a live
 	// route.
+	if cp, _, err := s.store.AppFlags(acct.ID, p.AppName); err != nil {
+		log.Printf("console: settings control-plane flag %s/%s: %v", acct.Sqid, p.AppName, err)
+	} else {
+		sv.ControlPlane = cp
+	}
 	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
 	sv.OnlyPlatformDomain = len(sv.Domains) > 0
 	for _, d := range sv.Domains {
@@ -439,6 +452,14 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
 	}
+	// The control plane keeps its name (controlplane.go): the fleet's release
+	// keys, its channels and the units that exec them are all written in it.
+	// Refused here, straight after the owner gate and before the confirm card
+	// is ever rendered — a card that cannot be confirmed is worse than no card.
+	if msg, _ := s.controlPlaneRefusal(acct, app, "renamed"); msg != "" {
+		back("err", msg)
+		return
+	}
 	// Normalized exactly as the create doors normalize (normalizeAppName),
 	// and refused exactly where claimApp refuses: "new" is the create form's
 	// own literal route, and an app renamed onto it would be unreachable —
@@ -569,6 +590,12 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
 	}
+	// Outright, before the typed name and long before the passkey: the flag
+	// is the guard, and no gesture answers it (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct, app, "trashed"); msg != "" {
+		back("err", msg)
+		return
+	}
 	// Typing the name is a "did you mean this app?" control, not a security
 	// one — checked before step-up so a slip does not cost a passkey touch.
 	if strings.TrimSpace(r.FormValue("confirm")) != app {
@@ -650,6 +677,9 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 //
 //	owner            — a member probing this gets a stranger's answer.
 //	CSRF             — constant-time, before any pending action can be parked.
+//	control plane    — refused outright, before the typed word and before the
+//	                   passkey: this ceremony is exactly the one spec §6 rules
+//	                   insufficient for the app that IS the platform.
 //	type the BUCKET  — not the app's name: the bucket is the thing that stops
 //	                   existing, and its objects are what cannot be brought
 //	                   back. A declared-only record has no bucket, so there the
@@ -683,6 +713,20 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The sixth destructive door, and the one whose ceremony is closest to
+	// enough without being it: owner, CSRF, the typed BUCKET name and a
+	// passkey — exactly the ceremony spec §6 rules insufficient for the
+	// control plane, over an estate whose own doc says there is no trash and
+	// no undo. A guard the neighbouring door walks around reads as protection
+	// without being it (controlplane.go).
+	//
+	// The refusal is on DESTROYING the store, not on having one: a
+	// control-plane app may hold an object store like any other app, and
+	// forbidding that would be an invented constraint the spec does not make.
+	if msg, _ := s.controlPlaneRefusal(acct, app, "destroyed"); msg != "" {
+		fail(msg)
+		return
 	}
 	if s.cfg.Releases == nil {
 		fail("No deployment bucket on this host, so this console cannot read the store record — nothing was destroyed.")
@@ -797,6 +841,12 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The control plane does not change accounts: its releases are read from
+	// one account's prefix by every box in the fleet (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct, app, "moved to another account"); msg != "" {
+		back("err", msg)
+		return
 	}
 	target, agreed, err := s.routeAccountFor(app)
 	if err != nil {

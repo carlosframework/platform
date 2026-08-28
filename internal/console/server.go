@@ -43,6 +43,7 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/usage"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 //go:embed templates/*.html
@@ -996,6 +997,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// The control-plane flag's two directions, both browser-only and both
+	// owner-only. Clearing is passkey-gated, setting is not — the asymmetry
+	// is spec §6's, and there is deliberately no API sibling for either
+	// (controlplane.go).
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
@@ -1038,8 +1045,17 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// still land somewhere sensible rather than 404ing.
 	s.mux.HandleFunc("GET /apps", s.handleLegacyApps)
 	s.mux.HandleFunc("GET /apps/{app}", s.handleLegacyApp)
+	// "ok <build>" — the build comes from THIS PROCESS (ldflags, at link
+	// time), which is the whole point: X-Carlos-Version is stamped by the
+	// edge from the route row, so it reports the version adoption INTENDED
+	// from the moment the symlink moves, whether or not anything restarted.
+	// `carlos deploy` polls this instead for any app declaring a build probe.
+	//
+	// "ok" stays the first token: internal/vet and the edge health probe read
+	// this endpoint and check status, not body, but keeping the prefix means
+	// a human or a script eyeballing it sees what it always saw.
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
+		fmt.Fprintln(w, "ok", version.Build)
 	})
 	// SES event ingest (sesevents.go, tenant-email spec §9): UNAUTHENTICATED,
 	// like healthz above — SNS is not a signed-in member, so there is no
@@ -2721,6 +2737,49 @@ func normalizeAppName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
+// validBuildProbe bounds the deploy watch's probe path to what it actually
+// dials: an absolute path, no query, no fragment, no protocol-relative
+// "//host/..." escape, and printable ASCII only (no control characters, no
+// bytes a Go net/http client would refuse or mangle). The watch appends its
+// own cache-busting query parameter (deploy.go), so a probe carrying one
+// would produce a URL with two — and a probe starting "//" (or a full URL)
+// would silently point the watch at another host entirely, which is the one
+// mistake here that could report a DIFFERENT deployment's build as this
+// one's. The client mirror (validBuildProbe, apps.go) must stay
+// byte-identical to this rule — a typo the server refuses must cost nothing
+// against the create verb's own scarce per-day budget, and a typo the
+// server ACCEPTS but the client refuses would just be a confusing false
+// refusal.
+//
+// This is no longer only a create-time gate: the SAME rule is what keeps the
+// deploy watch on-host. runDeploy re-checks the echoed probe with the client
+// mirror before dialing it (deploy.go), so loosening this "just for creates"
+// silently loosens the watch too — and the shape that matters there is a
+// value not starting with "/": "https://" + host + "@evil.example/x" parses
+// host as USERINFO and evil.example as the HOST, which is this comment's
+// "a DIFFERENT deployment's build" failure arriving by a second route.
+func validBuildProbe(p string) bool {
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "?#") {
+		return false
+	}
+	if len(p) > 256 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x21 || p[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// ownerExempt reports whether the #79 owner exemption covers prefix, given
+// the account's own app prefix. It is an allowlist of exactly one prefix: a
+// prefix it has never been told about is NOT exempt, so a third prefix added
+// to claimApp's list is refused for an owner until someone deliberately names
+// it here. See the call site for why that default matters.
+func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
+
 // claimApp claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
@@ -2750,7 +2809,22 @@ func normalizeAppName(name string) string {
 // OBSERVABLE instead of silently trusting the request — a caller that never
 // checks the echo cannot tell "placed" from "claim succeeded, placement
 // silently didn't".
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) (outcome claimOutcome, placed string) {
+//
+// ownerClaim exempts the ACCOUNT-QUALIFIED prefix check below, and nothing
+// else. The guard exists so a stranger cannot inherit objects somebody else
+// shipped — but apps/<sqid>/<app>/ is namespaced BY ACCOUNT, so objects under
+// a given sqid can only be that account's. An OWNER of that account claiming
+// a name under its own prefix is adopting their own release history, which is
+// the whole of issue #79: an app first shipped direct-to-bucket (direct mode
+// skips the claim) could otherwise never be given a row, and so stayed
+// invisible to the console forever with no recovery but deleting its history.
+//
+// It is OWNER, not member: adopting existing release history is an ownership
+// act. It is FALSE for every service principal — a service has no role at
+// all, and an account-scoped one legitimately reaches this function, so
+// without an explicit pin the exemption would hand every CI credential the
+// same power.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string) {
 	if !release.ValidApp(name) {
 		return claimInvalid, ""
 	}
@@ -2785,7 +2859,8 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// of the `accounts migrate -from legacy` that is still owed to those
 	// objects. For a non-ops account the legacy prefix belongs to somebody
 	// else's app and must NOT block the name.
-	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
+	ownPrefix := release.AppPrefix(acct.Sqid, name)
+	prefixes := []string{ownPrefix}
 	if acct.ID == OpsAccountID {
 		prefixes = append(prefixes, release.LegacyAppPrefix(name))
 	}
@@ -2799,9 +2874,26 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if err != nil {
 			return claimStoreFailed, ""
 		}
-		if len(keys) > 0 {
-			return claimTaken, ""
+		if len(keys) == 0 {
+			continue
 		}
+		// The owner exemption is an ALLOWLIST: it NAMES the one prefix it
+		// covers — the account's own, apps/<sqid>/<app>/ — rather than
+		// excluding the one it doesn't. The two forms are identical over
+		// today's two prefixes; they differ in what happens to a THIRD one
+		// added later. Written as an exclusion, any prefix appended to the
+		// slice above would be exempted for an owner by default, fail-open
+		// in a guard whose whole job is refusing. Written this way a new
+		// prefix is refused until someone deliberately adds it here.
+		//
+		// The legacy unqualified prefix (ops only) is therefore outside the
+		// exemption and still refuses whoever is asking: those objects are
+		// owed an `accounts migrate -from legacy`, and a name handed out
+		// over them puts an app in that migration's way.
+		if ownerClaim && ownerExempt(prefix, ownPrefix) {
+			continue
+		}
+		return claimTaken, ""
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
@@ -2853,12 +2945,17 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNewApp is the browser door onto claimApp: the account page's New app
-// form. Any member may claim — creation grants nothing promotion doesn't
-// already gate — and unlike the CLI door it carries no rate limit: a session
-// behind CSRF is not the stolen-credential shape the API budget exists for,
-// and this form is the escape hatch when that budget is honestly spent.
+// form. Any member may claim a FREE name — creation grants nothing promotion
+// doesn't already gate — and unlike the CLI door it carries no rate limit: a
+// session behind CSRF is not the stolen-credential shape the API budget
+// exists for, and this form is the escape hatch when that budget is honestly
+// spent.
+//
+// An OWNER may additionally claim a name whose objects already exist under
+// this account's own prefix (#79, claimApp's ownerClaim). A plain member
+// cannot: adopting existing release history is an ownership act.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, ok := s.account(w, r)
+	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
 		return
 	}
@@ -2876,7 +2973,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
-	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "")
+	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")

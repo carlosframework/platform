@@ -74,6 +74,16 @@ later, puts the app's routes and instances on a fleet your account owns.
 in that empty spelling: leaving it off is a usage error, never a silent
 clear.
 
+Two more flags are stamped at claim time. `--control-plane` marks the app as
+the control plane, after which it refuses trash, purge, rename and transfer,
+and refuses a service credential's promote — owner only. `--build-probe /path`
+names a path whose response body carries the running build, `/healthz` serving
+`ok abc1234` being the shape; [carlos deploy](/docs/cli#carlos-deploy) then
+polls that instead of the `X-Carlos-Version` header, which the edge stamps from
+the route row and which therefore reports the new build before the process has
+actually restarted. Both are checked against what the console echoes back, so a
+write that silently failed is an error rather than a quiet lie.
+
 ### carlos ship
 
 Publishes a release. The artifact is hashed, stored under its content

@@ -85,6 +85,11 @@ func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request)
 // destroy and undoing that is not a thing anyone can do. The useful case — a
 // mistyped or abandoned account — is fully served, and the dangerous case is
 // left to a deliberate migration.
+//
+// A control-plane app is refused by NAME on top of that, before the passkey:
+// the flag's whole job is to stop the platform deleting itself, and a guard on
+// the app's doors that an account deletion walks around would read as
+// protection without being it (controlplane.go).
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, ok := s.owner(w, r)
 	if !ok {
@@ -92,6 +97,16 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// An account holding a control-plane app is not retirable: deleting the
+	// account is the same destruction the app's own doors refuse, reached one
+	// level up (controlplane.go). Refused here — after the owner gate, before
+	// the typed name and before requireFreshAuth — because no gesture answers
+	// the flag, and the refusal must not cost a passkey touch.
+	if msg := s.controlPlaneAccountRefusal(acct.ID); msg != "" {
+		s.setFlash(w, "err", msg)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	// Typing the name is not a security control — it is a "did you mean this
@@ -275,6 +290,10 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 //	                    answer.
 //	CSRF              — constant-time, before any pending action can be
 //	                    parked by a cross-site post.
+//	control plane     — refused outright, before the typed name and before
+//	                    step-up: an app flagged as the control plane holds the
+//	                    release history the fleet is running, and clearing the
+//	                    flag is the separate act that unlocks this door.
 //	type the APP name — not a security control, a "did you mean this app?"
 //	                    control, and checked BEFORE step-up so a slip does not
 //	                    cost a passkey touch.
@@ -307,6 +326,14 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// left to PurgeApp, which would only fail later and after a passkey.
 	if app == "" {
 		fail("Choose an app to delete permanently.")
+		return
+	}
+	// The control plane is the one app this door must never destroy: its
+	// prefix holds the release history the fleet is RUNNING. Refused before
+	// the typed name and before the passkey — neither gesture can answer the
+	// flag, and asking for one would only spend it (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct, app, "deleted"); msg != "" {
+		fail(msg)
 		return
 	}
 	if strings.TrimSpace(r.FormValue("confirm")) != app {

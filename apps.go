@@ -50,6 +50,17 @@ const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app
                   itself, not only on its routes). Validated the same way
                   --target below is: the grammar here, ownership server-side;
                   an invalid or foreign fleet refuses the WHOLE create.
+       --control-plane          mark the app as the control plane: it then
+                  refuses trash, purge, rename and transfer, and refuses a
+                  service credential's promote — owner only.
+       --build-probe /path      the path whose response body names the running
+                  build, e.g. "/healthz" serving "ok abc1234". "carlos deploy"
+                  polls it instead of the X-Carlos-Version header, which the
+                  edge stamps from the route row and which therefore reports
+                  the new build before the process has actually restarted.
+                  Both flags are stamped at CLAIM time and verified against
+                  what the console echoes back, so a store write that silently
+                  failed is a loud error rather than a quiet lie.
 
   place --app <name> --target fleet/<f>|""   repoint where an app's routes —
                   and its already-provisioned instances — should run: onto a
@@ -378,10 +389,56 @@ func validPlaceTarget(target string) error {
 	return nil
 }
 
+// validBuildProbe is the client-side grammar gate for --build-probe, checked
+// BEFORE the API call on the same principle validAppName and
+// validPlaceTarget already state: a shape the server is certain to refuse
+// should cost nothing against the create verb's own scarce per-day budget.
+// "" is always valid (no probe). The grammar must stay BYTE-IDENTICAL to the
+// server's own validBuildProbe (internal/console/server.go): an absolute
+// path, not protocol-relative ("//host/..."), no query, no fragment, and
+// printable ASCII only (no control characters) — the same rule, checked
+// twice, never merely "similar" rules that could quietly drift apart.
+//
+// It is no longer only a create-time gate: this is also what keeps the deploy
+// watch on-host. runDeploy re-checks the probe the console ECHOES with this
+// function before dialing it (deploy.go), so loosening the grammar "just for
+// creates" silently loosens the watch too — and the shape that matters there
+// is a value not starting with "/": "https://" + host + "@evil.example/x"
+// parses host as USERINFO and evil.example as the HOST, which is how a watch
+// ends up reporting a DIFFERENT deployment's build as this one's.
+func validBuildProbe(probe string) error {
+	if probe == "" {
+		return nil
+	}
+	bad := !strings.HasPrefix(probe, "/") || strings.HasPrefix(probe, "//") ||
+		strings.ContainsAny(probe, "?#") || len(probe) > 256
+	if !bad {
+		for i := 0; i < len(probe); i++ {
+			if probe[i] < 0x21 || probe[i] > 0x7e {
+				bad = true
+				break
+			}
+		}
+	}
+	if bad {
+		return fmt.Errorf(`%q is not a usable build probe — want an absolute URL path with no query, `+
+			`fragment, or protocol-relative prefix, e.g. "/healthz"`, probe)
+	}
+	return nil
+}
+
 func runAppsCreate(args []string) {
 	fs := flag.NewFlagSet("apps create", flag.ExitOnError)
 	app := appFlag(fs, "app name to claim (lowercase letters, digits, dashes)")
 	place := fs.String("place", "", `place the app on a customer fleet at create time — "" (default) or "fleet/<name>"`)
+	controlPlane := fs.Bool("control-plane", false,
+		"mark the app as the control plane: it refuses trash, purge, rename and transfer, "+
+			"and refuses a service credential's promote (owner only)")
+	buildProbe := fs.String("build-probe", "",
+		"`path` whose response body carries the running build, e.g. \"/healthz\" — "+
+			"carlos deploy polls it instead of the X-Carlos-Version header, which the edge "+
+			"stamps from the route row and which therefore lies until the process restarts; "+
+			`the build must appear as a whole whitespace-delimited word in the body, e.g. "ok abc1234"`)
 	// Not accountFlags: that helper also registers --registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
@@ -391,17 +448,21 @@ func runAppsCreate(args []string) {
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
-		log.Fatal("usage: carlos apps create --app <name> [--place fleet/<f>] [--account <sqid|name>] " +
-			"[--account-id <sqid>] [--console <origin>]")
+		log.Fatal("usage: carlos apps create --app <name> [--place fleet/<f>] [--control-plane] " +
+			"[--build-probe /path] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>]")
 	}
 	// Client-side gates before the server's: the create limiter charges
-	// ATTEMPTS, so a name — or a place value — the server is certain to
-	// refuse should cost a typo nothing.
+	// ATTEMPTS, so a name — or a place or build-probe value — the server is
+	// certain to refuse should cost a typo nothing.
 	if err := validAppName(strings.TrimSpace(*app)); err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
 	place2 := strings.TrimSpace(*place)
 	if err := validPlaceTarget(place2); err != nil {
+		log.Fatalf("apps create: %v", err)
+	}
+	probe2 := strings.TrimSpace(*buildProbe)
+	if err := validBuildProbe(probe2); err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
 
@@ -421,7 +482,7 @@ func runAppsCreate(args []string) {
 	}
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2)
+	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2)
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
@@ -429,9 +490,6 @@ func runAppsCreate(args []string) {
 	fmt.Fprintf(stdout, "%s %s in account %s — it's yours\n", c.ok("created app"), res.App, res.Account)
 	fmt.Fprintf(stdout, "  open: %s\n", c.link(res.URL))
 	fmt.Fprintf(stdout, "  ship: carlos ship --account %s --app %s ...\n", res.Account, res.App)
-	if place2 == "" {
-		return
-	}
 	// The app WAS created (everything above already printed and is true) —
 	// what's still unverified is whether --place actually stuck. The server
 	// echoes back what it really stored (handleAPICreateApp's "placement"
@@ -441,10 +499,30 @@ func runAppsCreate(args []string) {
 	// (whose readJSON ignores an unknown "place" key and returns 200 with
 	// no such field at all — which unmarshals to the same "" zero value)
 	// report success for an app that is NOT actually placed.
-	if err := placementMismatchErr(res.App, place2, res.Placement); err != nil {
-		log.Fatalf("apps create: %v", err)
+	if place2 != "" {
+		if err := placementMismatchErr(res.App, place2, res.Placement); err != nil {
+			log.Fatalf("apps create: %v", err)
+		}
+		fmt.Fprintf(stdout, "  placed on %s\n", place2)
 	}
-	fmt.Fprintf(stdout, "  placed on %s\n", place2)
+	// Same principle for the two claim-time flags: print what the console
+	// actually stamped (res.ControlPlane / res.BuildProbe), not what was
+	// asked for, so a silently-swallowed store-write error is visible here
+	// rather than trusted away.
+	if *controlPlane {
+		if !res.ControlPlane {
+			log.Fatalf("apps create: --control-plane did not stick (the console did not confirm it) — "+
+				"the app %s was created, but is NOT flagged as the control plane", res.App)
+		}
+		fmt.Fprintf(stdout, "  control plane: yes\n")
+	}
+	if probe2 != "" {
+		if res.BuildProbe != probe2 {
+			log.Fatalf("apps create: --build-probe did not stick (console echoed %q, want %q) — "+
+				"the app %s was created, but has no build probe set", res.BuildProbe, probe2, res.App)
+		}
+		fmt.Fprintf(stdout, "  build probe: %s\n", res.BuildProbe)
+	}
 }
 
 // placementMismatchErr compares what --place asked for (requested) against
