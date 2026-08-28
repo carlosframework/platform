@@ -182,3 +182,32 @@ func GetMigrationSource(ctx context.Context, s Store, key, legacy string) (body 
 	}
 	return body, etag, true, nil
 }
+
+// HostAccountLabel extracts the account sqid a PLATFORM host names in its
+// own labels: <name>.<sqid>.<apps domain> (and the canary shape
+// <canary>.<app>.<sqid>.<apps domain>) both put the sqid immediately
+// before the apps domain. "" when the host is not under the apps domain,
+// has no label pair before it, or the label isn't a valid account name —
+// callers treat "" as "the host names nobody", never as an error. This is
+// the one detail #344 turned on: a route row's account column is a moving
+// part (the domains reconcile stamps it from bucket listings), but a
+// platform host's own name is not.
+func HostAccountLabel(host, appsDomain string) string {
+	appsDomain = strings.TrimSuffix(strings.TrimSpace(appsDomain), ".")
+	if appsDomain == "" {
+		return ""
+	}
+	rest, ok := strings.CutSuffix(strings.ToLower(host), "."+strings.ToLower(appsDomain))
+	if !ok {
+		return ""
+	}
+	labels := strings.Split(rest, ".")
+	if len(labels) < 2 {
+		return ""
+	}
+	sq := labels[len(labels)-1]
+	if !ValidAccount(sq) {
+		return ""
+	}
+	return sq
+}

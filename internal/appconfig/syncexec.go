@@ -61,7 +61,7 @@ const configEnvSuffix = ".config.env"
 // (pipelines design §4a): two routes of ONE app bound to different
 // environments resolve to different manifests, and keying on (acct, app)
 // alone would render whichever route was seen first into both files.
-func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error) error {
+func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -368,6 +368,20 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		}
 		if r.m == nil && skipRemovals {
 			continue
+		}
+		// The #344 guard: an absent manifest removes the config file ONLY
+		// when the account it was looked up under agrees with the account
+		// the host itself names. A platform host's <sqid> label is not a
+		// moving part; the row's account column is (the domains reconcile
+		// stamps it from bucket listings, and a mis-stamp deleted a live
+		// tenant's delivered secrets on 2026-08-28). Held, loudly, like an
+		// unresolved group — the fix is the row's account, not this file.
+		if r.m == nil {
+			if sq := release.HostAccountLabel(rt.Host, appsDomain); sq != "" && sq != k.acct {
+				fmt.Printf("  %s: no config manifest under account %q, but the host names account %q — config file left as-is; fix the route row's account column (#344)\n",
+					rt.Host, k.acct, sq)
+				continue
+			}
 		}
 		// Namespace-collision guard, checked before EITHER shape can reach
 		// syncExecHost below (the single call site both shapes share): if a
