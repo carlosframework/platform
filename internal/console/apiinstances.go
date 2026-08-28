@@ -604,6 +604,26 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, msg)
 		return
 	}
+	// The armed-placement gate (issue #329): a non-empty region that names
+	// no armed box is an instance NOTHING will ever mint — the record would
+	// sit dark forever, which is worse than a refusal that lists the real
+	// choices. Placed apps skipped (their value is a fleet, validated by its
+	// own rail above); the unconstrained "" region skipped (it means "the
+	// deployment's home", which always exists); and the whole gate is
+	// dormant until some box publishes a placement code, so a console rolled
+	// ahead of its fleet changes nothing.
+	if placed == "" && region != "" {
+		if set, armed := armedPlacements(ctx, s.cfg.Releases); armed && !set[region] {
+			codes := make([]string, 0, len(set))
+			for c := range set {
+				codes = append(codes, c)
+			}
+			slices.Sort(codes)
+			jsonError(w, http.StatusBadRequest,
+				"region "+region+" is not armed in this deployment — armed: "+strings.Join(codes, ", "))
+			return
+		}
+	}
 	channel := strings.TrimSpace(req.Channel)
 	if channel == "" {
 		// The manifest's channel, then the documented default (§3.1). An

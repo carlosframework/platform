@@ -2135,3 +2135,52 @@ func TestAPIInstanceListServedBy(t *testing.T) {
 		t.Errorf("get beta = %d %s, want 200 with no served_by key", code, out)
 	}
 }
+
+// TestAPIInstanceCreateArmedPlacementGate (issue #329): once any box
+// publishes a placement code in its edges file, a create naming a region no
+// armed box serves is refused with the real choices — a record nothing will
+// ever mint is a dark instance, worse than a 400. Dormant before that
+// (legacy fleet: behaviour unchanged); a placement without an EIP is not a
+// landing target; the unconstrained "" region always passes.
+func TestAPIInstanceCreateArmedPlacementGate(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-armed")
+	m := titoManifest()
+	m.Regions = nil // the manifest allow-list is a separate rail; keep it out
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	put := func(key, body string) {
+		t.Helper()
+		if _, err := fx.rel.Put(context.Background(), key, []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// DORMANT: no edges file carries a placement — any shape-valid region
+	// is accepted, exactly as before the gate existed.
+	put("control/edges/legacy.json", `{"v":1,"box":"legacy","eip":"9.9.9.9","hosts":{}}`)
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"zz-typo"}`); code != http.StatusCreated {
+		t.Fatalf("dormant create = %d %s, want 201", code, out)
+	}
+
+	// ARMED: uk has an EIP, se does not, legacy still publishes none.
+	put("control/edges/uk-box.json", `{"v":1,"box":"uk-box","eip":"1.2.3.4","region":"eu-west-2","placement":"uk","hosts":{}}`)
+	put("control/edges/se-box.json", `{"v":1,"box":"se-box","eip":"","region":"eu-north-1","placement":"se","hosts":{}}`)
+
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"beta.go.tito.io","region":"uk"}`); code != http.StatusCreated {
+		t.Fatalf("create region uk (armed) = %d %s, want 201", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"gamma.go.tito.io"}`); code != http.StatusCreated {
+		t.Fatalf("create with unconstrained region = %d %s, want 201", code, out)
+	}
+	code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"delta.go.tito.io","region":"zz-typo"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("create region zz-typo (armed) = %d %s, want 400", code, out)
+	}
+	if !strings.Contains(out, "armed: uk") {
+		t.Fatalf("refusal %q does not name the armed set", out)
+	}
+	// se published a placement but no EIP: not a landing target.
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"eps.go.tito.io","region":"se"}`); code != http.StatusBadRequest {
+		t.Fatalf("create region se (no EIP) = %d %s, want 400", code, out)
+	}
+}

@@ -1,10 +1,13 @@
 package activator
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
@@ -54,5 +57,49 @@ func TestSpawnInCgroupAppliesTheTier(t *testing.T) {
 	}
 	if string(got) != "1073741824" {
 		t.Errorf("memory.max = %q, want the children tier", got)
+	}
+}
+
+// The box's placement code reaches every exec child as CARLOS_REGION (issue
+// #329) — agent-owned in both directions: set from ExecBackend.Region, and
+// STRIPPED when the backend has none, even when a tenant's own env file
+// tries to supply it. Same rule and same reason as CARLOS_CONTROL_SOCKET /
+// CARLOS_PURGE: an app must not be told it runs somewhere the agent never
+// vouched for.
+func TestExecBackendStartChildRegion(t *testing.T) {
+	for _, tc := range []struct {
+		name, backendRegion, want string
+		wantSet                   bool
+	}{
+		{"set from the backend", "uk", "uk", true},
+		{"stripped when the backend has none", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testExecBackend(t)
+			b.Region = tc.backendRegion
+			host := "region-env.example.com"
+			_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+			// A tenant-supplied value that must never survive as-is.
+			if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte("CARLOS_REGION=forged\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			proc, _, _ := b.Start(ctx, rt) // fake binary never binds the socket; health-wait error expected
+			if proc != nil {
+				defer proc.Stop(context.Background())
+			}
+			child := map[string]string{}
+			for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok {
+					child[k] = v
+				}
+			}
+			got, ok := child["CARLOS_REGION"]
+			if ok != tc.wantSet || got != tc.want {
+				t.Fatalf("child CARLOS_REGION = %q (set=%v), want %q (set=%v)", got, ok, tc.want, tc.wantSet)
+			}
+		})
 	}
 }
