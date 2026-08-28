@@ -1680,12 +1680,33 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	if dd == "" {
 		dd = "/data"
 	}
-	return provision.ReconcileConfig{
+	cfg := provision.ReconcileConfig{
 		Region:  region,
 		Pools:   pools,
 		DataDir: dd,
 		Now:     time.Now,
 	}
+	// The root release public key, same source and same parser as adoptLoop's
+	// and domainsTickConfig's. It guards ONE decision in this pass: whether a
+	// trash marker may retire a production-flagged app's routes (#340).
+	//
+	// Absence is tolerated and leaves ReleasePub nil, which retires trashed
+	// routes UNGUARDED — deliberately the same end state domains.Config
+	// documents and accepts for the same decision (§1c), because two passes
+	// reaching opposite conclusions about one app is worse than either
+	// answer. A key SET but unparseable lands in the same place, so it is
+	// logged here rather than swallowed: it is a persistent misconfiguration,
+	// and the operator who typo'd it must hear about the typo rather than
+	// silently losing the guard.
+	if raw := strings.TrimSpace(getenv("CARLOS_RELEASE_PUBKEY")); raw != "" {
+		pub, err := release.ParsePublicKey(raw, "CARLOS_RELEASE_PUBKEY")
+		if err != nil {
+			log.Printf("agent: instances pass: %v — a trash marker will retire routes without checking the production flag", err)
+		} else {
+			cfg.ReleasePub = pub
+		}
+	}
+	return cfg
 }
 
 // resolveHost is the production DNS seam: the default resolver with a hard
