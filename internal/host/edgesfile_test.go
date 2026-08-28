@@ -55,7 +55,7 @@ func TestEdgesFilePublishesHomedHosts(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -86,7 +86,7 @@ func TestEdgesFilePublishesWithEmptyEIP(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -112,7 +112,7 @@ func TestEdgesFileSkipsWriteWhenUnchanged(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	if s.puts != 1 {
@@ -122,7 +122,7 @@ func TestEdgesFileSkipsWriteWhenUnchanged(t *testing.T) {
 	// Second pass, identical registry state: a fresh generation timestamp
 	// would differ from the first pass's, but the change-gate excludes
 	// Generation, so this must not write.
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	if s.puts != 1 {
@@ -131,7 +131,7 @@ func TestEdgesFileSkipsWriteWhenUnchanged(t *testing.T) {
 
 	// A registry change makes the next pass write again.
 	seedRoute(t, reg, "second.example.com")
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	if s.puts != 2 {
@@ -151,12 +151,12 @@ func TestEdgesFileHoldsLastKnownGoodEIPOnTransientBlank(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate a transient IMDS blip: this tick's probe returns "".
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 
@@ -186,7 +186,7 @@ func TestEdgesFileExcludesNonReadyRows(t *testing.T) {
 	}
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -219,7 +219,7 @@ func TestEdgesFileWildcardRowPublishesVerbatim(t *testing.T) {
 	}
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -250,7 +250,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
@@ -302,7 +302,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 
 	t.Run("unset region is omitted entirely", func(t *testing.T) {
 		var last []byte
-		if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", "", &last); err != nil {
+		if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", "", "", "", &last); err != nil {
 			t.Fatal(err)
 		}
 		got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
@@ -321,7 +321,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		s2, reg2 := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 		seedRoute(t, reg2, "app.example.com")
 		var last []byte
-		if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "eu-west-1", "", &last); err != nil {
+		if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "eu-west-1", "", "", "", &last); err != nil {
 			t.Fatal(err)
 		}
 		got, _, err := s2.Get(context.Background(), "control/edges/quiet-harbour.json")
@@ -423,7 +423,7 @@ func TestEdgesFileSeedGateSkipsWriteOnUnchangedBucketState(t *testing.T) {
 
 	// A prior process (or the prior pass of this one) already published.
 	var priming []byte
-	if err := edgesFilePass(context.Background(), real, reg, "annie", "1.2.3.4", "", "", &priming); err != nil {
+	if err := edgesFilePass(context.Background(), real, reg, "annie", "1.2.3.4", "", "", "", "", &priming); err != nil {
 		t.Fatal(err)
 	}
 
@@ -435,7 +435,7 @@ func TestEdgesFileSeedGateSkipsWriteOnUnchangedBucketState(t *testing.T) {
 	}
 
 	counting := &putCountingStore{Store: real}
-	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	if counting.puts != 0 {
@@ -454,7 +454,7 @@ func TestEdgesFileSeedHoldsEIPThroughRestartBlip(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var priming []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &priming); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &priming); err != nil {
 		t.Fatal(err)
 	}
 
@@ -466,7 +466,7 @@ func TestEdgesFileSeedHoldsEIPThroughRestartBlip(t *testing.T) {
 	// This tick both hits a transient IMDS blip AND sees a real registry
 	// change, so the pass must write.
 	seedRoute(t, reg, "second.example.com")
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 
@@ -495,13 +495,13 @@ func TestEdgesFileUnseededLastPublishesBlankEIPOnFirstTickBlip(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var priming []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &priming); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &priming); err != nil {
 		t.Fatal(err)
 	}
 
 	// The pre-fix shape: a fresh process's *last starts nil (no seed read).
 	var unseeded []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", &unseeded); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "", "", "", "", "", &unseeded); err != nil {
 		t.Fatal(err)
 	}
 
@@ -545,7 +545,7 @@ func TestEdgesFileSeedPreRegionBucketWritesOnceWhenRegionArrives(t *testing.T) {
 
 	// This build now has CARLOS_REGION set: the first pass must write, once.
 	counting := &putCountingStore{Store: real}
-	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "eu-west-1", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "eu-west-1", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	if counting.puts != 1 {
@@ -565,7 +565,7 @@ func TestEdgesFileSeedPreRegionBucketWritesOnceWhenRegionArrives(t *testing.T) {
 
 	// A second, identical-region pass must not write again — the gate now
 	// includes region on both sides.
-	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "eu-west-1", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), counting, reg, "annie", "1.2.3.4", "eu-west-1", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	if counting.puts != 1 {
@@ -588,7 +588,7 @@ func TestEdgesFileMarksPlatformRows(t *testing.T) {
 		}
 	}
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -654,7 +654,7 @@ func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
 	publish := func() map[string]hostView {
 		t.Helper()
 		var lastBody []byte
-		if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+		if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 			t.Fatal(err)
 		}
 		body, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -734,7 +734,7 @@ func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
 		}
 	}
 	var lastBody []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", &lastBody); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", "", "", "", &lastBody); err != nil {
 		t.Fatal(err)
 	}
 	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
@@ -797,7 +797,7 @@ func TestEdgesFileBoxNameJoinsTheStatusSnapshotLabel(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var last []byte
-	if err := edgesFilePass(ctx, s, reg, box, "203.0.113.7", "eu-west-1", "", &last); err != nil {
+	if err := edgesFilePass(ctx, s, reg, box, "203.0.113.7", "eu-west-1", "", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	if err := status.WriteBox(ctx, s, snapshot); err != nil {
@@ -817,7 +817,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "eu-west-2", "uk", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "eu-west-2", "uk", "", "", &last); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
@@ -841,7 +841,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	s2, reg2 := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg2, "app.example.com")
 	var last2 []byte
-	if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "", "", &last2); err != nil {
+	if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "", "", "", "", &last2); err != nil {
 		t.Fatal(err)
 	}
 	got2, _, err := s2.Get(context.Background(), "control/edges/quiet-harbour.json")
@@ -850,5 +850,44 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	}
 	if strings.Contains(string(got2), "placement") {
 		t.Fatalf("raw wire body with no CARLOS_REGION carries a placement key: %s", got2)
+	}
+}
+
+// Data-bucket coordinates (instance-move spec): published verbatim from the
+// hibernate env pair, absent when unset — the same additive rule as
+// placement.
+func TestEdgesFileRawWireBodyDataBucketFields(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "eu-west-2", "uk", "carlos-tito-uk-1", "eu-west-2", &last); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probe struct {
+		DataBucket       string `json:"data_bucket"`
+		DataBucketRegion string `json:"data_bucket_region"`
+	}
+	if err := json.Unmarshal(got, &probe); err != nil {
+		t.Fatal(err)
+	}
+	if probe.DataBucket != "carlos-tito-uk-1" || probe.DataBucketRegion != "eu-west-2" {
+		t.Fatalf("data bucket fields = %+v", probe)
+	}
+	s2, reg2 := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg2, "app.example.com")
+	var last2 []byte
+	if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "", "", "", "", &last2); err != nil {
+		t.Fatal(err)
+	}
+	got2, _, err := s2.Get(context.Background(), "control/edges/quiet-harbour.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got2), "data_bucket") {
+		t.Fatalf("unset hibernate env still published a data_bucket key: %s", got2)
 	}
 }
