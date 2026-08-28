@@ -1459,7 +1459,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		// cache would need its own staleness rule, and a STALE route set
 		// is the one thing a security guard must not have.
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
 			log.Printf("agent: fast converge alias pass: %v", err)
 		}
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
@@ -1917,7 +1917,7 @@ func instancesLoop(reg *registry.Registry) {
 			log.Printf("agent: instances pass: %v", err)
 		}
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {

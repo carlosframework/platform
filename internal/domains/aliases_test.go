@@ -77,7 +77,7 @@ func TestReconcileAliasesMaterializes(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -103,7 +103,7 @@ func TestReconcileAliasesOwnershipGate(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "somethingelse", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -129,7 +129,7 @@ func TestReconcileAliasesOwnershipGateAccountMismatch(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -150,7 +150,7 @@ func TestReconcileAliasesRoutesWin(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -168,7 +168,7 @@ func TestReconcileAliasesMissingRouteSkips(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -192,7 +192,7 @@ func TestReconcileAliasesRemovesOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No claim backs orphan.example.com.
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -213,7 +213,7 @@ func TestReconcileAliasesRouteless(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -233,7 +233,7 @@ func TestReconcileAliasesIdempotent(t *testing.T) {
 	putClaim(t, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	first, err := reg.ListAliases()
@@ -247,7 +247,7 @@ func TestReconcileAliasesIdempotent(t *testing.T) {
 
 	// Second pass, later clock: CreatedAt must be preserved, not bumped.
 	later := func() time.Time { return time.Unix(1755000000+3600, 0) }
-	if err := ReconcileAliases(context.Background(), s, reg, later, nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, later, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	second, err := reg.ListAliases()
@@ -284,7 +284,7 @@ func TestReconcileWildcardCreatedAtStable(t *testing.T) {
 		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
 		Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	first, err := reg.ListWildcardDomains()
@@ -300,7 +300,7 @@ func TestReconcileWildcardCreatedAtStable(t *testing.T) {
 	// not bumped — a bump here would move Fingerprint's wildcard_domains
 	// section every poll and force a reload→refresh loop with nothing
 	// actually changed.
-	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000+3600, 0) }, nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000+3600, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	second, err := reg.ListWildcardDomains()
@@ -335,7 +335,7 @@ func TestReconcileDerivesWildcardState(t *testing.T) {
 	putClaim(t, s, Claim{Host: "bad host.example", Account: "bab", App: "woodstar-relay",
 		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -359,7 +359,7 @@ func TestReconcileDerivesWildcardState(t *testing.T) {
 
 	// Claim removed => derived state removed (pass-owned).
 	deleteClaim(t, s, "woodstar.app")
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(2000, 0) }, nil); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(2000, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, _ = reg.ListWildcardDomains()
@@ -392,7 +392,7 @@ func TestReconcileWildcardHostCollisionMismatchedTenant(t *testing.T) {
 		Route: "primary.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
 		Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, err := reg.ListWildcardDomains()
@@ -427,7 +427,7 @@ func TestReconcileWildcardCap(t *testing.T) {
 			Route: "primary.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true})
 	}
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, err := reg.ListWildcardDomains()
@@ -454,7 +454,7 @@ func TestReconcileWildcardEmptyRouteClaim(t *testing.T) {
 	putClaim(t, s, Claim{Host: "story.example", Account: "bab", App: "story",
 		CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true, Catchall: true})
 
-	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil); err != nil {
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	wds, _ := reg.ListWildcardDomains()
@@ -491,7 +491,7 @@ func TestReconcileAliasesRefusesAHostAnotherBoxServesAsARoute(t *testing.T) {
 	// go.tito.io is a real, non-alias route on some OTHER box in the fleet.
 	deploymentRoutes := map[string]bool{"go.tito.io": true}
 
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -524,7 +524,7 @@ func TestReconcileAliasesRemovesAnAliasThatNowCollidesWithADeploymentRoute(t *te
 
 	deploymentRoutes := map[string]bool{"go.tito.io": true}
 
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -553,7 +553,7 @@ func TestReconcileAliasesStillMaterializesWhenTheRouteSetIsUnknown(t *testing.T)
 		Host: "shop.customer.com", Account: "bab", App: "kass", Route: "canary/live",
 	})
 
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
@@ -593,7 +593,7 @@ func TestReconcileAliasesStillDerivesTheCatchAllForAFirstRouteClaim(t *testing.T
 	// The claimant's own box publishes woodstar.app as a REAL route.
 	deploymentRoutes := map[string]bool{"woodstar.app": true}
 
-	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes); err != nil {
+	if err := ReconcileAliases(context.Background(), s, reg, aliasNow(), deploymentRoutes, nil); err != nil {
 		t.Fatal(err)
 	}
 	aliases, err := reg.ListAliases()
