@@ -406,10 +406,23 @@ func (s *Server) mailCard(ctx context.Context, acct *Account, app string) *MailC
 }
 
 // settingsDomains is the Settings page's own Domains & TLS rows: routed
-// (the AppView's own DomainView slice, untouched) plus a placeholder row
-// for any of this app's domain claims that routed has no entry for yet.
-// Best-effort like the rest of this file — a claim-list read failure is
-// logged and the page falls back to routed alone, never a hard error.
+// (the AppView's own DomainView slice) plus a placeholder row for any of
+// this app's domain claims that routed has no entry for yet — and, for every
+// claim-backed row, the derived lifecycle state.
+//
+// The state is the point. Until it was threaded here the Settings page was
+// the last first-party surface still telling the pre-#299 story: it read
+// THIS box's own registry copy of a route and printed a DNS word and a TLS
+// word, while `carlos domains list` — reading the fleet-wide sweep — could
+// be saying something else about the same hostname at the same moment. Both
+// now come from domainState(), over the same inputs.
+//
+// Best-effort like the rest of this file. A claim-list read failure is
+// logged and the page falls back to routed alone; a readings or warm-record
+// failure leaves the state empty and the row renders exactly as it did
+// before. Neither is ever a hard error — a settings page that 500s because a
+// telemetry prefix was briefly unreadable would be a worse answer than one
+// that shows a little less.
 func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string, routed []DomainView) []DomainView {
 	out := append([]DomainView(nil), routed...)
 	if s.cfg.Releases == nil {
@@ -424,15 +437,28 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 		log.Printf("console: settings claims %s/%s: %v", acct.Sqid, app, err)
 		return out
 	}
+	// Folded ONCE for the page, not once per row: readings is every live
+	// box's alias stamps, warm is one object per hostname currently failing
+	// to get a certificate (usually none at all).
+	now := time.Now()
+	readings := aliasReadings(ctx, s.cfg.Releases, now)
+	warm := warmRecords(ctx, s.cfg.Releases)
+	state := func(host string) (st, reason, detail string) {
+		reading, seen := readings[host]
+		return domainState(reading, seen, warm[host], now)
+	}
 	for _, c := range claims {
 		if c.Account != acct.Sqid || c.App != app {
 			continue
 		}
 		if i, ok := have[strings.ToLower(c.Host)]; ok {
 			out[i].Claimed = true
+			out[i].State, out[i].Reason, out[i].Detail = state(out[i].Domain)
 			continue
 		}
-		out = append(out, claimDomainView(c.Host, s.dnsTargets()))
+		dv := claimDomainView(c.Host, s.dnsTargets())
+		dv.State, dv.Reason, dv.Detail = state(c.Host)
+		out = append(out, dv)
 	}
 	return out
 }

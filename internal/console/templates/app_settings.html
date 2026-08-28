@@ -37,16 +37,16 @@ bucket keys and stays.</p>
 {{if .Settings.Domains}}
 <div class="tablewrap">
 <table>
-  <tr><th>Domain</th><th>Type</th><th>DNS</th><th>TLS</th></tr>
+  <tr><th>Domain</th><th>Type</th><th>Status</th><th>Certificate</th></tr>
   {{range $i, $d := .Settings.Domains}}
   <tr>
     <td><code>{{$d.Domain}}</code></td>
     <td>{{$d.Type}}</td>
-    <td>{{if $d.DNS}}{{$d.DNS}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
+    <td>{{with $d.Status}}{{.}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
     <td>{{if $d.TLS}}{{$d.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
   </tr>
-  {{if $d.Guidance}}
-  <tr><td colspan="4" class="small">{{$d.Guidance}}</td></tr>
+  {{with $d.Explain}}
+  <tr><td colspan="4" class="small">{{.}}</td></tr>
   {{end}}
   {{if and $.IsOwner $d.Claimed}}
   <tr><td colspan="4" class="small">
@@ -78,8 +78,10 @@ at its platform domain; attaching adds addresses, it never removes one.</p>{{end
   {{end}}
   <button type="submit" class="btn-sm">Attach domain</button>
 </form>
-<p class="small">Point the domain's A record at this deployment's edge;
-the certificate is minted on the first request and renews on its own.</p>
+<p class="small">Point the domain's DNS at this deployment — once it is
+attached, the row above says exactly what to create. The platform obtains the
+certificate itself and renews it, so nothing has to visit the domain
+first.</p>
 {{end}}
 
 {{if and .Settings .Settings.MismatchTarget}}
