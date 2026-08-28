@@ -92,3 +92,21 @@ func TestMirrorPrefix(t *testing.T) {
 		t.Fatal("injected failure did not surface")
 	}
 }
+
+// Prefix boundaries: a slashless prefix (activator.HibernatePrefix's shape)
+// is normalized to a directory boundary — no fused keys, and a sibling host
+// whose name extends this one's is never swept in.
+func TestMirrorPrefixNormalizesBoundaries(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeMirror()
+	f.put("src", "instances/h/generations/a/snapshot", "e1")
+	f.put("src", "instances/h2/generations/a/snapshot", "eX") // the sibling
+	n, err := MirrorPrefix(ctx, f, "src", "instances/h", "dst", "moves/h")
+	if err != nil || n != 1 {
+		t.Fatalf("round = %d, %v; want exactly the one h object", n, err)
+	}
+	got, _ := f.List(ctx, "dst", "")
+	if _, ok := got["moves/h/generations/a/snapshot"]; !ok || len(got) != 1 {
+		t.Fatalf("staging keys = %v, want the one properly-joined key", got)
+	}
+}

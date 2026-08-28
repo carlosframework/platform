@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 )
@@ -39,6 +40,17 @@ type MirrorStore interface {
 // both sides of a server-side COPY carry the copy's own single-part ETag,
 // and litestream's own objects are single PUTs.
 func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string) (int, error) {
+	// Both prefixes are DIRECTORY boundaries, normalized here to end in
+	// "/": activator.HibernatePrefix carries none (path.Join), MovesPrefix
+	// carries one, and relative-key math over a slashless prefix would both
+	// mint fused keys (instances/hgenerations/…) and let a listing bleed
+	// into a sibling host whose name merely extends this one's.
+	if !strings.HasSuffix(srcPrefix, "/") {
+		srcPrefix += "/"
+	}
+	if !strings.HasSuffix(dstPrefix, "/") {
+		dstPrefix += "/"
+	}
 	src, err := m.List(ctx, srcBucket, srcPrefix)
 	if err != nil {
 		return 0, fmt.Errorf("mirror: list source %s/%s: %w", srcBucket, srcPrefix, err)
