@@ -353,6 +353,9 @@ func RunAgent(args []string) {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
 	go statusLoop(reg)
+	// The memory early-warning (memory-pressure spec §2.4): per box, gated
+	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
+	go memwatchLoop()
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
 	// The deployment-global election, armed BEFORE the loops it gates so a
