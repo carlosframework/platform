@@ -1573,3 +1573,124 @@ func TestAliasReadingsPrefersTheFreshestStamp(t *testing.T) {
 		}
 	})
 }
+
+// domainGetURL is the per-host read's URL (#299 §2e).
+func domainGetURL(fx *consoleFixture, acct, app, host string) string {
+	return domainsURL(fx, acct, app) + "/" + host
+}
+
+// The per-host door answers the SAME verdict as the list door for the same
+// hostname. It exists to be cheap, not to be different — a consumer that
+// refreshes one host and compares it against a listed row must not see a
+// mirrored status flap for reasons that have nothing to do with the domain.
+func TestAPIDomainGetAgreesWithTheListRow(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "live.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"live.example.com": {Route: "go.tito.io", DNSStatus: "pointing",
+				CertExpiresAt: now.Add(24 * time.Hour).Unix(), DNSCheckedAt: 1786000123},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, out := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "live.example.com"), member, "")
+	if code != http.StatusOK {
+		t.Fatalf("get = %d %s, want 200", code, out)
+	}
+	var got struct {
+		Domain struct {
+			Host      string `json:"host"`
+			State     string `json:"state"`
+			Reason    string `json:"reason"`
+			CheckedAt int64  `json:"checked_at"`
+		} `json:"domain"`
+		Deployment struct {
+			ManagedDomains bool `json:"managed_domains"`
+		} `json:"deployment"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("get body %s: %v", out, err)
+	}
+	if got.Domain.Host != "live.example.com" || got.Domain.State != StateLive {
+		t.Fatalf("domain = %+v, want live.example.com in state %q", got.Domain, StateLive)
+	}
+	// checked_at is what makes a mirrored state ageable. Without it a
+	// consumer cannot tell a verdict confirmed a minute ago from one
+	// confirmed before an outage began, and "live" is not monotonic.
+	if got.Domain.CheckedAt != 1786000123 {
+		t.Errorf("checked_at = %d, want the box's own stamp", got.Domain.CheckedAt)
+	}
+	// The capability block rides on this answer too, so a client refreshing
+	// one host never has to call the list door just to learn the deployment
+	// still manages domains.
+	if !got.Deployment.ManagedDomains {
+		t.Error("the per-host answer carries no capability block")
+	}
+
+	// And the same host, listed, agrees.
+	_, _, listOut := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	var list struct {
+		Domains []struct {
+			Host      string `json:"host"`
+			State     string `json:"state"`
+			CheckedAt int64  `json:"checked_at"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(listOut), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Domains) != 1 {
+		t.Fatalf("list = %+v", list.Domains)
+	}
+	if list.Domains[0].State != got.Domain.State || list.Domains[0].CheckedAt != got.Domain.CheckedAt {
+		t.Fatalf("list row %+v disagrees with the per-host answer %+v", list.Domains[0], got.Domain)
+	}
+}
+
+// THE tenant-isolation property. The claims keyspace is GLOBAL — the key is
+// the cross-account uniqueness gate — so a host another account holds must be
+// indistinguishable from a host nobody has claimed. Otherwise this door
+// becomes an existence oracle over every hostname in the deployment, leaking
+// exactly what AttachClaim's neutral refusal protects.
+func TestAPIDomainGetCannotDistinguishAnotherOwnerFromUnclaimed(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get-iso")
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "taken.example.com", Account: "bab", App: "other",
+		Route: "other.go.tito.io", CreatedAt: now.UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	takenCode, _, takenBody := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "taken.example.com"), member, "")
+	freeCode, _, freeBody := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "nobody.example.com"), member, "")
+
+	if takenCode != http.StatusNotFound || freeCode != http.StatusNotFound {
+		t.Fatalf("taken = %d, unclaimed = %d; both must be 404", takenCode, freeCode)
+	}
+	if takenBody != freeBody {
+		t.Fatalf("a host another account holds answers %q but an unclaimed one answers %q — that difference IS the oracle", takenBody, freeBody)
+	}
+}
+
+// A {host} segment arrives percent-decoded, so a traversal attempt reaches
+// the handler as a path with separators in it. It must be refused on SHAPE,
+// before anything builds a bucket key from it.
+func TestAPIDomainGetRefusesATraversalHost(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get-trav")
+	for _, bad := range []string{"..%2f..%2finstances.json", "not a host", "%2e%2e%2fclaims"} {
+		code, _, _ := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo")+"/"+bad, member, "")
+		if code == http.StatusOK {
+			t.Errorf("%q answered 200", bad)
+		}
+	}
+}
