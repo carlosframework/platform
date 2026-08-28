@@ -270,9 +270,12 @@ func RunAgent(args []string) {
 		// gate is still the hibernate bucket env even though unit tenants
 		// never touch the bucket — one opt-in switch for the whole activator.
 		eb := &activator.ExecBackend{
-			Cfg:         *cfg,
-			OptDir:      release.OptDir(),
-			DataDir:     dd,
+			Cfg:     *cfg,
+			OptDir:  release.OptDir(),
+			DataDir: dd,
+			// The box's placement code, into every exec child's env
+			// (issue #329) — same env the reconcile pass scopes by.
+			Region:      strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 			Cache:       cache,
 			Materialize: materializeHook(reg, dd),
 			Cgroups:     cgm,

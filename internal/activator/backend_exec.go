@@ -60,6 +60,14 @@ type ExecBackend struct {
 	// but a carlos app is a separate binary from the release store — there is
 	// nothing sensible to invent here, and the adopt pass owns the symlinks.
 	Materialize func(ctx context.Context, host string) error
+	// Region is the box's CARLOS placement code (CARLOS_REGION), handed to
+	// every exec child as its own CARLOS_REGION (issue #329, titogo's
+	// residence design: the app reads where it lives — e.g. to clear a move
+	// freeze after landing). Agent-owned in BOTH directions, exactly like
+	// the control-channel vars below: set from what the agent knows, and
+	// STRIPPED when the agent knows nothing — a tenant's config env must not
+	// be able to tell an app it runs somewhere it does not.
+	Region string
 	// Cache, when non-nil, adds the purge verb to each spawned instance's
 	// control socket so it can invalidate its own cached responses right
 	// after a write. Nil disables that ONE verb, not the socket: the control
@@ -625,6 +633,11 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		childVars = withVar(childVars, "CARLOS_PURGE", "header")
 	} else {
 		childVars = withoutVars(childVars, "CARLOS_PURGE")
+	}
+	if b.Region != "" {
+		childVars = withVar(childVars, "CARLOS_REGION", b.Region)
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_REGION")
 	}
 	// Record the build we're about to exec — read the symlink immediately before
 	// the start so it names the version the kernel will resolve. Reading it here,

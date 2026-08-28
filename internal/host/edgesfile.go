@@ -73,10 +73,19 @@ type edgeHost struct {
 // batch-wide if it ever reached here (plan review catch, 2026-08-23).
 // edgesFileRegion resolves the real thing.
 type edgesFile struct {
-	V          int                 `json:"v"`
-	Box        string              `json:"box"`
-	EIP        string              `json:"eip"`
-	Region     string              `json:"region,omitempty"`
+	V      int    `json:"v"`
+	Box    string `json:"box"`
+	EIP    string `json:"eip"`
+	Region string `json:"region,omitempty"`
+	// Placement is this box's CARLOS placement code — CARLOS_REGION verbatim
+	// ("ie", "uk"), the OTHER region vocabulary (see Region above, issue
+	// #329). Additive and omitempty like Region: a pre-placement body parses
+	// unchanged, and a box with no CARLOS_REGION set (single-box
+	// deployments, the legal unset state) publishes no key at all. The
+	// console's create door folds every file's Placement into the armed set
+	// a requested instance region is validated against — dormant until at
+	// least one box publishes the field, so roll order does not matter.
+	Placement  string              `json:"placement,omitempty"`
 	Generation string              `json:"generation"`
 	Hosts      map[string]edgeHost `json:"hosts"`
 }
@@ -114,7 +123,7 @@ type edgesFile struct {
 // once per alias per process (cleared when the alias publishes).
 var withheldAliasSaid sync.Map
 
-func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip, region string, last *[]byte) error {
+func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip, region, placement string, last *[]byte) error {
 	routes, err := reg.List()
 	if err != nil {
 		return fmt.Errorf("edges: list: %w", err)
@@ -248,7 +257,7 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		}
 	}
 
-	f := edgesFile{V: 1, Box: box, EIP: eip, Region: region, Hosts: hosts}
+	f := edgesFile{V: 1, Box: box, EIP: eip, Region: region, Placement: placement, Hosts: hosts}
 	gate, err := json.Marshal(f)
 	if err != nil {
 		return fmt.Errorf("edges: marshal: %w", err)
@@ -359,6 +368,10 @@ func edgesFileLoop(reg *registry.Registry) {
 	// per pass). readPlacementRegion is the one IMDS call; edgesFileRegion
 	// applies the CARLOS_AWS_REGION override on top, pure.
 	region := edgesFileRegion(os.Getenv, readPlacementRegion())
+	// The placement code alongside it: CARLOS_REGION, the same env the
+	// reconcile pass scopes by — the two vocabularies travel in one file so
+	// a reader can join them without a second source.
+	placement := strings.TrimSpace(os.Getenv("CARLOS_REGION"))
 	log.Printf("agent: edges file loop armed (5min + jitter, %s)", edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
 	delay := time.Minute
@@ -366,7 +379,7 @@ func edgesFileLoop(reg *registry.Registry) {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
 		eip := readPublicIP()
-		if err := edgesFilePass(ctx, store, reg, box, eip, region, &last); err != nil {
+		if err := edgesFilePass(ctx, store, reg, box, eip, region, placement, &last); err != nil {
 			log.Printf("agent: edges file pass: %v", err)
 		}
 	}
