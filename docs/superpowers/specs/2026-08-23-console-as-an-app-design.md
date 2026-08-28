@@ -375,7 +375,7 @@ declared target and what was found; a binary whose embedded build ≠ `-version`
 is refused naming both; a matching artifact ships; a non-control-plane app is
 unaffected; a non-ELF artifact (a static tarball) is unaffected.
 
-## 6. The control-plane flag gates DESTRUCTION, not promotion
+## 6. The control-plane flag gates DESTRUCTION, not promotion — and narrows a service principal's authority
 
 ```sql
 ALTER TABLE apps ADD COLUMN control_plane INTEGER NOT NULL DEFAULT 0;
@@ -405,7 +405,61 @@ An app carrying the flag:
 - **refuses promotion by a service principal.** A person with ops membership
   can roll the console; a CI credential cannot. This closes the hole §10 step
   ordering would otherwise leave open, without a step-up flow.
+- **refuses an instance-record DELETE outright** (added mid-rollout, 2026-08-28).
+  This is the eighth door and the shortest fuse of the set. `carlos deploy`
+  resolves hosts through `apps/<sqid>/<app>/instances/<host>.json`, so making
+  the console deployable means giving it a record — and a record is an
+  authority transfer: once it exists and the route is `Provisioned`, the
+  provisioning reconciler's removal phase retires the route the moment the
+  record goes. `DELETE /api/cli/apps/{account}/{app}/instances/{host}` is
+  `svcrole.Allow(svcrole.Instance)`, so one call from a person *or* a CI
+  credential holding that role took the control plane off the air. Same class
+  as trash and purge; same refusal. **The console must not become
+  instance-backed until this guard is in place.**
+- **refuses an instance CREATE or PATCH by a service principal.** A person must
+  be able to write the console's record — that is the runbook step the whole
+  §10 sequence turns on — but a CI credential must not acquire the reconciler's
+  authority over the console's route, and PATCH is a repoint: the reconciler
+  converges a route's Channel and Environment *from* this record on every pass.
+  Same person/service split as promote, for the same reason.
+- **refuses a domain DETACH outright, and a domain ATTACH by a service
+  principal.** `DELETE /api/cli/apps/{account}/{app}/domains/{host}`'s
+  first-route branch calls the same `provision.DeleteRecord` the instance
+  delete does, and `POST .../domains`'s first-route branch *writes* a declared
+  record — both registered `svcrole.Allow(svcrole.Publish, svcrole.Instance)`,
+  so a service credential reaches either. Guarding the instance family and
+  leaving these open would be a guard with a published way round it. Detach's
+  browser twin (`detachDomain`) carries the same outright refusal; attach's
+  needs none, because a browser session's principal is always a person.
+  Neither guard is conditional on the record-touching branch: a conditional
+  would have to re-derive "does this claim mint the app's route" ahead of the
+  code that derives it, and the two would drift.
 - gets §5's two ship-time refusals.
+
+**The closure principle — read this before adding a tenth door.** The set above
+is not a list to extend by taste; it is the **`provision.Record` lifecycle**,
+closed. A record is what grants the provisioning reconciler authority over a
+route, so every door that CREATES, MUTATES or REMOVES one for a flagged app
+carries a guard: create (`POST .../instances`, `POST .../domains`) and mutate
+(`PATCH .../instances/{host}`) refuse a **service principal**, because a person
+performing them is a legitimate operator act; remove
+(`DELETE .../instances/{host}`, `DELETE .../domains/{host}`) refuses
+**outright**, because removal is destruction and belongs with trash and purge.
+A future door that touches that lifecycle needs the same guard by the same
+argument, and one that does not, does not.
+
+Two lifecycle sites carry no `control_plane` call and are still covered, which
+is worth writing down so the next audit does not read them as gaps.
+`POST .../instances/{host}/channel` (`channelmove.go`) MUTATES a record, and is
+registered with the **zero `svcrole.Set{}`** — no service principal reaches it
+at all, admin included, which enforces the service half more strictly than a
+refusal would; a person repointing the control plane's channel is the same
+legitimate operator act as promoting it. And `rollbackAttach`
+(`domainattach.go`) deletes a record, but it is not a door: it is the
+compensating delete inside the attach path, reachable only once that path's own
+guard has passed, and it removes only the record the same call just tried to
+write — guarding it would strand half-written attaches instead of protecting
+anything.
 
 Promotion by a **person** is gated by ops membership, which is already the
 operator boundary, and by nothing else. That is what keeps
@@ -418,11 +472,23 @@ no-box-commands corollary. It is set at claim time: `carlos apps create` gains
 does not).
 
 **Test:** trash/purge/rename/transfer on a flagged app are refused naming the
-flag; a service principal's promote is refused; a person's promote at any rung
-succeeds with ordinary membership; clearing the flag requires fresh auth;
-setting it requires owner; an unflagged app is unaffected in every case; the
-refusal sits behind the existing 404 so it does not leak the flag's existence
-to a non-member.
+flag; the instance-record DELETE is refused for a person AND for a service, and
+the record survives; a domain detach is refused for a person and a service at
+the API door and for the owner at the browser door, and the claim survives; a
+service principal's promote, retention change, instance create, instance patch
+and domain attach are each refused — the attach in BOTH request shapes, alias
+and first-route, since the guard is not conditional on the branch — and each
+for both service roles the domains routes admit; a person's promote at any rung succeeds with ordinary
+membership, and a person can still CREATE and PATCH the flagged app's instance
+record and ATTACH a domain to it — asserted on the stored record and the stored
+claim, not on a status code, because that half is the runbook step the flag must
+not break; on every service-refused and outright-refused door, clearing the flag
+lets the IDENTICAL call through, which is what proves the flag is the only
+variable; clearing the flag requires fresh
+auth; setting it requires owner; an unflagged app is unaffected in every case;
+and every refusal sits behind the existing 404, so a non-member probing any of
+these doors gets the byte-identical not-found and never learns the flag's
+existence.
 
 ## 7. The version stamp and the dirty tree
 
