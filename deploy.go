@@ -1023,6 +1023,18 @@ func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcc
 			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
 				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy shortly — the shipped release is already promoted.",
 				host, app, acct.Seg), true
+		case d.State == stateFailed:
+			// DNS is right and the certificate is not — and that is ours to
+			// fix, not theirs. The door already derived the honest sentence,
+			// so it is repeated verbatim rather than paraphrased into a
+			// second story about the same hostname. No "Create:" line: their
+			// records are correct, and telling them otherwise would send
+			// them to change the one thing that is working.
+			msg := fmt.Sprintf("DNS for %s is pointing here, but we have not been able to obtain a certificate for it.", host)
+			if d.Detail != "" {
+				msg = fmt.Sprintf("DNS for %s is pointing here. %s", host, d.Detail)
+			}
+			return msg + fmt.Sprintf(" Watch with 'carlos domains list --app %s --account %s' — the shipped release is already promoted.", app, acct.Seg), true
 		case d.State == stateLive:
 			// DNS and certificate are both fine, so a connection failure is
 			// something else entirely and this function has nothing honest
@@ -1476,6 +1488,7 @@ const (
 	statePendingDNS  = "pending-dns"
 	stateMisdirected = "misdirected"
 	stateIssuingCert = "issuing-cert"
+	stateFailed      = "failed"
 	stateLive        = "live"
 	stateChecking    = "checking"
 	stateUnknown     = "unknown"

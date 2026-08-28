@@ -2161,3 +2161,36 @@ func TestDeployPreflightAsksWhetherTheFlagWasTyped(t *testing.T) {
 		t.Fatal("no version flag typed, but flagWasSet said yes — the guard would never fire")
 	}
 }
+
+// A deploy that ends with a "failed" domain must not print DNS guidance.
+// Their records are correct — that is precisely what "failed" means — so
+// "Create: ..." would send them to change the one part that is working,
+// while the actual problem (ours) went unnamed.
+func TestDeployDNSGuidanceOnAFailedCertificateNeverAsksForRecords(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"domains": []map[string]any{{
+			"host":   "x.test",
+			"state":  "failed",
+			"reason": "cert-failed",
+			"detail": "DNS is correct, but we have not been able to obtain a certificate.",
+			// A console that still stamps guidance alongside it must not
+			// make this print "Create: ..." either.
+			"guidance": "create a CNAME to edge.oncarlos.test",
+		}}})
+	}))
+	defer ts.Close()
+	domains, err := newTestSession(ts.URL).domainList(context.Background(), apiAcct{Seg: "ops"}, "sitely")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := dnsGuidanceMessage(domains, "x.test", "sitely", apiAcct{Seg: "ops"})
+	if !ok {
+		t.Fatal("a failed certificate should be reported, not silently dropped")
+	}
+	if strings.Contains(msg, "Create:") || strings.Contains(msg, "CNAME") {
+		t.Errorf("message asks the member to change DNS that is already correct: %q", msg)
+	}
+	if !strings.Contains(msg, "not been able to obtain a certificate") {
+		t.Errorf("message does not name the actual problem: %q", msg)
+	}
+}

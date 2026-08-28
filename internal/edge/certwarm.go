@@ -36,6 +36,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/acme"
+
+	"github.com/carlosframework/platform/internal/certwarm"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 const (
@@ -96,6 +99,12 @@ type certWarm struct {
 	pointsHere func(host string) bool
 	// issuer gates ORDERING, exactly as it gates the wildcard manager's.
 	issuer IssuerGate
+	// store is the deployment bucket, for the durable outcome records
+	// (#299 §3e, internal/certwarm). Nil disables recording entirely and
+	// changes nothing else: warming, backoff and logging are unaffected, so
+	// an agent-less `carlos edge` and every test that does not care keep
+	// working exactly as before.
+	store release.Store
 
 	mu sync.Mutex
 	// nextAttempt is the per-host backoff floor.
@@ -108,12 +117,13 @@ type certWarm struct {
 	lastStandDownLog time.Time
 }
 
-func newCertWarm(hosts func() []string, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), pointsHere func(string) bool, issuer IssuerGate) *certWarm {
+func newCertWarm(hosts func() []string, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), pointsHere func(string) bool, issuer IssuerGate, store release.Store) *certWarm {
 	return &certWarm{
 		hosts:       hosts,
 		getCert:     getCert,
 		pointsHere:  pointsHere,
 		issuer:      issuer,
+		store:       store,
 		nextAttempt: map[string]time.Time{},
 		warmed:      map[string]bool{},
 	}
@@ -142,9 +152,21 @@ func (c *certWarm) pass() time.Duration {
 	}
 	// Stand down before ANY work: unlike the wildcard manager there is no
 	// cache to load first, so a non-issuer has nothing useful to do here.
-	if _, ok := c.issuerGate(); !ok {
+	ctx, ok := c.issuerGate()
+	if !ok {
 		c.logStandDown(len(hosts))
 		return warmInterval
+	}
+	// The durable outcome records (#299 §3e), read ONCE per pass. Two things
+	// come out of this read and neither is available in memory: the attempt
+	// count a previous issuer accumulated (so a failover does not restart the
+	// clock on a domain that has been broken for days), and the set of hosts
+	// that currently HAVE a record, which is what makes both the
+	// delete-on-success and the prune below decidable without a Get per host.
+	records := c.loadRecords(ctx)
+	inSet := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		inSet[h] = true
 	}
 	orders, capped := 0, false
 	for _, h := range hosts {
@@ -159,7 +181,8 @@ func (c *certWarm) pass() time.Duration {
 		// The gate is re-checked BETWEEN orders, not once per pass: a pass
 		// over a large set can outlive a holding, and every order after the
 		// holding ends is an order this box has no authority to place.
-		if _, ok := c.issuerGate(); !ok {
+		gctx, ok := c.issuerGate()
+		if !ok {
 			c.logStandDown(len(hosts) - orders)
 			return warmInterval
 		}
@@ -179,7 +202,7 @@ func (c *certWarm) pass() time.Duration {
 			orders++
 		}
 		if err := c.warmOne(h); err != nil {
-			c.fail(h, err)
+			c.fail(gctx, h, err, records[h])
 			continue
 		}
 		c.mu.Lock()
@@ -190,7 +213,16 @@ func (c *certWarm) pass() time.Duration {
 		if first {
 			log.Printf("edge: cert warmed for %s", h)
 		}
+		// A record exists only while a host is FAILING, so success removes
+		// it. That is what makes "no record" the healthy case and keeps the
+		// console's fold one object per broken host rather than one per
+		// domain (internal/certwarm's package comment).
+		if _, had := records[h]; had {
+			c.clearRecord(gctx, h, "recovered")
+			delete(records, h)
+		}
 	}
+	c.prune(ctx, records, inSet)
 	if capped {
 		return warmCappedDelay
 	}
@@ -204,19 +236,43 @@ func (c *certWarm) warmOne(host string) error {
 	return err
 }
 
-// fail arms the per-host backoff, harder when the CA is rate-limiting.
-func (c *certWarm) fail(host string, err error) {
+// fail arms the per-host backoff, harder when the CA is rate-limiting, and
+// records the outcome durably.
+//
+// prior is this host's record as the pass read it (the zero Record when
+// there is none). The attempt count and the "failing since" stamp are
+// carried FORWARD from it rather than recomputed from memory — that is the
+// whole reason the record is in the bucket rather than on the heap.
+func (c *certWarm) fail(ctx context.Context, host string, err error, prior certwarm.Record) {
 	backoff := warmBackoff
+	class := certwarm.ClassOther
 	var ae *acme.Error
 	if errors.As(err, &ae) && ae.ProblemType == "urn:ietf:params:acme:error:rateLimited" {
 		backoff = warmRateLimitBackoff
+		class = certwarm.ClassRateLimited
 		log.Printf("edge: cert warm for %s rate-limited by the CA — backing off %s (the whole deployment shares one ACME account)", host, backoff)
 	} else {
 		log.Printf("edge: cert warm for %s: %v — retrying in %s", host, err, backoff)
 	}
+	now := time.Now()
+	next := now.Add(backoff)
 	c.mu.Lock()
-	c.nextAttempt[host] = time.Now().Add(backoff)
+	c.nextAttempt[host] = next
 	c.mu.Unlock()
+
+	first := prior.FirstFailedAt
+	if first == 0 {
+		first = now.Unix()
+	}
+	c.writeRecord(ctx, certwarm.Record{
+		Host:          host,
+		Attempts:      prior.Attempts + 1,
+		FirstFailedAt: first,
+		LastFailedAt:  now.Unix(),
+		NextAttemptAt: next.Unix(),
+		Class:         class,
+		Error:         err.Error(),
+	}, now)
 }
 
 func (c *certWarm) logStandDown(hosts int) {
@@ -373,4 +429,120 @@ func warmResolver(host string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// ---- the durable outcome records (#299 §3e) ---------------------------------
+//
+// Every one of these degrades to a no-op rather than to a failure. A bucket
+// blip must never stop the warm from warming: the records are how the
+// console explains a failure, not how the fix happens, and a pass that
+// cannot write one has still ordered the certificate.
+
+// warmStoreTimeout budgets the record I/O for one pass. Generous relative to
+// the work (a listing plus a handful of small objects) and tiny relative to
+// the hourly cadence, so a slow bucket delays a pass rather than wedging it.
+const warmStoreTimeout = 30 * time.Second
+
+// loadRecords reads every outcome record in the deployment.
+//
+// The cost is one object per BROKEN host, not one per domain — see the
+// package comment on internal/certwarm — so this stays a listing plus a
+// small handful of Gets in any deployment that is mostly working, and grows
+// only in one that is mostly not.
+//
+// A read failure returns what it has. Partial knowledge is the right answer
+// here in both directions: a host whose record failed to load is treated as
+// having none, so its attempt count restarts at one (an undercount, which
+// only ever delays the console reaching "failed") and its record is left
+// alone by the prune (never a delete on the strength of a read we could not
+// complete).
+func (c *certWarm) loadRecords(ctx context.Context) map[string]certwarm.Record {
+	out := map[string]certwarm.Record{}
+	if c.store == nil {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(ctx, warmStoreTimeout)
+	defer cancel()
+	keys, err := c.store.List(ctx, certwarm.Prefix)
+	if err != nil {
+		log.Printf("edge: cert warm: could not list %s: %v — attempt counts fall back to this process's own", certwarm.Prefix, err)
+		return out
+	}
+	for _, key := range keys {
+		host := certwarm.HostFromKey(key)
+		if host == "" {
+			continue
+		}
+		body, _, err := c.store.Get(ctx, key)
+		if err != nil {
+			log.Printf("edge: cert warm: could not read %s: %v", key, err)
+			continue
+		}
+		rec, err := certwarm.Parse(body)
+		if err != nil {
+			// A record this build cannot read is left in place, not deleted:
+			// it may be a NEWER issuer's, and a rolling fleet has both.
+			log.Printf("edge: cert warm: could not parse %s: %v", key, err)
+			continue
+		}
+		out[host] = rec
+	}
+	return out
+}
+
+// writeRecord publishes one host's outcome, CAS so a transient double-holder
+// cannot half-overwrite the other's record.
+func (c *certWarm) writeRecord(ctx context.Context, rec certwarm.Record, now time.Time) {
+	if c.store == nil {
+		return
+	}
+	body, err := rec.Encode(now)
+	if err != nil {
+		log.Printf("edge: cert warm: could not encode the record for %s: %v", rec.Host, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, warmStoreTimeout)
+	defer cancel()
+	if err := putCAS(ctx, c.store, certwarm.Key(rec.Host), body); err != nil {
+		log.Printf("edge: cert warm: could not record the failure for %s: %v", rec.Host, err)
+	}
+}
+
+// clearRecord removes one host's record. why names the occasion in the log —
+// "recovered" or "detached" — because those are opposite news and a single
+// deletion line would hide which one happened.
+func (c *certWarm) clearRecord(ctx context.Context, host, why string) {
+	if c.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, warmStoreTimeout)
+	defer cancel()
+	if err := c.store.Delete(ctx, certwarm.Key(host)); err != nil {
+		log.Printf("edge: cert warm: could not clear the %s record for %s: %v", why, host, err)
+		return
+	}
+	log.Printf("edge: cert warm: cleared the outcome record for %s (%s)", host, why)
+}
+
+// prune drops records for hosts that are no longer in the warm set — a
+// detached custom domain, or one whose route went away.
+//
+// This deliberately DOES delete on the strength of an inference ("not in the
+// set"), which §3f forbids for certificates. The distinction is ownership,
+// not caution: a certificate is the member's property and a wrong deletion
+// takes their site down, whereas a warm record is the platform's own note
+// about its own attempts and a wrong deletion costs an attempt count that
+// the next failure rebuilds. The prune is also fenced by pass()'s early
+// return on an empty set, so the one case that would delete EVERYTHING —
+// a warm set that briefly folds to nothing — never reaches here.
+func (c *certWarm) prune(ctx context.Context, records map[string]certwarm.Record, inSet map[string]bool) {
+	if c.store == nil || len(records) == 0 {
+		return
+	}
+	for host := range records {
+		if inSet[host] {
+			continue
+		}
+		c.clearRecord(ctx, host, "detached")
+	}
 }

@@ -657,19 +657,49 @@ new `aclRead` allowlist entry and an update to
 `TestDoorNeverServesCertMaterial` — none of which buy anything the existing
 stamps do not already carry.
 
-### §3e and §3f are follow-ups, not part of this change
+### §3e and §3f were follow-ups; §3e is now built
 
 §3e (per-host `control/cert-warm/<host>.json` CAS records) and §3f (the
-expiry-bounded cert sweep) are not built. The warm works without them: it
-orders, it renews, it backs off per host, and it logs. What is missing is
-durable observability of warm outcomes across a failover, and the pruning of
-certs for long-detached hosts.
+expiry-bounded cert sweep) shipped after the first change, not with it. The
+warm worked without either: it ordered, it renewed, it backed off per host,
+and it logged. What was missing was durable observability of warm outcomes
+across a failover, and the pruning of certs for long-detached hosts.
 
-Consequence stated plainly: warm attempt counts live in process memory and
-reset when the issuer moves, and `control/certs/` entries for detached hosts
-linger until something else removes them. Neither is a correctness or safety
-problem — §3f's whole ruling was that the sweep must key on EXPIRY rather
-than detachment, so nothing is being deleted wrongly by not running it.
+**§3e is built (2026-08-29).** `internal/certwarm` owns the wire shape for
+both sides, the issuer writes a record through the same CAS loop `putCert`
+uses (extracted as `putCAS`), and the console folds it into `domainState`.
+Three decisions the spec did not settle, decided here:
+
+- **A record exists only while a host is FAILING.** Success deletes it. That
+  makes absence the healthy case, so the console's fold costs one object per
+  BROKEN hostname rather than one per domain — which is what makes it safe
+  to add to a list door that already pays one Get per claim (#173). The
+  per-host door reads one key instead of listing, preserving the property
+  #328 exists for.
+- **Freshness is judged against `next_attempt_at`, not `written_at`.** A
+  rate-limited host is deliberately not retried for twelve hours, and a bound
+  on write time alone would call that healthy silence stale every time. The
+  accepted limit: an issuer that wedges immediately after writing a
+  rate-limited record is believed for up to fourteen hours. Closing that
+  needs a per-pass heartbeat object — a second key and a second writer-table
+  row for a sharper edge on an already rare case.
+- **`failed` fires at three consecutive failures, or immediately on a rate
+  limit.** Three is about three hours of trying. The rate-limit exception is
+  because the retry is twelve hours away, and a member watching a "usually a
+  minute or two" message for half a day is worse served than one told
+  plainly what is happening.
+
+`failed` never overrides a customer-side condition (`misdirected`,
+`pending-dns`) and never overrides a live certificate: it is only ever the
+alternative to `issuing-cert`. The vocabulary honesty test now produces it
+from an input the platform can actually produce, which is the same bar every
+other state clears.
+
+§3f remains open. Consequence stated plainly: `control/certs/` entries for
+detached hosts linger until something else removes them. That is not a
+correctness or safety problem — §3f's whole ruling was that the sweep must
+key on EXPIRY rather than detachment, so nothing is being deleted wrongly by
+not running it.
 
 ### The shared reader is a READER, not the wire-shape owner
 

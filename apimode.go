@@ -2526,8 +2526,9 @@ type apiDomainRecord struct {
 	Catchall         bool   `json:"catchall"`
 	DelegationStatus string `json:"delegation_status,omitempty"`
 	Guidance         string `json:"guidance,omitempty"`
-	// State is the door's single derived lifecycle word (#299): pending-dns,
-	// misdirected, issuing-cert, live or unknown, with Reason (a stable
+	// State is the door's single derived lifecycle word (#299): checking,
+	// pending-dns, misdirected, issuing-cert, failed, live or unknown, with
+	// Reason (a stable
 	// machine slug) and Detail (a human sentence). Every first-party surface
 	// reads THIS, not Status.
 	//

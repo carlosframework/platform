@@ -46,6 +46,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
@@ -684,6 +685,12 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	readings := aliasReadings(ctx, s.cfg.Releases, now)
+	// The issuer's warm-outcome records (#299 §3e), also once per call. A
+	// record exists only while a host is FAILING, so this listing is one
+	// object per broken hostname in the deployment and nothing at all in a
+	// deployment where every domain works — it does not reintroduce the
+	// per-claim cost the per-host door exists to avoid.
+	warm := warmRecords(ctx, s.cfg.Releases)
 	// Read ONCE per call, not per claim: dnsTargets folds the deployment's
 	// edge set, and a per-claim read would refold it for every hostname.
 	targets := s.dnsTargets()
@@ -715,7 +722,7 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		if delegation {
 			lookups++
 		}
-		out = append(out, s.domainItem(ctx, c, readings, targets, now, delegation))
+		out = append(out, s.domainItem(ctx, c, readings, warm[c.Host], targets, now, delegation))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domains": out,
@@ -738,7 +745,7 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 // delegation says whether to spend a live CNAME lookup on this row. The list
 // door caps how many it will spend per call; the per-host door always can,
 // because it is answering about exactly one host.
-func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[string]status.AliasReading, targets DNSTargets, now time.Time, delegation bool) domainListItem {
+func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[string]status.AliasReading, warm *certwarm.Record, targets DNSTargets, now time.Time, delegation bool) domainListItem {
 	item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
 		Wildcard: c.Wildcard, Catchall: c.Catchall}
 	reading, seen := readings[c.Host]
@@ -748,7 +755,7 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 		item.CertExpiresAt = reading.CertExpiresAt
 		item.CheckedAt = reading.DNSCheckedAt
 	}
-	item.State, item.Reason, item.Detail = domainState(reading, seen, now)
+	item.State, item.Reason, item.Detail = domainState(reading, seen, warm, now)
 	// "unresolved" means the lookup FAILED (our resolver, not the customer's
 	// record) — pointing them at "create this record" guidance would blame
 	// them for our outage. Only "" (no answer yet) and "elsewhere" (a real,
@@ -819,7 +826,9 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"domain":     s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now), s.dnsTargets(), now, c.Wildcard && s.delegationZone != ""),
+		"domain": s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now),
+			warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(), now,
+			c.Wildcard && s.delegationZone != ""),
 		"deployment": s.domainCapability(ctx, acct.Sqid, app),
 	})
 }
@@ -874,6 +883,77 @@ func aliasReadings(ctx context.Context, s release.Store, now time.Time) map[stri
 		}
 	}
 	return readings
+}
+
+// warmRecords folds the issuer's warm-outcome records (#299 §3e) into a
+// host-keyed map for the LIST door.
+//
+// A record exists only while a host is failing, so the cost is one object
+// per broken hostname in the deployment — usually none. That is the property
+// that makes it safe to fold here at all: the list door already pays one Get
+// per claim (#173), and a second per-claim read would have made a bad cost
+// worse rather than adding a fact.
+//
+// Every failure degrades to "no records". They explain a state; they never
+// gate one, and a domains list that 502s because a telemetry prefix was
+// briefly unreadable would be a worse answer than one that says
+// "issuing-cert".
+func warmRecords(ctx context.Context, s release.Store) map[string]*certwarm.Record {
+	out := map[string]*certwarm.Record{}
+	if s == nil {
+		return out
+	}
+	keys, err := s.List(ctx, certwarm.Prefix)
+	if err != nil {
+		log.Printf("console: api domains: could not list %s: %v — certificate failures will read as in progress", certwarm.Prefix, err)
+		return out
+	}
+	for _, key := range keys {
+		host := certwarm.HostFromKey(key)
+		if host == "" {
+			continue
+		}
+		body, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("console: api domains: could not read %s: %v", key, err)
+			continue
+		}
+		rec, err := certwarm.Parse(body)
+		if err != nil {
+			// A record a NEWER issuer wrote in a shape this console cannot
+			// read. Skipping it reports "issuing-cert", which is the right
+			// direction to be wrong in.
+			log.Printf("console: api domains: could not parse %s: %v", key, err)
+			continue
+		}
+		out[host] = &rec
+	}
+	return out
+}
+
+// warmRecord reads ONE hostname's record, for the per-host door.
+//
+// Deliberately not warmRecords filtered afterwards: the per-host door's
+// whole reason to exist is that a refresh of one hostname costs one object,
+// and listing a prefix to answer about a single name would give that back.
+// An absent record is the ordinary case and is not an error.
+func warmRecord(ctx context.Context, s release.Store, host string) *certwarm.Record {
+	if s == nil {
+		return nil
+	}
+	body, _, err := s.Get(ctx, certwarm.Key(host))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("console: api domains: could not read the warm record for %s: %v", host, err)
+		}
+		return nil
+	}
+	rec, err := certwarm.Parse(body)
+	if err != nil {
+		log.Printf("console: api domains: could not parse the warm record for %s: %v", host, err)
+		return nil
+	}
+	return &rec
 }
 
 // hostUnavailableMsg is the ONE refusal string behind every "you cannot have

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -42,6 +43,18 @@ const (
 	// few minutes after an attach, and the other is a fault. Collapsing them
 	// would make every successful attach open with the word "unknown".
 	StateChecking = "checking"
+	// StateFailed — the platform tried to obtain a certificate for this
+	// hostname and it is not working.
+	//
+	// Reachable only because the issuer now writes durable warm-outcome
+	// records (#299 §3e, internal/certwarm). Before those existed the
+	// attempt count lived in the issuer's process memory and reset on every
+	// roll and every failover, so a domain broken for a week and one
+	// attached ninety seconds ago looked identical and this word could not
+	// be said honestly. It is the state's whole justification: the thing it
+	// reports is "we have been trying and stopping for hours", which is a
+	// claim about history, and history is what the records carry.
+	StateFailed = "failed"
 	// StateUnknown — we have no verdict AND that is not routine: our own
 	// lookup failed, or a box reported something this build cannot read.
 	// Deliberately distinct from pending-dns: "we could not check" must
@@ -53,15 +66,26 @@ const (
 // lifecycle order. Published in the capability block so a client can tell
 // which states a deployment might return without guessing from a doc.
 //
-// "failed" is deliberately ABSENT. The design reserves it for "the platform
-// tried to obtain a certificate and stopped", which requires the per-host
-// warm-outcome records (§3e) that this build does not write — so nothing can
-// produce it, and advertising a state no deployment will ever return is the
-// same dishonesty that got "verifying" renamed. It is added by the change
-// that makes it reachable, not before.
+// "failed" was absent until the warm-outcome records (§3e) made it
+// reachable, on the rule this list exists to enforce: a deployment
+// advertises only the states it can actually return, because a state nobody
+// will ever see is the same dishonesty that got "verifying" renamed. It is
+// listed now because the issuer writes those records and domainState reads
+// them.
 var domainStates = []string{
-	StateChecking, StatePendingDNS, StateMisdirected, StateIssuingCert, StateLive, StateUnknown,
+	StateChecking, StatePendingDNS, StateMisdirected, StateIssuingCert, StateFailed, StateLive, StateUnknown,
 }
+
+// domainFailedAttempts is how many consecutive failed warm attempts it takes
+// before a hostname is called "failed" rather than "issuing-cert".
+//
+// Three, because the warm retries hourly: three is about three hours of
+// trying, which is long past any transient the member could have caused and
+// long past a CA blip. One would be wrong in the other direction — a single
+// failed order is ordinary, and telling somebody their domain has failed
+// because the first attempt lost a race would make the word useless the
+// first week it shipped.
+const domainFailedAttempts = 3
 
 // domainState derives one hostname's state, a stable machine reason, and a
 // human sentence.
@@ -70,7 +94,10 @@ var domainStates = []string{
 // distinction between "no box mentioned it" and "a box says there is no DNS
 // record" is the difference between our problem and the customer's, so it is
 // never collapsed.
-func domainState(reading status.AliasReading, seen bool, now time.Time) (state, reason, detail string) {
+// warm is this hostname's durable warm-outcome record, or nil when there is
+// none — and nil is the ordinary case, because a record exists only while a
+// host is failing.
+func domainState(reading status.AliasReading, seen bool, warm *certwarm.Record, now time.Time) (state, reason, detail string) {
 	if !seen {
 		return StateChecking, "no-reading",
 			"No edge has reported on this hostname yet. Checks run every few minutes, so this should settle shortly after attaching."
@@ -90,6 +117,25 @@ func domainState(reading status.AliasReading, seen bool, now time.Time) (state, 
 		if reading.CertExpiresAt > now.Unix() {
 			return StateLive, "serving",
 				"This hostname points here and is served over HTTPS with a current certificate."
+		}
+		// DNS is right and there is no usable certificate. Ordinarily that
+		// is the platform working; the warm record is the only thing that
+		// can distinguish it from the platform failing, and only while it is
+		// FRESH — a frozen record from a wedged issuer must not be read as
+		// "still trying" OR as "gave up".
+		if warm != nil && warm.Fresh(now) {
+			switch {
+			case warm.Class == certwarm.ClassRateLimited:
+				// Reported on the first occurrence, not at the threshold.
+				// The retry is twelve hours away, and a member watching a
+				// "usually a minute or two" message for half a day is worse
+				// served than one told plainly what is happening.
+				return StateFailed, "cert-rate-limited",
+					"Our certificate authority is rate-limiting this deployment, so the certificate for this hostname is waiting. It retries automatically — there is nothing to change on your side."
+			case warm.Attempts >= domainFailedAttempts:
+				return StateFailed, "cert-failed",
+					"DNS is correct, but we have not been able to obtain a certificate for this hostname after several attempts. We keep retrying, and we are looking at it — you do not need to change anything."
+			}
 		}
 		return StateIssuingCert, "awaiting-certificate",
 			"DNS is correct. A certificate is being obtained for this hostname — usually a minute or two, and no action is needed."
