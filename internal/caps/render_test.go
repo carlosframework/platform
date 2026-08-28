@@ -171,7 +171,7 @@ func TestUngrantedCapabilitiesMaterializeNothing(t *testing.T) {
 			t.Errorf("service body missing self-service line %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"DynamicUser", "RestrictSUIDSGID", "User=", "Group="} {
+	for _, unwanted := range []string{"DynamicUser", "RestrictSUIDSGID", "User=", "Group=", "IPAddressAllow"} {
 		if bytes.Contains(got, []byte(unwanted)) {
 			t.Errorf("service body has ungranted host_role directive %q:\n%s", unwanted, got)
 		}
@@ -202,7 +202,7 @@ func TestHostRoleGrantLingersButManifestNoLongerDeclaresFallsBackToDynamicUser(t
 			t.Errorf("service body missing %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"DynamicUser", "RestrictSUIDSGID", "User=", "Group="} {
+	for _, unwanted := range []string{"DynamicUser", "RestrictSUIDSGID", "User=", "Group=", "IPAddressAllow"} {
 		if bytes.Contains(got, []byte(unwanted)) {
 			t.Errorf("service body has host_role directive %q though the manifest no longer declares host_role:\n%s", unwanted, got)
 		}

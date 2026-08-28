@@ -374,7 +374,7 @@ func TestGrantRevokedRewritesTheDropIn(t *testing.T) {
 	svcPath, sockPath := DropInPaths(o.EtcDir, p.Host)
 	mustNotExist(t, sockPath)
 	svc := string(readFile(t, svcPath))
-	for _, gone := range []string{"DynamicUser=no", "User=carlos-keymail", "Group=carlos-keymail"} {
+	for _, gone := range []string{"DynamicUser=no", "User=carlos-keymail", "Group=carlos-keymail", "IPAddressAllow"} {
 		if strings.Contains(svc, gone) {
 			t.Fatalf("service drop-in still holds %q after the revoke:\n%s", gone, svc)
 		}
