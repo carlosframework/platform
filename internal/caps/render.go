@@ -106,6 +106,14 @@ func RenderService(app string, s *Set, g Grants) ([]byte, error) {
 			"RestrictSUIDSGID=yes",
 			"User="+user,
 			"Group="+user,
+			// The template denies IMDS unit-wide (issue #351); a matching
+			// IPAddressAllow re-opens it for exactly the tenant that holds
+			// the grant — in systemd's BPF firewall an allow-list match
+			// wins over the deny list. The nftables skuid gate stays the
+			// operator-owned authority on which uids reach the role
+			// (spec §4b); this only lifts the unit-level fence the
+			// template put in everyone's way.
+			"IPAddressAllow=169.254.169.254/32 fd00:ec2::254/128",
 		)
 	}
 

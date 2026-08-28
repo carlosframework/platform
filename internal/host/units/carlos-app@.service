@@ -6,8 +6,13 @@
 # share no identity with each other or the platform, and nobody manages
 # user accounts. State lives in /var/lib/carlos-app/<host> (chowned to
 # the fresh uid each start); the app finds it via $STATE_DIRECTORY.
-# The IMDS firewall gate (harden-host) blocks dynamic uids by
-# construction — only root and carlos may mint host credentials.
+# IMDS is fenced twice: IPAddressDeny below blocks the metadata address
+# for every tenant at the unit level (a box with no nftables gate — tito,
+# issue #351 — is otherwise wide open), and on hardened boxes the
+# harden-host skuid gate blocks dynamic uids by construction — only
+# allowlisted uids may mint host credentials. A host_role tenant's
+# drop-in re-opens the unit-level fence with IPAddressAllow (allow wins
+# over deny); the skuid gate still has the last word.
 #
 # Caveat: DynamicUser is per-unit, so an app whose processes must share
 # files across units (a router + instance family like titogo's) needs a
@@ -55,6 +60,7 @@ RestrictRealtime=yes
 RestrictNamespaces=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
 MemoryDenyWriteExecute=yes
 MemoryMax=512M
 TasksMax=256

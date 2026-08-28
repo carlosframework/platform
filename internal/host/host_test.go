@@ -1356,6 +1356,24 @@ func shipVersion(t *testing.T, s release.Store, acct, app, version string) {
 //
 // This is a one-line property that would regress silently (the drill still
 // passes, right up until a tenant grows), so it is pinned here.
+// The tenant template must deny IMDS at the unit level (issue #351): the
+// nftables skuid gate is operator territory and a box can simply not have
+// one (tito didn't), at which point any app process could read the box
+// instance-role credentials off 169.254.169.254. Apps get per-app scoped
+// IAM keys via env; the one legitimate IMDS consumer under this template
+// is a host_role tenant, whose drop-in re-opens it with IPAddressAllow
+// (allow beats deny in systemd's BPF firewall) — see caps.RenderService.
+// One-line property, silent regression, so it is pinned here.
+func TestAppTemplateDeniesIMDS(t *testing.T) {
+	body, err := unitsFS.ReadFile("units/carlos-app@.service")
+	if err != nil {
+		t.Fatalf("carlos-app@.service: %v", err)
+	}
+	if !strings.Contains(string(body), "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128") {
+		t.Errorf("carlos-app@.service does not deny IMDS — app code on an ungated box can take the instance role's credentials (issue #351)")
+	}
+}
+
 func TestVerifyDrillsRestoreToDiskNotTmpfs(t *testing.T) {
 	for _, unit := range []string{"carlos-restore-verify.service", "carlos-hibernate-verify.service"} {
 		body, err := unitsFS.ReadFile("units/" + unit)
