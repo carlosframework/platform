@@ -41,6 +41,16 @@ func captureStdout(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// captureStderr is captureStdout's sibling for the stderr seam (cli.go).
+func captureStderr(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := stderr
+	stderr = &buf
+	t.Cleanup(func() { stderr = orig })
+	return &buf
+}
+
 // clearDeploymentEnv ensures none of the three env vars resolveMode/pick
 // read leak in from the process running the test binary — resolveMode must
 // see a clean slate to make its own env check meaningful, and CARLOS_CONSOLE
@@ -109,6 +119,94 @@ func TestResolveModeAPI(t *testing.T) {
 	}
 	if sess.c == nil {
 		t.Fatal("session has no console client")
+	}
+}
+
+// TestResolveModeAPIWarnsOnInertReleaseKey pins the follow-up fix (issue #26,
+// item 1): a CARLOS_RELEASE_KEY left set in the env is inert in API mode —
+// every write goes through the console, signed with whatever key the console
+// holds — but silent-and-inert is exactly how an operator ends up believing a
+// scoped key gated something it never touched. resolveMode must warn once, to
+// stderr, the moment the session is adopted.
+func TestResolveModeAPIWarnsOnInertReleaseKey(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	seed, _, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARLOS_RELEASE_KEY", seed)
+
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	errBuf := captureStderr(t)
+	sess, err := resolveMode("")
+	if err != nil {
+		t.Fatalf("resolveMode: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("resolveMode with one credential = nil session, want one")
+	}
+	want := "ignoring CARLOS_RELEASE_KEY — API mode promotes with your console membership"
+	if got := errBuf.String(); strings.Count(got, want) != 1 {
+		t.Fatalf("stderr = %q, want exactly one occurrence of %q", got, want)
+	}
+}
+
+// TestResolveModeAPINoWarningWithoutReleaseKey is the warning's other half:
+// with CARLOS_RELEASE_KEY unset, API mode must stay exactly as quiet as it was
+// before this fix — nothing to warn about.
+func TestResolveModeAPINoWarningWithoutReleaseKey(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	t.Setenv("CARLOS_RELEASE_KEY", "")
+
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	errBuf := captureStderr(t)
+	sess, err := resolveMode("")
+	if err != nil {
+		t.Fatalf("resolveMode: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("resolveMode with one credential = nil session, want one")
+	}
+	if got := errBuf.String(); got != "" {
+		t.Fatalf("stderr = %q, want empty with no CARLOS_RELEASE_KEY set", got)
+	}
+}
+
+// TestResolveModeDirectModeNoWarningEvenWithReleaseKey: direct mode uses
+// CARLOS_RELEASE_KEY for real (it is the deployment's own signing key there),
+// so the API-mode-only warning must never fire on that path — even though a
+// live, usable console credential also happens to be on file.
+func TestResolveModeDirectModeNoWarningEvenWithReleaseKey(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
+
+	seed, _, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARLOS_RELEASE_KEY", seed)
+
+	errBuf := captureStderr(t)
+	sess, err := resolveMode("")
+	if err != nil || sess != nil {
+		t.Fatalf("resolveMode with CARLOS_DEPLOYMENT_DIR set = (%+v, %v), want (nil, nil)", sess, err)
+	}
+	if got := errBuf.String(); got != "" {
+		t.Fatalf("stderr = %q, want empty in direct mode", got)
 	}
 }
 

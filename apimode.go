@@ -130,6 +130,18 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 			return nil, err
 		}
 	}
+	// A CARLOS_RELEASE_KEY left set on a box or laptop that is ALSO logged in
+	// (or logs in) to a console is inert here, not dangerous: API mode never
+	// reads it — every write goes through the console, signed with whatever
+	// key the CONSOLE holds, on the caller's own console membership as the
+	// authorization. But inert and silent is exactly how an operator ends up
+	// believing a scoped key gated something it never touched, so this is
+	// printed once per verb, right where the session is adopted — every
+	// API-mode call site reaches this same return, so there is exactly one
+	// place to say it rather than one per verb.
+	if os.Getenv("CARLOS_RELEASE_KEY") != "" {
+		fmt.Fprintln(stderr, "ignoring CARLOS_RELEASE_KEY — API mode promotes with your console membership")
+	}
 	return &apiSession{
 		c:       newConsoleClient(cred.Console, cred.Token),
 		console: cred.Console,

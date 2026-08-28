@@ -578,7 +578,18 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
 		cp, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, name)
 		if err != nil {
-			out = append(out, map[string]any{"channel": name, "error": err.Error()})
+			// verifyPointer's own text is never handed back here: on a
+			// grant-bearing pointer it names the grant's label and its
+			// minted/expires timestamps (internal/release/grant.go) — detail
+			// meant for an operator reading a refusal, not a structured
+			// per-row API field. (The app page's own ladder view renders the
+			// same verifyPointer text today, to any member who can open it —
+			// this fix narrows the CLI API surface specifically, and is not
+			// a claim that the browser door is closed too.) Logged in full
+			// server-side; the row gets the one generic sentence every
+			// failure reason maps to.
+			log.Printf("console: api channels %s/%s channel %s: %v", acct.Sqid, app, name, err)
+			out = append(out, map[string]any{"channel": name, "error": "pointer failed verification"})
 			continue
 		}
 		// rung is always present, "" when the channel name isn't one of the
@@ -835,8 +846,20 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		release.PromoteOptions{Actor: addr, Hotfix: hotfix})
 	if err != nil {
 		log.Printf("console: api promote %s %s -> %s: %v", app, version, channel, err)
-		// The ladder's own refusal text names the rungs — as useful over the
-		// API as it is on the app page.
+		// Signer.Promote's own re-verification of the channel's EXISTING
+		// pointer (internal/release/release.go, "existing pointer at ...")
+		// wraps a verifyPointer failure verbatim — on a grant-bearing
+		// pointer that inner text names the grant's label and its
+		// minted/expires timestamps (grant.go's Grant.allows), the exact
+		// detail handleAPIChannels' per-row errors were fixed not to leak
+		// (issue #26 item 4); this door reaches the same text through a
+		// different call path and gets the same generic treatment. The
+		// ladder's OWN refusal text (from PromotionAllowed, below) names
+		// only rungs — no grant material — and is deliberately left as-is.
+		if strings.Contains(err.Error(), "existing pointer at") {
+			jsonError(w, http.StatusConflict, "could not verify the channel's existing pointer")
+			return
+		}
 		jsonError(w, http.StatusConflict, err.Error())
 		return
 	}
