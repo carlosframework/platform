@@ -287,6 +287,7 @@ func TestStartWritesMemoryLimit(t *testing.T) {
 		"memory.max":       "1073741824",
 		"memory.high":      "966367638", // max/10*9, integer arithmetic
 		"memory.oom.group": "1",
+		"memory.swap.max":  "1073741824", // = max: the cap is total, not RAM-only
 	} {
 		got, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
