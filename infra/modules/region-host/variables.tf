@@ -108,3 +108,9 @@ variable "enable_cost_explorer" {
   type        = bool
   default     = false
 }
+
+variable "alerts_topic_arn" {
+  description = "SNS topic that receives this host's memory alarm (memory-pressure spec §2.4). Empty: no alarm is created; the PutMetricData grant is unconditional so the agent's memwatch duty can publish either way."
+  type        = string
+  default     = ""
+}

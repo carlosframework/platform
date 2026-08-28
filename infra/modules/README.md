@@ -70,6 +70,7 @@ bucket, so a wrong-region wake fails loudly at the IAM layer.
 | `steering_record_names` | Name bound on that grant, e.g. `["*.oncarlos.com"]`. Empty (default) grants A-record UPSERT/DELETE on the WHOLE zone, apex included — set it. |
 | `ami_name_pattern` | AMI name filter (default `debian-13-arm64-*`). |
 | `ami_owner` | AMI owner account (default `136693071363`, Debian). |
+| `alerts_topic_arn` | SNS topic for the host's `MemAvailablePercent < 15% for 3 min` alarm (memory-pressure spec §2.4). Empty (default): no alarm. The `cloudwatch:PutMetricData` grant on namespace `Carlos/Host` is unconditional, so the agent's memwatch duty publishes either way. |
 | `enable_auto_recovery` | Arm the EC2 auto-recovery alarm (HA ladder rung 0) — a system-status-check failure recovers the instance onto healthy hardware, same instance id, EIP and volumes. Default `true`; set `false` only where an external supervisor owns recovery. |
 
 Outputs: `eip_public_ip` (point your DNS here), `instance_id`,
