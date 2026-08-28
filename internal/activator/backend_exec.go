@@ -311,7 +311,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	// cost is that instance's work. No CleanupHost here — the instance spawn
 	// reuses the dir moments later, and its exit path (or the next agent
 	// start's sweep) removes it.
-	cmd, err := b.Cgroups.Start(host, func() *exec.Cmd {
+	cmd, err := b.Cgroups.Start(host, cgroup.Limit{}, func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
 		// The control-channel vars are agent-owned in BOTH directions here too
 		// (Start's discipline, see withoutVars), and here they are always
@@ -619,7 +619,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
-	cmd, err := b.Cgroups.Start(host, func() *exec.Cmd {
+	cmd, err := b.Cgroups.Start(host, cgroup.Limit{}, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
@@ -822,7 +822,7 @@ func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, 
 	// Same host cgroup as the instance: a sidecar's load is that instance's
 	// work, and attributing it elsewhere would be a lie in the other
 	// direction.
-	cmd, err := b.Cgroups.Start(rt.Host, func() *exec.Cmd {
+	cmd, err := b.Cgroups.Start(rt.Host, cgroup.Limit{}, func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams

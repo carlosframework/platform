@@ -21,7 +21,7 @@ func TestStartUsesCgroupFDFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
-	if _, err := m.Start("h.example.com", buildTrue); err != nil {
+	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 1 {
@@ -56,7 +56,7 @@ func TestStartFallsBackAndLatches(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := m.Start("h.example.com", buildTrue); err != nil {
+	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 2 {
@@ -70,7 +70,7 @@ func TestStartFallsBackAndLatches(t *testing.T) {
 		t.Fatal("refusal did not latch the fallback")
 	}
 
-	if _, err := m.Start("h2.example.com", buildTrue); err != nil {
+	if _, err := m.Start("h2.example.com", Limit{}, buildTrue); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 3 {
@@ -97,7 +97,7 @@ func TestStartMergesIntoBuilderSysProcAttr(t *testing.T) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd
 	}
-	if _, err := m.Start("h.example.com", build); err != nil {
+	if _, err := m.Start("h.example.com", Limit{}, build); err != nil {
 		t.Fatal(err)
 	}
 	attr := (*calls)[0].SysProcAttr
@@ -126,7 +126,7 @@ func TestStartTransientClone3FailureDoesNotLatch(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := m.Start("h.example.com", buildTrue); err != nil {
+	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 2 {
@@ -136,7 +136,7 @@ func TestStartTransientClone3FailureDoesNotLatch(t *testing.T) {
 		t.Fatal("a transient clone3 failure latched the fallback")
 	}
 
-	if _, err := m.Start("h2.example.com", buildTrue); err != nil {
+	if _, err := m.Start("h2.example.com", Limit{}, buildTrue); err != nil {
 		t.Fatal(err)
 	}
 	// The fake keeps refusing clone3 with ENODEV for h2 too, so the second
@@ -172,7 +172,7 @@ func TestStartJoinsBothErrorsOnTotalFailure(t *testing.T) {
 		}
 		return errRetry
 	})
-	_, err = m.Start("h.example.com", buildTrue)
+	_, err = m.Start("h.example.com", Limit{}, buildTrue)
 	if err == nil {
 		t.Fatal("Start with two failing spawns succeeded, want error")
 	}
