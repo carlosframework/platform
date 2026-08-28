@@ -693,6 +693,12 @@ type Server struct {
 	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
 	// and full chain verification. Zero value is ready to use.
 	snsCerts snsCertCache
+	// refusedTopics bounds the SES ingest door's refusal log (sesevents.go's
+	// logRefusedTopic): the door is unauthenticated and internet-reachable,
+	// so the diagnostic has to be rate-limited rather than omitted. Zero
+	// value is ready to use.
+	refusedTopicsMu sync.Mutex
+	refusedTopics   map[string]time.Time
 	// edgeFold caches the deployment's folded live edge addresses — every
 	// box's control/edges/<box>.json joined against its status snapshot —
 	// so the guidance strings can name every armed edge rather than only

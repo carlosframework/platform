@@ -224,6 +224,7 @@ type apiEmailCounts struct {
 	Bounces    int `json:"bounces"`
 	Complaints int `json:"complaints"`
 	Rejects    int `json:"rejects"`
+	Deliveries int `json:"deliveries"`
 }
 
 // apiEmailReply is the shape every declare/status/enable/rotate/pause door
@@ -877,8 +878,8 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 			// honest thing to print is the evidence a member CAN see
 			// (today's counts against the cap), not a diagnosis this
 			// reply cannot actually back up.
-			mutedf(w, "    today: %d sends, %d bounces, %d complaints, %d rejects against a cap of %d",
-				res.Counts.Sends, res.Counts.Bounces, res.Counts.Complaints, res.Counts.Rejects, res.DailyCap)
+			mutedf(w, "    today: %d sends, %d delivered, %d bounces, %d complaints, %d rejects against a cap of %d",
+				res.Counts.Sends, res.Counts.Deliveries, res.Counts.Bounces, res.Counts.Complaints, res.Counts.Rejects, res.DailyCap)
 			// I3 (review follow-up): `carlos email resume` is OPERATOR-only
 			// and 404s for an ordinary member — pointing every paused
 			// member at it, regardless of why, was actively wrong advice.
@@ -908,8 +909,8 @@ func printEmailStatus(w io.Writer, res apiEmailReply) {
 		mutedf(w, "  not enabled yet — carlos email enable --app %s", res.App)
 	}
 
-	fmt.Fprintf(w, "  today: %d/%d sends, %d bounces, %d complaints, %d rejects\n",
-		res.Counts.Sends, res.DailyCap, res.Counts.Bounces, res.Counts.Complaints, res.Counts.Rejects)
+	fmt.Fprintf(w, "  today: %d/%d sends, %d delivered, %d bounces, %d complaints, %d rejects\n",
+		res.Counts.Sends, res.DailyCap, res.Counts.Deliveries, res.Counts.Bounces, res.Counts.Complaints, res.Counts.Rejects)
 
 	if len(res.MissingVars) > 0 {
 		warnf(w, "  drift: %s not yet delivered to this app's config", strings.Join(res.MissingVars, ", "))

@@ -328,6 +328,7 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 	// accepts nothing, rather than accepting whatever a caller who also
 	// sends "" happens to send.
 	if s.cfg.MailDeployment.SNSTopicARN == "" || env.TopicArn != s.cfg.MailDeployment.SNSTopicARN {
+		s.logRefusedTopic(env.TopicArn)
 		jsonError(w, http.StatusForbidden, "unrecognised SNS topic")
 		return
 	}
@@ -691,4 +692,75 @@ func verifySNSSignatureBytes(pub *rsa.PublicKey, canon []byte, sigVersion, sigB6
 		return fmt.Errorf("sns: unsupported SignatureVersion %q", sigVersion)
 	}
 	return nil
+}
+
+// refusedTopicWindow is how long one distinct refused ARN stays quiet after
+// being logged, and refusedTopicMax how many distinct ARNs are remembered.
+const (
+	refusedTopicWindow = time.Hour
+	refusedTopicMax    = 8
+)
+
+// logRefusedTopic names a rejected TopicArn in the log, at most once per
+// hour per distinct ARN.
+//
+// WHY LOG AT ALL. The TopicArn allowlist is this door's first real gate, and
+// a stale or mistyped CARLOS_MAIL_SNS_TOPIC_ARN is the single most likely
+// misconfiguration in the whole event path. Before this it left NO trace:
+// 403s at a door nobody watches, and counts that never move. "Events stopped
+// arriving and nothing said so" is precisely the silence this is for. The
+// ARN is not a secret — it is published in terraform and read off the box —
+// so naming it costs nothing.
+//
+// WHY BOUNDED. This door is UNAUTHENTICATED and internet-reachable by
+// design (SNS has no credential to present), so an unbounded log line here
+// is a stranger's write access to the disk. Bounding answers that without
+// giving up the diagnostic: the misconfiguration this exists to catch
+// produces exactly ONE distinct ARN, so one line an hour says everything,
+// while a flood of fabricated ARNs costs at most refusedTopicMax lines an
+// hour and a map of the same size.
+//
+// The 403 body is deliberately unchanged. The external answer stays
+// constant and uninformative; the operator's answer goes to the log. They
+// are different readers and only one of them is trusted.
+func (s *Server) logRefusedTopic(got string) {
+	// %q escapes control bytes, so a caller cannot forge log lines; the
+	// truncation bounds the damage a very long value can do to the line. A
+	// real ARN is about 100 bytes.
+	if len(got) > 256 {
+		got = got[:256]
+	}
+	want := s.cfg.MailDeployment.SNSTopicARN
+	wantStr := fmt.Sprintf("%q", want)
+	if want == "" {
+		// Its own misconfiguration signal, and a different one: the
+		// deployment believes email events are off while SNS is actively
+		// delivering to it.
+		wantStr = "(none configured)"
+	}
+
+	s.refusedTopicsMu.Lock()
+	now := time.Now()
+	if s.refusedTopics == nil {
+		s.refusedTopics = map[string]time.Time{}
+	}
+	if last, seen := s.refusedTopics[got]; seen && now.Sub(last) < refusedTopicWindow {
+		s.refusedTopicsMu.Unlock()
+		return
+	}
+	if _, seen := s.refusedTopics[got]; !seen && len(s.refusedTopics) >= refusedTopicMax {
+		// Evict the oldest rather than refusing to record: a genuine new
+		// misconfiguration arriving after a flood must still be logged.
+		oldestK, oldestT := "", now
+		for k, t := range s.refusedTopics {
+			if t.Before(oldestT) || oldestK == "" {
+				oldestK, oldestT = k, t
+			}
+		}
+		delete(s.refusedTopics, oldestK)
+	}
+	s.refusedTopics[got] = now
+	s.refusedTopicsMu.Unlock()
+
+	log.Printf("console: ses events: refused topic %q — this deployment expects %s", got, wantStr)
 }
