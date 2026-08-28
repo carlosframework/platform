@@ -65,9 +65,14 @@ const (
 	// cost of keeping a dead certificate is bytes, and the cost of removing
 	// a live one is an outage.
 	certSweepGrace = 30 * 24 * time.Hour
-	// certSweepInterval is how often the expiry half runs. The token half
-	// runs every pass, because it needs no reads at all.
+	// certSweepInterval is how often the expiry half runs — the half that
+	// costs reads. A certificate dead for a month can wait a day.
 	certSweepInterval = 24 * time.Hour
+	// certSweepMinInterval is the floor for the whole sweep, token half
+	// included. It matches the warm's own quiet-path cadence, so an ordinary
+	// pass sweeps and a capped-drain pass (which comes back every minute
+	// until a backlog clears) does not.
+	certSweepMinInterval = warmInterval
 	// certSweepDeletesPerPass bounds the damage any single pass can do, in
 	// either direction: a bug here deletes at most this many objects before
 	// somebody sees the log, and a genuine backlog drains over days rather
@@ -85,6 +90,14 @@ func (c *certWarm) sweep(ctx context.Context, now time.Time) {
 	if c.store == nil {
 		return
 	}
+	// Not on a capped-drain pass. When a first-time backlog trips
+	// warmOrdersPerPass, pass() comes back every minute until it clears, and
+	// housekeeping does not need doing sixty times an hour — the token TTL
+	// is an hour and the expiry half is daily. Without this the drain would
+	// spend a listing of the whole cert prefix per minute for nothing.
+	if !c.lastSweep.IsZero() && now.Sub(c.lastSweep) < certSweepMinInterval {
+		return
+	}
 	lister, ok := c.store.(release.ModLister)
 	if !ok {
 		// No stamps, no age, no sweep. Guessing at an object's age from its
@@ -98,6 +111,7 @@ func (c *certWarm) sweep(ctx context.Context, now time.Time) {
 		log.Printf("edge: cert sweep: could not list %s: %v", certPrefix, err)
 		return
 	}
+	c.lastSweep = now
 	expiryDue := now.Sub(c.lastExpirySweep) >= certSweepInterval
 	deletes := 0
 	for _, e := range entries {

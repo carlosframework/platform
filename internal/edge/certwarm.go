@@ -115,9 +115,12 @@ type certWarm struct {
 	warmed map[string]bool
 
 	lastStandDownLog time.Time
-	// lastExpirySweep is when the expiry half of the cert sweep last ran
-	// (certsweep.go). Guarded by mu like everything else here, though the
-	// sweep is only ever reached from pass().
+	// lastSweep and lastExpirySweep pace the cert sweep (certsweep.go).
+	// Deliberately NOT guarded by mu, unlike everything else on this struct:
+	// they are touched only from sweep(), which is only ever reached from
+	// pass(), which only ever runs on run()'s single goroutine. A mutex here
+	// would suggest a concurrency that does not exist.
+	lastSweep       time.Time
 	lastExpirySweep time.Time
 }
 

@@ -284,3 +284,38 @@ func TestSweepNeverRunsOnANonIssuer(t *testing.T) {
 		t.Error("a stood-down box deleted cert material")
 	}
 }
+
+// A first-time backlog trips warmOrdersPerPass and pass() comes back every
+// minute until it clears. Housekeeping must not ride along sixty times an
+// hour: the token TTL is an hour and the expiry half is daily, so a listing
+// of the whole cert prefix per minute would be spent on nothing.
+func TestSweepDoesNotRunOnEveryCappedDrainPass(t *testing.T) {
+	dir := t.TempDir()
+	s := &listCounter{Store: release.NewDirStore(dir)}
+	w := sweepWarm(t, s)
+	now := time.Now()
+
+	w.sweep(context.Background(), now)
+	if s.lists != 1 {
+		t.Fatalf("first sweep listed %d time(s), want 1", s.lists)
+	}
+	w.sweep(context.Background(), now.Add(time.Minute))
+	w.sweep(context.Background(), now.Add(2*time.Minute))
+	if s.lists != 1 {
+		t.Errorf("sweep listed %d times across three passes a minute apart, want 1", s.lists)
+	}
+	w.sweep(context.Background(), now.Add(certSweepMinInterval+time.Second))
+	if s.lists != 2 {
+		t.Errorf("sweep listed %d times, want 2 — an ordinary pass an hour later must sweep", s.lists)
+	}
+}
+
+type listCounter struct {
+	release.Store
+	lists int
+}
+
+func (l *listCounter) ListMod(ctx context.Context, prefix string) ([]release.KeyMod, error) {
+	l.lists++
+	return l.Store.(release.ModLister).ListMod(ctx, prefix)
+}
