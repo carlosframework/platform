@@ -186,7 +186,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if routes[i].App == "" {
 			continue // an app-less route (status page, bare proxy) has no account
 		}
-		acct := resolveRouteAccount(routes[i], owners[routes[i].App])
+		acct := resolveRouteAccount(routes[i], owners[routes[i].App], cfg.AppsDomain)
 		if acct == "" || routes[i].Account == acct {
 			continue
 		}
@@ -712,19 +712,32 @@ type appKey struct{ acct, app string }
 //   - several do, and the row names none of them: leave it alone. Picking one
 //     would re-home somebody's app onto another tenant's bytes, which is far
 //     worse than a row that reconciliation declines to touch.
-func resolveRouteAccount(rt registry.Route, owners []string) string {
+func resolveRouteAccount(rt registry.Route, owners []string, appsDomain string) string {
 	if len(owners) == 0 {
 		if rt.Account == "" {
 			return OpsSqid // nothing shipped yet: ops, like a console-less box
 		}
 		return "" // the row says something; the bucket says nothing. Believe the row.
 	}
-	if slices.Contains(owners, release.RouteAccount(rt)) {
-		return release.RouteAccount(rt)
+	// A row that names one of the owners is right; keep it.
+	if release.ValidAccount(rt.Account) && slices.Contains(owners, rt.Account) {
+		return rt.Account
+	}
+	// The row names nothing (or something the bucket doesn't hold). Before
+	// any fallback: a platform host literally names its owner in its own
+	// labels — <name>.<sqid>.<apps domain>. #344 was the ops fallback
+	// winning this tie (a stray pipeline.json under ops vs the tenant's
+	// whole app), and the config sync then deleting the tenant's delivered
+	// config for the mis-stamped account.
+	if sq := release.HostAccountLabel(rt.Host, appsDomain); sq != "" && slices.Contains(owners, sq) {
+		return sq
 	}
 	if len(owners) == 1 {
 		return owners[0]
 	}
+	// Several owners and nothing that decides between them. NOT ops-if-
+	// present: an unstamped row already reads as ops at runtime, so
+	// stamping buys nothing — and a wrong stamp is what #344 cost.
 	log.Printf("domains: %s (app %q) names account %q, but objects exist under %v — leaving it alone",
 		rt.Host, rt.App, rt.Account, owners)
 	return ""

@@ -652,7 +652,7 @@ var configSyncMu sync.Mutex
 func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc))
+	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"))
 }
 
 // reconcileMu serializes the two provisioning loops' Reconcile passes

@@ -360,8 +360,31 @@ func (m *Manager) biasOOM(host string, cmd *exec.Cmd) {
 		return
 	}
 	if err := os.WriteFile(oomScoreAdjPath(cmd.Process.Pid), []byte(ExecOOMScoreAdj), 0o644); err != nil {
+		// A child that crashed in its first milliseconds is a zombie by the
+		// time this write lands, and a zombie's oom_score_adj refuses the
+		// write (seen live: birthday-alarm's crash loop logged one of these
+		// per wake). A dead child needs no bias — say nothing.
+		if procGone(cmd.Process.Pid) {
+			return
+		}
 		m.logf("cgroup: %s: oom_score_adj for pid %d: %v — the agent and this child score alike at an edge-tree OOM", host, cmd.Process.Pid, err)
 	}
+}
+
+// procGone reports whether pid is dead — absent from /proc, or a zombie
+// (state Z in /proc/<pid>/stat, third field after the parenthesised comm).
+func procGone(pid int) bool {
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return true
+	}
+	// comm may contain spaces and parens; the state letter follows the LAST ')'.
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 >= len(s) {
+		return false
+	}
+	return s[i+2] == 'Z'
 }
 
 // CleanupHost removes host's per-host cgroup dir after its children exit.

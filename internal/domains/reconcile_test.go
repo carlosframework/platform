@@ -1386,3 +1386,51 @@ func TestStampHealthIsIdempotent(t *testing.T) {
 		t.Error("a pass with no AppsDomain wrote a stamp")
 	}
 }
+
+// The #344 shape, live on the flagship 2026-08-28: a route with an EMPTY
+// account column, for an app whose name holds objects under ops (a stray
+// pipeline.json from an abandoned attempt) AND under the tenant that
+// actually ships it. The ops fallback used to win the tie; the host's own
+// sqid label — birthday-alarm.<sqid>.oncarlos.com literally names its
+// owner — must win instead. The mis-stamp deleted the tenant's delivered
+// config (syncexec keyed apps/bab/...) and the app died on every wake.
+func TestReconcileStampsTheHostsOwnAccountNotOpsOnATie(t *testing.T) {
+	sqidNum := int64(793481920157)
+	s, reg := dirStore(t), regWith(t)
+	sqid := writeAccountManifest(t, s, sqidNum, "Paulca")
+	if err := reg.Upsert(registry.Route{Host: "birthday-alarm." + sqid + ".oncarlos.test",
+		Kind: "instance", App: "birthday-alarm", Status: "ready",
+		Socket: "/run/carlos/birthday-alarm.sock"}); err != nil {
+		t.Fatal(err)
+	}
+	putKey(t, s, "apps/bab/birthday-alarm/pipeline.json") // the stray
+	putKey(t, s, "apps/"+sqid+"/birthday-alarm/config.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt := mustGet(t, reg, "birthday-alarm."+sqid+".oncarlos.test"); rt.Account != sqid {
+		t.Errorf("account = %q, want %s — the ops fallback won a tie the host itself decides", rt.Account, sqid)
+	}
+}
+
+// The same tie on a host that names NO account (a custom domain): the pass
+// must leave the row alone rather than defaulting it onto ops — an
+// unstamped row already reads as ops at runtime, so stamping buys nothing
+// and a wrong stamp deletes config (#344).
+func TestReconcileLeavesAnAmbiguousCustomDomainUnstamped(t *testing.T) {
+	s, reg := dirStore(t), regWith(t)
+	sqid := writeAccountManifest(t, s, 793481920157, "Paulca")
+	if err := reg.Upsert(registry.Route{Host: "birthdays.example.com",
+		Kind: "instance", App: "birthday-alarm", Status: "ready",
+		Socket: "/run/carlos/birthdays.sock"}); err != nil {
+		t.Fatal(err)
+	}
+	putKey(t, s, "apps/bab/birthday-alarm/pipeline.json")
+	putKey(t, s, "apps/"+sqid+"/birthday-alarm/config.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt := mustGet(t, reg, "birthdays.example.com"); rt.Account != "" {
+		t.Errorf("account = %q, want unstamped — ambiguity is not ops's to win", rt.Account)
+	}
+}
