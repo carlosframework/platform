@@ -109,8 +109,8 @@ variable "enable_cost_explorer" {
   default     = false
 }
 
-variable "alerts_topic_arn" {
-  description = "SNS topic that receives this host's memory alarm (memory-pressure spec §2.4). Empty: no alarm is created; the PutMetricData grant is unconditional so the agent's memwatch duty can publish either way."
+variable "alerts_email" {
+  description = "Email that receives this host's memory alarm (memory-pressure spec §2.4). A CloudWatch alarm can only notify an SNS topic in its own region, so the module creates a regional topic + subscription per host rather than taking a topic ARN. Empty: no topic, no alarm; the PutMetricData grant is unconditional so the agent's memwatch duty can publish either way."
   type        = string
   default     = ""
 }

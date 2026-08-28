@@ -284,8 +284,9 @@ func TestStartWritesMemoryLimit(t *testing.T) {
 	}
 	dir := m.hostDir("h.example.com")
 	for file, want := range map[string]string{
-		"memory.max":  "1073741824",
-		"memory.high": "966367638", // max/10*9, integer arithmetic
+		"memory.max":       "1073741824",
+		"memory.high":      "966367638", // max/10*9, integer arithmetic
+		"memory.oom.group": "1",
 	} {
 		got, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
@@ -338,6 +339,41 @@ func TestStartLimitWriteFailureStillSpawns(t *testing.T) {
 	cmd, err := m.Start("h.example.com", TierDefault, buildTrue)
 	if err != nil || cmd == nil {
 		t.Fatalf("Start = (%v, %v), want a started cmd despite the limit failure", cmd, err)
+	}
+	// max failed, so high must NOT have been written: a high with no max
+	// is a throttle with no wall, and the doc comment promises the short
+	// circuit.
+	if _, err := os.Stat(filepath.Join(dir, "memory.high")); !os.IsNotExist(err) {
+		t.Errorf("memory.high written after memory.max failed: %v", err)
+	}
+}
+
+// TestStartBiasesChildOOMScore: a started child gets ExecOOMScoreAdj
+// written to its oom_score_adj (redirected into a temp dir here), on both
+// spawn paths. Without it the agent — the largest process in the edge
+// tree — is the memcg OOM killer's first pick when the outer wall fires.
+func TestStartBiasesChildOOMScore(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adj := t.TempDir()
+	orig := oomScoreAdjPath
+	oomScoreAdjPath = func(pid int) string { return filepath.Join(adj, strconv.Itoa(pid)) }
+	t.Cleanup(func() { oomScoreAdjPath = orig })
+	// A real start: /bin/true gives the child a pid to write for.
+	cmd, err := m.startAndMove("h.example.com", buildTrue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	got, err := os.ReadFile(filepath.Join(adj, strconv.Itoa(cmd.Process.Pid)))
+	if err != nil {
+		t.Fatalf("oom_score_adj not written: %v", err)
+	}
+	if string(got) != ExecOOMScoreAdj {
+		t.Errorf("oom_score_adj = %q, want %q", got, ExecOOMScoreAdj)
 	}
 }
 

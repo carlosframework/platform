@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,5 +96,60 @@ func TestMemwatchTick(t *testing.T) {
 	w.tick(context.Background(), time.Unix(0, 0))
 	if len(f.calls) != 1 {
 		t.Errorf("a tick with unreadable meminfo must not put: %d calls", len(f.calls))
+	}
+}
+
+// TestMemwatchArmed: the gate's three answers. The unknown-value case is
+// the one that matters — an operator who typed CARLOS_HOST_METRICS=true
+// gets told what the only value is, in the journal, at arm time.
+func TestMemwatchArmed(t *testing.T) {
+	for v, want := range map[string]bool{"cloudwatch": true, " cloudwatch ": true, "": false, "true": false} {
+		armed, why := memwatchArmed(func(string) string { return v })
+		if armed != want {
+			t.Errorf("%q: armed=%v, want %v", v, armed, want)
+		}
+		if !armed && why == "" {
+			t.Errorf("%q: disabled with no reason", v)
+		}
+	}
+	if _, why := memwatchArmed(func(string) string { return "true" }); !strings.Contains(why, `"cloudwatch"`) {
+		t.Errorf("unknown value's reason %q does not name the only valid value", why)
+	}
+}
+
+type failPutter struct{ err error }
+
+func (f *failPutter) PutMetricData(context.Context, *cloudwatch.PutMetricDataInput, ...func(*cloudwatch.Options)) (*cloudwatch.PutMetricDataOutput, error) {
+	return nil, f.err
+}
+
+// TestMemwatchPutFailureLogsOnChange: the same failure minute after minute
+// is ONE line; a different failure is another; recovery is one more.
+func TestMemwatchPutFailureLogsOnChange(t *testing.T) {
+	var lines []string
+	fp := &failPutter{err: errors.New("AccessDenied")}
+	w := memwatch{
+		put:        fp,
+		instanceID: "i-0123",
+		mem:        func() (*int64, *int64) { tot, av := int64(4000), int64(1000); return &tot, &av },
+		pressure:   func() (string, error) { return "", errors.New("no psi") },
+		logf:       func(f string, a ...any) { lines = append(lines, f) },
+	}
+	for i := 0; i < 3; i++ {
+		w.tick(context.Background(), time.Unix(0, 0))
+	}
+	if len(lines) != 1 {
+		t.Fatalf("3 identical failures logged %d lines, want 1: %v", len(lines), lines)
+	}
+	fp.err = errors.New("Throttling")
+	w.tick(context.Background(), time.Unix(0, 0))
+	if len(lines) != 2 {
+		t.Fatalf("a changed failure did not log: %v", lines)
+	}
+	w.put = &fakePutter{}
+	w.tick(context.Background(), time.Unix(0, 0))
+	w.tick(context.Background(), time.Unix(0, 0))
+	if len(lines) != 3 || !strings.Contains(lines[2], "recovered") {
+		t.Fatalf("recovery logged wrong: %v", lines)
 	}
 }

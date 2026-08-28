@@ -65,6 +65,27 @@ var (
 // throttling start well before the kill.
 func highOf(max int64) int64 { return max / 10 * 9 }
 
+// ExecOOMScoreAdj is written to every exec child's /proc/<pid>/oom_score_adj
+// right after it starts. The kernel's OOM killer — the memcg one that fires
+// when carlos-edge.service's own MemoryMax is hit included — scores per
+// PROCESS by RSS, and the agent (~110 MB) outweighs any single tenant
+// process on the flagship today, so without this the outer wall's victim
+// would be the agent, and Restart=always would then cycle every awake
+// instance: precisely what OOMPolicy=continue exists to prevent. +500 adds
+// half the box's RAM to a child's score; the agent stays at 0 and is never
+// the first pick. Raising one's own-uid process's score needs no privilege
+// (lowering does), which is why this is done here rather than by a unit
+// directive. Grandchildren inherit the value at fork; a family that forks
+// in the microseconds between exec and this write keeps 0 for those early
+// forks — the safe direction is still "a tenant process before the agent"
+// for everything forked after.
+const ExecOOMScoreAdj = "500"
+
+// oomScoreAdjPath is a seam so a test can point the write at a temp dir.
+var oomScoreAdjPath = func(pid int) string {
+	return filepath.Join("/proc", strconv.Itoa(pid), "oom_score_adj")
+}
+
 // ParseSelfCgroup extracts the cgroup v2 path from /proc/self/cgroup
 // content — the "0::" unified-hierarchy line — relative (no leading slash),
 // ready to join under /sys/fs/cgroup. Not-ok when there is no v2 line (a
@@ -241,6 +262,7 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 		err = startCmd(cmd)
 		f.Close()
 		if err == nil {
+			m.biasOOM(host, cmd)
 			return cmd, nil
 		}
 		firstErr := err
@@ -267,6 +289,16 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 // control file that isn't ours) is one logged line and an uncapped child.
 // Written BEFORE the child is in the cgroup, so the cap holds from its
 // first page. memory.max first: if that one fails, high is pointless.
+//
+// The cap bounds the cgroup's TOTAL charge — anonymous memory plus the page
+// cache its reads pull in — not RSS. A tenant whose cache alone exceeds
+// memory.high lives under constant reclaim: slow, and nothing in the
+// journal says why. Hence the log line: the tier a host landed on is the
+// first thing to read when an app "got slow after the roll".
+//
+// memory.oom.group=1 makes an OOM kill inside this cgroup take the whole
+// family: a hub whose children outlive it would otherwise leave orphans
+// holding the socket while the activator respawns a fresh hub beside them.
 func (m *Manager) applyLimit(host, dir string, limit Limit) {
 	if limit.MemoryMax <= 0 {
 		return
@@ -278,6 +310,10 @@ func (m *Manager) applyLimit(host, dir string, limit Limit) {
 	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(strconv.FormatInt(highOf(limit.MemoryMax), 10)), 0o644); err != nil {
 		m.logf("cgroup: %s: memory.high: %v — child is capped but not throttled first", host, err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.oom.group"), []byte("1"), 0o644); err != nil {
+		m.logf("cgroup: %s: memory.oom.group: %v — an OOM kill here takes one process, not the family", host, err)
+	}
+	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, highOf(limit.MemoryMax)>>20)
 }
 
 // startAndMove is the fallback spawn: plain start, then write the child's
@@ -304,13 +340,29 @@ func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, 
 	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
 		m.logf("cgroup: %s: move pid %d: %v — child stays unaccounted", host, cmd.Process.Pid, err)
 	}
+	m.biasOOM(host, cmd)
 	return cmd, nil
+}
+
+// biasOOM writes ExecOOMScoreAdj for a just-started child. Best-effort: a
+// refused write is one line, and the child runs with the agent's score.
+func (m *Manager) biasOOM(host string, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := os.WriteFile(oomScoreAdjPath(cmd.Process.Pid), []byte(ExecOOMScoreAdj), 0o644); err != nil {
+		m.logf("cgroup: %s: oom_score_adj for pid %d: %v — the agent and this child score alike at an edge-tree OOM", host, cmd.Process.Pid, err)
+	}
 }
 
 // CleanupHost removes host's per-host cgroup dir after its children exit.
 // Nil-safe and rmdir-tolerant: while a sibling (instance vs sidecar) is
 // still alive the dir is non-empty and the remove fails — the LAST exiter's
 // call succeeds, and the next agent start's sweep catches anything missed.
+// (On real cgroupfs the control files applyLimit wrote don't count: rmdir
+// ignores interface files. In the temp-dir test fixture they are ordinary
+// files, so a test that caps a host and then expects CleanupHost to remove
+// the dir must delete them first — that failure has no production analogue.)
 func (m *Manager) CleanupHost(host string) {
 	if m == nil {
 		return
