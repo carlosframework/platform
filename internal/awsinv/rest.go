@@ -63,6 +63,31 @@ func s3Resources(ctx context.Context, api S3API) (out []infraview.Resource, part
 	return out, partial
 }
 
+// unescapeDNSName turns Route53's wire form of a record name into the one
+// an operator recognises. The API returns non-ASCII and special characters
+// octal-escaped, so the wildcard every CARLOS deployment leans on comes back
+// as `\052.woodstar.app` — which is what the architecture page displayed
+// until someone looked at it. Only the printable-ASCII escapes are decoded;
+// anything else is left exactly as the API sent it, since a half-decoded
+// name would be worse than an escaped one.
+func unescapeDNSName(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil && n >= 0x20 && n < 0x7f {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 func route53Resources(ctx context.Context, api Route53API) (out []infraview.Resource, partial []string) {
 	zones, err := api.ListHostedZones(ctx, &route53.ListHostedZonesInput{})
 	if err != nil {
@@ -81,7 +106,7 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 		// dedup, keyed on the literal Resource.ID, find this zone without
 		// a second, service-specific seeding rule.
 		id := strings.TrimPrefix(aws.ToString(z.Id), "/hostedzone/")
-		name := strings.TrimSuffix(aws.ToString(z.Name), ".")
+		name := unescapeDNSName(strings.TrimSuffix(aws.ToString(z.Name), "."))
 		zr := res(infraview.KindDNSZone, "route53:hosted-zone", id, name, "")
 		if z.Config != nil && z.Config.PrivateZone {
 			set(&zr, "private", "yes")
@@ -112,7 +137,7 @@ func route53Resources(ctx context.Context, api Route53API) (out []infraview.Reso
 				if !joinedRecordTypes[rtype] {
 					continue
 				}
-				rname := strings.TrimSuffix(aws.ToString(rec.Name), ".")
+				rname := unescapeDNSName(strings.TrimSuffix(aws.ToString(rec.Name), "."))
 				for _, v := range rec.ResourceRecords {
 					rr := res(infraview.KindDNSRecord, "route53:record", rname+"/"+rtype+"/"+aws.ToString(v.Value), rname, "")
 					set(&rr, "zone", name)

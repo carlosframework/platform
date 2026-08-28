@@ -2229,11 +2229,12 @@ func statusLoop(reg *registry.Registry) {
 
 		memTotal, memAvail := readMemBytes()
 		p := status.Probes{
-			MachineID: readMachineID(),
-			Region:    boxRegion,
-			MemFrac:   readMemFrac(),
-			DiskFrac:  readDiskFrac(),
-			Listening: wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
+			MachineID:  readMachineID(),
+			InstanceID: cachedInstanceID(),
+			Region:     boxRegion,
+			MemFrac:    readMemFrac(),
+			DiskFrac:   readDiskFrac(),
+			Listening:  wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
 			// One systemctl call per 5-minute tick, asking the only question
 			// that catches an enabled-but-never-armed adoption timer — the
 			// flagship's silent no-adopt state, which nothing on any page

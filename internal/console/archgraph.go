@@ -206,13 +206,37 @@ func pruneDanglingEdges(v *ArchView) {
 
 // ---- the joins ---------------------------------------------------------
 
-// machineFor matches a machine's Name tag against a box label, case-
-// insensitively and exactly — the Name tag is set to the host's name and the
-// box label IS the box's hostname, so this join needs no convention beyond
-// the one the module already follows. Returns nil when nothing matches,
-// which is the BYO-box case and not an error.
-func machineFor(inv *infraview.Inventory, label string) *infraview.Resource {
-	if inv == nil || label == "" {
+// machineFor finds the cloud machine a box runs on.
+//
+// The box's OWN report wins: status.BoxMetrics.InstanceID is the id it read
+// from the instance metadata service, and nothing else can be as sure. When
+// a box reports one, that id is the answer — a hit joins, and a MISS stays a
+// miss rather than falling through to a name match, because a box that has
+// told us which machine it is must not be quietly attached to a different
+// one. (A miss is real: an instance terminated between the box's last
+// snapshot and this inventory.)
+//
+// The Name-tag match is the fallback, and only for a box that reports no id
+// at all — an agent that predates the field, which during a roll is every
+// box until it restarts. It is a fallback rather than the rule because it
+// is a naming convention, and on the flagship that convention never held:
+// the instances are tagged carlos-flagship-ie while the boxes call
+// themselves annie-welding, so this function matched nothing at all and
+// every box on the page read as bring-your-own hardware.
+func machineFor(inv *infraview.Inventory, label string, reported string) *infraview.Resource {
+	if inv == nil {
+		return nil
+	}
+	if reported != "" {
+		for i := range inv.Resources {
+			r := &inv.Resources[i]
+			if r.Kind == infraview.KindMachine && r.ID == reported {
+				return r
+			}
+		}
+		return nil
+	}
+	if label == "" {
 		return nil
 	}
 	for i := range inv.Resources {
@@ -360,10 +384,17 @@ func buildBoxCards(in ArchInput) []BoxCard {
 		// Metrics is nil for a stale box by design (see HostRow) — an
 		// unreachable host's last happy numbers must never reach the page,
 		// and reading through the pointer is where that promise is kept.
+		// reportedID is the machine this box says it is. It comes from the
+		// same Metrics block as Release, so a STALE box reports neither —
+		// which is correct: a dark box's claim about which machine it was is
+		// exactly as old as its other readings, and the page falls back to
+		// the name match rather than trusting history.
+		var reportedID string
 		if host.Metrics != nil {
 			card.Release = host.Metrics.Release
+			reportedID = host.Metrics.InstanceID
 		}
-		if m := machineFor(in.Inv, label); m != nil {
+		if m := machineFor(in.Inv, label, reportedID); m != nil {
 			card.CloudID = m.ID
 			card.InstanceType = m.Attr("type")
 			card.State = m.Attr("state")
