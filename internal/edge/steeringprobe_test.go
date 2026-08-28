@@ -76,7 +76,7 @@ func TestSteeringProbeAnswersAheadOfTheFallback(t *testing.T) {
 
 	w := get("GET", "edge.example.com", "/")
 	if w.Code != http.StatusOK {
-		t.Fatalf("GET / on the steering host = %d, want 200 (a -fallback edge must not 302 the health check)", w.Code)
+		t.Fatalf("GET / on the steering host = %d, want 200 (a --fallback edge must not 302 the health check)", w.Code)
 	}
 	if w.Body.String() != steeringProbeBody {
 		t.Errorf("body = %q, want %q", w.Body.String(), steeringProbeBody)

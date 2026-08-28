@@ -43,11 +43,20 @@ func TestOneChannelAppHidesChannelVocabulary(t *testing.T) {
 		t.Errorf("one-channel app page does not show the live marker:\n%s", body)
 	}
 
-	// Ship a build and land it on the entry channel — still no vocabulary,
-	// now that there's actually something to promote.
+	// Ship TWO builds and land both on the entry channel — still no
+	// vocabulary. Two promotions, not one, deliberately: the second gives the
+	// pointer a history, which is the state in which the rollback control
+	// renders (PR #258 review, I2). Tested with one promotion, this assertion
+	// passed only because the page had no rollback form to put a channel name
+	// into, so it never exercised the page a real one-channel app shows.
 	shipVersion(t, fx, "solo", "v1")
+	shipVersion(t, fx, "solo", "v2")
 	seedChannel(t, fx, "solo", "edge", "v1")
+	seedChannel(t, fx, "solo", "edge", "v2")
 	_, _, body2 := get(t, c, fx.u("/apps/solo/releases"))
+	if !strings.Contains(body2, "Roll back") {
+		t.Fatalf("this app has a rollback control by now — without it the check below proves nothing:\n%s", body2)
+	}
 	assertNoChannelVocabulary(t, body2)
 }
 
@@ -57,15 +66,116 @@ func TestOneChannelAppHidesChannelVocabulary(t *testing.T) {
 // "top") names a `.ladder` CSS class and a code comment describing it, on
 // EVERY page regardless of this app's pipeline; that is chrome, not content,
 // and is not what spec §5's "hide the vocabulary entirely" is about.
+//
+// It checks the VISIBLE-TEXT projection, not the markup: spec §5 hides the
+// vocabulary from the READER, and a form field the browser never renders is
+// not something anybody is shown. The rollback control has to name the
+// channel it posts to somewhere — that is the door's parameter, not a word on
+// the page — and a raw-markup check would force the page to choose between
+// showing a rollback button and passing this test (PR #258 review, I2).
 func assertNoChannelVocabulary(t *testing.T, body string) {
 	t.Helper()
 	_, main, ok := strings.Cut(body, "<main>")
 	if !ok {
 		t.Fatalf("page has no <main> to scope the check to:\n%s", body)
 	}
+	text := visibleText(main)
 	for _, forbidden := range []string{"Promote", "edge", "ladder"} {
-		if strings.Contains(main, forbidden) {
-			t.Errorf("one-channel app page contains %q, want the vocabulary hidden entirely:\n%s", forbidden, main)
+		if strings.Contains(text, forbidden) {
+			t.Errorf("one-channel app page SHOWS %q, want the vocabulary hidden entirely.\nvisible text:\n%s", forbidden, text)
+		}
+	}
+}
+
+// visibleText is the crude tag stripper the assertion above needs: everything
+// outside <...> and nothing inside one, so attributes, hidden input values and
+// form actions drop out while every word a reader can actually see stays. Good
+// enough for a rendered console page (no CDATA, no raw "<" in text — the
+// templates escape it), and deliberately not a parser: a dependency-free
+// assertion helper that anybody can check by eye is worth more here than
+// fidelity to malformed markup.
+//
+// Known blind spot, named so it is a choice rather than an oversight: text
+// that reaches a reader THROUGH an attribute — aria-label, alt, title,
+// placeholder — is dropped with the rest of the tag, so vocabulary leaking
+// via one of those (most seriously to a screen reader, which is a reader) is
+// invisible to this check. If a one-channel surface ever grows such a label,
+// it wants asserting directly rather than trusting this projection.
+func visibleText(html string) string {
+	var b strings.Builder
+	inTag := false
+	for _, r := range html {
+		switch {
+		case r == '<':
+			inTag = true
+		case r == '>':
+			inTag = false
+		case !inTag:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// TestOneChannelAppKeepsCanariesAndRollback pins the other half of "hide the
+// vocabulary": what must NOT be hidden with it. The one-channel guard wrapped
+// the whole details block on the Releases tab, so opting into the default
+// one-channel pipeline also took away the canary table, the create-canary
+// form and the rollback control — none of which is channel vocabulary.
+// canary/* is "always allowed" and lives outside the pipeline entirely (spec
+// §2), and a rollback is a pointer write every app can need; a one-channel
+// app is precisely the app with no promote step to fall back on if a bad
+// build lands. The ladder, the promote form and the channel table stay gone.
+func TestOneChannelAppKeepsCanariesAndRollback(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-solo-canary")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "solocan"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	shipVersion(t, fx, "solocan", "v1")
+	shipVersion(t, fx, "solocan", "v2")
+	// Two promotions onto the one channel: the second gives the pointer a
+	// history, which is what a rollback needs to exist at all.
+	seedChannel(t, fx, "solocan", "edge", "v1")
+	seedChannel(t, fx, "solocan", "edge", "v2")
+	seedChannel(t, fx, "solocan", "canary/rc1", "v1")
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/solocan/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("app page = %d", status)
+	}
+	_, main, ok := strings.Cut(body, "<main>")
+	if !ok {
+		t.Fatalf("page has no <main> to scope the check to:\n%s", body)
+	}
+	// The canary table, with the app's live canary in it.
+	if !strings.Contains(main, "canary/rc1") {
+		t.Errorf("one-channel app page hides its canary table:\n%s", main)
+	}
+	if !strings.Contains(main, `/apps/solocan/canary/retire"`) {
+		t.Errorf("one-channel app page hides the canary retire control:\n%s", main)
+	}
+	if !strings.Contains(main, `/apps/solocan/canary"`) {
+		t.Errorf("one-channel app page hides the create-canary form:\n%s", main)
+	}
+	// The rollback control.
+	if !strings.Contains(main, `/apps/solocan/rollback"`) {
+		t.Errorf("one-channel app page hides the rollback control:\n%s", main)
+	}
+	if !strings.Contains(main, "Roll back") {
+		t.Errorf("one-channel app page has no rollback button:\n%s", main)
+	}
+	// And still none of the vocabulary the one-channel rule hides: no ladder
+	// rungs, no promote form, no channel column. Checked on what the page
+	// SHOWS (visibleText), the same projection assertNoChannelVocabulary
+	// uses — the rollback form's hidden channel field is the door's
+	// parameter, not a word on the page.
+	text := visibleText(main)
+	for _, forbidden := range []string{"beta", "stable", "Promoting", "Promote", "ladder"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("one-channel app page SHOWS %q, want the vocabulary still hidden.\nvisible text:\n%s", forbidden, text)
 		}
 	}
 }

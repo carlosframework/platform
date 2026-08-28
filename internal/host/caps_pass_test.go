@@ -426,7 +426,7 @@ func TestBuildPlansAdvisesUngrantedDeclaredCapabilities(t *testing.T) {
 		{
 			name: "ungranted port names the exact grant command",
 			set:  &caps.Set{V: 1, Ports: []caps.Port{{Port: 25, Name: "smtp"}}},
-			want: []string{"declares capability port:25", "nothing is bound on :25", "carlos route -host keymail.dev -grant port:25"},
+			want: []string{"declares capability port:25", "nothing is bound on :25", "carlos route --host keymail.dev --grant port:25"},
 		},
 		{
 			name:   "granted port says nothing",
@@ -437,13 +437,13 @@ func TestBuildPlansAdvisesUngrantedDeclaredCapabilities(t *testing.T) {
 		{
 			name: "ungranted host_role names the transfer of authority",
 			set:  &caps.Set{V: 1, HostRole: true},
-			want: []string{"declares capability host-role", "carlos route -host keymail.dev -grant host-role"},
+			want: []string{"declares capability host-role", "carlos route --host keymail.dev --grant host-role"},
 		},
 		{
 			name:   "one line per capability, in port order",
 			set:    &caps.Set{V: 1, HostRole: true, Ports: []caps.Port{{Port: 465}, {Port: 25}}},
 			grants: "",
-			want:   []string{"-grant port:25", "-grant port:465", "-grant host-role"},
+			want:   []string{"--grant port:25", "--grant port:465", "--grant host-role"},
 		},
 		{
 			name:    "self-service capabilities are never advised",
@@ -493,14 +493,14 @@ func TestBuildPlansAdvisesGrantedButUndeclaredCapabilities(t *testing.T) {
 			set:    &caps.Set{V: 1, Daemon: true},
 			grants: "port:25",
 			want: []string{"is granted port:25", "the live release does not declare it",
-				"carlos route -host keymail.dev -revoke port:25", "ship a release that declares it"},
+				"carlos route --host keymail.dev --revoke port:25", "ship a release that declares it"},
 		},
 		{
 			name:   "granted host-role the live release never declares",
 			set:    &caps.Set{V: 1, Daemon: true},
 			grants: "host-role",
 			want: []string{"is granted host-role", "keeps DynamicUser",
-				"carlos route -host keymail.dev -revoke host-role"},
+				"carlos route --host keymail.dev --revoke host-role"},
 		},
 		{
 			name:   "declared and granted says nothing",
@@ -512,7 +512,7 @@ func TestBuildPlansAdvisesGrantedButUndeclaredCapabilities(t *testing.T) {
 			name:   "one line per token, in port order, host-role last",
 			set:    &caps.Set{V: 1},
 			grants: "host-role,port:25,port:465",
-			want:   []string{"-revoke port:25", "-revoke port:465", "-revoke host-role"},
+			want:   []string{"--revoke port:25", "--revoke port:465", "--revoke host-role"},
 		},
 		{
 			name: "a declared-but-ungranted capability is the OTHER advisory, not this one",
@@ -615,7 +615,7 @@ func TestBuildPlansRefusesAnUnparseableGrantsColumn(t *testing.T) {
 	if len(plans) != 0 {
 		t.Errorf("plans = %v, want none — an unreadable grants column converges nothing", plans)
 	}
-	if len(advice) != 1 || !strings.Contains(advice[0], "keymail.dev") || !strings.Contains(advice[0], "carlos route -host keymail.dev -grant/-revoke") {
+	if len(advice) != 1 || !strings.Contains(advice[0], "keymail.dev") || !strings.Contains(advice[0], "carlos route --host keymail.dev --grant/--revoke") {
 		t.Errorf("advice = %v, want one line naming the row and the fix", advice)
 	}
 }

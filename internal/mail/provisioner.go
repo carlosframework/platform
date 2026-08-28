@@ -28,6 +28,17 @@ type Status struct {
 	DKIM     string
 	MailFrom string
 	Sending  string
+	// ConfigSet is the configuration set SES currently has BOUND to this
+	// identity, empty for none. It is read here because
+	// GetEmailIdentity already returns it and this call already happens on
+	// every verify — which makes drift detection free (issue #272).
+	//
+	// The alternative was reconciling on every status read, which would put
+	// a GetEmailIdentity per domain on a path that today answers from the
+	// bucket alone, and would make a working read fail whenever AWS is
+	// unreachable. Reading it where the call is already being made costs
+	// nothing and catches the same drift a beat later.
+	ConfigSet string
 }
 
 // Verified reports whether every axis has converged.

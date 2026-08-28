@@ -40,20 +40,23 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
 
 // deniedDomains is the deny list every attach is checked against: the
-// operator's own CONSOLE_DENY_DOMAINS entries, plus the three names this
-// console can derive without being told (spec §5: "all derived from
+// operator's CONSOLE_DENY_DOMAINS entries (cmd/console folds the tunnel
+// hostname into those), plus the names this console can derive without
+// being told (spec §5: "all derived from
 // console/deployment config, not hardcoded").
 //
 // The derived three are not optional and not the operator's to forget:
@@ -135,11 +138,11 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 	}
 	if len(recs) == 0 {
 		jsonError(w, http.StatusBadRequest,
-			"specify -route: the app has no instance records to default to — name the route hostname to attach to")
+			"specify --route: the app has no instance records to default to — name the route hostname to attach to")
 		return "", false
 	}
 	jsonError(w, http.StatusBadRequest,
-		"specify -route: the app has "+strconv.Itoa(len(recs))+" instances")
+		"specify --route: the app has "+strconv.Itoa(len(recs))+" instances")
 	return "", false
 }
 
@@ -251,6 +254,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	if in.Kind == "static" {
+		// No deployment-route check here: this branch delegates to
+		// attachDomain, which carries the guard immediately before each of
+		// its own AttachClaim calls — below attachChannel and every other
+		// gate that can refuse first. One placed HERE would sit above them
+		// and be read apart from the ordinary 409 by a prober sending a
+		// deliberately malformed channel (Task 5 review round 2).
 		// The shared core decides alias-vs-first-route itself (readyRouteHost
 		// is ITS question — no pre-read here): a ready route makes this an
 		// ordinary alias claim naming it, none makes the host the app's
@@ -274,6 +283,32 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The deployment-route refusal sits HERE, immediately before the claim
+	// write and strictly AFTER resolveAliasRoute — never above it.
+	//
+	// Byte-identical bodies are not enough on their own; ORDER is half of
+	// the neutrality (Task 5 review). When this check ran before
+	// resolveAliasRoute, the pre-existing "someone else holds it" 409 was
+	// reachable only after it, so a prober could tell the two apart by
+	// deliberately failing the LATER gate and reading which refusal came
+	// back first:
+	//
+	//	{"host":"<probe>","route":"!!"}  -> 409 if <probe> is a live route,
+	//	                                   400 "invalid route hostname" if not
+	//	{"host":"<probe>"} from an app with no instance records
+	//	                                -> 409 if <probe> is a live route,
+	//	                                   400 "specify -route: ..." if not
+	//
+	// Both are side-effect-free and enumerate the deployment's non-alias
+	// route set one hostname at a time, inside the ceiling — exactly the
+	// existence oracle this file's header forbids. Behind every gate that
+	// can refuse first, the two 409s are indistinguishable in status, body
+	// AND reachability. Anything added to this branch later belongs above
+	// this line, not below it.
+	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
+		jsonError(w, http.StatusConflict, hostUnavailableMsg)
+		return
+	}
 	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
 		Host: host, Account: acct.Sqid, App: app, Route: route,
 		// UTC, like every other timestamp written to the bucket: these claims
@@ -292,7 +327,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
 		// distinguishing "held by another app of yours" from "held by a
 		// stranger" — would make this door a hostname-ownership oracle.
-		jsonError(w, http.StatusConflict, "hostname unavailable")
+		jsonError(w, http.StatusConflict, hostUnavailableMsg)
 		return
 	} else if err != nil {
 		log.Printf("console: api domains attach %s/%s %s: %v", acct.Sqid, app, host, err)
@@ -521,11 +556,13 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 // "live" or "pending" and never absent; the two reading columns omit when
 // unstamped, the same unknown-stays-absent convention status.AliasReading
 // itself uses. Guidance is the point-your-DNS-here instruction, present
-// exactly when DNSStatus is anything but "pointing" — the same words and
-// the same condition as the console Settings page (domainGuidance, view.go),
-// so `carlos deploy`'s DNS-guidance exit and the page a member opens next
-// can never tell them two different stories. Additive: a client that
-// predates it simply never decodes it.
+// exactly when DNSStatus is "" (no answer yet) or "elsewhere" (a real,
+// wrong answer) — never "pointing" (nothing to fix) and never "unresolved"
+// (our lookup failed; telling the member to create a record would blame
+// them for our outage). Same condition as the console Settings page
+// (domainGuidance, view.go), so `carlos deploy`'s DNS-guidance exit and the
+// page a member opens next can never tell them two different stories.
+// Additive: a client that predates it simply never decodes it.
 type domainListItem struct {
 	Host          string `json:"host"`
 	Route         string `json:"route"`
@@ -545,6 +582,27 @@ type domainListItem struct {
 	// deployment has no delegation zone configured, or the claim doesn't
 	// have Wildcard: there is nothing to report in either case.
 	DelegationStatus string `json:"delegation_status,omitempty"`
+	// State is #299's single derived lifecycle word, with Reason (a stable
+	// machine slug) and Detail (a human sentence) beside it. Always present.
+	//
+	// Status above is now LEGACY and frozen: it means "some non-stale box
+	// reported ANY reading", which is why a row can read status "live" while
+	// state is "misdirected". Both are kept because the wire is additive, but
+	// every first-party surface reads State.
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	// CheckedAt is when the reporting box last RESOLVED this hostname (unix
+	// seconds), carried through from the box stamp. It is what makes a
+	// mirrored state ageable: without it a consumer cannot tell a state
+	// confirmed a minute ago from one confirmed before an outage began, and
+	// "live" is not monotonic — a customer can change their DNS after the
+	// fact. Omitted when no box has stamped a check yet.
+	CheckedAt int64 `json:"checked_at,omitempty"`
+	// Records is the structured form of Guidance — the same advice as data,
+	// so an app need not parse the sentence. Records sharing a "set" are one
+	// alternative; a client picks one set per name.
+	Records []dnsRecord `json:"records,omitempty"`
 }
 
 // handleAPIDomainList answers `carlos domains list`: this app's claims, each
@@ -568,7 +626,11 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list the hostnames")
 		return
 	}
-	readings := aliasReadings(ctx, s.cfg.Releases, time.Now())
+	now := time.Now()
+	readings := aliasReadings(ctx, s.cfg.Releases, now)
+	// Read ONCE per call, not per claim: dnsTargets folds the deployment's
+	// edge set, and a per-claim read would refold it for every hostname.
+	targets := s.dnsTargets()
 	// This app's claims, host-sorted BEFORE the loop below — not just for
 	// the answer's own stable order (the Store.List contract makes no
 	// promise, and a terminal listing that shuffles between calls reads as
@@ -585,35 +647,125 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	out := make([]domainListItem, 0, len(mine))
 	lookups := 0
 	for _, c := range mine {
-		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
-			Wildcard: c.Wildcard, Catchall: c.Catchall}
-		if reading, ok := readings[c.Host]; ok {
-			item.Status = "live"
-			item.DNSStatus = reading.DNSStatus
-			item.CertExpiresAt = reading.CertExpiresAt
-		}
-		if item.DNSStatus != "pointing" {
-			item.Guidance = domainGuidance(c.Host, s.dnsTargets())
-		}
-		// Each stamp is a live, sequential, uncancellable-per-call DNS round
-		// trip on the request path (lookupCNAME) — capped at
+		// Each delegation stamp is a live, sequential, uncancellable-per-call
+		// DNS round trip on the request path (lookupCNAME) — capped at
 		// domainListCNAMELookupCap per list call so an app with dozens of
 		// wildcard-enabled hostnames cannot turn one `carlos domains list`
 		// into dozens of resolver round trips. Hosts beyond the cap (in the
 		// same host-sorted order the answer itself uses) simply omit
 		// delegation_status — the same "nothing to report yet" reading a
 		// disabled wildcard or an unset zone already gets, never an error.
-		if c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap {
+		delegation := c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap
+		if delegation {
 			lookups++
-			if s.delegationCNAMEDelegated(ctx, c.Host) {
-				item.DelegationStatus = "delegated"
-			} else {
-				item.DelegationStatus = "missing"
-			}
 		}
-		out = append(out, item)
+		out = append(out, s.domainItem(ctx, c, readings, targets, now, delegation))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"domains": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domains": out,
+		// The self-describing block (#299 §2c). An app reads managed_domains
+		// to know the platform owns verification and certificates here, and
+		// stops implementing them itself.
+		"deployment": s.domainCapability(),
+	})
+}
+
+// domainItem builds ONE claim's answer row: the claim joined to what the
+// fleet reports for it, plus the derived state, guidance and records.
+//
+// Shared by the list door and the per-host door deliberately. The two answer
+// the same question about the same hostname and must never derive it two
+// ways — a consumer that refreshes one host and compares it against a listed
+// row has to see the same verdict, or a mirrored status flaps for reasons
+// that have nothing to do with the domain.
+//
+// delegation says whether to spend a live CNAME lookup on this row. The list
+// door caps how many it will spend per call; the per-host door always can,
+// because it is answering about exactly one host.
+func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[string]status.AliasReading, targets DNSTargets, now time.Time, delegation bool) domainListItem {
+	item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
+		Wildcard: c.Wildcard, Catchall: c.Catchall}
+	reading, seen := readings[c.Host]
+	if seen {
+		item.Status = "live"
+		item.DNSStatus = reading.DNSStatus
+		item.CertExpiresAt = reading.CertExpiresAt
+		item.CheckedAt = reading.DNSCheckedAt
+	}
+	item.State, item.Reason, item.Detail = domainState(reading, seen, now)
+	// "unresolved" means the lookup FAILED (our resolver, not the customer's
+	// record) — pointing them at "create this record" guidance would blame
+	// them for our outage. Only "" (no answer yet) and "elsewhere" (a real,
+	// wrong answer) earn guidance.
+	if item.DNSStatus != "pointing" && item.DNSStatus != "unresolved" {
+		item.Guidance = domainGuidance(c.Host, targets)
+		// The structured form of the SAME advice, emitted under exactly the
+		// same condition so the two can never disagree about whether there is
+		// anything for the member to do.
+		item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
+	}
+	if delegation {
+		if s.delegationCNAMEDelegated(ctx, c.Host) {
+			item.DelegationStatus = "delegated"
+		} else {
+			item.DelegationStatus = "missing"
+		}
+	}
+	return item
+}
+
+// handleAPIDomainGet answers ONE hostname — the per-host read (#299 §2e).
+//
+// It exists because the list door cannot carry a refresh loop: ListClaims is
+// one List plus one Get per claim in the WHOLE deployment, filtered by
+// account and app afterwards, so a caller refreshing one hostname pays for
+// every custom domain anyone has attached. This reads exactly one object by
+// key, which is what makes an on-demand refresh — or a light per-host
+// re-check — defensible rather than something to warn callers off.
+//
+// A host this app does not own answers 404, byte-identical to a host nobody
+// has claimed. That is deliberate: the claims keyspace is GLOBAL (the key is
+// the cross-account uniqueness gate), so distinguishing "someone else holds
+// this" from "unclaimed" would turn this door into an existence oracle over
+// every hostname in the deployment. AttachClaim already refuses in the same
+// neutral way, and this must not be the door that leaks what that one
+// protects.
+func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	// Shape-checked BEFORE the key builder, exactly as the detach door does:
+	// a {host} segment arrives percent-decoded, so "..%2f..%2finstances.json"
+	// would reach ClaimKey as a path with separators in it. There is no path
+	// through this handler on which an unnormalized host reaches the store.
+	host, ok := domains.NormalizeAliasHost(r.PathValue("host"))
+	if !ok {
+		jsonError(w, http.StatusBadRequest, "invalid hostname")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	// An ABSENT claim is not an error here, and collapsing it into the same
+	// 404 the wrong-owner case gets is the whole isolation property. Left as
+	// a 502, "nobody has claimed this" would be distinguishable from
+	// "somebody else holds it" — which is precisely the existence oracle the
+	// neutral 404 exists to prevent. Only a real read failure is a 502.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("console: api domain get %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the hostname")
+		return
+	}
+	if err != nil || c == nil || c.Account != acct.Sqid || c.App != app {
+		jsonError(w, http.StatusNotFound, "no such hostname")
+		return
+	}
+	now := time.Now()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":     s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now), s.dnsTargets(), now, c.Wildcard && s.delegationZone != ""),
+		"deployment": s.domainCapability(),
+	})
 }
 
 // domainListCNAMELookupCap bounds how many live CNAME lookups one
@@ -654,8 +806,68 @@ func aliasReadings(ctx context.Context, s release.Store, now time.Time) map[stri
 			continue
 		}
 		for host, reading := range b.Metrics.Aliases {
+			// Freshest stamp wins. An alias whose primary is everywhere-class
+			// materializes on several boxes, and map iteration order is not a
+			// tie-break — without this a box that has stopped stamping can
+			// deterministically overwrite a live box's reading with a frozen
+			// one. Ties keep the incumbent, so the fold is stable.
+			if prior, ok := readings[host]; ok && prior.DNSCheckedAt >= reading.DNSCheckedAt {
+				continue
+			}
 			readings[host] = reading
 		}
 	}
 	return readings
+}
+
+// hostUnavailableMsg is the ONE refusal string behind every "you cannot have
+// this hostname" answer this package gives: the claim already belongs to
+// someone else, or a live box in this deployment already serves it as a real
+// route. Both reasons answer 409 with these exact bytes and nothing else.
+//
+// It is a constant rather than three literals because the neutrality is the
+// security property. The moment two of these refusals differ — a different
+// status, a different message, even different whitespace — a caller can
+// binary-search the deployment's hostnames: attach, read the shape of the
+// no, learn whether an operator-minted route exists for a name it does not
+// own. domains.ErrHostUnavailable carries the same string for the same
+// reason (claims.go).
+const hostUnavailableMsg = "hostname unavailable"
+
+// deploymentRouteTaken reports whether host is a REAL route — a non-alias
+// home entry — published by some live box in this deployment, and therefore
+// not this caller's to claim.
+//
+// Why the door needs this at all. An account can name any hostname it likes;
+// the claim's bucket key is the cross-account gate, so a name nobody has
+// CLAIMED is free even when a box is already serving it as an operator- or
+// reconciler-minted route. Those rows carry no provision record, so the door
+// has never been able to see them: it deliberately does not verify that a
+// route exists. Until aliases were published fleet-wide that was inert —
+// a claim on another box's route materialized only on the claimant's own
+// box, which did not serve the name. It is not inert now.
+//
+// A host this app ALREADY holds the claim on is its own and is allowed
+// through. That is not a softening of the rule, it is what makes the rule
+// survive contact with the first-route attach: such an attach materializes
+// the host as a real route on the claimant's own box, so from the second
+// call onward the fold reports the caller's own route back at them. Without
+// this, every re-attach would 409 — and titogo's router re-attaches every
+// hostname on each reload pass, so the steady state would be a permanent
+// refusal on hostnames this deployment itself granted.
+//
+// Best-effort, like the fold under it: an unreadable bucket answers "no
+// conflict", and the box-side reconcile pass stays the authoritative gate.
+// An unreadable CLAIM is likewise treated as "not ours" — the conservative
+// direction here is to refuse, and the caller who genuinely owns it loses
+// nothing but a retry.
+func (s *Server) deploymentRouteTaken(ctx context.Context, host, sqid, app string) bool {
+	if !edgesfile.DeploymentRoutes(ctx, s.cfg.Releases, time.Now())[host] {
+		return false
+	}
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	if err == nil && c != nil && c.Account == sqid && c.App == app {
+		return false
+	}
+	return true
 }

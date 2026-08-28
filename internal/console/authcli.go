@@ -604,6 +604,10 @@ func (s *Server) registerCLIRoutes() {
 	// Same for logs, above. Pinned by
 	// TestInstanceRoleMatchesTodaysAppTokenReach; spec §5.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainList)
+	// The per-host read (#299): same roles as the list it narrows — it
+	// discloses strictly less (one hostname the caller already owns), so it
+	// cannot need a role the list does not.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainGet)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
 	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
@@ -794,7 +798,7 @@ func bearer(r *http.Request) string {
 // exist", which is the whole property the person-only doors hold.
 // Pinned by TestCLIRouteUnauthorizedMatchesCLIUser.
 func (s *Server) cliNotSignedIn(w http.ResponseWriter) {
-	jsonError(w, http.StatusUnauthorized, "not signed in — run: carlos auth login -console "+s.cfg.Origin)
+	jsonError(w, http.StatusUnauthorized, "not signed in — run: carlos auth login --console "+s.cfg.Origin)
 }
 
 // cliUser authenticates a CLI request AS A PERSON. Every failure is the same
@@ -1330,7 +1334,7 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	if !domains.ValidAccountName(name) {
 		jsonError(w, http.StatusBadRequest,
-			"an account name appears in URLs and -account: 1-63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen")
+			"an account name appears in URLs and --account: 1-63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)

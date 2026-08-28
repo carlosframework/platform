@@ -97,6 +97,40 @@ resource "aws_iam_role_policy" "host_buckets" {
         Action   = ["ssm:GetParameter"]
         Resource = var.ssm_parameter_arn
       },
+      # Infrastructure inventory (2026-08-19-fleet-architecture-diagram-design.md
+      # §8): what the console's hourly infra pass needs to draw
+      # /fleet/architecture. Read-only in the strictest sense — every action
+      # here is a List/Describe/Get of a resource's SHAPE. No write action,
+      # no s3:GetObject, and deliberately no iam:GetPolicyVersion: the page
+      # shows that a role exists and how many policies are attached to it,
+      # never what those policies say.
+      {
+        Effect = "Allow"
+        Action = [
+          "ec2:DescribeInstances",
+          "ec2:DescribeVolumes",
+          "ec2:DescribeAddresses",
+          "ec2:DescribeSecurityGroups",
+          "ec2:DescribeVpcs",
+          "ec2:DescribeSubnets",
+          "ec2:DescribeRegions",
+          "tag:GetResources",
+          "s3:ListAllMyBuckets",
+          "s3:GetBucketLocation",
+          "s3:GetBucketVersioning",
+          "s3:GetEncryptionConfiguration",
+          "s3:GetBucketPublicAccessBlock",
+          "route53:ListHostedZones",
+          "route53:ListResourceRecordSets",
+          "iam:ListRoles",
+          "iam:ListUsers",
+          "iam:ListAttachedRolePolicies",
+          "cloudwatch:DescribeAlarms",
+          "acm:ListCertificates",
+          "sts:GetCallerIdentity",
+        ]
+        Resource = "*"
+      },
     ]
   })
 }

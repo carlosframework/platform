@@ -31,7 +31,16 @@ const maxWildcardDomains = 32
 // registry); a claim only materializes when its primary route exists
 // locally AND its account/app match the claim. Routes always win a host
 // collision: an alias (plain or catch-all) must never shadow a real route.
-func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time) error {
+//
+// deploymentRoutes is every hostname a live box in this deployment publishes
+// as a REAL route (edgesfile.DeploymentRoutes). It extends "routes always
+// win" from this box to the whole fleet, which is the only place the rule
+// can be enforced at all: byHost below sees only local routes, and the
+// attach door cannot see the registry, because an operator-minted route has
+// no instance record to read. nil means "nothing known" and is PERMISSIVE by
+// contract — a bucket the fold could not read must never break ordinary
+// attach.
+func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool) error {
 	claims, err := ListClaims(ctx, s)
 	if err != nil {
 		return err
@@ -65,6 +74,26 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 					c.Host, c.Route, release.RouteAccount(rt), rt.App, c.Account, c.App)
 			} else if _, taken := byHost[c.Host]; taken {
 				log.Printf("domains: alias %s skipped: a real route owns that host", c.Host)
+			} else if n, ok := NormalizeAliasHost(c.Host); !ok || n != c.Host {
+				// The DOOR's own check (NormalizeAliasHost: shape plus an
+				// interior dot, already lower-case): both doors normalise,
+				// but this row now becomes a key in a file every edge folds
+				// (#287), so a hand-written claim must not reach it.
+				log.Printf("domains: alias %s refused: not a normalised hostname", c.Host)
+			} else if deploymentRoutes[c.Host] {
+				// Another box in this deployment serves this hostname as a
+				// REAL route. byHost above can only see this box, and the
+				// attach door cannot see the registry at all, so this is the
+				// only layer that can refuse a claim on someone else's
+				// operator-minted route. Because the desired set is rebuilt
+				// every pass, a claim that materialized before this rule
+				// existed is dropped here too.
+				//
+				// Ordered AFTER the shape check on purpose: both refusals are
+				// log-only (no caller sees them, so there is no ordering
+				// oracle here), and a malformed hostname should be named as
+				// malformed rather than as somebody else's route.
+				log.Printf("domains: alias %s refused: another box serves that hostname as a route", c.Host)
 			} else {
 				desired[c.Host] = true
 				if err := reg.UpsertAlias(registry.RouteAlias{
@@ -131,6 +160,16 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 			star := "*." + c.Host
 			if _, taken := byHost[star]; taken {
 				log.Printf("domains: catch-all %s skipped: a real route owns that host", star)
+			} else if deploymentRoutes[star] {
+				// THE STAR, never c.Host. A first-route claim's own host is
+				// published as a real (non-alias) route by the claimant's OWN
+				// box — that is what "first route" means — so keying this on
+				// c.Host would refuse the catch-all for every wildcard
+				// first-route claim in the deployment, on the very box that
+				// owns it. The woodstar.app class, live today. What must not
+				// be shadowed here is a real route literally NAMED "*.<host>",
+				// which is what star asks about.
+				log.Printf("domains: catch-all %s refused: another box serves that hostname as a route", star)
 			} else {
 				desired[star] = true
 				if err := reg.UpsertAlias(registry.RouteAlias{

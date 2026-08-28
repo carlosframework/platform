@@ -1794,6 +1794,20 @@ FROM fleet_boxes ORDER BY fleet, label`)
 // values are scanned generically and written in column order, which is why
 // this needs no per-column typing the way Fingerprint does.
 //
+// "Every column" has exactly two exceptions, snapshotChurnCols: the
+// scheduling stamps the box rewrites on its own clock with no operator
+// change behind them. Hashing those made the gate never hold (#207 — both
+// production boxes wrote a generation on essentially every 5-minute tick,
+// so the 8-generation history was ~40 minutes deep, not 8 changes deep).
+// They are still IN the snapshot; only the decision to take one ignores
+// them. A restore therefore loses up to one tick of those stamps, which the
+// activator and DNS sweeps re-derive on their first pass anyway.
+//
+// route_aliases and wildcard_domains are not hashed either: both are
+// pass-owned materializations of domain claims (domains.Reconcile rebuilds
+// every row from the claim records), so a restore recovers them by
+// running.
+//
 // Hashing the VACUUM INTO output instead was rejected: SQLite's page image
 // is not byte-deterministic across runs of identical content (freelist and
 // page-ordering effects), so it would report a change on every pass and
@@ -1802,6 +1816,14 @@ FROM fleet_boxes ORDER BY fleet, label`)
 // Fresh connection, same reason as Fingerprint and List: a long-lived
 // modernc connection can serve a stale WAL snapshot of another process's
 // commits.
+// snapshotChurnCols are the routes columns SnapshotFingerprint skips: stamps
+// the box's own sweeps rewrite with nothing behind them an operator did.
+// Keep this to columns that are re-derived within one sweep of a restore.
+var snapshotChurnCols = map[string]bool{
+	"next_due":       true, // activator scheduling (SetNextDue, every pass)
+	"dns_checked_at": true, // DNS sweep stamp (SetDNSStatus, every sweep)
+}
+
 func (r *Registry) SnapshotFingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -1832,7 +1854,10 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 		if err := rows.Scan(dest...); err != nil {
 			return "", err
 		}
-		for _, v := range vals {
+		for i, v := range vals {
+			if snapshotChurnCols[cols[i]] {
+				continue
+			}
 			// NULL and "" must not hash alike: a column that has never been
 			// written is a different restore than one explicitly cleared.
 			if v.Valid {

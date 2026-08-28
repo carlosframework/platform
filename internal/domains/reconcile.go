@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,9 +29,14 @@ type Config struct {
 	// manifests read, zero registry writes — the litestream convention:
 	// unconfigured means the feature does not exist.
 	AppsDomain string
-	// EdgeIPs are this deployment's edge addresses; a host resolving to any
-	// of them is "pointing".
-	EdgeIPs []string
+	// EdgeIPs answers this deployment's current edge addresses; a host
+	// resolving to any of them is "pointing". A FUNC, not a slice: the set
+	// moves at runtime as edges arm and retire, while the agent's config is
+	// built once at loop arm — a boot-frozen list is exactly the bug this
+	// replaced (a correctly-pointed domain steered to another region's edge
+	// read as pointing elsewhere). nil, or a func returning nothing, leaves
+	// DNS stamping standing down for that pass — see section 4.
+	EdgeIPs func() []string
 	// Resolve is the DNS seam (net resolver in production, a fake in
 	// tests); nil skips DNS stamping entirely.
 	Resolve func(host string) ([]string, error)
@@ -87,55 +94,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1. account materialization ------------------------------------------
-	// The console originates account truth as accounts/<sqid>/account.json in
-	// the bucket; this is the only place it becomes registry state, and the id
-	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
-	// whole durability property: a rebuilt registry, or a second box, ends up
-	// with byte-identical account identity, so platform domains never re-home.
-	// A deployment with no console has no manifests: everything stays under
-	// the built-in ops account.
-	known := map[string]bool{OpsSqid: true} // sqid -> materialized
-	for _, key := range acctKeys {
-		sqid, ok := AccountManifestSqid(key)
-		if !ok {
-			continue
-		}
-		body, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("domains: skipping %s: read failed: %v", key, err)
-			continue
-		}
-		var m AccountManifest
-		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
-			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
-			continue
-		}
-		// Three things must agree: the key path, the body's sqid, and the
-		// frozen encoding of the body's id. A manifest that disagrees with
-		// itself is a lie about identity — materializing it would put an
-		// account at a domain that stops resolving the moment anything
-		// recomputes the sqid — so it is skipped, loudly, never guessed at.
-		if m.Sqid != sqid || Sqid(m.ID) != sqid {
-			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
-			continue
-		}
-		// A tombstoned manifest is materialized nowhere and, if this registry
-		// still carries the account from before it was retired, un-materialized
-		// here. Leaving the row would keep the account listed by `carlos
-		// accounts list` on every box forever — a deletion that only ever took
-		// effect in the console that performed it.
-		if m.Deleted() {
-			if err := reg.DeleteAccount(m.Sqid); err != nil {
-				log.Printf("domains: retire account %s: %v", sqid, err)
-			}
-			continue
-		}
-		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
-			log.Printf("domains: materialize account %s: %v", sqid, err)
-			continue
-		}
-		known[sqid] = true
-	}
+	known := materializeAccounts(ctx, s, acctKeys, reg)
 
 	// --- 1c. trashed apps ----------------------------------------------------
 	// A valid trash marker (apps/<sqid>/<app>/deleted.json) is the owner's
@@ -406,6 +365,43 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 	routes = kept
 
+	// Sections 4 and 5 — the per-box health stamps — live in StampHealth
+	// (#303): they write THIS box's registry and must run on every box, not
+	// only on the housekeeper this pass is gated to. The agent runs it once
+	// per tick after this pass, on every box; this pass does not, so the
+	// housekeeper stamps once like everyone else.
+	return nil
+}
+
+// StampHealth is the per-box half of the domains pass: DNS health (section
+// 4, "pointing"/"elsewhere"/"" on routes and aliases) and TLS health
+// (section 5, cert_expires_at). Both stamp the LOCAL registry from a local
+// view — this box's resolver, this box's autocert cache — so they are
+// every box's job on every tick, with no lease involved: gating them to
+// the housekeeper (#289) froze every other box's stamps (#303), and the
+// edges-file publisher's "pointing" bound (#287) needs the HOME box's own
+// row stamped.
+//
+// Housekeeper or not, the stamps are what the console shows: a home box's
+// status snapshot carries them, and a non-housekeeper home box would show
+// every attached hostname as un-pointing forever (#303) — and the edges-file
+// publisher's "pointing" bound (#287) reads the home box's own row.
+//
+// routes may be nil, in which case the registry is listed here. Inert with
+// no AppsDomain, per Config's contract.
+func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes []registry.Route) error {
+	if cfg.AppsDomain == "" {
+		return nil
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if routes == nil {
+		var err error
+		if routes, err = reg.List(); err != nil {
+			return fmt.Errorf("domains: list routes: %w", err)
+		}
+	}
 	// aliases are the extra hostnames route_aliases holds (Task 2/#151),
 	// health-stamped by sections 4 and 5 below exactly like the routes they
 	// point at. Listed ONCE, above both sections, and guarded the same way
@@ -413,6 +409,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// AcmeDir configured pays no aliases query at all.
 	var aliases []registry.RouteAlias
 	if cfg.Resolve != nil || cfg.AcmeDir != "" {
+		var err error
 		aliases, err = reg.ListAliases()
 		if err != nil {
 			return fmt.Errorf("domains: list aliases: %w", err)
@@ -420,22 +417,58 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 4. DNS health --------------------------------------------------------
-	if cfg.Resolve != nil {
+	// The edge set is asked for ONCE PER PASS, not once per box start: under
+	// latency steering a customer's correctly-pointed domain resolves to
+	// whichever region's edge the resolver is nearest, so the comparison set
+	// has to be the deployment's live one.
+	if cfg.Resolve != nil && cfg.EdgeIPs != nil {
 		edge := map[string]bool{}
-		for _, ip := range cfg.EdgeIPs {
+		for _, ip := range cfg.EdgeIPs() {
 			edge[ip] = true
 		}
-		now := cfg.Now().Unix()
-		for _, rt := range routes {
-			status := dnsStatus(cfg.Resolve, rt.Host, edge)
-			if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
-				log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
+		// Load-bearing: stamping against an empty set would mark every host
+		// in the deployment `elsewhere` at once — a fleet-wide lying red
+		// raised by a bucket read that failed, not by anyone's DNS. Unknown
+		// is not a verdict this pass is allowed to guess at, so it stands
+		// down and leaves the previous stamps alone until it knows again.
+		//
+		// This is the SET-level case of the same rule the per-host loop
+		// below applies: what we do not know, we do not stamp.
+		if len(edge) == 0 {
+			log.Printf("domains: no edge addresses known this pass — DNS stamping stands down rather than stamping every host elsewhere")
+		} else {
+			now := cfg.Now().Unix()
+			// OUR failure never overwrites a verdict. "unresolved" means the
+			// lookup itself failed (SERVFAIL, timeout, no resolver) — one bad
+			// DNS tick must not flip a working domain, because the edges-file
+			// publisher gates on "pointing" (#287), so that flip would
+			// unpublish every alias fleet-wide for a cadence. The stamp time
+			// is left alone too, so staleness stays visible (dns_checked_at
+			// stops advancing) rather than being laundered into a fresh
+			// unknown.
+			//
+			// An authoritative NXDOMAIN ("") is NOT that case and DOES stamp:
+			// the resolver answered, and the answer is that the record is
+			// gone. A customer who deletes their record must stop reading
+			// "pointing" — refusing that news would be the same lie in the
+			// opposite direction.
+			for _, rt := range routes {
+				status := dnsStatus(cfg.Resolve, rt.Host, edge)
+				if status == unresolvedDNS && rt.DNSStatus != "" {
+					continue
+				}
+				if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
+					log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
+				}
 			}
-		}
-		for _, a := range aliases {
-			status := dnsStatus(cfg.Resolve, a.Alias, edge)
-			if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
-				log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
+			for _, a := range aliases {
+				status := dnsStatus(cfg.Resolve, a.Alias, edge)
+				if status == unresolvedDNS && a.DNSStatus != "" {
+					continue
+				}
+				if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
+					log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
+				}
 			}
 		}
 	}
@@ -458,14 +491,32 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	return nil
 }
 
-// dnsStatus resolves host through resolve and classifies the answer against
-// edge: a resolver failure is UNKNOWN ("") — never a guess — an edge-IP match
-// is "pointing", anything else is "elsewhere". Shared by the route and alias
-// loops in section 4 so the two verdicts can never drift apart.
+// unresolvedDNS is the stamp for "we could not look this up" as distinct
+// from "the resolver says there is no such record". The distinction is the
+// difference between blaming the customer and owning the outage.
+const unresolvedDNS = "unresolved"
+
+// dnsStatus resolves host and classifies the answer against edge. Three
+// distinct unknowns, deliberately:
+//
+//   - "" — the resolver answered authoritatively that the name does not
+//     exist. The customer has not created the record yet; guidance is right.
+//   - unresolvedDNS — the lookup FAILED (SERVFAIL, timeout, no resolver).
+//     That is OUR problem, and telling the customer their record is missing
+//     would blame them for our outage. Section 4 never lets it overwrite an
+//     existing verdict.
+//   - "elsewhere"/"pointing" — a real answer, judged against the set.
+//
+// Shared by the route and alias loops in section 4 so the two verdicts can
+// never drift apart.
 func dnsStatus(resolve func(host string) ([]string, error), host string, edge map[string]bool) string {
 	ips, err := resolve(host)
 	if err != nil {
-		return ""
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return ""
+		}
+		return unresolvedDNS
 	}
 	for _, ip := range ips {
 		if edge[ip] {
@@ -498,6 +549,82 @@ func AccountManifestSqid(key string) (string, bool) {
 		return "", false
 	}
 	return sqid, true
+}
+
+// materializeAccounts turns the deployment's account manifests into this
+// box's registry account rows, and returns the set of sqids that exist.
+//
+// The return value is the point: known is what makes an apps/<sqid>/<app>/…
+// key path unambiguous (appKeyOwner), so it drives the trash-marker scan,
+// the app->account linkage and the canary-pointer scan — every part of the
+// pass that reads a bucket key. It is a function rather than an inline loop
+// so that invariant is reachable by a test; there is one vantage, and reg is
+// never nil.
+func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string, reg *registry.Registry) map[string]bool {
+	// The console originates account truth as accounts/<sqid>/account.json in
+	// the bucket; this is the only place it becomes registry state, and the id
+	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
+	// whole durability property: a rebuilt registry, or a second box, ends up
+	// with byte-identical account identity, so platform domains never re-home.
+	// A deployment with no console has no manifests: everything stays under
+	// the built-in ops account.
+	known := map[string]bool{OpsSqid: true} // sqid -> materialized
+	for _, key := range acctKeys {
+		sqid, ok := AccountManifestSqid(key)
+		if !ok {
+			continue
+		}
+		body, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("domains: skipping %s: read failed: %v", key, err)
+			continue
+		}
+		var m AccountManifest
+		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
+			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
+			continue
+		}
+		// Three things must agree: the key path, the body's sqid, and the
+		// frozen encoding of the body's id. A manifest that disagrees with
+		// itself is a lie about identity — materializing it would put an
+		// account at a domain that stops resolving the moment anything
+		// recomputes the sqid — so it is skipped, loudly, never guessed at.
+		if m.Sqid != sqid || Sqid(m.ID) != sqid {
+			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
+			continue
+		}
+		// A tombstoned manifest is materialized nowhere and, if this registry
+		// still carries the account from before it was retired, un-materialized
+		// here. Leaving the row would keep the account listed by `carlos
+		// accounts list` on every box forever — a deletion that only ever took
+		// effect in the console that performed it.
+		if m.Deleted() {
+			if err := reg.DeleteAccount(m.Sqid); err != nil {
+				log.Printf("domains: retire account %s: %v", sqid, err)
+			}
+			continue
+		}
+		// KNOWN FIRST, then the write. The manifest is the authority on
+		// which accounts EXIST; the registry row is only this box's local
+		// copy of that fact, and the two answer different questions. known
+		// answers the first — it is what tells a qualified bucket key
+		// (apps/<sqid>/<app>/…) from a legacy one, and nothing else.
+		//
+		// So a failed row-write must not un-know the account. If it did,
+		// every one of that account's keys would read as legacy for the rest
+		// of the pass (appKeyOwner returns !ok), and this box would silently
+		// skip the account's trash markers, route linkage and canary
+		// pointers — a transient SQLite error turning into "this tenant's
+		// apps stop reconciling" until some later pass happens to write the
+		// row. Staying known costs only a stale `carlos accounts list` row on
+		// this one box, which the next pass fixes.
+		known[sqid] = true
+		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
+			log.Printf("domains: materialize account %s: %v", sqid, err)
+			continue
+		}
+	}
+	return known
 }
 
 // appKeyOwner reads the app→account linkage straight out of a bucket key:
@@ -743,6 +870,10 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 // covering wildcard file, so the apex never matches its own wildcard.
 func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
 	perHost := certExpiry(filepath.Join(acmeDir, host))
+	rsa := certExpiry(filepath.Join(acmeDir, host+"+rsa"))
+	if rsa > perHost {
+		perHost = rsa
+	}
 	wildcard := int64(0)
 	if i := strings.IndexByte(host, '.'); i > 0 {
 		parent := strings.ToLower(host[i+1:])

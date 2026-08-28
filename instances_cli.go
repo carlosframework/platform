@@ -34,65 +34,37 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const instancesEnableUsage = `usage: carlos instances enable -app <a> [flags]
+const instancesEnableUsage = `usage: carlos instances enable --app <a> [flags]
 
 Signed-in mode (carlos auth login; no CARLOS_DEPLOYMENT_* env): the console
 writes the manifest, and pins its domain to your account's own platform
-subdomain (<sqid>.<apps-domain>). -domain, -pool and -regions are operator,
+subdomain (<sqid>.<apps-domain>). --domain, --pool and --regions are operator,
 store-mode flags and are refused here.
 
 Store mode (CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR set): every field
-is the operator's call, and -domain is required.
+is the operator's call, and --domain is required.
 
-flags:
-  -app        <a>         app whose instances this enables (required)
-  -domain     <d>          every instance host must be exactly one DNS label
-                           + "." + this domain (store mode: required;
-                           signed-in mode: refused — the console pins it)
-  -pool       <p>          pool stamped into every record at create (store
-                           mode only; default: "", the shared pool)
-  -channel    <c>          release channel stamped into every record at
-                           create (store-mode default "stable"; signed-in
-                           mode: omitted = preserve what the manifest holds)
-  -regions    <r1,r2,...>  allow-list for a record's region (store mode
-                           only); empty (default) = any shape-valid region
-  -seed       "args..."    argv of the app's first-boot init command,
-                           whitespace-split via strings.Fields — shell-word
-                           semantics (quoting, escaping) are deliberately NOT
-                           supported here; anything richer belongs in the app
-  -account    <a>          account (sqid or name) the app belongs to
-                           (default "ops")
-  -account-id <id>         account sqid, matched as a sqid ONLY — supersedes
-                           -account
-  -console    <origin>     console to enable through (signed-in mode only;
-                           default: the only logged-in one)
-
-Writing this manifest is the app's opt-in to instance provisioning: absence
-means the feature does not exist for the app, and the API refuses creates
-until this is set (spec §3.1).
 `
 
 func runInstancesEnable(args []string) {
 	fs := flag.NewFlagSet("instances enable", flag.ExitOnError)
-	app := fs.String("app", "", "app whose instances this enables")
-	domain := fs.String("domain", "", "instance host domain suffix (store mode only)")
+	app := appFlag(fs, "app whose instances this enables")
+	domain := fs.String("domain", "", "instance host domain suffix (store mode: required; signed-in mode: refused — the console pins it)")
 	pool := fs.String("pool", "", "pool stamped into every record at create (store mode only)")
 	// Default "" so signed-in mode can tell "unset" from "asked for": an
-	// omitted -channel must preserve whatever the manifest already carries,
+	// omitted --channel must preserve whatever the manifest already carries,
 	// not silently reset it to stable. Store mode applies the documented
 	// "stable" default below, so its behaviour is unchanged.
-	channel := fs.String("channel", "", "release channel stamped into every record at create")
+	channel := channelFlag(fs, "release channel stamped into every record at create (store-mode default stable; signed-in mode: omitted preserves the manifest's)")
 	regions := fs.String("regions", "", "comma-separated region allow-list (store mode only); empty = any shape-valid region")
 	seed := fs.String("seed", "", "argv of the app's first-boot init command, whitespace-split (strings.Fields)")
 	consoleFlag := fs.String("console", "", "console to enable through (signed-in mode only; default: the only logged-in one)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	fs.Usage = flagUsage(fs, instancesEnableUsage)
 	fs.Parse(args)
 	if *app != "" && !release.ValidApp(*app) {
 		log.Fatalf("carlos instances enable: %q is not a valid app name", *app)
 	}
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
 		log.Fatal(err)
@@ -102,18 +74,18 @@ func runInstancesEnable(args []string) {
 		// ignored — a flag that silently did nothing would read as policy
 		// applied.
 		for _, f := range []string{"domain", "pool", "regions"} {
-			if set[f] {
+			if flagWasSet(fs, f) {
 				log.Fatalf("carlos instances enable: -%s is an operator, store-mode flag — the console pins the manifest to your account's platform subdomain. Set CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR to enable in store mode instead", f)
 			}
 		}
 		var channelReq *string
-		if set["channel"] {
+		if flagWasSet(fs, "channel") {
 			channelReq = channel
 		}
 		var seedReq *[]string
-		if set["seed"] {
+		if flagWasSet(fs, "seed") {
 			// parseSeed("") is an empty (non-nil after this) argv: an explicit
-			// -seed "" clears the manifest's seed, matching -channel's
+			// --seed "" clears the manifest's seed, matching --channel's
 			// explicit-vs-absent split.
 			argv := parseSeed(*seed)
 			if argv == nil {
@@ -129,22 +101,25 @@ func runInstancesEnable(args []string) {
 			log.Fatalf("instances enable: %v", err)
 		}
 		fmt.Fprintf(stdout, "%s for %s under %s\n", colorFor(stdout).ok("enabled instances"), m.App, m.Domain)
-		mutedf(stdout, "  first instance: carlos instances create -app %s -host <label>.%s\n", m.App, m.Domain)
+		mutedf(stdout, "  first instance: carlos instances create --app %s --host <label>.%s\n", m.App, m.Domain)
 		return
 	}
 
-	// Store mode — the operator path, unchanged: an ABSENT -channel takes
+	// Store mode — the operator path, unchanged: an ABSENT --channel takes
 	// the documented "stable" default, while an explicitly empty one stays
 	// the "not a valid channel" refusal it has always been (the flag's
 	// default moved from "stable" to "" for the signed-in mode's
-	// preserve-vs-replace split; set[] is what keeps the two cases apart).
+	// preserve-vs-replace split; flagWasSet is what keeps the two cases
+	// apart, and it must be flagWasSet, not a raw fs.Visit set: Visit
+	// reports the spelling typed, so -c would read as "absent" and the
+	// user's explicit channel would be silently dropped).
 	if *app == "" {
 		log.Fatal(instancesEnableUsage)
 	}
 	if *domain == "" {
 		log.Fatal(instancesEnableUsage)
 	}
-	if *channel == "" && !set["channel"] {
+	if *channel == "" && !flagWasSet(fs, "channel") {
 		*channel = "stable"
 	}
 	// A domain is dot-joined labels with no suffix of its own to check
@@ -186,7 +161,7 @@ func runInstancesEnable(args []string) {
 	fmt.Printf("%s for %s under %s\n", colorFor(os.Stdout).ok("enabled instances"), *app, *domain)
 }
 
-// parseSeed splits -seed's raw value on whitespace (strings.Fields) into the
+// parseSeed splits --seed's raw value on whitespace (strings.Fields) into the
 // manifest's Seed argv. Shell-word semantics — quoting, escaping, anything
 // beyond a flat whitespace-separated argv — are deliberately NOT supported:
 // this flag is shell-word-free by contract, and anything richer belongs in
@@ -203,69 +178,42 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 	return provision.PutManifest(ctx, s, acct, app, m)
 }
 
-const instancesRecordsUsage = `usage: carlos instances create -app <a> -host <h> [-region <r>] [-channel <c>]
-                                [-kind instance|service|static]
-                                [-addr <a:p,...>] [-health-path <p>] [-health-status <n>]
-       carlos instances list          -app <a> [-match <substr>] [-health <slug>]
-       carlos instances delete        -app <a> -host <h>
-       carlos instances set-upstreams -app <a> -host <h> [-addrs <a:p,...>]
-                                       [-health-path <p>] [-health-status <n>]
-       carlos instances set-channel   -app <a> -host <h> -channel <c>
+const instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h> [--region <r>] [--channel <c>]
+                                [--kind instance|service|static]
+                                [--addr <a:p,...>] [--health-path <p>] [--health-status <n>]
+       carlos instances list          --app <a> [--match <substr>] [--health <slug>]
+       carlos instances delete        --app <a> --host <h>
+       carlos instances set-upstreams --app <a> --host <h> [--addrs <a:p,...>]
+                                       [--health-path <p>] [--health-status <n>]
+       carlos instances set-channel   --app <a> --host <h> --channel <c>
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
-box's reconcile pass materializes the route. Common flags:
-
-  -account    <a>       account (sqid or name; default "ops")
-  -account-id <id>      account sqid, matched as a sqid ONLY
-  -console    <origin>  console to act through (default: the only logged-in one)
-
-create-only flags:
-
-  -kind          <k>        route class: instance (default) | service | static.
-                             A static record serves a file tree straight off
-                             its channel pointer — no process, no upstream —
-                             which is what "carlos deploy -kind static" mints
-                             for an app's platform host
-  -addr          <a:p,...>  comma-separated TCP upstream set, host:port each
-                             (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means
-                             the platform's own default upstream
-  -health-path   <p>        states the WHOLE probe alongside -health-status
-                             (default "/"); honoured for a single -addr too
-                             — that is exactly how you probe one
-  -health-status <n>        probe's expected response status (default 200);
-                             fields neither flag names take the platform's
-                             own defaults, not "unset"
-
-list-only flags:
-
-  -match  <substr>  only hosts containing this substring
-  -health <slug>    only this state: running, serving, setting-up, asleep,
-                     no-readings, not-responding, failed
+box's reconcile pass materializes the route.
 
 set-channel moves ONE route onto a different release channel. The channel
 lives in the instance record, which the box converges the route from every
-pass — so this is the verb that changes it, not "carlos route -channel",
+pass — so this is the verb that changes it, not "carlos route --channel",
 which edits a row the next reconcile overwrites. A move that the app's
 pipeline gates is proposed and finished in the console, like a promote.
 
 set-upstreams-only flags:
 
-  -addrs         <a:p,...>  comma-separated TCP upstream set, host:port each,
+  --addrs         <a:p,...>  comma-separated TCP upstream set, host:port each,
                              replacing the record's whole upstream set;
                              omitted leaves the existing set alone, an
-                             explicit -addrs "" clears it to empty (refused
+                             explicit --addrs "" clears it to empty (refused
                              with a 400 for a kind:instance record — emptying
                              an addr-backed instance route reverts it to a
                              socket-backed shape, and the DerivesPaths rail
                              refuses that transition in place; delete and
                              re-create instead)
-  -health-path   <p>        states the WHOLE probe block, replacing whatever
+  --health-path   <p>        states the WHOLE probe block, replacing whatever
                              was there — NOT a per-field update: a field
                              neither flag names reverts to the platform's own
                              default, even if a prior probe had set it
-  -health-status <n>        probe's expected response status; -health-path
-                             and -health-status may be given together or
+  --health-status <n>        probe's expected response status; --health-path
+                             and --health-status may be given together or
                              alone — either one, given at all, replaces the
                              whole probe (omitting both leaves the existing
                              probe untouched)
@@ -284,7 +232,7 @@ func requireAPISession(verb, consoleFlag string) *apiSession {
 	if sess == nil {
 		log.Fatalf("carlos instances %s works through a console, and this shell is in direct bucket mode\n"+
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Instance records are\n"+
-			"console-authorized writes; unset the store env and run: carlos auth login -console <url>.\n"+
+			"console-authorized writes; unset the store env and run: carlos auth login --console <url>.\n"+
 			"To place a route by hand on THIS box, use carlos add instead", verb)
 	}
 	return sess
@@ -292,17 +240,18 @@ func requireAPISession(verb, consoleFlag string) *apiSession {
 
 func runInstancesCreate(args []string) {
 	fs := flag.NewFlagSet("instances create", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
-	channel := fs.String("channel", "", "release channel the instance follows (default: the manifest's, then stable)")
+	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then stable)")
 	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
-	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
+	healthPath := fs.String("health-path", "", "states the whole probe alongside --health-status: request path (default \"/\"); honoured for a single --addr too")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
 	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
@@ -325,12 +274,12 @@ func runInstancesCreate(args []string) {
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
 }
 
-// parseAddrList splits a comma-separated -addr/-addrs flag into the wire's
+// parseAddrList splits a comma-separated --addr/--addrs flag into the wire's
 // []string, trimming whitespace and dropping empty elements the same way
-// -regions' comma-split does (instances_cli.go's runInstancesEnable). given
+// --regions' comma-split does (instances_cli.go's runInstancesEnable). given
 // is fs.Visit's "was this flag on the command line at all" — an absent flag
 // must return nil (the wire's "leave/default", not an empty, explicit list),
-// which a bare `raw == ""` check cannot tell apart from `-addr ""`.
+// which a bare `raw == ""` check cannot tell apart from `--addr ""`.
 func parseAddrList(raw string, given bool) []string {
 	if !given {
 		return nil
@@ -344,8 +293,8 @@ func parseAddrList(raw string, given bool) []string {
 	return out
 }
 
-// parseProbeFlags builds the wire's optional probe block from -health-path/
-// -health-status: nil when NEITHER flag was given (leave/default, matching
+// parseProbeFlags builds the wire's optional probe block from --health-path/
+// --health-status: nil when NEITHER flag was given (leave/default, matching
 // parseAddrList's given-vs-absent split), populated when either was — a
 // caller may set only the path, only the status, or both, and this is where
 // that distinction is made before it reaches the request struct's `omitempty`
@@ -377,12 +326,13 @@ func upstreamsCell(ups []apiUpstreamState) string {
 
 func runInstancesList(args []string) {
 	fs := flag.NewFlagSet("instances list", flag.ExitOnError)
-	app := fs.String("app", "", "app whose instance records to list")
+	app := appFlag(fs, "app whose instance records to list")
 	match := fs.String("match", "", "only hosts containing this substring")
 	health := fs.String("health", "", "only this state: running, serving, setting-up, asleep, no-readings, not-responding, failed")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	sess := requireAPISession("list", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -404,7 +354,7 @@ func runInstancesList(args []string) {
 	if truncated {
 		mutedf(stdout, "(truncated at 500 records)")
 	}
-	// total is the server's count of every record matching -match/-health, not
+	// total is the server's count of every record matching --match/--health, not
 	// just the page returned above — worth a line only when a filter is
 	// active AND the console actually reported one (a pre-Task-9 console
 	// sends no "total" field, which decodes as 0; treated as unknown here
@@ -417,11 +367,12 @@ func runInstancesList(args []string) {
 
 func runInstancesDelete(args []string) {
 	fs := flag.NewFlagSet("instances delete", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose record to retire")
 	consoleFlag := fs.String("console", "", "console to delete through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
@@ -441,11 +392,11 @@ func runInstancesDelete(args []string) {
 // front over handleAPIInstanceUpdate's PATCH (Task 7, issue #152): repoint a
 // live instance's upstream set and/or its probe without a box shell. Unlike
 // create/list/delete this is an update to an ALREADY-provisioned record, so
-// there is deliberately no -region/-channel here — those have their own
+// there is deliberately no --region/--channel here — those have their own
 // doors (placement, and there is none for channel via this record; see
 // spec §9).
 //
-// Neither -addrs nor a -health-* flag is required by this parser: the
+// Neither --addrs nor a --health-* flag is required by this parser: the
 // console's own refusal ("nothing to update — send addrs, probe, steering,
 // or a combination") is left to fire when a caller gives neither, so that
 // refusal's wording
@@ -454,14 +405,15 @@ func runInstancesDelete(args []string) {
 // operator guidance, not something to summarize).
 func runInstancesSetUpstreams(args []string) {
 	fs := flag.NewFlagSet("instances set-upstreams", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose upstream set to repoint")
-	addrsFlag := fs.String("addrs", "", "comma-separated TCP upstream set, host:port each, replacing the record's whole upstream set; omitted leaves the existing set alone; an explicit -addrs \"\" clears it (400 for a kind:instance record — the DerivesPaths rail refuses that shape transition in place)")
+	addrsFlag := fs.String("addrs", "", "comma-separated TCP upstream set, host:port each, replacing the record's whole upstream set; omitted leaves the existing set alone; an explicit --addrs \"\" clears it (400 for a kind:instance record — the DerivesPaths rail refuses that shape transition in place)")
 	healthPath := fs.String("health-path", "", "states the WHOLE probe block, replacing whatever was there — not a per-field update; a field neither flag names reverts to the platform's own default")
-	healthStatus := fs.Int("health-status", 0, "probe's expected response status; either -health-path or -health-status, given at all, replaces the whole probe")
+	healthStatus := fs.Int("health-status", 0, "probe's expected response status; either --health-path or --health-status, given at all, replaces the whole probe")
 	consoleFlag := fs.String("console", "", "console to update through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
 		log.Fatal(instancesRecordsUsage)
@@ -472,7 +424,7 @@ func runInstancesSetUpstreams(args []string) {
 	if set["addrs"] {
 		list := parseAddrList(*addrsFlag, true)
 		if list == nil {
-			// -addrs given but empty (or all-whitespace) — the wire's explicit
+			// --addrs given but empty (or all-whitespace) — the wire's explicit
 			// "clear the set" spelling ("addrs":[]), not "leave it alone"
 			// (which is what a nil *[]string would mean). parseAddrList's
 			// given=true already tells nil from absent for this caller;
@@ -511,12 +463,12 @@ func requireSteeringAPISession(consoleFlag string) *apiSession {
 		log.Fatal("carlos steering works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Steering is a console-authorized\n" +
 			"write, the same family instance records belong to; unset the store env and run:\n" +
-			"carlos auth login -console <url>.")
+			"carlos auth login --console <url>.")
 	}
 	return sess
 }
 
-const steeringUsage = `usage: carlos steering -app <a> -host <h> latency|off
+const steeringUsage = `usage: carlos steering --app <a> --host <h> latency|off
 
 Sets an instance's DNS steering opt-in — a top-level verb, not an
 "instances" sub-verb, because unlike set-upstreams this is not repointing a
@@ -527,14 +479,7 @@ requester at all.
             edge answers, instead of today's single static answer
   off       clear the opt-in — back to today's static per-host answer
 
-flags:
-  -app        <a>       app the instance belongs to
-  -host       <h>       instance host to steer
-  -account    <a>       account (sqid or name; default "ops")
-  -account-id <id>      account sqid, matched as a sqid ONLY
-  -console    <origin>  console to act through (default: the only logged-in one)
-
-v1 constraint: steering requires the shared pool (-pool "" on the app's
+v1 constraint: steering requires the shared pool (--pool "" on the app's
 instances manifest). A pool-scoped route is refused with a 409 naming this —
 pool-scoped steering is a recorded future, not v1.
 
@@ -550,7 +495,7 @@ opt-in, it does not turn steering ON for the fleet.
 // runSteering is `carlos steering` — the CLI front over
 // handleAPIInstanceUpdate's PATCH steering field (Task 3,
 // multi-region-steering plan). It follows set-upstreams' shape (signed-in
-// only, the same -app/-host/-account/-console flags) but resolves its
+// only, the same --app/--host/--account/--console flags) but resolves its
 // session through requireSteeringAPISession rather than requireAPISession,
 // since it is a top-level verb, not an "instances" sub-verb — see that
 // function's own comment. The one other difference: the value is a bare
@@ -565,11 +510,12 @@ opt-in, it does not turn steering ON for the fleet.
 // it here would throw that away.
 func runSteering(args []string) {
 	fs := flag.NewFlagSet("steering", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host to steer")
 	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, steeringUsage)
 	fs.Parse(args)
 	if *host == "" || fs.NArg() != 1 {
 		log.Fatal(steeringUsage)
@@ -607,16 +553,17 @@ func runSteering(args []string) {
 //
 // The record is where a route's channel LIVES (the provisioning reconciler
 // converges the registry row from it every pass), which is why this is an
-// instances verb and not `carlos route -channel`: that one edits a row the
+// instances verb and not `carlos route --channel`: that one edits a row the
 // next reconcile overwrites, and says so.
 func runInstancesSetChannel(args []string) {
 	fs := flag.NewFlagSet("instances set-channel", flag.ExitOnError)
-	app := fs.String("app", "", "app the instance belongs to")
+	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose channel to change")
-	channel := fs.String("channel", "", "release channel the route should follow")
+	channel := channelFlag(fs, "release channel the route should follow")
 	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" || *channel == "" {
 		log.Fatal(instancesRecordsUsage)

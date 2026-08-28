@@ -30,9 +30,9 @@ func parsePolicy(t *testing.T, s string) policyDoc {
 // drops either must fail a test, not a review (spec §4).
 func TestPolicyCarriesBothIsolationRails(t *testing.T) {
 	got, err := SendPolicyJSON(
-		[]string{"arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com"},
+		[]string{"arn:aws:ses:eu-west-1:1:identity/harbourmail.bag.oncarlos.com"},
 		nil,
-		[]string{"seapointish.bag.oncarlos.com"})
+		[]string{"harbourmail.bag.oncarlos.com"})
 	if err != nil {
 		t.Fatalf("SendPolicyJSON: %v", err)
 	}
@@ -47,11 +47,11 @@ func TestPolicyCarriesBothIsolationRails(t *testing.T) {
 	if len(st.Action) != 1 || st.Action[0] != "ses:SendRawEmail" {
 		t.Fatalf("Action = %v, want [ses:SendRawEmail] — the contract is SMTP-only", st.Action)
 	}
-	if len(st.Resource) != 1 || st.Resource[0] != "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com" {
+	if len(st.Resource) != 1 || st.Resource[0] != "arn:aws:ses:eu-west-1:1:identity/harbourmail.bag.oncarlos.com" {
 		t.Fatalf("Resource = %v — rail one is missing or wrong", st.Resource)
 	}
 	from := st.Condition["StringLike"]["ses:FromAddress"]
-	if len(from) != 1 || from[0] != "*@seapointish.bag.oncarlos.com" {
+	if len(from) != 1 || from[0] != "*@harbourmail.bag.oncarlos.com" {
 		t.Fatalf("ses:FromAddress = %v — rail two is missing or wrong", from)
 	}
 }
@@ -289,9 +289,9 @@ func TestPolicyRefusesARNWildcards(t *testing.T) {
 // Legitimate production shape must pass: real 12-digit account ID, valid region.
 func TestPolicyAcceptsLegitimateARN(t *testing.T) {
 	_, err := SendPolicyJSON(
-		[]string{"arn:aws:ses:eu-west-1:123456789012:identity/seapointish.bag.oncarlos.com"},
+		[]string{"arn:aws:ses:eu-west-1:123456789012:identity/harbourmail.bag.oncarlos.com"},
 		nil,
-		[]string{"seapointish.bag.oncarlos.com"})
+		[]string{"harbourmail.bag.oncarlos.com"})
 	if err != nil {
 		t.Fatalf("SendPolicyJSON rejected legitimate ARN: %v", err)
 	}
@@ -304,13 +304,13 @@ func TestTenantNameIsPrefixed(t *testing.T) {
 }
 
 func TestUserNamesAreStableAndDistinct(t *testing.T) {
-	if got, want := UserName("bag", "seapointish"), "carlos-mail-bag-seapointish"; got != want {
+	if got, want := UserName("bag", "harbourmail"), "carlos-mail-bag-harbourmail"; got != want {
 		t.Fatalf("UserName = %q, want %q", got, want)
 	}
 	// A standalone credential MUST NOT share the delivered user: IAM allows
 	// two access keys per user and both slots are spent on the delivered key
 	// plus the rotation overlap.
-	if StandaloneUserName("bag", "seapointish", "laptop") == UserName("bag", "seapointish") {
+	if StandaloneUserName("bag", "harbourmail", "laptop") == UserName("bag", "harbourmail") {
 		t.Fatal("standalone credential collided with the delivered user")
 	}
 	// App names allow hyphens, so ensure no collision with a different separator.

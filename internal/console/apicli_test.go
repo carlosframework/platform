@@ -432,7 +432,7 @@ func TestAPIAccountSqidNameCollisionRefused(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, "bab") || !strings.Contains(msg, "bac") || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("collision error = %q, want both candidates and -account-id named", msg)
+		t.Fatalf("collision error = %q, want both candidates and --account-id named", msg)
 	}
 
 	// -account-id settles it: as a sqid, "bab" is the ops account alone.
@@ -467,7 +467,7 @@ func TestAPIAccountAmbiguousNameRefused(t *testing.T) {
 		t.Fatalf("ambiguous-name error = %q, want both %q and %q named", msg, sqidA, sqidB)
 	}
 	if !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous-name error = %q, want it to name the -account-id flag", msg)
+		t.Fatalf("ambiguous-name error = %q, want it to name the --account-id flag", msg)
 	}
 }
 
@@ -498,7 +498,7 @@ func TestAPIAccountExactSqid(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, sqidA) || !strings.Contains(msg, sqidB) || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous error = %q, want both sqids and -account-id named", msg)
+		t.Fatalf("ambiguous error = %q, want both sqids and --account-id named", msg)
 	}
 
 	// The sqid, exactly, resolves to the account that holds the app.
@@ -594,6 +594,42 @@ func TestAPIPromoteHappy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("events = %v, want a promote row whose detail names the CLI", events)
+	}
+}
+
+// TestAPIPromotePipelinedChannelNamesItselfInTo: the promote door's "to"
+// field is PromoteResult.To, which was the target channel's RUNG — and an
+// app-defined channel is not a rung, so a pipelined promotion answered with
+// "to": "". The CLI does not print it (it prints what it asked for), but the
+// field is the API's own record of where the build went, and "" is a worse
+// answer than the channel's name for every other client. Wire-additive: a
+// fuller string where an empty one used to sit.
+func TestAPIPromotePipelinedChannelNamesItselfInTo(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-pipelined")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "piped"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	if status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/pipeline",
+		map[string]any{"channels": []map[string]any{{"name": "edge"}, {"name": "production"}}}, token); status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+	shipVersion(t, fx, "piped", "abc1234")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/promote",
+		map[string]string{"version": "abc1234", "channel": "edge"}, token); status != http.StatusOK {
+		t.Fatalf("promote to edge = %d %v", status, out)
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/promote",
+		map[string]string{"version": "abc1234", "channel": "production"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("promote to production = %d %v", status, out)
+	}
+	if got := str(t, out, "to"); got != "production" {
+		t.Errorf("promote body to = %q, want %q: %v", got, "production", out)
+	}
+	if got := str(t, out, "from"); got != "edge" {
+		t.Errorf("promote body from = %q, want %q: %v", got, "edge", out)
 	}
 }
 
@@ -2465,7 +2501,7 @@ func TestClaimAppPlacementWriteFailureDoesNotUndoClaim(t *testing.T) {
 	}
 
 	acct := &Account{ID: OpsAccountID, Sqid: fx.sqid}
-	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi")
+	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi", false)
 	if outcome != claimOK {
 		t.Fatalf("claimApp outcome = %v, want claimOK — the claim itself must still succeed", outcome)
 	}
@@ -2644,5 +2680,109 @@ func TestAPICreateAppRateLimit(t *testing.T) {
 		url.Values{"name": {"via-browser"}, "csrf": {sessionToken(t, fx, browser)}})
 	if has, err := fx.st.HasAppIn(OpsAccountID, "via-browser"); err != nil || !has {
 		t.Fatalf("browser claim after CLI budget spent = %v %v, want true", has, err)
+	}
+}
+
+// TestAPIShipEchoesTheBuildProbe: `carlos deploy` learns the app's build
+// probe from the ship it was already making — no second door, no second
+// round trip — so the watch can poll the app's own build report instead of
+// the edge's route-row header. It has to ride BOTH ship answers: a repeated
+// deploy of bytes already shipped short-circuits to 200, and that deploy
+// still has a watch to run.
+func TestAPIShipEchoesTheBuildProbe(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-probe")
+	payload := randomBytes(t, 256)
+	parts := []shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}}
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token, parts)
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if out["build_probe"] != "/healthz" {
+		t.Fatalf("ship body build_probe = %v, want /healthz — the deploy watch has no other way to learn it", out["build_probe"])
+	}
+
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusOK {
+		t.Fatalf("re-ship of identical bytes = %d %v, want 200", status, out)
+	}
+	if out["build_probe"] != "/healthz" {
+		t.Fatalf("no-op ship body build_probe = %v, want /healthz (that deploy still watches)", out["build_probe"])
+	}
+}
+
+// TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared: every ship the fleet does
+// today answers byte for byte as it did — the key is absent, and a CLI
+// decoding it gets "" and keeps the header watch.
+func TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-noprobe")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 256)}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if _, present := out["build_probe"]; present {
+		t.Fatalf("ship body carries build_probe for an app that declares none: %v", out)
+	}
+}
+
+// TestAPIShipRefusesAnUnreadableAppRow pins the ruling the ship door's ONE
+// app-row read follows: it fails CLOSED.
+//
+// This test used to assert the opposite (TestAPIShipSurvivesAnUnreadableBuildProbe,
+// task 6): the build-probe echo read the row AFTER release.Ship had stored the
+// bytes, and there the only honest answer was to degrade — refusing a
+// successful upload over a metadata read would have been a lie about what
+// happened. That premise is gone. The control-plane checks need the same row
+// BEFORE a byte is written, so the read moved up and the two columns are read
+// once, together; and an unreadable row is now a question the guard cannot
+// answer, on the one app where the wrong answer ships an amd64 binary to a
+// Graviton box. Refusing costs the caller a retry and leaves nothing
+// half-done.
+//
+// The column is dropped rather than the database closed: closing it would
+// fail the token lookup and the app 404 long before the ship handler reached
+// this read. Dropping ONE column leaves every earlier gate working and fails
+// exactly AppFlags.
+func TestAPIShipRefusesAnUnreadableAppRow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-probe-blip")
+	if _, err := fx.st.db.Exec(`ALTER TABLE apps DROP COLUMN build_probe`); err != nil {
+		t.Fatalf("drop the probe column: %v", err)
+	}
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 256)}})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("ship with an unreadable app row = %d %v, want 503 — the flag check cannot fall through", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "nothing was shipped") {
+		t.Fatalf("refusal %q does not tell the caller the upload did not land", msg)
+	}
+	// And it really did not land: a refusal that stores the release anyway is
+	// the worst of both answers.
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "abc1234"); err == nil {
+		t.Fatal("the release was stored despite the 503")
 	}
 }

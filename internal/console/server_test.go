@@ -23,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // consoleFixture is a whole console: fixture platform (registry + bucket
@@ -302,6 +303,29 @@ func TestConsoleE2E(t *testing.T) {
 	}
 }
 
+// TestHealthzCarriesTheBuild: the console's own build, from the PROCESS.
+//
+// This is the deploy watch's exit criterion, and it exists because both cheap
+// answers lie. X-Carlos-Version is stamped by the EDGE from the route row
+// (edge.go:1336), so adoption sets it while the old process keeps serving;
+// `systemctl is-active` says "active" for a process started from the previous
+// version just as happily (tito, 2026-08-09, seconds after adopt and restart
+// both reported success). Only the running process can answer this.
+func TestHealthzCarriesTheBuild(t *testing.T) {
+	fx := newConsoleFixture(t)
+	status, _, body := get(t, &http.Client{}, fx.ts.URL+"/healthz")
+	if status != 200 {
+		t.Fatalf("/healthz = %d, want 200", status)
+	}
+	if !strings.Contains(body, "ok") {
+		t.Fatalf("/healthz body = %q, want it to still start with ok (vet and the edge probe read this)", body)
+	}
+	fields := strings.Fields(body)
+	if len(fields) != 2 || fields[1] != version.Build {
+		t.Fatalf("/healthz body = %q, want exactly \"ok %s\" — the watch matches a whitespace-delimited token", body, version.Build)
+	}
+}
+
 var confirmLinkRe = regexp.MustCompile(`https?://[^\s"]+/auth/confirm\?token=[A-Za-z0-9_%.~-]+`)
 
 func TestReturningSignInViaConfirmationLink(t *testing.T) {
@@ -455,8 +479,8 @@ func TestCreateApp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Nothing shipped yet",
-		"carlos ship -app zephyr -version $(git rev-parse --short HEAD) -target linux-arm64",
-		"carlos ship -app zephyr -kind static -version v1",
+		"carlos ship --app zephyr --version $(git rev-parse --short HEAD) --target linux-arm64",
+		"carlos ship --app zephyr --kind static --version v1",
 		"promoted to channels from this page",
 	} {
 		if !strings.Contains(rbody, want) {
@@ -468,10 +492,14 @@ func TestCreateApp(t *testing.T) {
 		t.Fatalf("AppsIn = %v %v, want zephyr claimed in the account", apps, err)
 	}
 
-	// Taken is taken WITHIN THE ACCOUNT: the name just claimed, a name the
-	// pre-accounts grants hold, and a name whose releases already sit in the
-	// bucket — all the same "taken". (Another ACCOUNT claiming the same name
-	// is not a conflict; that's TestSameAppNameInTwoAccounts.)
+	// Taken is taken WITHIN THE ACCOUNT: the name just claimed and a name the
+	// pre-accounts grants hold are both "taken". (Another ACCOUNT claiming the
+	// same name is not a conflict; that's TestSameAppNameInTwoAccounts.)
+	//
+	// "orphan" — releases already in the bucket under THIS account's own
+	// prefix and no row — is no longer among them: since #79 an OWNER may
+	// claim such a name, because those objects are the account's own release
+	// history rather than a stranger's (apps_claim_test.go).
 	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, release.Manifest{
 		Schema: 1, App: "orphan", Version: "v1", Kind: "binary",
 		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "orphan"}},
@@ -481,13 +509,20 @@ func TestCreateApp(t *testing.T) {
 	if err := fx.st.Grant("cli@keymail.dev", "cligranted"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"zephyr", "kass", "orphan", "cligranted"} {
+	for _, name := range []string{"zephyr", "kass", "cligranted"} {
 		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/apps/new") {
 			t.Fatalf("claim %s = %d -> %q, want 303 -> the create form", name, status, loc)
 		}
 		if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
 			t.Fatalf("claim %s: no taken flash", name)
 		}
+	}
+
+	// The #79 exemption, through the browser door: paul owns this account, so
+	// the orphaned bucket objects under apps/bab/orphan/ are his to adopt and
+	// the claim lands on the app page like any other.
+	if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"orphan"}}); status != http.StatusSeeOther || loc != fx.path("/apps/orphan") {
+		t.Fatalf("owner claim of orphan = %d -> %q, want 303 -> /apps/orphan (#79)", status, loc)
 	}
 
 	// Invalid names refused; CSRF enforced.
@@ -646,8 +681,8 @@ func TestInstancesEmptyStateHintsStable(t *testing.T) {
 	}
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/routeless/instances"))
-	if !strings.Contains(body, "-channel stable") {
-		t.Fatalf("routeless app's Running empty state missing -channel stable:\n%s", body)
+	if !strings.Contains(body, "--channel stable") {
+		t.Fatalf("routeless app's Running empty state missing --channel stable:\n%s", body)
 	}
 	if strings.Contains(body, "canary/") {
 		t.Fatalf("routeless app's Running empty state still points at a canary channel:\n%s", body)
@@ -1095,7 +1130,7 @@ func TestCanaryFlow(t *testing.T) {
 	// reader there — the whole point of the instances API path.
 	for _, want := range []string{
 		"Created canary rc", "no safety delay", "canary/rc",
-		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
+		"carlos instances enable --app kass", "carlos instances create --app kass", "--channel canary/rc",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("post-create page missing %q in:\n%s", want, body)
@@ -1509,7 +1544,9 @@ func TestAppPageBackfillsAccountManifest(t *testing.T) {
 
 // TestDomainViewStates is the pure Domains-row builder over route fixtures:
 // type from the platform flag, unknown DNS as "" (rendered em-dash),
-// guidance ONLY for non-pointing custom domains, canary labeling preserved.
+// guidance ONLY for non-pointing custom domains — except "unresolved" (our
+// lookup failed; guidance would blame the member for our outage) — canary
+// labeling preserved.
 func TestDomainViewStates(t *testing.T) {
 	edge := DNSTargets{EdgeIPs: []string{"203.0.113.7", "198.51.100.9"}}
 	renew := time.Date(2026, 10, 12, 3, 0, 0, 0, time.UTC).Unix()
@@ -1539,6 +1576,10 @@ func TestDomainViewStates(t *testing.T) {
 			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "pointing"},
 			edge,
 			DomainView{Domain: "kass.training", Type: "custom", DNS: "pointing", TLS: "ready"}},
+		{"custom unresolved: our lookup failed, no guidance — not the member's problem",
+			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "unresolved"},
+			edge,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "unresolved", TLS: "ready"}},
 		{"platform elsewhere: never guided (we made this domain; guidance is for THEIR dns)",
 			registry.Route{Host: "kass.bab.oncarlos.com", Platform: true, Status: "ready", DNSStatus: "elsewhere"},
 			edge,

@@ -335,22 +335,22 @@ func PipelinePromotionAllowed(p *Pipeline, from, to string) error {
 	i := p.Index(to)
 	if i < 0 {
 		if len(p.Channels) == 1 {
-			return fmt.Errorf("%q is not one of this app's channels — it has one channel (%s); `carlos pipeline` sets up more, or -hotfix points outside the pipeline",
+			return fmt.Errorf("%q is not one of this app's channels — it has one channel (%s); `carlos pipeline` sets up more, or --hotfix points outside the pipeline",
 				to, p.Entry())
 		}
-		return fmt.Errorf("%q is not one of this app's channels (%s) — use -hotfix to point a channel outside the pipeline",
+		return fmt.Errorf("%q is not one of this app's channels (%s) — use --hotfix to point a channel outside the pipeline",
 			to, strings.Join(names, ", "))
 	}
 	if i == 0 {
 		if from == "" {
 			return nil // a fresh build entering the pipeline — deploys land here
 		}
-		return fmt.Errorf("nothing is promoted onto %s — deploys land there, and this build is already on %s; use -hotfix to override",
+		return fmt.Errorf("nothing is promoted onto %s — deploys land there, and this build is already on %s; use --hotfix to override",
 			to, from)
 	}
 	if from == p.Channels[i-1].Name {
 		return nil
 	}
-	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use -hotfix to bypass the order",
+	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use --hotfix to bypass the order",
 		to, p.Channels[i-1].Name, describeRung(from))
 }

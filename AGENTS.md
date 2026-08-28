@@ -4,9 +4,10 @@ Guidance for AI coding agents working in this repository. This is the
 canonical agent-instructions file — tool-specific files (`CLAUDE.md`)
 are pointers to it, so keep it current *here*.
 
-CARLOS platform — bucket-as-control-plane deployment platform. Design docs in
-`docs/superpowers/specs/`, plans in `docs/superpowers/plans/`; read the spec
-behind whatever you touch.
+CARLOS platform — bucket-as-control-plane deployment platform. Design specs and plans
+(`docs/superpowers/{specs,plans}/`, referenced by path throughout the code
+comments) live in the private `platform-infrastructure` repo alongside the
+deployment roots; read the spec behind whatever you touch.
 
 ## Delegation policy (Paul's rule, 2026-08-02)
 
@@ -112,6 +113,14 @@ than commit by commit, while the change can still be turned away.
 
 - **When a storage shape changes, the consumer list is everything that PARSES
   the shape** — not everything that calls the API. (Learned three times.)
+- **A new `carlos` command is not done until `docs/site/cli.md` names it.**
+  `internal/docsite` reads main.go's dispatch switch and fails the gate over a
+  command with no heading on the CLI page, over a fenced example running a verb
+  that no longer exists, and over a `/docs` link whose page or `#fragment` does
+  not resolve. The check is a heading and not a substring on purpose: `route` is
+  a prefix of `routes`, and a substring check let a deleted section pass. The
+  corpus is rendered by `carlosframework/website`, which vendors a copy — so a
+  change here reaches the site only after that repo re-syncs and ships.
 - **Wire-shape changes are additive**: live pointers/manifests exist in
   production buckets; anything written before your change must still parse.
 - **Production channel names are pinned in tests**
@@ -168,12 +177,12 @@ than commit by commit, while the change can still be turned away.
 
 ## Deploy reality (2026-08-02; convergence rewritten 2026-08-08)
 
-- Flagship (keymail AWS acct): console, kass, keymail, platform-site. Ship via
-  `scripts/ship-app.sh` / `promote-app.sh` in the pinfra checkout — the signing
-  key comes from SSM inside the script, never a terminal.
-- Tito production is self-hosted CARLOS on `carlos-tito-ie` (titogo AWS acct).
-- keymail.dev deploys via `carlos ship`/`promote` (account `bae`), NOT via its
-  repo's legacy `deploy/deploy.sh` — see that repo's CLAUDE.md.
+- Deployment-specific facts (which apps live where, box names, accounts,
+  ship/promote scripts) live in the private `platform-infrastructure`
+  repo, not here. The signing key comes from the deployment's secret store
+  inside those scripts, never a terminal.
+- keymail.dev deploys via `carlos ship`/`promote`, NOT via its repo's legacy
+  `deploy/deploy.sh` — see that repo's CLAUDE.md.
 - **Since main 1fba18f (PR #108, live both boxes 2026-08-08): convergence is
   seconds, not ticks.** Console-mediated writes bump `control/serial`; boxes
   poll it at 2s and run the full pass set. Direct-bucket promotes (pinfra

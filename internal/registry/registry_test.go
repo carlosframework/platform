@@ -2470,3 +2470,57 @@ func TestWildcardDomains(t *testing.T) {
 		t.Fatalf("after delete: %+v", got)
 	}
 }
+
+// #207: the snapshot gate must hold across the stamps the box rewrites on
+// its own clock — otherwise every 5-minute tick is a "change" and the
+// 8-generation history is 40 minutes deep instead of 8 changes deep. A
+// real DNS status flip, by contrast, still moves it.
+func TestSnapshotFingerprintIgnoresSchedulingChurn(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "app.example.com", Kind: "instance", App: "app",
+		Addr: "127.0.0.1:8091", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetDNSStatus("app.example.com", "ok", 1000); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetNextDue("app.example.com", 4242); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetDNSStatus("app.example.com", "ok", 2000); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("SnapshotFingerprint moved on next_due/dns_checked_at churn (%s -> %s) — the snapshot pass would write every tick", before, after)
+	}
+	if err := reg.SetDNSStatus("app.example.com", "mismatch", 3000); err != nil {
+		t.Fatal(err)
+	}
+	flipped, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flipped == before {
+		t.Fatal("a dns_status change is invisible to SnapshotFingerprint")
+	}
+}
+
+// The skip list is by column NAME, so a churn column must actually exist in
+// routeCols — a rename would silently stop excluding it.
+func TestSnapshotChurnColsExist(t *testing.T) {
+	for col := range snapshotChurnCols {
+		if !strings.Contains(routeCols, col) {
+			t.Errorf("snapshotChurnCols names %q, which is not in routeCols", col)
+		}
+	}
+}

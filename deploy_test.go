@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,7 +31,7 @@ func TestResolveDeployChannel(t *testing.T) {
 	}
 	recs[1].Channel = "edge"
 	if _, _, err := resolveDeployChannel(recs, "", ""); err == nil {
-		t.Fatal("two channels with no -channel/-host must error")
+		t.Fatal("two channels with no --channel/--host must error")
 	}
 	ch, hosts, err = resolveDeployChannel(recs, "b.test", "")
 	if err != nil || ch != "edge" || len(hosts) != 1 || hosts[0] != "b.test" {
@@ -76,7 +77,7 @@ func TestFilterChannelHosts(t *testing.T) {
 		t.Fatalf("b.test follows beta, not edge — must not appear: %v", hosts)
 	}
 	if _, err := filterChannelHosts(recs, "edge", "typo.test"); err == nil {
-		t.Fatal("a -host naming no instance at all must error")
+		t.Fatal("a --host naming no instance at all must error")
 	} else if !strings.Contains(err.Error(), "typo.test") {
 		t.Fatalf("error must name the offending host: %v", err)
 	}
@@ -91,20 +92,20 @@ func TestFilterChannelHosts(t *testing.T) {
 func TestStaticDeployHosts(t *testing.T) {
 	hosts, err := staticDeployHosts("carlosframework.com", nil)
 	if err != nil || len(hosts) != 1 || hosts[0] != "carlosframework.com" {
-		t.Fatalf("with -host: %v %v", hosts, err)
+		t.Fatalf("with --host: %v %v", hosts, err)
 	}
 	recs := []apiInstanceRecord{{Host: "a.example.test", Kind: "static"}, {Host: "b.example.test", Kind: "static"}}
 	hosts, err = staticDeployHosts("", recs)
 	if err != nil || len(hosts) != 2 || hosts[0] != "a.example.test" || hosts[1] != "b.example.test" {
-		t.Fatalf("no -host, records present: %v %v, want both record hosts watched", hosts, err)
+		t.Fatalf("no --host, records present: %v %v, want both record hosts watched", hosts, err)
 	}
 	_, err = staticDeployHosts("", nil)
 	if err == nil {
-		t.Fatal("an app with no records and no -host must be refused")
+		t.Fatal("an app with no records and no --host must be refused")
 	}
 	for _, want := range []string{
 		"no instance records",
-		"-host carlosframework.com",
+		"--host carlosframework.com",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal must mention %q:\n%s", want, err)
@@ -121,7 +122,7 @@ func TestStaticDeployChannel(t *testing.T) {
 	}
 	_, err = staticDeployChannel(nil)
 	if err == nil || !strings.Contains(err.Error(), "-channel") {
-		t.Fatalf("no channels must be refused, asking for -channel: %v", err)
+		t.Fatalf("no channels must be refused, asking for --channel: %v", err)
 	}
 	// A single channel the console could not verify is NOT a resolution: the
 	// channels endpoint reports it as a row with an error, and promoting onto
@@ -194,11 +195,11 @@ func TestDeployTargetsStaticVsBinary(t *testing.T) {
 	// Static, no instances, explicit -channel: the channels API is not needed.
 	ch, _, static, err = deployTargets(nil, "static", "canary/other", "site.test", noChannels)
 	if err != nil || ch != "canary/other" || !static {
-		t.Fatalf("static/-channel: %q %v %v", ch, static, err)
+		t.Fatalf("static/--channel: %q %v %v", ch, static, err)
 	}
 	// Static, no instances, no -host: refused.
 	if _, _, _, err = deployTargets(nil, "static", "canary/site", "", noChannels); err == nil {
-		t.Fatal("static with no instances and no -host must be refused")
+		t.Fatal("static with no instances and no --host must be refused")
 	}
 
 	// BINARY, no instances, explicit -channel: unchanged from before #112 —
@@ -206,10 +207,10 @@ func TestDeployTargetsStaticVsBinary(t *testing.T) {
 	// hosts so runDeploy prints "promoted, nothing to watch" and exits 0.
 	ch, hosts, static, err = deployTargets(nil, "binary", "canary/dev", "", noChannels)
 	if err != nil {
-		t.Fatalf("binary/no-instances/-channel must not error: %v", err)
+		t.Fatalf("binary/no-instances/--channel must not error: %v", err)
 	}
 	if ch != "canary/dev" || len(hosts) != 0 || static {
-		t.Fatalf("binary/no-instances/-channel: %q %v static=%v", ch, hosts, static)
+		t.Fatalf("binary/no-instances/--channel: %q %v static=%v", ch, hosts, static)
 	}
 	// BINARY, no instances, no -channel, NO pipeline: still the old "create
 	// one" refusal, never the static one — the channels API IS now
@@ -510,7 +511,7 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 			asked = append(asked, host)
 			return "wake failed: nothing is promoted for this instance's channel"
 		},
-		logsHint: "carlos logs -app lpay -account bde -stream platform",
+		logsHint: "carlos logs --app ledgerpay --account bde --stream platform",
 	}
 	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
 		50*time.Millisecond, 10*time.Millisecond, diag)
@@ -519,7 +520,7 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 	}
 	for _, want := range []string{
 		"wake failed: nothing is promoted",
-		"full timeline: carlos logs -app lpay -account bde -stream platform",
+		"full timeline: carlos logs --app ledgerpay --account bde --stream platform",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("timeout report missing %q:\n%v", want, err)
@@ -677,6 +678,13 @@ type deployFakeConsole struct {
 	// as a first route, the review#1 case attachUnclaimedHost must read off
 	// the door's own answer rather than assume.
 	attachRouteOverride string
+
+	// shipProbe is the app's build_probe, echoed by the ship door exactly as
+	// handleAPIShip echoes it. "" means the app declares none and the key is
+	// absent from the response — which is also what every console built
+	// before the field existed answers.
+	shipProbe string
+
 	// promoteProposed, when true, makes POST .../promote answer 202 (a
 	// guarded channel's proposal shape, release pipelines v2 §4) instead of
 	// the normal 200 — the RIDER case, Task 11.
@@ -736,10 +744,14 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
 		fc.mu.Lock()
-		ver := fc.shipVersion
+		ver, probe := fc.shipVersion, fc.shipProbe
 		fc.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]string{"version": ver})
+		body := map[string]string{"version": ver}
+		if probe != "" {
+			body["build_probe"] = probe
+		}
+		json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
@@ -787,6 +799,12 @@ func (fc *deployFakeConsole) setAttachRefusal(status int, msg string) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.attachStatus, fc.attachErrMsg = status, msg
+}
+
+func (fc *deployFakeConsole) setShipProbe(probe string) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.shipProbe = probe
 }
 
 func (fc *deployFakeConsole) setAttachRouteOverride(route string) {
@@ -1033,7 +1051,7 @@ func TestDeployExitsHonestlyWhenDNSIsNotPointingYet(t *testing.T) {
 		t.Fatalf("DNS-not-pointing deploy exited 0:\n%s", out)
 	}
 	want := "DNS for " + host + " is not pointing at this deployment yet. Create: " + guide +
-		". Watch with 'carlos domains list -app " + app + " -account ops'; re-run this deploy any time — the shipped release is already promoted."
+		". Watch with 'carlos domains list --app " + app + " --account ops'; re-run this deploy any time — the shipped release is already promoted."
 	if !strings.Contains(string(out), want) {
 		t.Fatalf("exit text = %q, want it to contain %q", out, want)
 	}
@@ -1077,7 +1095,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	for _, want := range []string{
 		"DNS for x.test is pointing here, but the certificate is not issued yet",
 		"re-run this deploy shortly",
-		"carlos domains list -app sitely -account ops",
+		"carlos domains list --app sitely --account ops",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("pointing-arm message = %q, missing %q", msg, want)
@@ -1096,7 +1114,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	for _, want := range []string{
 		"DNS for x.test is not pointing at this deployment yet. Create: create a CNAME",
 		"re-run this deploy any time",
-		"carlos domains list -app sitely -account ops",
+		"carlos domains list --app sitely --account ops",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("not-pointing-arm message = %q, missing %q", msg, want)
@@ -1114,6 +1132,46 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	// A host absent from domains entirely must also fall through.
 	if _, ok := dnsGuidanceMessage(domains, "not-listed.test", "sitely", apiAcct{Seg: "ops"}); ok {
 		t.Fatal("a host absent from domainList must fall through, not print a message")
+	}
+}
+
+// TestDeployDNSGuidanceMessageRefusesToBlameTheMemberForOurLookupFailure
+// pins the third status: "unresolved" means the DNS LOOKUP failed (our
+// resolver, a timeout, a SERVFAIL) — not that the member's record is
+// missing. Printing "DNS ... is not pointing ... Create: ..." here would
+// tell them to fix something that was never wrong; the honest move is the
+// same fall-through as "never checked", so the caller reports the plain
+// watchVersion timeout instead of a guess.
+func TestDeployDNSGuidanceMessageRefusesToBlameTheMemberForOurLookupFailure(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"domains": []map[string]string{
+			{"host": "x.test", "dns_status": "unresolved"},
+		}})
+	}))
+	defer ts.Close()
+	domains, err := newTestSession(ts.URL).domainList(context.Background(), apiAcct{Seg: "ops"}, "sitely")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := dnsGuidanceMessage(domains, "x.test", "sitely", apiAcct{Seg: "ops"}); ok {
+		t.Fatalf("unresolved must fall through, not print a message: ok=%v msg=%q", ok, msg)
+	}
+
+	// Defensive: even if some future server bug stamped guidance alongside
+	// "unresolved", this function must still refuse it rather than trust an
+	// upstream promise it cannot verify.
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"domains": []map[string]string{
+			{"host": "x.test", "dns_status": "unresolved", "guidance": "create a CNAME"},
+		}})
+	}))
+	defer ts2.Close()
+	domains2, err := newTestSession(ts2.URL).domainList(context.Background(), apiAcct{Seg: "ops"}, "sitely")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := dnsGuidanceMessage(domains2, "x.test", "sitely", apiAcct{Seg: "ops"}); ok {
+		t.Fatalf("unresolved with stray guidance must still fall through: ok=%v msg=%q", ok, msg)
 	}
 }
 
@@ -1330,10 +1388,10 @@ func TestDeployTargetsStaticKindAware(t *testing.T) {
 	channelsCalled = false
 	ch, hosts, static, err = deployTargets([]apiInstanceRecord{staticRec}, "static", "", "", channels)
 	if err != nil || !static || len(hosts) != 1 || hosts[0] != "site.example.test" || ch != "canary/site" {
-		t.Fatalf("no -host = ch %q hosts %v static %v err %v, want the record's host watched on the record's channel", ch, hosts, static, err)
+		t.Fatalf("no --host = ch %q hosts %v static %v err %v, want the record's host watched on the record's channel", ch, hosts, static, err)
 	}
 	if channelsCalled {
-		t.Fatal("no -host redeploy consulted the channels listing — the records already agree on a channel")
+		t.Fatal("no --host redeploy consulted the channels listing — the records already agree on a channel")
 	}
 
 	// Records DISAGREEING on a channel resolve nothing: fall through to the
@@ -1707,5 +1765,399 @@ func TestMintPlatformHostForbiddenIsNotUnavailable(t *testing.T) {
 	_, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
 	if err == nil || enableUnavailable(err) {
 		t.Fatalf("err = %v, want an unclassified failure", err)
+	}
+}
+
+// ---- the build probe: watching the app's own report, not the edge's header --
+
+// TestWatchProbeMatchesAWholeToken: the probe body must carry the build as a
+// whitespace-delimited token. Substring matching would let abc123 satisfy a
+// watch for abc1234 — and short git shas make that a real collision, not a
+// theoretical one.
+func TestWatchProbeMatchesAWholeToken(t *testing.T) {
+	var body atomic.Value
+	body.Store("ok abc123")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Errorf("watch dialled %q, want /healthz", r.URL.Path)
+		}
+		if r.URL.Query().Get("carlos-deploy-probe") == "" {
+			t.Error("probe poll carried no cache-buster — the edge caches a proxied 2xx for up to 5 minutes")
+		}
+		fmt.Fprintln(w, body.Load().(string))
+	}))
+	defer srv.Close()
+
+	targets := []watchTarget{{Host: "console.example", Origin: srv.URL, Probe: "/healthz"}}
+	err := watchVersion(io.Discard, targets, "abc1234", 300*time.Millisecond, 50*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal(`watch for abc1234 succeeded against a body of "ok abc123" — substring match, not token match`)
+	}
+
+	body.Store("ok abc1234")
+	if err := watchVersion(io.Discard, targets, "abc1234", 2*time.Second, 50*time.Millisecond, nil); err != nil {
+		t.Fatalf("watch against the matching build = %v, want success", err)
+	}
+}
+
+// TestWatchProbeTimeoutNamesTheBody: a binary built without the version
+// ldflag reports "dev" forever, so the deploy fails while the roll was
+// perfectly healthy. The report has to make that self-diagnosing rather than
+// saying "timed out".
+func TestWatchProbeTimeoutNamesTheBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok dev")
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	targets := []watchTarget{{Host: "console.example", Origin: srv.URL, Probe: "/healthz"}}
+	err := watchVersion(&buf, targets, "abc1234", 100*time.Millisecond, 50*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal("want a timeout")
+	}
+	out := buf.String() + err.Error()
+	if !strings.Contains(out, "dev") {
+		t.Fatalf("timeout report %q does not name what the probe actually said — the ldflags trap stays invisible", out)
+	}
+}
+
+// TestWatchProbeNon2xxIsNotLive: a probe path can answer with the right build
+// in the body and still be failing — the console's own /healthz is served by
+// the same process that would 500. Status gates the success arm on this leg
+// exactly as it does on the header leg.
+func TestWatchProbeNon2xxIsNotLive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintln(w, "ok abc1234")
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	targets := []watchTarget{{Host: "console.example", Origin: srv.URL, Probe: "/healthz"}}
+	err := watchVersion(&buf, targets, "abc1234", 100*time.Millisecond, 50*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal("a 500 whose body names the build must not be reported live")
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("diagnostic must name the failing status: %v", err)
+	}
+	if strings.Contains(buf.String(), "live") {
+		t.Fatalf("must not print live: %q", buf.String())
+	}
+}
+
+// TestWatchWithoutAProbeStillReadsTheHeader: an app that declares no probe
+// keeps today's behaviour byte for byte.
+func TestWatchWithoutAProbeStillReadsTheHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Errorf("header watch dialled %q, want /", r.URL.Path)
+		}
+		w.Header().Set("X-Carlos-Version", "abc1234")
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	targets := []watchTarget{{Host: "app.example", Origin: srv.URL}}
+	if err := watchVersion(io.Discard, targets, "abc1234", 2*time.Second, 50*time.Millisecond, nil); err != nil {
+		t.Fatalf("header watch = %v, want success", err)
+	}
+}
+
+// TestDeployWatchesTheProbeTheShipResponseNames is the whole point of the
+// probe, end to end: the edge's X-Carlos-Version is stamped from the route
+// row, so here it still says the OLD build — exactly what a long-running
+// unit looks like between "adoption moved the symlink" and "the process
+// restarted". The header watch would have reported this deploy live while
+// the old binary was still serving; the probe, answered by the app's own
+// process, is what actually turns green.
+func TestDeployWatchesTheProbeTheShipResponseNames(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	const (
+		app     = "console"
+		host    = "console.example.test"
+		channel = "canary/dev"
+	)
+	fc := newDeployFakeConsole(t, "sha0002")
+	fc.setShipProbe("/healthz")
+	fc.setInstances([]apiInstanceRecord{{Host: host, Channel: channel}})
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var probed atomic.Int64
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The edge answers BOTH legs: the header leg with the stale route-row
+		// version, the probe leg with what the process is really running.
+		w.Header().Set("X-Carlos-Version", "sha0001")
+		if r.URL.Path == "/healthz" {
+			probed.Add(1)
+			fmt.Fprintln(w, "ok sha0002")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	bin := filepath.Join(t.TempDir(), "console")
+	if err := os.WriteFile(bin, []byte("ELF-ish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", "sha0002",
+		"-channel", channel, "-timeout", "5s", bin})
+	out := buf.String()
+
+	if probed.Load() == 0 {
+		t.Fatalf("the watch never polled /healthz — it read the (stale) header instead:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("deploy did not complete against the probe:\n%s", out)
+	}
+}
+
+// TestDeployWithNoProbeStillWatchesTheHeader: a ship response with no
+// build_probe key — every app that declares none, and every console built
+// before the field existed — leaves the header watch exactly as it was.
+func TestDeployWithNoProbeStillWatchesTheHeader(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	const (
+		app     = "titogo"
+		host    = "titogo.example.test"
+		channel = "canary/dev"
+	)
+	fc := newDeployFakeConsole(t, "sha0002")
+	fc.setInstances([]apiInstanceRecord{{Host: host, Channel: channel}})
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var paths sync.Map
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths.Store(r.URL.Path, true)
+		w.Header().Set("X-Carlos-Version", "sha0002")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	bin := filepath.Join(t.TempDir(), "titogo")
+	if err := os.WriteFile(bin, []byte("ELF-ish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", "sha0002",
+		"-channel", channel, "-timeout", "5s", bin})
+	out := buf.String()
+
+	if _, dialled := paths.Load("/healthz"); dialled {
+		t.Fatalf("an app with no probe must never be polled anywhere but /:\n%s", out)
+	}
+	if _, dialled := paths.Load("/"); !dialled {
+		t.Fatalf("the header watch never dialled /:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("header watch did not complete:\n%s", out)
+	}
+}
+
+// TestDeployRefusesAMalformedProbeAndFallsBackToTheHeader pins the re-check
+// on the READ side. Both grammar gates live at the write door; this value
+// arrives from a response and is CONCATENATED onto an origin, so a probe
+// that does not start with "/" is a redirection primitive:
+// "https://" + host + "@evil.example/x" parses host as USERINFO and
+// evil.example as the host, and the watch would report a machine of someone
+// else's choosing as this deploy's build. Degrade to the header watch, say
+// why, and never dial the named host at all.
+func TestDeployRefusesAMalformedProbeAndFallsBackToTheHeader(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	const (
+		app     = "console"
+		host    = "console.example.test"
+		channel = "canary/dev"
+	)
+	fc := newDeployFakeConsole(t, "sha0002")
+	fc.setShipProbe("@evil.example/healthz") // no leading slash: the userinfo trick
+	fc.setInstances([]apiInstanceRecord{{Host: host, Channel: channel}})
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var paths sync.Map
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths.Store(r.URL.Path, true)
+		w.Header().Set("X-Carlos-Version", "sha0002")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	bin := filepath.Join(t.TempDir(), "console")
+	if err := os.WriteFile(bin, []byte("ELF-ish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", "sha0002",
+		"-channel", channel, "-timeout", "5s", bin})
+	out := buf.String()
+
+	if !strings.Contains(out, "ignoring the console's build probe") {
+		t.Fatalf("a malformed probe must be named and dropped, not silently used:\n%s", out)
+	}
+	paths.Range(func(k, _ any) bool {
+		if k.(string) != "/" {
+			t.Errorf("a refused probe was still dialled: %q", k)
+		}
+		return true
+	})
+	if _, dialled := paths.Load("/"); !dialled {
+		t.Fatalf("the header watch never ran:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("deploy must still complete on the header watch:\n%s", out)
+	}
+}
+
+// initGitRepo builds a git repo in a fresh temp dir with one committed file.
+// With dirty=true, the file is then modified so the working tree is dirty;
+// with dirty=false, the tree is left exactly as committed — the branch whose
+// failure mode is "refuses every ordinary deploy" and which nothing else in
+// this suite exercises, since every runDeploy call site passes --version
+// explicitly and CI itself checks out a clean tree. Skips the test if git is
+// unavailable in this environment.
+func initGitRepo(t *testing.T, dirty bool) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "test")
+	f := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(f, []byte("committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "file.txt")
+	run("commit", "-m", "initial")
+	if dirty {
+		if err := os.WriteFile(f, []byte("dirty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// initDirtyGitRepo is initGitRepo(t, true) — kept as its own name since it
+// reads better at call sites that only ever want a dirty tree.
+func initDirtyGitRepo(t *testing.T) string {
+	t.Helper()
+	return initGitRepo(t, true)
+}
+
+// TestDeployRefusesADerivedVersionFromADirtyTree: the default --version is
+// the git short sha, so a dirty tree ships a stamp naming a commit the binary
+// was not built from — which is precisely how a false "verified" happens, and
+// why roll-console.sh refused it. An EXPLICIT --version is the operator saying
+// they mean it and is not second-guessed. The argument is now runDeploy's
+// flagWasSet answer ("the operator typed the flag"), not the value.
+func TestDeployRefusesADerivedVersionFromADirtyTree(t *testing.T) {
+	dir := initDirtyGitRepo(t)
+	err := deployPreflight(dir, false /* --version not typed */)
+	if err == nil {
+		t.Fatal("a dirty tree with a derived version was accepted")
+	}
+	if !strings.Contains(err.Error(), "--version") {
+		t.Fatalf("refusal %q should name the flag that overrides it", err)
+	}
+	if !strings.Contains(err.Error(), dir) {
+		t.Fatalf("refusal %q should name the tree it inspected (%s)", err, dir)
+	}
+	if err := deployPreflight(dir, true /* --version typed */); err != nil {
+		t.Fatalf("an explicit --version from a dirty tree = %v, want accepted", err)
+	}
+}
+
+// TestDeployAcceptsADerivedVersionFromACleanTree: the branch every other
+// test in this file skips over. All 13 runDeploy call sites pass --version
+// explicitly, and CI itself checks out a clean tree, so a preflight that
+// wrongly refused every derived-version deploy from a clean checkout would
+// ship green with nothing else in the suite to catch it.
+func TestDeployAcceptsADerivedVersionFromACleanTree(t *testing.T) {
+	dir := initGitRepo(t, false)
+	if err := deployPreflight(dir, false /* --version not typed */); err != nil {
+		t.Fatalf("a clean tree with a derived version = %v, want accepted", err)
+	}
+}
+
+// TestDeployPreflightAsksWhetherTheFlagWasTyped pins the wiring the guard now
+// rests on: runDeploy passes flagWasSet(fs, "version"), which is alias-aware,
+// so -v names the release just as explicitly as --version does — and neither
+// is second-guessed from a dirty tree. Without this, the ordering hazard the
+// old explicitVersion capture warned about would simply move into flags.go
+// with nothing pointing at it.
+func TestDeployPreflightAsksWhetherTheFlagWasTyped(t *testing.T) {
+	for _, typed := range []string{"--version", "-v"} {
+		fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		versionFlag(fs, "")
+		if err := fs.Parse([]string{typed, "abc1234"}); err != nil {
+			t.Fatalf("parse %s: %v", typed, err)
+		}
+		if !flagWasSet(fs, "version") {
+			t.Fatalf("%s typed but flagWasSet said no — the dirty-tree guard would refuse it", typed)
+		}
+	}
+	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	versionFlag(fs, "")
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if flagWasSet(fs, "version") {
+		t.Fatal("no version flag typed, but flagWasSet said yes — the guard would never fire")
 	}
 }

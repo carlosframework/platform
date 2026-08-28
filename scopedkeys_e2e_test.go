@@ -81,13 +81,13 @@ func TestScopedKeysCLI(t *testing.T) {
 	// walking away with a ROOT key they think is scoped is the worst
 	// possible outcome of this verb.
 	if out, err := run(rootEnv, "release-keygen", "-name", "edge-builder"); err == nil {
-		t.Fatalf("release-keygen -name without -scope minted a root key:\n%s", out)
+		t.Fatalf("release-keygen --name without --scope minted a root key:\n%s", out)
 	}
 
 	// -- scoped keygen ---------------------------------------------------
 	out, err = run(rootEnv, "release-keygen", "-scope", "canary,edge", "-name", "edge-builder")
 	if err != nil {
-		t.Fatalf("release-keygen -scope: %v\n%s", err, out)
+		t.Fatalf("release-keygen --scope: %v\n%s", err, out)
 	}
 	scopedKey := envValue(t, out, "CARLOS_RELEASE_KEY")
 	grant := envValue(t, out, "CARLOS_RELEASE_GRANT")
@@ -110,7 +110,7 @@ func TestScopedKeysCLI(t *testing.T) {
 
 	// stable is refused at mint, by the verb, naming stable.
 	if out, err := run(rootEnv, "release-keygen", "-scope", "edge,stable", "-name", "bad"); err == nil {
-		t.Fatalf("release-keygen -scope edge,stable succeeded:\n%s", out)
+		t.Fatalf("release-keygen --scope edge,stable succeeded:\n%s", out)
 	} else if !strings.Contains(out, "stable") {
 		t.Fatalf("refusal does not name stable:\n%s", out)
 	}
@@ -164,7 +164,7 @@ func TestScopedKeysCLI(t *testing.T) {
 
 	// -hotfix bypasses the ladder, never the grant.
 	if out, err := run(scopedEnv, "promote", "-app", "kass", "-hotfix", "9f3c1ad", "stable"); err == nil {
-		t.Fatalf("-hotfix let the edge key reach stable:\n%s", out)
+		t.Fatalf("--hotfix let the edge key reach stable:\n%s", out)
 	}
 
 	// A scoped key with no grant beside it fails HERE, naming the grant,

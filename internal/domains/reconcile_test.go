@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -73,11 +74,16 @@ func putKey(t *testing.T, s release.Store, key string) {
 
 // cfg is the standard reconcile config: apps domain set, a fake resolver
 // saying every host points at the edge, DNS/TLS seams otherwise defaulted.
+//
+// EdgeIPs is a func because the live set moves under the pass (in production
+// it folds every box's published edges file each pass); a fixture that
+// answers the same one address every time keeps every existing assertion
+// here reading exactly as it did when the field was a slice.
 func cfg(t *testing.T) domains.Config {
 	t.Helper()
 	return domains.Config{
 		AppsDomain: "oncarlos.test",
-		EdgeIPs:    []string{"203.0.113.7"},
+		EdgeIPs:    func() []string { return []string{"203.0.113.7"} },
 		Resolve:    func(host string) ([]string, error) { return []string{"203.0.113.7"}, nil },
 		Now:        func() time.Time { return time.Unix(1754000000, 0) },
 	}
@@ -535,17 +541,22 @@ func TestReconcileStampsDNS(t *testing.T) {
 		case "elsewhere.test":
 			return []string{"198.51.100.9"}, nil
 		default:
-			return nil, errors.New("NXDOMAIN or worse")
+			return nil, errors.New("server misbehaving") // not a *net.DNSError: our lookup failed, not an authoritative answer
 		}
 	}
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
 		t.Fatal(err)
 	}
 	now := c.Now().Unix()
 	for host, want := range map[string]string{
 		"points.test":    "pointing",
 		"elsewhere.test": "elsewhere",
-		"broken.test":    "", // resolver failure is UNKNOWN, never a guess
+		// A non-DNSError resolver failure is OURS, not an authoritative
+		// "no such name" — it must not read as "the customer has no record".
+		"broken.test": "unresolved",
 	} {
 		got := mustGet(t, reg, host)
 		if got.DNSStatus != want {
@@ -553,6 +564,71 @@ func TestReconcileStampsDNS(t *testing.T) {
 		}
 		if got.DNSCheckedAt != now {
 			t.Errorf("%s dns_checked_at = %d, want %d", host, got.DNSCheckedAt, now)
+		}
+	}
+}
+
+// The edge set is now asked for once PER PASS, not fixed at box start: under
+// latency steering a correctly-pointed customer domain resolves to whichever
+// region's edge is nearest, so a set frozen at boot reads a healthy domain as
+// "elsewhere" the moment another region arms. This pins that the pass reads
+// the CURRENT answer — a second pass with a widened set restamps.
+func TestReconcileReadsTheEdgeSetEveryPass(t *testing.T) {
+	reg := regWith(t,
+		registry.Route{Host: "faraway.test", Kind: "static", Status: "ready"},
+	)
+	c := cfg(t)
+	c.Resolve = func(host string) ([]string, error) { return []string{"198.51.100.9"}, nil }
+	calls := 0
+	// A second region's edge arms between the two passes.
+	c.EdgeIPs = func() []string {
+		calls++
+		if calls > 1 {
+			return []string{"203.0.113.7", "198.51.100.9"}
+		}
+		return []string{"203.0.113.7"}
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "faraway.test"); got.DNSStatus != "elsewhere" {
+		t.Fatalf("pass 1: dns_status = %q, want elsewhere — that edge is not armed yet", got.DNSStatus)
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "faraway.test"); got.DNSStatus != "pointing" {
+		t.Fatalf("pass 2: dns_status = %q, want pointing — the set is read per pass, not frozen at arm", got.DNSStatus)
+	}
+}
+
+// A pass that knows NO edge addresses stands down rather than stamping.
+// Stamping against an empty set would mark every host in the deployment
+// "elsewhere" at once — a fleet-wide lying red raised by a failed bucket
+// read, not by anybody's DNS. Existing stamps are left exactly as they were:
+// the last thing this pass actually knew beats a verdict it had to guess.
+func TestReconcileStandsDownWithNoEdgeIPs(t *testing.T) {
+	reg := regWith(t,
+		registry.Route{Host: "points.test", Kind: "static", Status: "ready"},
+	)
+	if err := domains.StampHealth(ctx, reg, cfg(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "points.test"); got.DNSStatus != "pointing" {
+		t.Fatalf("setup: dns_status = %q, want pointing", got.DNSStatus)
+	}
+
+	for name, edge := range map[string]func() []string{
+		"an empty fold":  func() []string { return nil },
+		"no func at all": nil,
+	} {
+		c := cfg(t)
+		c.EdgeIPs = edge
+		if err := domains.StampHealth(ctx, reg, c, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := mustGet(t, reg, "points.test"); got.DNSStatus != "pointing" {
+			t.Errorf("%s: dns_status = %q, want the previous stamp left standing", name, got.DNSStatus)
 		}
 	}
 }
@@ -612,6 +688,9 @@ func TestReconcileStampsCertExpiry(t *testing.T) {
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
 		t.Fatal(err)
 	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
+		t.Fatal(err)
+	}
 	if got := mustGet(t, reg, "kass.training"); got.CertExpiresAt != notAfter.Unix() {
 		t.Errorf("kass.training cert_expires_at = %d, want %d", got.CertExpiresAt, notAfter.Unix())
 	}
@@ -658,17 +737,22 @@ func TestReconcileStampsAliasDNS(t *testing.T) {
 		case "elsewhere-alias.test":
 			return []string{"198.51.100.9"}, nil
 		default:
-			return nil, errors.New("NXDOMAIN or worse")
+			return nil, errors.New("server misbehaving") // not a *net.DNSError: our lookup failed, not an authoritative answer
 		}
 	}
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
 		t.Fatal(err)
 	}
 	now := c.Now().Unix()
 	for alias, want := range map[string]string{
 		"points-alias.test":    "pointing",
 		"elsewhere-alias.test": "elsewhere",
-		"broken-alias.test":    "", // resolver failure is UNKNOWN, never a guess
+		// A non-DNSError resolver failure is OURS, not an authoritative
+		// "no such name" — it must not read as "the customer has no record".
+		"broken-alias.test": "unresolved",
 	} {
 		got := aliasByName(t, reg, alias)
 		if got.DNSStatus != want {
@@ -694,6 +778,9 @@ func TestReconcileStampsAliasCert(t *testing.T) {
 	c := cfg(t)
 	c.AcmeDir = acmeDir
 	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.StampHealth(ctx, reg, c, nil); err != nil { // as domainsLoop does after the pass
 		t.Fatal(err)
 	}
 	if got := aliasByName(t, reg, "kass-alias.training"); got.CertExpiresAt != notAfter.Unix() {
@@ -1181,5 +1268,121 @@ func TestReconcileDoesNotDropRoutesWhenTheProductionFlagIsUnreadable(t *testing.
 	}
 	if !strings.Contains(logged.String(), "cannot read the production flag") {
 		t.Errorf("no refusal logged; log was:\n%s", logged.String())
+	}
+}
+
+// #303: the health stamps are a per-box pass with no lease involved —
+// callable on their own, stamping routes AND aliases from this box's view,
+// and a no-op with nothing configured.
+func TestStampHealthStandsAlone(t *testing.T) {
+	reg := regWith(t, registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "www.customer.test", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := domains.Config{
+		AppsDomain: "oncarlos.test",
+		EdgeIPs:    func() []string { return []string{"203.0.113.7"} },
+		Resolve: func(host string) ([]string, error) {
+			if host == "www.customer.test" {
+				return []string{"203.0.113.7"}, nil
+			}
+			return []string{"198.51.100.1"}, nil
+		},
+	}
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "elsewhere" {
+		t.Errorf("route dns_status = %q; want elsewhere", got.DNSStatus)
+	}
+	aliases, err := reg.ListAliases()
+	if err != nil || len(aliases) != 1 || aliases[0].DNSStatus != "pointing" {
+		t.Errorf("alias dns_status: %+v, %v; want pointing", aliases, err)
+	}
+	// Nothing configured: nothing stamped, no error.
+	reg2 := regWith(t, registry.Route{Host: "x.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	if err := domains.StampHealth(context.Background(), reg2, domains.Config{AppsDomain: "oncarlos.test"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg2, "x.test"); got.DNSStatus != "" || got.DNSCheckedAt != 0 {
+		t.Errorf("unconfigured pass stamped %+v", got)
+	}
+}
+
+// OUR failure never overwrites a verdict: the last known verdict and its
+// stamp time stay, so a bad DNS tick cannot unpublish a working custom
+// domain (#287's gate) or launder staleness into "never checked".
+//
+// An authoritative NXDOMAIN is the opposite case and DOES stamp — the
+// resolver answered, and the answer is that the record is gone.
+func TestStampHealthHoldsLastVerdictOnResolverFailure(t *testing.T) {
+	reg := regWith(t, registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "www.customer.test", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	good := domains.Config{AppsDomain: "oncarlos.test", EdgeIPs: func() []string { return []string{"203.0.113.7"} },
+		Resolve: func(string) ([]string, error) { return []string{"203.0.113.7"}, nil },
+		Now:     func() time.Time { return time.Unix(1000, 0) }}
+	if err := domains.StampHealth(context.Background(), reg, good, nil); err != nil {
+		t.Fatal(err)
+	}
+	broken := good
+	broken.Resolve = func(string) ([]string, error) { return nil, errors.New("SERVFAIL") }
+	broken.Now = func() time.Time { return time.Unix(2000, 0) }
+	if err := domains.StampHealth(context.Background(), reg, broken, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "pointing" || got.DNSCheckedAt != 1000 {
+		t.Errorf("route after resolver failure = %q @%d; want pointing @1000", got.DNSStatus, got.DNSCheckedAt)
+	}
+	aliases, _ := reg.ListAliases()
+	if len(aliases) != 1 || aliases[0].DNSStatus != "pointing" || aliases[0].DNSCheckedAt != 1000 {
+		t.Errorf("alias after resolver failure = %+v; want pointing @1000", aliases)
+	}
+	// A never-checked row records that we could not check — "unresolved",
+	// not "" — so the operator can tell our outage from a missing record.
+	fresh := regWith(t, registry.Route{Host: "new.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	if err := domains.StampHealth(context.Background(), fresh, broken, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, fresh, "new.acct.oncarlos.test"); got.DNSStatus != "unresolved" || got.DNSCheckedAt != 2000 {
+		t.Errorf("fresh row = %q @%d; want unresolved @2000", got.DNSStatus, got.DNSCheckedAt)
+	}
+
+	// And the case the guard must NOT swallow: the customer deleted the
+	// record. NXDOMAIN is an answer, so "pointing" gives way to it. Without
+	// this, a domain that stopped resolving would read "pointing" forever.
+	gone := good
+	gone.Resolve = func(string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	gone.Now = func() time.Time { return time.Unix(3000, 0) }
+	if err := domains.StampHealth(context.Background(), reg, gone, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "" || got.DNSCheckedAt != 3000 {
+		t.Errorf("route after NXDOMAIN = %q @%d; want \"\" @3000 — an authoritative answer is news", got.DNSStatus, got.DNSCheckedAt)
+	}
+}
+
+// Back-to-back passes are idempotent: a second StampHealth with the same
+// view changes nothing but dns_checked_at.
+func TestStampHealthIsIdempotent(t *testing.T) {
+	reg := regWith(t, registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	c := cfg(t)
+	for i := 0; i < 2; i++ {
+		if err := domains.StampHealth(context.Background(), reg, c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSStatus != "pointing" || got.DNSCheckedAt != c.Now().Unix() {
+		t.Errorf("after two passes: %q @%d", got.DNSStatus, got.DNSCheckedAt)
+	}
+	// And inert with no apps domain, per Config's contract.
+	if err := domains.StampHealth(context.Background(), reg, domains.Config{Resolve: c.Resolve, Now: func() time.Time { return time.Unix(9, 0) }}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "app.acct.oncarlos.test"); got.DNSCheckedAt == 9 {
+		t.Error("a pass with no AppsDomain wrote a stamp")
 	}
 }

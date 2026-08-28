@@ -17,6 +17,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/carlosframework/platform/internal/status"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -95,6 +98,35 @@ func parseIsActive(out string) *bool {
 		return &no
 	}
 	return nil
+}
+
+// cachedInstanceID reads this box's cloud machine id once and remembers it
+// — the id cannot change under a running process, and the status loop asks
+// every five minutes.
+//
+// Only a SUCCESSFUL read is cached. An empty answer is retried next tick,
+// because the two reasons for one are not alike: off-cloud it stays empty
+// forever and costs a couple of unroutable milliseconds a tick, while on a
+// box whose metadata service was briefly unreachable at boot, caching the
+// empty would cost the console's box-to-machine join for the whole life of
+// the agent — cured only by a restart nobody would know to perform.
+//
+// This is the one probe in this file that reaches off the box, and it obeys
+// the same rule as the rest: it fails toward "", which CollectBox publishes
+// as absence, never a guess.
+var (
+	instanceIDMu   sync.Mutex
+	instanceIDSeen string
+)
+
+func cachedInstanceID() string {
+	instanceIDMu.Lock()
+	defer instanceIDMu.Unlock()
+	if instanceIDSeen != "" {
+		return instanceIDSeen
+	}
+	instanceIDSeen = status.InstanceID()
+	return instanceIDSeen
 }
 
 // readMachineID reads /etc/machine-id, trimmed. Unreadable (missing file,

@@ -12,6 +12,7 @@ package console
 // ordering that runs all of it before any network call or trusted field.
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -24,10 +25,12 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +196,111 @@ func TestSESEventsRefusesForeignTopicEvenWithAnOtherwiseValidRequest(t *testing.
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		t.Fatal("a foreign TopicArn was accepted once every other check would have passed")
+	}
+}
+
+// TestSESEventsLogsARefusedTopicOnceAnHour is ruling 2c. A stale or mistyped
+// CARLOS_MAIL_SNS_TOPIC_ARN is the likeliest misconfiguration in the whole
+// event path, and before this it left NO trace: 403s at a door nobody
+// watches and counts that never move.
+//
+// The bound is the other half of the ruling and is tested with it, because
+// this door is unauthenticated and internet-reachable — an unbounded log
+// line here is a stranger's write access to the operator's disk.
+func TestSESEventsLogsARefusedTopicOnceAnHour(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	body := `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:9:someone-else",` +
+		`"Message":"{}","SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`
+	for i := 0; i < 100; i++ {
+		resp := sesPost(t, fx, body)
+		resp.Body.Close()
+	}
+
+	got := buf.String()
+	if n := strings.Count(got, "refused topic"); n != 1 {
+		t.Errorf("logged %d refusal lines for 100 identical requests, want exactly 1 — "+
+			"an unauthenticated door must not let a stranger fill the log\n%s", n, got)
+	}
+	// Both ARNs must appear: the received one to identify the sender, the
+	// expected one because "refused" is useless without what it wanted.
+	if !strings.Contains(got, "someone-else") || !strings.Contains(got, "carlos-mail") {
+		t.Errorf("the line does not name both the received and expected ARNs:\n%s", got)
+	}
+}
+
+// TestSESEventsRefusalLogNamesAnUnconfiguredDeploymentDifferently: a console
+// with no topic configured that is nonetheless receiving SNS deliveries is
+// its own misconfiguration — the deployment believes email events are off
+// while SNS is actively delivering to it — and %q of the empty string would
+// read as a bug rather than as that.
+func TestSESEventsRefusalLogNamesAnUnconfiguredDeploymentDifferently(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = ""
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	resp := sesPost(t, fx, `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:9:whoever",`+
+		`"Message":"{}","SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
+	resp.Body.Close()
+
+	if got := buf.String(); !strings.Contains(got, "(none configured)") {
+		t.Errorf("an unconfigured deployment should say so, not print an empty quoted string:\n%s", got)
+	}
+}
+
+// TestSESEventsCountsADelivery is ruling 2a, through the DOOR rather than
+// against mailCountColumn — the standing lesson of this subsystem is that a
+// mapping can be right while nothing calls it.
+func TestSESEventsCountsADelivery(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
+	fx.srv.snsVerify = func(_ snsEnvelope) error { return nil }
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "seapointish", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := &mail.DomainRecord{
+		Domain: "seapointish.bag.oncarlos.com",
+		Kind:   mail.KindPlatform,
+		Apps:   []string{"seapointish"},
+		Regions: map[string]*mail.RegionState{
+			"eu-west-1": {
+				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com",
+				MailFrom:    "mail-eu-west-1.seapointish.bag.oncarlos.com",
+				Status:      mail.StatusVerified,
+			},
+		},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := sesPost(t, fx, `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
+		`"Message":"{\"eventType\":\"Delivery\",\"mail\":{\"source\":\"noreply@seapointish.bag.oncarlos.com\"}}",`+
+		`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	day := now.UTC().Format("2006-01-02")
+	c, err := fx.st.MailCounts(ctx, release.OpsAccount, "seapointish", day)
+	if err != nil {
+		t.Fatalf("MailCounts: %v", err)
+	}
+	if c.Deliveries != 1 {
+		t.Errorf("deliveries = %d, want 1 — the ingest already verifies and parses these; dropping them wastes the work", c.Deliveries)
+	}
+	if c.Sends != 0 || c.Bounces != 0 || c.Complaints != 0 || c.Rejects != 0 {
+		t.Errorf("a Delivery moved another column: %+v — the cap and thresholds must be untouched by it", c)
 	}
 }
 
@@ -604,32 +712,32 @@ func TestVerifiedCertKeyServesFromCache(t *testing.T) {
 // the abuse pause: a second, independent way spec §9 stops working.
 
 func TestDomainMatchesEventAcceptsTheIdentitysOwnDomain(t *testing.T) {
-	d := &mail.DomainRecord{Domain: "seapointish.bag.oncarlos.com"}
-	if !domainMatchesEvent(d, "seapointish.bag.oncarlos.com") {
+	d := &mail.DomainRecord{Domain: "harbourmail.bag.oncarlos.com"}
+	if !domainMatchesEvent(d, "harbourmail.bag.oncarlos.com") {
 		t.Fatal("the identity's own domain must match")
 	}
 }
 
 func TestDomainMatchesEventAcceptsTheRecordedMailFromForAnyRegion(t *testing.T) {
 	d := &mail.DomainRecord{
-		Domain: "seapointish.bag.oncarlos.com",
+		Domain: "harbourmail.bag.oncarlos.com",
 		Regions: map[string]*mail.RegionState{
-			"eu-west-1": {MailFrom: "mail-eu-west-1.seapointish.bag.oncarlos.com"},
-			"us-east-1": {MailFrom: "mail-us-east-1.seapointish.bag.oncarlos.com"},
+			"eu-west-1": {MailFrom: "mail-eu-west-1.harbourmail.bag.oncarlos.com"},
+			"us-east-1": {MailFrom: "mail-us-east-1.harbourmail.bag.oncarlos.com"},
 		},
 	}
-	if !domainMatchesEvent(d, "mail-eu-west-1.seapointish.bag.oncarlos.com") {
+	if !domainMatchesEvent(d, "mail-eu-west-1.harbourmail.bag.oncarlos.com") {
 		t.Fatal("the eu-west-1 MAIL FROM subdomain must match")
 	}
-	if !domainMatchesEvent(d, "mail-us-east-1.seapointish.bag.oncarlos.com") {
+	if !domainMatchesEvent(d, "mail-us-east-1.harbourmail.bag.oncarlos.com") {
 		t.Fatal("a second region's MAIL FROM subdomain must match too")
 	}
 }
 
 func TestDomainMatchesEventRefusesAnUnrelatedDomain(t *testing.T) {
 	d := &mail.DomainRecord{
-		Domain:  "seapointish.bag.oncarlos.com",
-		Regions: map[string]*mail.RegionState{"eu-west-1": {MailFrom: "mail-eu-west-1.seapointish.bag.oncarlos.com"}},
+		Domain:  "harbourmail.bag.oncarlos.com",
+		Regions: map[string]*mail.RegionState{"eu-west-1": {MailFrom: "mail-eu-west-1.harbourmail.bag.oncarlos.com"}},
 	}
 	if domainMatchesEvent(d, "unrelated.example.com") {
 		t.Fatal("an unrelated domain must not match — this must stay a match against RECORDED values, never a prefix-strip heuristic")
@@ -643,17 +751,17 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	now := time.Now()
-	if _, err := fx.st.CreateAppIn(OpsAccountID, "seapointish", "paul@keymail.dev", now); err != nil {
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "harbourmail", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
 	rec := &mail.DomainRecord{
-		Domain: "seapointish.bag.oncarlos.com",
+		Domain: "harbourmail.bag.oncarlos.com",
 		Kind:   mail.KindPlatform,
-		Apps:   []string{"seapointish"},
+		Apps:   []string{"harbourmail"},
 		Regions: map[string]*mail.RegionState{
 			"eu-west-1": {
-				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com",
-				MailFrom:    "mail-eu-west-1.seapointish.bag.oncarlos.com",
+				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/harbourmail.bag.oncarlos.com",
+				MailFrom:    "mail-eu-west-1.harbourmail.bag.oncarlos.com",
 				Status:      mail.StatusVerified,
 			},
 		},
@@ -663,11 +771,11 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 		t.Fatal(err)
 	}
 
-	ev := mail.Event{Type: mail.EventSend, Domain: "mail-eu-west-1.seapointish.bag.oncarlos.com", At: now}
+	ev := mail.Event{Type: mail.EventSend, Domain: "mail-eu-west-1.harbourmail.bag.oncarlos.com", At: now}
 	fx.srv.recordAndEnforceMail(ctx, ev)
 
 	day := now.UTC().Format("2006-01-02")
-	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "seapointish", day)
+	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "harbourmail", day)
 	if err != nil {
 		t.Fatal(err)
 	}

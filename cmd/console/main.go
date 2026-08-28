@@ -74,6 +74,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -260,10 +261,15 @@ func serve() {
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	srv, err := console.NewServer(console.Config{
-		Origin:           origin,
-		Keymail:          envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry:         envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases:         openStore(),
+		Origin:   origin,
+		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases: openStore(),
+		// The deployment bucket's NAME, from the same variable openStore()
+		// opens it with — /fleet/architecture draws the box -> bucket edge
+		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
+		// correctly draws no bucket node.
+		Bucket:           os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		ReleasePub:       pub,
 		Key:              key,
 		EdgeIPs:          edgeIPs(),
@@ -317,7 +323,15 @@ func serve() {
 	// Same placement rule as the alert watcher: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
 	go srv.StartEconomicsPass(context.Background())
+	// The infrastructure inventory pass writes infra/inventory.json for
+	// /fleet/architecture (internal/console/infrapass.go). Same placement
+	// rule as the economics pass: started here, never in NewServer.
+	go srv.StartInfraPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("console: listen %s: %v", addr, err)
+	}
 	log.Printf("console: %s listening on %s", origin, addr)
 	// ReadHeaderTimeout guards against Slowloris-style slow-header connection
 	// exhaustion — same value and reasoning as internal/edge's public
@@ -333,13 +347,24 @@ func serve() {
 	// the largest `carlos ship` upload (apiShipMaxBytes, 256 MiB) over a
 	// genuinely slow connection, while still bounding a connection that
 	// would otherwise sit open forever.
+	//
+	// No Addr: the listener above is already open and Serve takes it
+	// directly, so Addr would be a field nothing reads.
 	httpSrv := &http.Server{
-		Addr:              addr,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 	}
-	log.Fatal(httpSrv.ListenAndServe())
+	// AFTER the listener is open and the store has migrated (openConsoleDB
+	// and NewServer both ran above), so readiness means what it says. With
+	// console.service declared Type=notify, a build that dies before this
+	// line fails its restart — and the adopt pass rolls the symlink back and
+	// starts the previous version, instead of stamping a build that never
+	// served (internal/release/adopt.go).
+	if err := NotifyReady(); err != nil {
+		log.Printf("console: notifying systemd of readiness: %v", err)
+	}
+	log.Fatal(httpSrv.Serve(ln))
 }
 
 func openConsoleDB() *console.Store {
@@ -678,11 +703,11 @@ func redirectHosts() []string {
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and
 // everything under them, that `carlos domains attach` refuses (issue #151).
 // This is the operator's list of names the console cannot derive on its own:
-// the edge's reserved tunnel hostname, retired console origins, any other
-// platform-managed domain. The console's own origin host and
-// PLATFORM_APPS_DOMAIN are added by the door itself (deniedDomains,
-// internal/console/apidomains.go), so an unset variable is a legal — and
-// still safe — deployment. Blank entries are dropped: an empty string in the
+// retired console origins, any other platform-managed domain. The edge's
+// reserved tunnel hostname is folded in below from CARLOS_TUNNEL_HOST; the
+// console's own origin host and PLATFORM_APPS_DOMAIN are added by the door
+// itself (deniedDomains, internal/console/apidomains.go), so an unset
+// variable is a legal — and still safe — deployment. Blank entries are dropped: an empty string in the
 // list would be a deny entry no hostname could avoid matching.
 func denyDomains() []string {
 	var out []string
@@ -690,6 +715,15 @@ func denyDomains() []string {
 		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
 			out = append(out, d)
 		}
+	}
+	// The fleet hub's reserved hostname (CARLOS_TUNNEL_HOST — the edge's
+	// variable, but host.env is one file per box) is Allowed by the edge and
+	// is no registry route, so no derived deny entry names it; a tenant must
+	// not attach it. #151 made it the operator's job to list; folding it in
+	// here makes the MUST hold without anyone remembering. Env is read at
+	// this layer only, as every other console setting is.
+	if h := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_TUNNEL_HOST"))); h != "" {
+		out = append(out, strings.TrimSuffix(h, "."))
 	}
 	return out
 }

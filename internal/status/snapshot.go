@@ -39,12 +39,16 @@ import (
 // Probes carries everything CollectBox may not read from the registry —
 // each nil means "unknown", and unknown publishes as null, never a guess.
 type Probes struct {
-	MachineID string                  // hashed into the label; never serialized
-	Region    string                  // operator-set, coarse; "" omits the field
-	MemFrac   *float64                // 0..1 memory utilization
-	DiskFrac  *float64                // 0..1 proximity to the disk floor
-	Listening func(sock string) *bool // kernel socket table read; nil fn = unknown
-	LagSecs   *int64                  // seconds since litestream last progressed
+	MachineID string // hashed into the label; never serialized
+	// InstanceID is the cloud machine this box runs on (status.InstanceID),
+	// or "" for hardware no cloud owns. It is the console architecture
+	// page's join key — see BoxMetrics.InstanceID.
+	InstanceID string
+	Region     string                  // operator-set, coarse; "" omits the field
+	MemFrac    *float64                // 0..1 memory utilization
+	DiskFrac   *float64                // 0..1 proximity to the disk floor
+	Listening  func(sock string) *bool // kernel socket table read; nil fn = unknown
+	LagSecs    *int64                  // seconds since litestream last progressed
 	// AdoptRunning is whether release adoption is actually armed on this box
 	// — the carlos-adopt.timer being ACTIVE, not merely enabled. nil is
 	// "never asked / couldn't tell", and like every other nil here it must
@@ -152,7 +156,24 @@ type BoxMetrics struct {
 	Load1         *float64 `json:"load1,omitempty"`
 	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
 	Release       string   `json:"release,omitempty"` // running binary's version.Build
-	Tunnel        string   `json:"tunnel,omitempty"`  // ""|"connected"|"reconnecting"
+	// InstanceID is the cloud machine this box IS — read from the instance
+	// metadata service by the box itself (status.InstanceID). "" means no
+	// cloud machine owns it: a Pi, a laptop, someone else's hardware.
+	//
+	// It lives here, in the private per-box block, for the reason every
+	// hostname-bearing field here does: status/boxes/<label>.json is
+	// bucket-private and BuildFleet never copies Metrics into the public
+	// feed, so an instance id cannot reach fleet.json.
+	//
+	// The console's architecture page joins boxes to machines on this and
+	// nothing else matters as much: the first version matched an instance's
+	// Name tag against the box label, and on the flagship those namespaces
+	// are disjoint (carlos-flagship-ie versus annie-welding), so the join
+	// found nothing at all and every box read as bring-your-own. A box
+	// asking the metadata service which machine it is cannot drift from a
+	// naming convention, because it is not using one.
+	InstanceID string `json:"instance_id,omitempty"`
+	Tunnel     string `json:"tunnel,omitempty"` // ""|"connected"|"reconnecting"
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -201,9 +222,16 @@ type BoxMetrics struct {
 // hiding; DNSStatus/CertExpiresAt omit when unstamped ("" / 0), same
 // unknown-stays-absent convention as every other Metrics field.
 type AliasReading struct {
-	Route         string `json:"route"`
-	DNSStatus     string `json:"dns_status,omitempty"`
-	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Route     string `json:"route"`
+	DNSStatus string `json:"dns_status,omitempty"`
+	// DNSCheckedAt is when this box last RESOLVED the hostname (registry
+	// dns_checked_at). Carried because a stamp without its age cannot be
+	// judged: a box that has stopped stamping keeps publishing fresh
+	// SNAPSHOTS full of frozen readings, and BoxStale — which measures the
+	// snapshot, not the stamp — cannot see it. Omitempty: unstamped stays
+	// absent, never a zero that reads as 1970.
+	DNSCheckedAt  int64 `json:"dns_checked_at,omitempty"`
+	CertExpiresAt int64 `json:"cert_expires_at,omitempty"`
 }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
@@ -384,6 +412,12 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// box's Metrics attachment check below sees exactly "nothing to report"
 	// rather than a present-but-empty map.
 	var routeVersions map[string]string
+	// aliasReadings is issue #151's Metrics.Aliases source. Declared here,
+	// above the route loop, so the route loop below (a first-route claim's
+	// ROUTE readings) and the p.Aliases loop after it (genuine alias rows)
+	// both fold into the same map — nil (not an empty map) until the first
+	// entry, same "nothing to report" convention as routeVersions.
+	var aliasReadings map[string]AliasReading
 
 	for _, r := range routes {
 		// Platform-minted routes (internal/domains) are additional NAMES for
@@ -402,6 +436,22 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 				routeVersions = map[string]string{}
 			}
 			routeVersions[r.Host] = r.Version
+		}
+		// Non-platform routes carry hostname readings too. A first-route
+		// claim (claims.go: "an empty route means this host is its own
+		// primary") materializes a ROUTE, not an alias row, so without this
+		// the domains surface can never take it past "pending" — which is
+		// exactly what a static app deployed to its own custom domain has
+		// always shown. Route is the host itself, which is what the claim's
+		// empty Route field means.
+		if r.DNSStatus != "" || r.CertExpiresAt != 0 {
+			if aliasReadings == nil {
+				aliasReadings = map[string]AliasReading{}
+			}
+			aliasReadings[r.Host] = AliasReading{
+				Route: r.Host, DNSStatus: r.DNSStatus,
+				DNSCheckedAt: r.DNSCheckedAt, CertExpiresAt: r.CertExpiresAt,
+			}
 		}
 		switch {
 		case r.Kind == "static":
@@ -426,18 +476,16 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			counts.Resident++
 		}
 	}
-	// aliasReadings is issue #151's Metrics.Aliases source, built once here
-	// (not a second pass) from p.Aliases — nil (not an empty map) until the
-	// first entry, same "nothing to report" convention as routeVersions
-	// above, and for the identical reason: an all-alias-less box's Metrics
-	// attachment check below must see exactly "nothing to report".
-	var aliasReadings map[string]AliasReading
+	// p.Aliases (genuine route_aliases rows) runs AFTER the route loop above,
+	// so a real alias wins its own key over the route-loop's fallback entry
+	// for the same host.
 	for _, a := range p.Aliases {
 		if aliasReadings == nil {
 			aliasReadings = map[string]AliasReading{}
 		}
 		aliasReadings[a.Alias] = AliasReading{
-			Route: a.Host, DNSStatus: a.DNSStatus, CertExpiresAt: a.CertExpiresAt,
+			Route: a.Host, DNSStatus: a.DNSStatus,
+			DNSCheckedAt: a.DNSCheckedAt, CertExpiresAt: a.CertExpiresAt,
 		}
 	}
 
@@ -493,11 +541,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// alias) has nothing to say, not something empty to say.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
+		p.InstanceID != "" ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel,
+			InstanceID:    p.InstanceID,
 			RouteVersions: routeVersions,
 			Aliases:       aliasReadings,
 			// Carried through as the prober handed it over: proberSet.State

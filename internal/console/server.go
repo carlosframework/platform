@@ -21,8 +21,10 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
@@ -31,6 +33,8 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
@@ -39,6 +43,7 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/usage"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 //go:embed templates/*.html
@@ -248,6 +253,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	},
 	"sub": func(a, b float64) float64 { return a - b },
 	"mul": func(a, b float64) float64 { return a * b },
+	"div": func(a, b float64) float64 {
+		if b == 0 {
+			return 0
+		}
+		return a / b
+	},
 	// project is economics.Project (compute.go), exposed so the headline
 	// tiles' month-to-date figures can carry a "projected for the month"
 	// second line — the spec's "month-to-date with projection" promise. Only
@@ -433,8 +444,17 @@ type Config struct {
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry
 	// (view.go) — the same cached handle every reader here already uses.
-	Registry   string
-	Releases   release.Store     // the deployment bucket
+	Registry string
+	Releases release.Store // the deployment bucket
+	// Bucket is that same deployment bucket's NAME — CARLOS_DEPLOYMENT_BUCKET,
+	// the one bucket relationship this console can state as fact.
+	// /fleet/architecture draws the box -> bucket edge from it (archgraph.go's
+	// ArchInput.Bucket). It rides on Config rather than being read from the
+	// environment in the handler because it is a deployment fact, and a
+	// handler reaching for os.Getenv would hide it from every reader of this
+	// struct. "" is legal — a local CARLOS_DEPLOYMENT_DIR deployment has no
+	// bucket name to draw — and simply draws no bucket node.
+	Bucket     string
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
 	// nil is a legal deployment: the console runs read-only, the promotion
@@ -616,6 +636,24 @@ type Server struct {
 	ceClient     *costexplorer.Client
 	ceWarnOnce   sync.Once
 	ceDisabled   bool
+	// The infrastructure inventory seam (infrapass.go), built exactly like
+	// the Cost Explorer seam above it: tests set inventory to a fake, the
+	// real path lazily constructs an awsinv.Provider once. infraDisabled
+	// latches an auth-shaped failure off for the process — a deployment
+	// with no inventory IAM grant answers "ungranted" once, not hourly.
+	// Unlike ceDisabled above, this one IS reached from more than the
+	// single-goroutine hourly ticker: loadInventory reads it to serve an
+	// HTTP handler, and the refresh door (a later task) calls infraPass
+	// directly from another — so it is atomic.Bool, not a plain bool.
+	inventory     func(ctx context.Context) (infraview.Inventory, error)
+	infraOnce     sync.Once
+	infraProvider infraview.Provider
+	infraDisabled atomic.Bool
+	// infraRefreshing single-flights concurrent refresh-door callers
+	// against EACH OTHER only — it says nothing about the ticker, which is
+	// why infraDisabled above needs its own atomicity and this field
+	// cannot stand in for that fix.
+	infraRefreshing atomic.Bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing
@@ -656,6 +694,51 @@ type Server struct {
 	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
 	// and full chain verification. Zero value is ready to use.
 	snsCerts snsCertCache
+	// refusedTopics bounds the SES ingest door's refusal log (sesevents.go's
+	// logRefusedTopic): the door is unauthenticated and internet-reachable,
+	// so the diagnostic has to be rate-limited rather than omitted. Zero
+	// value is ready to use.
+	refusedTopicsMu sync.Mutex
+	refusedTopics   map[string]time.Time
+	// edgeFold caches the deployment's folded live edge addresses — every
+	// box's control/edges/<box>.json joined against its status snapshot —
+	// so the guidance strings can name every armed edge rather than only
+	// the ones this console's own PLATFORM_EDGE_IPS lists. Cached because
+	// dnsTargets is on the request path and is called once PER CLAIM inside
+	// the domains-list loop: an uncached fold would put a LoadBoxes sweep
+	// plus one Get per edges file behind every row of every listing. Zero
+	// value is ready to use.
+	edgeFold edgeFoldCache
+	// foldEdgeIPs is edgeFoldCache's test seam: nil means the real fold
+	// over cfg.Releases (s.realFoldEdgeIPs). Tests inject a counter so the
+	// TTL can be proven without a bucket, the same way storeSizer and
+	// ceCosts stand in for AWS above.
+	foldEdgeIPs func(ctx context.Context) []string
+}
+
+// edgeFoldTTL is how long one fold of the deployment's edges files stands
+// for. Edges arm and retire on the scale of a deployment, not a request, and
+// every box republishes its own file on a 5min+jitter loop — so a minute is
+// far below the rate at which the answer can actually change while still
+// keeping the domains-list door off the bucket for all but one request a
+// minute.
+const edgeFoldTTL = time.Minute
+
+// edgeFoldTimeout bounds one fold, mirroring the agent's own closure.
+// dnsTargets takes no context of its own (it is called from deep inside view
+// assembly), so without this a hung store would stall the domains-list door
+// indefinitely rather than degrading to the configured list.
+const edgeFoldTimeout = 30 * time.Second
+
+// edgeFoldCache is the folded set plus the instant it was folded. The mutex
+// is held ACROSS the refresh deliberately: it is what makes concurrent
+// callers share one fold instead of stampeding the bucket, and the fold is
+// bounded by edgeFoldTimeout so the worst case is a bounded wait, not a
+// wedge.
+type edgeFoldCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	ips []string
 }
 
 // dnsTargets is what every custom-domain guidance string in this console is
@@ -664,7 +747,72 @@ type Server struct {
 // page and the /domains API can never disagree about where a member should
 // point DNS.
 func (s *Server) dnsTargets() DNSTargets {
-	return DNSTargets{EdgeIPs: s.cfg.EdgeIPs, SteeringHost: s.steeringHost}
+	return DNSTargets{EdgeIPs: s.edgeIPs(), SteeringHost: s.steeringHost}
+}
+
+// edgeIPs is the deployment's edge addresses as this console will tell a
+// member to point at: the operator's configured list UNIONED with the live
+// fold, configured addresses first.
+//
+// Union, not replacement, in both directions. A console whose bucket read
+// fails still offers PLATFORM_EDGE_IPS rather than none — an empty guidance
+// string is worse than a partial one. And a multi-region deployment's other
+// edges appear even though this console's env var predates them, which is
+// the whole point: the same set the domains reconcile pass now judges
+// "pointing" against, so guidance and verdict cannot disagree.
+func (s *Server) edgeIPs() []string {
+	out := append([]string(nil), s.cfg.EdgeIPs...)
+	for _, ip := range s.foldedEdgeIPs() {
+		if ip != "" && !slices.Contains(out, ip) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// foldedEdgeIPs answers the cached fold, refreshing it when it has aged past
+// edgeFoldTTL.
+//
+// A refresh that comes back with NOTHING leaves the previous answer standing:
+// an empty fold is a bucket that could not be read this minute far more often
+// than it is a deployment that lost every edge, and emptying the set would
+// silently narrow the guidance every member is shown. The timestamp still
+// moves, so a persistent outage costs one bounded attempt per TTL rather than
+// one per request.
+func (s *Server) foldedEdgeIPs() []string {
+	c := &s.edgeFold
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < edgeFoldTTL {
+		return c.ips
+	}
+	fold := s.foldEdgeIPs
+	if fold == nil {
+		fold = s.realFoldEdgeIPs
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), edgeFoldTimeout)
+	defer cancel()
+	ips := fold(ctx)
+	c.at = time.Now()
+	if len(ips) > 0 {
+		c.ips = ips
+	}
+	return c.ips
+}
+
+// realFoldEdgeIPs folds the deployment bucket's edges files. env is nil here,
+// not cfg.EdgeIPs: edgeIPs above does the union, so the configured list is
+// added exactly once and the cache holds only what was actually read from the
+// bucket — which is what lets an empty fold be recognised as a failed read.
+// Sorted so a listing's guidance sentence does not reshuffle between calls on
+// the store's arbitrary iteration order.
+func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
+	if s.cfg.Releases == nil {
+		return nil
+	}
+	ips := edgesfile.EdgeIPs(ctx, s.cfg.Releases, nil, time.Now())
+	slices.Sort(ips)
+	return ips
 }
 
 // normalizeSteeringHost lowercases, trims and shape-validates the steering
@@ -774,6 +922,14 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
+	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
+	// registered WITHOUT a method prefix, for the reason spelled out below
+	// the economics doors: a "GET /path" pattern answers a POST with 405 +
+	// Allow, which distinguishes this route from an unrouted one to anyone
+	// who merely guessed the URL — the exact probe the gate exists to
+	// prevent. Each handler checks r.Method itself, first thing.
+	s.mux.HandleFunc("/fleet/architecture", s.handleArchitecture)
+	s.mux.HandleFunc("/fleet/architecture/refresh", s.handleArchitectureRefresh)
 	// Per-account table (Task 14): same gate, its own search/filter/cursor
 	// controls (econlistquery.go) over the same LoadEconomics rows.
 	s.mux.HandleFunc("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
@@ -789,6 +945,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
+	s.mux.HandleFunc("/api/economics/backhaul", s.handleAPIEconomicsBackhaul)
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
 	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
@@ -840,6 +997,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// The control-plane flag's two directions, both browser-only and both
+	// owner-only. Clearing is passkey-gated, setting is not — the asymmetry
+	// is spec §6's, and there is deliberately no API sibling for either
+	// (controlplane.go).
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
@@ -882,8 +1045,17 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// still land somewhere sensible rather than 404ing.
 	s.mux.HandleFunc("GET /apps", s.handleLegacyApps)
 	s.mux.HandleFunc("GET /apps/{app}", s.handleLegacyApp)
+	// "ok <build>" — the build comes from THIS PROCESS (ldflags, at link
+	// time), which is the whole point: X-Carlos-Version is stamped by the
+	// edge from the route row, so it reports the version adoption INTENDED
+	// from the moment the symlink moves, whether or not anything restarted.
+	// `carlos deploy` polls this instead for any app declaring a build probe.
+	//
+	// "ok" stays the first token: internal/vet and the edge health probe read
+	// this endpoint and check status, not body, but keeping the prefix means
+	// a human or a script eyeballing it sees what it always saw.
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
+		fmt.Fprintln(w, "ok", version.Build)
 	})
 	// SES event ingest (sesevents.go, tenant-email spec §9): UNAUTHENTICATED,
 	// like healthz above — SNS is not a signed-in member, so there is no
@@ -1062,6 +1234,19 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
+	// only on paths this handler never takes; ArchSVG is pre-rendered in Go
+	// rather than assembled in the template because the layout has to be
+	// deterministic and testable as a whole.
+	//
+	// ArchBoxesUnread is why the box list is empty: an empty Boxes with a
+	// failed fleet/host read behind it must say "could not be read", never
+	// "no box has reported". The distinction cannot be made from Boxes
+	// alone — both cases are len 0 — so the handler carries it here.
+	Arch            *ArchView
+	ArchSVG         template.HTML
+	ArchBoxesUnread bool
 
 	// /fleet/economics: the operator unit-economics dashboard (Task 13),
 	// from LoadEconomics (economicsview.go). nil only on a rendering path
@@ -1862,27 +2047,43 @@ func (s *Server) handleSignout(w http.ResponseWriter, r *http.Request) {
 
 // ---- fleet (operator-only) ---------------------------------------------------
 
-// handleFleet serves the private fleet view: everything status/fleet.json
-// carries, server-rendered, for signed-in operators only. Every non-operator
-// path — signed out, signed in but not an operator, or a store error reading
-// the operator bit — gets exactly http.NotFound, the identical response an
-// unregistered URL gets from this mux. Role existence is not probeable: a
-// styled "not found" page (like ownedApp's) would itself reveal that /fleet
-// is a real, gated route, so this deliberately skips renderMessage.
-func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+// operatorOnly is the gate every /fleet page and door shares: signed in,
+// and an operator. Every failure path — signed out, signed in but not an
+// operator, or a store error reading the operator bit — gets exactly
+// http.NotFound, the identical response an unregistered URL gets from this
+// mux. Role existence is not probeable: a styled "not found" page (like
+// ownedApp's) would itself reveal that /fleet is a real, gated route, so
+// this deliberately skips renderMessage.
+//
+// One copy rather than one per handler, because the promise being kept is
+// byte-identity with a missing route — a promise that only survives being
+// written once. ok=false means the response is already written and the
+// caller must return immediately.
+func (s *Server) operatorOnly(w http.ResponseWriter, r *http.Request) (address, rawToken string, ok bool) {
 	addr, raw, ok := s.session(r)
 	if !ok {
 		http.NotFound(w, r)
-		return
+		return "", "", false
 	}
 	isOp, err := s.store.IsOperator(addr)
 	if err != nil {
 		log.Printf("console: IsOperator %s: %v", addr, err)
 		http.NotFound(w, r)
-		return
+		return "", "", false
 	}
 	if !isOp {
 		http.NotFound(w, r)
+		return "", "", false
+	}
+	return addr, raw, true
+}
+
+// handleFleet serves the private fleet view: everything status/fleet.json
+// carries, server-rendered, for signed-in operators only — behind
+// operatorOnly's 404-to-everyone gate above.
+func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.operatorOnly(w, r)
+	if !ok {
 		return
 	}
 	f, err := FleetView(r.Context(), s.cfg.Releases)
@@ -1908,19 +2109,8 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 // same gate as handleFleet, same reasoning: every non-operator path is a
 // plain http.NotFound so the route's existence is not probeable.
 func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	isOp, err := s.store.IsOperator(addr)
-	if err != nil {
-		log.Printf("console: fleet metrics: is-operator: %v", err)
-		http.NotFound(w, r)
-		return
-	}
-	if !isOp {
-		http.NotFound(w, r)
 		return
 	}
 	boxes, alerts, err := s.LoadMetrics(r.Context())
@@ -1941,19 +2131,8 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 // (economicspass.go's handleEconomicsScenarioSave/handleEconomicsBillSave)
 // redirect back to.
 func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	isOp, err := s.store.IsOperator(addr)
-	if err != nil {
-		log.Printf("console: economics: is-operator: %v", err)
-		http.NotFound(w, r)
-		return
-	}
-	if !isOp {
-		http.NotFound(w, r)
 		return
 	}
 	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
@@ -2303,8 +2482,10 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if pcs, err := s.store.PendingChangesFor(acct.ID, app, time.Now()); err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
-	} else {
-		p.Pending = pendingChangeViews(pcs)
+	} else if len(pcs) > 0 {
+		// One pipeline read for the whole card: the rows show the quorum
+		// EXECUTION will require, not the one they were proposed under.
+		p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, app))
 	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }
@@ -2556,6 +2737,49 @@ func normalizeAppName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
+// validBuildProbe bounds the deploy watch's probe path to what it actually
+// dials: an absolute path, no query, no fragment, no protocol-relative
+// "//host/..." escape, and printable ASCII only (no control characters, no
+// bytes a Go net/http client would refuse or mangle). The watch appends its
+// own cache-busting query parameter (deploy.go), so a probe carrying one
+// would produce a URL with two — and a probe starting "//" (or a full URL)
+// would silently point the watch at another host entirely, which is the one
+// mistake here that could report a DIFFERENT deployment's build as this
+// one's. The client mirror (validBuildProbe, apps.go) must stay
+// byte-identical to this rule — a typo the server refuses must cost nothing
+// against the create verb's own scarce per-day budget, and a typo the
+// server ACCEPTS but the client refuses would just be a confusing false
+// refusal.
+//
+// This is no longer only a create-time gate: the SAME rule is what keeps the
+// deploy watch on-host. runDeploy re-checks the echoed probe with the client
+// mirror before dialing it (deploy.go), so loosening this "just for creates"
+// silently loosens the watch too — and the shape that matters there is a
+// value not starting with "/": "https://" + host + "@evil.example/x" parses
+// host as USERINFO and evil.example as the HOST, which is this comment's
+// "a DIFFERENT deployment's build" failure arriving by a second route.
+func validBuildProbe(p string) bool {
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "?#") {
+		return false
+	}
+	if len(p) > 256 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x21 || p[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// ownerExempt reports whether the #79 owner exemption covers prefix, given
+// the account's own app prefix. It is an allowlist of exactly one prefix: a
+// prefix it has never been told about is NOT exempt, so a third prefix added
+// to claimApp's list is refused for an owner until someone deliberately names
+// it here. See the call site for why that default matters.
+func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
+
 // claimApp claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
@@ -2585,7 +2809,22 @@ func normalizeAppName(name string) string {
 // OBSERVABLE instead of silently trusting the request — a caller that never
 // checks the echo cannot tell "placed" from "claim succeeded, placement
 // silently didn't".
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) (outcome claimOutcome, placed string) {
+//
+// ownerClaim exempts the ACCOUNT-QUALIFIED prefix check below, and nothing
+// else. The guard exists so a stranger cannot inherit objects somebody else
+// shipped — but apps/<sqid>/<app>/ is namespaced BY ACCOUNT, so objects under
+// a given sqid can only be that account's. An OWNER of that account claiming
+// a name under its own prefix is adopting their own release history, which is
+// the whole of issue #79: an app first shipped direct-to-bucket (direct mode
+// skips the claim) could otherwise never be given a row, and so stayed
+// invisible to the console forever with no recovery but deleting its history.
+//
+// It is OWNER, not member: adopting existing release history is an ownership
+// act. It is FALSE for every service principal — a service has no role at
+// all, and an account-scoped one legitimately reaches this function, so
+// without an explicit pin the exemption would hand every CI credential the
+// same power.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string) {
 	if !release.ValidApp(name) {
 		return claimInvalid, ""
 	}
@@ -2620,7 +2859,8 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// of the `accounts migrate -from legacy` that is still owed to those
 	// objects. For a non-ops account the legacy prefix belongs to somebody
 	// else's app and must NOT block the name.
-	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
+	ownPrefix := release.AppPrefix(acct.Sqid, name)
+	prefixes := []string{ownPrefix}
 	if acct.ID == OpsAccountID {
 		prefixes = append(prefixes, release.LegacyAppPrefix(name))
 	}
@@ -2634,9 +2874,26 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if err != nil {
 			return claimStoreFailed, ""
 		}
-		if len(keys) > 0 {
-			return claimTaken, ""
+		if len(keys) == 0 {
+			continue
 		}
+		// The owner exemption is an ALLOWLIST: it NAMES the one prefix it
+		// covers — the account's own, apps/<sqid>/<app>/ — rather than
+		// excluding the one it doesn't. The two forms are identical over
+		// today's two prefixes; they differ in what happens to a THIRD one
+		// added later. Written as an exclusion, any prefix appended to the
+		// slice above would be exempted for an owner by default, fail-open
+		// in a guard whose whole job is refusing. Written this way a new
+		// prefix is refused until someone deliberately adds it here.
+		//
+		// The legacy unqualified prefix (ops only) is therefore outside the
+		// exemption and still refuses whoever is asking: those objects are
+		// owed an `accounts migrate -from legacy`, and a name handed out
+		// over them puts an app in that migration's way.
+		if ownerClaim && ownerExempt(prefix, ownPrefix) {
+			continue
+		}
+		return claimTaken, ""
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
@@ -2688,12 +2945,17 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNewApp is the browser door onto claimApp: the account page's New app
-// form. Any member may claim — creation grants nothing promotion doesn't
-// already gate — and unlike the CLI door it carries no rate limit: a session
-// behind CSRF is not the stolen-credential shape the API budget exists for,
-// and this form is the escape hatch when that budget is honestly spent.
+// form. Any member may claim a FREE name — creation grants nothing promotion
+// doesn't already gate — and unlike the CLI door it carries no rate limit: a
+// session behind CSRF is not the stolen-credential shape the API budget
+// exists for, and this form is the escape hatch when that budget is honestly
+// spent.
+//
+// An OWNER may additionally claim a name whose objects already exist under
+// this account's own prefix (#79, claimApp's ownerClaim). A plain member
+// cannot: adopting existing release history is an ownership act.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, ok := s.account(w, r)
+	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
 		return
 	}
@@ -2711,7 +2973,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
-	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "")
+	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
@@ -3463,9 +3725,9 @@ func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) 
 		// host will have to live once they run it.
 		host = "<name>." + sqid + "." + appsDomain
 	}
-	create = "carlos instances create -app " + app + " -host " + host + " -channel " + channel
+	create = "carlos instances create --app " + app + " --host " + host + " --channel " + channel
 	if absent {
-		enable = "carlos instances enable -app " + app
+		enable = "carlos instances enable --app " + app
 	}
 	return create, enable
 }

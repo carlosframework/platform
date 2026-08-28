@@ -18,21 +18,21 @@ import (
 
 const domainsUsage = `usage: carlos domains <attach|detach|list> [flags]
 
-  attach -app <a> [-route <r>] [-wildcard] [-catchall] [flags] <hostname>
+  attach --app <a> [--route <r>] [--wildcard] [--catchall] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
-                  -route (default: the app's single instance record, if it
-                  has exactly one — otherwise -route is required).
-                  -wildcard/-catchall are capability flips: naming either
+                  --route (default: the app's single instance record, if it
+                  has exactly one — otherwise --route is required).
+                  --wildcard/--catchall are capability flips: naming either
                   one changes it, an unset flag leaves it as it was.
-  detach -app <a> [flags] <hostname>
+  detach --app <a> [flags] <hostname>
                   release a hostname claim
-  list   -app <a> [flags]
+  list   --app <a> [flags]
                   this app's hostname claims, joined to the fleet's own
                   readings sweep (DNS/CERT-EXPIRES/WILDCARD/CATCHALL/DELEGATION)
 
-  -account    <a>       account (sqid or name; default "ops")
-  -account-id <id>      account sqid, matched as a sqid ONLY
-  -console    <origin>  console to act through (default: the only logged-in one)
+  --account    <a>       account (sqid or name; default "ops")
+  --account-id <id>      account sqid, matched as a sqid ONLY
+  --console    <origin>  console to act through (default: the only logged-in one)
 
 Signed-in only (carlos auth login): a claim is a console-authorized write —
 the console checks the hostname against the deploy's deny list, resolves the
@@ -40,13 +40,13 @@ route, and writes it. The hostname comes live on the box that owns the route
 at its next domains pass.
 `
 
-const domainsAttachUsage = `usage: carlos domains attach -app <a> [-route <r>] [-wildcard] [-catchall] [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
+const domainsAttachUsage = `usage: carlos domains attach --app <a> [--route <r>] [--wildcard] [--catchall] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
-const domainsDetachUsage = `usage: carlos domains detach -app <a> [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
+const domainsDetachUsage = `usage: carlos domains detach --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
-const domainsListUsage = `usage: carlos domains list -app <a> [-account <a>] [-account-id <id>] [-console <origin>]
+const domainsListUsage = `usage: carlos domains list --app <a> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
 // runDomains dispatches the domains sub-verbs. attach/detach/list are
@@ -71,22 +71,23 @@ func runDomains(args []string) {
 
 func runDomainsAttach(args []string) {
 	fs := flag.NewFlagSet("domains attach", flag.ExitOnError)
-	app := fs.String("app", "", "app the hostname belongs to")
+	app := appFlag(fs, "app the hostname belongs to")
 	route := fs.String("route", "", "route hostname to attach to")
 	wildcard := fs.Bool("wildcard", false, "enable a delegated wildcard cert for this hostname (needs a CNAME — see the 422 message if refused)")
-	catchall := fs.Bool("catchall", false, "derive a *.<host> catch-all alias to the same route (needs -wildcard)")
+	catchall := fs.Bool("catchall", false, "derive a *.<host> catch-all alias to the same route (needs --wildcard)")
 	consoleFlag := fs.String("console", "", "console to attach through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, domainsAttachUsage)
 	fs.Parse(args)
 	host := strings.TrimSpace(fs.Arg(0))
 	if host == "" || fs.NArg() > 1 {
 		log.Fatal(domainsAttachUsage)
 	}
-	// -wildcard/-catchall are tri-state, the same reason apps place's
-	// -target is: an omitted flag must leave the claim's current capability
+	// --wildcard/--catchall are tri-state, the same reason apps place's
+	// --target is: an omitted flag must leave the claim's current capability
 	// untouched, and the bool value alone cannot distinguish "not named"
-	// from "named, false" (an explicit -catchall=false is a real request to
+	// from "named, false" (an explicit --catchall=false is a real request to
 	// turn it off). fs.Visit reports only flags actually present on the
 	// command line.
 	var wildcardArg, catchallArg *bool
@@ -136,6 +137,18 @@ func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app
 		if d.Host != host {
 			continue
 		}
+		// The door's own derived state and sentence, so the attach line and
+		// `carlos domains list` cannot describe the same hostname two ways.
+		// Falls back to the pre-state wording for an older console.
+		if d.State != "" {
+			if d.Detail != "" {
+				fmt.Fprintf(stdout, "STATE: %s — %s\n", d.State, d.Detail)
+			} else {
+				fmt.Fprintf(stdout, "STATE: %s\n", d.State)
+			}
+			printDomainRecords(d.Records)
+			return
+		}
 		if d.DNSStatus == "pointing" {
 			fmt.Fprintln(stdout, "DNS: pointing")
 			return
@@ -155,10 +168,11 @@ func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app
 
 func runDomainsDetach(args []string) {
 	fs := flag.NewFlagSet("domains detach", flag.ExitOnError)
-	app := fs.String("app", "", "app the hostname belongs to")
+	app := appFlag(fs, "app the hostname belongs to")
 	consoleFlag := fs.String("console", "", "console to detach through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, domainsDetachUsage)
 	fs.Parse(args)
 	host := strings.TrimSpace(fs.Arg(0))
 	if host == "" || fs.NArg() > 1 {
@@ -181,10 +195,11 @@ func runDomainsDetach(args []string) {
 
 func runDomainsList(args []string) {
 	fs := flag.NewFlagSet("domains list", flag.ExitOnError)
-	app := fs.String("app", "", "app whose hostname claims to list")
+	app := appFlag(fs, "app whose hostname claims to list")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, domainsListUsage)
 	fs.Parse(args)
 	sess := requireAPISession("list", *consoleFlag)
 	printUsing(stdout, sess)
@@ -195,15 +210,26 @@ func runDomainsList(args []string) {
 		log.Fatalf("domains list: %v", err)
 	}
 	w := newTable(stdout)
-	// WILDCARD/CATCHALL print "yes" or "" (the route table's -hibernate/HIB
+	// WILDCARD/CATCHALL print "yes" or "" (the route table's --hibernate/HIB
 	// convention, cli.go), never "no" — a blank cell reads as "not set"
 	// without shouting it. DELEGATION is a tri-state the door itself never
 	// fabricates: "-" covers both "no delegation zone configured" and
 	// "wildcard is off", the two cases the door omits the field for.
 	// GUIDANCE (last — it is the long free-text column) is the door's own
 	// point-your-DNS-here instruction, "-" when the domain is pointing.
-	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION\tGUIDANCE")
+	// STATE is the door's derived lifecycle word (#299) and is the column to
+	// read. The older STATUS only ever meant "some box reported something",
+	// so it says "live" for a hostname pointing at the wrong place; it is
+	// kept off the table entirely rather than shown beside a word that
+	// contradicts it. A console that predates state sends "", and the row
+	// falls back to that legacy status so an older deployment still prints
+	// something true.
+	fmt.Fprintln(w, "HOST\tROUTE\tSTATE\tDNS\tCERT-EXPIRES\tWILDCARD\tCATCHALL\tDELEGATION\tGUIDANCE")
 	for _, r := range recs {
+		state := r.State
+		if state == "" {
+			state = r.Status
+		}
 		dns := r.DNSStatus
 		if dns == "" {
 			dns = "-"
@@ -229,7 +255,51 @@ func runDomainsList(args []string) {
 			guidance = "-"
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Host, r.Route, r.Status, dns, cert, wildcard, catchall, delegation, guidance)
+			r.Host, r.Route, state, dns, cert, wildcard, catchall, delegation, guidance)
 	}
 	w.Flush()
+}
+
+// printDomainRecords prints the records the member must create, grouped by
+// alternative. Nothing is printed when the door sent none — a pointing
+// hostname has nothing left to do, and an older console sends no records at
+// all.
+//
+// The "or" between groups is the whole point of the set marker: with steering
+// the platform offers a CNAME *or* a set of A records, and a member who
+// created both would publish a CNAME beside A records for one name, which is
+// illegal. Required records print separately because they are needed
+// whichever alternative is chosen.
+func printDomainRecords(recs []apiDomainDNSRecord) {
+	if len(recs) == 0 {
+		return
+	}
+	var order []string
+	groups := map[string][]apiDomainDNSRecord{}
+	var required []apiDomainDNSRecord
+	for _, r := range recs {
+		if r.Required {
+			required = append(required, r)
+			continue
+		}
+		if _, seen := groups[r.Set]; !seen {
+			order = append(order, r.Set)
+		}
+		groups[r.Set] = append(groups[r.Set], r)
+	}
+	for i, set := range order {
+		lead := "Create:"
+		if i > 0 {
+			lead = "    or:"
+		}
+		for j, r := range groups[set] {
+			if j > 0 {
+				lead = "       "
+			}
+			fmt.Fprintf(stdout, "%s %s %s -> %s (TTL %d)\n", lead, r.Type, r.Name, r.Value, r.TTL)
+		}
+	}
+	for _, r := range required {
+		fmt.Fprintf(stdout, "   Also: %s %s -> %s (TTL %d)\n", r.Type, r.Name, r.Value, r.TTL)
+	}
 }

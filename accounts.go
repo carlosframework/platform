@@ -2,8 +2,8 @@
 // command line — for CLI-only deployments (the console does its own minting)
 // and for the one deliberate data move the multi-account rollout needs.
 //
-// The migration is a VERB, not a runbook: `carlos accounts migrate -app kass
-// -to <sqid>` copies an app's bucket objects to the account-qualified prefix
+// The migration is a VERB, not a runbook: `carlos accounts migrate --app kass
+// --to <sqid>` copies an app's bucket objects to the account-qualified prefix
 // and re-stamps its routes. It NEVER deletes a legacy object — deletion is a
 // separate operator step, behind the verification gate (every channel pointer
 // resolves qualified with the fallback disabled, and one adopt pass is a
@@ -31,30 +31,30 @@ import (
 
 const accountsUsage = `usage: carlos accounts <create|list|migrate>
 
-  create -name <name>            mint an account: the next free id, its
+  create --name <name>            mint an account: the next free id, its
                                  frozen sqid, and the bucket manifest every
                                  box materializes identity from
-         [-owner <address>]      who owns it. On a box or in CI — no browser,
+         [--owner <address>]      who owns it. On a box or in CI — no browser,
                                  no login — this is the path: it needs no
                                  identity of its own and takes precedence
                                  over any logged-in one.
-         [-console <url>]        which logged-in console to mint through
+         [--console <url>]        which logged-in console to mint through
                                  (only needed with several)
   list                           your accounts. Signed-in (the usual case):
                                  name, sqid and your role, from the console.
                                  On a box with a registry: sqid, name and
                                  app count from the registry itself.
-         [-console <url>]        list through a console even where a
+         [--console <url>]        list through a console even where a
                                  registry exists (or: which logged-in
                                  console, with several)
-  migrate -app <a> -to <sqid>    copy an app's objects to the account-
+  migrate --app <a> --to <sqid>    copy an app's objects to the account-
                                  qualified prefix and re-stamp its routes
-         [-from <sqid>]          source account (default: the legacy,
+         [--from <sqid>]          source account (default: the legacy,
                                  account-less keys)
-         [-dry-run]              print the plan and touch nothing
+         [--dry-run]              print the plan and touch nothing
 
 create always names an owner, one way or the other: log this terminal in with
-"carlos auth login" and you become the owner, or pass -owner. It refuses
+"carlos auth login" and you become the owner, or pass --owner. It refuses
 rather than mint an account nobody can open in the console.
 
 migrate never deletes a legacy object. Deleting them is a separate operator
@@ -89,15 +89,16 @@ func runAccountsCreate(args []string) {
 	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
 		"and what to use when this terminal is not logged in")
 	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	*name = strings.TrimSpace(*name)
 	if *name == "" {
-		log.Fatal("usage: carlos accounts create -name <name> [-owner <address>]")
+		log.Fatal("usage: carlos accounts create --name <name> [--owner <address>]")
 	}
 	if !domains.ValidAccountName(*name) {
 		log.Fatalf("accounts create: %q is not a usable account name — 1-63 characters of a-z, 0-9\n"+
 			"and hyphen, no leading or trailing hyphen. The name appears in console URLs and\n"+
-			"resolves -account.", *name)
+			"resolves --account.", *name)
 	}
 
 	// An ownerless account is the failure this whole path exists to prevent:
@@ -105,7 +106,7 @@ func runAccountsCreate(args []string) {
 	// open it, invite anyone to it, or see the apps migrated into it. So there
 	// are exactly two ways to name an owner and no way to skip it.
 	//
-	// -owner WINS over the logged-in identity, deliberately: it is the explicit
+	// --owner WINS over the logged-in identity, deliberately: it is the explicit
 	// instruction, it is the documented headless path, and an operator creating
 	// an account FOR somebody else must not have their own address quietly
 	// substituted.
@@ -117,8 +118,8 @@ func runAccountsCreate(args []string) {
 	if credErr != nil {
 		log.Fatalf("accounts create: this account would have no owner, and an ownerless account is one\n"+
 			"nobody can open in the console. Name one, either way:\n\n"+
-			"  carlos auth login -console <url>     log this terminal in; you become the owner\n"+
-			"  carlos accounts create -owner <address> -name %q\n"+
+			"  carlos auth login --console <url>     log this terminal in; you become the owner\n"+
+			"  carlos accounts create --owner <address> --name %q\n"+
 			"                                      name the owner outright — the box-side and\n"+
 			"                                      headless path, no browser or login needed\n\n"+
 			"(%v)", *name, credErr)
@@ -157,7 +158,7 @@ func createAccountInBucket(regPath, name, owner string) {
 	}
 	fmt.Printf("%s %q\n  id:    %d\n  sqid:  %s\n  owner: %s\n",
 		colorFor(os.Stdout).ok("created account"), name, id, sqid, owner)
-	mutedf(os.Stdout, "use it with: carlos ship -account %s -app <app> ...\n", sqid)
+	mutedf(os.Stdout, "use it with: carlos ship --account %s --app <app> ...\n", sqid)
 	fmt.Printf("%s becomes its owner in the console the next time the console materializes\n"+
 		"accounts from the bucket (on start, or on any `console member` command).\n", owner)
 }
@@ -190,7 +191,7 @@ func createAccountViaConsole(cred *credential, regPath, name string) {
 	fmt.Printf("%s %q\n  id:    %d\n  sqid:  %s\n  owner: %s (you)\n",
 		pal.ok("created account"), out.Name, out.ID, out.Sqid, out.Owner)
 	fmt.Printf("  open:  %s\n", pal.link(out.URL))
-	mutedf(os.Stdout, "use it with: carlos ship -account %s -app <app> ...\n", out.Sqid)
+	mutedf(os.Stdout, "use it with: carlos ship --account %s --app <app> ...\n", out.Sqid)
 	// The registry row is this box's local materialization of what the bucket
 	// already says. Best-effort, unlike the bucket-mint path: the account
 	// exists and is owned no matter what happens here, and a build machine
@@ -212,12 +213,13 @@ func runAccountsList(args []string) {
 	fs := flag.NewFlagSet("accounts list", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database (box mode)")
 	consoleFlag := fs.String("console", "", "list through a console instead (default: the box registry when one exists, else your logged-in console)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// Mode split by what exists, not by resolveMode: this verb predates the
 	// console API and must keep working on a box that has a registry and no
 	// bucket env, no credentials — while a laptop with neither registry nor
-	// box access (the #157 case) asks its console. An explicit -console
-	// skips the registry even where one exists; an explicit -registry is a
+	// box access (the #157 case) asks its console. An explicit --console
+	// skips the registry even where one exists; an explicit --registry is a
 	// commitment, not a hint — a typo'd path or an EACCES must surface as
 	// registry.Open's own error, never as a silent hop to console mode
 	// answering "not logged in" to someone who asked about a database.
@@ -258,7 +260,7 @@ func accountsListAPI(out io.Writer, consoleFlag string) error {
 	status, err := newConsoleClient(cred.Console, cred.Token).
 		do(context.Background(), http.MethodGet, "/api/cli/apps", nil, &acc)
 	if status == http.StatusNotFound {
-		return fmt.Errorf("%s predates account listing — upgrade the console, or run this on a box with -registry", cred.Console)
+		return fmt.Errorf("%s predates account listing — upgrade the console, or run this on a box with --registry", cred.Console)
 	}
 	if err != nil {
 		return err
@@ -310,13 +312,14 @@ func runAccountsListRegistry(regPath string) {
 func runAccountsMigrate(args []string) {
 	fs := flag.NewFlagSet("accounts migrate", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
-	app := fs.String("app", "", "app to move")
+	app := appFlag(fs, "app to move")
 	to := fs.String("to", "", "destination account sqid")
 	from := fs.String("from", "", "source account sqid, or \"legacy\" for the pre-accounts keys (default: ops, then legacy)")
 	dryRun := fs.Bool("dry-run", false, "print the plan and touch nothing")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *app == "" || *to == "" {
-		log.Fatal("usage: carlos accounts migrate -app <a> -to <sqid> [-from <sqid>] [-dry-run]")
+		log.Fatal("usage: carlos accounts migrate --app <a> --to <sqid> [--from <sqid>] [--dry-run]")
 	}
 	if *to == release.LegacySource {
 		log.Fatalf("accounts migrate: %q is a source, never a destination — the account-less key space is what this verb exists to empty", release.LegacySource)
@@ -457,7 +460,7 @@ func runAccountsMigrate(args []string) {
 	// authority, exactly like grants. So the move is not finished until the
 	// operator runs the box-side verb, and the exact command goes in the
 	// output rather than in a runbook somebody has to find.
-	followUp := fmt.Sprintf("console migrate-app -app %s -to %s", *app, *to)
+	followUp := fmt.Sprintf("console migrate-app --app %s --to %s", *app, *to)
 	if *dryRun {
 		warnf(os.Stdout, "dry run: nothing was written")
 		fmt.Printf("\nafterwards, on the console's box: %s\n", followUp)
@@ -546,7 +549,7 @@ func putOverwrite(ctx context.Context, s release.Store, key string, body []byte)
 // come across so no rollback target is lost. (That precedence outlived the
 // read-fallback it was modelled on — the runtime resolves qualified keys only
 // now, but the buckets this verb repairs are exactly the ones with objects
-// under both.) `-from` overrides it with a single explicit prefix, for moving
+// under both.) `--from` overrides it with a single explicit prefix, for moving
 // between two non-ops accounts.
 //
 // The production flag is the one object deliberately NOT copied — see
@@ -599,10 +602,10 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	}
 
 	if to == release.OpsAccount {
-		log.Fatalf("accounts migrate: moving into ops needs an explicit -from — ops is also the default\n" +
+		log.Fatalf("accounts migrate: moving into ops needs an explicit --from — ops is also the default\n" +
 			"SOURCE, and guessing which way you meant is not something this verb will do.\n" +
 			"For an app still on the pre-accounts keys (apps/<app>/…), name them:\n\n" +
-			"    carlos accounts migrate -app <app> -from legacy -to bab\n")
+			"    carlos accounts migrate --app <app> --from legacy --to bab\n")
 	}
 	opsPrefix := release.AppPrefix(release.OpsAccount, app)
 	legacyPrefix := release.LegacyAppPrefix(app)
@@ -737,9 +740,9 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 
 // pickAccount is resolveAccount's core, symmetric over the two identity
 // spaces: want matches an account by sqid OR by name (case-insensitively),
-// with NO precedence between them. Precedence is how a script's -account
+// with NO precedence between them. Precedence is how a script's --account
 // silently changes target the day a colliding account materializes; a
-// conflict here is loud instead, and names -account-id, the reference that
+// conflict here is loud instead, and names --account-id, the reference that
 // never guesses. A sqid-shaped want that matches nothing passes through (a
 // fresh box may not have reconciled; CI has no registry at all).
 func pickAccount(accts []registry.Account, want string) (string, error) {
@@ -765,12 +768,12 @@ func pickAccount(accts []registry.Account, want string) (string, error) {
 		for i, a := range candidates {
 			alts[i] = fmt.Sprintf("%s (%q)", a.Sqid, a.Name)
 		}
-		return "", fmt.Errorf("account %q is ambiguous — pass -account-id with one of: %s",
+		return "", fmt.Errorf("account %q is ambiguous — pass --account-id with one of: %s",
 			want, strings.Join(alts, ", "))
 	}
 }
 
-// checkAccountID is the ONE gate -account-id passes through, shared by
+// checkAccountID is the ONE gate --account-id passes through, shared by
 // resolveAccount (direct-bucket mode) and apiAccount (API mode) so the two
 // modes can never disagree about what a sqid is. It returns the trimmed id,
 // or "" when the flag was not given.
@@ -778,31 +781,31 @@ func pickAccount(accts []registry.Account, want string) (string, error) {
 // The check is domains.ValidSqid, NOT release.ValidAccount. ValidAccount
 // accepts any lowercase word because it gates bucket path segments, and
 // every account NAME is one — so it accepts "ops", which the frozen encoder
-// (no i, l, o) can never emit for any id. Waved through here, `-account-id
+// (no i, l, o) can never emit for any id. Waved through here, `--account-id
 // ops` would have shipped to apps/ops/..., exited 0, and served nothing: the
-// real ops account is "bab". A name in -account-id is a mistake with no
+// real ops account is "bab". A name in --account-id is a mistake with no
 // honest reading, so it is refused by shape before anything else happens.
 func checkAccountID(wantID string) string {
 	wantID = strings.TrimSpace(wantID)
 	if wantID == "" || domains.ValidSqid(wantID) {
 		return wantID
 	}
-	// "ops" is THE trap: it is the default -account value, the one account
+	// "ops" is THE trap: it is the default --account value, the one account
 	// name every operator types, and it is name-shaped in a way that reads
 	// exactly like a short sqid. Name its actual sqid rather than making
 	// someone go look it up.
 	if wantID == "ops" {
-		log.Fatalf(`-account-id takes a sqid; "ops" is a name — use -account ops, or -account-id %s`, release.OpsAccount)
+		log.Fatalf(`--account-id takes a sqid; "ops" is a name — use --account ops, or --account-id %s`, release.OpsAccount)
 	}
-	log.Fatalf("-account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
-		"it looks like a NAME; names go in -account", wantID, domains.SqidAlphabet)
+	log.Fatalf("--account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
+		"it looks like a NAME; names go in --account", wantID, domains.SqidAlphabet)
 	return ""
 }
 
-// resolveAccount turns a -account/-account-id pair into an account sqid.
-// -account-id supersedes -account outright: it is a sqid, matched as a sqid
+// resolveAccount turns a --account/--account-id pair into an account sqid.
+// --account-id supersedes --account outright: it is a sqid, matched as a sqid
 // only, never consulted against the registry at all — the reference that
-// cannot be shadowed by a name. Otherwise -account resolves through
+// cannot be shadowed by a name. Otherwise --account resolves through
 // pickAccount, symmetrically over sqids and names, and an ambiguity is fatal
 // rather than guessed: picking the wrong account here would ship to the
 // wrong tenant.

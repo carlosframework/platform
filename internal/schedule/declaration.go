@@ -75,7 +75,7 @@ type Schedule struct {
 func (s Schedule) Spec() (Spec, error) {
 	switch {
 	case s.Every != "" && s.Cron != "":
-		return Spec{}, errors.New("give -every or -cron, not both")
+		return Spec{}, errors.New("give --every or --cron, not both")
 	case s.Every != "":
 		d, err := time.ParseDuration(s.Every)
 		if err != nil {
@@ -92,7 +92,7 @@ func (s Schedule) Spec() (Spec, error) {
 		}
 		return Spec{Kind: KindSchedule, Cron: c}, nil
 	}
-	return Spec{}, errors.New("give -every <duration> or -cron \"<5 fields>\"")
+	return Spec{}, errors.New("give --every <duration> or --cron \"<5 fields>\"")
 }
 
 // Validate checks every field: name, path shape, and exactly one of

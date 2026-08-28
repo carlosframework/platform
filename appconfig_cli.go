@@ -20,16 +20,16 @@ import (
 const envUsage = `usage: carlos env <command>
 
 commands:
-  set           -app <a> [-environment <name>] KEY=value [KEY2=value2 ...]   set one or more plain config vars
-  unset         -app <a> [-environment <name>] KEY [KEY2 ...]                remove config vars
-  list          -app <a> [-environment <name>]                               list an app's config vars
-  environments  -app <a>                                                     list an app's named environment bundles
-  exec-delivery -app <a> [-environment <name>] file|off|inherit             opt one bundle's TCP-addr exec routes into config delivery
-  sync          -app <a>                                                    request immediate config convergence (issue #44)
+  set           --app <a> [--environment <name>] KEY=value [KEY2=value2 ...]   set one or more plain config vars
+  unset         --app <a> [--environment <name>] KEY [KEY2 ...]                remove config vars
+  list          --app <a> [--environment <name>]                               list an app's config vars
+  environments  --app <a>                                                     list an app's named environment bundles
+  exec-delivery --app <a> [--environment <name>] file|off|inherit             opt one bundle's TCP-addr exec routes into config delivery
+  sync          --app <a>                                                    request immediate config convergence (issue #44)
 
--environment names a bundle at apps/<acct>/<app>/environments/<name>.json,
+--environment names a bundle at apps/<acct>/<app>/environments/<name>.json,
 layered on top of the default bundle (config.json) at materialization time —
-see LoadMerged. Omit -environment for the default bundle itself. The bundle
+see LoadMerged. Omit --environment for the default bundle itself. The bundle
 is created implicitly on its first "set", same as config.json today.
 
 exec-delivery sets "exec_delivery" in ONE bundle. "file" makes SyncExec
@@ -39,12 +39,12 @@ titogo's router fleet) exactly as it already does for socket-exec routes,
 but those routes are NEVER bounced: carlos does not own the process, so the
 app's own supervisor owns the restart.
 
-Without -environment it is the app's default bundle, and "off" clears it.
-With -environment it is that bundle alone, and "inherit" clears it — a
+Without --environment it is the app's default bundle, and "off" clears it.
+With --environment it is that bundle alone, and "inherit" clears it — a
 bundle that says nothing takes the app default's answer, so clearing there
 is NOT the same as turning delivery off. To deliver to one service only:
 turn the app default off, then set "file" on the bundle its route is bound
-to (carlos route -host <h> -environment <name> binds it).
+to (carlos route --host <h> --environment <name> binds it).
 
 Turning the app default off does NOT delete files already written for
 routes that lose the opt-in: they hold decrypted secrets, and carlos cannot
@@ -61,7 +61,7 @@ own delivery.
 
 Every command above also works through a logged-in console
 (carlos auth login) when CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR are
-unset — [-console <origin>] picks which logged-in console when more than one
+unset — [--console <origin>] picks which logged-in console when more than one
 is configured; the store env vars win outright when set (direct-bucket
 mode, unchanged).
 `
@@ -94,7 +94,7 @@ func RunEnv(args []string) {
 // bundleLabel names the bundle a command is reading or writing, for a
 // `list` header or a confirmation line: "default" reads better to a human
 // than "", and matches ValidEnvironmentName's own vocabulary for the base
-// bundle every route already gets when no -environment is bound.
+// bundle every route already gets when no --environment is bound.
 func bundleLabel(environment string) string {
 	if environment == "" {
 		return "default"
@@ -102,25 +102,25 @@ func bundleLabel(environment string) string {
 	return environment
 }
 
-// checkEnvironmentFlag refuses a bad -environment value before it reaches
+// checkEnvironmentFlag refuses a bad --environment value before it reaches
 // appconfig, with a reason a bare "invalid" wouldn't give. "" is not
-// reserved — it is the flag's own way of saying "no -environment", i.e. the
+// reserved — it is the flag's own way of saying "no --environment", i.e. the
 // default bundle — but "default" IS reserved: it already names that same
-// bundle (config.json), so naming it as an -environment value would either
+// bundle (config.json), so naming it as an --environment value would either
 // error confusingly deep in appconfig or, worse, look like a second bundle
 // that happens to share a name. Every env/secrets subcommand that accepts
-// -environment calls this right after fs.Parse.
+// --environment calls this right after fs.Parse.
 func checkEnvironmentFlag(environment string) {
 	if environment == "" {
 		return
 	}
 	if environment == "default" {
-		log.Fatal(`-environment default is refused: "default" already names the base bundle ` +
-			"(config.json) that every route gets when no -environment is bound — omit -environment " +
+		log.Fatal(`--environment default is refused: "default" already names the base bundle ` +
+			"(config.json) that every route gets when no --environment is bound — omit --environment " +
 			"to set/unset/list it directly, don't name it")
 	}
 	if !appconfig.ValidEnvironmentName(environment) {
-		log.Fatalf("-environment %q is not a valid environment name — want [a-z0-9-]{1,32}", environment)
+		log.Fatalf("--environment %q is not a valid environment name — want [a-z0-9-]{1,32}", environment)
 	}
 }
 
@@ -128,7 +128,7 @@ func checkEnvironmentFlag(environment string) {
 // bundle when environment=="", or the named environment's own bundle
 // otherwise — never merged. LoadMerged is what a bound route actually gets
 // at materialization time; `list` shows exactly one bundle, matching what
-// `set`/`unset` write to for the same -environment value.
+// `set`/`unset` write to for the same --environment value.
 func loadBundle(ctx context.Context, s release.Store, acct, app, environment string) (*appconfig.Manifest, error) {
 	if environment == "" {
 		return appconfig.Get(ctx, s, acct, app)
@@ -170,7 +170,7 @@ func saveSecrets(ctx context.Context, s release.Store, acct, app, environment st
 // appconfig.Unset is shared by their non-environment paths today. It returns
 // how many keys were ACTUALLY removed, which is what the caller prints: a
 // count of arguments reads as success for a typo'd key or a typo'd
-// -environment (2026-08-02 review, MINOR 9). Unsetting from a bundle that
+// --environment (2026-08-02 review, MINOR 9). Unsetting from a bundle that
 // does not exist is an error from appconfig, not a create — see applyAt.
 func unsetVars(ctx context.Context, s release.Store, acct, app, environment string, keys []string) (int, error) {
 	if environment == "" {
@@ -201,12 +201,13 @@ func parseKV(args []string) (map[string]string, error) {
 
 func runEnvSet(args []string) {
 	fs := flag.NewFlagSet("env set", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to set in (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]"
+	usage := "usage: carlos env set --app <a> [--environment <name>] [--console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
 	kv, err := parseKV(fs.Args())
 	if err != nil {
@@ -244,12 +245,13 @@ func runEnvSet(args []string) {
 
 func runEnvUnset(args []string) {
 	fs := flag.NewFlagSet("env unset", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to remove from (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]"
+	usage := "usage: carlos env unset --app <a> [--environment <name>] [--console <origin>] KEY [KEY2 ...]"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -284,12 +286,13 @@ func runEnvUnset(args []string) {
 
 func runEnvList(args []string) {
 	fs := flag.NewFlagSet("env list", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to list (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env list -app <a> [-environment <name>] [-console <origin>]"
+	usage := "usage: carlos env list --app <a> [--environment <name>] [--console <origin>]"
 	checkEnvironmentFlag(*environment)
 
 	sess, err := resolveMode(*consoleFlag)
@@ -368,14 +371,14 @@ func printEnvList(app, environment, execDelivery string, vars map[string]string)
 }
 
 // runEnvExecDelivery is `carlos env exec-delivery` — issue #18's opt-in
-// verb, deliberately NOT `env set -app <a> EXEC_DELIVERY=...`: the field
+// verb, deliberately NOT `env set --app <a> EXEC_DELIVERY=...`: the field
 // is not a config var (it's never rendered into an EnvironmentFile, never
 // listed alongside KEY/VALUE pairs), it's a manifest-level flag with its
 // own validation and its own bundle, so it gets its own verb surface
 // instead of overloading env set's KEY=value parsing with a special-cased
 // key name.
 //
-// -environment (issue #195) writes the flag into that bundle instead of
+// --environment (issue #195) writes the flag into that bundle instead of
 // the app default. The VOCABULARY changes with the scope, and that is the
 // point: at app scope the second word is "off", because clearing the
 // default bundle's field really does stop delivery; in a named bundle it
@@ -386,14 +389,15 @@ func printEnvList(app, environment, execDelivery string, vars map[string]string)
 // is refused there, by name, rather than accepted as a synonym.
 func runEnvExecDelivery(args []string) {
 	fs := flag.NewFlagSet("env exec-delivery", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "",
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs,
 		"named environment bundle to set the flag in (omit for the app's default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env exec-delivery -app <a> [-console <origin>] file|off\n" +
-		"   or: carlos env exec-delivery -app <a> -environment <name> [-console <origin>] file|inherit"
+	usage := "usage: carlos env exec-delivery --app <a> [--console <origin>] file|off\n" +
+		"   or: carlos env exec-delivery --app <a> --environment <name> [--console <origin>] file|inherit"
 	if fs.NArg() != 1 {
 		log.Fatal(usage)
 	}
@@ -414,7 +418,7 @@ func runEnvExecDelivery(args []string) {
 		log.Fatalf(`carlos env exec-delivery: "off" is not a value for a named environment — say "inherit" instead. `+
 			`Clearing exec_delivery in a bundle does not turn delivery off, it hands the question back to the app's `+
 			`default bundle (config.json), so a route bound to %q keeps getting files whenever the app-level flag is `+
-			`on. To stop delivery for the whole app: carlos env exec-delivery -app %s off`, *environment, bundleAppName(*app))
+			`on. To stop delivery for the whole app: carlos env exec-delivery --app %s off`, *environment, bundleAppName(*app))
 	default:
 		want := `"off"`
 		if *environment != "" {
@@ -461,9 +465,9 @@ func runEnvExecDelivery(args []string) {
 	fmt.Printf("%s %s for %s (%s)\n", colorFor(os.Stdout).ok("exec-delivery"), word, appName, bundleLabel(*environment))
 }
 
-// bundleAppName renders -app for a refusal printed BEFORE the app has been
+// bundleAppName renders --app for a refusal printed BEFORE the app has been
 // resolved (the refusals above run at flag-parse time, ahead of
-// resolvedApp): an omitted -app must not turn the suggested command into
+// resolvedApp): an omitted --app must not turn the suggested command into
 // one with an empty argument.
 func bundleAppName(app string) string {
 	if app == "" {
@@ -474,11 +478,12 @@ func bundleAppName(app string) string {
 
 func runEnvEnvironments(args []string) {
 	fs := flag.NewFlagSet("env environments", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env environments -app <a> [-console <origin>]"
+	usage := "usage: carlos env environments --app <a> [--console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -527,11 +532,12 @@ func runEnvEnvironments(args []string) {
 // per-bundle" design (generation.go).
 func runEnvSync(args []string) {
 	fs := flag.NewFlagSet("env sync", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
+	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos env sync -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]"
+	usage := "usage: carlos env sync --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -561,19 +567,19 @@ func runEnvSync(args []string) {
 const secretsUsage = `usage: carlos secrets <command>
 
 commands:
-  set    -app <a> [-environment <name>] KEY=value [KEY2=value2 ...]   seal and set one or more secrets
-  unset  -app <a> [-environment <name>] KEY [KEY2 ...]                remove secrets
-  list   -app <a> [-environment <name>]                               list a secret's key names only — never values
+  set    --app <a> [--environment <name>] KEY=value [KEY2=value2 ...]   seal and set one or more secrets
+  unset  --app <a> [--environment <name>] KEY [KEY2 ...]                remove secrets
+  list   --app <a> [--environment <name>]                               list a secret's key names only — never values
   genkey                                                              mint a CARLOS_SECRETS_KEY/PUBKEY pair
 
--environment names a bundle at apps/<acct>/<app>/environments/<name>.json —
+--environment names a bundle at apps/<acct>/<app>/environments/<name>.json —
 see "carlos env" for the full explanation; the same bundle backs both env
-vars and secrets, sealed or not. "carlos env environments -app <a>" lists
+vars and secrets, sealed or not. "carlos env environments --app <a>" lists
 an app's bundle names.
 
 set/unset/list also work through a logged-in console (carlos auth login)
 when CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR are unset —
-[-console <origin>] picks which logged-in console when more than one is
+[--console <origin>] picks which logged-in console when more than one is
 configured; the store env vars win outright when set (direct-bucket mode,
 unchanged). In that mode "secrets set" seals with CARLOS_SECRETS_PUBKEY if
 it's set in this terminal's own environment, otherwise the console's own
@@ -648,12 +654,13 @@ func secretsPubKeyAPI(sess *apiSession, account apiAcct, app string) *ecdh.Publi
 
 func runSecretsSet(args []string) {
 	fs := flag.NewFlagSet("secrets set", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to set in (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets set -app <a> [-environment <name>] [-console <origin>] KEY=value [KEY2=value2 ...]"
+	usage := "usage: carlos secrets set --app <a> [--environment <name>] [--console <origin>] KEY=value [KEY2=value2 ...]"
 	checkEnvironmentFlag(*environment)
 	kv, err := parseKV(fs.Args())
 	if err != nil {
@@ -720,12 +727,13 @@ func runSecretsSet(args []string) {
 
 func runSecretsUnset(args []string) {
 	fs := flag.NewFlagSet("secrets unset", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to remove from (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets unset -app <a> [-environment <name>] [-console <origin>] KEY [KEY2 ...]"
+	usage := "usage: carlos secrets unset --app <a> [--environment <name>] [--console <origin>] KEY [KEY2 ...]"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -772,12 +780,13 @@ func printSecretsList(app, environment string, keys []string) {
 
 func runSecretsList(args []string) {
 	fs := flag.NewFlagSet("secrets list", flag.ExitOnError)
-	app := fs.String("app", "", "app name")
-	environment := fs.String("environment", "", "named environment bundle to list (omit for the default bundle)")
+	app := appFlag(fs, "")
+	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos secrets list -app <a> [-environment <name>] [-console <origin>]"
+	usage := "usage: carlos secrets list --app <a> [--environment <name>] [--console <origin>]"
 	checkEnvironmentFlag(*environment)
 
 	sess, err := resolveMode(*consoleFlag)

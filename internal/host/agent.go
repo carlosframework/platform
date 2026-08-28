@@ -126,11 +126,20 @@
 //     shape = delegation off, per-host and direct DNS-01 continue
 //   - PLATFORM_EDGE_IPS — comma-separated edge IPs custom-domain DNS checks
 //     compare against. Default: this box's public IPv4 from IMDS
-//     (best-effort; if neither is knowable, DNS stamping stands down
-//     entirely rather than guess "elsewhere" about every host).
+//     (best-effort). It is no longer the WHOLE comparison set: each pass
+//     unions it with the deployment's LIVE edges — every box's published
+//     control/edges/<box>.json whose status snapshot is still fresh
+//     (edgesfile.EdgeIPs) — because under latency steering a correctly-
+//     pointed domain resolves to whichever region's edge is nearest, and
+//     one box's boot-frozen list reads that as "elsewhere". The union only
+//     ever WIDENS, so an unreadable bucket degrades to exactly this
+//     variable. A pass that ends up knowing no addresses at all stands
+//     down rather than guessing "elsewhere" about every host.
 package host
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -159,6 +168,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
@@ -412,6 +422,11 @@ func RunAgent(args []string) {
 		// stops being the housekeeper. Armed above, so this closure is live
 		// and correct by the time the edge reads it.
 		edge.WithIssuerGate(housekeeperGate),
+		// Whether this box contends in that election AT ALL — the cert
+		// backfill's eligibility (#318). Mode is decided once from the
+		// environment, so the closure is stable; see housekeeperContends
+		// for the fleet-box exclusion it exists to state.
+		edge.WithIssuerContender(housekeeperContends),
 		// This box's own label, for the home map's own-box exclusion
 		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
 		// edgesFileLoop publishes under, deliberately: the map excludes our
@@ -451,6 +466,7 @@ func peekRegistryPath(args []string, dd string) string {
 	fs.String("http", "", "")
 	fs.String("fallback", "", "")
 	fs.Bool("dev", false, "")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	return *regPath
 }
@@ -557,9 +573,18 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps)
 		// instance would go on serving the binary its symlink no longer names
 		// until it happened to go idle. Safe because makeRestartRoute cannot
 		// start a process on either of its paths; see release.RestartHibernating.
+		//
+		// WithStartUnit rides wherever the named-unit restart arm can fire:
+		// a failed named-unit restart that this pass rolled back must not
+		// leave the service down (release.WithStartUnit). It asks for no
+		// authority the restart above did not already need — both are one
+		// systemctl verb on the same unit — and it cannot wake anything: it
+		// fires only after a try-restart RETURNED AN ERROR, which a stopped
+		// unit's exit-0 no-op never does.
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
-			release.RestartHibernating(restart)); err != nil {
+			release.RestartHibernating(restart),
+			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
@@ -1014,6 +1039,19 @@ const (
 	fastFullClamp   = 5 * time.Second
 	fastBackoffBase = 2 * time.Second
 	fastBackoffCap  = 5 * time.Minute
+
+	// The restart-failure hold (noteRestartFailed) starts higher and caps
+	// higher than the staging backoff above, because what it bounds is not
+	// a retry's COST to this box but a service CYCLE on a tenant's process:
+	// re-attempting a version whose restart just failed repoints, performs a
+	// REAL restart of the running old service, fails, rolls back and starts
+	// it again — retrying that 2 seconds later is near-certain to do it all
+	// again. 30s → 15m doubling means a persistently broken head costs a
+	// handful of honest cycles in its first half hour and then four an hour
+	// from this loop, with the hourly floors' one-each on top — instead of
+	// one every other second for as long as the broken head stands.
+	fastRestartBackoffBase = 30 * time.Second
+	fastRestartBackoffCap  = 15 * time.Minute
 )
 
 // fastDeps is one fastConvergeLoop's state and seams — a struct so the tick
@@ -1033,7 +1071,19 @@ type fastDeps struct {
 	lastFull     time.Time
 	notBefore    map[string]time.Time
 	step         map[string]time.Duration
-	serialBroken bool // last ReadSerial failed and was logged; reset on success
+	restartHold  map[string]*restartFailure // hosts held out of the sweep after a failed restart; see noteRestartFailed
+	serialBroken bool                       // last ReadSerial failed and was logged; reset on success
+}
+
+// restartFailure is one host's cross-pass memo of a version its restart
+// refused: which version failed, the current hold step, and when the sweep
+// may try that host again. Kept on the loop (fastDeps), never in
+// release.Pass — the pass stays stateless; this loop is the caller whose
+// cadence needs the bound.
+type restartFailure struct {
+	ver       string
+	step      time.Duration
+	notBefore time.Time
 }
 
 // fastPassOpts is the option set EVERY fast-converge pass carries — the
@@ -1072,11 +1122,22 @@ type fastDeps struct {
 // are the warm ones somebody is watching. Pinned by
 // TestFastSweepBouncesAWarmHibernatingCanary: dropping it would restore
 // a dead-branch production bug without failing any other test.
-func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart func(string) error) []release.PassOption {
+//
+// WithStartUnit IS wired here too (start — makeStartRoute in production,
+// nil in tests that never reach a rollback): any pass whose restart
+// callback carries the named-unit arm must also carry the start that
+// undoes that arm's failed restart, or its rollback leaves the service
+// down and the next pass stamps a never-run build
+// (release.WithStartUnit). It asks for no authority the try-restart arm
+// did not already need, and it cannot fire for a sleeper: only an
+// ERRORED restart reaches it, and every arm that can meet a sleeping
+// route swallows its failure.
+func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart, start func(string) error) []release.PassOption {
 	return []release.PassOption{
 		release.BakeDir(dd),
 		release.OnStageBlocked(stageReq),
 		release.RestartHibernating(restart),
+		release.WithStartUnit(start),
 	}
 }
 
@@ -1108,6 +1169,19 @@ func (d *fastDeps) fastMembers(now time.Time) []string {
 		// anything else (platform aliases, non-ready routes, routes with no
 		// app) would be swept forever, since the pass refuses it on shape.
 		if !release.Adoptable(rt) || seen[rt.Host] {
+			continue
+		}
+		// A host inside its restart-failure hold is outside the sweep
+		// entirely — canary or unstaged. Sweeping it again at this cadence
+		// would repoint, cycle the RUNNING old service through a restart
+		// that is going to fail, roll back and start it again, every 2-3
+		// seconds for as long as the broken head stands (before the
+		// rollback-start fix that flap self-terminated after two ticks — by
+		// stamping the lie instead). The hourly floors still retry held
+		// hosts; a console promote's serial bump still converges them
+		// immediately (fullPass is not membership-gated); and a restart that
+		// SUCCEEDS clears the hold at once (observeRestart).
+		if d.restartHeld(rt.Host, now) {
 			continue
 		}
 		if isCanaryRoute(rt) {
@@ -1151,6 +1225,64 @@ func (d *fastDeps) noteUnstaged(host string, now time.Time) {
 
 // backoffFor reports host's current backoff step (zero when none recorded).
 func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
+
+// noteRestartFailed records that host's restart onto ver just failed, and
+// holds the host out of the sweep for a growing window: same version failing
+// again doubles the step (capped), a DIFFERENT version starts the hold fresh
+// at the base — a new promotion is new work, not a continuation of the old
+// failure. Keyed per host with the version recorded, rather than per
+// (host, version) pairs accumulating: one live symlink per host means one
+// version under attempt at a time, and the map stays bounded by the fleet.
+func (d *fastDeps) noteRestartFailed(host, ver string, now time.Time) {
+	if d.restartHold == nil {
+		d.restartHold = map[string]*restartFailure{}
+	}
+	m := d.restartHold[host]
+	if m == nil || m.ver != ver {
+		m = &restartFailure{ver: ver, step: fastRestartBackoffBase}
+	} else if m.step *= 2; m.step > fastRestartBackoffCap {
+		m.step = fastRestartBackoffCap
+	}
+	m.notBefore = now.Add(m.step)
+	d.restartHold[host] = m
+}
+
+// restartHeld reports whether host is inside its restart-failure hold.
+func (d *fastDeps) restartHeld(host string, now time.Time) bool {
+	m := d.restartHold[host]
+	return m != nil && now.Before(m.notBefore)
+}
+
+// observeRestart wraps the restart dispatch so this loop SEES its outcomes —
+// the seam the restart-failure hold feeds on. On an error the version under
+// attempt is read from the live symlink (adoptHost repoints BEFORE it
+// consults the callback, so at callback time the symlink names the version
+// being tried; the read failing degrades the memo to host-keyed, which only
+// makes the hold slightly coarser). On success the hold is cleared: the host
+// is converged, or a recovery promote just landed, and either way there is
+// nothing left to hold it out of the sweep for.
+//
+// The wrapper never SUPPRESSES a restart — suppression inside the callback
+// would return nil to adoptHost, which would stamp SetVersions over a
+// process nothing cycled: the exact lie this whole mechanism exists to
+// prevent. The hold gates sweep MEMBERSHIP (fastMembers) instead, so a held
+// host is simply not repointed at this cadence at all.
+//
+// Single-goroutine by construction, like every other fastDeps map: the
+// callback runs inside PassFilter/Pass inside fastTick, on the loop's own
+// goroutine.
+func (d *fastDeps) observeRestart(restart func(string) error) func(string) error {
+	return func(host string) error {
+		err := restart(host)
+		if err != nil {
+			ver, _ := release.LiveVersion(d.optDir, host)
+			d.noteRestartFailed(host, ver, time.Now())
+		} else {
+			delete(d.restartHold, host)
+		}
+		return err
+	}
+}
 
 // fastTick is one fast-converge tick — two independent jobs (spec §3-§4):
 //
@@ -1277,10 +1409,15 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	}
 	dd := dataDir()
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc))
+	// d is built empty first so the restart dispatch can be wrapped in its
+	// observer (observeRestart): a failed restart holds its host out of the
+	// sweep instead of the sweep re-cycling the service every tick. The
+	// remaining fields are filled in right below.
+	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir}
+	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
-	opts := fastPassOpts(dd, stageRequester(dd), restart)
+	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
 	// The restart check's memory (issue #113), seeded ONCE here — one read per
 	// app at arming and never again except on a serial move, which is what
 	// keeps an idle box at exactly one serial GET per tick. See restartSeed for
@@ -1298,45 +1435,54 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	if err := sd.converge(ctx); err != nil {
 		log.Printf("agent: schedule converge (start): %v", err)
 	}
-	d := &fastDeps{
-		reg: reg, store: store, pub: pub, optDir: optDir,
-		restart: restart, passOpts: opts,
-		// The serial-triggered full pass set, in spec order: mint routes
-		// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
-		// their config. Each error is one log line, never fatal — the hourly floors
-		// stand underneath every leg.
-		fullPass: func(ctx context.Context) {
-			if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
-				log.Printf("agent: fast converge reconcile: %v", err)
+	d.restart = restart
+	d.passOpts = opts
+	// The serial-triggered full pass set, in spec order: mint routes
+	// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
+	// their config. Each error is one log line, never fatal — the hourly floors
+	// stand underneath every leg. Not membership-gated by the restart hold:
+	// a serial bump is an explicit console action, bounded by whoever keeps
+	// making it — and it is what lets a recovery promote through the console
+	// converge immediately even mid-hold.
+	d.fullPass = func(ctx context.Context) {
+		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
+			log.Printf("agent: fast converge reconcile: %v", err)
+		}
+		// Folded once per pass and handed in, never re-read inside the
+		// loop: this leg runs on every serial bump (a seconds cadence),
+		// and the fold is a LoadBoxes plus a List plus one Get per edges
+		// file. On a fleet of under a dozen boxes that is a handful of
+		// Gets per bump, which is accepted here rather than cached — a
+		// cache would need its own staleness rule, and a STALE route set
+		// is the one thing a security guard must not have.
+		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
+			log.Printf("agent: fast converge alias pass: %v", err)
+		}
+		if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
+			log.Printf("agent: fast converge adopt pass: %v", err)
+		}
+		if priv != nil {
+			if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
+				log.Printf("agent: fast converge config sync: %v", err)
 			}
-			if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
-				log.Printf("agent: fast converge alias pass: %v", err)
-			}
-			if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
-				log.Printf("agent: fast converge adopt pass: %v", err)
-			}
-			if priv != nil {
-				if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
-					log.Printf("agent: fast converge config sync: %v", err)
-				}
-			}
-		},
-		// The restart leg: this process's own children bounced here, everything
-		// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
-		// above — see fastTick's comment for both reasons.
-		restartLeg: func(ctx context.Context) {
-			routes, err := reg.List()
-			if err != nil {
-				log.Printf("agent: restart check: list routes: %v", err)
-				return
-			}
-			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
-		},
-		// The schedule leg: converge this box's timer rows from the apps'
-		// declarations. Nil when the box has no scheduled work armed, which
-		// fastTick tolerates.
-		scheduleLeg: scheduleLegFor(sd),
+		}
 	}
+	// The restart leg: this process's own children bounced here, everything
+	// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
+	// above — see fastTick's comment for both reasons.
+	d.restartLeg = func(ctx context.Context) {
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: restart check: list routes: %v", err)
+			return
+		}
+		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
+	}
+	// The schedule leg: converge this box's timer rows from the apps'
+	// declarations. Nil when the box has no scheduled work armed, which
+	// fastTick tolerates.
+	d.scheduleLeg = scheduleLegFor(sd)
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
 	for {
 		time.Sleep(fastTickEvery + rand.N(time.Second))
@@ -1416,6 +1562,7 @@ func peekAcmeCache(args []string) string {
 	fs.String("http", "", "")
 	fs.String("fallback", "", "")
 	fs.Bool("dev", false, "")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	return *acme
 }
@@ -1423,11 +1570,22 @@ func peekAcmeCache(args []string) string {
 // domainsTickConfig builds one reconcile pass's Config from the environment
 // — pure (getenv + the already-read public IP injected) so the whole env
 // contract is testable without t.Setenv. PLATFORM_APPS_DOMAIN unset returns
-// the zero Config, on which Reconcile is inert by contract. When no edge IP
-// is knowable at all (no PLATFORM_EDGE_IPS, no IMDS answer), Resolve stays
-// nil so DNS stamping stands down: with nothing to compare a resolution
-// against, "pointing" vs "elsewhere" would be a guess, and unknowns are
-// never guessed.
+// the zero Config, on which Reconcile is inert by contract.
+//
+// The SECOND return is the parsed PLATFORM_EDGE_IPS list (with the public-IP
+// fallback applied). It is not a Config field: Config.EdgeIPs is now a func
+// answering the deployment's LIVE edge set, which needs a deployment store —
+// something this function must never touch if it is to stay pure and
+// getenv-injectable. domainsLoop folds the two together once its store is
+// open. A field only the agent's own wiring reads would be dead weight in
+// every other caller and every test fixture, hence a return value.
+//
+// Resolve is armed for every configured deployment now, no longer gated on
+// this box knowing an edge IP: a box with no PLATFORM_EDGE_IPS whose FOLD
+// supplies edges must still stamp. The stand-down when nothing is knowable
+// moved to where the set is actually known — domains.Reconcile's section 4,
+// per pass — because "no edge addresses" is now a per-pass fact, not a
+// boot-time one.
 //
 // The error return is ADVISORY, never fatal: it is non-nil only when
 // CARLOS_RELEASE_PUBKEY was SET but would not parse, and it exists so the
@@ -1436,10 +1594,10 @@ func peekAcmeCache(args []string) string {
 // error and a nil ReleasePub — the two are different operator problems and the
 // one log line about them must not name the wrong one. The Config is fully
 // usable either way; only the auto-purge is off.
-func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Config, error) {
+func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Config, []string, error) {
 	domain := strings.TrimSpace(getenv("PLATFORM_APPS_DOMAIN"))
 	if domain == "" {
-		return domains.Config{}, nil
+		return domains.Config{}, nil, nil
 	}
 	var ips []string
 	for _, ip := range strings.Split(getenv("PLATFORM_EDGE_IPS"), ",") {
@@ -1456,16 +1614,17 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	}
 	cfg := domains.Config{
 		AppsDomain: domain,
-		EdgeIPs:    ips,
 		// The same default the edge's -acme-cache flag carries
 		// (edge.RunWithActivator): $CARLOS_DATA_DIR/acme. domainsLoop
 		// overrides this when the flag was given explicitly.
 		AcmeDir: filepath.Join(dd, "acme"),
 		Now:     time.Now,
+		Resolve: resolveHost,
 	}
-	if len(ips) > 0 {
-		cfg.Resolve = resolveHost
-	}
+	// EdgeIPs is deliberately left nil here — a Config out of this function
+	// alone stamps nothing. domainsLoop installs the fold once it has a
+	// store; see the doc comment.
+
 	// The root release public key, same source and same parser as adoptLoop's.
 	// Absence is TOLERATED and leaves ReleasePub nil, which switches the
 	// auto-purge off: a box that cannot verify an app's production flag must
@@ -1477,11 +1636,11 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	if raw := strings.TrimSpace(getenv("CARLOS_RELEASE_PUBKEY")); raw != "" {
 		pub, err := release.ParsePublicKey(raw, "CARLOS_RELEASE_PUBKEY")
 		if err != nil {
-			return cfg, err
+			return cfg, ips, err
 		}
 		cfg.ReleasePub = pub
 	}
-	return cfg, nil
+	return cfg, ips, nil
 }
 
 // provisionTickConfig builds one instances reconcile pass's Config from the
@@ -1623,7 +1782,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
 	}
-	cfg, keyErr := domainsTickConfig(os.Getenv, readPublicIP())
+	cfg, envIPs, keyErr := domainsTickConfig(os.Getenv, readPublicIP())
 	if cfg.AppsDomain == "" {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
@@ -1636,7 +1795,21 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: %v", err)
 		return
 	}
-	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v — reconciles only while this box holds the housekeeper lease", cfg.AppsDomain, cfg.EdgeIPs)
+	// The edge set is folded PER PASS, here rather than in
+	// domainsTickConfig, because it needs the store this line above just
+	// opened — and because a set read once at arm is the bug this replaces:
+	// under latency steering a correctly-pointed customer domain resolves to
+	// whichever region's edge is nearest, which a single box's boot-frozen
+	// PLATFORM_EDGE_IPS reads as "elsewhere". envIPs stays in the union, so
+	// a deployment whose bucket is unreadable degrades to exactly the old
+	// behaviour and never below it. The bound matters: a hung store must
+	// cost this pass 30s, not the loop forever.
+	cfg.EdgeIPs = func() []string {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return edgesfile.EdgeIPs(ctx, store, envIPs, time.Now())
+	}
+	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, configured edge IPs %v (the live set is folded from every box's edges file each pass) — health stamps every tick; claims reconcile only while this box holds the housekeeper lease", cfg.AppsDomain, envIPs)
 	// One line, and it must name the REAL cause: a typo'd key and an absent
 	// one are different problems with different fixes, and this is the only
 	// place an operator learns that purging is not happening.
@@ -1648,22 +1821,40 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	duty := domainsDuty(func(ctx context.Context) error {
 		return domains.Reconcile(ctx, store, reg, cfg)
 	})
+	fleetBox := shouldSkipPublisherElection(os.Getenv)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
+		// The deployment-global half, gated; then the per-box half on EVERY
+		// platform box (#303): DNS and TLS health stamp this box's own
+		// registry from this box's own view, no lease involved, ONCE per
+		// tick — after the duties so a host section 3 just minted is
+		// stamped in the same tick it appeared. Never on a fleet box: it
+		// never contends for the lease for the same reason (housekeeperNever),
+		// and it publishes no edges file, so it has no standing to judge the
+		// deployment's DNS. (The old reason — that its EdgeIPs fall back to
+		// its own address — no longer holds now that the set is folded from
+		// every box's file; the exclusion stands on the publication rule
+		// instead, which is the durable one.)
 		runHousekeeperDuties(housekeeperGate, duty)
+		if !fleetBox {
+			if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
+				log.Printf("agent: domains health: %v", err)
+			}
+		}
 	}
 }
 
 // domainsDuty wraps one domains reconcile pass as a housekeeper duty. The
-// pass is deployment-wide state — custom-domain `pointing` stamps, cert
-// expiry stamps, purging trashed apps — with one correct writer, and since
-// multi-region (spec 2026-08-20) every platform box in a deployment carries
-// PLATFORM_APPS_DOMAIN (the per-account wildcards and the steering probe
-// need it), so an ungated loop would be N reconcilers racing over the same
-// records, each judging `pointing` against its OWN edge-IP list. Gating on
-// the lease is what makes the env safe to set fleet-wide. Single-box
+// pass is deployment-wide state — materializing routes from claims, minting
+// platform-domain and canary hosts, purging trashed apps — with one correct
+// writer, and since multi-region (spec 2026-08-20) every platform box in a
+// deployment carries PLATFORM_APPS_DOMAIN (the per-account wildcards and the
+// steering probe need it), so an ungated loop would be N reconcilers racing
+// over the same records. Gating on the lease is what makes the env safe to
+// set fleet-wide. (The DNS/TLS health stamps are NOT in this pass: they are
+// per-box, domains.StampHealth, run by domainsLoop on every box — #303.) Single-box
 // deployments are unchanged: the one box always holds the lease. A box that
 // never contends (a fleet box) never runs the pass — which is right, the
 // pass is a platform-box job.
@@ -1722,7 +1913,8 @@ func instancesLoop(reg *registry.Registry) {
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {
@@ -2044,11 +2236,12 @@ func statusLoop(reg *registry.Registry) {
 
 		memTotal, memAvail := readMemBytes()
 		p := status.Probes{
-			MachineID: readMachineID(),
-			Region:    boxRegion,
-			MemFrac:   readMemFrac(),
-			DiskFrac:  readDiskFrac(),
-			Listening: wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
+			MachineID:  readMachineID(),
+			InstanceID: cachedInstanceID(),
+			Region:     boxRegion,
+			MemFrac:    readMemFrac(),
+			DiskFrac:   readDiskFrac(),
+			Listening:  wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
 			// One systemctl call per 5-minute tick, asking the only question
 			// that catches an enabled-but-never-armed adoption timer — the
 			// flagship's silent no-adopt state, which nothing on any page
@@ -2268,6 +2461,46 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryR
 	}
 }
 
+// makeStartRoute builds the adopt pass's rollback-start callback
+// (release.WithStartUnit): after a restart that FAILED has had its symlink
+// rolled back, start the unit the route NAMES on the restored version —
+// `systemctl start`, not try-restart, because the premise of that path is
+// that the unit is down (a try-restart there is a no-op and the box stays
+// serving nothing).
+//
+// ONE arm, deliberately, where makeRestartRoute has three: only a route that
+// names its own unit has anything for this callback to start. The other two
+// process owners never route here at all — their restart arms swallow their
+// failures and return nil, so the rollback path this callback belongs to is
+// unreachable for them — and a start of carlos-app@<host> or an activator
+// child from here could WAKE a sleeper, which no adopt path may do. A route
+// with an empty Unit, an unknown host, or a registry that will not answer
+// therefore starts NOTHING and returns nil: for those shapes "nothing was
+// stopped by the failed restart" is the only answer this callback can stand
+// over. (The converged-daemon rollback is caps.Restore's business, not
+// this callback's — see release.WithStartUnit.)
+//
+// This cannot wake anything, twice over. By ARGUMENT: it fires only after a
+// try-restart of the named unit returned non-zero, and try-restart exits 0
+// on a loaded-but-stopped unit — so a deliberately stopped service never
+// produces the error that reaches this, and a unit whose name resolves to
+// nothing gives systemctl start nothing to bring up either. And by
+// STRUCTURE: a Hibernate-flagged route starts nothing here, full stop. That
+// guard costs nothing real — provision refuses the addr-with-hibernate
+// shape, so no legitimate named-unit route hibernates, and the only
+// hibernating+Unit row is the misconfiguration restart.go already documents
+// — and it turns "an adopt path cannot wake a sleeper" back into a property
+// of the code's shape rather than of an argument about systemd exit codes.
+func makeStartRoute(reg *registry.Registry, startUnit func(unit string) error) func(host string) error {
+	return func(host string) error {
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil || rt.Hibernate || rt.Unit == "" {
+			return nil
+		}
+		return startUnit(rt.Unit)
+	}
+}
+
 // systemctlTryRestart is makeRestartRoute's production unit path: cycle the
 // route's carlos-app@ unit iff it's running, best-effort. A missing or
 // stopped unit is not this pass's problem — try-restart is by definition a
@@ -2307,6 +2540,29 @@ func systemctlTryRestartUnit(unit string) error {
 	if err != nil {
 		log.Printf("adopt: try-restart %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
 		return fmt.Errorf("try-restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// systemctlStartUnit is makeStartRoute's production path: bring the named
+// unit up after a rolled-back restart left it down. START, not try-restart —
+// try-restart is a no-op on a stopped unit, which on this path would leave
+// the box with a correct symlink and no process, and hand the NEXT pass's
+// try-restart an exit 0 to stamp a never-run build with. Idempotent where it
+// matters: `systemctl start` of an already-running unit exits 0 and does
+// nothing, so a service something else restored first is not cycled twice.
+//
+// LOGS AND RETURNS like systemctlTryRestartUnit, and for the same reason:
+// this name came from an operator, its failure means the box is serving
+// nothing, and the caller's one summary line per host must say so while the
+// exit status and systemd's own words stay in the journal under the unit
+// name an operator would grep for. Same no-shell shape too: the unit reaches
+// exec.Command as ONE argv element.
+func systemctlStartUnit(unit string) error {
+	out, err := exec.Command("systemctl", "start", unit).CombinedOutput()
+	if err != nil {
+		log.Printf("adopt: start %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("start %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -2515,6 +2771,7 @@ func RunAdopt(args []string) {
 	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
 	stageOnly := fs.Bool("stage-only", false, "adopt releases without the canary nag: the agent-requested pass (carlos-stage.service)")
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {
@@ -2651,7 +2908,18 @@ func RunAdopt(args []string) {
 	// config sync stay: both are jobs only this root pass can do, and a
 	// newly staged version wants its unit shape and env file converged with
 	// it, not an hour later.
-	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir())}
+	//
+	// WithStartUnit is wired on THIS pass above all: on a hardened box the
+	// sandboxed agent's stage is blocked and relayed here, so this is the
+	// pass that actually try-restarts a console's named unit — and therefore
+	// the pass whose failed restart, rolled back, must start that unit again
+	// on the restored version rather than leave a correct symlink over no
+	// process (release.WithStartUnit; without it the NEXT pass's try-restart
+	// no-ops on the stopped unit, exits 0, and stamps a build that has never
+	// run). -stage-only keeps it for the same reason it keeps the converge:
+	// a relayed stage is exactly the request that performs such a restart.
+	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()),
+		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))}
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}

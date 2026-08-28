@@ -123,6 +123,22 @@ func (s *Server) handleAPIRetentionSet(w http.ResponseWriter, r *http.Request) {
 			release.KeepFloor, release.KeepFloor))
 		return
 	}
+	// Retention is how the rollback DEPTH behind a control-plane app gets
+	// shortened, so the branches that WRITE wear the promote pair's service
+	// refusal: a CI credential must not quietly shrink the console's own
+	// history. A PERSON still may — how much history to keep is an operator's
+	// decision, and PruneEligible never touches anything promoted, tagged or
+	// recent (controlplane.go).
+	//
+	// The dry run is exempt because it writes nothing, and a CI that cannot
+	// see what a policy WOULD do has no way to bring a person a reviewed
+	// proposal. The condition reads `in`, which is decoded once above and
+	// never written again, and the switch below re-reads that same struct —
+	// there is no second parse and no request field that could flip the
+	// branch after this check.
+	if !in.DryRun && s.refuseServiceControlPlane(w, p, acct.ID, app, "change its release retention") {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	switch {

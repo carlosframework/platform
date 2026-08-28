@@ -25,6 +25,11 @@ type MailCounts struct {
 	Bounces    int
 	Complaints int
 	Rejects    int
+	// Deliveries is the denominator that makes a bounce count readable —
+	// "12 bounces" means something different against 50 delivered than
+	// against 50 sent and 12 delivered. Display-only, deliberately: see
+	// BounceRate below and the migration's own note.
+	Deliveries int
 }
 
 // BounceRate and ComplaintRate are zero on a day with no sends — not NaN.
@@ -86,6 +91,8 @@ func mailCountColumn(evType string) (string, bool) {
 		return "complaints", true
 	case mail.EventReject:
 		return "rejects", true
+	case mail.EventDelivery:
+		return "deliveries", true
 	default:
 		return "", false
 	}
@@ -112,9 +119,9 @@ ON CONFLICT(account, app, day) DO UPDATE SET %s = %s + 1`, col, col, col)
 // all is a legitimate zero, not an error.
 func (s *Store) MailCounts(ctx context.Context, acct, app, day string) (MailCounts, error) {
 	var c MailCounts
-	row := s.db.QueryRowContext(ctx, `SELECT sends, bounces, complaints, rejects
+	row := s.db.QueryRowContext(ctx, `SELECT sends, bounces, complaints, rejects, deliveries
 FROM mail_counts WHERE account = ? AND app = ? AND day = ?`, acct, app, day)
-	err := row.Scan(&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects)
+	err := row.Scan(&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects, &c.Deliveries)
 	if err == sql.ErrNoRows {
 		return MailCounts{}, nil
 	}

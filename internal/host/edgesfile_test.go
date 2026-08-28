@@ -3,12 +3,18 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"log"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 func edgesTestRegistry(t *testing.T) *registry.Registry {
@@ -244,10 +250,10 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 
 	var last []byte
-	if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", "", &last); err != nil {
+	if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", &last); err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := s.Get(context.Background(), "control/edges/annie-welding.json")
+	got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,8 +268,8 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
-		probe.Generation + `","hosts":{"app.example.com":{"role":"home"}}}`
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","generation":"` +
+		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
 	}
@@ -296,16 +302,16 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 
 	t.Run("unset region is omitted entirely", func(t *testing.T) {
 		var last []byte
-		if err := edgesFilePass(context.Background(), s, reg, "annie-welding", "99.81.104.219", "", &last); err != nil {
+		if err := edgesFilePass(context.Background(), s, reg, "quiet-harbour", "203.0.113.10", "", &last); err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := s.Get(context.Background(), "control/edges/annie-welding.json")
+		got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
 		if err != nil {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","generation":"` +
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
 		}
@@ -315,16 +321,16 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 		s2, reg2 := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 		seedRoute(t, reg2, "app.example.com")
 		var last []byte
-		if err := edgesFilePass(context.Background(), s2, reg2, "annie-welding", "99.81.104.219", "eu-west-1", &last); err != nil {
+		if err := edgesFilePass(context.Background(), s2, reg2, "quiet-harbour", "203.0.113.10", "eu-west-1", &last); err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := s2.Get(context.Background(), "control/edges/annie-welding.json")
+		got, _, err := s2.Get(context.Background(), "control/edges/quiet-harbour.json")
 		if err != nil {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"annie-welding","eip":"99.81.104.219","region":"eu-west-1","generation":"` +
-			gen + `","hosts":{"app.example.com":{"role":"home"}}}`
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","generation":"` +
+			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
 		}
@@ -564,5 +570,241 @@ func TestEdgesFileSeedPreRegionBucketWritesOnceWhenRegionArrives(t *testing.T) {
 	}
 	if counting.puts != 1 {
 		t.Fatalf("puts after unchanged second pass = %d, want still 1", counting.puts)
+	}
+}
+
+// The class mark (#300): platform-minted rows carry platform:true; a stray
+// operator row does not, so no remote edge derives a wildcard parent from it.
+func TestEdgesFileMarksPlatformRows(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	for _, r := range []registry.Route{
+		{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true},
+		{Host: "prov.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Provisioned: true},
+		{Host: "stray.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready"},
+		{Host: "pending.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3003", Status: "pending", Platform: true},
+	} {
+		if err := reg.Upsert(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Platform bool `json:"platform"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]bool{"app.acct.apps.test": true, "prov.acct.apps.test": true, "stray.acct.apps.test": false} {
+		if got := f.Hosts[host].Platform; got != want {
+			t.Errorf("%s platform = %v; want %v", host, got, want)
+		}
+	}
+	if _, ok := f.Hosts["pending.acct.apps.test"]; ok {
+		t.Error("a non-ready row is published regardless of class")
+	}
+	// The mark is always written, so a keyless host object can only mean a
+	// pre-mark publisher.
+	if !strings.Contains(string(body), `"stray.acct.apps.test":{"role":"home","platform":false}`) {
+		t.Errorf("mark not emitted for an unclassed row: %s", body)
+	}
+}
+
+// #287: attached custom domains are published under their own names —
+// only when their primary is served AND their DNS points here, marked as
+// aliases, never platform-class, catch-alls never, and never over a real
+// route. Detaching one republishes without it.
+func TestEdgesFilePublishesPointingAliasesOfServedPrimaries(t *testing.T) {
+	withheldAliasSaid = sync.Map{} // once per PROCESS: isolate from -count>1
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "app.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "pending.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3001", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "real.example.net", Kind: "service", Addr: "10.0.0.1:3002", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "www.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "pointing"},
+		{Alias: "unpointed.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "elsewhere"},
+		{Alias: "fresh.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "*.customer.com", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "pointing"},
+		{Alias: "orphan.example.org", Host: "pending.acct.apps.test", Account: "acct", App: "pending", DNSStatus: "pointing"},
+		{Alias: "real.example.net", Host: "app.acct.apps.test", Account: "acct", App: "app", DNSStatus: "pointing"}, // shadowed
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type hostView struct {
+		Role     string `json:"role"`
+		Platform bool   `json:"platform"`
+		Alias    bool   `json:"alias"`
+	}
+	publish := func() map[string]hostView {
+		t.Helper()
+		var lastBody []byte
+		if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f struct {
+			Hosts map[string]hostView `json:"hosts"`
+		}
+		if err := json.Unmarshal(body, &f); err != nil {
+			t.Fatal(err)
+		}
+		return f.Hosts
+	}
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	hosts := publish()
+	h, ok := hosts["www.customer.com"]
+	if !ok || h.Role != "home" || !h.Alias || h.Platform {
+		t.Errorf("www.customer.com = %+v, %v; want home, alias, not platform", h, ok)
+	}
+	for _, absent := range []string{"unpointed.customer.com", "fresh.customer.com", "*.customer.com", "orphan.example.org"} {
+		if _, ok := hosts[absent]; ok {
+			t.Errorf("%s must not be published", absent)
+		}
+	}
+	if h := hosts["real.example.net"]; !h.Platform || h.Alias {
+		t.Errorf("an alias colliding with a real route displaced the route's entry: %+v", h)
+	}
+	// A withheld alias says so once per process, not once per pass.
+	publish()
+	publish()
+	if n := strings.Count(buf.String(), "unpointed.customer.com not published"); n != 1 {
+		t.Errorf("withheld line logged %d times over 3 passes; want 1:\n%s", n, buf.String())
+	}
+	// Detach: gone on the next pass.
+	if err := reg.DeleteAlias("www.customer.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := publish()["www.customer.com"]; ok {
+		t.Error("a detached alias was still published")
+	}
+}
+
+// #305: delegated customer wildcard parents publish as "*.<parent>" in their
+// own class — never platform, never over an existing key.
+func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.acct.apps.test")
+	if err := reg.Upsert(registry.Route{Host: "*.taken.example", Kind: "service", Addr: "10.0.0.1:3001", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	// customer.example has a served catch-all (Catchall claim) → dial half
+	// too; certonly.example is a Wildcard claim without Catchall → cert
+	// half only; pending.example's catch-all points at an unserved primary.
+	if err := reg.Upsert(registry.Route{Host: "pend.acct.apps.test", Kind: "service", Addr: "10.0.0.1:3002", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "*.customer.example", Host: "app.acct.apps.test", Account: "acct", App: "app"},
+		{Alias: "*.pending.example", Host: "pend.acct.apps.test", Account: "acct", App: "pend"},
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, w := range []registry.WildcardDomain{
+		{Host: "customer.example", Account: "acct", App: "app"},
+		{Host: "certonly.example", Account: "acct", App: "app"},
+		{Host: "pending.example", Account: "acct", App: "pend"},
+		{Host: "*.odd.example", Account: "acct", App: "app"}, // never written by the pass; refused here too
+		{Host: "taken.example", Account: "acct", App: "app"}, // a real route owns the key
+	} {
+		if err := reg.UpsertWildcardDomain(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, "annie", "1.2.3.4", "", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Role     string `json:"role"`
+			Platform bool   `json:"platform"`
+			Wildcard bool   `json:"wildcard"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := f.Hosts["*.customer.example"]
+	if !ok || h.Role != "home" || !h.Wildcard || h.Platform {
+		t.Fatalf("*.customer.example = %+v, %v; want home, wildcard, not platform", h, ok)
+	}
+	for _, name := range []string{"*.certonly.example", "*.pending.example"} {
+		h, ok := f.Hosts[name]
+		if !ok || h.Role != "wildcard" || !h.Wildcard || h.Platform {
+			t.Errorf("%s = %+v, %v; want the cert half only (role wildcard)", name, h, ok)
+		}
+	}
+	if _, ok := f.Hosts["*.*.odd.example"]; ok {
+		t.Error("a malformed wildcard_domains row was published")
+	}
+	// A real route owns the key: it keeps role and class, and the parent's
+	// class is added — the reader must still load the PEM everywhere.
+	if h := f.Hosts["*.taken.example"]; !h.Platform || !h.Wildcard || h.Role != "home" {
+		t.Errorf("route-owned key = %+v; want platform AND wildcard, role home", h)
+	}
+}
+
+// The whole EIP fold rests on ONE identity: the `box` name this loop
+// publishes under and the `label` the status snapshot is written under must
+// be the same string, or edgesfile.EdgeIPs' liveness join drops every edge
+// silently and the deployment's edge set degrades to env-only forever — a
+// failure with no error, no log line and no red test.
+//
+// They are the same today because both resolve through metricsBoxLabel over
+// the same machine id: edgesFileLoop calls it directly, and statusTick's
+// snapshot label is status.Label(Probes.MachineID), which is exactly what
+// metricsBoxLabel falls through to off a fleet box. (A fleet box never gets
+// here: edgesFileLoop returns early on shouldSkipPublisherElection.) This
+// test is the tripwire on that, end to end through the real fold.
+func TestEdgesFileBoxNameJoinsTheStatusSnapshotLabel(t *testing.T) {
+	const machineID = "ip-10-0-0-7"
+	notAFleetBox := func(string) string { return "" }
+
+	box := metricsBoxLabel(notAFleetBox, machineID)
+	snapshot := status.CollectBox(nil, status.Probes{MachineID: machineID}, time.Now())
+	if box != snapshot.Label {
+		t.Fatalf("edges file box %q vs status snapshot label %q — the fold's liveness join needs one name", box, snapshot.Label)
+	}
+
+	ctx := context.Background()
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	if err := edgesFilePass(ctx, s, reg, box, "203.0.113.7", "eu-west-1", &last); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, s, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	got := edgesfile.EdgeIPs(ctx, s, nil, time.Now())
+	if len(got) != 1 || got[0] != "203.0.113.7" {
+		t.Fatalf("fold = %v, want this box's own EIP — the two writers disagree about its name", got)
 	}
 }
