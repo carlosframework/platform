@@ -405,6 +405,23 @@ An app carrying the flag:
 - **refuses promotion by a service principal.** A person with ops membership
   can roll the console; a CI credential cannot. This closes the hole §10 step
   ordering would otherwise leave open, without a step-up flow.
+- **refuses an instance-record DELETE outright** (added mid-rollout, 2026-08-28).
+  This is the eighth door and the shortest fuse of the set. `carlos deploy`
+  resolves hosts through `apps/<sqid>/<app>/instances/<host>.json`, so making
+  the console deployable means giving it a record — and a record is an
+  authority transfer: once it exists and the route is `Provisioned`, the
+  provisioning reconciler's removal phase retires the route the moment the
+  record goes. `DELETE /api/cli/apps/{account}/{app}/instances/{host}` is
+  `svcrole.Allow(svcrole.Instance)`, so one call from a person *or* a CI
+  credential holding that role took the control plane off the air. Same class
+  as trash and purge; same refusal. **The console must not become
+  instance-backed until this guard is in place.**
+- **refuses an instance CREATE or PATCH by a service principal.** A person must
+  be able to write the console's record — that is the runbook step the whole
+  §10 sequence turns on — but a CI credential must not acquire the reconciler's
+  authority over the console's route, and PATCH is a repoint: the reconciler
+  converges a route's Channel and Environment *from* this record on every pass.
+  Same person/service split as promote, for the same reason.
 - gets §5's two ship-time refusals.
 
 Promotion by a **person** is gated by ops membership, which is already the

@@ -471,6 +471,23 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	// A PERSON must be able to write the control plane's own instance
+	// record — that is the act that makes `carlos deploy -app console`
+	// resolve a host at all, and refusing it here would close the door this
+	// family exists to open. A SERVICE credential must not: the record it
+	// would write is the thing the reconciler then owns, and ownership of
+	// the console's route is not a CI token's to acquire (controlplane.go).
+	//
+	// Straight after instanceGate, which is to say after the family's
+	// byte-identical 404 and before the manifest read: a non-member must
+	// never learn from this door that an app here carries the flag.
+	// principalFrom's ok is discarded for the reason handleAPIPromote's
+	// comment gives — cliRoute stashed the principal before the handler
+	// started, so it is already present.
+	p, _ := principalFrom(r.Context())
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "create its instance records") {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	m, ok := s.instanceManifest(ctx, w, acct, app)
@@ -676,6 +693,17 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	// Same split as create, for a sharper reason: the provisioning
+	// reconciler converges a route's Channel and Environment FROM this
+	// record on every pass (AGENTS.md), so a PATCH here repoints the
+	// control plane. An operator doing that deliberately is legitimate; a CI
+	// credential doing it is the console being moved by something with no
+	// standing to move it. Placed before the host shape check so that no
+	// branch of this handler reaches a write without passing it.
+	p, _ := principalFrom(r.Context())
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "change its instance records") {
+		return
+	}
 	host := r.PathValue("host")
 	// Shape-checked before the key builder, exactly as GET does it and for
 	// the same reason: a {host} segment arrives percent-decoded, so
@@ -862,6 +890,20 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
+		return
+	}
+	// The eighth destructive door, and the one with the shortest fuse:
+	// deleting a control-plane app's record is how the provisioning
+	// reconciler's removal phase is TOLD to retire the console's route, so a
+	// single call here takes the control plane off the air. That is the same
+	// class of act as trash, purge and store-destroy, and it wears their
+	// refusal — outright, for anyone, service or person alike, until the
+	// flag is cleared (controlplane.go).
+	//
+	// FIRST, ahead of the shape check and the store: the app is already
+	// past instanceGate's byte-identical 404, and nothing below this line
+	// may run for a flagged app.
+	if s.refuseControlPlane(w, acct, app, "deleted") {
 		return
 	}
 	host := r.PathValue("host")
