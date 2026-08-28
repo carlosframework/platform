@@ -91,7 +91,7 @@ func (s *Server) moveTransition(w http.ResponseWriter, r *http.Request, acct *Ac
 }
 
 func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Request) {
-	acct, app, host, rec, ok := s.moveGate(w, r)
+	acct, app, host, _, ok := s.moveGate(w, r)
 	if !ok {
 		return
 	}
@@ -124,7 +124,6 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusBadRequest, "region "+to+" is not armed in this deployment — armed: "+strings.Join(codes, ", "))
 		return
 	}
-	_ = rec
 	s.moveTransition(w, r, acct, app, host, provision.MoveRequest(to, time.Now()), http.StatusAccepted)
 }
 
