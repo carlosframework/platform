@@ -128,30 +128,28 @@ func archAlarmFixture() ArchInput {
 	return in
 }
 
-// Alarms are DRAWN, as satellites in the column immediately left of the
-// thing they watch — an armed auto-recover alarm beside its box is the
-// operator-facing fact this page exists to surface. Left of, not right of,
-// so the `watches` edge reads in the same direction as every other edge.
-func TestLayoutDrawsAlarmSatellites(t *testing.T) {
+// An alarm-bearing estate stays clean: the alarms ride the nodes they
+// watch instead of standing in the flow (which is what put them under the
+// IP-to-box edges), and adding them changes neither the overlap-free
+// property nor determinism.
+func TestLayoutAlarmBearingEstateStaysClean(t *testing.T) {
 	v := BuildArch(archAlarmFixture())
-	x := map[string]int{}
+
 	for _, n := range v.Nodes {
-		x[n.ID] = n.X
-	}
-	for _, c := range []struct{ alarm, watched string }{
-		{"alarm:a-1", "box:carlos-eu-west-1"},
-		{"alarm:a-2", "machine:i-999"},
-	} {
-		if _, ok := x[c.alarm]; !ok {
-			t.Fatalf("%s was dropped by layout: %+v", c.alarm, v.Nodes)
-		}
-		if !hasEdge(v, c.alarm, c.watched) {
-			t.Fatalf("%s must watch %s: %+v", c.alarm, c.watched, v.Edges)
-		}
-		if x[c.alarm] >= x[c.watched] {
-			t.Errorf("%s at x=%d must sit left of %s at x=%d", c.alarm, x[c.alarm], c.watched, x[c.watched])
+		if n.Kind == "alarm" {
+			t.Fatalf("an alarm must not be a node in the flow: %+v", n)
 		}
 	}
+	worn := map[string]int{}
+	for _, n := range v.Nodes {
+		worn[n.ID] = len(n.Alarms)
+	}
+	for _, id := range []string{"box:carlos-eu-west-1", "machine:i-999"} {
+		if worn[id] == 0 {
+			t.Errorf("%s should wear the alarm that watches it: %+v", id, v.Nodes)
+		}
+	}
+
 	for i := range v.Nodes {
 		for j := i + 1; j < len(v.Nodes); j++ {
 			a, b := v.Nodes[i], v.Nodes[j]

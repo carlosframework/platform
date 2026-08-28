@@ -189,16 +189,29 @@ func TestArchCostAndDrift(t *testing.T) {
 		t.Error("a 30 GB rate-card entry against a 40 GB discovered disk must raise drift")
 	}
 
-	// A reporting box with no rate-card entry of its own is also drift:
-	// it is being priced by the default spec, which is a guess.
-	var pi BoxCard
-	for _, b := range v.Boxes {
-		if b.Label == "pi-dublin" {
-			pi = b
+	// A box WE pay for that has no rate-card entry of its own is also
+	// drift: it is being priced by the default spec, which is a guess.
+	// Machine-backed on purpose — a bring-your-own box is not priced at
+	// all, so it has no pricing to be wrong about (TestByoBoxIsNotPriced).
+	noEntry := archFixture()
+	delete(noEntry.Rates.Boxes, "carlos-eu-west-1")
+	var defaulted BoxCard
+	for _, b := range BuildArch(noEntry).Boxes {
+		if b.Label == "carlos-eu-west-1" {
+			defaulted = b
 		}
 	}
-	if len(pi.Drift) == 0 {
-		t.Error("a box priced by the default spec must say so")
+	if defaulted.CloudID == "" {
+		t.Fatal("fixture drift: carlos-eu-west-1 must be machine-backed for this case")
+	}
+	var said bool
+	for _, d := range defaulted.Drift {
+		if strings.Contains(d, "default spec") {
+			said = true
+		}
+	}
+	if !said {
+		t.Errorf("a box we pay for, priced by the default spec, must say so: %v", defaulted.Drift)
 	}
 }
 
@@ -379,36 +392,21 @@ func TestArchDrawsNoEdgeToAnUndrawnNode(t *testing.T) {
 	}
 }
 
-// An alarm watching a machine is an edge to the BOX running on it — the
-// operator's question is "is this box watched?", not "is i-123 watched?".
-//
-// Asserted on the RENDERED page, not merely on the join: an armed
-// auto-recover alarm beside the box it watches is the operator-facing fact
-// this page exists to surface, and a build that produced the edge while the
-// layout dropped the node would satisfy a join-only assertion and show the
-// operator nothing.
-func TestArchAlarmWatchesItsBox(t *testing.T) {
+// Every edge on a built view must reach the page. RenderArchSVG skips an
+// edge whose endpoints it cannot place, and that skip is the second net,
+// not the mechanism: BuildArch prunes dangling edges after layout, so by
+// the time the renderer runs there is nothing left for the skip to catch.
+// A build that quietly lost an edge to the skip would otherwise look fine.
+func TestEveryEdgeReachesThePage(t *testing.T) {
 	in := archFixture()
 	in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
 		Kind: infraview.KindAlarm, ID: "auto-recover-i-123", Name: "auto-recover",
 		Attrs: map[string]string{"target": "i-123", "state": "OK", "metric": "StatusCheckFailed"},
 	})
 	v := BuildArch(in)
-	if !hasEdge(v, "alarm:auto-recover-i-123", "box:carlos-eu-west-1") {
-		t.Errorf("an alarm naming a box's machine must edge to that box: %+v", v.Edges)
-	}
-	if !hasNode(v, "alarm:auto-recover-i-123") {
-		t.Fatalf("the alarm must survive layout and be drawn: %+v", v.Nodes)
-	}
 	out := string(RenderArchSVG(v))
-	if !strings.Contains(out, "archnode-alarm") || !strings.Contains(out, "auto-recover") {
-		t.Errorf("the alarm never reaches the SVG:\n%s", out)
-	}
-	// RenderArchSVG skips an edge whose endpoints it cannot place. That skip
-	// is the second net, not the mechanism: every edge on a built view must
-	// reach the page.
 	if got := strings.Count(out, `<path class="archedge"`); got != len(v.Edges) {
-		t.Errorf("%d edge paths drawn for %d edges — the renderer is silently dropping edges", got, len(v.Edges))
+		t.Errorf("page draws %d edges, view carries %d", got, len(v.Edges))
 	}
 }
 

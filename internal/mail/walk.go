@@ -227,9 +227,15 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 		// (this function's own doc comment on Deployment), and calling
 		// this with an empty name would either error at a real backend or
 		// silently bind to nothing.
-		if err := p.SetIdentityConfigSet(ctx, d.Region, domain, configSet); err != nil {
-			return nil, nil, fmt.Errorf("mail: bind identity %s to config set %s: %w", domain, configSet, err)
-		}
+		//
+		// THE BIND ITSELF HAPPENS AT THE END OF THIS FUNCTION, not here,
+		// and the gap is the whole point. SES authorises a configuration
+		// set as a resource in its own right (#271), so an identity bound
+		// to a set that the app's IAM policy does not name refuses every
+		// send with a 554. Creating the set is harmless; binding it is not
+		// — so the order has to be create, record, GRANT, then bind. Bind
+		// here and there is a window, however short, in which this app
+		// cannot send at all.
 	}
 
 	records := RecordSet(domain, d.Region, ident.DKIMTokens, d.DMARCRua)
@@ -274,7 +280,94 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, nil, err
 	}
+
+	// GRANT BEFORE BIND. Every app that sends on this domain — and every
+	// standalone credential those apps hold — gets its policy recomputed
+	// from the record just written, so the configuration-set ARN is in
+	// place before anything is bound to it.
+	//
+	// This is not an optimisation, it is the difference between a repair
+	// and an outage. EnsureUser is the only place a policy is written, and
+	// it runs in Enable and CreateStandalone — never here. So before this,
+	// an app enabled BEFORE a config set existed (every app on a
+	// deployment that arms SNS later) got the set bound underneath it with
+	// a policy that never mentioned it: 554 on every send. `carlos email
+	// domains add` was the documented repair for missing events, and it
+	// was also the thing that broke sending.
+	if err := RefreshPolicies(ctx, s, p, acct, rec.Apps); err != nil {
+		return nil, nil, err
+	}
+	if configSet != "" {
+		if err := p.SetIdentityConfigSet(ctx, d.Region, domain, configSet); err != nil {
+			return nil, nil, fmt.Errorf("mail: bind identity %s to config set %s: %w", domain, configSet, err)
+		}
+	}
 	return rec, pending, nil
+}
+
+// RefreshPolicies rewrites the inline policy of every principal belonging to
+// each of apps, from the CURRENT granted domain set — the delivered
+// credential and every standalone one alike.
+//
+// It exists because the grant is a function of state that changes OUTSIDE
+// the walks that write it. Enable and CreateStandalone each recompute it for
+// one app at the moment they mint a key; nothing recomputed it when a
+// DOMAIN changed underneath an app that was already provisioned. Binding a
+// configuration set is exactly that kind of change, and so is a domain
+// joining or leaving the granted set.
+//
+// Silent on an app with nothing to grant: no record, no declaration, no
+// granted domains, or nothing provisioned yet all mean there is no principal
+// whose policy could be stale. An app that IS provisioned and whose grant
+// cannot be computed is an error, not a skip — that is a policy this
+// function was asked to refresh and could not.
+func RefreshPolicies(ctx context.Context, s release.Store, p Provisioner, acct string, apps []string) error {
+	for _, app := range apps {
+		rec, _, err := Get(ctx, s, acct, app)
+		if err != nil {
+			return err
+		}
+		if rec == nil || rec.Declared == nil {
+			continue
+		}
+		if rec.Provisioned == nil && len(rec.Standalone) == 0 {
+			continue
+		}
+		domains, err := grantedDomains(ctx, s, acct, app)
+		if err != nil {
+			return err
+		}
+		if len(domains) == 0 {
+			continue
+		}
+		var arns, configSets, names []string
+		for _, dom := range domains {
+			arns = append(arns, dom.VerifiedARNs()...)
+			configSets = append(configSets, dom.VerifiedConfigSetARNs()...)
+			names = append(names, dom.Domain)
+		}
+		sort.Strings(arns)
+		sort.Strings(configSets)
+		sort.Strings(names)
+		if len(arns) == 0 {
+			// Granted domains exist but none is verified in any region, so
+			// SendPolicyJSON would refuse anyway. Nothing to write.
+			continue
+		}
+		if rec.Provisioned != nil {
+			user := UserName(acct, app)
+			if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
+				return fmt.Errorf("mail: refresh policy for %s: %w", user, err)
+			}
+		}
+		for _, sa := range rec.Standalone {
+			user := StandaloneUserName(acct, app, sa.Name)
+			if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
+				return fmt.Errorf("mail: refresh policy for %s: %w", user, err)
+			}
+		}
+	}
+	return nil
 }
 
 // ConfigSetName is the per-account SES configuration set that carries the
@@ -294,7 +387,7 @@ func ConfigSetName(acct string) string { return "carlos-" + acct }
 // The status is recomputed from scratch each call rather than latched, so a
 // domain that SES later reports FAILED leaves verified, and one that
 // recovers leaves failed.
-func VerifyDomain(ctx context.Context, s release.Store, p Provisioner,
+func VerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	acct, domain, region string, now time.Time) (*DomainRecord, error) {
 
 	rec, etag, err := GetDomain(ctx, s, acct, domain)
@@ -326,8 +419,48 @@ func VerifyDomain(ctx context.Context, s release.Store, p Provisioner,
 	}
 	st.CheckedAt = now
 
+	// RECONCILE THE CONFIGURATION SET (#272). Neither the record nor SES is
+	// the source of truth here — deployment INTENT is: a deployment with an
+	// SNS topic wants every identity bound to its account's set, and one
+	// without wants none bound. Both stores are projections of that, and
+	// either can drift from it.
+	//
+	// Done here rather than on every status read because IdentityStatus has
+	// already asked SES about this identity: the drift check costs nothing
+	// extra. Reconciling on read would put an API call per domain on a path
+	// that answers from the bucket alone today, and would turn a working
+	// read into a failure whenever AWS is unreachable.
+	//
+	// The unbind direction is not symmetry for its own sake: a deployment
+	// that turns event ingest off, or whose set was deleted, leaves
+	// identities pointing at a destination that no longer exists, and a
+	// send through a missing configuration set fails outright.
+	want := ""
+	if d.SNSTopicARN != "" {
+		want = ConfigSetName(acct)
+	}
+	rebound := false
+	if got.ConfigSet != want {
+		if err := p.SetIdentityConfigSet(ctx, region, domain, want); err != nil {
+			return nil, fmt.Errorf("mail: rebind identity %s in %s: %w", domain, region, err)
+		}
+		rebound = true
+	}
+	st.ConfigSet = want
+
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, err
+	}
+
+	// Grant after rebind, for #279's reason seen from the other side: a
+	// repair that fixes SES and the record but leaves the IAM policy naming
+	// no configuration set converts silent-no-events into a 554 on every
+	// send — strictly worse than the drift it repaired. Only on an actual
+	// rebind, so the ordinary verify stays the cheap read it was.
+	if rebound {
+		if err := RefreshPolicies(ctx, s, p, acct, rec.Apps); err != nil {
+			return nil, err
+		}
 	}
 	return rec, nil
 }

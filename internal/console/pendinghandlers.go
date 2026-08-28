@@ -286,30 +286,65 @@ func policyProposal(cur *release.Pipeline, next []release.PipelineChannel) polic
 // caller must not mark it executed, and the member who confirmed it is told
 // why rather than left believing it went through.
 //
-// The first two checks are this function's OWN preconditions, restated rather
+// The first checks are this function's OWN preconditions, restated rather
 // than assumed. Every caller today establishes them — quorum via
 // ConfirmChange's `met`, the app via pendingScoped's 404 — but this is billed
 // as the one place a gated write happens, and a future caller (the console's
 // own pipeline page, Task 9) that got either wrong would otherwise turn a
 // mistake into an unapproved signed write. They are errors, never panics: a
 // bug here must refuse, not take the console down.
+//
+// The quorum precondition is not a restatement, though: ConfirmChange counts
+// ROWS against the number STORED on the proposal, and both of those can be
+// stale by the time anyone confirms. This is where the CURRENT rule and the
+// CURRENT membership are what the change has to meet — see the comment on the
+// check itself.
 func (s *Server) executePending(ctx context.Context, acct *Account, app, actor string, pc *PendingChange) (string, error) {
 	if pc.AccountID != acct.ID || pc.App != app {
 		log.Printf("console: execute %s %s: change belongs to %d/%q, not %d/%q",
 			pc.Kind, pc.ID, pc.AccountID, pc.App, acct.ID, app)
 		return "", errors.New("that change belongs to a different app")
 	}
-	if len(pc.Confirms) < pc.Quorum {
-		log.Printf("console: execute %s %s: %d of %d confirmations", pc.Kind, pc.ID, len(pc.Confirms), pc.Quorum)
-		return "", fmt.Errorf("that change has %d of %d confirmations", len(pc.Confirms), pc.Quorum)
+	// The quorum this change must meet NOW, not merely the one it was
+	// proposed under. A proposal can wait a week (PendingChangeTTL), and both
+	// halves of "N distinct members" can move underneath it:
+	//
+	//   - the RULE can be tightened. Executing at the stored number would make
+	//     a stale proposal the way past a raised rule — propose at 2, wait for
+	//     somebody to raise it to 3, land it with 2. Required is therefore
+	//     max(stored, current). Loosening never lowers the stored number: the
+	//     confirmers agreed to something that needed N of them, and one person
+	//     lowering the rule afterwards is not the others' confirmation.
+	//   - the MEMBERSHIP can change. A confirmation is standing authority, and
+	//     an address that has left the account has none, so its row stops
+	//     counting (MemberConfirms) while staying on the record.
+	//
+	// Both are refusals, never consumptions: the change stays unexecuted,
+	// listed and retryable, and the remaining members can still meet it.
+	required, err := s.currentQuorum(ctx, acct, app, pc)
+	if err != nil {
+		return "", err
 	}
+	counted, err := s.store.MemberConfirms(pc.AccountID, pc.ID)
+	if err != nil {
+		log.Printf("console: execute %s %s: member confirms: %v", pc.Kind, pc.ID, err)
+		return "", errors.New("could not check who has confirmed this change")
+	}
+	if len(counted) < required {
+		log.Printf("console: execute %s %s: %d of %d confirmations counted (%d rows, quorum stored %d)",
+			pc.Kind, pc.ID, len(counted), required, len(pc.Confirms), pc.Quorum)
+		return "", fmt.Errorf("that change has %d of %d confirmations", len(counted), required)
+	}
+	// From the gate onwards, this change's confirmations ARE the counted
+	// ones: every audit row below reports "%d confirmations" from here, and a
+	// trail that credited a departed member's row would record a quorum that
+	// was never met (PR #258 review, I3). The rows themselves are untouched
+	// in the database — this narrows only what the EXECUTION claims it had.
+	pc.Confirms = counted
 	if s.cfg.Key == nil {
 		return "", errors.New("no signing key on this host — the console is running read-only")
 	}
-	var (
-		msg string
-		err error
-	)
+	var msg string
 	switch pc.Kind {
 	case kindPromote:
 		msg, err = s.executePendingPromote(ctx, acct, app, actor, pc)
@@ -333,6 +368,108 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 		log.Printf("console: mark pending change %s executed: %v", pc.ID, err)
 	}
 	return msg, nil
+}
+
+// currentQuorum is how many confirmations this change must have RIGHT NOW:
+// the number it was proposed under, raised to the target channel's current
+// rule if that rule has since been tightened. Never lowered — see
+// executePending's comment for why a loosening is not a confirmation.
+//
+// It costs one pipeline read that the promote path then makes again a moment
+// later. That duplication is deliberate: this is the gate, and a gate that
+// depends on a value threaded down through three kind-specific functions is a
+// gate that a fourth kind can be added without. A gated execution is a rare,
+// human-paced action; the read is not a cost worth trading the shape for.
+//
+// Every kind pays the read, INCLUDING a policy edit — the pipeline is fetched
+// before the kind is looked at, so an unreadable one fails the execution
+// closed whatever it is. What a policy edit does not do is raise its number
+// from a channel rule: its quorum comes from the channels its own edit
+// TOUCHES (guardedEdit), and executePendingPolicy refuses outright unless the
+// stored pipeline is byte-for-byte the one the proposal was composed against
+// (the SetAt pin). A rule that moved at all invalidates the proposal before
+// any quorum question is asked, so for that kind requiredQuorum returns the
+// stored number and max(stored, current) could only ever equal it.
+func (s *Server) currentQuorum(ctx context.Context, acct *Account, app string, pc *PendingChange) (int, error) {
+	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if err != nil {
+		// Fail closed, like every other unreadable-pipeline path: a proposal
+		// whose governing rules cannot be read is not executable.
+		log.Printf("console: execute %s %s/%s: read pipeline: %v", pc.Kind, acct.Sqid, app, err)
+		return 0, errors.New("could not read the pipeline")
+	}
+	return requiredQuorum(pc, pipe)
+}
+
+// requiredQuorum is currentQuorum's pure half: max(the number stored on the
+// proposal, the target channel's rule in pipe). Shared with the DISPLAY
+// surfaces (pendingChangeViews, handleAPIPending) so a card can never promise
+// a quorum execution will not accept — one rule, one place.
+//
+// A nil pipe (legacy app, or a display caller whose best-effort read failed)
+// carries no rules, so the answer is the stored quorum: the pre-existing
+// behaviour, and the safe direction for a display.
+func requiredQuorum(pc *PendingChange, pipe *release.Pipeline) (int, error) {
+	var channel string
+	var rule func(release.ChannelRules) int
+	switch pc.Kind {
+	case kindPromote:
+		var p promotePayload
+		if err := json.Unmarshal(pc.Payload, &p); err != nil {
+			return 0, errors.New("this proposal's payload cannot be read — reject it and propose again")
+		}
+		channel, rule = p.Channel, func(r release.ChannelRules) int { return r.PromoteApprovals }
+	case kindFastTrack:
+		var p fastTrackPayload
+		if err := json.Unmarshal(pc.Payload, &p); err != nil {
+			return 0, errors.New("this proposal's payload cannot be read — reject it and propose again")
+		}
+		// A fast-track is gated by change_approvals, not promote_approvals
+		// (spec §2: one field covers editing a channel's entry AND overriding
+		// its bake), so it must be re-checked against that same field.
+		channel, rule = p.Channel, func(r release.ChannelRules) int { return r.ChangeApprovals }
+	default:
+		return pc.Quorum, nil
+	}
+	if n := rule(channelRules(pipe, channel)); n > pc.Quorum {
+		return n, nil
+	}
+	return pc.Quorum, nil
+}
+
+// pendingTally is the two numbers every SURFACE shows for one pending change
+// — the card, the CLI list, the confirm flash and the audit row — computed
+// the way execution counts them: confirmations from current members, against
+// max(stored quorum, current rule). Best-effort by construction: a failed
+// membership read or an unreadable payload degrades to the raw row rather
+// than costing the page, and execution re-checks both for real anyway.
+//
+// The gap between this and len(pc.Confirms) is deliberately not hidden: a
+// change stuck because someone left the account shows fewer confirmations
+// than it has rows, which is the honest explanation for why it is stuck.
+func (s *Server) pendingTally(pc PendingChange, pipe *release.Pipeline) (confirmed, needed int) {
+	confirmed, needed = len(pc.Confirms), pc.Quorum
+	if counted, err := s.store.MemberConfirms(pc.AccountID, pc.ID); err != nil {
+		log.Printf("console: pending tally %s: member confirms: %v", pc.ID, err)
+	} else {
+		confirmed = len(counted)
+	}
+	if n, err := requiredQuorum(&pc, pipe); err == nil && n > needed {
+		needed = n
+	}
+	return confirmed, needed
+}
+
+// pendingPipeline is the display surfaces' best-effort pipeline read: one per
+// listing, never fatal. A WRITE door reads its own copy and refuses on error
+// (currentQuorum); a card that cannot read the pipeline still renders.
+func (s *Server) pendingPipeline(ctx context.Context, acct *Account, app string) *release.Pipeline {
+	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: pending tally %s/%s: read pipeline: %v", acct.Sqid, app, err)
+		return nil
+	}
+	return pipe
 }
 
 // staleProposal is the one refusal every kind shares: the world the proposal
@@ -546,20 +683,29 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, appPath(acct, app), http.StatusSeeOther)
 	}
-	pc, met, err := s.store.ConfirmChange(pc.ID, addr, time.Now())
+	pc, _, err := s.store.ConfirmChange(pc.ID, addr, time.Now())
 	if err != nil {
 		s.refuseConfirm(w, r, err)
 		return
 	}
-	if !met {
-		s.audit(acct, app, addr, "confirmed", fmt.Sprintf("%s (%d of %d confirmations)",
-			pendingSummary(*pc), len(pc.Confirms), pc.Quorum))
-		back("ok", fmt.Sprintf("Confirmed: %s. %d of %d confirmations.",
-			pendingSummary(*pc), len(pc.Confirms), pc.Quorum))
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), pendingTimeout)
 	defer cancel()
+	// ConfirmChange's own `met` counts ROWS against the STORED quorum, which
+	// is not what execution requires (see executePending): a change whose
+	// rule was raised, or whose confirmations include somebody who has since
+	// left the account, is not met however many rows it carries. The tally
+	// shown and audited here is the one that decides, so the flash a member
+	// gets and the row the trail keeps say the same thing the gate does.
+	// Deciding on it also keeps the not-met path a plain progress message
+	// rather than an execution that refuses a beat later.
+	confirmed, needed := s.pendingTally(*pc, s.pendingPipeline(ctx, acct, app))
+	if confirmed < needed {
+		s.audit(acct, app, addr, "confirmed", fmt.Sprintf("%s (%d of %d confirmations)",
+			pendingSummary(*pc), confirmed, needed))
+		back("ok", fmt.Sprintf("Confirmed: %s. %d of %d confirmations.",
+			pendingSummary(*pc), confirmed, needed))
+		return
+	}
 	msg, err := s.executePending(ctx, acct, app, addr, pc)
 	if err != nil {
 		back("err", "Could not carry that out: "+err.Error())
@@ -570,15 +716,20 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 
 // refuseConfirm maps ConfirmChange's own refusals onto the wire. See
 // handlePendingConfirm's doc comment for why this cannot be an oracle.
+//
+// errors.Is, never the message text: these are sentinel values (pending.go)
+// precisely so that rewording a refusal cannot silently turn a 410 or a 409
+// into the 500 fallback — "please try again" is the wrong thing to tell
+// somebody about a change that expired, and a wrong status is the kind of
+// regression no test catches unless the mapping is pinned to values.
 func (s *Server) refuseConfirm(w http.ResponseWriter, r *http.Request, err error) {
-	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "no such pending change"):
+	case errors.Is(err, ErrNoPendingChange):
 		http.NotFound(w, r)
-	case strings.Contains(msg, "has expired"):
+	case errors.Is(err, ErrPendingChangeExpired):
 		s.renderMessage(w, r, http.StatusGone, "Expired",
 			"That change expired before it collected enough confirmations. Nothing has been changed — propose it again.")
-	case strings.Contains(msg, "already been executed"):
+	case errors.Is(err, ErrPendingChangeExecuted):
 		s.renderMessage(w, r, http.StatusConflict, "Already done",
 			"That change was carried out while you were confirming it. Nothing else has been changed.")
 	default:
@@ -641,14 +792,23 @@ func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not read pending changes")
 		return
 	}
+	// The same tally the card shows, from one pipeline read: "confirmed" and
+	// "needed" are what EXECUTION will count, so `carlos pipeline` cannot
+	// print a change as ready when confirming it would refuse (PR #258
+	// review, I3).
+	var pipe *release.Pipeline
+	if len(list) > 0 {
+		pipe = s.pendingPipeline(r.Context(), acct, app)
+	}
 	out := make([]map[string]any, 0, len(list))
 	for _, pc := range list {
+		confirmed, needed := s.pendingTally(pc, pipe)
 		out = append(out, map[string]any{
 			"id":        pc.ID,
 			"kind":      pc.Kind,
 			"summary":   pendingSummary(pc),
-			"confirmed": len(pc.Confirms),
-			"needed":    pc.Quorum,
+			"confirmed": confirmed,
+			"needed":    needed,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"pending": out})

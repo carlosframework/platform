@@ -206,6 +206,15 @@ func (s *Store) migrate() error {
 	// re-running is always safe.
 	for _, stmt := range []string{
 		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
+		// deliveries (tenant-email, ruling 2a): SES already publishes
+		// Delivery to the event destination and the ingest already
+		// verifies and parses it — this stops throwing the answer away.
+		// Display-only: the cap and the bounce/complaint thresholds are
+		// deliberately NOT rebased on it, because SES's own account-review
+		// math is bounces over SENDS, and a limiter that measures something
+		// else from what SES reviews on is a limiter that trips at the
+		// wrong time.
+		`ALTER TABLE mail_counts ADD COLUMN deliveries INTEGER NOT NULL DEFAULT 0;`,
 		// Where a returning user lands: the account they were last in.
 		`ALTER TABLE users ADD COLUMN last_account INTEGER NOT NULL DEFAULT 0;`,
 		// Apps belong to an account. The column lands with default 1 (ops), so

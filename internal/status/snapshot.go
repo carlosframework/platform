@@ -201,9 +201,16 @@ type BoxMetrics struct {
 // hiding; DNSStatus/CertExpiresAt omit when unstamped ("" / 0), same
 // unknown-stays-absent convention as every other Metrics field.
 type AliasReading struct {
-	Route         string `json:"route"`
-	DNSStatus     string `json:"dns_status,omitempty"`
-	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Route     string `json:"route"`
+	DNSStatus string `json:"dns_status,omitempty"`
+	// DNSCheckedAt is when this box last RESOLVED the hostname (registry
+	// dns_checked_at). Carried because a stamp without its age cannot be
+	// judged: a box that has stopped stamping keeps publishing fresh
+	// SNAPSHOTS full of frozen readings, and BoxStale — which measures the
+	// snapshot, not the stamp — cannot see it. Omitempty: unstamped stays
+	// absent, never a zero that reads as 1970.
+	DNSCheckedAt  int64 `json:"dns_checked_at,omitempty"`
+	CertExpiresAt int64 `json:"cert_expires_at,omitempty"`
 }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
@@ -384,6 +391,12 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// box's Metrics attachment check below sees exactly "nothing to report"
 	// rather than a present-but-empty map.
 	var routeVersions map[string]string
+	// aliasReadings is issue #151's Metrics.Aliases source. Declared here,
+	// above the route loop, so the route loop below (a first-route claim's
+	// ROUTE readings) and the p.Aliases loop after it (genuine alias rows)
+	// both fold into the same map — nil (not an empty map) until the first
+	// entry, same "nothing to report" convention as routeVersions.
+	var aliasReadings map[string]AliasReading
 
 	for _, r := range routes {
 		// Platform-minted routes (internal/domains) are additional NAMES for
@@ -402,6 +415,22 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 				routeVersions = map[string]string{}
 			}
 			routeVersions[r.Host] = r.Version
+		}
+		// Non-platform routes carry hostname readings too. A first-route
+		// claim (claims.go: "an empty route means this host is its own
+		// primary") materializes a ROUTE, not an alias row, so without this
+		// the domains surface can never take it past "pending" — which is
+		// exactly what a static app deployed to its own custom domain has
+		// always shown. Route is the host itself, which is what the claim's
+		// empty Route field means.
+		if r.DNSStatus != "" || r.CertExpiresAt != 0 {
+			if aliasReadings == nil {
+				aliasReadings = map[string]AliasReading{}
+			}
+			aliasReadings[r.Host] = AliasReading{
+				Route: r.Host, DNSStatus: r.DNSStatus,
+				DNSCheckedAt: r.DNSCheckedAt, CertExpiresAt: r.CertExpiresAt,
+			}
 		}
 		switch {
 		case r.Kind == "static":
@@ -426,18 +455,16 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			counts.Resident++
 		}
 	}
-	// aliasReadings is issue #151's Metrics.Aliases source, built once here
-	// (not a second pass) from p.Aliases — nil (not an empty map) until the
-	// first entry, same "nothing to report" convention as routeVersions
-	// above, and for the identical reason: an all-alias-less box's Metrics
-	// attachment check below must see exactly "nothing to report".
-	var aliasReadings map[string]AliasReading
+	// p.Aliases (genuine route_aliases rows) runs AFTER the route loop above,
+	// so a real alias wins its own key over the route-loop's fallback entry
+	// for the same host.
 	for _, a := range p.Aliases {
 		if aliasReadings == nil {
 			aliasReadings = map[string]AliasReading{}
 		}
 		aliasReadings[a.Alias] = AliasReading{
-			Route: a.Host, DNSStatus: a.DNSStatus, CertExpiresAt: a.CertExpiresAt,
+			Route: a.Host, DNSStatus: a.DNSStatus,
+			DNSCheckedAt: a.DNSCheckedAt, CertExpiresAt: a.CertExpiresAt,
 		}
 	}
 

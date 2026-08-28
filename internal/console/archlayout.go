@@ -21,16 +21,15 @@ import (
 // so the layer is otherwise empty, and an address leaving the estate must
 // sit to the RIGHT of the record that names it, not in the zone column.
 //
-// "alarm" is the one satellite that is DRAWN (spec §6.4). It shares that
-// same layer 3, which puts it in the column immediately LEFT of the boxes
-// and machines: its `watches` edge then reads left-to-right like every
-// other edge on the page, it costs no extra width because that column is
-// reserved anyway, and the barycentre sweep below orders it by the row of
-// the thing it watches — which is what "anchored to its owner" amounts to
-// in a layered layout. Non-overlap is structural: every node in a layer
-// gets its own row index.
+// Alarms are deliberately absent from this map. They were briefly given
+// layer 3 — the column between the IPs and the boxes — and that column is
+// the one every IP-to-box edge crosses. Nodes paint after edges, so each
+// alarm covered the line running under it and the diagram read as a
+// request reaching its box THROUGH an alarm. An alarm is not a hop; it is
+// a property of the thing it watches, so it now rides that node as a mark
+// (Node.Alarms) and no layer can put it in the way of a line.
 var archLayer = map[string]int{
-	"zone": 0, "record": 1, "ip": 2, "router": 3, "external": 3, "alarm": 3,
+	"zone": 0, "record": 1, "ip": 2, "router": 3, "external": 3,
 	"box": 4, "machine": 4, "apps": 5, "bucket": 6,
 }
 
@@ -47,10 +46,8 @@ func layout(v *ArchView) {
 	// Identities, firewalls, networks, disks and certificates are listed in
 	// the tables below the diagram rather than drawn: a graph that draws
 	// every IAM role is a hairball, and the resource groups already carry
-	// them in full. Alarms are the exception and are drawn — they are few
-	// (one auto-recover alarm per box on this fleet) and an armed alarm
-	// beside the box it watches is exactly the operator-facing fact this
-	// page exists to surface.
+	// them in full. Alarms are not in this list because they are no longer
+	// nodes at all — they ride the node they watch (see archLayer above).
 	kept := v.Nodes[:0]
 	for _, n := range v.Nodes {
 		if strings.Contains(satelliteKinds, n.Kind) {
@@ -189,6 +186,79 @@ func layout(v *ArchView) {
 // viewport is narrower — legible everywhere, at the cost of a sideways
 // scroll on the widest graphs, which is the right trade for a diagram whose
 // labels are the content.
+// RenderArchSVG emits the diagram. Every string that came from a hostname,
+// a tag or a label goes through template.HTMLEscapeString — these are
+// operator-supplied values from a registry and a cloud account, and the one
+// thing this page must never do is execute one of them.
+//
+// width/height are emitted ALONGSIDE the viewBox, and they are what make the
+// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
+// so a browser sizes it at 100% of its container and scales the drawing to
+// fit: a full estate is 1918 units wide and the console's main column is
+// ~1024px, which renders 13px node titles at ~7px and no scrollbar ever
+// appears, because the SVG never overflows anything. With an intrinsic size
+// the drawing renders 1:1 and .archwrap (overflow-x: auto) scrolls when the
+// viewport is narrower — legible everywhere, at the cost of a sideways
+// scroll on the widest graphs, which is the right trade for a diagram whose
+// labels are the content.
+// The text-fitting budget. There are no font metrics in a server-rendered
+// SVG, so the width of a string is estimated: for the ui-sans stack these
+// nodes use, an average glyph runs a little over half its point size, and
+// 0.58 is the ratio that keeps the longest real strings (a five-app list,
+// a full instance-count line) inside the box without cutting short ones
+// that would have fit. It is deliberately a little pessimistic — a string
+// cut one character early costs nothing, a string one character too long
+// bleeds across the neighbouring node.
+const (
+	titlePx    = 13
+	subPx      = 11
+	glyphRatio = 0.58
+	textPad    = 12
+	alarmR     = 5
+	alarmInset = 14
+	alarmStep  = 14
+)
+
+// fitText cuts s to the pixels available, appending an ellipsis when it
+// has to. The full string is never lost — RenderArchSVG puts it in the
+// node's hover title.
+func fitText(s string, px, avail int) string {
+	if avail <= 0 || s == "" {
+		return ""
+	}
+	max := int(float64(avail) / (float64(px) * glyphRatio))
+	r := []rune(s)
+	if max < 1 {
+		return "…"
+	}
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// alarmRoom is the width the alarm marks occupy on the title line, so a
+// title stops before running underneath them.
+func alarmRoom(n Node) int {
+	if len(n.Alarms) == 0 {
+		return 0
+	}
+	return len(n.Alarms)*alarmStep + alarmR
+}
+
+// nodeTitleText is the node in full for the hover title: what the boxes
+// say, plus every alarm riding it, none of it truncated.
+func nodeTitleText(n Node) string {
+	out := n.Title
+	if n.Subtitle != "" {
+		out += " — " + n.Subtitle
+	}
+	for _, a := range n.Alarms {
+		out += " · " + a.Name + " " + a.State
+	}
+	return out
+}
+
 func RenderArchSVG(v ArchView) template.HTML {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg class="archsvg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="Deployment architecture">`,
@@ -215,12 +285,29 @@ func RenderArchSVG(v ArchView) template.HTML {
 	}
 	for _, n := range v.Nodes {
 		fmt.Fprintf(&b, `<g class="archnode archnode-%s">`, template.HTMLEscapeString(n.Kind))
+		// The hover title carries the node in full — every string below is
+		// cut to the rect, and this is where the untruncated version lives
+		// (it is also what a screen reader reads for the group).
+		fmt.Fprintf(&b, `<title>%s</title>`, template.HTMLEscapeString(nodeTitleText(n)))
 		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="8" />`, n.X, n.Y, n.W, n.H)
 		fmt.Fprintf(&b, `<text x="%d" y="%d" class="archtitle">%s</text>`,
-			n.X+12, n.Y+24, template.HTMLEscapeString(n.Title))
+			n.X+textPad, n.Y+24, template.HTMLEscapeString(fitText(n.Title, titlePx, n.W-2*textPad-alarmRoom(n))))
 		if n.Subtitle != "" {
 			fmt.Fprintf(&b, `<text x="%d" y="%d" class="archsub">%s</text>`,
-				n.X+12, n.Y+44, template.HTMLEscapeString(n.Subtitle))
+				n.X+textPad, n.Y+44, template.HTMLEscapeString(fitText(n.Subtitle, subPx, n.W-2*textPad)))
+		}
+		// One mark per alarm, top-right, filling leftwards. A firing alarm
+		// gets its own class so it reads as different at a glance rather
+		// than only in the words of its hover title.
+		for i, a := range n.Alarms {
+			cls := "archalarm"
+			if a.Firing {
+				cls = "archalarm archalarm-firing"
+			}
+			cx := n.X + n.W - alarmInset - i*alarmStep
+			fmt.Fprintf(&b, `<circle class="%s" cx="%d" cy="%d" r="%d"><title>%s</title></circle>`,
+				cls, cx, n.Y+alarmInset, alarmR,
+				template.HTMLEscapeString(a.Name+" "+a.State))
 		}
 		b.WriteString(`</g>`)
 	}

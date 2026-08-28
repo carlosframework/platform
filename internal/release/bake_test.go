@@ -766,15 +766,26 @@ func TestObservePipelineChangedContract(t *testing.T) {
 		}
 	})
 
-	t.Run("p == nil with windows already at legacy reports no change", func(t *testing.T) {
+	t.Run("p == nil stamps the deletion once, then reports no change", func(t *testing.T) {
 		f := &FirstSeen{Jitter: 0}
 		// 72h == stable's legacy default: tightens to exactly the baseline,
-		// nothing pending — so absence has nothing to ratchet down and must
-		// report no change on every subsequent pass.
+		// nothing pending — so absence has no WINDOW to ratchet down. The
+		// FIRST absence is still a change: it stamps DeletedAt, which is the
+		// box's own record that this app was pipelined until just now, and
+		// which the adopt pass's bake verdict rides on for one cycle (PR #258
+		// review, C1 — for an app-defined channel name the legacy default is
+		// LONGER than the enforced window, so deletion lands instantly and
+		// this stamp is the only evidence left). A stamp that is not
+		// persisted is no evidence at all, so it must report changed.
 		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "72h"}}, SetAt: now}
 		f.ObservePipeline("bae", "web", p, now)
-		if f.ObservePipeline("bae", "web", nil, now.Add(time.Hour)) {
-			t.Fatal("p == nil with windows already at legacy reported changed")
+		if !f.ObservePipeline("bae", "web", nil, now.Add(time.Hour)) {
+			t.Fatal("the first p == nil did not report changed — the deletion stamp would never be saved")
+		}
+		// Every pass after it is the steady state a fleet actually sits in,
+		// and must not force a Save: re-observed absence changes nothing.
+		if f.ObservePipeline("bae", "web", nil, now.Add(2*time.Hour)) {
+			t.Fatal("re-observed absence reported changed — the stamp must not be restamped")
 		}
 	})
 
@@ -875,6 +886,80 @@ func TestHoldMemoryDeletionTightensBelowLegacyImmediately(t *testing.T) {
 	}
 	if mem.Pending != 0 || !mem.PendingAt.IsZero() {
 		t.Fatalf("pending = %v at %v after a tighten, want cleared", mem.Pending, mem.PendingAt)
+	}
+}
+
+// TestLiveRatchetIsWiderThanARaisedWindow pins the distinction PR #258's
+// review turned on (C1): "is this box still running a pipeline ratchet for
+// this channel" is NOT "does the memory raise the window above legacy". An
+// app-defined name resolves to HoldFor's 72h fallback, so an ordinary
+// production channel enforcing 24h raises nothing while being fully
+// pipelined — and after a deletion its window lands on that same 72h
+// instantly, leaving a memory that looks exactly like a legacy app's. The
+// DeletedAt stamp is what carries the verdict across that gap, and it runs
+// out.
+func TestLiveRatchetIsWiderThanARaisedWindow(t *testing.T) {
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	legacyProduction := 72 * time.Hour // HoldFor's unknown-name fallback
+
+	// Ratcheted DOWN below legacy: raises nothing, still live.
+	mem := &holdMemory{Window: 24 * time.Hour, SetAt: now}
+	if !mem.liveRatchet("production", 0, now) {
+		t.Error("a window ratcheted BELOW legacy did not read as a live ratchet — this is the C1 collapse")
+	}
+	// Raised above legacy: live, the case that always worked.
+	if !(&holdMemory{Window: 24 * time.Hour}).liveRatchet("edge", 0, now) {
+		t.Error("a window raised above legacy did not read as a live ratchet")
+	}
+	// Exactly legacy with a pending loosening: live.
+	if !(&holdMemory{Window: legacyProduction, Pending: time.Hour, PendingAt: now}).liveRatchet("production", 0, now) {
+		t.Error("a pending loosening did not read as a live ratchet")
+	}
+	// Exactly legacy, nothing pending, never deleted: a legacy app's memory.
+	if (&holdMemory{Window: legacyProduction, SetAt: now}).liveRatchet("production", 0, now) {
+		t.Error("a memory sitting at legacy with nothing in flight read as a live ratchet")
+	}
+	// Deleted, cycle still running / run out.
+	deleted := &holdMemory{Window: legacyProduction, SetAt: now, DeletedAt: now}
+	if !deleted.liveRatchet("production", 0, now.Add(71*time.Hour)) {
+		t.Error("a deletion inside its own cycle did not read as a live ratchet")
+	}
+	if deleted.liveRatchet("production", 0, now.Add(73*time.Hour)) {
+		t.Error("a deletion whose cycle has run out still read as live — the app must return to legacy")
+	}
+	// nil is never live (the {"holds":{"x":null}} shape).
+	if (*holdMemory)(nil).liveRatchet("production", 0, now) {
+		t.Error("a nil memory read as a live ratchet")
+	}
+}
+
+// TestHoldMemoryDeletionStampClearedByAVerifiedPipeline: the stamp says "this
+// app was pipelined until just now". A verified pipeline naming the channel
+// says it IS pipelined, on the object's own word, so the stamp has no job
+// left — and must not go on ticking a cycle that would later expire under a
+// live pipeline.
+func TestHoldMemoryDeletionStampClearedByAVerifiedPipeline(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	key := channelClockKey("bae", "web", "production")
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "production", Bake: "24h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p, now)
+	f.ObservePipeline("bae", "web", nil, now.Add(time.Hour))
+	if f.Holds[key].DeletedAt.IsZero() {
+		t.Fatal("absence did not stamp DeletedAt")
+	}
+	stamp := f.Holds[key].DeletedAt
+	// Re-observed absence must not restamp it.
+	f.ObservePipeline("bae", "web", nil, now.Add(2*time.Hour))
+	if !f.Holds[key].DeletedAt.Equal(stamp) {
+		t.Fatalf("re-observed absence restamped DeletedAt: %v, want %v", f.Holds[key].DeletedAt, stamp)
+	}
+	// The object comes back — same SetAt, the byte-identical restore.
+	if !f.ObservePipeline("bae", "web", p, now.Add(3*time.Hour)) {
+		t.Fatal("a restored pipeline that clears the deletion stamp did not report changed")
+	}
+	if !f.Holds[key].DeletedAt.IsZero() {
+		t.Fatalf("DeletedAt = %v after the pipeline was restored, want cleared", f.Holds[key].DeletedAt)
 	}
 }
 

@@ -424,6 +424,7 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		"counts": map[string]any{
 			"sends": counts.Sends, "bounces": counts.Bounces,
 			"complaints": counts.Complaints, "rejects": counts.Rejects,
+			"deliveries": counts.Deliveries,
 		},
 	}, nil
 }
@@ -755,7 +756,12 @@ func (s *Server) handleAPIEmailDomainVerify(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	region := s.cfg.MailDeployment.Region
-	rec, err := mail.VerifyDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, domain, region, time.Now())
+	// The deployment goes in because verify RECONCILES the identity's
+	// configuration set against it (#272): the binding SES should have is a
+	// function of whether this deployment has an SNS topic, not of what the
+	// record last recorded.
+	rec, err := mail.VerifyDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner,
+		s.cfg.MailDeployment, acct.Sqid, domain, region, time.Now())
 	if err != nil {
 		log.Printf("console: api email domain verify %s/%s: %v", acct.Sqid, domain, err)
 		jsonError(w, http.StatusBadGateway, "could not check verification — try again")
