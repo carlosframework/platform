@@ -114,3 +114,9 @@ variable "alerts_email" {
   type        = string
   default     = ""
 }
+
+variable "sibling_staging_arns" {
+  description = "Sibling regions' data-bucket ARNs this host may STAGE residence-moves into (instance-move spec, issue #331). The grant is moves/*-scoped push-only: Put/Delete on the staging objects and a prefix-conditioned ListBucket — never instances/*, never GetObject, so residency-at-rest holds while a move's delta rounds run. Empty (the default): no cross-bucket statement at all."
+  type        = list(string)
+  default     = []
+}
