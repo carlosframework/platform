@@ -209,6 +209,38 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The CREATE half of the provision-record lifecycle, reached through
+	// this door rather than the instance one: the first-route branch below
+	// writes a declared provision.Record (attachDomain, domainattach.go),
+	// and a record is what transfers reconciler authority over the app's
+	// route. `POST .../instances` already refuses a service for exactly
+	// that; leaving this open would let a CI credential acquire the same
+	// authority by taking the other door.
+	//
+	// SERVICE-ONLY, not outright, and the split is the one the flag draws
+	// everywhere it can: a person attaching a domain to the control plane is
+	// an ordinary operator act — the same class as writing its instance
+	// record — while a CI credential doing it is the console's route being
+	// claimed by something with no standing to claim it. Detach is the
+	// asymmetric one (refused outright) because REMOVAL is destruction.
+	//
+	// Placed straight after domainsGate, which puts it after the family's
+	// byte-identical 404 and before EVERY branch's write — the static branch
+	// that delegates to the shared core as well as the alias branch below.
+	// It does not disturb the neutrality ordering the alias branch's own
+	// comment protects: that refusal is about which HOSTS exist, readable by
+	// any caller, whereas this one fires only for a service that is already
+	// a proven binding of this account and app, and tells it only what the
+	// promote door would tell it anyway.
+	//
+	// The browser twin (handleAppDomainAttach, appdomains.go) needs no
+	// counterpart: it authenticates a session, so its principal is always a
+	// person and this refusal could never fire there. The shared core
+	// takes an audit-actor STRING rather than a Principal, which is the same
+	// fact stated in the types.
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "attach a domain to it") {
+		return
+	}
 	principal := auditActor(p, acct)
 	var in struct {
 		Host    string `json:"host"`

@@ -1210,3 +1210,71 @@ func TestControlPlaneDomainDetachRefusalIsNotAnOracle(t *testing.T) {
 	assertNotFound(t, "non-member detach on a flagged app", canonicalNotFound(t), status, h, out)
 	claimOf(t, fx, host)
 }
+
+// TestControlPlaneAppRefusesAServiceDomainAttach closes the CREATE half of
+// the provision-record lifecycle at the door that is not the instance one.
+// The first-route branch of `POST .../domains` writes a declared
+// provision.Record, which is the same authority transfer `POST .../instances`
+// refuses a service for — so a CI credential must not be able to acquire it
+// by taking the other door.
+//
+// Service-only, not outright: a PERSON attaching a domain to the control
+// plane is an ordinary operator act. Removal is the asymmetric one.
+//
+// Both service roles the route admits, and both request SHAPES — the alias
+// form and the `kind:"static"` first-route form — because the guard is
+// deliberately not conditional on which branch would have run.
+func TestControlPlaneAppRefusesAServiceDomainAttach(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", true); err != nil {
+		t.Fatal(err)
+	}
+	u := fx.ts.URL + "/api/cli/apps/bab/kass/domains"
+	const host = "docs.example.com"
+
+	for _, role := range []svcrole.Role{svcrole.Publish, svcrole.Instance} {
+		svc := serviceToken(t, fx.st, OpsAccountID, "ci-"+string(role), "kass", role)
+		for what, body := range map[string]string{
+			"alias form":       attachBody(host, "kass.carlosapp.dev"),
+			"first-route form": `{"host":"` + host + `","kind":"static"}`,
+		} {
+			status, _, out := rawReq(t, http.MethodPost, u, svc, body)
+			if status != http.StatusForbidden {
+				t.Fatalf("a SERVICE (%s) attaching a domain to the control plane, %s = %d %s, want 403",
+					role, what, status, out)
+			}
+			if !strings.Contains(out, "a person must") {
+				t.Fatalf("refusal %q does not say a person is the principal this needs", out)
+			}
+		}
+		claimAbsent(t, fx, host)
+	}
+
+	// The half that must keep working: a person attaches.
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cp-attach")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		attachBody(host, "kass.carlosapp.dev")); status != http.StatusOK {
+		t.Fatalf("a PERSON attaching a domain to the control plane = %d %s, want 200", status, out)
+	}
+	claimOf(t, fx, host)
+
+	// A non-member still meets the family's byte-identical 404, never the
+	// refusal: the guard sits after domainsGate, so it is not an oracle for
+	// which accounts hold a control-plane app.
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-cp-attach-eve")
+	status, h, out := rawReq(t, http.MethodPost, u, eve, attachBody("eve.example.com", "kass.carlosapp.dev"))
+	assertNotFound(t, "non-member attach on a flagged app", canonicalNotFound(t), status, h, out)
+	claimAbsent(t, fx, "eve.example.com")
+
+	// The control: with the flag cleared, the identical service call lands.
+	// The flag is the only variable between these two outcomes.
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", false); err != nil {
+		t.Fatal(err)
+	}
+	svc := serviceToken(t, fx.st, OpsAccountID, "ci-cleared", "kass", svcrole.Publish)
+	if status, _, out := rawReq(t, http.MethodPost, u, svc,
+		attachBody("other.example.com", "kass.carlosapp.dev")); status != http.StatusOK {
+		t.Fatalf("a SERVICE attaching once the flag is cleared = %d %s, want 200", status, out)
+	}
+	claimOf(t, fx, "other.example.com")
+}
