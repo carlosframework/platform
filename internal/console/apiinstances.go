@@ -160,6 +160,14 @@ type instanceListRecord struct {
 	// record whose health could not be computed still lists, reading
 	// "Setting up" rather than failing the call.
 	Health string `json:"health"`
+	// ServedBy is where this host is OBSERVED to be served (issue #337):
+	// every box whose control/edges/<box>.json names it, with that box's AWS
+	// region — the same files the edges backhaul on, so this is what the
+	// platform itself routes by, not a guess. A list, not a scalar: an
+	// everywhere-class route is genuinely served on every box. Distinct from
+	// Record.Region, which is the REQUESTED placement code ("" =
+	// unconstrained, "fleet/<name>"), and absent for a host no file names.
+	ServedBy []servedBy `json:"served_by,omitempty"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -374,6 +382,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
+	served := loadEdgesJoin(ctx, s.cfg.Releases)
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
 	// The default stays the whole cap, so a client that sends no limit gets
@@ -399,7 +408,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		matched = append(matched, instanceListRecord{Record: rec,
-			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host]})
+			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
+			ServedBy: served[rec.Host]})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -458,7 +468,18 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return
 	}
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec,
+		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host]})
+}
+
+// instanceGetRecord is the single-record answer: the stored record plus the
+// same observed-placement join the list carries (issue #337). Only that —
+// the get has never carried staged_version/health, and growing it to the
+// list's full row is a separate decision from telling a consumer where one
+// instance lives.
+type instanceGetRecord struct {
+	provision.Record
+	ServedBy []servedBy `json:"served_by,omitempty"`
 }
 
 // handleAPIInstanceCreate is the point of the feature: one create-only
