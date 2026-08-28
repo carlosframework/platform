@@ -168,7 +168,7 @@ func buildTrue() *exec.Cmd { return exec.Command("/bin/true") }
 func TestStartNilManagerSpawnsPlainly(t *testing.T) {
 	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
 	var m *Manager
-	cmd, err := m.Start("h.example.com", buildTrue)
+	cmd, err := m.Start("h.example.com", Limit{}, buildTrue)
 	if err != nil || cmd == nil {
 		t.Fatalf("Start = (%v, %v), want started cmd", cmd, err)
 	}
@@ -187,7 +187,7 @@ func TestStartGenuineSpawnFailureDoesNotLatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeStart(t, func(*exec.Cmd) error { return errors.New("no such binary") })
-	if _, err := m.Start("h.example.com", buildTrue); err == nil {
+	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err == nil {
 		t.Fatal("Start with a failing spawn succeeded, want error")
 	}
 	if m.fallback.Load() {
@@ -265,5 +265,123 @@ func TestStartAndMoveToleratesBrokenSeam(t *testing.T) {
 	t.Cleanup(func() { startCmd = orig })
 	if _, err := m.startAndMove("h.example.com", buildTrue); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestStartWritesMemoryLimit: a non-zero Limit lands in the host cgroup as
+// memory.max and memory.high (high = 90% of max, so a tenant is throttled
+// and reclaimed before it is killed). The temp-dir fixture has no kernel
+// behind it, so the assertion is on the bytes written.
+func TestStartWritesMemoryLimit(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.Start("h.example.com", Limit{MemoryMax: 1 << 30}, buildTrue); err != nil {
+		t.Fatal(err)
+	}
+	dir := m.hostDir("h.example.com")
+	for file, want := range map[string]string{
+		"memory.max":       "1073741824",
+		"memory.high":      "966367638", // max/10*9, integer arithmetic
+		"memory.oom.group": "1",
+	} {
+		got, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatalf("%s not written: %v", file, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", file, got, want)
+		}
+	}
+}
+
+// TestStartZeroLimitWritesNothing: the zero Limit is "no cap" — the
+// pre-spec behaviour, byte for byte, for any caller that has no tier.
+func TestStartZeroLimitWritesNothing(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"memory.max", "memory.high"} {
+		if _, err := os.Stat(filepath.Join(m.hostDir("h.example.com"), file)); !os.IsNotExist(err) {
+			t.Errorf("%s exists for a zero limit", file)
+		}
+	}
+}
+
+// TestStartLimitWriteFailureStillSpawns: a cgroup that refuses the limit
+// (read-only control file, an old kernel) costs one log line and an
+// uncapped child — never a failed spawn. Same discipline as every other
+// accounting failure in this package.
+func TestStartLimitWriteFailureStillSpawns(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := m.hostDir("h.example.com")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the file should go: WriteFile fails with EISDIR.
+	if err := os.Mkdir(filepath.Join(dir, "memory.max"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	cmd, err := m.Start("h.example.com", TierDefault, buildTrue)
+	if err != nil || cmd == nil {
+		t.Fatalf("Start = (%v, %v), want a started cmd despite the limit failure", cmd, err)
+	}
+	// max failed, so high must NOT have been written: a high with no max
+	// is a throttle with no wall, and the doc comment promises the short
+	// circuit.
+	if _, err := os.Stat(filepath.Join(dir, "memory.high")); !os.IsNotExist(err) {
+		t.Errorf("memory.high written after memory.max failed: %v", err)
+	}
+}
+
+// TestStartBiasesChildOOMScore: a started child gets ExecOOMScoreAdj
+// written to its oom_score_adj (redirected into a temp dir here), on both
+// spawn paths. Without it the agent — the largest process in the edge
+// tree — is the memcg OOM killer's first pick when the outer wall fires.
+func TestStartBiasesChildOOMScore(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adj := t.TempDir()
+	orig := oomScoreAdjPath
+	oomScoreAdjPath = func(pid int) string { return filepath.Join(adj, strconv.Itoa(pid)) }
+	t.Cleanup(func() { oomScoreAdjPath = orig })
+	// A real start: /bin/true gives the child a pid to write for.
+	cmd, err := m.startAndMove("h.example.com", buildTrue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	got, err := os.ReadFile(filepath.Join(adj, strconv.Itoa(cmd.Process.Pid)))
+	if err != nil {
+		t.Fatalf("oom_score_adj not written: %v", err)
+	}
+	if string(got) != ExecOOMScoreAdj {
+		t.Errorf("oom_score_adj = %q, want %q", got, ExecOOMScoreAdj)
+	}
+}
+
+func TestTiers(t *testing.T) {
+	if TierDefault.MemoryMax != 512<<20 {
+		t.Errorf("TierDefault = %d, want 512M — the carlos-app@ template's number", TierDefault.MemoryMax)
+	}
+	if TierChildren.MemoryMax != 1<<30 {
+		t.Errorf("TierChildren = %d, want 1G — caps/render.go's children tier", TierChildren.MemoryMax)
 	}
 }

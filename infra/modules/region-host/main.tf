@@ -288,6 +288,28 @@ resource "aws_iam_role_policy" "host_costexplorer" {
   })
 }
 
+# The agent's memwatch duty (internal/host/memwatch.go) publishes
+# MemAvailablePercent and MemoryPressureSome60 once a minute. PutMetricData
+# has no resource ARN; the namespace condition is the whole bound — this
+# role can write Carlos/Host and nothing else.
+resource "aws_iam_role_policy" "host_metrics" {
+  name = "${var.iam_name}-metrics"
+  role = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["cloudwatch:PutMetricData"]
+        Resource = "*"
+        Condition = {
+          StringEquals = { "cloudwatch:namespace" = "Carlos/Host" }
+        }
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role_policy_attachment" "host_ssm" {
   role       = aws_iam_role.host.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
@@ -346,4 +368,48 @@ resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
     InstanceId = aws_instance.host.id
   }
   tags = { Name = "${var.name}-auto-recover" }
+}
+
+# Memory-pressure spec §2.4: the early warning the status checks can't give.
+# On 2026-08-28 the flagship thrashed for 15 minutes with EC2 status ok/ok;
+# MemAvailable would have crossed 15% minutes earlier. Missing data is
+# BREACHING: a box that stops reporting is a box in trouble (or an agent
+# rolled without CARLOS_HOST_METRICS — either way, look). Which is also
+# why the caller should set alerts_email only once the box is publishing
+# (spec §4): wiring it first buys days of ALARM mail about nothing.
+#
+# The topic lives here, in the host's region, because an alarm can only
+# notify a same-region topic — one account-wide topic passed to four
+# regional hosts would apply and then never deliver for three of them.
+resource "aws_sns_topic" "alerts" {
+  count = var.alerts_email != "" ? 1 : 0
+  name  = "${var.name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alerts_email" {
+  count     = var.alerts_email != "" ? 1 : 0
+  topic_arn = aws_sns_topic.alerts[0].arn
+  protocol  = "email"
+  endpoint  = var.alerts_email
+}
+
+resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
+  count               = var.alerts_email != "" ? 1 : 0
+  alarm_name          = "${var.name}-memory-low"
+  alarm_description   = "MemAvailable below 15% for 3 minutes on ${var.name} — a tenant is eating the box; see the memory-pressure spec §4 for what to look at."
+  namespace           = "Carlos/Host"
+  metric_name         = "MemAvailablePercent"
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 15
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  ok_actions          = [aws_sns_topic.alerts[0].arn]
+  dimensions = {
+    InstanceId = aws_instance.host.id
+  }
+  tags = { Name = "${var.name}-memory-low" }
 }

@@ -123,6 +123,14 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		// cgroup manager degrades to nil and every exec-backed tenant goes
 		// blind on the Instances page.
 		"Delegate=cpu memory io pids",
+		// The outer wall (memory-pressure spec §2.2): the edge tree is
+		// where every exec-backed tenant lives, so this is the one place a
+		// runaway tenant meets a ceiling before the kernel starts thrashing.
+		// OOMPolicy=continue is the line that keeps one tenant's OOM kill
+		// from becoming a whole-edge restart (systemd's default is stop).
+		"MemoryHigh=70%",
+		"MemoryMax=80%",
+		"OOMPolicy=continue",
 	} {
 		if !strings.Contains(string(edge), want) {
 			t.Errorf("carlos-edge.service: missing %q", want)
