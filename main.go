@@ -57,6 +57,8 @@ func main() {
 		runRoutes(args)
 	case "domains":
 		runDomains(args)
+	case "features":
+		runFeatures(args)
 	case "ship":
 		runShip(args)
 	case "promote":
@@ -182,6 +184,8 @@ Your apps — ship and run software on a CARLOS deployment
                    channel, config environment, status
   domains         a customer's own hostname attached to an app's route:
                    attach | detach | list
+  features        an app's own feature flags, stored and served by the
+                   platform, never interpreted: set | list
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
   ledger          open ledgers: append | head | list | publish | blob | verify

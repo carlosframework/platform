@@ -1179,6 +1179,50 @@ func (s *apiSession) scheduleRun(ctx context.Context, a apiAcct, app, name strin
 	return res, nil
 }
 
+// apiFeaturesResult mirrors the console's features answer (apifeatures.go):
+// the app's map as the platform now serves it, who last changed it and
+// when, and — on a set — whether this call changed anything.
+type apiFeaturesResult struct {
+	Account  string            `json:"account"`
+	App      string            `json:"app"`
+	Features map[string]string `json:"features"`
+	SetBy    string            `json:"set_by"`
+	SetAt    string            `json:"set_at"`
+	Changed  bool              `json:"changed"`
+}
+
+func (s *apiSession) features(ctx context.Context, a apiAcct, app string) (apiFeaturesResult, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/features"))
+	return decodeFeatures(status, body, err)
+}
+
+func (s *apiSession) setFeatures(ctx context.Context, a apiAcct, app string, set map[string]string, unset []string) (apiFeaturesResult, error) {
+	in := struct {
+		Set   map[string]string `json:"set,omitempty"`
+		Unset []string          `json:"unset,omitempty"`
+	}{set, unset}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/features"), in)
+	return decodeFeatures(status, body, err)
+}
+
+func decodeFeatures(status int, body []byte, err error) (apiFeaturesResult, error) {
+	if err != nil {
+		return apiFeaturesResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiFeaturesResult{}, fmt.Errorf("%w — or this console predates `carlos features` "+
+				"(deploy a console built from current main)", apiErrorFromBody(status, body))
+		}
+		return apiFeaturesResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiFeaturesResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiFeaturesResult{}, fmt.Errorf("features: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // apiRetentionResult mirrors the console's retention answer: the policy as
 // recorded, plus the console's own count of currently-eligible versions —
 // computed console-side because this terminal has no bucket. Eligible is a

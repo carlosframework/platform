@@ -214,9 +214,18 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // its CARLOS_INSTANCE_TOKEN, which is the entire reason the door was added.
 // It discloses strictly less than the list door beside it — one hostname the
 // caller already owns — so it cannot need a role that list does not have.
+//
+// GET .../features is the third (#347), on the same footing: it did not
+// exist before service principals, and the instance role reaches it
+// DELIBERATELY because the app IS the consumer — its router reads its own
+// switches with its CARLOS_INSTANCE_TOKEN. The same map already rides on
+// the domains list answer that role has always reached, so this discloses
+// nothing the list does not. The WRITE beside it is admin-only, and
+// TestAPIFeaturesRoles pins that an instance credential never reaches it.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps": true,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}": true,
+	"GET /api/cli/apps/{account}/{app}/features":       true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec

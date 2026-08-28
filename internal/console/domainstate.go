@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -190,10 +191,20 @@ type deploymentCapability struct {
 	RecordTTL      int      `json:"record_ttl"`
 	// States is the vocabulary THIS deployment can return (see domainStates).
 	States []string `json:"states"`
+	// Features is the app's own switches (#347, apifeatures.go) — the one
+	// per-APP entry in an otherwise per-deployment block, placed here
+	// because this block is the fetch the app already makes. Three
+	// readings, deliberately distinct on the wire: {} is "none set", null
+	// is "the console could not read the record", and a missing key is an
+	// older console. FeaturesSetAt is when the map last changed, the
+	// checked_at-style freshness stamp an app's own poll ages against.
+	Features      map[string]string `json:"features"`
+	FeaturesSetAt string            `json:"features_set_at,omitempty"`
 }
 
-func (s *Server) domainCapability() deploymentCapability {
+func (s *Server) domainCapability(ctx context.Context, acct, app string) deploymentCapability {
 	t := s.dnsTargets()
+	features, setAt := s.appFeatures(ctx, acct, app)
 	return deploymentCapability{
 		ManagedDomains: true,
 		AppsDomain:     strings.TrimSpace(s.cfg.AppsDomain),
@@ -202,5 +213,7 @@ func (s *Server) domainCapability() deploymentCapability {
 		DelegationZone: s.delegationZone,
 		RecordTTL:      domainRecordTTL,
 		States:         domainStates,
+		Features:       features,
+		FeaturesSetAt:  setAt,
 	}
 }

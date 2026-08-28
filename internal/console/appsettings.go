@@ -34,6 +34,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -79,6 +80,13 @@ type SettingsView struct {
 	// deliver -> rotate shape, and the same error discipline as Store: nil
 	// on a read failure, a zero card when there is genuinely no record.
 	Mail *MailCard
+
+	// Features is the app's feature flags as the platform serves them
+	// (#347, apifeatures.go) — read-only here; the write is the audited,
+	// admin-gated CLI door. Same error discipline as Store: nil on a read
+	// failure (the page says nothing rather than "none set" about a record
+	// it could not parse), a zero card when there genuinely are none.
+	Features *FeaturesCard
 
 	// Domains is this page's OWN Domains & TLS rows (settingsDomains): a
 	// copy of AppView.Domains with a placeholder row appended for any of
@@ -247,6 +255,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
 	sv.Mail = s.mailCard(ctx, acct, p.AppName)
+	sv.Features = s.featuresCard(ctx, acct, p.AppName)
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -257,6 +266,38 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		}
 	}
 	return sv
+}
+
+// FeaturesCard is the Settings page's read of the app's feature flags.
+type FeaturesCard struct {
+	Flags []FeatureFlag // key-sorted
+	SetBy string
+	SetAt string // "" when no record
+}
+
+type FeatureFlag struct{ Key, Value string }
+
+// featuresCard folds the features record into its Settings card, storeCard's
+// discipline: nil on a read failure, a zero card when there is no record.
+func (s *Server) featuresCard(ctx context.Context, acct *Account, app string) *FeaturesCard {
+	rec, err := release.GetFeatures(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings features read %s/%s: %v", acct.Sqid, app, err)
+		return nil
+	}
+	card := &FeaturesCard{}
+	if rec == nil {
+		return card
+	}
+	for k, v := range rec.Features {
+		card.Flags = append(card.Flags, FeatureFlag{k, v})
+	}
+	sort.Slice(card.Flags, func(i, j int) bool { return card.Flags[i].Key < card.Flags[j].Key })
+	card.SetBy = rec.SetBy
+	if !rec.SetAt.IsZero() {
+		card.SetAt = rec.SetAt.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return card
 }
 
 // storeCard folds the store record into the Settings card. Best-effort like
