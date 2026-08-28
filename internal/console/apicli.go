@@ -357,14 +357,30 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name  string `json:"name"`
-		Place string `json:"place"`
+		Name         string `json:"name"`
+		Place        string `json:"place"`
+		ControlPlane bool   `json:"control_plane"`
+		BuildProbe   string `json:"build_probe"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
 	name := normalizeAppName(req.Name)
 	place := strings.TrimSpace(req.Place)
+	// Validated BEFORE claimApp, like place: a refused flag refuses the WHOLE
+	// create rather than leaving a claimed name with the wrong shape, and a
+	// shape the server is certain to refuse costs no claim attempt.
+	if req.ControlPlane && acct.Role != RoleOwner {
+		jsonError(w, http.StatusForbidden,
+			"only an owner can mark an app as the control plane")
+		return
+	}
+	probe := strings.TrimSpace(req.BuildProbe)
+	if probe != "" && !validBuildProbe(probe) {
+		jsonError(w, http.StatusBadRequest,
+			`build_probe must be an absolute URL path with no query, e.g. "/healthz"`)
+		return
+	}
 	if place != "" {
 		fleetName, validShape := registry.FleetPlacement(place)
 		if !validShape {
@@ -391,7 +407,12 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place)
+	// ownerClaim: a PERSON who owns this account may adopt objects already
+	// under its own prefix (#79). A service principal never may — it holds no
+	// account role, and handing a CI credential the power to adopt release
+	// history is exactly the widening svcrole exists to prevent.
+	ownerClaim := p.Kind == PrincipalUser && acct.Role == RoleOwner
+	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim)
 	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
@@ -408,16 +429,39 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
 	case claimOK:
 		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
-		// "placement" echoes what actually stuck (claimApp's second
-		// return) — NOT the request's own place value — so a caller (CLI's
-		// runAppsCreate, apps.go) can tell "placed" apart from "claim
-		// succeeded, placement silently didn't" (a swallowed store-write
-		// error) by comparing this field to what it asked for, rather than
-		// trusting a 200 to mean everything it asked for happened.
+		// Stamped in the SAME call that claims the name, after the claim has
+		// actually succeeded: claiming first and flagging second would leave
+		// a window in which the freshly-claimed row is an ordinary app any
+		// ops member — or a Publish service credential — could roll before
+		// the flag lands. Both setters are plain UPDATEs that no-op on a
+		// missing row (store.go), so they are safe here only because claimOK
+		// guarantees CreateAppIn just succeeded.
+		if req.ControlPlane {
+			if err := s.store.SetAppControlPlane(acct.ID, name, true); err != nil {
+				log.Printf("console: claim %s/%s: set control_plane: %v", acct.Sqid, name, err)
+			}
+		}
+		if probe != "" {
+			if err := s.store.SetAppBuildProbe(acct.ID, name, probe); err != nil {
+				log.Printf("console: claim %s/%s: set build_probe: %v", acct.Sqid, name, err)
+			}
+		}
+		// "placement", "control_plane" and "build_probe" all echo what
+		// actually stuck, NOT the request's own values — so a caller (CLI's
+		// runAppsCreate, apps.go) can tell "claimed and flagged" apart from
+		// "claimed, flag silently didn't" (a swallowed store-write error) by
+		// comparing these fields to what it asked for, rather than trusting
+		// a 200 to mean everything it asked for happened.
+		gotCP, gotProbe, err := s.store.AppFlags(acct.ID, name)
+		if err != nil {
+			log.Printf("console: claim %s/%s: read back flags: %v", acct.Sqid, name, err)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"account": acct.Sqid, "app": name,
-			"url":       s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
-			"placement": placed,
+			"url":           s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"placement":     placed,
+			"control_plane": gotCP,
+			"build_probe":   gotProbe,
 		})
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing
@@ -685,6 +729,13 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
 		return
 	}
+	// A person with ops membership may roll the control plane; a service
+	// credential may not. This is the flag's promote-side job — the whole of
+	// it. Gating a PERSON here would break `carlos deploy -app console`, the
+	// command this exists to make ordinary (controlplane.go).
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "promote it") {
+		return
+	}
 	// The channel's own gate, LAST — after auth, after the account/app 404,
 	// after the key check, and after every refusal that costs nothing to
 	// answer. Same load-bearing order handlePromote's comment explains: a
@@ -925,6 +976,30 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	// Rollback moves the same pointer promote moves, so it wears the same
+	// service refusal — a credential barred from promoting the control plane
+	// must not reach the identical effect through the other verb.
+	//
+	// It sits LATER in the handler than handleAPIPromote's does, and that
+	// asymmetry is deliberate rather than drift. Promote's runs as soon as
+	// the pipeline is in hand; this one runs after the pointer read and the
+	// empty-history 409 as well, because rollback has no request-supplied
+	// version — `target` only exists once the pointer has been read, and the
+	// rules switch below has to pin it.
+	//
+	// Safe, on three counts. Nothing above this line WRITES: GetPipeline and
+	// Channel are reads, so a refusal here still leaves the request with no
+	// effect, which is the only property the gate owes. Nothing above it
+	// leaks across a boundary either: the byte-identical membership 404 lives
+	// far above in apiAccountApp, so a non-member never reaches any of this.
+	// And the two facts the extra reads can disclose to a barred service —
+	// that the channel resolves, and that it has history — are ones the same
+	// credential can already read straight out of handleAPIChannels, which
+	// carries no control-plane refusal at all because listing pointers is not
+	// release authority.
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "roll it back") {
+		return
+	}
 	// The channel's declared rules, applied to the version this would land
 	// on. Read after the pointer because a proposal must PIN that version;
 	// nothing above it varies with what the pointer contains, so the
@@ -1057,6 +1132,10 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 //	                  probing this door teaches a stranger nothing.
 //	rate limit      — keyed on the ADDRESS, like handleAPIPromote: a write
 //	                  budget belongs to the person, not the terminal.
+//	control plane   — 403, outright. An app flagged as the control plane IS
+//	                  the platform; its release history is what the fleet is
+//	                  running. Clearing the flag is the separate, deliberate
+//	                  act that unlocks this door (controlplane.go).
 //	Releases nil    — 503. A console with no bucket cannot trash at all: the
 //	                  marker IS the trash state, and a row-only trash would
 //	                  un-hide itself at the next materialize pass (which
@@ -1086,6 +1165,12 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	// The control plane is not trashable at all (controlplane.go): after the
+	// byte-identical 404 above, so a stranger never learns the app exists,
+	// and before anything is written.
+	if s.refuseControlPlane(w, acct, app, "trashed") {
 		return
 	}
 	if s.cfg.Releases == nil {
@@ -1536,6 +1621,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ver := strings.TrimSpace(meta.Version)
+	// Whether THIS console chose the version, rather than the caller. It
+	// changes what a control-plane refusal can honestly advise below: a
+	// version minted here cannot possibly be the one stamped into a binary
+	// the operator built before the request.
+	minted := ver == ""
 	if ver == "" {
 		// Mint from the app's version target (release versioning spec): no
 		// target, no mint — and the refusal names the fix. This runs inside
@@ -1655,6 +1745,87 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The app's row is read ONCE for the rest of this handler: the
+	// control-plane verdict immediately below and the build-probe echo on
+	// both success paths are two columns of the same row, and a ship has no
+	// reason to ask twice.
+	//
+	// It sits deliberately BEFORE release.Ship, and it FAILS THE SHIP CLOSED:
+	// an unreadable row is answered 503 with nothing written.
+	//
+	// THIS SUPERSEDES AN EARLIER DESIGN, and the history holds both shapes,
+	// so which reasoning won is written here. The build-probe echo used to
+	// read this row for itself, AFTER release.Ship had stored the bytes, and
+	// the ruling there was that a failed read must not fail the ship —
+	// correct in that position, because the ship had already succeeded and
+	// refusing bought nothing. Reading once moves the read ahead of the
+	// write, and the premise goes with it: there is no stored release to be
+	// honest about.
+	//
+	// The two policies cannot be reconciled from ONE read, so one has to
+	// dominate, and it is the GUARD's. If the console cannot read this row it
+	// does not know whether this app is the control plane, and shipping
+	// anyway is exactly "a database blip is the way past the guard" — the
+	// failure every other reader of this flag holds closed (controlplane.go).
+	// The echo is a convenience; the guard is what stands between a
+	// wrong-architecture binary and every box that runs the console. A
+	// convenience does not get to set the failure policy of a guard.
+	//
+	// The exposure this buys is small: apiAccountApp has already read the
+	// same table (HasAppIn) before this line, and migrate() runs at Open(),
+	// so a row unreadable HERE but readable THERE is a column-level fault on
+	// a console that started successfully — reachable in a test by dropping
+	// one column, not by an ordinary outage.
+	//
+	// One asymmetry to know about, and accepted rather than overlooked: a
+	// MISSING row falls open where an UNREADABLE row fails closed. AppFlags
+	// maps sql.ErrNoRows to (false, "", nil) — "not the control plane, no
+	// probe", which is the right reading of an app that no longer exists —
+	// so an app purged between the gate and this line would ship unchecked.
+	// It is acceptable for the same reason that mapping exists: apiAccountApp
+	// has already answered its byte-identical 404 for an app that is gone, so
+	// reaching here with no row means losing a race with a purge of the very
+	// app being shipped to, and the release lands in a prefix nothing points
+	// at. Fixing it belongs in AppFlags with its own callers considered, not
+	// here.
+	cp, probe, err := s.store.AppFlags(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api ship %s/%s: read app flags: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusServiceUnavailable,
+			"could not check this app's control-plane status — nothing was shipped")
+		return
+	}
+	// Read the bytes that actually arrived, before a single one is written.
+	//
+	// The static exemption is an ASSUMPTION, stated here because it is the
+	// shape a bypass would take: both checks read an ELF (machine header,
+	// embedded build info) and a static release ships one gzipped tarball,
+	// which neither can parse — so `-kind static` skips them entirely. That
+	// is sound only while no control-plane app ships static. Nothing refuses
+	// one that does, deliberately: inventing constraints on what a
+	// control-plane app may BE is not this guard's business. But anyone
+	// making the console (or any control-plane app) a static release is
+	// removing these two checks by doing so, and should replace them rather
+	// than discover the gap later.
+	if cp && meta.Kind != "static" {
+		if err := checkControlPlaneArtifacts(files, ver); err != nil {
+			msg := err.Error()
+			// A MINTED version is a dead end for these checks, and the
+			// refusal has to say so or it sends the operator in a circle:
+			// the version was chosen here, after their binary was linked, so
+			// no stamp could have matched it — and rebuilding with the stamp
+			// the message names only loses to the NEXT mint. `carlos deploy`
+			// never lands here (it defaults -version to the git short head),
+			// but a flagged app with a version target shipped through
+			// `carlos ship` does.
+			if minted {
+				msg += " — and this version was minted at the door, so no build could have carried it: pass --version explicitly for a control-plane app"
+			}
+			jsonError(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+
 	m := release.Manifest{
 		Schema:       1,
 		App:          app,
@@ -1724,6 +1895,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// above, and echoing what is ON RECORD is the honest answer to "what
 		// did this version end up declaring".
 		addCapabilitiesEcho(body, existing.Capabilities)
+		addBuildProbe(body, probe)
 		writeJSON(w, http.StatusOK, body)
 		return
 	}
@@ -1755,7 +1927,38 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addCapabilitiesEcho(body, m.Capabilities)
+	addBuildProbe(body, probe)
 	writeJSON(w, http.StatusCreated, body)
+}
+
+// addBuildProbe adds the app's build-probe path to a ship response, so
+// `carlos deploy` learns it from the call it was already making. The probe is
+// what the deploy watch polls for a build the app's own PROCESS reports
+// instead of the edge's route-row header (deploy.go, watchTarget.Probe).
+//
+// It rides the ship response rather than a door of its own because deploy
+// always ships before it watches: the value arrives with no extra round trip,
+// and the ship response is already scoped to exactly the app whose probe this
+// is. The value comes from the app ROW (Store.AppFlags) — never from
+// provision.Record, whose handleAPIInstanceUpdate is a read-modify-write that
+// would silently drop a field it does not know: the probe is app-level, not
+// per-instance.
+//
+// It takes the probe rather than reading it because handleAPIShip already
+// read that row, for the control-plane check that must happen before any
+// bytes are written — so the read moved UP, ahead of release.Ship, and this
+// function is now only the echo. With the move, this function's original
+// "a failed read must not fail the ship" ruling is SUPERSEDED: the read now
+// fails the ship closed, because the guard sharing it cannot fall through.
+// The reasoning is recorded in full at the read site.
+//
+// Additive: a client that does not read the key is unaffected, and an app
+// with no probe carries no key at all, so every ship the fleet does today
+// answers byte for byte as before.
+func addBuildProbe(body map[string]any, probe string) {
+	if probe != "" {
+		body["build_probe"] = probe
+	}
 }
 
 // addCapabilitiesEcho adds the "capabilities" key to a ship response: the

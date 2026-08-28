@@ -1812,7 +1812,7 @@ func runShip(args []string) {
 				log.Fatal(err)
 			}
 		}
-		if err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false); err != nil {
+		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -1974,27 +1974,27 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // would otherwise print it twice. The "shipped"/"already shipped" line
 // below is never suppressed; it is the one true account of what ship did,
 // and deploy relies on that rather than printing its own.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool) error {
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool) (apiShipResult, error) {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
-			return errors.New("static ship takes exactly one site directory")
+			return apiShipResult{}, errors.New("static ship takes exactly one site directory")
 		}
 		data, err := edge.PackDir(fs.Arg(0))
 		if err != nil {
-			return err
+			return apiShipResult{}, err
 		}
 		tmp, err := os.CreateTemp("", "carlos-ship-*.tar.gz")
 		if err != nil {
-			return err
+			return apiShipResult{}, err
 		}
 		defer os.Remove(tmp.Name())
 		if _, err := tmp.Write(data); err != nil {
 			tmp.Close()
-			return err
+			return apiShipResult{}, err
 		}
 		if err := tmp.Close(); err != nil {
-			return err
+			return apiShipResult{}, err
 		}
 		files["site.tar.gz"] = tmp.Name()
 	} else if fs.NArg() == 1 {
@@ -2014,7 +2014,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if kind != "static" {
 		for name, path := range files {
 			if !shipTargetRe.MatchString(name) {
-				return fmt.Errorf("ship: invalid artifact name %q (from %s) — want a GOOS-GOARCH shape like linux-arm64 "+
+				return apiShipResult{}, fmt.Errorf("ship: invalid artifact name %q (from %s) — want a GOOS-GOARCH shape like linux-arm64 "+
 					"(pass --target to name a single file explicitly)", name, path)
 			}
 		}
@@ -2025,7 +2025,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	// the "using ..." line already printed.
 	for name, path := range files {
 		if _, err := os.Stat(path); err != nil {
-			return fmt.Errorf("ship: artifact %q: %w", name, err)
+			return apiShipResult{}, fmt.Errorf("ship: artifact %q: %w", name, err)
 		}
 	}
 
@@ -2034,7 +2034,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	}
 	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet)
 	if err != nil {
-		return err
+		return apiShipResult{}, err
 	}
 	// res.Version, never ver: when the caller passed no --version the CONSOLE
 	// minted one from the app's target, and the response is the only place
@@ -2045,7 +2045,11 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	} else {
 		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, res.Version)
 	}
-	return nil
+	// res carries more than the print above needs: BuildProbe is the app's
+	// build-report path, which `carlos deploy` turns into its watch's exit
+	// criterion. Returned rather than acted on here — ship itself has no
+	// watch.
+	return res, nil
 }
 
 // runPromote points a channel at a shipped version, with the ladder enforced:

@@ -3597,3 +3597,239 @@ func TestCanaryFastLoopPaysNoPipelineRead(t *testing.T) {
 		t.Fatalf("full pass read the pipeline %d times, want exactly 1 per (account, app)", s.n)
 	}
 }
+
+// ---- WithStartUnit: the rollback must not leave the service down ----
+
+// startUnitFixture is the shared setup of the WithStartUnit tests: one
+// plain instance route live on "old" (staged locally, symlink pointed), with
+// "new" promoted at the channel head; canary/* so no bake window applies.
+// The route carries no Unit column — this package never reads it (the
+// named-unit shape lives in internal/host's dispatch). What these tests
+// model is the CALLBACK CONTRACT: a restart that fails the way a named
+// unit's does (returns the error), and a start capability handed in through
+// WithStartUnit.
+func startUnitFixture(t *testing.T, host string) (context.Context, *registry.Registry, Store, ed25519.PublicKey, string) {
+	t.Helper()
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "console", "old", adoptPlatform, []byte("good build"))
+	shipRelease(t, s, "bab", "console", "new", adoptPlatform, []byte("bad build"))
+	if err := StageArtifact(opt, "bab", "old", "console", []byte("good build")); err != nil {
+		t.Fatal(err)
+	}
+	addRoute(t, reg, host, "console", "canary/x", false)
+	if err := PointLive(opt, host, "bab", "old", "console"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "console", "canary/x", "new"); err != nil {
+		t.Fatalf("Promote new: %v", err)
+	}
+	return ctx, reg, s, pub, opt
+}
+
+// TestFailedRestartLeavesTheUnitRUNNINGOnTheOldVersion.
+//
+// The rollback repointed the symlink and stopped there, which left the box
+// with a correct symlink and no process. Worse, try-restart is a NO-OP on a
+// unit that is not running — so the NEXT pass exited 0, stamped SetVersions,
+// and produced exactly the lying header the whole mechanism exists to
+// prevent, over a service that was not running at all.
+func TestFailedRestartLeavesTheUnitRUNNINGOnTheOldVersion(t *testing.T) {
+	host := "console.example.com"
+	ctx, reg, s, pub, opt := startUnitFixture(t, host)
+
+	var started []string
+	restart := func(string) error { return errors.New("Job for console.service failed") }
+	start := func(h string) error { started = append(started, h); return nil }
+
+	if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, host); v != "old" {
+		t.Fatalf("symlink = %q, want it rolled back to old", v)
+	}
+	if len(started) != 1 || started[0] != host {
+		t.Fatalf("started = %v, want the unit started once on the restored version — a rollback that leaves the service down is not a rollback", started)
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("SetVersions stamped the failed build")
+	}
+}
+
+// TestSecondPassOverAStillBrokenBuildDoesNotStamp: the second-order failure.
+// With the unit running again after pass 1, pass 2's try-restart is a real
+// restart that fails again — so it rolls back again and still does not stamp.
+func TestSecondPassOverAStillBrokenBuildDoesNotStamp(t *testing.T) {
+	host := "console.example.com"
+	ctx, reg, s, pub, opt := startUnitFixture(t, host)
+
+	// The fake is STATEFUL, and the state is the whole defect narrative: a
+	// failed restart leaves the unit DOWN, and try-restart on a not-running
+	// unit is an exit-0 NO-OP. With the fix reverted (no start on rollback)
+	// pass 1 leaves running=false, pass 2's restart returns nil, and
+	// SetVersions stamps "new" — this test's assertion fires. An
+	// unconditionally-erroring fake could not fail on that revert.
+	running := true
+	restart := func(string) error {
+		if !running {
+			return nil // try-restart is a no-op on a stopped unit
+		}
+		running = false // the failed restart left it down
+		return errors.New("still broken")
+	}
+	start := func(string) error { running = true; return nil }
+	for i := 0; i < 2; i++ {
+		if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+			t.Fatalf("pass %d: %v", i, err)
+		}
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("the second pass stamped a build that has never run")
+	}
+	if v, _ := LiveVersion(opt, host); v != "old" {
+		t.Fatalf("symlink after two passes = %q, want old", v)
+	}
+}
+
+// TestStartFailureStaysPoisonedAndSaysSo: when the start ALSO fails the
+// refusal stands exactly as before — poisoned, unstamped, rolled back — and
+// the failure is printed, because at that point the box is genuinely broken
+// and an operator reading only "rolled the symlink back" would take a host
+// that is serving nothing for a recovered one.
+func TestStartFailureStaysPoisonedAndSaysSo(t *testing.T) {
+	host := "console.example.com"
+	ctx, reg, s, pub, opt := startUnitFixture(t, host)
+
+	restart := func(string) error { return errors.New("Job for console.service failed") }
+	start := func(string) error { return errors.New("Job for console.service failed again") }
+
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+			t.Fatalf("Pass: %v", err)
+		}
+	})
+
+	if v, _ := LiveVersion(opt, host); v != "old" {
+		t.Fatalf("symlink = %q, want old", v)
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("a build whose restart AND start both failed was stamped")
+	}
+	if !strings.Contains(out.String(), "could not start it") {
+		t.Fatalf("printed %q, want the failed start reported", out.String())
+	}
+}
+
+// TestSuccessfulRestartNeverConsultsStart: the start capability belongs to
+// the ROLLBACK path alone. A restart that succeeds — the every-deploy case —
+// must not touch it, or every ordinary adoption would grow a systemctl start.
+func TestSuccessfulRestartNeverConsultsStart(t *testing.T) {
+	host := "console.example.com"
+	ctx, reg, s, pub, opt := startUnitFixture(t, host)
+
+	restart := func(string) error { return nil }
+	start := func(h string) error {
+		t.Fatalf("start consulted for %q after a SUCCESSFUL restart", h)
+		return nil
+	}
+	if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, host); v != "new" {
+		t.Fatalf("live = %q, want new", v)
+	}
+}
+
+// TestFailedRollbackStartsNothing: the start is gated on the rollback
+// having HAPPENED, not on a previous version existing. "Link present,
+// staged version gone" is a documented real state (materialize.go — an
+// operator's /opt cleanup, a partially restored volume): PointLive refuses
+// to repoint at a version directory that is not there, the symlink still
+// names the refused build, and a start would launch exactly that build.
+// The refusal is also no longer silent — the pass says the rollback failed.
+func TestFailedRollbackStartsNothing(t *testing.T) {
+	host := "console.example.com"
+	ctx, reg, s, pub, opt := startUnitFixture(t, host)
+
+	// The operator's cleanup: old's staged directory is gone, so the
+	// rollback's PointLive will refuse. The live symlink still dangles at
+	// old, which is how adoptHost sees cur = "old" and attempts the update.
+	if err := os.RemoveAll(filepath.Dir(VersionPath(opt, "bab", "old", "console"))); err != nil {
+		t.Fatal(err)
+	}
+
+	restart := func(string) error { return errors.New("Job for console.service failed") }
+	start := func(h string) error {
+		t.Fatalf("start consulted for %q after a rollback that DID NOT HAPPEN — the symlink still names the refused build", h)
+		return nil
+	}
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+			t.Fatalf("Pass: %v", err)
+		}
+	})
+	if !strings.Contains(out.String(), "could not roll the symlink back") {
+		t.Fatalf("printed %q, want the failed rollback reported instead of swallowed", out.String())
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("a build whose restart failed was stamped")
+	}
+}
+
+// TestFirstAdoptionRestartFailureStartsNothing: with no previous version
+// (cur == "") the symlink could not be rolled back — it still names the
+// version whose restart just failed — so there is no RESTORED version to
+// start. Starting there would run the exact build the failure refused.
+func TestFirstAdoptionRestartFailureStartsNothing(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "console.example.com"
+
+	shipRelease(t, s, "bab", "console", "new", adoptPlatform, []byte("bad build"))
+	addRoute(t, reg, host, "console", "canary/x", false)
+	if err := Promote(ctx, s, priv, "bab", "console", "canary/x", "new"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	restart := func(string) error { return errors.New("Job for console.service failed") }
+	start := func(h string) error {
+		t.Fatalf("start consulted for %q on a first adoption — nothing was rolled back, so there is nothing restored to start", h)
+		return nil
+	}
+	if err := Pass(ctx, reg, s, pub, opt, restart, WithStartUnit(start)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Version == "new" {
+		t.Fatal("a build whose restart failed was stamped")
+	}
+}

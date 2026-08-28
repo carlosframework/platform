@@ -367,6 +367,14 @@ type apiPromoteResult struct {
 type apiShipResult struct {
 	NoOp    bool
 	Version string
+	// BuildProbe is the app's build-report path, echoed by the ship door
+	// (handleAPIShip) and empty for an app that declares none — including
+	// against any console built before the field existed, where the key is
+	// simply absent and the deploy watch keeps reading the edge's header.
+	// `carlos deploy` learns it here rather than through a door of its own:
+	// it always ships before it watches, so the value arrives with no extra
+	// round trip on a response already scoped to this one app.
+	BuildProbe string
 }
 
 // apiAcct is one resolved --account/--account-id pair, API-mode: the segment
@@ -903,12 +911,17 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 // echoes the field at all leaves this at the same "" zero value
 // encoding/json gives an explicit empty string, which is exactly what makes
 // it usable as the one signal runAppsCreate needs — see
-// placementMismatchErr, apps.go).
+// placementMismatchErr, apps.go). ControlPlane and BuildProbe are the same
+// kind of echo for the two claim-time flags (Task 3): what the console
+// actually stamped on the row, read back after the write, not merely what
+// the request asked for.
 type apiCreateAppResult struct {
-	Account   string `json:"account"`
-	App       string `json:"app"`
-	URL       string `json:"url"`
-	Placement string `json:"placement"`
+	Account      string `json:"account"`
+	App          string `json:"app"`
+	URL          string `json:"url"`
+	Placement    string `json:"placement"`
+	ControlPlane bool   `json:"control_plane"`
+	BuildProbe   string `json:"build_probe"`
 }
 
 // createApp claims one app name through the console — the API door onto the
@@ -923,11 +936,28 @@ type apiCreateAppResult struct {
 // server-side, plus fleet ownership) before the app is created, so an
 // invalid or foreign place refuses the whole create rather than silently
 // creating an unplaced app.
-func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string) (apiCreateAppResult, error) {
+//
+// controlPlane and buildProbe are the claim-time flags Task 3 adds
+// (-control-plane, -build-probe): carried in the SAME request that claims
+// the name, so no SECOND round trip is needed to flag the row. That is not
+// the same as atomicity — server-side (handleAPICreateApp,
+// internal/console/apicli.go) it is still two writes inside one handler,
+// the claim then the stamps, and that handler's own comment is the honest
+// account of the window that leaves. The client's job is only to make sure
+// the flags travel with the claim rather than after it.
+//
+// controlPlane costs an owner-only 403
+// (server-side; there is no client-side role check possible here) and
+// buildProbe is grammar-checked client-side before this is ever called
+// (validBuildProbe, apps.go), same "a shape the server is certain to
+// refuse should cost nothing" principle as place.
+func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe string) (apiCreateAppResult, error) {
 	in := struct {
-		Name  string `json:"name"`
-		Place string `json:"place,omitempty"`
-	}{app, place}
+		Name         string `json:"name"`
+		Place        string `json:"place,omitempty"`
+		ControlPlane bool   `json:"control_plane,omitempty"`
+		BuildProbe   string `json:"build_probe,omitempty"`
+	}{app, place, controlPlane, buildProbe}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err
@@ -2676,12 +2706,13 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 		// call sent: a minted ship (empty version in) has no other way to
 		// learn what the console actually shipped it as.
 		var out struct {
-			Version string `json:"version"`
+			Version    string `json:"version"`
+			BuildProbe string `json:"build_probe"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil {
 			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
 		}
-		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version}, nil
+		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version, BuildProbe: out.BuildProbe}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}

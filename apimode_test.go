@@ -1618,7 +1618,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true); err != nil {
+	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1665,7 +1665,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true); err == nil {
+	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1731,7 +1731,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true); err != nil {
+	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1773,7 +1773,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true)
+	_, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1808,7 +1808,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true)
+	_, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}
@@ -3032,7 +3032,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul", "")
+	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul", "", false, "")
 	if err != nil {
 		t.Fatalf("createApp: %v", err)
 	}
@@ -3043,7 +3043,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul", ""); err != nil {
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul", "", false, ""); err != nil {
 		t.Fatalf("createApp exact: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -3051,13 +3051,13 @@ func TestAPISessionCreateApp(t *testing.T) {
 	}
 
 	status = http.StatusConflict
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul", ""); err == nil ||
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul", "", false, ""); err == nil ||
 		err.Error() != "that name is taken" {
 		t.Fatalf("409 err = %v, want the server's sentence", err)
 	}
 
 	status = http.StatusNotFound
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul", ""); err == nil ||
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul", "", false, ""); err == nil ||
 		!strings.Contains(err.Error(), "check --account,") {
 		t.Fatalf("404 err = %v, want create's account-only wording", err)
 	}
@@ -3090,14 +3090,14 @@ func TestAPISessionCreateAppSendsPlace(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "titogo", "fleet/pi"); err != nil {
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "titogo", "fleet/pi", false, ""); err != nil {
 		t.Fatalf("createApp with place: %v", err)
 	}
 	if gotPlace != "fleet/pi" {
 		t.Fatalf("wire place = %q, want fleet/pi", gotPlace)
 	}
 
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "unplaced", ""); err != nil {
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "unplaced", "", false, ""); err != nil {
 		t.Fatalf("createApp with no place: %v", err)
 	}
 	if sawPlaceKey && gotPlace != "" {
