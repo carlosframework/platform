@@ -2028,3 +2028,110 @@ func TestAPIInstanceCreateStaticAtOwnApex(t *testing.T) {
 		t.Fatalf("stored record = %+v, want no upstream and no unit", stored)
 	}
 }
+
+// TestAPIInstanceListServedBy (issue #337): each instance carries where it
+// is OBSERVED to be served — every box whose control/edges/<box>.json names
+// the host, with that box's AWS region — as an additive `served_by` list on
+// both the list and the get. The record's own `region` (the REQUESTED
+// placement code) is untouched. A host no edges file names carries no key
+// at all; a garbage or unversioned object under the prefix is skipped, never
+// fatal; an everywhere-class host named by two boxes lists both, box-sorted.
+func TestAPIInstanceListServedBy(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-served")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io", "gamma.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	type served struct {
+		Box    string `json:"box"`
+		Region string `json:"region"`
+	}
+	type row struct {
+		Host     string          `json:"host"`
+		Region   string          `json:"region"`
+		ServedBy json.RawMessage `json:"served_by"`
+	}
+	decodeList := func(out string) map[string]row {
+		var list struct {
+			Instances []row `json:"instances"`
+		}
+		if err := json.Unmarshal([]byte(out), &list); err != nil {
+			t.Fatalf("list body %s: %v", out, err)
+		}
+		got := map[string]row{}
+		for _, r := range list.Instances {
+			got[r.Host] = r
+		}
+		return got
+	}
+
+	// No edges file at all: the list serves, no record carries the key.
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list with no edges files = %d %s, want 200", code, out)
+	}
+	for h, r := range decodeList(out) {
+		if r.ServedBy != nil {
+			t.Errorf("%s served_by = %s before any edges file, want the key absent", h, r.ServedBy)
+		}
+	}
+
+	put := func(key, body string) {
+		t.Helper()
+		if _, err := fx.rel.Put(context.Background(), key, []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("control/edges/zed-box.json", `{"v":1,"box":"zed-box","eip":"1.2.3.4","region":"eu-west-2","generation":"g","hosts":{"acme.go.tito.io":{"role":"home"}}}`)
+	put("control/edges/annie.json", `{"v":1,"box":"annie","eip":"5.6.7.8","region":"eu-west-1","generation":"g","hosts":{"acme.go.tito.io":{"role":"home"},"gamma.go.tito.io":{"role":"home"}}}`)
+	put("control/edges/broken.json", `{not json`)
+	put("control/edges/old.json", `{"box":"old","hosts":{"beta.go.tito.io":{"role":"home"}}}`)
+	put("control/edges/nested/x.json", `{"v":1,"box":"nested","hosts":{"beta.go.tito.io":{"role":"home"}}}`)
+
+	code, _, out = rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list with seeded edges files = %d %s, want 200", code, out)
+	}
+	got := decodeList(out)
+	want := map[string][]served{
+		"acme.go.tito.io":  {{"annie", "eu-west-1"}, {"zed-box", "eu-west-2"}},
+		"gamma.go.tito.io": {{"annie", "eu-west-1"}},
+	}
+	for h, w := range want {
+		var s []served
+		if err := json.Unmarshal(got[h].ServedBy, &s); err != nil {
+			t.Fatalf("%s served_by %s: %v", h, got[h].ServedBy, err)
+		}
+		if fmt.Sprint(s) != fmt.Sprint(w) {
+			t.Errorf("%s served_by = %v, want %v", h, s, w)
+		}
+		if got[h].Region != "ie" {
+			t.Errorf("%s region = %q, want the requested placement code ie untouched", h, got[h].Region)
+		}
+	}
+	if got["beta.go.tito.io"].ServedBy != nil {
+		t.Errorf("beta served_by = %s, want absent — only an unversioned and a mis-keyed file name it", got["beta.go.tito.io"].ServedBy)
+	}
+
+	// The single-record get carries the same join.
+	code, _, out = rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, "")
+	if code != http.StatusOK {
+		t.Fatalf("get = %d %s", code, out)
+	}
+	var one row
+	if err := json.Unmarshal([]byte(out), &one); err != nil {
+		t.Fatalf("get body %s: %v", out, err)
+	}
+	var s []served
+	if err := json.Unmarshal(one.ServedBy, &s); err != nil || fmt.Sprint(s) != fmt.Sprint(want["acme.go.tito.io"]) {
+		t.Errorf("get served_by = %s (%v), want %v", one.ServedBy, err, want["acme.go.tito.io"])
+	}
+	code, _, out = rawReq(t, http.MethodGet, u+"/beta.go.tito.io", token, "")
+	if code != http.StatusOK || strings.Contains(out, "served_by") {
+		t.Errorf("get beta = %d %s, want 200 with no served_by key", code, out)
+	}
+}
