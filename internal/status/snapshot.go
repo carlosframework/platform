@@ -39,12 +39,16 @@ import (
 // Probes carries everything CollectBox may not read from the registry —
 // each nil means "unknown", and unknown publishes as null, never a guess.
 type Probes struct {
-	MachineID string                  // hashed into the label; never serialized
-	Region    string                  // operator-set, coarse; "" omits the field
-	MemFrac   *float64                // 0..1 memory utilization
-	DiskFrac  *float64                // 0..1 proximity to the disk floor
-	Listening func(sock string) *bool // kernel socket table read; nil fn = unknown
-	LagSecs   *int64                  // seconds since litestream last progressed
+	MachineID string // hashed into the label; never serialized
+	// InstanceID is the cloud machine this box runs on (status.InstanceID),
+	// or "" for hardware no cloud owns. It is the console architecture
+	// page's join key — see BoxMetrics.InstanceID.
+	InstanceID string
+	Region     string                  // operator-set, coarse; "" omits the field
+	MemFrac    *float64                // 0..1 memory utilization
+	DiskFrac   *float64                // 0..1 proximity to the disk floor
+	Listening  func(sock string) *bool // kernel socket table read; nil fn = unknown
+	LagSecs    *int64                  // seconds since litestream last progressed
 	// AdoptRunning is whether release adoption is actually armed on this box
 	// — the carlos-adopt.timer being ACTIVE, not merely enabled. nil is
 	// "never asked / couldn't tell", and like every other nil here it must
@@ -152,7 +156,24 @@ type BoxMetrics struct {
 	Load1         *float64 `json:"load1,omitempty"`
 	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
 	Release       string   `json:"release,omitempty"` // running binary's version.Build
-	Tunnel        string   `json:"tunnel,omitempty"`  // ""|"connected"|"reconnecting"
+	// InstanceID is the cloud machine this box IS — read from the instance
+	// metadata service by the box itself (status.InstanceID). "" means no
+	// cloud machine owns it: a Pi, a laptop, someone else's hardware.
+	//
+	// It lives here, in the private per-box block, for the reason every
+	// hostname-bearing field here does: status/boxes/<label>.json is
+	// bucket-private and BuildFleet never copies Metrics into the public
+	// feed, so an instance id cannot reach fleet.json.
+	//
+	// The console's architecture page joins boxes to machines on this and
+	// nothing else matters as much: the first version matched an instance's
+	// Name tag against the box label, and on the flagship those namespaces
+	// are disjoint (carlos-flagship-ie versus annie-welding), so the join
+	// found nothing at all and every box read as bring-your-own. A box
+	// asking the metadata service which machine it is cannot drift from a
+	// naming convention, because it is not using one.
+	InstanceID string `json:"instance_id,omitempty"`
+	Tunnel     string `json:"tunnel,omitempty"` // ""|"connected"|"reconnecting"
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -520,11 +541,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// alias) has nothing to say, not something empty to say.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
+		p.InstanceID != "" ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel,
+			InstanceID:    p.InstanceID,
 			RouteVersions: routeVersions,
 			Aliases:       aliasReadings,
 			// Carried through as the prober handed it over: proberSet.State

@@ -472,3 +472,24 @@ func TestParseARN(t *testing.T) {
 		}
 	}
 }
+
+// Route53 returns record and zone names octal-escaped, so the wildcard every
+// CARLOS deployment leans on arrives as `\052.woodstar.app`. It reached the
+// console's architecture page in that form and was read there by a person
+// before anyone noticed — decode it at the boundary that produces it.
+func TestDNSNamesAreUnescapedAtTheBoundary(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{`\052.woodstar.app`, "*.woodstar.app"},
+		{"plain.example.com", "plain.example.com"},
+		{`a\055b.example.com`, "a-b.example.com"},
+		// Not printable ASCII: left exactly as the API sent it, because a
+		// half-decoded name is worse than an escaped one.
+		{`\200.example.com`, `\200.example.com`},
+		// A trailing partial escape must not run off the end.
+		{`weird\05`, `weird\05`},
+	} {
+		if got := unescapeDNSName(c.in); got != c.want {
+			t.Errorf("unescapeDNSName(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
