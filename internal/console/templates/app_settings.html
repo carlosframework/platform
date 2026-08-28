@@ -163,6 +163,27 @@ credentials — an operator of this deployment has to tear it down.</p>
 and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
+{{if .Settings}}{{with .Settings.Features}}
+<h2>Feature flags</h2>
+{{if .Flags}}
+<div class="tablewrap">
+<table>
+  <tr><th>Key</th><th>Value</th></tr>
+  {{range .Flags}}<tr><td><code>{{.Key}}</code></td><td><code>{{.Value}}</code></td></tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Last changed {{.SetAt}}{{if .SetBy}} by {{.SetBy}}{{end}}. The platform
+stores and serves these; what each one means is this app's own business. It
+reads them off the deployment block its instance token fetches, so a change
+lands on its next poll — no restart.</p>
+{{else}}
+<p class="small">No feature flags set.</p>
+{{end}}
+<p class="small">Set or clear one with
+<code>carlos features set --app {{$.Detail.App}} key=value</code>
+(<code>key=</code> clears); every change is audited under Activity.</p>
+{{end}}{{end}}
 {{if .Settings}}{{with .Settings.Mail}}
 <h2>Email</h2>
 {{if or .Declared .Granted .Provisioned .Standalone}}

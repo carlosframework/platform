@@ -722,7 +722,7 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		// The self-describing block (#299 §2c). An app reads managed_domains
 		// to know the platform owns verification and certificates here, and
 		// stops implementing them itself.
-		"deployment": s.domainCapability(),
+		"deployment": s.domainCapability(ctx, acct.Sqid, app),
 	})
 }
 
@@ -820,7 +820,7 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain":     s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now), s.dnsTargets(), now, c.Wildcard && s.delegationZone != ""),
-		"deployment": s.domainCapability(),
+		"deployment": s.domainCapability(ctx, acct.Sqid, app),
 	})
 }
 

@@ -610,6 +610,16 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainGet)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
+	// App feature flags (apifeatures.go, #347). The read carries Instance
+	// because the app IS the consumer — its router reads its own switches
+	// with the CARLOS_INSTANCE_TOKEN, the same credential and the same
+	// answer (the domains deployment block) it already uses. The write is
+	// Admin only: these are production switches, and the register is
+	// `pipeline` PUT's and `apps place`'s, not promote's. An app's own
+	// credential must never reach the write — a switch an app could flip
+	// on itself is a root env flag by another name.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/features", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIFeaturesGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/features", svcrole.Allow(svcrole.Admin), s.handleAPIFeaturesSet)
 	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
 	// through the same gate as ship/promote, so deploy access no longer
 	// means bucket credentials (issue #43). Secrets arrive already sealed;
