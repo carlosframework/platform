@@ -496,6 +496,24 @@ It refuses to run as root, and refuses on a box: box binaries are rolled by
 the platform, and a self-updating box would fight that machinery. `-y` skips
 the confirmation, though it still wants a terminal.
 
+### carlos skills
+
+The platform publishes its agent skills at
+`/.well-known/agent-skills/index.json`, per the [Agent Skills Discovery
+draft](https://github.com/cloudflare/agent-skills-discovery-rfc). `carlos
+skills` lists what is published; `carlos skills <name>` fetches one, checks
+its sha256 digest against what the index claims, and prints the SKILL.md to
+stdout — a mismatch means corruption or tampering, and the command refuses
+to print it.
+
+```sh
+carlos skills
+carlos skills getting-started > SKILL.md
+```
+
+`-index <url>` points it at another deployment's index, for a self-hosted
+site or a test.
+
 ## Your deployment
 
 The verbs for the person who owns the boxes. Some of these run against a

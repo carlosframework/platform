@@ -83,6 +83,8 @@ func main() {
 		runChannels(args)
 	case "pipeline":
 		runPipeline(args)
+	case "skills":
+		runSkills(args)
 	case "releases":
 		// One sub-verb, `retention` — the `carlos version target` judgment
 		// call: flags-only verbs stay flat until a word genuinely names a
@@ -193,6 +195,8 @@ Your apps — ship and run software on a CARLOS deployment
   update          update this carlos binary to the latest release (or name
                    the brew/apt command when a package manager owns it);
                    -y skips the prompt, terminal still required
+  skills          the platform's published agent skills: list them, or print one —
+                   "carlos skills getting-started" pipes the recipe to an agent
 
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
