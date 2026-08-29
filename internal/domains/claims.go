@@ -179,23 +179,44 @@ func ListClaims(ctx context.Context, s release.Store) ([]Claim, error) {
 	}
 	var claims []Claim
 	for _, key := range keys {
-		raw, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("domains: claim %s: %v", key, err)
-			continue
+		if c, ok, _ := readClaim(ctx, s, key); ok {
+			claims = append(claims, c)
 		}
-		var c Claim
-		if err := json.Unmarshal(raw, &c); err != nil {
-			log.Printf("domains: claim %s: unparseable: %v", key, err)
-			continue
-		}
-		if c.Schema > 1 {
-			log.Printf("domains: claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
-			continue
-		}
-		claims = append(claims, c)
 	}
 	return claims, nil
+}
+
+// readClaim reads and decodes one claim object. Every refusal is a skip and
+// never an error to the caller: one unparseable or too-new object under the
+// prefix must not take down the whole fold.
+//
+// The two failure kinds are told apart, and the distinction is load-bearing
+// for ClaimCache. A DECODE refusal (unparseable, or a schema this binary
+// does not understand) is deterministic — the same bytes will refuse the
+// same way next pass — so it is safe to remember. A READ failure is a
+// network blip and is not: remembering it would hide a perfectly good claim
+// until something unrelated moved its bucket stamp, which for a claim that
+// nobody edits is indistinguishable from forever. So a read failure reports
+// firm=false and the cache declines to keep it.
+//
+// Shared with ClaimCache so the two folds cannot drift into different ideas
+// of what counts as a claim — which would show up as a hostname that appears
+// on a cached read and vanishes on an uncached one.
+func readClaim(ctx context.Context, s release.Store, key string) (c Claim, ok, firm bool) {
+	raw, _, err := s.Get(ctx, key)
+	if err != nil {
+		log.Printf("domains: claim %s: %v", key, err)
+		return Claim{}, false, false
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		log.Printf("domains: claim %s: unparseable: %v", key, err)
+		return Claim{}, false, true
+	}
+	if c.Schema > 1 {
+		log.Printf("domains: claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
+		return Claim{}, false, true
+	}
+	return c, true, true
 }
 
 // hostLabelRe mirrors provision.labelRe (which itself mirrors

@@ -14,6 +14,8 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+
+	"github.com/carlosframework/platform/internal/domains"
 )
 
 // The multi-region ingress spec (2026-08-20, Part 3, closes the design half
@@ -404,3 +406,17 @@ func edgesFileLoop(reg *registry.Registry) {
 		}
 	}
 }
+
+// aliasClaimCache is the claim fold both alias legs share (the fast-converge
+// leg in fullPass and the five-minute instances pass). Process-lifetime and
+// package-level for the same reason withheldAliasSaid above is: there is one
+// agent per process, and both legs are asking about the same deployment's
+// claims, so two caches would double the cold reads and halve the hit rate
+// for nothing.
+//
+// The fast leg is why this exists at all. It runs on every serial bump — a
+// seconds cadence — and ListClaims is one List plus a GET per claim in the
+// WHOLE deployment. At the hundreds of custom domains titogo is heading for,
+// that is a steady drip of bucket reads on every box, sitting ahead of the
+// adopt leg inside a two-second convergence promise. See domains.ClaimCache.
+var aliasClaimCache domains.ClaimCache

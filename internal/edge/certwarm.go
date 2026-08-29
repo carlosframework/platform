@@ -115,6 +115,13 @@ type certWarm struct {
 	warmed map[string]bool
 
 	lastStandDownLog time.Time
+	// lastSweep and lastExpirySweep pace the cert sweep (certsweep.go).
+	// Deliberately NOT guarded by mu, unlike everything else on this struct:
+	// they are touched only from sweep(), which is only ever reached from
+	// pass(), which only ever runs on run()'s single goroutine. A mutex here
+	// would suggest a concurrency that does not exist.
+	lastSweep       time.Time
+	lastExpirySweep time.Time
 }
 
 func newCertWarm(hosts func() []string, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), pointsHere func(string) bool, issuer IssuerGate, store release.Store) *certWarm {
@@ -147,14 +154,19 @@ func (c *certWarm) run() {
 // pass warms every host in the set once and returns how long to wait.
 func (c *certWarm) pass() time.Duration {
 	hosts := c.hosts()
-	if len(hosts) == 0 {
-		return warmInterval
-	}
 	// Stand down before ANY work: unlike the wildcard manager there is no
 	// cache to load first, so a non-issuer has nothing useful to do here.
+	// The gate comes BEFORE the empty-set check, not after, because the
+	// sweep at the bottom of this pass has work to do in a deployment with
+	// no custom domains at all — spent challenge tokens and long-expired
+	// certs are not the warm set's business.
 	ctx, ok := c.issuerGate()
 	if !ok {
 		c.logStandDown(len(hosts))
+		return warmInterval
+	}
+	if len(hosts) == 0 {
+		c.sweep(ctx, time.Now())
 		return warmInterval
 	}
 	// The durable outcome records (#299 §3e), read ONCE per pass. Two things
@@ -223,6 +235,10 @@ func (c *certWarm) pass() time.Duration {
 		}
 	}
 	c.prune(ctx, records, inSet)
+	// Housekeeping last: it is the least urgent thing this pass does, and
+	// running it after the orders means a slow bucket delays litter removal
+	// rather than certificate issuance (certsweep.go).
+	c.sweep(ctx, time.Now())
 	if capped {
 		return warmCappedDelay
 	}

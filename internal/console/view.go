@@ -128,12 +128,58 @@ func (v AppView) AccountMismatch() bool { return len(v.Mismatched) > 0 }
 type DomainView struct {
 	Domain, Type, DNS, TLS string
 	Guidance               string
+	// State, Reason and Detail are the derived lifecycle words (#299 §2a) —
+	// the SAME three domainState() gives `carlos domains list` and the API
+	// doors, from the same fleet-wide readings, so the console page and the
+	// CLI can never tell a member two stories about one hostname. That was
+	// the whole complaint #299 opened with.
+	//
+	// Empty on a row that has not been through settingsDomains: the shared
+	// view builder (domainView, below) folds one box's own registry copy and
+	// has no fleet fold to derive a state from. Readers must treat "" as
+	// "this build did not derive one here", never as a verdict.
+	State, Reason, Detail string
 	// Claimed is Settings-only (settingsDomains, appsettings.go): true when
 	// this row corresponds to a domain claim this app holds — routed or not
 	// — which is what the Settings page uses to decide whether a detach
 	// form belongs beside the row. A plain domainView row (no claim looked
 	// up) always carries the zero value.
 	Claimed bool
+}
+
+// Status is the one word the Domains table shows: the derived lifecycle
+// state where there is one, and otherwise the raw DNS word this box
+// stamped. Never both — a Status column and a DNS column side by side would
+// be two answers to one question, which is what #299 was opened about.
+func (d DomainView) Status() string {
+	if d.State != "" {
+		return d.State
+	}
+	return d.DNS
+}
+
+// Explain is the sentence under a Domains row, or "" for no sentence.
+//
+// A healthy row gets none: "live" beside a current renewal date says
+// everything, and a paragraph repeating it under every working domain is
+// noise that trains people to skip the paragraph under the broken one.
+// Everything else gets the state's own detail — the same sentence the CLI
+// prints, verbatim — followed by the DNS instructions when there are any.
+//
+// A row with no state at all keeps exactly today's behaviour: guidance
+// alone. That is the platform-domain rows and anything the shared view
+// builder produced without a fleet fold.
+func (d DomainView) Explain() string {
+	if d.State == "" {
+		return d.Guidance
+	}
+	if d.State == StateLive || d.Detail == "" {
+		return ""
+	}
+	if d.Guidance == "" {
+		return d.Detail
+	}
+	return d.Detail + " " + d.Guidance
 }
 
 // DNSTargets is where this deployment tells a member to point a custom

@@ -695,11 +695,38 @@ alternative to `issuing-cert`. The vocabulary honesty test now produces it
 from an input the platform can actually produce, which is the same bar every
 other state clears.
 
-§3f remains open. Consequence stated plainly: `control/certs/` entries for
-detached hosts linger until something else removes them. That is not a
-correctness or safety problem — §3f's whole ruling was that the sweep must
-key on EXPIRY rather than detachment, so nothing is being deleted wrongly by
-not running it.
+**§3f is built (2026-08-29)**, in `internal/edge/certsweep.go`, and it took
+#243's spent-token litter with it — one issuer-side pass over
+`control/certs/`, two predicates, because the two kinds of litter are not the
+same kind of thing:
+
+- **Spent challenge tokens** (#243) go on AGE alone. A validation's whole
+  life is seconds and autocert's order context is five minutes, so the
+  one-hour TTL is generous by two orders of magnitude — deliberately, since
+  deleting a token out from under a live validation burns the order.
+- **Certificates** go only on their own leaf's expiry, plus a month. §3f's
+  ruling is unchanged and is the reason the file opens with it: a sweep keyed
+  "no claim exists for this host" would delete every platform host's cert,
+  every wildcard PEM and the account keys, and a registry lag could take a
+  live host down fleet-wide through the mirror.
+
+Three bounds the spec did not name:
+
+- **A parse floor.** Nothing younger than sixty days is read at all. autocert
+  renews at ~30 days remaining on a 90-day certificate, so a healthy entry's
+  object stamp never gets that old — which makes the steady-state cost one
+  listing and zero reads, instead of the per-object N+1 this would otherwise
+  be. An entry that IS that old is one nothing is renewing, which is exactly
+  the population worth reading.
+- **Anything unreadable is left alone.** A sweep that deletes what it cannot
+  parse is a sweep that deletes tomorrow's format.
+- **Fifty deletions per pass.** A bug in the predicate removes at most fifty
+  objects before somebody reads the log.
+
+The gate check moved above the empty-warm-set return in `pass()`: token
+litter and dead certs exist in a deployment with no custom domains at all,
+and the old ordering would have meant such a deployment never swept. A
+non-issuer still sweeps nothing.
 
 ### The shared reader is a READER, not the wire-shape owner
 

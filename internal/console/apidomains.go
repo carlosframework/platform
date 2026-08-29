@@ -677,7 +677,7 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	// cross-account uniqueness gate), so the tenant boundary is this filter
 	// and nothing else: every row that reaches the answer matched BOTH this
 	// account's sqid and this app.
-	claims, err := domains.ListClaims(ctx, s.cfg.Releases)
+	claims, err := s.claims.List(ctx, s.cfg.Releases)
 	if err != nil {
 		log.Printf("console: api domains list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not list the hostnames")

@@ -12,6 +12,9 @@ package console
 import (
 	"context"
 	"errors"
+	"github.com/carlosframework/platform/internal/certwarm"
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/status"
 	"net/http"
 	"net/url"
 	"strings"
@@ -1437,5 +1440,115 @@ func TestSettingsPageEmailUnavailableOnAConsoleWithNoProvisioner(t *testing.T) {
 	}
 	if strings.Contains(body, "carlos email enable") {
 		t.Fatalf("a provisioner-less console still suggests a command that would 404:\n%s", body)
+	}
+}
+
+// The Settings page was the last first-party surface still telling the
+// pre-#299 story: it read THIS box's registry copy and printed a DNS word,
+// while `carlos domains list` read the fleet-wide sweep and could be saying
+// something else about the same hostname at the same moment. Both must now
+// come from domainState over the same inputs.
+func TestSettingsDomainsCarryTheSameStateTheAPIDoorDerives(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("fixture account %s: %v", fx.sqid, err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "www.customer.test", Account: fx.sqid, App: "kass",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"www.customer.test": {Route: "kass.carlosapp.dev", DNSStatus: "elsewhere", DNSCheckedAt: now.Unix()},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := fx.srv.settingsDomains(ctx, acct, "kass", nil)
+	if len(got) != 1 {
+		t.Fatalf("rows = %+v", got)
+	}
+	wantState, wantReason, wantDetail := domainState(
+		status.AliasReading{Route: "kass.carlosapp.dev", DNSStatus: "elsewhere", DNSCheckedAt: now.Unix()},
+		true, nil, now)
+	if got[0].State != wantState || got[0].Reason != wantReason || got[0].Detail != wantDetail {
+		t.Errorf("row = state %q reason %q detail %q; want %q / %q / %q — the page and the CLI must derive one verdict",
+			got[0].State, got[0].Reason, got[0].Detail, wantState, wantReason, wantDetail)
+	}
+	if got[0].Status() != wantState {
+		t.Errorf("Status() = %q, want the derived state %q", got[0].Status(), wantState)
+	}
+}
+
+// A failing certificate reaches the page, through the same warm-outcome
+// record the API doors read (#299 §3e). This is the surface a member is most
+// likely to be looking at when it happens.
+func TestSettingsDomainsShowAFailedCertificate(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("fixture account %s: %v", fx.sqid, err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "broken.customer.test", Account: fx.sqid, App: "kass",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"broken.customer.test": {Route: "kass.carlosapp.dev", DNSStatus: "pointing", DNSCheckedAt: now.Unix()},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := certwarm.Record{Host: "broken.customer.test", Attempts: domainFailedAttempts,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()}.Encode(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, certwarm.Key("broken.customer.test"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := fx.srv.settingsDomains(ctx, acct, "kass", nil)
+	if len(got) != 1 || got[0].State != StateFailed {
+		t.Fatalf("rows = %+v, want one row in state %q", got, StateFailed)
+	}
+	// And it EXPLAINS. A one-word "failed" with no sentence under it is the
+	// worst version of this row.
+	if got[0].Explain() == "" {
+		t.Error("a failed certificate row carries no explanation")
+	}
+}
+
+// Explain is what keeps the page readable: a working domain gets no
+// paragraph, because a sentence repeated under every healthy row trains
+// people to skip the one under the broken row.
+func TestDomainViewExplainStaysQuietWhenThereIsNothingToSay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		d    DomainView
+		want string
+	}{
+		{"live says nothing", DomainView{State: StateLive, Detail: "served over HTTPS"}, ""},
+		{"a problem says its detail", DomainView{State: StateMisdirected, Detail: "points elsewhere"}, "points elsewhere"},
+		{"a problem with records says both",
+			DomainView{State: StatePendingDNS, Detail: "no record yet", Guidance: "Point an A record."},
+			"no record yet Point an A record."},
+		// A row the shared view builder produced, with no fleet fold behind
+		// it, must render exactly as it always has.
+		{"no state falls back to guidance", DomainView{Guidance: "Point an A record."}, "Point an A record."},
+		{"no state and no guidance", DomainView{}, ""},
+	} {
+		if got := tc.d.Explain(); got != tc.want {
+			t.Errorf("%s: Explain() = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

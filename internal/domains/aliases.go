@@ -40,8 +40,13 @@ const maxWildcardDomains = 32
 // no instance record to read. nil means "nothing known" and is PERMISSIVE by
 // contract — a bucket the fold could not read must never break ordinary
 // attach.
-func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool) error {
-	claims, err := ListClaims(ctx, s)
+// cache, when non-nil, folds the claims through a ClaimCache instead of
+// re-reading every claim body. This pass runs on the fast-converge leg — a
+// seconds cadence, on every serial bump — so the difference is one bucket
+// call against one plus a GET per claim in the deployment, every few
+// seconds, on every box. nil is legal and means today's uncached fold.
+func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool, cache *ClaimCache) error {
+	claims, err := cache.List(ctx, s)
 	if err != nil {
 		return err
 	}
