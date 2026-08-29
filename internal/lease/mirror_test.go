@@ -110,3 +110,24 @@ func TestMirrorPrefixNormalizesBoundaries(t *testing.T) {
 		t.Fatalf("staging keys = %v, want the one properly-joined key", got)
 	}
 }
+
+// lock.json is coordination state: never copied, never deleted, and its
+// churn (the renewer rewrites it every TTL) must not keep changed above 0.
+func TestMirrorPrefixSkipsTheLease(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeMirror()
+	f.put("src", "instances/h/lock.json", "renewal-1")
+	f.put("src", "instances/h/generations/a/snapshot", "e1")
+	f.put("dst", "moves/h/lock.json", "old-foreign-lease")
+	if n, err := MirrorPrefix(ctx, f, "src", "instances/h/", "dst", "moves/h/"); err != nil || n != 1 {
+		t.Fatalf("round = %d, %v; want only the snapshot to move", n, err)
+	}
+	f.put("src", "instances/h/lock.json", "renewal-2") // the churn
+	if n, err := MirrorPrefix(ctx, f, "src", "instances/h/", "dst", "moves/h/"); err != nil || n != 0 {
+		t.Fatalf("churn round = %d, %v; want caught-up despite the renewal", n, err)
+	}
+	got, _ := f.List(ctx, "dst", "moves/h/")
+	if got["moves/h/lock.json"] != "old-foreign-lease" || len(got) != 2 {
+		t.Fatalf("staging = %v; the dst lease must be untouched", got)
+	}
+}
