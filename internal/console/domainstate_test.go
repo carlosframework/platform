@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -28,7 +29,7 @@ func TestDomainStateVocabulary(t *testing.T) {
 		"pointing, live cert":    {reading: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: future}, seen: true, wantState: StateLive, wantReason: "serving"},
 		"a status we don't know": {reading: status.AliasReading{DNSStatus: "quantum"}, seen: true, wantState: StateUnknown, wantReason: "unrecognised-status"},
 	} {
-		state, reason, detail := domainState(tc.reading, tc.seen, now)
+		state, reason, detail := domainState(tc.reading, tc.seen, nil, now)
 		if state != tc.wantState || reason != tc.wantReason {
 			t.Errorf("%s: (%q, %q), want (%q, %q)", name, state, reason, tc.wantState, tc.wantReason)
 		}
@@ -44,8 +45,8 @@ func TestDomainStateVocabulary(t *testing.T) {
 // customer for our outage.
 func TestDomainStateNeverBlamesTheCustomerForOurOutage(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
-	ourFault, _, ourDetail := domainState(status.AliasReading{DNSStatus: "unresolved"}, true, now)
-	theirs, _, _ := domainState(status.AliasReading{DNSStatus: ""}, true, now)
+	ourFault, _, ourDetail := domainState(status.AliasReading{DNSStatus: "unresolved"}, true, nil, now)
+	theirs, _, _ := domainState(status.AliasReading{DNSStatus: ""}, true, nil, now)
 	if ourFault == theirs {
 		t.Fatalf("a failed lookup and a missing record both read %q", ourFault)
 	}
@@ -66,9 +67,18 @@ func TestDomainStateNeverBlamesTheCustomerForOurOutage(t *testing.T) {
 func TestAdvertisedStatesAreExactlyTheReachableOnes(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	produced := map[string]bool{}
+	// The warm inputs are as real as the readings: a fresh record with the
+	// attempt count the threshold names is exactly what the issuer writes,
+	// so "failed" earns its place in the vocabulary the same way every other
+	// state does — by being produced from an input the platform can produce.
+	failing := &certwarm.Record{
+		Attempts: domainFailedAttempts, Class: certwarm.ClassOther,
+		WrittenAt: now.Unix(), NextAttemptAt: now.Unix() + 3600,
+	}
 	for _, tc := range []struct {
 		r    status.AliasReading
 		seen bool
+		warm *certwarm.Record
 	}{
 		{seen: false},
 		{r: status.AliasReading{DNSStatus: "unresolved"}, seen: true},
@@ -76,8 +86,9 @@ func TestAdvertisedStatesAreExactlyTheReachableOnes(t *testing.T) {
 		{r: status.AliasReading{DNSStatus: "elsewhere"}, seen: true},
 		{r: status.AliasReading{DNSStatus: "pointing"}, seen: true},
 		{r: status.AliasReading{DNSStatus: "pointing", CertExpiresAt: now.Unix() + 86400}, seen: true},
+		{r: status.AliasReading{DNSStatus: "pointing"}, seen: true, warm: failing},
 	} {
-		s, _, _ := domainState(tc.r, tc.seen, now)
+		s, _, _ := domainState(tc.r, tc.seen, tc.warm, now)
 		produced[s] = true
 	}
 	for _, s := range domainStates {
@@ -90,9 +101,52 @@ func TestAdvertisedStatesAreExactlyTheReachableOnes(t *testing.T) {
 			t.Errorf("state %q is produced but not advertised", s)
 		}
 	}
-	// The specific one this build must NOT claim.
-	if slices.Contains(domainStates, "failed") {
-		t.Error(`"failed" is advertised, but nothing writes the warm-outcome records that would produce it`)
+}
+
+// "failed" is a claim about HISTORY — that the platform has been trying and
+// failing for hours — so the only thing that may produce it is a record of
+// that history. Three ways of having no such record must all still read as
+// "issuing-cert", and each of them was a live bug shape before §3e: no
+// record at all (the ordinary case), a record from an issuer that has since
+// wedged, and a record that has not yet reached the threshold.
+func TestFailedIsOnlyEverSaidOnFreshEnoughEvidence(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	pointing := status.AliasReading{DNSStatus: "pointing"}
+	fresh := func(r certwarm.Record) *certwarm.Record {
+		r.WrittenAt, r.NextAttemptAt = now.Unix(), now.Unix()+3600
+		return &r
+	}
+	for _, tc := range []struct {
+		name string
+		warm *certwarm.Record
+		want string
+	}{
+		{"no record at all", nil, StateIssuingCert},
+		{"below the threshold", fresh(certwarm.Record{Attempts: domainFailedAttempts - 1}), StateIssuingCert},
+		{"at the threshold", fresh(certwarm.Record{Attempts: domainFailedAttempts}), StateFailed},
+		{"rate-limited on the first attempt", fresh(certwarm.Record{Attempts: 1, Class: certwarm.ClassRateLimited}), StateFailed},
+		{"stale record from a wedged issuer", &certwarm.Record{
+			Attempts: 40, WrittenAt: now.Add(-30 * 24 * time.Hour).Unix(),
+			NextAttemptAt: now.Add(-30 * 24 * time.Hour).Unix(),
+		}, StateIssuingCert},
+	} {
+		if got, _, _ := domainState(pointing, true, tc.warm, now); got != tc.want {
+			t.Errorf("%s: state = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// A live certificate outranks any record. The record is evidence about
+	// an ORDER; the cert is evidence about the hostname, and a hostname that
+	// is being served must never be told it has failed.
+	served := status.AliasReading{DNSStatus: "pointing", CertExpiresAt: now.Unix() + 86400}
+	if got, _, _ := domainState(served, true, fresh(certwarm.Record{Attempts: 99}), now); got != StateLive {
+		t.Errorf("a served hostname with a stale failure record = %q, want %q", got, StateLive)
+	}
+	// A customer-side condition is never overwritten by our cert trouble:
+	// telling somebody their certificate failed when their DNS points at
+	// their old host would send them looking in the wrong place.
+	elsewhere := status.AliasReading{DNSStatus: "elsewhere"}
+	if got, _, _ := domainState(elsewhere, true, fresh(certwarm.Record{Attempts: 99}), now); got != StateMisdirected {
+		t.Errorf("a misdirected hostname with a failure record = %q, want %q", got, StateMisdirected)
 	}
 }
 
@@ -197,7 +251,7 @@ func TestLegacyStatusStaysDecoupledFromState(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	// The exact divergence: a box HAS reported (so status is "live"), and
 	// what it reported is that the hostname points somewhere else.
-	state, _, _ := domainState(status.AliasReading{DNSStatus: "elsewhere"}, true, now)
+	state, _, _ := domainState(status.AliasReading{DNSStatus: "elsewhere"}, true, nil, now)
 	if state != StateMisdirected {
 		t.Fatalf("state = %q, want %q", state, StateMisdirected)
 	}

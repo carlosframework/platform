@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
@@ -1692,5 +1693,130 @@ func TestAPIDomainGetRefusesATraversalHost(t *testing.T) {
 		if code == http.StatusOK {
 			t.Errorf("%q answered 200", bad)
 		}
+	}
+}
+
+// The whole of §3e, end to end and through both doors: an issuer's outcome
+// record in the bucket is what turns a hostname that has been trying for
+// hours from "issuing-cert" into "failed". Both doors must reach the same
+// verdict — one reads the record by key, the other folds the prefix, and a
+// consumer refreshing a single host and comparing it against a listed row
+// must never see them disagree.
+func TestAPIDomainFailedStateComesFromTheWarmRecord(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-warm")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "broken.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			// DNS is right. No certificate. Without a record this is
+			// "issuing-cert" and stays that way forever.
+			"broken.example.com": {Route: "go.tito.io", DNSStatus: "pointing", DNSCheckedAt: now.Unix()},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	state := func(t *testing.T) (get, list string) {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "broken.example.com"), member, "")
+		if code != http.StatusOK {
+			t.Fatalf("get = %d %s", code, out)
+		}
+		var one struct {
+			Domain struct{ State string } `json:"domain"`
+		}
+		if err := json.Unmarshal([]byte(out), &one); err != nil {
+			t.Fatal(err)
+		}
+		_, _, listOut := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+		var many struct {
+			Domains []struct{ State string } `json:"domains"`
+		}
+		if err := json.Unmarshal([]byte(listOut), &many); err != nil {
+			t.Fatal(err)
+		}
+		if len(many.Domains) != 1 {
+			t.Fatalf("list = %+v", many.Domains)
+		}
+		return one.Domain.State, many.Domains[0].State
+	}
+
+	if get, list := state(t); get != StateIssuingCert || list != StateIssuingCert {
+		t.Fatalf("with no record: get=%q list=%q, want both %q", get, list, StateIssuingCert)
+	}
+
+	writeWarm := func(t *testing.T, rec certwarm.Record) {
+		t.Helper()
+		body, err := rec.Encode(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, etag, err := fx.rel.Get(ctx, certwarm.Key(rec.Host))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if _, err := fx.rel.Put(ctx, certwarm.Key(rec.Host), body, etag); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// One failed attempt is ordinary and must not change the story.
+	writeWarm(t, certwarm.Record{Host: "broken.example.com", Attempts: 1,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()})
+	if get, list := state(t); get != StateIssuingCert || list != StateIssuingCert {
+		t.Fatalf("after one failure: get=%q list=%q, want both %q", get, list, StateIssuingCert)
+	}
+
+	// At the threshold both doors say so.
+	writeWarm(t, certwarm.Record{Host: "broken.example.com", Attempts: domainFailedAttempts,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()})
+	if get, list := state(t); get != StateFailed || list != StateFailed {
+		t.Fatalf("at the threshold: get=%q list=%q, want both %q", get, list, StateFailed)
+	}
+}
+
+// A record for somebody ELSE's hostname must not reach this app's answer.
+// The cert-warm prefix is deployment-global (there is one issuer, and it
+// writes for every domain it warms), so the join has to be by exact host or
+// one tenant's certificate trouble shows up on another tenant's domain.
+func TestAPIDomainWarmRecordsJoinByExactHost(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-warm-iso")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "mine.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"mine.example.com": {Route: "go.tito.io", DNSStatus: "pointing", DNSCheckedAt: now.Unix()},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := certwarm.Record{Host: "theirs.example.com", Attempts: 99,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()}.Encode(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, certwarm.Key("theirs.example.com"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _, out := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	var list struct {
+		Domains []struct {
+			Host  string `json:"host"`
+			State string `json:"state"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Domains) != 1 || list.Domains[0].Host != "mine.example.com" {
+		t.Fatalf("list = %+v", list.Domains)
+	}
+	if list.Domains[0].State != StateIssuingCert {
+		t.Errorf("state = %q, want %q — another hostname's failure record was joined to this one",
+			list.Domains[0].State, StateIssuingCert)
 	}
 }

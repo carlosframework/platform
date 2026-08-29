@@ -349,7 +349,14 @@ func publishableCertName(name string) bool {
 // function would still race (check-then-put), so the repair loop is the
 // guarantee, and it converges because the NotAfter compare is monotone.
 func putCert(ctx context.Context, s release.Store, name string, body []byte) error {
-	key := certKey(name)
+	return putCAS(ctx, s, certKey(name), body)
+}
+
+// putCAS is putCert's write, by key rather than by cert name — the same
+// read-etag-then-If-Match loop, shared so the cert warm's outcome records
+// (#299 §3e, certwarm.go) get the identical concurrency posture instead of a
+// second copy of it that can drift.
+func putCAS(ctx context.Context, s release.Store, key string, body []byte) error {
 	for attempt := 0; attempt < 3; attempt++ {
 		_, etag, err := s.Get(ctx, key)
 		switch {

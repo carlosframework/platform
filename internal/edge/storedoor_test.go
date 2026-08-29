@@ -536,7 +536,7 @@ func TestDoorNeverServesCertMaterial(t *testing.T) {
 
 	// The real Task 4/5 key shapes (certsync.go's certKey naming: bare host,
 	// the autocert account key, an HTTP-01 token response, a tls-alpn-01
-	// token cert, a wildcard account key) plus the three other control/
+	// token cert, a wildcard account key) plus the four other control/
 	// entries the multi-region design reserves for the housekeeper alone
 	// (bucket-writer-audit.md, "Not yet built" table): the mesh key, its
 	// rotation successor (Task 2's dual-accept — control/edge-mesh-key.next,
@@ -552,8 +552,16 @@ func TestDoorNeverServesCertMaterial(t *testing.T) {
 		"control/edge-mesh-key",
 		"control/edge-mesh-key.next",
 		"control/housekeeper-lease/lock.json",
+		// The cert warm's outcome records (#299 §3e, internal/certwarm).
+		// They carry no key material, so the leak they would be is not the
+		// same one as the entries above — it is the EXISTENCE oracle this
+		// test's identical-shape check is really about. A door that answered
+		// differently for a record that exists would let anyone with a fleet
+		// token enumerate which of the deployment's custom domains are
+		// currently failing to get a certificate, tenant boundary and all.
+		"control/cert-warm/example.com.json",
 	}
-	// Seed three of the eight with plausible-looking secret bytes: if the ACL
+	// Seed three of the nine with plausible-looking secret bytes: if the ACL
 	// ever let a Get through, these are the ones that would leak real
 	// material instead of a "not found" — and mixing seeded with unseeded
 	// keys through the identical-shape check below is what proves the door

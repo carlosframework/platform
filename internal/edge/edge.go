@@ -2467,6 +2467,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			perHostCert,
 			dnsGate(warmResolver, edgeIPs),
 			e.issuerGate,
+			store,
 		)
 		go warm.run()
 		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
