@@ -2184,3 +2184,128 @@ func TestAPIInstanceCreateArmedPlacementGate(t *testing.T) {
 		t.Fatalf("create region se (no EIP) = %d %s, want 400", code, out)
 	}
 }
+
+// A static site is HA by default. Static is the one serving class every
+// platform box materializes unconditionally (provision.everywhereClass):
+// no unit, no process, content read from the bucket channel pointer, so a
+// far edge serves it with no home box and no backhaul. The content half of
+// that was already true and measured — every flagship edge served every
+// static host with a valid cert. What was missing was DNS: without an
+// opt-in the host resolves to one edge, so four healthy boxes held the site
+// and every visitor went to one of them.
+//
+// The opt-in is inert until a deployment sets CARLOS_STEERING_ZONE_ID, so a
+// single-box deployment states the intent harmlessly and becomes HA the day
+// it arms a second edge. `carlos steering --app x --host y off` is the
+// escape hatch, and nothing here ever converges an existing record.
+func TestAPIInstanceCreateStaticSteersByDefault(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-steer")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("static apex create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "latency" {
+		t.Fatalf("stored Steering = %q, want latency — a static platform host is HA by default", stored.Steering)
+	}
+	// Whatever the door writes has to survive ValidateShape, or the record
+	// it just stored is one no box will ever materialize.
+	if err := provision.ValidateShape(*stored); err != nil {
+		t.Fatalf("the defaulted record does not validate: %v", err)
+	}
+}
+
+// The default is scoped to the platform namespace, and deliberately so. The
+// steering converger only ever writes latency records for hosts under the
+// apps domain (internal/steering's steeredHosts), so defaulting a custom
+// domain's record to "latency" would write an opt-in that does nothing —
+// a claim in the record that no pass will honour, which is #306's shape.
+// A custom domain reaches the edges by its owner's own DNS, and the console
+// already tells them to CNAME the steering hostname.
+func TestAPIInstanceCreateStaticCustomDomainDoesNotSteer(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-custom")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	// The operator-written manifest, pinned to the app's OWN domain rather
+	// than the account's platform subdomain — the custom-domain shape.
+	enableInstances(t, fx, "titogo", titoManifest())
+	host := "site.go.tito.io"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","region":"ie","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("custom-domain static create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored Steering = %q, want empty — the converger never steers a host outside the apps domain", stored.Steering)
+	}
+}
+
+// Only static. A home-boxed instance route reaches a far edge by backhaul,
+// which is a different trade with a different cost, and widening this
+// default to every kind would make that trade silently for every app on the
+// deployment. `carlos steering` remains the door for those, per host.
+func TestAPIInstanceCreateNonStaticDoesNotSteer(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-nonstatic-steer")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`) // no kind: the instance default
+	if status != http.StatusCreated {
+		t.Fatalf("instance create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored Steering = %q, want empty — only static is steered by default", stored.Steering)
+	}
+}
+
+// v1's pool rail applies to the default exactly as it applies to the PATCH
+// door, which answers 409 for the same request. A default that wrote what
+// the update door refuses would put an opt-in in the record that nobody
+// could have asked for through the front door — and that the converger
+// skips regardless, since a pool's own edges are not the deployment's.
+func TestAPIInstanceCreateStaticInAPoolDoesNotSteer(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-pooled")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	// An operator-written manifest can pin BOTH the account's platform
+	// subdomain and a pool; the member-facing enable door cannot.
+	enableInstances(t, fx, "titogo", provision.Manifest{
+		Schema: 1, App: "titogo", Domain: fx.sqid + ".oncarlos.test",
+		Pool: "tito", Channel: "stable", Seed: []string{"seed"},
+	})
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("pooled static create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored Steering = %q, want empty — steering requires the shared pool", stored.Steering)
+	}
+}

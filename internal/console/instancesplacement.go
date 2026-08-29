@@ -96,23 +96,24 @@ func readEdgesFiles(ctx context.Context, s release.Store) []edgesFilePlacementVi
 	return out
 }
 
-// armedPlacements folds the fleet's edges files into the set of placement
-// codes an instance may be created into (issue #329): every code published
-// by a box that also has a dial address (an EIP — a box nothing can reach
-// is not a landing target). armed reports whether ANY file carried a
-// placement code at all: false means the fleet predates the field (or the
-// read failed) and the gate stays DORMANT — the door then accepts what it
-// always accepted, so rolling boxes and console in either order is safe.
-func armedPlacements(ctx context.Context, s release.Store) (set map[string]bool, armed bool) {
+// armedPlacements folds the fleet's edges files into every published
+// placement code and whether it can take an instance today (issue #329):
+// armed means some box publishing the code also has a dial address (an
+// EIP — a box nothing can reach is not a landing target), so set[code]
+// false is a region that EXISTS but cannot land one, which the regions
+// endpoint (#346) shows and the create door refuses alike. The second
+// return reports whether ANY file carried a placement code at all: false
+// means the fleet predates the field (or the read failed) and the create
+// gate stays DORMANT — the door then accepts what it always accepted, so
+// rolling boxes and console in either order is safe.
+func armedPlacements(ctx context.Context, s release.Store) (set map[string]bool, published bool) {
 	set = map[string]bool{}
 	for _, f := range readEdgesFiles(ctx, s) {
 		if f.Placement == "" {
 			continue
 		}
-		armed = true
-		if f.EIP != "" {
-			set[f.Placement] = true
-		}
+		published = true
+		set[f.Placement] = set[f.Placement] || f.EIP != ""
 	}
-	return set, armed
+	return set, published
 }

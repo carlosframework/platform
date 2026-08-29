@@ -1,10 +1,12 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -807,6 +809,34 @@ func TestProvisionTickConfig(t *testing.T) {
 	got = provisionTickConfig(env(map[string]string{"CARLOS_REGION": "ie"}))
 	if got.Region != "ie" || got.Pools != nil {
 		t.Errorf("Region = %q Pools = %v, want ie / nil", got.Region, got.Pools)
+	}
+
+	// The release pubkey (#340): present and parseable arms the production
+	// guard on trash-driven route retirement.
+	if got.ReleasePub != nil {
+		t.Error("ReleasePub set with CARLOS_RELEASE_PUBKEY unset")
+	}
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = provisionTickConfig(env(map[string]string{"CARLOS_RELEASE_PUBKEY": pubB64}))
+	if got.ReleasePub == nil {
+		t.Error("ReleasePub nil with a valid CARLOS_RELEASE_PUBKEY")
+	}
+
+	// A key SET but unparseable must not be mistaken for a key that parsed.
+	// It lands on nil — the same unguarded end state domains.Config accepts
+	// for the same decision — and says so in the log rather than silently.
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	got = provisionTickConfig(env(map[string]string{"CARLOS_RELEASE_PUBKEY": "not-a-key"}))
+	if got.ReleasePub != nil {
+		t.Error("ReleasePub set from an unparseable CARLOS_RELEASE_PUBKEY")
+	}
+	if !strings.Contains(logged.String(), "CARLOS_RELEASE_PUBKEY") {
+		t.Errorf("an unparseable key was swallowed; log was:\n%s", logged.String())
 	}
 }
 
