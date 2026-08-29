@@ -13,3 +13,9 @@ variable "deployment_bucket_arn" {
   type        = string
   default     = ""
 }
+
+variable "sibling_staging_arns" {
+  description = "Sibling regions' data-bucket ARNs this host may STAGE residence-moves into (instance-move spec, issue #331). moves/*-scoped push-only, exactly region-host's statement shape: Put/Delete on staging objects + prefix-conditioned ListBucket; never instances/*, never GetObject. Empty (the default): no cross-bucket statement."
+  type        = list(string)
+  default     = []
+}

@@ -12,6 +12,7 @@ package provision
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,12 +49,60 @@ type ReconcileConfig struct {
 	// it would mean, because adoption is what grants the removal phase
 	// authority over that row.
 	DryRun bool
+	// ReleasePub verifies the production flag before a trash marker is
+	// allowed to retire an app's routes (#340), the same guard and the same
+	// key domains.Config carries for the same decision. nil leaves the
+	// retirement UNGUARDED rather than disabling it — domains §1c's posture,
+	// carried over deliberately so the two passes cannot reach opposite
+	// conclusions about the same app: a keyless deployment has no way to
+	// make the guard pass, and holding every trash forever there would break
+	// hiding entirely. Nothing destructive to the bucket happens on this
+	// path; the auto-purge that does still lives in domains, still refuses
+	// without a key.
+	ReleasePub ed25519.PublicKey
 }
 
 // acctApp identifies one app within one account — the unit both the record
 // scan and the manifest/seed cache below key on, since app names are unique
 // only within an account, never globally.
 type acctApp struct{ acct, app string }
+
+// trashState is what one app's trash marker means to this pass. Two fields
+// and not one bool, because the two questions have different safe answers:
+// see the trash cache in Reconcile for which is which.
+type trashState struct {
+	declineMint bool
+	removable   bool
+}
+
+// productionClear reports whether a trashed app's routes may be retired —
+// i.e. whether we can positively see that it is NOT flagged production.
+// Dropping every route of a production app is an outage, which is precisely
+// what the flag exists to prevent, so an unreadable flag refuses in the same
+// direction as an ON one: the state an attacker with delete-but-not-sign can
+// manufacture is exactly the unreadable one.
+//
+// A nil key is the keyless box, which acts on the marker — domains §1c's
+// posture, and the comment on ReconcileConfig.ReleasePub says why.
+//
+// Both refusals log EVERY pass, deliberately: an operator who wrote that
+// marker on purpose has to be told why nothing happened, or they will assume
+// deletion is broken.
+func productionClear(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string) bool {
+	if pub == nil {
+		return true
+	}
+	flag, err := release.GetProduction(ctx, s, pub, acct, app)
+	switch {
+	case err != nil:
+		log.Printf("provision: cannot read the production flag for %s/%s — refusing to act on the trash marker: %v", acct, app, err)
+		return false
+	case flag != nil && flag.Production:
+		log.Printf("provision: trash marker on production app %s/%s — refusing to act on it; turn production off first", acct, app)
+		return false
+	}
+	return true
+}
 
 // ---- serving classes -------------------------------------------------------
 //
@@ -667,19 +716,32 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- trash cache, per (acct, app), lazily ---------------------------------
-	// An app in the trash provisions nothing. domains.Reconcile drops a
-	// trashed app's routes every pass, so minting (or seed-converging) here
-	// would re-raise them next tick and the two loops would fight forever.
-	// The record stays in recs, so the removal phase below never retires the
-	// route either — dropping a trashed app's routes is domains.Reconcile's
-	// call alone, with its production-flag guard; this pass only declines to
-	// create. An unreadable or malformed marker declines minting too: not
-	// minting is the reversible direction, and a bucket writer who could
-	// plant a marker to stall minting can already retire the instance
-	// outright by deleting its record.
-	trashCache := map[acctApp]bool{}
+	// An app in the trash provisions nothing, and its existing routes are
+	// RETIRED — both halves are this pass's job (#340).
+	//
+	// Retirement used to be domains.Reconcile's alone, on the grounds that it
+	// held the production-flag guard. That deferral was a live bug: the
+	// domains pass runs only on the box holding the housekeeper lease
+	// (agent.go's domainsLoop wraps it in runHousekeeperDuties), and its
+	// registry write is local, so on a multi-box deployment every OTHER box
+	// kept a trashed app's route forever and went on serving it from its own
+	// edge. Single-box deployments were correct by accident. This pass runs
+	// on every box and already reads the marker, so the trigger belongs here
+	// — and the guard comes with it (cfg.ReleasePub). Both passes now remove
+	// and neither mints, so they agree rather than fight.
+	//
+	// One marker, two DIFFERENT answers, and conflating them is the trap:
+	//
+	//   declineMint — true also when the marker is UNREADABLE. Not minting
+	//     is the reversible direction, and a bucket writer who could plant
+	//     garbage here to stall minting can already retire the instance
+	//     outright by deleting its record.
+	//   removable — true ONLY for a marker positively read and present,
+	//     whose app is not flagged production. Removal is not reversible, so
+	//     an unreadable marker (or an unreadable flag) must never reach it.
+	trashCache := map[acctApp]trashState{}
 	trashSeen := map[acctApp]bool{}
-	trashedFor := func(acct, app string) bool {
+	trashFor := func(acct, app string) trashState {
 		k := acctApp{acct, app}
 		if trashSeen[k] {
 			return trashCache[k]
@@ -689,13 +751,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		switch {
 		case err != nil:
 			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
-			trashCache[k] = true
+			trashCache[k] = trashState{declineMint: true}
 		case tomb != nil:
 			log.Printf("provision: %s/%s is in the trash — not minting instance routes for it", acct, app)
-			trashCache[k] = true
+			trashCache[k] = trashState{declineMint: true, removable: productionClear(ctx, s, cfg.ReleasePub, acct, app)}
 		}
 		return trashCache[k]
 	}
+	trashedFor := func(acct, app string) bool { return trashFor(acct, app).declineMint }
 
 	// --- mint / converge / conflict -------------------------------------------
 	routes, err := reg.List()
@@ -835,13 +898,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// Three conditions, each load-bearing: Provisioned (the flag — not the
 	// app, not the channel — grants removal authority; a hand-added route
 	// never has it), scope (this box's own region/pool jurisdiction — a
-	// foreign box's provisioned route is not this pass's business), and
-	// absence from the record set this pass just read (the bucket's own
-	// decision to retire the instance, not a guess this pass made).
+	// foreign box's provisioned route is not this pass's business), and a
+	// retirement the BUCKET decided rather than one this pass guessed —
+	// either the record is gone, or the app carries a trash marker (#340,
+	// and see the trash cache above for why the marker's two answers are
+	// not the same answer).
 	//
 	// Scope is asked through the SAME inScope as the record scan above, with
 	// the class read off the row (everywhereRoute) because the record whose
-	// class it was is exactly what is gone. Both halves must widen together:
+	// class it was may be exactly what is gone. Both halves must widen
+	// together:
 	// a far box that mints a static route under the widened mint gate and then
 	// judges it out of scope here would serve a retired site forever.
 	//
@@ -858,22 +924,36 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
 				continue
 			}
+			// Two triggers, asked in this order because the first is the
+			// cheap one: the bucket retired the instance (its record is
+			// gone), or the bucket retired the whole APP (a trash marker,
+			// while the record stays put). Both name the bucket's own
+			// decision; neither is a guess this pass made.
+			//
+			// The trash lookup needs both halves of the app's identity off
+			// the row. A Provisioned row always carries them — routeFor
+			// copies them from the record — so a row missing either is a
+			// shape this pass did not mint, and not one it will retire.
+			why := "record gone"
 			if _, ok := recs[rt.Host]; ok {
-				continue
+				if rt.Account == "" || rt.App == "" || !trashFor(rt.Account, rt.App).removable {
+					continue
+				}
+				why = "app in the trash"
 			}
 			if protect[rt.Host] {
 				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
 				continue
 			}
 			if cfg.DryRun {
-				log.Printf("provision: dry-run: would remove retired %s route %s (record gone)", rt.Kind, rt.Host)
+				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
 				continue
 			}
 			if err := reg.Delete(rt.Host); err != nil {
 				log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
 				continue
 			}
-			log.Printf("provision: removed retired %s route %s (record gone)", rt.Kind, rt.Host)
+			log.Printf("provision: removed retired %s route %s (%s)", rt.Kind, rt.Host, why)
 		}
 	}
 	return nil

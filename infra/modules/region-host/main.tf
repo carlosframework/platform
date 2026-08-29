@@ -78,7 +78,12 @@ resource "aws_iam_role_policy" "host_buckets" {
   role = aws_iam_role.host.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    # The two sibling-staging statement groups (instance-move spec, issue
+    # #331) are appended only when sibling_staging_arns is non-empty:
+    # push-only into moves/* — a box can stage a residence move TOWARD a
+    # sibling region but can never read that region's data or touch its
+    # live instances/* replica lineage.
+    Statement = concat([
       {
         Effect = "Allow"
         Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
@@ -131,7 +136,19 @@ resource "aws_iam_role_policy" "host_buckets" {
         ]
         Resource = "*"
       },
-    ]
+      ],
+      [for arn in var.sibling_staging_arns : {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "${arn}/moves/*"
+      }],
+      [for arn in var.sibling_staging_arns : {
+        Effect    = "Allow"
+        Action    = ["s3:ListBucket"]
+        Resource  = arn
+        Condition = { StringLike = { "s3:prefix" = "moves/*" } }
+      }]
+    )
   })
 }
 

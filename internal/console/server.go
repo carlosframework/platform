@@ -454,7 +454,15 @@ type Config struct {
 	// handler reaching for os.Getenv would hide it from every reader of this
 	// struct. "" is legal — a local CARLOS_DEPLOYMENT_DIR deployment has no
 	// bucket name to draw — and simply draws no bucket node.
-	Bucket     string
+	Bucket string
+	// HomeRegion NAMES the deployment's home placement (CONSOLE_HOME_REGION,
+	// e.g. "ie") for consumer pickers (issue #346). It is a NAME, not a
+	// scope: records for the home keep region "" (the unconstrained value
+	// reconcile has always matched) and the create door normalizes this
+	// code to "" on the way in — so the fleet's boxes never see the code
+	// and nothing about placement changes when it is set. "" is legal: the
+	// regions endpoint then reports no home row and an empty default.
+	HomeRegion string
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
 	// nil is a legal deployment: the console runs read-only, the promotion

@@ -321,6 +321,14 @@ has armed its Route53 steering converger. In v1 only instances on the shared
 pool can be steered; a pool-scoped route is refused, and the refusal names
 that as the reason.
 
+A **static site on a platform hostname is steered from the moment it is
+created** — you do not have to ask. Static is the one kind every edge can
+serve on its own, straight from the channel pointer, so there is no reason
+for one edge to answer for all of them. `off` turns it back off if you want
+a single answer, and nothing re-applies the default to a host that already
+exists. Custom domains are not steered for you, because their DNS is yours:
+point them at the steering hostname the app's Settings page names.
+
 ### carlos routes
 
 The app's routes on this deployment: where each one sends traffic, which

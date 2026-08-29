@@ -832,6 +832,27 @@ func (r *Registry) SetChannel(host, channel string) error {
 	return nil
 }
 
+// SetStatus writes a route's lifecycle status word. Same contract as
+// SetChannel: a narrow UPDATE that cannot clobber concurrent column writes,
+// and an error when no row matched. The residence-move cut (internal/host's
+// move worker) is its first caller — status "moving" takes a route out of
+// the edge's served set and the activator's managed set in one write, which
+// is what quiesces the child ahead of the final mirror round.
+func (r *Registry) SetStatus(host, status string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET status = ? WHERE host = ?`, status, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
 // SetCaps writes a route's operator-granted capability tokens — the ONLY
 // writer of that column, and deliberately the only one: `carlos route
 // -grant/-revoke` is the operator's door to a transfer of box authority, and
