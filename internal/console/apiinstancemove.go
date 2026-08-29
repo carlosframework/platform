@@ -74,9 +74,50 @@ func (s *Server) moveGate(w http.ResponseWriter, r *http.Request) (acct *Account
 	return acct, app, host, rec, true
 }
 
+// moveView is the flat answer every move door speaks — titogo's consumer
+// contract (teamtito/titogo#1848, region-doors design): state, target, one
+// freshness stamp. "none" is a real state, not an error: a host with no
+// move in flight answers 200 {"state":"none"} so a poller needs no 404
+// branch. Target carries the same NAME the caller used — the home code is
+// un-normalized on the way out (see homeRegionOut).
+type moveView struct {
+	State     string `json:"state"`
+	Target    string `json:"target,omitempty"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+}
+
+func (s *Server) moveViewOf(rec *provision.Record) moveView {
+	if rec == nil || rec.Move == nil {
+		return moveView{State: "none"}
+	}
+	return moveView{
+		State:     rec.Move.State,
+		Target:    s.homeRegionOut(rec.Move.To),
+		UpdatedAt: rec.Move.UpdatedAt.Unix(),
+	}
+}
+
+// homeRegionIn/Out translate between the home region's NAME (Config's
+// CONSOLE_HOME_REGION, what pickers and callers speak — issue #346) and the
+// record's "" (the unconstrained value the fleet's reconcile has always
+// scoped by). The record NEVER stores the code; the API never shows "".
+func (s *Server) homeRegionIn(region string) string {
+	if s.cfg.HomeRegion != "" && region == s.cfg.HomeRegion {
+		return ""
+	}
+	return region
+}
+
+func (s *Server) homeRegionOut(region string) string {
+	if region == "" {
+		return s.cfg.HomeRegion
+	}
+	return region
+}
+
 // moveTransition applies one guarded transition and maps its outcomes:
 // ErrMoveConflict → 409 with the transition's own sentence, success → the
-// fresh record + a serial bump so the source box notices in seconds.
+// flat move view + a serial bump so the source box notices in seconds.
 func (s *Server) moveTransition(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, mut func(*provision.Record) error, okStatus int) {
 	ctx := r.Context()
 	err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, mut)
@@ -92,10 +133,20 @@ func (s *Server) moveTransition(w http.ResponseWriter, r *http.Request, acct *Ac
 	s.bumpSerial(ctx)
 	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
 	if err != nil {
-		writeJSON(w, okStatus, map[string]any{"ok": true})
+		writeJSON(w, okStatus, moveView{State: "none"})
 		return
 	}
-	writeJSON(w, okStatus, rec)
+	writeJSON(w, okStatus, s.moveViewOf(rec))
+}
+
+// handleAPIInstanceMoveStatus answers the poll: the flat view, "none" when
+// quiet — the tenant's freeze loop lives on this door.
+func (s *Server) handleAPIInstanceMoveStatus(w http.ResponseWriter, r *http.Request) {
+	_, _, _, rec, ok := s.moveGate(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.moveViewOf(rec))
 }
 
 func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Request) {
@@ -110,9 +161,16 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	to := strings.TrimSpace(req.Region)
-	if to == "" || !provision.ValidRegion(to) {
+	to := s.homeRegionIn(strings.TrimSpace(req.Region))
+	if strings.TrimSpace(req.Region) == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
+		return
+	}
+	// A move to the HOME region ("" after normalization) has no armed-edges
+	// row to validate against and no staging lane wired for the home's
+	// bucket yet — refused plainly rather than wedging in preparing.
+	if to == "" {
+		jsonError(w, http.StatusBadRequest, "moves to the home region are not supported yet — the home publishes no staging lane")
 		return
 	}
 	// The armed gate is MANDATORY for moves — unlike create there is no
@@ -125,8 +183,10 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	}
 	if !set[to] {
 		codes := make([]string, 0, len(set))
-		for c := range set {
-			codes = append(codes, c)
+		for c, armed := range set {
+			if armed {
+				codes = append(codes, c)
+			}
 		}
 		slices.Sort(codes)
 		jsonError(w, http.StatusBadRequest, "region "+to+" is not armed in this deployment — armed: "+strings.Join(codes, ", "))

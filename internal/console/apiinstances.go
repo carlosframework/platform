@@ -593,7 +593,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
 		return
 	}
-	region := strings.TrimSpace(req.Region)
+	// The home region's NAME normalizes to the record's "" before any
+	// validation (issue #346): pickers speak the code, records keep the
+	// unconstrained value reconcile has always scoped by.
+	region := s.homeRegionIn(strings.TrimSpace(req.Region))
 	if placed != "" {
 		region = placed
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
@@ -615,8 +618,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if placed == "" && region != "" {
 		if set, armed := armedPlacements(ctx, s.cfg.Releases); armed && !set[region] {
 			codes := make([]string, 0, len(set))
-			for c := range set {
-				codes = append(codes, c)
+			for c, armed := range set {
+				if armed {
+					codes = append(codes, c)
+				}
 			}
 			slices.Sort(codes)
 			jsonError(w, http.StatusBadRequest,

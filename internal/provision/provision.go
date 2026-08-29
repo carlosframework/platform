@@ -686,6 +686,11 @@ type MoveState struct {
 	State       string     `json:"state"`
 	RequestedAt time.Time  `json:"requested_at"`
 	ReadyAt     *time.Time `json:"ready_at,omitempty"`
+	// UpdatedAt is when the state last changed — stamped by SetRecordMove
+	// itself on every transition that leaves a move in place, so the
+	// console's flat move view can carry one freshness stamp without each
+	// transition re-implementing it.
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // The move states, in order. There is no "done" state: the terminal
@@ -731,6 +736,9 @@ func SetRecordMove(ctx context.Context, s release.Store, acct, app, host string,
 		}
 		if err := mut(&rec); err != nil {
 			return err
+		}
+		if rec.Move != nil {
+			rec.Move.UpdatedAt = time.Now().UTC()
 		}
 		body, err := json.Marshal(rec)
 		if err != nil {

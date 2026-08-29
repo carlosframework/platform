@@ -567,6 +567,9 @@ func (s *Server) registerCLIRoutes() {
 	// door, the ANSWER a credential gets here moves from 401 to 403.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Set{}, s.handleAPIInstanceEnable)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceList)
+	// The armed-regions answer for consumer pickers (issue #346) — the
+	// same gate and role as the list beside it; see handleAPIRegions.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/regions", svcrole.Allow(svcrole.Instance), s.handleAPIRegions)
 	// Moving a route between channels (channelmove.go). The zero Set, for
 	// the manifest door's reason: this decides what a route SERVES, and a
 	// credential the app itself holds must not be able to walk its own route
@@ -588,6 +591,7 @@ func (s *Server) registerCLIRoutes() {
 	// never by an instance about itself... which the role system cannot yet
 	// express; the Instance role is the same authority the create and
 	// delete doors already grant this credential).
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveStatus)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveRequest)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveCut)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveAbort)
