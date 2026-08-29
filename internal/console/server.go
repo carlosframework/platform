@@ -588,8 +588,13 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	cfg       Config
-	store     *Store
+	cfg   Config
+	store *Store
+	// claims folds the deployment's domain claims for the read paths — the
+	// Settings render and the domains list door — reading only the claims
+	// whose bucket stamp moved since the last fold (#173). Process-lifetime
+	// and safe for concurrent handlers; see domains.ClaimCache.
+	claims    domains.ClaimCache
 	km        *Keymail
 	mux       *http.ServeMux
 	instances *instanceFetcher

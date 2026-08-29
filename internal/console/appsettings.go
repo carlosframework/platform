@@ -38,7 +38,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
@@ -432,7 +431,7 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 	for i, d := range out {
 		have[strings.ToLower(d.Domain)] = i
 	}
-	claims, err := domains.ListClaims(ctx, s.cfg.Releases)
+	claims, err := s.claims.List(ctx, s.cfg.Releases)
 	if err != nil {
 		log.Printf("console: settings claims %s/%s: %v", acct.Sqid, app, err)
 		return out
