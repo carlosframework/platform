@@ -234,6 +234,8 @@ var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps": true,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
 	"GET /api/cli/apps/{account}/{app}/features":                   true,
+	"GET /api/cli/apps/{account}/{app}/regions":                    true,
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/move":      true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
 	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,

@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -42,11 +43,37 @@ import (
 // Every step is idempotent; a box that dies mid-cut resumes at the top and
 // falls through the already-done steps.
 
-// armedMoveCfg is RunAgent's one write; runMovesPass' reads are its only
-// other touch. An atomic pointer rather than plain assignment because the
-// arm happens on RunAgent's goroutine and the passes run on the converge
-// and instances loops.
-var armedMoveCfg atomic.Pointer[moveCfg]
+// movesWorker is the one home for the worker's cross-pass state: the wired
+// config, the memoized per-region mirror clients (built once per target
+// region, not per pass — a client build is a credential-chain resolution),
+// the once-per-host status nudge, and the per-host trouble throttle.
+// RunAgent writes the pointer once; both converge loops read it.
+type movesWorker struct {
+	cfg     moveCfg
+	mu      sync.Mutex
+	mirrors map[string]lease.MirrorStore // dstRegion → client pair
+	nudged  sync.Map                     // host → true: status→quiesce hop nudged
+	trouble sync.Map                     // host → time.Time of last logged error
+}
+
+var armedMovesWorker atomic.Pointer[movesWorker]
+
+func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.MirrorStore, error) {
+	w.mu.Lock()
+	m := w.mirrors[dstRegion]
+	w.mu.Unlock()
+	if m != nil {
+		return m, nil
+	}
+	m, err := w.cfg.Mirror(ctx, dstRegion)
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	w.mirrors[dstRegion] = m
+	w.mu.Unlock()
+	return m, nil
+}
 
 // armMovesPass wires the worker with what only RunAgent has in hand: the
 // activator's hibernate coordinates (the own-bucket side of every mirror),
@@ -54,6 +81,7 @@ var armedMoveCfg atomic.Pointer[moveCfg]
 // the service that answers whether a child is down. Called once, before
 // svc.Start.
 func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service) {
+
 	cfg := moveCfg{
 		Region:          strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 		OwnBucket:       hib.Bucket,
@@ -80,17 +108,17 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		},
 		Now: time.Now,
 	}
-	armedMoveCfg.Store(&cfg)
+	armedMovesWorker.Store(&movesWorker{cfg: cfg, mirrors: map[string]lease.MirrorStore{}})
 }
 
 // runMovesPass is the loops' call: inert until armed (no activator = no
 // exec instances = nothing this box could ever move).
 func runMovesPass(ctx context.Context, s release.Store) {
-	cfg := armedMoveCfg.Load()
-	if cfg == nil || s == nil {
+	w := armedMovesWorker.Load()
+	if w == nil || s == nil {
 		return
 	}
-	if err := movesPass(ctx, s, *cfg); err != nil {
+	if err := movesPass(ctx, s, w); err != nil {
 		log.Printf("agent: moves pass: %v", err)
 	}
 }
@@ -120,23 +148,14 @@ type moveCfg struct {
 	Now        func() time.Time
 }
 
-// moveTarget is one box's coordinates as its edges file publishes them.
-type moveTarget struct {
-	Placement        string `json:"placement"`
-	DataBucket       string `json:"data_bucket"`
-	DataBucketRegion string `json:"data_bucket_region"`
-	EIP              string `json:"eip"`
-	V                int    `json:"v"`
-	Box              string `json:"box"`
-}
-
 // movesPass runs one round over every in-flight move this box owns.
-func movesPass(ctx context.Context, s release.Store, cfg moveCfg) error {
+func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
+	cfg := w.cfg
 	recs, err := provision.ListAllRecords(ctx, s)
 	if err != nil {
 		return fmt.Errorf("moves: list records: %w", err)
 	}
-	var targets map[string]moveTarget // lazy: most passes carry no move
+	var targets map[string]edgesFile // lazy: most passes carry no move
 	for _, rec := range recs {
 		if rec.Move == nil || rec.Region != cfg.Region {
 			continue
@@ -159,13 +178,15 @@ func movesPass(ctx context.Context, s release.Store, cfg moveCfg) error {
 				return nil
 			}
 		}
-		if err := runMoveRound(ctx, s, cfg, rec, targets); err != nil {
+		if err := runMoveRound(ctx, s, w, rec, targets); err != nil {
 			// One move's trouble must not starve its neighbours — and a
 			// PERSISTENT one (an unapplied staging grant's AccessDenied,
 			// review round 1) must not flood the journal at the fast
 			// converge loop's cadence: once a minute per host is plenty.
-			logMoveTrouble(rec.Host, err)
+			w.logTrouble(rec.Host, err)
+			continue
 		}
+		w.trouble.Delete(rec.Host)
 	}
 	return nil
 }
@@ -174,14 +195,14 @@ func movesPass(ctx context.Context, s release.Store, cfg moveCfg) error {
 // A duplicate placement code keeps the lexically-first box (deterministic
 // everywhere, same rule as foldHomes) — and a target with no data bucket is
 // simply absent, which runMoveRound reports per-move.
-func moveTargets(ctx context.Context, s release.Store) (map[string]moveTarget, error) {
+func moveTargets(ctx context.Context, s release.Store) (map[string]edgesFile, error) {
 	bodies, err := loadEdgesFileBodies(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]moveTarget{}
+	out := map[string]edgesFile{}
 	for _, body := range bodies {
-		var t moveTarget
+		var t edgesFile // the writer's own shape — no parallel decl to drift
 		if err := json.Unmarshal(body, &t); err != nil || t.V < 1 || t.Placement == "" || t.DataBucket == "" {
 			continue
 		}
@@ -193,27 +214,31 @@ func moveTargets(ctx context.Context, s release.Store) (map[string]moveTarget, e
 	return out, nil
 }
 
-func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provision.Record, targets map[string]moveTarget) error {
+func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec provision.Record, targets map[string]edgesFile) error {
+	cfg := w.cfg
 	tgt, ok := targets[rec.Move.To]
 	if !ok {
 		return fmt.Errorf("target region %s publishes no data bucket yet — waiting", rec.Move.To)
 	}
-	m, err := cfg.Mirror(ctx, tgt.DataBucketRegion)
-	if err != nil {
-		return fmt.Errorf("mirror client for %s: %w", tgt.DataBucketRegion, err)
-	}
+	// The mirror pair is built lazily and memoized per target region: the
+	// cut's not-yet-quiesced early return must not pay a credential-chain
+	// resolution it never uses.
+	mirror := func() (lease.MirrorStore, error) { return w.mirror(ctx, tgt.DataBucketRegion) }
 	srcPrefix := activator.HibernatePrefix(cfg.OwnPrefix, rec.Host)
 	dstPrefix := activator.MovesPrefix(rec.Host)
 
 	switch rec.Move.State {
 	case provision.MovePreparing, provision.MoveReady:
+		m, err := mirror()
+		if err != nil {
+			return err
+		}
 		changed, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix)
 		if err != nil {
 			return err
 		}
 		if rec.Move.State == provision.MovePreparing && changed == 0 {
-			err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MovePromoteReady(cfg.Now()))
-			if err != nil && !isMoveConflict(err) {
+			if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MovePromoteReady(cfg.Now())); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 				return err
 			}
 			nudgeSerial(ctx, s)
@@ -225,17 +250,14 @@ func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provisi
 		// Abort's box half: delete the staged copy, THEN clear the move —
 		// a lingering staging would win a later landing on the target
 		// (staging-wins, activator.promoteStagedReplica).
-		staged, err := m.List(ctx, tgt.DataBucket, dstPrefix)
+		m, err := mirror()
 		if err != nil {
 			return err
 		}
-		for k := range staged {
-			if err := m.Delete(ctx, tgt.DataBucket, k); err != nil {
-				return err
-			}
+		if err := lease.DeletePrefix(ctx, m, tgt.DataBucket, dstPrefix); err != nil {
+			return err
 		}
-		err = provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveAbortComplete())
-		if err != nil && !isMoveConflict(err) {
+		if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveAbortComplete()); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 			return err
 		}
 		nudgeSerial(ctx, s)
@@ -249,7 +271,7 @@ func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provisi
 			return fmt.Errorf("set route status: %w", err)
 		}
 		if !cfg.Quiesced(rec.Host) {
-			if _, done := movingStatusNudged.LoadOrStore(rec.Host, true); !done {
+			if _, done := w.nudged.LoadOrStore(rec.Host, true); !done {
 				nudgeSerial(ctx, s)
 			}
 			return nil // the retire is in flight; the nudged pass re-enters here
@@ -269,17 +291,20 @@ func runMoveRound(ctx context.Context, s release.Store, cfg moveCfg, rec provisi
 			}
 		}
 		// Step 4: the byte-final mirror round.
+		m, err := mirror()
+		if err != nil {
+			return err
+		}
 		if _, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix); err != nil {
 			return err
 		}
 		// Step 5: the warm-cache purge.
 		activator.PurgeLocalDBArtifacts(dbPath, true)
 		// Step 6: the last act — Region flips, Move clears, one write.
-		err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveComplete())
-		if err != nil && !isMoveConflict(err) {
+		if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveComplete()); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 			return err
 		}
-		movingStatusNudged.Delete(rec.Host)
+		w.nudged.Delete(rec.Host)
 		// The flip's nudge is what turns the TARGET's mint from a
 		// 5-minute wait into a seconds-cadence converge.
 		nudgeSerial(ctx, s)
@@ -308,21 +333,13 @@ func nudgeSerial(ctx context.Context, s release.Store) {
 // per process, then the 5-minute floor stands under a wedged stop.
 var movingStatusNudged sync.Map
 
-// logMoveTrouble rate-limits per-host move errors to one line a minute.
-var moveTroubleLast sync.Map // host → time.Time
-
-func logMoveTrouble(host string, err error) {
+// logTrouble rate-limits per-host move errors to one line a minute; the
+// pass clears a host's entry on its next clean round.
+func (w *movesWorker) logTrouble(host string, err error) {
 	now := time.Now()
-	if last, ok := moveTroubleLast.Load(host); ok && now.Sub(last.(time.Time)) < time.Minute {
+	if last, ok := w.trouble.Load(host); ok && now.Sub(last.(time.Time)) < time.Minute {
 		return
 	}
-	moveTroubleLast.Store(host, now)
+	w.trouble.Store(host, now)
 	log.Printf("moves: %s: %v", host, err)
-}
-
-func isMoveConflict(err error) bool {
-	// A lost CAS whose re-read finds the transition already made surfaces
-	// as ErrMoveConflict: someone (this box, last life) already advanced
-	// it. That is completion, not failure.
-	return err != nil && strings.Contains(err.Error(), provision.ErrMoveConflict.Error())
 }

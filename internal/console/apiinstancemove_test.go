@@ -53,17 +53,35 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict {
 		t.Fatalf("cut with no move = %d %s, want 409", code, out)
 	}
-	// Happy path: request → preparing, record carries the move.
-	code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
+	// The poll door answers "none" before any move — 200, never a 404.
+	code, _, out := rawReq(t, http.MethodGet, moveURL, token, "")
+	if code != http.StatusOK || !strings.Contains(out, `"state":"none"`) {
+		t.Fatalf("move status with no move = %d %s, want 200 none", code, out)
+	}
+	// Happy path: request → the FLAT view (titogo's consumer contract):
+	// state, target, updated_at — never the record.
+	code, _, out = rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
 	if code != http.StatusAccepted {
 		t.Fatalf("move request = %d %s, want 202", code, out)
 	}
-	var rec provision.Record
-	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+	var mv struct {
+		State     string `json:"state"`
+		Target    string `json:"target"`
+		UpdatedAt int64  `json:"updated_at"`
+	}
+	if err := json.Unmarshal([]byte(out), &mv); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Move == nil || rec.Move.State != provision.MovePreparing || rec.Move.To != "uk" || rec.Region != "ie" {
-		t.Fatalf("after request: region=%q move=%+v", rec.Region, rec.Move)
+	if mv.State != provision.MovePreparing || mv.Target != "uk" || mv.UpdatedAt == 0 {
+		t.Fatalf("after request: %+v", mv)
+	}
+	// The record itself still carries the nested truth (and region ie).
+	if code, _, out := rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, ""); code != http.StatusOK || !strings.Contains(out, `"region":"ie"`) || !strings.Contains(out, provision.MovePreparing) {
+		t.Fatalf("record after request: %d %s", code, out)
+	}
+	// The poll door mirrors it.
+	if code, _, out := rawReq(t, http.MethodGet, moveURL, token, ""); code != http.StatusOK || !strings.Contains(out, `"target":"uk"`) {
+		t.Fatalf("move status mid-move = %d %s", code, out)
 	}
 	// Second request while in flight → 409.
 	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict {
@@ -87,7 +105,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 		t.Fatalf("request while aborting = %d, want 409", code)
 	}
 	// The box's half clears it; then a fresh request proceeds.
-	if err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
 		t.Fatal(err)
 	}
 	code, _, out = rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, "")
@@ -97,7 +115,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
 		t.Fatal("re-request")
 	}
-	if err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusAccepted {
@@ -181,4 +199,104 @@ func provisionPooledMoveRefusal(t *testing.T, fx *consoleFixture, token, u strin
 		t.Fatalf("move pooled = %d %s, want 400 mentioning the pool rail", code, out)
 	}
 	return true
+}
+
+// The armed-regions endpoint (issue #346): codes + armed flags from the
+// edges files (the create door's own predicate), the home region under its
+// NAME, and the deployment default — the picker contract.
+func TestAPIRegions(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-regions")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	base := fx.ts.URL + "/api/cli/apps/bab/titogo/regions"
+	put := func(key, body string) {
+		t.Helper()
+		if _, err := fx.rel.Put(context.Background(), key, []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No named home, no placement-publishing boxes: empty list, empty
+	// default — consumers hide their pickers.
+	code, _, out := rawReq(t, http.MethodGet, base, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("regions = %d %s", code, out)
+	}
+	var rl struct {
+		Regions []struct {
+			Code  string `json:"code"`
+			Armed bool   `json:"armed"`
+		} `json:"regions"`
+		Default string `json:"default"`
+	}
+	if err := json.Unmarshal([]byte(out), &rl); err != nil {
+		t.Fatal(err)
+	}
+	if len(rl.Regions) != 0 || rl.Default != "" {
+		t.Fatalf("empty deployment answered %+v", rl)
+	}
+
+	// A named home + one armed box + one EIP-less placement.
+	fx.srv.cfg.HomeRegion = "ie"
+	put("control/edges/uk-box.json", `{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","hosts":{}}`)
+	put("control/edges/se-box.json", `{"v":1,"box":"se-box","eip":"","placement":"se","hosts":{}}`)
+	code, _, out = rawReq(t, http.MethodGet, base, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("regions = %d %s", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &rl); err != nil {
+		t.Fatal(err)
+	}
+	want := "[{ie true} {se false} {uk true}]"
+	got := fmt.Sprint(func() (r []struct {
+		Code  string
+		Armed bool
+	}) {
+		for _, x := range rl.Regions {
+			r = append(r, struct {
+				Code  string
+				Armed bool
+			}{x.Code, x.Armed})
+		}
+		return
+	}())
+	if got != want || rl.Default != "ie" {
+		t.Fatalf("regions = %s default=%q, want %s / ie", got, rl.Default, want)
+	}
+}
+
+// The home region's NAME normalizes to the record's "" at the create door
+// (issue #346): a picker offering "ie" creates exactly what an unconstrained
+// create always made, and the fleet's scope rules never see the code.
+func TestAPIInstanceCreateNormalizesHomeRegion(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-homenorm")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	fx.srv.cfg.HomeRegion = "ie"
+	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
+		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","hosts":{}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	u := instancesURL(fx, "bab", "titogo")
+	// "ie" (the home's name, NOT in the armed edges set) is accepted and
+	// stored as "".
+	code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"home.go.tito.io","region":"ie"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create region ie (home name) = %d %s, want 201", code, out)
+	}
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "home.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Region != "" {
+		t.Fatalf("record region = %q, want the normalized unconstrained value", rec.Region)
+	}
+	// A move targeting the home name is refused plainly (no staging lane).
+	if code, _, out := rawReq(t, http.MethodPost, u+"/home.go.tito.io/move", token, `{"region":"ie"}`); code != http.StatusBadRequest || !strings.Contains(out, "home region") {
+		t.Fatalf("move to home = %d %s, want the plain refusal", code, out)
+	}
 }

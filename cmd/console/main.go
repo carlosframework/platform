@@ -270,6 +270,7 @@ func serve() {
 		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
 		// correctly draws no bucket node.
 		Bucket:           os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
+		HomeRegion:       strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
 		ReleasePub:       pub,
 		Key:              key,
 		EdgeIPs:          edgeIPs(),

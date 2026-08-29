@@ -86,6 +86,13 @@ func newMoveHarness(t *testing.T) *moveHarness {
 	return h
 }
 
+// worker wraps the harness cfg the way armMovesPass does in production —
+// a fresh worker per call, so memoized mirrors/nudges never leak between
+// the table's cases.
+func (h *moveHarness) worker() *movesWorker {
+	return &movesWorker{cfg: h.cfg, mirrors: map[string]lease.MirrorStore{}}
+}
+
 func (h *moveHarness) record(t *testing.T, host string, mut ...func(*provision.Record) error) provision.Record {
 	t.Helper()
 	rec := provision.Record{Schema: 1, Host: host, Slug: "s", App: "app", Account: "bab",
@@ -94,7 +101,7 @@ func (h *moveHarness) record(t *testing.T, host string, mut ...func(*provision.R
 		t.Fatal(err)
 	}
 	for _, m := range mut {
-		if err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", host, m); err != nil {
+		if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", host, m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -124,7 +131,7 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 	// Round 1: copies happen; the SAME pass does not promote (the round
 	// that copied cannot also claim caught-up — a write may have landed
 	// mid-copy; only a round that finds NOTHING to do promotes).
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.read(t, host); got.Move.State != provision.MovePreparing {
@@ -135,7 +142,7 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 		t.Fatalf("staging = %v", staged)
 	}
 	// Round 2: nothing to do → ready.
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	got := h.read(t, host)
@@ -144,7 +151,7 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 	}
 	// Ready keeps mirroring: a late write flows on the next round.
 	h.f.put("data-ie", "instances/"+host+"/generations/g/wal/001", "e3")
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	staged, _ = h.f.List(context.Background(), "data-uk", "moves/"+host+"/")
@@ -166,7 +173,7 @@ func TestMovesPassCutSequence(t *testing.T) {
 
 	// Not quiesced yet: the pass sets the status and stops there.
 	h.quiet = false
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.statuses) != 1 || h.statuses[0] != host+"=moving" {
@@ -183,7 +190,7 @@ func TestMovesPassCutSequence(t *testing.T) {
 	// checkpoint strictly BEFORE the mirror round (the mirror of a stale
 	// replica is faithful and useless).
 	h.quiet = true
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	ckIdx, cpIdx := -1, -1
@@ -211,7 +218,7 @@ func TestMovesPassCutSequence(t *testing.T) {
 	}
 	// The pass is now inert for this record (region uk ≠ cfg ie).
 	before := len(h.f.ops)
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.f.ops) != before {
@@ -224,7 +231,7 @@ func TestMovesPassSkipsWithoutTargetCoords(t *testing.T) {
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("se", time.Now())) // se publishes nothing
 	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.read(t, host); got.Move.State != provision.MovePreparing {
@@ -248,7 +255,7 @@ func TestMovesPassRailsAndOwnership(t *testing.T) {
 
 	// Not this box's route (a standby sharing the region): untouched.
 	h.owns = false
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.f.ops) != 0 || h.read(t, host).Move.State != provision.MovePreparing {
@@ -264,10 +271,10 @@ func TestMovesPassRailsAndOwnership(t *testing.T) {
 	if err := provision.CreateRecord(context.Background(), h.s, rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", pooled, provision.MoveRequest("uk", time.Now())); err != nil {
+	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", pooled, provision.MoveRequest("uk", time.Now())); err != nil {
 		t.Fatal(err)
 	}
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	if h.read(t, pooled).Move.State != provision.MovePreparing {
@@ -281,7 +288,7 @@ func TestMovesPassAbortPhase(t *testing.T) {
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MoveAbort())
 	h.f.put("data-uk", "moves/"+host+"/generations/g/snapshot", "e1")
-	if err := movesPass(context.Background(), h.s, h.cfg); err != nil {
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
 	staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/")
