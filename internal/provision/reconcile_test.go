@@ -1,11 +1,17 @@
 package provision
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +89,27 @@ func putReplace(t *testing.T, s release.Store, key string, body []byte) {
 	if _, err := s.Put(ctx, key, body, etag); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// releaseKeys mints a throwaway release signing pair — the same helper
+// internal/domains/reconcile_test.go carries, for the same reason: the
+// production flag is signed, so a test that exercises the guard needs both
+// halves of a real key.
+func releaseKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	seedB64, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seedB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv, pub
 }
 
 func mustJSON(t *testing.T, v any) []byte {
@@ -1266,12 +1293,20 @@ func TestReconcileDeclinesTrashedApp(t *testing.T) {
 	mustGet(t, reg, "acme.go.tito.io")
 }
 
-// Trash: declining to MINT is the whole refusal — a route that already
-// exists when the app is trashed is not retired by this pass. Its record is
-// still in the bucket (present in recs), so the removal phase's "record
-// gone" trigger never fires; dropping a trashed app's routes is
-// domains.Reconcile's call alone, behind its production-flag guard.
-func TestReconcileLeavesTrashedAppsExistingRoute(t *testing.T) {
+// Trash: a route whose app is in the trash is RETIRED, on every box that
+// serves it (#340). This is provision's job and not domains.Reconcile's,
+// even though domains removes the same routes for the same reason: the
+// domains pass runs only on the box holding the housekeeper lease, so on a
+// multi-box deployment every other box kept a trashed app's route forever
+// and went on serving it — publicly, from its own edge, with the app
+// deleted. Single-box deployments were correct by accident.
+//
+// The record stays in the bucket while an app is trashed, so the removal
+// phase's "record gone" trigger never fires for it. The trash marker is the
+// second trigger, asked under exactly the same three gates: Provisioned,
+// in scope, and nothing failed to read this pass.
+func TestReconcileRemovesTrashedAppsRoute(t *testing.T) {
+	_, pub := releaseKeys(t)
 	s, sqid := setup(t)
 	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
 		t.Fatal(err)
@@ -1285,11 +1320,217 @@ func TestReconcileLeavesTrashedAppsExistingRoute(t *testing.T) {
 	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", ReleasePub: pub}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("a trashed app's route survived: %+v %v", rt, err)
+	}
+}
+
+// #340's own shape: the FAR box, the everywhere class, a static site. This
+// is the case that was live on flagship — three edges publishing a trashed
+// app's host in their edges files while the lease holder had already
+// dropped it, so even the lease holder served it again through the
+// deployment-wide host map.
+func TestReconcileRemovesTrashedEverywhereRouteOnAFarBox(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, sqid := setup(t)
+	rec := titoRecord(sqid, "site")
+	rec.Kind = "static"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := farBoxCfg()
+	cfg.ReleasePub = pub
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "site.go.tito.io")
+
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("site.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("a far box kept serving a trashed app's static route: %+v %v", rt, err)
+	}
+}
+
+// The two trash questions are NOT the same question. Declining to mint is
+// reversible and answers "true" to an unreadable marker on purpose;
+// removal is not reversible and must answer only to a marker positively
+// read and present. A pass that conflated them would let a corrupt object
+// — or a bucket writer with delete-but-not-sign — retire live routes.
+func TestReconcileKeepsTrashedAppsRouteWhenTheMarkerIsUnreadable(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	})
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	putReplace(t, s, release.AppTombstoneKey(sqid, "tito"), []byte("{not json"))
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", ReleasePub: pub}
 	if err := Reconcile(ctx, s, reg, cfg); err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, reg, "acme.go.tito.io")
+}
+
+// The production flag is why this removal lived in domains.Reconcile at
+// all: dropping every route of a production app is an outage, which is
+// exactly what the flag exists to prevent. Moving the trigger without the
+// guard would have been a regression, not a fix. Same refusal, same
+// wording, same pass-after-pass loudness as domains §1c.
+func TestReconcileNeverRemovesRoutesOfAProductionFlaggedTrashedApp(t *testing.T) {
+	priv, pub := releaseKeys(t)
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	})
+	// The flag goes on FIRST: SetProduction refuses a trashed app.
+	if err := release.SetProduction(ctx, s, priv, sqid, "tito", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.TrashApp(ctx, s, sqid, "tito", "eve@evil.example", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", ReleasePub: pub}
+	for pass := 1; pass <= 2; pass++ {
+		if err := Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		mustGet(t, reg, "acme.go.tito.io")
+	}
+	if !strings.Contains(logged.String(), "trash marker on production app") {
+		t.Errorf("no refusal logged; log was:\n%s", logged.String())
+	}
+}
+
+// flagUnreadableStore breaks exactly one read — the app's production flag —
+// the way an attacker with delete-but-not-sign, or a half-broken bucket,
+// would. Everything else reads normally, so the trash marker is perfectly
+// valid and only the flag is in doubt.
+type flagUnreadableStore struct {
+	release.Store
+	key string
+}
+
+func (s flagUnreadableStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("bucket refused the read")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// An UNREADABLE flag refuses in the same direction as an ON one, here as
+// everywhere else in this platform: the state an attacker can manufacture
+// is exactly the unreadable one.
+func TestReconcileDoesNotRemoveTrashedRoutesWhenTheProductionFlagIsUnreadable(t *testing.T) {
+	_, pub := releaseKeys(t)
+	dir, sqid := setup(t)
+	if err := CreateRecord(ctx, dir, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	})
+	if err := release.TrashApp(ctx, dir, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	s := flagUnreadableStore{Store: dir, key: release.ProductionKey(sqid, "tito")}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", ReleasePub: pub}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io")
+	if !strings.Contains(logged.String(), "cannot read the production flag") {
+		t.Errorf("no refusal logged; log was:\n%s", logged.String())
+	}
+}
+
+// A KEYLESS box acts on the marker, deliberately — domains §1c's posture,
+// carried over verbatim so the two passes cannot disagree about the same
+// app. It cannot verify a flag, and the alternative — hold every trash
+// forever wherever there is no pubkey — would break hiding entirely on
+// legitimately keyless deployments, whose owners have no way to make the
+// guard pass.
+func TestReconcileRemovesTrashedAppsRouteOnAKeylessBox(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	})
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"} // no ReleasePub
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("a keyless box kept a trashed app's route: %+v %v", rt, err)
+	}
+}
+
+// Provisioned is the flag that grants removal authority, and the trash
+// trigger does not widen it: a hand-added route this pass never adopted is
+// not this pass's to retire, whatever the app's marker says.
+func TestReconcileNeverRemovesAHandAddedRouteOfATrashedApp(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "hand.go.tito.io", Slug: "hand", Kind: "instance",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Status: "ready", // no Provisioned
+	})
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", ReleasePub: pub}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "hand.go.tito.io")
 }
 
 // Trash: an unreadable or malformed marker also declines minting — not

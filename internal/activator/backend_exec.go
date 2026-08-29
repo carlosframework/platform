@@ -60,6 +60,14 @@ type ExecBackend struct {
 	// but a carlos app is a separate binary from the release store — there is
 	// nothing sensible to invent here, and the adopt pass owns the symlinks.
 	Materialize func(ctx context.Context, host string) error
+	// Mirror, when non-nil, arms Restore's staging fallback (issue #331):
+	// a host with no replica under the ordinary instances/ prefix may have
+	// one under moves/<host>/ — a residence move's staged copy, pushed by
+	// the SOURCE box. Restore then copies it into place (own bucket, own
+	// IAM), restores as normal, and deletes the staging copy once CheckDB
+	// vouches for what it restored. Nil = the fallback does not exist,
+	// byte-identical to the pre-move behaviour.
+	Mirror lease.MirrorStore
 	// Region is the box's CARLOS placement code (CARLOS_REGION), handed to
 	// every exec child as its own CARLOS_REGION (issue #329, titogo's
 	// residence design: the app reads where it lives — e.g. to clear a move
@@ -226,11 +234,27 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 	// its MetaDirSuffix — spelled out because this package never imports
 	// litestream) as any box-wide backup replicator would use, and the lease
 	// package's activator-scoped ".activator-<db>-litestream".
-	for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
-		_ = os.Remove(p)
+	PurgeLocalDBArtifacts(dbPath, false)
+
+	// The staging fallback (issue #331): when the ordinary prefix is empty
+	// and a move staged a replica here, promote it — server-side, own
+	// bucket — and restore from the promoted copy. Precedence is the
+	// ordinary prefix ALWAYS: a host that re-lands here after moving away
+	// and back must restore its own lineage, never regress to an old
+	// staged copy (the source's cut deleted the own prefix it left behind,
+	// so a non-empty own prefix is by construction the newer story).
+	var promoted map[string]string
+	if b.Mirror != nil {
+		var err error
+		if promoted, err = b.promoteStagedReplica(ctx, host); err != nil {
+			// HARD failure, same rule as restoreReplica's own error paths
+			// (review round 1): "continuing without it" here would fall
+			// through to a FRESH boot + seed, and once that empty database
+			// replicates, the staged data is shadowed forever. A failed
+			// wake retries; a seeded ghost does not.
+			return false, fmt.Errorf("staging fallback for %s: %w", host, err)
+		}
 	}
-	_ = os.RemoveAll(dbPath + "-litestream")
-	_ = os.RemoveAll(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 
 	restored, err := restoreReplica(ctx, dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
 	if err != nil {
@@ -270,6 +294,14 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 			return false, fmt.Errorf("restored replica for %s is corrupt: %w", host, err)
 		}
 		log.Printf("activator: restored %s from s3://%s/%s", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
+		// A clean restore of a copy promoted THIS call is the moment the
+		// staging has served its purpose; a corrupt one (above)
+		// deliberately LEFT it in place as evidence, and staging that was
+		// never consulted (an abort's leftovers under a live own lineage)
+		// is not this restore's to touch.
+		if len(promoted) > 0 {
+			b.dropStagedReplica(ctx, promoted)
+		}
 	} else {
 		// Never replicated: a brand-new instance boots fresh and creates its
 		// own DB — the register-only create path (provisioning as a metadata
@@ -997,5 +1029,69 @@ func (p *childProc) Stop(ctx context.Context) error {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 		return fmt.Errorf("instance did not exit on SIGTERM; killed")
+	}
+}
+
+// movesPrefix is where a residence move stages a replica in the TARGET's
+// data bucket (instance-move spec): moves/<host>/ beside the ordinary
+// instances/ prefix. A free function so the host's move worker and this
+// package spell it identically.
+func MovesPrefix(host string) string { return "moves/" + host + "/" }
+
+// PurgeLocalDBArtifacts removes the local litestream footprint next to a
+// DB — WAL, SHM and both meta dirs — and, when full is true, the DB file
+// itself. Restore's pre-restore cleanup uses the partial form (the DB's
+// absence is what got us here); a residence move's cut uses the full form:
+// the activator's warm-cache trust is exactly right for crashes and exactly
+// wrong after a cut, where a stale local file would resurrect a moved-away
+// instance's history.
+func PurgeLocalDBArtifacts(dbPath string, full bool) {
+	for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		_ = os.Remove(p)
+	}
+	_ = os.RemoveAll(dbPath + "-litestream")
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
+	if full {
+		_ = os.Remove(dbPath)
+	}
+}
+
+// promoteStagedReplica copies moves/<host>/ over instances/<host>/ in this
+// box's OWN bucket when — and only when — the ordinary prefix is empty. A
+// no-op (nil error) when there is nothing staged.
+func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (map[string]string, error) {
+	// STAGING WINS when present (review round 1). A staged replica exists
+	// only while an inbound move is landing or has just landed: it was
+	// mirrored from the then-live data at cut, so it is by construction
+	// newer than any lineage this box kept from a PREVIOUS residence — the
+	// boomerang case (ie→uk→ie) that "own lineage never loses" restored
+	// months-stale data from. An abandoned move's staging can't linger to
+	// poison this: abort is two-phase, and the source deletes staging
+	// before the move clears (MoveAborting).
+	//
+	// The trailing slash on the guard listing matters: hibernatePrefix has
+	// none (path.Join), and a slashless List would let app.example.com's
+	// keys answer for app.example.co.
+	staged, err := b.Mirror.List(ctx, b.Cfg.Bucket, MovesPrefix(host))
+	if err != nil {
+		return nil, err
+	}
+	if len(staged) == 0 {
+		return nil, nil
+	}
+	log.Printf("activator: %s: promoting %d staged object(s) from %s (residence move landing)", host, len(staged), MovesPrefix(host))
+	if _, err := lease.MirrorPrefix(ctx, b.Mirror, b.Cfg.Bucket, MovesPrefix(host), b.Cfg.Bucket, b.Cfg.hibernatePrefix(host)); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+// dropStagedReplica deletes the staged keys promote just returned — no
+// third listing of a prefix this restore has already walked twice.
+// Best-effort: a leftover staging copy is storage, not a correctness
+// problem.
+func (b *ExecBackend) dropStagedReplica(ctx context.Context, staged map[string]string) {
+	for k := range staged {
+		_ = b.Mirror.Delete(ctx, b.Cfg.Bucket, k)
 	}
 }

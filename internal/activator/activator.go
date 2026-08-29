@@ -1080,6 +1080,18 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 	}
 }
 
+// Quiesced answers whether a host currently has NO live activator entry —
+// no child running, none waking, none mid-stop. The residence-move cut
+// (internal/host's move worker) gates its final mirror round on this: the
+// route's Status change retires the entry through RetireExcept, and only a
+// quiet host's replica prefix is byte-final.
+func (a *Service) Quiesced(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, live := a.entries[host]
+	return !live
+}
+
 // Shutdown checkpoints and stops every child — the agent going down takes its
 // instances with it (they're its children; leaving them orphaned would strand
 // the leases until TTL expiry and leave the sockets bound against the next
