@@ -558,7 +558,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// membership: a label naming another claimed app in the account belongs
 	// to that app. Custom-domain manifests never enter apex space (ValidHost
 	// pinned the suffix above), so this check cannot touch them.
-	if s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain {
+	//
+	// The same question answers a second one further down (the steering
+	// default), so it is asked once, here, and named: is this manifest
+	// pinned to the account's platform subdomain, or to a domain of the
+	// app's own?
+	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
+	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
 			claimed, err := s.store.HasAppIn(acct.ID, label)
 			if err != nil {
@@ -651,6 +657,43 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Kind:      strings.TrimSpace(req.Kind),
 		Addrs:     req.Addrs,
 		Health:    req.Health,
+	}
+	// A static platform host is HA by default. Static is the one serving
+	// class every platform box materializes unconditionally
+	// (provision.everywhereClass): no unit, no process, content read from
+	// the bucket channel pointer, so a far edge serves it with no home box
+	// and no backhaul. The content half of that is already true — every
+	// armed edge holds the site and its account wildcard cert. What was
+	// missing is DNS: with no opt-in the host resolves to one edge, so
+	// several healthy boxes hold the site and every visitor is sent to one
+	// of them.
+	//
+	// Scoped to the platform namespace deliberately. internal/steering's
+	// steeredHosts only ever builds latency records for hosts under the
+	// apps domain, so defaulting a custom domain's record to "latency"
+	// would write an opt-in no pass will ever honour (#306's shape); a
+	// custom domain reaches the edges by its owner's own DNS, and the
+	// console's attach guidance already tells them to CNAME the steering
+	// hostname.
+	//
+	// Scoped to static deliberately too: a home-boxed route reaches a far
+	// edge by backhaul, a different trade with a different cost, not one to
+	// make silently for every app on the deployment.
+	//
+	// And it honours v1's pool rail, the same one the PATCH door enforces
+	// with a 409 (steering needs the shared pool, because a pool's own
+	// edges are not the deployment's). A default that quietly wrote what
+	// the update door refuses would be the worse kind of inconsistency: the
+	// record would carry an opt-in nobody could have asked for through the
+	// front door, and the converger would skip it anyway.
+	//
+	// This is a value at MINT, never a converge: `carlos steering --app x
+	// --host y off` is the escape hatch, and nothing re-stamps a record
+	// that already exists. The opt-in is inert on a deployment that has not
+	// set CARLOS_STEERING_ZONE_ID, so a single-box deployment states the
+	// intent harmlessly and becomes HA the day it arms a second edge.
+	if rec.Kind == "static" && platformNamespace && rec.Pool == "" {
+		rec.Steering = "latency"
 	}
 	// The shape rails, at the door — kind vocabulary, one upstream shape per
 	// record, addr syntax, and the combinations that would wedge a host (a
