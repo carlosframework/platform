@@ -899,7 +899,8 @@ func TestSetRecordMoveTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	mv := func(mut func(*Record) error) error {
-		return SetRecordMove(ctx, s, "bab", "app", "a.go.example.com", mut)
+		_, err := SetRecordMove(ctx, s, "bab", "app", "a.go.example.com", mut)
+		return err
 	}
 	read := func() Record {
 		t.Helper()

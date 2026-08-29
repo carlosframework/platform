@@ -616,16 +616,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// dormant until some box publishes a placement code, so a console rolled
 	// ahead of its fleet changes nothing.
 	if placed == "" && region != "" {
-		if set, armed := armedPlacements(ctx, s.cfg.Releases); armed && !set[region] {
-			codes := make([]string, 0, len(set))
-			for c, armed := range set {
-				if armed {
-					codes = append(codes, c)
-				}
-			}
-			slices.Sort(codes)
+		if set, published := armedPlacements(ctx, s.cfg.Releases); published && !set[region] {
 			jsonError(w, http.StatusBadRequest,
-				"region "+region+" is not armed in this deployment — armed: "+strings.Join(codes, ", "))
+				"region "+region+" is not armed in this deployment — armed: "+armedCodes(set))
 			return
 		}
 	}

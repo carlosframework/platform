@@ -131,7 +131,12 @@ type edgesFile struct {
 // once per alias per process (cleared when the alias publishes).
 var withheldAliasSaid sync.Map
 
-func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, box, eip, region, placement string, dataBucket, dataBucketRegion string, last *[]byte) error {
+// edgesFilePass publishes one file. ident is this box's IDENTITY half of
+// the file — Box, Region, Placement, DataBucket, DataBucketRegion — built
+// once by the loop; eip is passed per pass because it is re-probed every
+// tick and held across blanks (below). Hosts are derived here.
+func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte) error {
+	box := ident.Box
 	routes, err := reg.List()
 	if err != nil {
 		return fmt.Errorf("edges: list: %w", err)
@@ -265,8 +270,8 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		}
 	}
 
-	f := edgesFile{V: 1, Box: box, EIP: eip, Region: region, Placement: placement,
-		DataBucket: dataBucket, DataBucketRegion: dataBucketRegion, Hosts: hosts}
+	f := ident
+	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
 	gate, err := json.Marshal(f)
 	if err != nil {
 		return fmt.Errorf("edges: marshal: %w", err)
@@ -380,9 +385,13 @@ func edgesFileLoop(reg *registry.Registry) {
 	// The placement code alongside it: CARLOS_REGION, the same env the
 	// reconcile pass scopes by — the two vocabularies travel in one file so
 	// a reader can join them without a second source.
-	placement := strings.TrimSpace(os.Getenv("CARLOS_REGION"))
-	dataBucket := strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET"))
-	dataBucketRegion := strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION"))
+	ident := edgesFile{
+		Box:              box,
+		Region:           region,
+		Placement:        strings.TrimSpace(os.Getenv("CARLOS_REGION")),
+		DataBucket:       strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")),
+		DataBucketRegion: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION")),
+	}
 	log.Printf("agent: edges file loop armed (5min + jitter, %s)", edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
 	delay := time.Minute
@@ -390,7 +399,7 @@ func edgesFileLoop(reg *registry.Registry) {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
 		eip := readPublicIP()
-		if err := edgesFilePass(ctx, store, reg, box, eip, region, placement, dataBucket, dataBucketRegion, &last); err != nil {
+		if err := edgesFilePass(ctx, store, reg, ident, eip, &last); err != nil {
 			log.Printf("agent: edges file pass: %v", err)
 		}
 	}

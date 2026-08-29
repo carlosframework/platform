@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 )
@@ -73,7 +74,7 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 		// any awake instance — and promoting it would hand the target a
 		// stale foreign lease. Skipped on both sides: never copied, and
 		// the destination's own copy (if any) is never deleted.
-		if r == "lock.json" {
+		if r == leaseLockName {
 			continue
 		}
 		sk, dk := srcPrefix+r, dstPrefix+r
@@ -87,7 +88,7 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	}
 	for dk := range dst {
 		r := dk[len(dstPrefix):]
-		if r == "lock.json" {
+		if r == leaseLockName {
 			continue
 		}
 		if _, ok := src[srcPrefix+r]; !ok {
@@ -100,12 +101,40 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	return changed, nil
 }
 
+// leaseLockName is the coordination file this package's own leaser keeps
+// beside every replica. MirrorPrefix's exclusion of it is lease POLICY, not
+// generic mirroring — which is why the mirror lives in this package.
+const leaseLockName = "lock.json"
+
+// DeletePrefix removes every object under prefix (the lease lock included:
+// a deleted staging area holds nothing back). The two callers are abort's
+// box half (errors surface — the abort retries) and the activator's
+// post-restore cleanup (best-effort at the call site).
+func DeletePrefix(ctx context.Context, m MirrorStore, bucket, prefix string) error {
+	objs, err := m.List(ctx, bucket, prefix)
+	if err != nil {
+		return err
+	}
+	for k := range objs {
+		if err := m.Delete(ctx, bucket, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // s3Mirror implements MirrorStore over two regional clients: reads and the
 // copy call go to the DESTINATION region's client (CopyObject executes in
 // the destination bucket's region and pulls from the source), source
 // listings to the source's.
 type s3Mirror struct {
 	src, dst *awss3.Client
+	// byBucket memoizes which client answered for a bucket, so only the
+	// FIRST List of each bucket pays the wrong-region probe — and a later
+	// transient error on the right client is not retried against a region
+	// that can only answer with a redirect.
+	mu       sync.Mutex
+	byBucket map[string]*awss3.Client
 }
 
 // NewS3Mirror builds the two-region pair with the same credential chain and
@@ -120,18 +149,14 @@ func NewS3Mirror(ctx context.Context, srcRegion, dstRegion string) (MirrorStore,
 	if err != nil {
 		return nil, err
 	}
-	return &s3Mirror{src: src, dst: dst}, nil
+	return &s3Mirror{src: src, dst: dst, byBucket: map[string]*awss3.Client{}}, nil
 }
-
-func (m *s3Mirror) client(bucketSide *awss3.Client) *awss3.Client { return bucketSide }
 
 func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix string) (map[string]string, error) {
 	out := map[string]string{}
-	var token *string
-	for {
-		resp, err := c.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
-			Bucket: &bucket, Prefix: &prefix, ContinuationToken: token,
-		})
+	pager := awss3.NewListObjectsV2Paginator(c, &awss3.ListObjectsV2Input{Bucket: &bucket, Prefix: &prefix})
+	for pager.HasMorePages() {
+		resp, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -145,22 +170,33 @@ func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix str
 			}
 			out[*o.Key] = et
 		}
-		if resp.IsTruncated == nil || !*resp.IsTruncated || resp.NextContinuationToken == nil {
-			return out, nil
-		}
-		token = resp.NextContinuationToken
 	}
+	return out, nil
 }
 
-// List tries the destination client first and falls back to the source's —
-// the two buckets live in different regions and the caller does not say
-// which side a bucket is on. A region-mismatch answer from S3 is an error,
-// so the fallback is unambiguous.
+// List routes by memoized bucket→client binding: the interface's caller
+// never says which region a bucket lives in, so the FIRST touch of a bucket
+// probes source-then-destination (a wrong-region List is an error, so the
+// probe is unambiguous) and the winner is remembered.
 func (m *s3Mirror) List(ctx context.Context, bucket, prefix string) (map[string]string, error) {
-	if out, err := m.list(ctx, m.src, bucket, prefix); err == nil {
-		return out, nil
+	m.mu.Lock()
+	c := m.byBucket[bucket]
+	m.mu.Unlock()
+	if c != nil {
+		return m.list(ctx, c, bucket, prefix)
 	}
-	return m.list(ctx, m.dst, bucket, prefix)
+	out, err := m.list(ctx, m.src, bucket, prefix)
+	c = m.src
+	if err != nil {
+		if out, err = m.list(ctx, m.dst, bucket, prefix); err != nil {
+			return nil, err
+		}
+		c = m.dst
+	}
+	m.mu.Lock()
+	m.byBucket[bucket] = c
+	m.mu.Unlock()
+	return out, nil
 }
 
 func (m *s3Mirror) Copy(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {

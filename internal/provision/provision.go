@@ -651,30 +651,45 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 // the record is gone, not a manufactured success for a write that touched
 // nothing.
 func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, region string) error {
+	_, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
+		rec.Region = region
+		return nil
+	})
+	return err
+}
+
+// updateRecord is the one read-CAS-put-one-retry scaffold under both
+// in-place record writers (SetRecordRegion, SetRecordMove): re-reading and
+// re-applying a narrow mutation on a lost race changes nothing about what
+// it meant. Returns the record as written.
+func updateRecord(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error) (*Record, error) {
 	key := RecordKey(acct, app, host)
-	update := func() error {
+	update := func() (*Record, error) {
 		raw, etag, err := s.Get(ctx, key)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var rec Record
 		if err := json.Unmarshal(raw, &rec); err != nil {
-			return fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+			return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 		}
-		rec.Region = region
+		if err := mut(&rec); err != nil {
+			return nil, err
+		}
 		body, err := json.Marshal(rec)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		_, err = s.Put(ctx, key, body, etag)
-		return err
+		if _, err := s.Put(ctx, key, body, etag); err != nil {
+			return nil, err
+		}
+		return &rec, nil
 	}
-	if err := update(); errors.Is(err, release.ErrCASConflict) {
+	rec, err := update()
+	if errors.Is(err, release.ErrCASConflict) {
 		return update() // one retry on a lost race; a second loss surfaces
-	} else if err != nil {
-		return err
 	}
-	return nil
+	return rec, err
 }
 
 // MoveState is the record's in-flight move (issue #331). State is one of
@@ -723,36 +738,16 @@ var ErrMoveConflict = errors.New("provision: move state conflict")
 // ErrMoveConflict, which is the answer, not a race). mut sees the freshly
 // read record and either mutates it or returns the error that names why it
 // can't.
-func SetRecordMove(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error) error {
-	key := RecordKey(acct, app, host)
-	update := func() error {
-		raw, etag, err := s.Get(ctx, key)
-		if err != nil {
-			return err
-		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			return fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
-		}
-		if err := mut(&rec); err != nil {
+func SetRecordMove(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error) (*Record, error) {
+	return updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
+		if err := mut(rec); err != nil {
 			return err
 		}
 		if rec.Move != nil {
 			rec.Move.UpdatedAt = time.Now().UTC()
 		}
-		body, err := json.Marshal(rec)
-		if err != nil {
-			return err
-		}
-		_, err = s.Put(ctx, key, body, etag)
-		return err
-	}
-	if err := update(); errors.Is(err, release.ErrCASConflict) {
-		return update() // one retry on a lost race; a second loss surfaces
-	} else if err != nil {
-		return err
-	}
-	return nil
+		return nil
+	})
 }
 
 // The five transitions, each a mut for SetRecordMove. They are the ONLY

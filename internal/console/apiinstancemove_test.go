@@ -105,7 +105,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 		t.Fatalf("request while aborting = %d, want 409", code)
 	}
 	// The box's half clears it; then a fresh request proceeds.
-	if err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
 		t.Fatal(err)
 	}
 	code, _, out = rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, "")
@@ -115,7 +115,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
 		t.Fatal("re-request")
 	}
-	if err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusAccepted {

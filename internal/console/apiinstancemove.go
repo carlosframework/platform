@@ -1,7 +1,6 @@
 package console
 
 import (
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -97,6 +96,20 @@ func (s *Server) moveViewOf(rec *provision.Record) moveView {
 	}
 }
 
+// armedCodes renders the armed half of an armedPlacements answer as the
+// sorted comma list every refusal names — one spelling for the create door
+// and the move door alike.
+func armedCodes(set map[string]bool) string {
+	codes := make([]string, 0, len(set))
+	for c, armed := range set {
+		if armed {
+			codes = append(codes, c)
+		}
+	}
+	slices.Sort(codes)
+	return strings.Join(codes, ", ")
+}
+
 // homeRegionIn/Out translate between the home region's NAME (Config's
 // CONSOLE_HOME_REGION, what pickers and callers speak — issue #346) and the
 // record's "" (the unconstrained value the fleet's reconcile has always
@@ -120,7 +133,7 @@ func (s *Server) homeRegionOut(region string) string {
 // flat move view + a serial bump so the source box notices in seconds.
 func (s *Server) moveTransition(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, mut func(*provision.Record) error, okStatus int) {
 	ctx := r.Context()
-	err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, mut)
+	rec, err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, mut)
 	if errors.Is(err, provision.ErrMoveConflict) {
 		jsonError(w, http.StatusConflict, err.Error())
 		return
@@ -131,11 +144,6 @@ func (s *Server) moveTransition(w http.ResponseWriter, r *http.Request, acct *Ac
 		return
 	}
 	s.bumpSerial(ctx)
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
-	if err != nil {
-		writeJSON(w, okStatus, moveView{State: "none"})
-		return
-	}
 	writeJSON(w, okStatus, s.moveViewOf(rec))
 }
 
@@ -157,12 +165,12 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	var req struct {
 		Region string `json:"region"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, http.StatusBadRequest, "invalid JSON body")
+	if !readJSON(w, r, &req) {
 		return
 	}
-	to := s.homeRegionIn(strings.TrimSpace(req.Region))
-	if strings.TrimSpace(req.Region) == "" || !provision.ValidRegion(to) {
+	region := strings.TrimSpace(req.Region)
+	to := s.homeRegionIn(region)
+	if region == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
 		return
 	}
@@ -182,14 +190,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if !set[to] {
-		codes := make([]string, 0, len(set))
-		for c, armed := range set {
-			if armed {
-				codes = append(codes, c)
-			}
-		}
-		slices.Sort(codes)
-		jsonError(w, http.StatusBadRequest, "region "+to+" is not armed in this deployment — armed: "+strings.Join(codes, ", "))
+		jsonError(w, http.StatusBadRequest, "region "+to+" is not armed in this deployment — armed: "+armedCodes(set))
 		return
 	}
 	s.moveTransition(w, r, acct, app, host, provision.MoveRequest(to, time.Now()), http.StatusAccepted)

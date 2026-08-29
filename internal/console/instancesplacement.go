@@ -33,14 +33,12 @@ type servedBy struct {
 // capacity, and "where is this instance" is the question, not "who is its
 // write home" (that is the home map's question, internal/edge).
 type edgesFilePlacementView struct {
-	V                int                        `json:"v"`
-	Box              string                     `json:"box"`
-	EIP              string                     `json:"eip"`
-	Region           string                     `json:"region"`
-	Placement        string                     `json:"placement"`
-	DataBucket       string                     `json:"data_bucket"`
-	DataBucketRegion string                     `json:"data_bucket_region"`
-	Hosts            map[string]json.RawMessage `json:"hosts"`
+	V         int                        `json:"v"`
+	Box       string                     `json:"box"`
+	EIP       string                     `json:"eip"`
+	Region    string                     `json:"region"`
+	Placement string                     `json:"placement"`
+	Hosts     map[string]json.RawMessage `json:"hosts"`
 }
 
 // loadEdgesJoin folds every readable edges file into host → the boxes that
