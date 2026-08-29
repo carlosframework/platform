@@ -67,6 +67,15 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	sort.Strings(rel)
 	changed := 0
 	for _, r := range rel {
+		// The lease's lock.json is COORDINATION state, not data (live
+		// rehearsal catch, 2026-08-29): the renewer rewrites it on every
+		// TTL renewal, so mirroring it makes "changed==0" unreachable for
+		// any awake instance — and promoting it would hand the target a
+		// stale foreign lease. Skipped on both sides: never copied, and
+		// the destination's own copy (if any) is never deleted.
+		if r == "lock.json" {
+			continue
+		}
 		sk, dk := srcPrefix+r, dstPrefix+r
 		if et, ok := dst[dk]; ok && et == src[sk] {
 			continue
@@ -78,6 +87,9 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	}
 	for dk := range dst {
 		r := dk[len(dstPrefix):]
+		if r == "lock.json" {
+			continue
+		}
 		if _, ok := src[srcPrefix+r]; !ok {
 			if err := m.Delete(ctx, dstBucket, dk); err != nil {
 				return changed, fmt.Errorf("mirror: delete %s: %w", dk, err)
