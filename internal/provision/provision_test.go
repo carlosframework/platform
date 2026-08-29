@@ -886,3 +886,111 @@ func TestHealthWireTagIsProbeNotHealth(t *testing.T) {
 		t.Fatalf("marshal used the collided health key: %s", b)
 	}
 }
+
+// The move transitions (issue #331): SetRecordMove is the one writer of
+// Record.Move, and each transition validates the state it leaves from. The
+// terminal MoveComplete flips Region and clears Move in ONE write.
+func TestSetRecordMoveTransitions(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{Schema: 1, Host: "a.go.example.com", Slug: "a", App: "app", Account: "bab",
+		Region: "ie", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	mv := func(mut func(*Record) error) error {
+		return SetRecordMove(ctx, s, "bab", "app", "a.go.example.com", mut)
+	}
+	read := func() Record {
+		t.Helper()
+		got, err := GetRecord(ctx, s, "bab", "app", "a.go.example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *got
+	}
+	now := time.Now()
+
+	if err := mv(MoveRequest("ie", now)); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("move to the current region = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveMarkCutting()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("cut with no move in flight = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveRequest("uk", now)); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Move == nil || got.Move.State != MovePreparing || got.Move.To != "uk" || got.Region != "ie" {
+		t.Fatalf("after request: %+v", got.Move)
+	}
+	if err := mv(MoveRequest("se", now)); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("second request while in flight = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveMarkCutting()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("cut from preparing = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MovePromoteReady(now)); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Move.State != MoveReady || got.Move.ReadyAt == nil {
+		t.Fatalf("after promote: %+v", got.Move)
+	}
+	if err := mv(MoveMarkCutting()); err != nil {
+		t.Fatal(err)
+	}
+	if err := mv(MoveAbort()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("abort from cutting = %v, want ErrMoveConflict (completes forward)", err)
+	}
+	if err := mv(MoveComplete()); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("after complete: region=%q move=%+v, want uk/nil in one write", got.Region, got.Move)
+	}
+	// Abort is two-phase: ready → aborting (cut and promote both refuse
+	// there) → cleared only by MoveAbortComplete.
+	if err := mv(MoveRequest("ie", now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mv(MovePromoteReady(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mv(MoveAbort()); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Move == nil || got.Move.State != MoveAborting {
+		t.Fatalf("after abort: %+v, want aborting", got.Move)
+	}
+	if err := mv(MoveMarkCutting()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("cut from aborting = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveAbort()); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("double abort = %v, want ErrMoveConflict", err)
+	}
+	if err := mv(MoveAbortComplete()); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Move != nil || got.Region != "uk" {
+		t.Fatalf("after abort-complete: %+v region=%q", got.Move, got.Region)
+	}
+}
+
+// A record written before the move field existed round-trips byte-identical
+// through the CAS helper's read-marshal cycle — the wire-shape rule.
+func TestMoveFieldAbsentOnPreMoveRecords(t *testing.T) {
+	raw := []byte(`{"schema":1,"host":"a.go.example.com","slug":"a","app":"app","account":"bab","region":"ie","channel":"stable","created_at":"2026-08-01T00:00:00Z"}`)
+	var rec Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Move != nil {
+		t.Fatalf("pre-move record decoded a Move: %+v", rec.Move)
+	}
+	out, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "move") {
+		t.Fatalf("re-marshal grew a move key: %s", out)
+	}
+}
