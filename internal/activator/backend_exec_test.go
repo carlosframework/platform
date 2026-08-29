@@ -2,12 +2,15 @@ package activator
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
@@ -102,4 +105,143 @@ func TestExecBackendStartChildRegion(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The staging fallback (issue #331): a host whose ordinary prefix is empty
+// restores from a move's staged copy — promoted server-side, dropped after
+// a clean restore — and the ordinary prefix ALWAYS wins when it exists.
+func TestRestoreStagingFallback(t *testing.T) {
+	ctx := context.Background()
+	b := testExecBackend(t)
+	f := newFakeMirrorStore()
+	b.Mirror = f
+
+	host := "moved.example.com"
+	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
+
+	// restoreReplica is stubbed for the WHOLE test (the real one dials S3):
+	// it restores — materializing a genuinely valid SQLite file, so CheckDB
+	// passes — exactly when the fake bucket holds objects under the prefix
+	// it was pointed at, which is the promotion's observable effect.
+	var restoredFrom []string
+	oldRestore := restoreReplica
+	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+		objs, _ := f.List(context.Background(), bucket, prefix)
+		if len(objs) == 0 {
+			return false, nil
+		}
+		restoredFrom = append(restoredFrom, bucket+"/"+prefix)
+		return true, writeMinimalSQLite(dbPath)
+	}
+	defer func() { restoreReplica = oldRestore }()
+
+	// Nothing staged, nothing own: plain fresh boot (restored=false→fresh=true).
+	fresh, err := b.Restore(ctx, rt)
+	if err != nil || !fresh {
+		t.Fatalf("empty everything: fresh=%v err=%v, want fresh boot", fresh, err)
+	}
+
+	// Staged copy present, own prefix empty: promoted then restored.
+	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/a/snapshot", "e1")
+	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
+	fresh, err = b.Restore(ctx, rt)
+	if err != nil {
+		t.Fatalf("staged restore: %v", err)
+	}
+	if fresh {
+		t.Fatal("staged restore reported a fresh boot")
+	}
+	if len(restoredFrom) != 1 || restoredFrom[0] != b.Cfg.Bucket+"/"+b.Cfg.hibernatePrefix(host) {
+		t.Fatalf("restored from %v, want the promoted ordinary prefix %s", restoredFrom, b.Cfg.hibernatePrefix(host))
+	}
+	own, _ := f.List(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
+	if len(own) != 1 {
+		t.Fatalf("promotion left own prefix = %v", own)
+	}
+	staged, _ := f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/")
+	if len(staged) != 0 {
+		t.Fatalf("staging not dropped after a clean restore: %v", staged)
+	}
+
+	// STAGING WINS (review round 1): a fresh staged copy beside a stale
+	// own lineage is the boomerang landing — the staged bytes replace the
+	// own prefix and are what gets restored.
+	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/b/newer-snapshot", "e9")
+	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
+	restoredFrom = nil
+	if _, err := b.Restore(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	own, _ = f.List(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
+	if len(own) != 1 {
+		t.Fatalf("own prefix after boomerang promote = %v, want exactly the staged copy", own)
+	}
+	for k := range own {
+		if !strings.Contains(k, "newer-snapshot") {
+			t.Fatalf("own prefix kept the stale lineage: %v", own)
+		}
+	}
+	staged, _ = f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/")
+	if len(staged) != 0 {
+		t.Fatalf("staging not dropped after the boomerang restore: %v", staged)
+	}
+
+	// A staging-fallback ERROR fails the wake — never a fresh boot + seed
+	// that would shadow the staged data forever.
+	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/c/snapshot", "eA")
+	f.failList = true
+	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
+	if _, err := b.Restore(ctx, rt); err == nil {
+		t.Fatal("List failure in the staging fallback did not fail the restore")
+	}
+	f.failList = false
+}
+
+// fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→etag.
+type fakeMirrorStore struct {
+	buckets  map[string]map[string]string
+	failList bool
+}
+
+func newFakeMirrorStore() *fakeMirrorStore {
+	return &fakeMirrorStore{buckets: map[string]map[string]string{}}
+}
+func (f *fakeMirrorStore) put(bucket, key, etag string) {
+	if f.buckets[bucket] == nil {
+		f.buckets[bucket] = map[string]string{}
+	}
+	f.buckets[bucket][key] = etag
+}
+func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]string, error) {
+	if f.failList {
+		return nil, context.DeadlineExceeded
+	}
+	out := map[string]string{}
+	for k, v := range f.buckets[bucket] {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+func (f *fakeMirrorStore) Copy(_ context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
+	f.put(dstBucket, dstKey, f.buckets[srcBucket][srcKey])
+	return nil
+}
+func (f *fakeMirrorStore) Delete(_ context.Context, bucket, key string) error {
+	delete(f.buckets[bucket], key)
+	return nil
+}
+
+// writeMinimalSQLite creates a genuinely valid empty SQLite database so
+// lease.CheckDB passes on the stubbed restore's output.
+func writeMinimalSQLite(dbPath string) error {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return err
+	}
+	if _, err := db.Exec("create table t(x)"); err != nil {
+		return err
+	}
+	return db.Close()
 }
