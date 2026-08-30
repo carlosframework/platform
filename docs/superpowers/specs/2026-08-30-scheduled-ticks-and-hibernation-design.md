@@ -213,6 +213,18 @@ measurement already recommends on its own evidence.
   stays up 15 minutes after you press run" is not worth it. Manual runs are
   ticks. **(decision — reversed during the brainstorm, after reading the
   code: the first instinct was to treat a human's press as visitor activity.)**
+- **No use of `routes.next_due` in the guard.** It looks like free extra
+  coverage — the app's own declared due time, already in the registry, already
+  read by `DueInstances` — and it is a trap. That column is written only at
+  sleep and is deliberately not cleared on wake: "the registry's stale past
+  value while the host is up is harmless" (`activator.go:1007`). A guard
+  reading it on an awake host would compare against a timestamp in the past,
+  conclude the next delivery is imminent forever, and wedge itself open. The
+  value could only be made current by probing the app on every sweep pass,
+  which is a socket round trip per idle host per tick. The guard covers
+  platform timers; app-declared schedules stay uncovered, and are fine there
+  because their intervals (hourly and up, in every case on the fleet today)
+  are far wider than any plausible idle window.
 - **No change to sidecar accounting.** It is already correct and is the
   precedent this follows.
 
