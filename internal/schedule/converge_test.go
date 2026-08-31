@@ -11,6 +11,35 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+func TestHoldsAwakeWhenTheIntervalIsInsideTheIdleWindow(t *testing.T) {
+	now := time.Unix(1788120000, 0).UTC()
+	cases := []struct {
+		name string
+		kind string
+		spec string
+		idle time.Duration
+		want bool
+	}{
+		{"tighter than the window", KindSchedule, "every 5m", 15 * time.Minute, true},
+		{"exactly the window", KindSchedule, "every 15m", 15 * time.Minute, true},
+		{"wider than the window", KindSchedule, "every 1h", 15 * time.Minute, false},
+		{"tight, short window", KindSchedule, "every 5m", 90 * time.Second, false},
+		{"a once-timer never holds", KindOnce, "at 1788130000", 15 * time.Minute, false},
+		{"hibernation not armed", KindSchedule, "every 1m", 0, false},
+		{"hourly cron", KindSchedule, "cron 0 * * * *", 15 * time.Minute, false},
+		{"every-minute cron", KindSchedule, "cron * * * * *", 15 * time.Minute, true},
+		{"unparseable spec is not a claim", KindSchedule, "banana", 15 * time.Minute, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := holdsAwake(registry.Timer{Kind: tc.kind, Spec: tc.spec}, tc.idle, now)
+			if got != tc.want {
+				t.Errorf("holdsAwake(%q, idle=%s) = %v, want %v", tc.spec, tc.idle, got, tc.want)
+			}
+		})
+	}
+}
+
 func convergeFixture(t *testing.T) (*registry.Registry, *release.DirStore) {
 	t.Helper()
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))

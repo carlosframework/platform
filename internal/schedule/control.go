@@ -122,7 +122,7 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 			http.Error(w, "registry error", http.StatusInternalServerError)
 			return
 		}
-		writeTimer(w, *row)
+		writeTimer(w, *row, now())
 	}))
 
 	mux.HandleFunc("DELETE /schedule/{name}", authed(func(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +156,11 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 			Timers []TimerStatus `json:"timers"`
 		}{Timers: []TimerStatus{}}
 		for _, row := range rows {
-			out.Timers = append(out.Timers, toStatus(row))
+			// The control socket has no view of the activator's idle window
+			// (it is reached from inside the exec child, not the box's
+			// hibernation wiring), so it makes no holds_awake claim — same
+			// as any box that predates the field.
+			out.Timers = append(out.Timers, toStatus(row, 0, now()))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(out)
@@ -164,8 +168,10 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 }
 
 // writeTimer writes one registry row as its wire TimerStatus (toStatus is
-// converge.go's — one row-to-status mapping for the whole package).
-func writeTimer(w http.ResponseWriter, r registry.Timer) {
+// converge.go's — one row-to-status mapping for the whole package). idle is
+// 0 here too, for the reason the /schedule GET handler above documents: the
+// control socket cannot see the activator's window.
+func writeTimer(w http.ResponseWriter, r registry.Timer, now time.Time) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(toStatus(r))
+	json.NewEncoder(w).Encode(toStatus(r, 0, now))
 }

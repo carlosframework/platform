@@ -794,6 +794,11 @@ func (a *Service) Owns(host string) bool {
 	return a.entries[host] != nil
 }
 
+// IdleWindow is cfg.Idle, for the box-side reporters that must tell a member
+// whether their schedule is tight enough to hold the instance resident. Read
+// only; the window is fixed at construction from CARLOS_HIBERNATE_IDLE.
+func (a *Service) IdleWindow() time.Duration { return a.cfg.Idle }
+
 // Bounce initiates a graceful stop of host's RUNNING instance so that
 // its next wake — the next request, or its schedule — respawns it with
 // a freshly composed environment. This is config delivery's restart

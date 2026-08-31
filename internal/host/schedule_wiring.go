@@ -73,6 +73,13 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			sink.Event(release.RouteAccount(rt), rt.App, rt.Host, level, msg)
 		}
 	}
+	// Zero when no activator is armed on this box: nothing hibernates, so no
+	// schedule can hold anything awake, and holdsAwake reports false for all
+	// of them.
+	var idle time.Duration
+	if svc != nil {
+		idle = svc.IdleWindow()
+	}
 	sd := &scheduleDeps{
 		runner: &schedule.Runner{
 			Reg:     reg,
@@ -81,6 +88,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			Event:   event,
 			Box:     box,
 			Build:   version.Build,
+			Idle:    idle,
 		},
 	}
 	if store == nil {
@@ -98,6 +106,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 		}
 	}
 	sd.conv = schedule.NewConverger(reg, store, box, report)
+	sd.conv.Idle = idle
 	sd.runner.Report = report
 	return sd
 }
