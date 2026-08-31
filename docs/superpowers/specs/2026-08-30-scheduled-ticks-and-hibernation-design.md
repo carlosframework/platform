@@ -158,6 +158,16 @@ earliest-due lookup joins that pre-lock batch as one query returning
 
 A host with no timers is unaffected: no row, no guard, sleep as today.
 
+**A tick-held host still converges.** The guard only skips the *sleep*; it
+must not skip the build-convergence check that runs after it. A host held
+awake by the guard never reaches a "next wake" to converge on — that is what
+the guard guarantees — so it is now in the same class as an always-awake
+sidecar host, and reaches the convergence arm on every sweep exactly as a
+sidecar does. Without this, a `carlos ship` behind a tight enough schedule
+would be served stale indefinitely. **(ruling — Paul, review round 1,
+2026-08-31, overruling an earlier "converges at its next genuine sleep"
+draft of this section that assumed a sleep the guard makes impossible.)**
+
 ### 3.3 Tell the member
 
 The box is the only place that knows both numbers — it holds the timer rows

@@ -527,7 +527,37 @@ Then in the hibernate arm, replacing the existing `if e.inflight == 0 && ...` bl
 		}
 ```
 
-Note the `continue` in the guard skips the convergence check below it for that entry, exactly as the hibernate path already does. That is correct: a host being held awake for a tick converges onto a new build at its next genuine sleep, the same as any always-awake host.
+**(overruled — Paul, review round 1, 2026-08-31)** The snippet above and the
+following paragraph originally had the guard's `continue` skip the
+convergence check below it, on the theory that a host held awake for a tick
+converges at its "next genuine sleep." That reasoning is wrong: a tick-held
+host, by construction, never reaches a next sleep — that is precisely what
+the guard guarantees — so it would serve a stale build forever after a
+`carlos ship`, with nothing else to close the gap (`Bounce` only fires on
+config change). The fix is to let the guard's decision fall through to the
+convergence check instead of skipping it:
+
+```go
+		if e.inflight == 0 && now.Sub(e.lastActive) >= a.cfg.Idle {
+			next, ok := earliest[e.host]
+			heldForTick := ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle
+			if !heldForTick {
+				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
+				a.beginStopLocked(e)
+				continue
+			}
+			// Fall through to the convergence check below: a host held awake
+			// for its schedule never reaches a "next wake" to converge on, so
+			// it is now one of the always-awake hosts that arm was written
+			// for — the same class as a sidecar host that never sleeps.
+		}
+```
+
+A tick-held host is, in other words, exactly the class the convergence arm's
+own comment already names: "the always-awake ones — notably every sidecar
+host, which never sleeps." It now reaches that arm on every sweep, the same
+as a sidecar, so a ship behind a tick-held host converges within one grace
+window rather than never.
 
 - [ ] **Step 4: Amend the one existing test the guard changes**
 

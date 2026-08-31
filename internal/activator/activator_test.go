@@ -1460,8 +1460,11 @@ func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
 	rt := testRoute(host)
 	arrangeAwake(t, a, rt)
 
-	// Next tick in 5 minutes: inside the window.
-	armTimer(t, reg, host, clk.now().Add(5*time.Minute))
+	// Arm 21 minutes out, then advance the clock 16 minutes: at sweep time
+	// the tick is 5 minutes in the FUTURE — genuinely inside the window, not
+	// merely overdue (that boundary is TestSweepKeepsHostAwakeForAnOverdueTick's
+	// job). A guard that only checked next <= now would wrongly hibernate here.
+	armTimer(t, reg, host, clk.now().Add(21*time.Minute))
 	clk.advance(16 * time.Minute) // lastActive is now well past the window
 
 	a.sweepOnce()
@@ -1531,6 +1534,54 @@ func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
 	a.mu.Unlock()
 	if e == nil || e.state != actAwake {
 		t.Fatal("host hibernated with an overdue tick pending")
+	}
+}
+
+// A host held awake by the guard never reaches a "next wake" to converge on
+// — the same gap the always-awake sidecar case closes. The guard's continue
+// must fall through to the convergence check, not skip it, or a `carlos
+// ship` behind a tick-held host is served stale indefinitely.
+func TestSweepHeldForTickStillConverges(t *testing.T) {
+	const host = "tickheld.bab.oncarlos.com"
+	a, b, clk, reg := testActivator(t, 15*time.Minute)
+	var ver atomic.Value // the live/<host> symlink target; swapped to model a ship
+	ver.Store("v1")
+	a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+	b.execVerFn = func() string { return ver.Load().(string) }
+
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// A tight schedule: next tick always inside the window, so the guard
+	// holds the host awake on every sweep from here on (an overdue row is
+	// still "inside the window" — more so, if anything).
+	armTimer(t, reg, host, clk.now().Add(5*time.Minute))
+	clk.advance(16 * time.Minute) // idle timeout reached
+
+	a.sweepOnce()
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated despite an imminent tick — guard not exercised")
+	}
+
+	// Ship: repoint the symlink while the guard still holds the host awake.
+	ver.Store("v2")
+	a.sweepOnce() // starts the grace clock only
+	if a.entryCount() != 1 {
+		t.Fatal("cycled inside the grace window")
+	}
+
+	// Past the grace window: the guard still holds (the tick is now even
+	// more overdue), but convergence must still fire — that's the fix.
+	clk.advance(ConvergeGrace + time.Second)
+	a.sweepOnce()
+	waitFor(t, "a tick-held host to still converge onto the new build", func() bool {
+		return a.entryCount() == 0
+	})
+	if !b.lastProc().isStopped() {
+		t.Fatal("stale instance's process was not stopped")
 	}
 }
 

@@ -961,12 +961,17 @@ func (a *Service) sweepOnce() {
 			// loss. The threshold is the idle window itself rather than a
 			// constant of its own: it is already the deployment's stated
 			// opinion about how long residency is worth holding.
-			if next, ok := earliest[e.host]; ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle {
+			next, ok := earliest[e.host]
+			heldForTick := ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle
+			if !heldForTick {
+				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
+				a.beginStopLocked(e)
 				continue
 			}
-			log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
-			a.beginStopLocked(e)
-			continue
+			// Fall through to the convergence check below: a host held awake
+			// for its schedule never reaches a "next wake" to converge on, so
+			// it is now one of the always-awake hosts that arm was written
+			// for — the same class as a sidecar host that never sleeps.
 		}
 		// Converge onto a shipped build. A running child never re-reads
 		// live/<host>, so once a ship repoints the symlink this awake child is
