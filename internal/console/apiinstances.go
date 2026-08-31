@@ -630,12 +630,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	channel := strings.TrimSpace(req.Channel)
 	if channel == "" {
-		// The manifest's channel, then the documented default (§3.1). An
-		// instance always names a channel: a record with an empty one would
-		// materialize a route pinned to nothing.
-		if channel = m.Channel; channel == "" {
-			channel = "stable"
+		resolved, ref := s.instanceChannel(ctx, acct.Sqid, app, m)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
 		}
+		channel = resolved
 	}
 	if !release.ValidChannel(channel) {
 		jsonError(w, http.StatusBadRequest, "invalid channel name")
@@ -729,6 +729,81 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// is serving seconds after signup instead of on the hour.
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusCreated, rec)
+}
+
+// instanceChannel answers "which channel is this record born on" for a
+// create that named none — amadan carlos/platform#5, where a brand-new app's
+// first instance landed on "stable" and the first deploy then met stable's
+// passkey, as did the obvious repair of moving it to edge.
+//
+// The rungs, in order, and why each one is above the next:
+//
+//	manifest channel  app policy, written at `carlos instances enable
+//	                  -channel`. An app that declared one is not re-decided
+//	                  here, in either direction — this is what keeps tito's
+//	                  per-customer creates landing where every sibling is.
+//	sibling records   the channel this app's OTHER instances follow, when
+//	                  they agree. A record per customer is the flagship's
+//	                  shape, and a new one quietly landing on the pipeline
+//	                  entry would serve that customer the edge build.
+//	                  canary/* siblings do not vote: a canary instance is
+//	                  made to verify a build and deleted after, so the
+//	                  throwaway must not set policy for the real one.
+//	pipeline entry    where this app's releases actually land
+//	                  (release.Pipeline.Entry), which is what `carlos
+//	                  deploy` resolves its own channel from. An app with no
+//	                  pipeline.json falls to the starter pipeline's entry,
+//	                  which is also the legacy ladder's: nothing is promoted
+//	                  ONTO edge — merging is what puts a build there.
+//
+// Two cases refuse rather than guess, because a record's channel is chosen
+// once and this door cannot take it back:
+//
+//	an unreadable pipeline is NOT an absent one (apipipeline.go's rule) — a
+//	bucket hiccup must not mint a production route by falling through, and
+//	instances that disagree have no default worth inventing (attachChannel's
+//	refusal, same words, same reason).
+//
+// A caller who named a channel never reaches here: an explicit channel is
+// the caller's decision, is shape-checked only, and costs no bucket reads.
+func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provision.Manifest) (string, *doorRefusal) {
+	if m.Channel != "" {
+		return m.Channel, nil
+	}
+	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, sqid, app, instanceListMax)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: list siblings: %v", sqid, app, err)
+		return "", &doorRefusal{http.StatusBadGateway,
+			"could not read this app's instances — try again, or pass -channel"}
+	}
+	var found []string
+	for _, rec := range recs {
+		if rung, ok := release.Rung(rec.Channel); rec.Channel == "" || (ok && rung == release.RungCanary) {
+			continue
+		}
+		if !slices.Contains(found, rec.Channel) {
+			found = append(found, rec.Channel)
+		}
+	}
+	slices.Sort(found)
+	if len(found) > 1 {
+		return "", &doorRefusal{http.StatusUnprocessableEntity,
+			"this app's instances follow several channels (" + strings.Join(found, ", ") +
+				") — pass -channel to say which one this instance follows"}
+	}
+	if len(found) == 1 {
+		return found[0], nil
+	}
+	p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: pipeline read: %v", sqid, app, err)
+		return "", &doorRefusal{http.StatusBadGateway,
+			"could not read this app's pipeline — try again, or pass -channel"}
+	}
+	if p != nil {
+		return p.Entry(), nil
+	}
+	return release.DefaultPipelineChannels()[0].Name, nil
 }
 
 // handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET, probe

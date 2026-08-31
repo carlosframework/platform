@@ -794,12 +794,16 @@ var errNoStaticHost = errors.New("no static host")
 // — and it answers with the domain the console pins to the account, so this
 // client never has to know the deployment's apps domain to build the host.
 //
-// Then the record, carrying the kind and — the rail that must not bend — an
-// EXPLICIT channel. An omitted one is defaulted by the door to the
-// manifest's, then to "stable", while a fresh app's pipeline entry is
-// "edge": that record would follow a channel nothing ever promotes to, and
-// no door can change a record's channel afterwards. Repairing exactly that
-// took a raw bucket write (hello.bdn, 2026-08-22).
+// Then the record, carrying the kind and — still explicit, though the door
+// no longer needs it to be — the channel this deploy resolved. The door used
+// to default an omitted channel to the manifest's and then to "stable" while
+// a fresh app's pipeline entry was "edge", so the record followed a channel
+// nothing ever promotes to; repairing one took a raw bucket write (hello.bdn,
+// 2026-08-22) and hitting it cost a first deploy a passkey (amadan #5). The
+// door now resolves the entry channel itself (instanceChannel). Passing it
+// stays right regardless: this caller has already resolved the channel it is
+// about to promote to, and a record minted on a different one would serve
+// something else.
 func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string) (string, error) {
 	m, err := sess.instancesEnable(ctx, acct, app, nil, nil)
 	if err != nil {
