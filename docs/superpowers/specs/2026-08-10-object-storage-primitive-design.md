@@ -29,6 +29,20 @@ and talk to the backend directly; a byte-proxy in the data path is a
 hop, a SPOF, and a pager, and is permanently out of scope. CARLOS owns
 provisioning, credentials, delivery, rotation, teardown.
 
+**Amended 2026-09-01 (`kind:media`, issue #375, spec
+`2026-09-01-media-serving-class-design.md`): the line above holds for
+writes and is lifted for reads.** Reads may cross the data plane through
+the edge, under an operator-granted, prefix-scoped, read-only bucket
+policy on one declared prefix of one store. Writes never do: uploads stay
+direct-to-S3 on the app's own delivered credentials, and the grant carries
+`s3:GetObject` and nothing else. The reasoning the paragraph above gives
+is exactly right about writes — a write proxy is a hop, a SPOF and a
+pager — and exactly backwards about reads, where being a cached hop in
+many regions is the whole product a CDN sells. Nothing in the delivered
+contract below changes; media serving is an additional, opt-in serving
+class over the same bucket, not a change to what an app may assume about
+its store.
+
 **The delivered contract** — everything an app may assume about its
 store: the S3 wire API, Put / Get / Delete / List on its own bucket,
 with the delivered credentials, against the delivered endpoint. Nothing
