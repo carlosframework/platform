@@ -173,6 +173,9 @@ type Backend interface {
 type DueStore interface {
 	SetNextDue(host string, due int64) error
 	DueInstances(now int64) ([]registry.Route, error)
+	// EarliestTimers is the hibernation guard's input: host -> soonest armed
+	// timer. Read with DueInstances, before the sweep takes a.mu.
+	EarliestTimers() (map[string]int64, error)
 }
 
 // Lease is a held-but-not-yet-replicating lease (wake in progress; Eleven's
@@ -926,6 +929,15 @@ func (a *Service) sweepOnce() {
 	if err != nil {
 		log.Printf("activator: due-time sweep: %v", err)
 	}
+	// The guard's input, read here for the same reason the due query is:
+	// nothing under a.mu may wait on SQLite. A failure degrades to "no
+	// timers", i.e. today's behaviour — a guard that cannot read must not
+	// pin every instance on the box awake.
+	earliest, err := a.due.EarliestTimers()
+	if err != nil {
+		log.Printf("activator: earliest-timer sweep: %v — hibernating without the schedule guard", err)
+		earliest = nil
+	}
 	a.mu.Lock()
 	cycled := 0 // build-convergence cycles started this tick (rate-limited)
 	for _, e := range a.entries {
@@ -943,6 +955,15 @@ func (a *Service) sweepOnce() {
 			continue
 		}
 		if e.inflight == 0 && now.Sub(e.lastActive) >= a.cfg.Idle {
+			// Don't sleep into an imminent tick. A wake/sleep pair is a full
+			// checkpoint-and-restore round trip; spending one to be absent
+			// for less time than we would have idled anyway is a straight
+			// loss. The threshold is the idle window itself rather than a
+			// constant of its own: it is already the deployment's stated
+			// opinion about how long residency is worth holding.
+			if next, ok := earliest[e.host]; ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle {
+				continue
+			}
 			log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
 			a.beginStopLocked(e)
 			continue

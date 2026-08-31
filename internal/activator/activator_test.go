@@ -405,6 +405,17 @@ func okHandler() http.Handler {
 	})
 }
 
+// armTimer puts one armed schedule row on host, due at next.
+func armTimer(t *testing.T, reg *registry.Registry, host string, next time.Time) {
+	t.Helper()
+	if err := reg.UpsertTimer(registry.Timer{
+		Host: host, Name: "sweep", Kind: "schedule", Spec: "every 5m",
+		Path: "/jobs/sweep", NextAt: next.Unix(), DueAt: next.Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertTimer %s: %v", host, err)
+	}
+}
+
 // waitFor polls until a condition holds — the stop path runs on its own
 // goroutine, so tests observe its completion rather than assuming it.
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -1437,6 +1448,89 @@ func TestServeScheduledWakesASleepingInstance(t *testing.T) {
 	a.mu.Unlock()
 	if e == nil || e.state != actAwake {
 		t.Fatal("instance is not awake after a scheduled delivery")
+	}
+}
+
+// The guard: a host whose next platform tick is nearer than the idle window
+// stays resident. Sleeping would buy a few minutes of absence at the price of
+// a full checkpoint-and-restore round trip, and then an immediate wake.
+func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
+	const host = "imminent.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// Next tick in 5 minutes: inside the window.
+	armTimer(t, reg, host, clk.now().Add(5*time.Minute))
+	clk.advance(16 * time.Minute) // lastActive is now well past the window
+
+	a.sweepOnce()
+
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated with a tick due inside the idle window")
+	}
+}
+
+// Beyond the window, the sleep is worth taking.
+func TestSweepHibernatesWhenTheNextTickIsFarOff(t *testing.T) {
+	const host = "faroff.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// Next tick in an hour: well beyond the window.
+	armTimer(t, reg, host, clk.now().Add(time.Hour))
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	waitFor(t, "the host to hibernate with its next tick an hour away", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
+}
+
+// A host with no timer rows is untouched by the guard — the overwhelming
+// majority of instances, and the case that must not regress.
+func TestSweepHibernatesAHostWithNoTimers(t *testing.T) {
+	const host = "untimed.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, 15*time.Minute) // no timer rows at all
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	waitFor(t, "a host with no timers to hibernate as it always did", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
+}
+
+// An overdue row (next_at already in the past — the runner has not got to it
+// yet) is the most imminent tick there is, so it holds the host too.
+func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
+	const host = "overdue.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// next_at already behind us: the runner will fire it within 15s.
+	armTimer(t, reg, host, clk.now().Add(-time.Minute))
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated with an overdue tick pending")
 	}
 }
 

@@ -234,7 +234,7 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	now := time.Date(2026, 8, 23, 13, 7, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	occurrence := now.Unix() - 5
 	r := &schedule.Runner{
 		Reg: reg, Deliver: &activatorDeliverer{svc: svc}, Token: scheduleToken(dd),
