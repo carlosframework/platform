@@ -40,14 +40,21 @@ In `internal/registry/timers_test.go`, following the file's existing setup helpe
 
 ```go
 func TestEarliestTimersPerHost(t *testing.T) {
-	r := testRegistry(t)
-	// Two rows for one host: the earliest wins.
-	must(t, r.UpsertTimer(Timer{Host: "a.example", Name: "late", Kind: "schedule", Spec: "every 1h", Path: "/x", NextAt: 5000, DueAt: 5000}))
-	must(t, r.UpsertTimer(Timer{Host: "a.example", Name: "soon", Kind: "schedule", Spec: "every 5m", Path: "/y", NextAt: 1200, DueAt: 1200}))
-	// A second host is reported independently.
-	must(t, r.UpsertTimer(Timer{Host: "b.example", Name: "only", Kind: "schedule", Spec: "every 5m", Path: "/z", NextAt: 3000, DueAt: 3000}))
-	// next_at == 0 means "not armed" and must never appear.
-	must(t, r.UpsertTimer(Timer{Host: "c.example", Name: "parked", Kind: "schedule", Spec: "every 5m", Path: "/p", NextAt: 0, DueAt: 0}))
+	r := openTestRegistry(t)
+	rows := []Timer{
+		// Two rows for one host: the earliest wins.
+		{Host: "a.example", Name: "late", Kind: "schedule", Spec: "every 1h", Path: "/x", NextAt: 5000, DueAt: 5000},
+		{Host: "a.example", Name: "soon", Kind: "schedule", Spec: "every 5m", Path: "/y", NextAt: 1200, DueAt: 1200},
+		// A second host is reported independently.
+		{Host: "b.example", Name: "only", Kind: "schedule", Spec: "every 5m", Path: "/z", NextAt: 3000, DueAt: 3000},
+		// next_at == 0 means "not armed" and must never appear.
+		{Host: "c.example", Name: "parked", Kind: "schedule", Spec: "every 5m", Path: "/p", NextAt: 0, DueAt: 0},
+	}
+	for _, tm := range rows {
+		if err := r.UpsertTimer(tm); err != nil {
+			t.Fatalf("UpsertTimer %s/%s: %v", tm.Host, tm.Name, err)
+		}
+	}
 
 	got, err := r.EarliestTimers()
 	if err != nil {
@@ -60,7 +67,7 @@ func TestEarliestTimersPerHost(t *testing.T) {
 }
 
 func TestEarliestTimersEmpty(t *testing.T) {
-	r := testRegistry(t)
+	r := openTestRegistry(t)
 	got, err := r.EarliestTimers()
 	if err != nil {
 		t.Fatalf("EarliestTimers: %v", err)
@@ -71,7 +78,7 @@ func TestEarliestTimersEmpty(t *testing.T) {
 }
 ```
 
-If `testRegistry` and `must` are not the helper names this package already uses, use whatever `timers_test.go` already calls — do not add new helpers.
+`openTestRegistry(t) *Registry` is the package's existing helper (`registry_test.go:469`) — verified, use it. There is no `must` helper in this package; the explicit error check above is the house style. `reflect` must be in the test file's imports.
 
 - [ ] **Step 2: Run the test and watch it fail**
 
@@ -152,17 +159,20 @@ In `internal/activator/activator_test.go`, using whatever harness the existing w
 // poking the instance, not a visitor. A tick that counted would make any
 // schedule tighter than the idle window a permanent keep-awake.
 func TestServeScheduledDoesNotStampActivity(t *testing.T) {
-	a, rt := testAwakeService(t) // an awake, hibernate-flagged instance route
+	const host = "tick.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt) // a real beginRequest round trip, then release
 
 	a.mu.Lock()
 	before := a.entries[rt.Host].lastActive
 	a.mu.Unlock()
 
-	advance(t, a, time.Minute) // move the test clock forward
+	clk.advance(time.Minute)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
-	if !a.ServeScheduled(rec, req, rt, okProxy()) {
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
 		t.Fatal("ServeScheduled returned false for a managed route")
 	}
 
@@ -182,17 +192,20 @@ func TestServeScheduledDoesNotStampActivity(t *testing.T) {
 // The other half of the same coin, asserted against the first so the two
 // paths can never quietly become one again — which is the bug this fixes.
 func TestServeHTTPStillStampsActivity(t *testing.T) {
-	a, rt := testAwakeService(t)
+	const host = "visitor.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
 
 	a.mu.Lock()
 	before := a.entries[rt.Host].lastActive
 	a.mu.Unlock()
 
-	advance(t, a, time.Minute)
+	clk.advance(time.Minute)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "http://carlos/", nil)
-	if !a.ServeHTTP(rec, req, rt, okProxy()) {
+	if !a.ServeHTTP(rec, req, rt, okHandler()) {
 		t.Fatal("ServeHTTP returned false for a managed route")
 	}
 
@@ -208,11 +221,13 @@ func TestServeHTTPStillStampsActivity(t *testing.T) {
 // A tick is a wake source and must stay one: an instance asleep when its
 // timer comes due has to be woken by the delivery itself.
 func TestServeScheduledWakesASleepingInstance(t *testing.T) {
-	a, rt := testSleepingService(t) // hibernate-flagged, no live entry
+	const host = "asleep.bab.oncarlos.com"
+	a, _, _, _ := testActivator(t, time.Hour) // no entries yet: the host is asleep
+	rt := testRoute(host)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
-	if !a.ServeScheduled(rec, req, rt, okProxy()) {
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
 		t.Fatal("ServeScheduled returned false for a managed route")
 	}
 	if rec.Code != http.StatusOK {
@@ -227,7 +242,14 @@ func TestServeScheduledWakesASleepingInstance(t *testing.T) {
 }
 ```
 
-Reuse the package's existing helpers for building a service, an awake entry, a sleeping route and a proxy handler rather than inventing `testAwakeService`/`okProxy`/`advance` — the names above are placeholders for whatever this file already provides. If no clock-advance helper exists, the service's `now` func is settable in tests; drive it directly.
+**The helpers above are placeholders. These are the real ones, verified in `internal/activator/activator_test.go` — use them:**
+
+- `testActivator(t *testing.T, idle time.Duration) (*Service, *fakeBackend, *fakeClock, *registry.Registry)` (line 350) — builds the Service over the fake backend with `a.now = clk.now` already wired.
+- `testRoute(host string) registry.Route` (line 363) — a hibernate-flagged instance route.
+- `clk.advance(d)` (line 339) — moves the fake clock.
+- `waitFor(t, what string, cond func() bool)` (line 387) — poll for an async stop; `beginStopLocked` runs on its own goroutine, so never assert hibernation synchronously.
+
+To arrange an awake entry, do what `newTestServiceAwake` (line 375) does: a real `beginRequest` round trip, then `release()`. For the proxy argument, pass an inline `http.HandlerFunc` that writes the status you want to assert — do not dial `testRoute`'s placeholder socket.
 
 - [ ] **Step 2: Run the tests and watch them fail**
 
@@ -342,11 +364,14 @@ Task 2 alone would turn a 5-minute schedule into 288 wake/sleep cycles a day, ea
 // stays resident. Sleeping would buy a few minutes of absence at the price of
 // a full checkpoint-and-restore round trip, and then an immediate wake.
 func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
-	a, rt := testAwakeService(t) // cfg.Idle = 15m in the harness
-	idleOut(t, a, rt)            // push lastActive past the window
+	const host = "imminent.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
 
 	// Next tick in 5 minutes: inside the window.
-	a.due = &fakeDue{earliest: map[string]int64{rt.Host: a.now().Add(5 * time.Minute).Unix()}}
+	armTimer(t, reg, host, clk.now().Add(5*time.Minute))
+	clk.advance(16 * time.Minute) // lastActive is now well past the window
 
 	a.sweepOnce()
 
@@ -360,47 +385,53 @@ func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
 
 // Beyond the window, the sleep is worth taking.
 func TestSweepHibernatesWhenTheNextTickIsFarOff(t *testing.T) {
-	a, rt := testAwakeService(t)
-	idleOut(t, a, rt)
+	const host = "faroff.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
 
 	// Next tick in an hour: well beyond the window.
-	a.due = &fakeDue{earliest: map[string]int64{rt.Host: a.now().Add(time.Hour).Unix()}}
+	armTimer(t, reg, host, clk.now().Add(time.Hour))
+	clk.advance(16 * time.Minute)
 
 	a.sweepOnce()
 
-	a.mu.Lock()
-	e := a.entries[rt.Host]
-	a.mu.Unlock()
-	if e != nil && e.state == actAwake {
-		t.Fatal("host stayed awake with its next tick an hour away")
-	}
+	waitFor(t, "the host to hibernate with its next tick an hour away", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
 }
 
 // A host with no timer rows is untouched by the guard — the overwhelming
 // majority of instances, and the case that must not regress.
 func TestSweepHibernatesAHostWithNoTimers(t *testing.T) {
-	a, rt := testAwakeService(t)
-	idleOut(t, a, rt)
-
-	a.due = &fakeDue{earliest: map[string]int64{}}
+	const host = "untimed.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, 15*time.Minute) // no timer rows at all
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	clk.advance(16 * time.Minute)
 
 	a.sweepOnce()
 
-	a.mu.Lock()
-	e := a.entries[rt.Host]
-	a.mu.Unlock()
-	if e != nil && e.state == actAwake {
-		t.Fatal("host with no timers stayed awake; the guard must not apply to it")
-	}
+	waitFor(t, "a host with no timers to hibernate as it always did", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
 }
 
 // An overdue row (next_at already in the past — the runner has not got to it
 // yet) is the most imminent tick there is, so it holds the host too.
 func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
-	a, rt := testAwakeService(t)
-	idleOut(t, a, rt)
+	const host = "overdue.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
 
-	a.due = &fakeDue{earliest: map[string]int64{rt.Host: a.now().Add(-time.Minute).Unix()}}
+	// next_at already behind us: the runner will fire it within 15s.
+	armTimer(t, reg, host, clk.now().Add(-time.Minute))
+	clk.advance(16 * time.Minute)
 
 	a.sweepOnce()
 
@@ -413,7 +444,36 @@ func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
 }
 ```
 
-Extend the package's existing `DueStore` fake with an `earliest` field and the method; if the fake is currently a struct literal with func fields, follow that shape instead.
+Write these two helpers once in `activator_test.go` and use them from all four tests (and from Task 2's, for `arrangeAwake`):
+
+```go
+// arrangeAwake drives rt's host to actAwake the way the rest of this file
+// does — a real beginRequest round trip — so lastActive is stamped and the
+// entry exists.
+func arrangeAwake(t *testing.T, a *Service, rt registry.Route) {
+	t.Helper()
+	release, err := a.beginRequest(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("beginRequest %s: %v", rt.Host, err)
+	}
+	release()
+}
+
+// armTimer puts one armed schedule row on host, due at next.
+func armTimer(t *testing.T, reg *registry.Registry, host string, next time.Time) {
+	t.Helper()
+	if err := reg.UpsertTimer(registry.Timer{
+		Host: host, Name: "sweep", Kind: "schedule", Spec: "every 5m",
+		Path: "/jobs/sweep", NextAt: next.Unix(), DueAt: next.Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertTimer %s: %v", host, err)
+	}
+}
+```
+
+`okHandler()` is the same idea for the proxy argument — an `http.Handler` writing 200 — and belongs beside them.
+
+**There is no `DueStore` fake in this package, and you do not need one.** `testActivator` (line 350) already wires a real `*registry.Registry` as the activator's `DueStore` and returns it. Insert real rows with `reg.UpsertTimer(registry.Timer{...})` and let the guard read them through the `EarliestTimers` query Task 1 added — that makes this test a genuine integration of the two halves rather than a mock of one. Arrange the awake entry as in Task 2, use `clk.advance` to push past the idle window, and assert hibernation with `waitFor` (the stop path is asynchronous).
 
 - [ ] **Step 2: Run the tests and watch them fail**
 
@@ -469,17 +529,33 @@ Then in the hibernate arm, replacing the existing `if e.inflight == 0 && ...` bl
 
 Note the `continue` in the guard skips the convergence check below it for that entry, exactly as the hibernate path already does. That is correct: a host being held awake for a tick converges onto a new build at its next genuine sleep, the same as any always-awake host.
 
-- [ ] **Step 4: Run the tests and watch them pass**
+- [ ] **Step 4: Amend the one existing test the guard changes**
+
+`internal/host/schedule_wake_test.go`'s `TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain` freezes the Runner's clock at `time.Date(2026, 8, 23, 13, 7, 0, 0, time.UTC)` while the activator in `wakeFixture` runs on real wall time. After the tick fires, `MarkTimerFired` advances the row to the next 6h occurrence *after that frozen clock* — a timestamp days in the past relative to the activator. The new guard reads that as "a tick is overdue, stay awake", and the test's step 6 ("the sweep hibernates it") would spin to its 30s deadline and fail.
+
+The guard is right and the fixture is not: in production an overdue row is the most imminent tick there is, because the runner fires it within 15s. So fix the clock, not the guard. Change the one line:
+
+```go
+	now := time.Now().UTC()
+```
+
+Every other assertion still holds — `occurrence` stays `now.Unix() - 5`, so the `X-Carlos-Schedule-At` check is unaffected, and step 5's `tm.NextAt > now.Unix()` still holds because the next 6h boundary after a real now is still ahead of it.
+
+Do not change anything else in that file; Task 4 owns it next.
+
+- [ ] **Step 5: Run the tests and watch them pass**
 
 Run: `TMPDIR=/tmp go test ./internal/activator -run TestSweep -count=1 -v`
 Expected: PASS, all four.
+Run: `TMPDIR=/tmp go test ./internal/host -run TestScheduledTickWakes -count=1 -v`
+Expected: PASS — the amended test still proves the whole wake story.
 
-- [ ] **Step 5: Full package gate, then commit**
+- [ ] **Step 6: Full package gate, then commit**
 
 ```bash
-TMPDIR=/tmp go test ./internal/activator -count=1
-gofmt -l internal/activator
-git add internal/activator/activator.go internal/activator/activator_test.go
+TMPDIR=/tmp go test ./internal/activator ./internal/host -count=1
+gofmt -l internal/activator internal/host
+git add internal/activator/activator.go internal/activator/activator_test.go internal/host/schedule_wake_test.go
 git commit -m "activator: don't hibernate into a tick due inside the idle window"
 ```
 
@@ -497,57 +573,83 @@ git commit -m "activator: don't hibernate into a tick due inside the idle window
 
 - [ ] **Step 1: Write the failing test**
 
-In `internal/host/schedule_wake_test.go`, which already fakes the activator seam:
+In `internal/host/schedule_wake_test.go`. `lastActive` is unexported and lives in another package, so this test asserts the *behaviour* that flows from it rather than the field — which is the better test anyway, because it is the bug stated as an observation:
 
 ```go
-// The deliverer must route through the non-stamping door. This is the whole
-// fix: same wake, same hold, no activity credit.
-func TestDelivererUsesServeScheduled(t *testing.T) {
-	svc := newTestActivator(t) // real *activator.Service over fakes
-	d := &activatorDeliverer{svc: svc}
-	rt := testInstanceRoute(t, svc)
-
-	before := lastActiveOf(t, svc, rt.Host)
-	advanceClock(t, svc, time.Minute)
-
-	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
-	status, err := d.Deliver(context.Background(), rt, req)
+// The bug, as a test: a schedule that fires more often than the idle window
+// used to pin its instance awake forever, because each tick stamped activity
+// and bought another full window. With the tick activity-invisible, the
+// instance sleeps between ticks and wakes again for the next one.
+//
+// No timer rows are armed here, deliberately: this exercises the delivery
+// leg alone. The sweep guard (which reads the timers table) would correctly
+// hold a host awake for a tick due this soon, and that is Task 3's test.
+func TestDeliveryDoesNotHoldTheInstanceAwake(t *testing.T) {
+	const host = "ticky.bab.oncarlos.com"
+	const idle = 300 * time.Millisecond
+	reg, inst, svc, _ := wakeFixture(t, host, idle, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	rt, err := reg.Get(host)
 	if err != nil {
-		t.Fatalf("Deliver: %v", err)
+		t.Fatalf("get route: %v", err)
 	}
-	if status != 204 {
-		t.Fatalf("status = %d, want 204", status)
+	d := &activatorDeliverer{svc: svc}
+
+	// Tick twice per idle window for a few windows. Under the old accounting
+	// the instance could never reach the sweep's threshold; now it does,
+	// between ticks, and the next tick wakes it again.
+	deadline := time.Now().Add(20 * time.Second)
+	for inst.startCount() < 2 && time.Now().Before(deadline) {
+		req := httptest.NewRequest(http.MethodPost, "http://carlos/jobs/sweep", nil)
+		if _, err := d.Deliver(context.Background(), *rt, req); err != nil {
+			t.Fatalf("Deliver: %v", err)
+		}
+		time.Sleep(idle / 2)
 	}
-	if got := lastActiveOf(t, svc, rt.Host); !got.Equal(before) {
-		t.Errorf("delivery stamped activity (%v -> %v); it must go through ServeScheduled", before, got)
+	if n := inst.startCount(); n < 2 {
+		t.Fatalf("the instance started %d time(s): it never hibernated between ticks, so the tick is still buying residency", n)
 	}
 }
 
 // The app-facing half of the tick contract is untouched by any of this.
 func TestDeliveryStillCarriesScheduleAtHeader(t *testing.T) {
-	svc := newTestActivator(t)
-	d := &activatorDeliverer{svc: svc}
-	rt := testInstanceRoute(t, svc)
-
-	var seen string
-	// The instance behind rt records what it received.
-	serveInstance(t, rt, func(w http.ResponseWriter, r *http.Request) {
-		seen = r.Header.Get("X-Carlos-Schedule-At")
-		w.WriteHeader(204)
+	const host = "hdr.bab.oncarlos.com"
+	seen := make(chan string, 1)
+	reg, _, svc, _ := wakeFixture(t, host, time.Hour, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case seen <- r.Header.Get("X-Carlos-Schedule-At"):
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
+	rt, err := reg.Get(host)
+	if err != nil {
+		t.Fatalf("get route: %v", err)
+	}
+	d := &activatorDeliverer{svc: svc}
 
-	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://carlos/jobs/sweep", nil)
 	req.Header.Set("X-Carlos-Schedule-At", "1788126300")
-	if _, err := d.Deliver(context.Background(), rt, req); err != nil {
+	status, err := d.Deliver(context.Background(), *rt, req)
+	if err != nil {
 		t.Fatalf("Deliver: %v", err)
 	}
-	if seen != "1788126300" {
-		t.Errorf("handler saw X-Carlos-Schedule-At = %q, want it passed through unchanged", seen)
+	if status != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", status)
+	}
+	select {
+	case got := <-seen:
+		if got != "1788126300" {
+			t.Errorf("handler saw X-Carlos-Schedule-At = %q, want it passed through unchanged", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never ran")
 	}
 }
 ```
 
-Use the helpers this test file already has for standing up a service, a route and a socket-backed instance; the names above stand in for them.
+`wakeFixture(t, host, idle, handler) (*registry.Registry, *fakeInstance, *activator.Service, string)` (line 157) and `fakeInstance.startCount()` (line 108) are this file's existing helpers — verified, use them. `reg.Get(host)` returns `(*registry.Route, error)` (`internal/registry/registry.go:667`).
 
 - [ ] **Step 2: Run the tests and watch them fail**
 
@@ -792,7 +894,7 @@ func TestScheduleLsFlagsAHoldsAwakeRow(t *testing.T) {
 			HoldsAwake: true,
 		}},
 	}
-	writeInstanceSchedules(&b, inst, now) // whatever the renderer is named
+	renderScheduleInstance(&b, inst, now)
 
 	out := b.String()
 	if !strings.Contains(out, "sweep") {
@@ -814,7 +916,7 @@ func TestScheduleLsSaysNothingForAnOrdinaryRow(t *testing.T) {
 			Path: "/jobs/sync", NextAt: now.Add(time.Hour).Unix(),
 		}},
 	}
-	writeInstanceSchedules(&b, inst, now)
+	renderScheduleInstance(&b, inst, now)
 
 	if strings.Contains(b.String(), "never hibernates") {
 		t.Errorf("warned about a 6-hourly schedule:\n%s", b.String())
