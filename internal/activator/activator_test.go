@@ -10,11 +10,13 @@ package activator
 // dependency must point edge→activator only.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3993,5 +3995,82 @@ func TestChildProcStopClosesTheControlSocketWhenTheChildIsAlreadyGone(t *testing
 	}
 	if _, err := os.Stat(ctlSock); !os.IsNotExist(err) {
 		t.Fatalf("control socket after Stop on an exited child: stat err = %v, want it unlinked", err)
+	}
+}
+
+// The guard's log line fires on the TRANSITION into "held", not on every
+// sweep. A held host trips the guard on every pass — every 30s at the default
+// window — so a line per pass would bury the events an operator reads. This
+// pins the once-ness, which is the whole reason the entry carries a bool.
+func TestGuardLogsHeldOnceNotEverySweep(t *testing.T) {
+	const host = "chatty.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	armTimer(t, reg, host, clk.now().Add(21*time.Minute))
+	clk.advance(16 * time.Minute) // idle past the window; tick still 5m out
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	a.sweepOnce()
+	a.sweepOnce()
+	a.sweepOnce()
+
+	if n := strings.Count(buf.String(), "held awake"); n != 1 {
+		t.Errorf("logged %d held-awake lines over three sweeps, want exactly 1:\n%s", n, buf.String())
+	}
+	a.mu.Lock()
+	held := a.entries[host] != nil && a.entries[host].heldForTick
+	a.mu.Unlock()
+	if !held {
+		t.Error("entry does not record that it is being held for a tick")
+	}
+	// And the host is still resident: the guard did its job, quietly.
+	if strings.Contains(buf.String(), "hibernating") {
+		t.Errorf("host hibernated while held:\n%s", buf.String())
+	}
+}
+
+// A spell of being held ENDS when the host serves a request. The next spell
+// is a new event and must log again — otherwise a host that takes one visitor
+// goes quiet for the life of its entry, which is the opposite of the point.
+func TestGuardLogsAgainAfterABusyInterruption(t *testing.T) {
+	const host = "interrupted.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	armTimer(t, reg, host, clk.now().Add(21*time.Minute))
+	clk.advance(16 * time.Minute)
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	a.sweepOnce() // first spell: one line
+	if n := strings.Count(buf.String(), "held awake"); n != 1 {
+		t.Fatalf("first spell logged %d lines, want 1:\n%s", n, buf.String())
+	}
+
+	// A visitor lands. The host is no longer idle-eligible, so the sweep
+	// skips the guard entirely — this is the path that used to leave the
+	// flag stuck true.
+	release, err := a.beginRequest(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("beginRequest: %v", err)
+	}
+	a.sweepOnce() // in flight: not idle-eligible
+	release()
+	a.sweepOnce() // idle clock reset by the release: still not eligible
+
+	// Idle again, and still held: a new spell, so a second line.
+	clk.advance(16 * time.Minute)
+	a.sweepOnce()
+
+	if n := strings.Count(buf.String(), "held awake"); n != 2 {
+		t.Errorf("logged %d held-awake lines across two spells, want 2:\n%s", n, buf.String())
 	}
 }

@@ -266,6 +266,17 @@ type actEntry struct {
 	inflight   int
 	lastActive time.Time
 
+	// heldForTick is "the guard is currently keeping this host resident",
+	// carried across sweeps for one reason: so the log line fires on the
+	// TRANSITION rather than on every sweep. A held host trips the guard on
+	// every pass — every 30s at the 15m window, every 22s at 90s — and a line
+	// per pass per host would bury the events an operator actually reads.
+	// Cleared whenever the host is not idle-eligible (busy, or recently
+	// active), because the sweep skips the guard entirely on that path: a
+	// held host that took one request would otherwise stay flagged for the
+	// life of the entry and never log again.
+	heldForTick bool
+
 	rep  Rep
 	proc Proc
 
@@ -973,16 +984,34 @@ func (a *Service) sweepOnce() {
 			// constant of its own: it is already the deployment's stated
 			// opinion about how long residency is worth holding.
 			next, ok := earliest[e.host]
-			heldForTick := ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle
-			if !heldForTick {
+			hold := ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle
+			if !hold {
 				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
 				a.beginStopLocked(e)
 				continue
+			}
+			// Say so, once, when the guard first takes hold. Without this the
+			// only evidence that the guard is working is the ABSENCE of a
+			// hibernate line, which makes "confirm the window change did what
+			// we expected" an argument from silence. One line per host per
+			// spell of residency is enough to answer it positively.
+			if !e.heldForTick {
+				e.heldForTick = true
+				log.Printf("activator: %s held awake — next scheduled delivery at %s, inside the %s idle window",
+					e.host, time.Unix(next, 0).UTC().Format(time.RFC3339), a.cfg.Idle)
 			}
 			// Fall through to the convergence check below: a host held awake
 			// for its schedule never reaches a "next wake" to converge on, so
 			// it is now one of the always-awake hosts that arm was written
 			// for — the same class as a sidecar host that never sleeps.
+		} else {
+			// Busy, or recently active: this host is not idle-eligible, so
+			// the guard above did not run and whatever spell of being held it
+			// was in has ended. Clearing here is what makes the NEXT hold log
+			// again — without it, a held host that takes a single request
+			// stays flagged for the life of the entry and every later hold is
+			// silent, which is the opposite of the point.
+			e.heldForTick = false
 		}
 		// Converge onto a shipped build. A running child never re-reads
 		// live/<host>, so once a ship repoints the symlink this awake child is
