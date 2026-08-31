@@ -745,7 +745,7 @@ than writing a new one:
 func TestPurgeGuardSeesOurRecordWithMedia(t *testing.T) { … }
 ```
 
-Copy `TestPurgeGuardSeesOurRecord` (`walk_test.go:1333`) and add a
+Copy `TestPurgeGuardSeesOurRecord` (`walk_test.go:1338`) and add a
 populated `Media` block to the record it marshals.
 
 - [ ] **Step 2: Add the block to `objstore.Record`**
