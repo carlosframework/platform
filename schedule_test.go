@@ -6,6 +6,7 @@ package main
 // one client-side refusal (`-every 30s`) that must never reach the network.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -308,6 +309,48 @@ func TestRenderScheduleListNilSlices(t *testing.T) {
 	renderScheduleList(&buf, apiScheduleList{Account: "bab", App: "app"}, time.Now())
 	if buf.Len() == 0 {
 		t.Fatal("renderScheduleList wrote nothing")
+	}
+}
+
+func TestScheduleLsFlagsAHoldsAwakeRow(t *testing.T) {
+	var b bytes.Buffer
+	now := time.Unix(1788126000, 0).UTC()
+	inst := schedule.Status{
+		Schema: 1, Host: "jam.bac.oncarlos.com", Box: "annie-welding",
+		ReportedAt: now.Format(time.RFC3339),
+		Timers: []schedule.TimerStatus{{
+			Name: "sweep", Kind: schedule.KindSchedule, Spec: "every 5m",
+			Path: "/jobs/sweep", NextAt: now.Add(2 * time.Minute).Unix(),
+			LastAt: now.Add(-3 * time.Minute).Unix(), LastStatus: "204", LastMs: 1,
+			HoldsAwake: true,
+		}},
+	}
+	renderScheduleInstance(&b, inst, now)
+
+	out := b.String()
+	if !strings.Contains(out, "sweep") {
+		t.Fatalf("row missing from output:\n%s", out)
+	}
+	if !strings.Contains(out, "never hibernates") {
+		t.Errorf("no holds-awake warning in output:\n%s", out)
+	}
+}
+
+func TestScheduleLsSaysNothingForAnOrdinaryRow(t *testing.T) {
+	var b bytes.Buffer
+	now := time.Unix(1788126000, 0).UTC()
+	inst := schedule.Status{
+		Schema: 1, Host: "seapointish.bag.oncarlos.com", Box: "annie-welding",
+		ReportedAt: now.Format(time.RFC3339),
+		Timers: []schedule.TimerStatus{{
+			Name: "sync", Kind: schedule.KindSchedule, Spec: "every 6h",
+			Path: "/jobs/sync", NextAt: now.Add(time.Hour).Unix(),
+		}},
+	}
+	renderScheduleInstance(&b, inst, now)
+
+	if strings.Contains(b.String(), "never hibernates") {
+		t.Errorf("warned about a 6-hourly schedule:\n%s", b.String())
 	}
 }
 
