@@ -111,11 +111,16 @@ The hostname is `<app>-media.<sqid>.<apps-domain>`, one label, **not**
 `media.<app>.<sqid>.<apps-domain>`. The nested form is two labels under
 the account's wildcard parent, which the cert does not cover
 (`wildcard.go:231`), so it would make `wildcard.go` derive a new parent
-`*.<app>.<sqid>.<apps-domain>` and obtain a certificate *per app*. At
-Let's Encrypt's 50-certs-per-registered-domain-per-week that is a fleet
-of media apps away from a rate limit that also stops ordinary route
-minting. One label costs nothing: the account's existing wildcard already
-covers it, and `*.oncarlos.com` synthesises the DNS answer at any depth,
+`*.<app>.<sqid>.<apps-domain>` and obtain a certificate *per app*. ACME
+issuance is rate-limited per registered domain — a constraint this repo
+already codes around (`edge.go:97` keeps strangers from burning the
+quota) — so a fleet of media apps would spend that budget on certificates
+nothing needed, and the limit it eventually hits stops *ordinary route
+minting* too, not just media. Check the current limit before relying on
+any specific headroom; the point is that the nested form spends the
+budget at all. One label costs nothing: the account's existing wildcard
+already covers it, and `*.oncarlos.com` synthesises the DNS answer at any
+depth,
 so the name resolves the moment it is typed.
 
 **Public and private are told apart by path, not by configuration.**
