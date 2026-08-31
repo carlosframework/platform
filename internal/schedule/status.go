@@ -32,6 +32,13 @@ type TimerStatus struct {
 	LastStatus string `json:"last_status"`
 	LastMs     int64  `json:"last_ms"`
 	Attempts   int    `json:"attempts"`
+
+	// HoldsAwake is the box's warning: this row fires at least as often as
+	// the deployment's idle window, so its instance never hibernates between
+	// ticks and accrues instance-hours around the clock. Computed by the box,
+	// which is the only place that holds both numbers. False from a box that
+	// predates the field, and false wherever hibernation is not armed.
+	HoldsAwake bool `json:"holds_awake,omitempty"`
 }
 
 // Status is apps/<acct>/<app>/schedule-status/<host>.json (spec §4.3):

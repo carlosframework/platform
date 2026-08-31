@@ -383,6 +383,39 @@ func newTestServiceAwake(t *testing.T, host string) *Service {
 	return a
 }
 
+// arrangeAwake drives rt's host to actAwake on an already-built Service via a
+// real beginRequest/release round trip — the same arrange block
+// newTestServiceAwake uses, but against a caller-supplied Service/route
+// instead of building its own.
+func arrangeAwake(t *testing.T, a *Service, rt registry.Route) {
+	t.Helper()
+	release, err := a.beginRequest(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("beginRequest %s: %v", rt.Host, err)
+	}
+	release()
+}
+
+// okHandler is a proxy stand-in that writes 200 OK — for tests asserting
+// only that a request reached the handler, not what a real instance would
+// return.
+func okHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+// armTimer puts one armed schedule row on host, due at next.
+func armTimer(t *testing.T, reg *registry.Registry, host string, next time.Time) {
+	t.Helper()
+	if err := reg.UpsertTimer(registry.Timer{
+		Host: host, Name: "sweep", Kind: "schedule", Spec: "every 5m",
+		Path: "/jobs/sweep", NextAt: next.Unix(), DueAt: next.Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertTimer %s: %v", host, err)
+	}
+}
+
 // waitFor polls until a condition holds — the stop path runs on its own
 // goroutine, so tests observe its completion rather than assuming it.
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -1329,6 +1362,226 @@ func TestServeHTTPUnmanagedRouteReturnsFalse(t *testing.T) {
 	}
 	if acquires, _, starts := b.counts(); acquires != 0 || starts != 0 {
 		t.Fatalf("declined routes touched the backend (acquires=%d starts=%d)", acquires, starts)
+	}
+}
+
+// A scheduled tick must not move lastActive: it is the platform's own clock
+// poking the instance, not a visitor. A tick that counted would make any
+// schedule tighter than the idle window a permanent keep-awake.
+func TestServeScheduledDoesNotStampActivity(t *testing.T) {
+	const host = "tick.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt) // a real beginRequest round trip, then release
+
+	a.mu.Lock()
+	before := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	clk.advance(time.Minute)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false for a managed route")
+	}
+
+	a.mu.Lock()
+	after := a.entries[rt.Host].lastActive
+	inflight := a.entries[rt.Host].inflight
+	a.mu.Unlock()
+
+	if !after.Equal(before) {
+		t.Errorf("lastActive moved %v -> %v; a scheduled tick must not count as activity", before, after)
+	}
+	if inflight != 0 {
+		t.Errorf("inflight = %d after delivery, want 0 (the hold is released even though the stamp is not written)", inflight)
+	}
+}
+
+// The other half of the same coin, asserted against the first so the two
+// paths can never quietly become one again — which is the bug this fixes.
+func TestServeHTTPStillStampsActivity(t *testing.T) {
+	const host = "visitor.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	a.mu.Lock()
+	before := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	clk.advance(time.Minute)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://carlos/", nil)
+	if !a.ServeHTTP(rec, req, rt, okHandler()) {
+		t.Fatal("ServeHTTP returned false for a managed route")
+	}
+
+	a.mu.Lock()
+	after := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	if !after.After(before) {
+		t.Errorf("lastActive did not move on a visitor request (%v -> %v)", before, after)
+	}
+}
+
+// A tick is a wake source and must stay one: an instance asleep when its
+// timer comes due has to be woken by the delivery itself.
+func TestServeScheduledWakesASleepingInstance(t *testing.T) {
+	const host = "asleep.bab.oncarlos.com"
+	a, _, _, _ := testActivator(t, time.Hour) // no entries yet: the host is asleep
+	rt := testRoute(host)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false for a managed route")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200 — the tick must wake the instance, not be refused", rec.Code)
+	}
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("instance is not awake after a scheduled delivery")
+	}
+}
+
+// The guard: a host whose next platform tick is nearer than the idle window
+// stays resident. Sleeping would buy a few minutes of absence at the price of
+// a full checkpoint-and-restore round trip, and then an immediate wake.
+func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
+	const host = "imminent.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// Arm 21 minutes out, then advance the clock 16 minutes: at sweep time
+	// the tick is 5 minutes in the FUTURE — genuinely inside the window, not
+	// merely overdue (that boundary is TestSweepKeepsHostAwakeForAnOverdueTick's
+	// job). A guard that only checked next <= now would wrongly hibernate here.
+	armTimer(t, reg, host, clk.now().Add(21*time.Minute))
+	clk.advance(16 * time.Minute) // lastActive is now well past the window
+
+	a.sweepOnce()
+
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated with a tick due inside the idle window")
+	}
+}
+
+// Beyond the window, the sleep is worth taking.
+func TestSweepHibernatesWhenTheNextTickIsFarOff(t *testing.T) {
+	const host = "faroff.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// Next tick in an hour: well beyond the window.
+	armTimer(t, reg, host, clk.now().Add(time.Hour))
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	waitFor(t, "the host to hibernate with its next tick an hour away", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
+}
+
+// A host with no timer rows is untouched by the guard — the overwhelming
+// majority of instances, and the case that must not regress.
+func TestSweepHibernatesAHostWithNoTimers(t *testing.T) {
+	const host = "untimed.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, 15*time.Minute) // no timer rows at all
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	waitFor(t, "a host with no timers to hibernate as it always did", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
+}
+
+// An overdue row (next_at already in the past — the runner has not got to it
+// yet) is the most imminent tick there is, so it holds the host too.
+func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
+	const host = "overdue.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// next_at already behind us: the runner will fire it within 15s.
+	armTimer(t, reg, host, clk.now().Add(-time.Minute))
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated with an overdue tick pending")
+	}
+}
+
+// A host held awake by the guard never reaches a "next wake" to converge on
+// — the same gap the always-awake sidecar case closes. The guard's continue
+// must fall through to the convergence check, not skip it, or a `carlos
+// ship` behind a tick-held host is served stale indefinitely.
+func TestSweepHeldForTickStillConverges(t *testing.T) {
+	const host = "tickheld.bab.oncarlos.com"
+	a, b, clk, reg := testActivator(t, 15*time.Minute)
+	var ver atomic.Value // the live/<host> symlink target; swapped to model a ship
+	ver.Store("v1")
+	a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+	b.execVerFn = func() string { return ver.Load().(string) }
+
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// A tight schedule: next tick always inside the window, so the guard
+	// holds the host awake on every sweep from here on (an overdue row is
+	// still "inside the window" — more so, if anything).
+	armTimer(t, reg, host, clk.now().Add(5*time.Minute))
+	clk.advance(16 * time.Minute) // idle timeout reached
+
+	a.sweepOnce()
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated despite an imminent tick — guard not exercised")
+	}
+
+	// Ship: repoint the symlink while the guard still holds the host awake.
+	ver.Store("v2")
+	a.sweepOnce() // starts the grace clock only
+	if a.entryCount() != 1 {
+		t.Fatal("cycled inside the grace window")
+	}
+
+	// Past the grace window: the guard still holds (the tick is now even
+	// more overdue), but convergence must still fire — that's the fix.
+	clk.advance(ConvergeGrace + time.Second)
+	a.sweepOnce()
+	waitFor(t, "a tick-held host to still converge onto the new build", func() bool {
+		return a.entryCount() == 0
+	})
+	if !b.lastProc().isStopped() {
+		t.Fatal("stale instance's process was not stopped")
 	}
 }
 

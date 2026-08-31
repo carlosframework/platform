@@ -351,6 +351,13 @@ func renderScheduleInstance(w io.Writer, inst schedule.Status, now time.Time) {
 			last += " (" + t.LastStatus + ")"
 		}
 		fmt.Fprintf(w, "    %-*snext %s   last %s\n", nameW+2, labels[i], next, last)
+		if t.HoldsAwake {
+			// The box worked this out; we only pass it on. Worth a whole
+			// line rather than a marker on the row: the member's next
+			// question is "so what?", and the answer is what they are being
+			// billed for.
+			fmt.Fprintf(w, "    %-*sthis fires more often than the idle window, so the instance never hibernates between ticks\n", nameW+2, "")
+		}
 	}
 }
 

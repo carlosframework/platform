@@ -2,10 +2,24 @@ package schedule
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// The wire shape is additive: an object written before this field existed
+// must still parse, and read back as false.
+func TestStatusWithoutHoldsAwakeStillParses(t *testing.T) {
+	raw := []byte(`{"schema":1,"host":"h","box":"b","reported_at":"2026-08-30T21:40:05Z","timers":[{"name":"sweep","kind":"schedule","spec":"every 5m","path":"/jobs/sweep","next_at":1788126300}]}`)
+	var st Status
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("unmarshal a pre-holds_awake status: %v", err)
+	}
+	if len(st.Timers) != 1 || st.Timers[0].HoldsAwake {
+		t.Errorf("HoldsAwake = %v, want false for an object written before the field existed", st.Timers[0].HoldsAwake)
+	}
+}
 
 func TestWriteAndListStatus(t *testing.T) {
 	ctx := context.Background()

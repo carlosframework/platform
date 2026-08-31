@@ -73,6 +73,13 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			sink.Event(release.RouteAccount(rt), rt.App, rt.Host, level, msg)
 		}
 	}
+	// Zero when no activator is armed on this box: nothing hibernates, so no
+	// schedule can hold anything awake, and holdsAwake reports false for all
+	// of them.
+	var idle time.Duration
+	if svc != nil {
+		idle = svc.IdleWindow()
+	}
 	sd := &scheduleDeps{
 		runner: &schedule.Runner{
 			Reg:     reg,
@@ -81,6 +88,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			Event:   event,
 			Box:     box,
 			Build:   version.Build,
+			Idle:    idle,
 		},
 	}
 	if store == nil {
@@ -98,6 +106,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 		}
 	}
 	sd.conv = schedule.NewConverger(reg, store, box, report)
+	sd.conv.Idle = idle
 	sd.runner.Report = report
 	return sd
 }
@@ -214,8 +223,16 @@ func scheduleLegFor(sd *scheduleDeps) func(ctx context.Context) {
 // Two properties come from that and only that:
 //
 //   - a hibernating instance WAKES for its tick, exactly as it would for a
-//     visitor, and stays awake for the tick's duration because the activator's
-//     in-flight count holds it open. No separate keep-awake to get wrong.
+//     visitor, and is held awake for the tick's duration because the
+//     activator's in-flight count holds it open — but the tick earns no
+//     activity credit, so it does not by itself keep the instance awake
+//     afterwards. Separately, the sweeper's schedule guard (activator.go,
+//     sweepOnce) holds a host resident whenever its next tick is due sooner
+//     than the idle window, so a schedule firing more often than the idle
+//     window stays resident by that guard's design rather than thrashing
+//     through a wake/sleep pair on every tick. A schedule looser than the
+//     idle window is not covered by the guard and does sleep between ticks,
+//     waking again for the next one.
 //   - the tick never leaves the box: no DNS, no TLS, no edge auth, nothing an
 //     outsider could aim at the same path.
 type activatorDeliverer struct {
@@ -324,10 +341,12 @@ func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req
 	}
 	proxy := d.proxyFor(rt.Socket)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// ServeHTTP reports false for a route it does not manage (not an
-		// instance, or not hibernate-flagged); that route is proxied straight,
-		// the same call shape the edge itself uses.
-		if d.svc == nil || !d.svc.ServeHTTP(w, r, rt, proxy) {
+		// ServeScheduled, not ServeHTTP: a tick wakes the instance and is
+		// held in flight for its duration, but must not reset the idle
+		// clock. Reports false for a route it does not manage (not an
+		// instance, or not hibernate-flagged); that route is proxied
+		// straight, the same call shape the edge itself uses.
+		if d.svc == nil || !d.svc.ServeScheduled(w, r, rt, proxy) {
 			proxy.ServeHTTP(w, r)
 		}
 	})

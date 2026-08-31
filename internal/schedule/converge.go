@@ -34,6 +34,7 @@ type Converger struct {
 	Now    func() time.Time
 	Box    string                             // reported in Status.Box
 	Report func(rt registry.Route, st Status) // called for every host whose rows changed or that is unsupported; nil = no reports
+	Idle   time.Duration                      // the activator's idle window; zero when no hibernation is armed on this box
 
 	declEtag map[[2]string]string // (acct, app) → last etag seen
 	declDoc  map[[2]string]Declaration
@@ -171,7 +172,7 @@ func (c *Converger) convergeApp(ctx context.Context, acct, app string, rts []reg
 			continue
 		}
 		if changed && c.Report != nil {
-			st, err := StatusFor(c.Reg, rt, c.Box, now)
+			st, err := StatusFor(c.Reg, rt, c.Box, now, c.Idle)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -309,19 +310,31 @@ const UnsupportedUnit = "unit-backed instance — scheduled work delivers to exe
 // refuses these at `set`; this is the defence for one that slipped past it).
 const StatusNeverFires = "never fires"
 
-// StatusFor builds the host's report from its rows.
-func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.Time) (Status, error) {
+// StatusFor builds the host's report from its rows. idle is the activator's
+// idle window on this box, threaded through to holdsAwake — zero when no
+// hibernation is armed on the box at all.
+//
+// Hibernation is also armed PER ROUTE (rt.Hibernate — activator.go will not
+// sweep a host unless Hibernate && Status == "ready"), so a box-wide window
+// is not sufficient on its own: a route with Hibernate false was never
+// going to sleep, schedule or no schedule, and holds_awake must say so by
+// reporting false for every one of its rows, not by naming a tight timer
+// that changes nothing for it.
+func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.Time, idle time.Duration) (Status, error) {
 	st := Status{Schema: 1, Host: rt.Host, Box: box, ReportedAt: now.UTC().Format(time.RFC3339), Timers: []TimerStatus{}}
 	if rt.Backing == registry.BackingUnit {
 		st.Unsupported = UnsupportedUnit
 		return st, nil
+	}
+	if !rt.Hibernate {
+		idle = 0
 	}
 	rows, err := reg.TimersFor(rt.Host)
 	if err != nil {
 		return st, err
 	}
 	for _, r := range rows {
-		st.Timers = append(st.Timers, toStatus(r))
+		st.Timers = append(st.Timers, toStatus(r, idle, now))
 	}
 	return st, nil
 }
@@ -329,6 +342,48 @@ func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.T
 // toStatus maps one timers row onto its wire shape. Task 5 (the `carlos
 // schedule ls` reader / the runner's own report path) reuses this so the
 // row-to-status mapping is written once.
-func toStatus(t registry.Timer) TimerStatus {
-	return TimerStatus{Name: t.Name, Kind: t.Kind, Spec: t.Spec, Path: t.Path, NextAt: t.NextAt, DueAt: t.DueAt, LastAt: t.LastAt, LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts}
+func toStatus(t registry.Timer, idle time.Duration, now time.Time) TimerStatus {
+	return TimerStatus{
+		Name: t.Name, Kind: t.Kind, Spec: t.Spec, Path: t.Path,
+		NextAt: t.NextAt, DueAt: t.DueAt, LastAt: t.LastAt,
+		LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts,
+		HoldsAwake: holdsAwake(t, idle, now),
+	}
+}
+
+// holdsAwake reports whether t's interval is tight enough that its instance
+// never gets to sleep: the gap between consecutive occurrences is no wider
+// than idle, so the activator's guard (and, before it, the tick's own wake)
+// keeps the process resident indefinitely.
+//
+// The gap comes from two Next calls rather than Spec.Every, so a cron gets a
+// real answer instead of a special case — but for an irregular cron (e.g.
+// "0,5 * * * *": five minutes then fifty-five) that first gap is a SAMPLE,
+// not a bound: the same row can answer true at :59 and false at :01,
+// depending on when the report happens to be built. That is the direction
+// to err in — over-warning about a bill beats missing one — and is chosen
+// deliberately, not an oversight.
+//
+// idle <= 0 means hibernation is not armed — either the box has no
+// activator, or (StatusFor) the route itself has Hibernate off — so
+// nothing holds anything awake, because nothing sleeps. A once-timer fires
+// once and cannot hold anything. An unparseable spec is not evidence of a
+// problem, so it makes no claim.
+func holdsAwake(t registry.Timer, idle time.Duration, now time.Time) bool {
+	if idle <= 0 || t.Kind != KindSchedule {
+		return false
+	}
+	sp, err := ParseSpec(t.Spec)
+	if err != nil {
+		return false
+	}
+	first := sp.Next(now)
+	if first.IsZero() {
+		return false
+	}
+	second := sp.Next(first)
+	if second.IsZero() {
+		return false
+	}
+	return second.Sub(first) <= idle
 }

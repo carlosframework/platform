@@ -60,6 +60,7 @@ type Runner struct {
 	Report  func(rt registry.Route, st Status)
 	Box     string
 	Build   string
+	Idle    time.Duration // the activator's idle window; zero when no hibernation is armed on this box
 
 	// Per-host work is DETACHED from the tick: Tick launches one goroutine
 	// per host with due rows and returns without waiting for any of them.
@@ -176,7 +177,7 @@ func (r *Runner) Tick(ctx context.Context) {
 				// A report that cannot be built is a silent hole in `carlos
 				// schedule ls` — the member's only view of this box. Say so:
 				// the fires themselves still landed on the rows.
-				if st, err := StatusFor(r.Reg, rt, r.Box, r.now()); err != nil {
+				if st, err := StatusFor(r.Reg, rt, r.Box, r.now(), r.Idle); err != nil {
 					log.Printf("schedule: %s: build status report: %v", rt.Host, err)
 				} else {
 					r.Report(rt, st)
