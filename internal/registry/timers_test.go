@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -247,5 +248,43 @@ func TestDueTimersExcludesBusyHostsBeforeTheLimit(t *testing.T) {
 	// stops applying.
 	if due, _ := r.DueTimers(600, 4, []string{"busy", "quiet"}); len(due) != 0 {
 		t.Fatalf("all hosts excluded = %+v, want none", due)
+	}
+}
+
+func TestEarliestTimersPerHost(t *testing.T) {
+	r := openTestRegistry(t)
+	rows := []Timer{
+		// Two rows for one host: the earliest wins.
+		{Host: "a.example", Name: "late", Kind: "schedule", Spec: "every 1h", Path: "/x", NextAt: 5000, DueAt: 5000},
+		{Host: "a.example", Name: "soon", Kind: "schedule", Spec: "every 5m", Path: "/y", NextAt: 1200, DueAt: 1200},
+		// A second host is reported independently.
+		{Host: "b.example", Name: "only", Kind: "schedule", Spec: "every 5m", Path: "/z", NextAt: 3000, DueAt: 3000},
+		// next_at == 0 means "not armed" and must never appear.
+		{Host: "c.example", Name: "parked", Kind: "schedule", Spec: "every 5m", Path: "/p", NextAt: 0, DueAt: 0},
+	}
+	for _, tm := range rows {
+		if err := r.UpsertTimer(tm); err != nil {
+			t.Fatalf("UpsertTimer %s/%s: %v", tm.Host, tm.Name, err)
+		}
+	}
+
+	got, err := r.EarliestTimers()
+	if err != nil {
+		t.Fatalf("EarliestTimers: %v", err)
+	}
+	want := map[string]int64{"a.example": 1200, "b.example": 3000}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("EarliestTimers = %v, want %v", got, want)
+	}
+}
+
+func TestEarliestTimersEmpty(t *testing.T) {
+	r := openTestRegistry(t)
+	got, err := r.EarliestTimers()
+	if err != nil {
+		t.Fatalf("EarliestTimers: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("EarliestTimers on an empty table = %v, want empty", got)
 	}
 }

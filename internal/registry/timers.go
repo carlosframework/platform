@@ -214,3 +214,30 @@ func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (
 	}
 	return int(n), nil
 }
+
+// EarliestTimers is the hibernation guard's batch: for every host with at
+// least one armed row, the soonest next_at among them. One query, because
+// the activator's sweep reads it BEFORE taking its mutex (activator.go's
+// "nothing under a.mu should wait on SQLite") and a per-entry query inside
+// the sweep loop would put SQLite exactly where that comment forbids it.
+//
+// next_at = 0 is "not armed" — a parked cron, or a row converge wrote and
+// the runner has not yet dated — and is excluded here rather than by the
+// caller, matching DueTimers' own `next_at > 0` gate.
+func (r *Registry) EarliestTimers() (map[string]int64, error) {
+	rows, err := r.sql.Query(`SELECT host, MIN(next_at) FROM timers WHERE next_at > 0 GROUP BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var host string
+		var next int64
+		if err := rows.Scan(&host, &next); err != nil {
+			return nil, err
+		}
+		out[host] = next
+	}
+	return out, rows.Err()
+}
