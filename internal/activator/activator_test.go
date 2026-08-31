@@ -10,11 +10,13 @@ package activator
 // dependency must point edge→activator only.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3993,5 +3995,41 @@ func TestChildProcStopClosesTheControlSocketWhenTheChildIsAlreadyGone(t *testing
 	}
 	if _, err := os.Stat(ctlSock); !os.IsNotExist(err) {
 		t.Fatalf("control socket after Stop on an exited child: stat err = %v, want it unlinked", err)
+	}
+}
+
+// The guard's log line fires on the TRANSITION into "held", not on every
+// sweep. A held host trips the guard on every pass — every 30s at the default
+// window — so a line per pass would bury the events an operator reads. This
+// pins the once-ness, which is the whole reason the entry carries a bool.
+func TestGuardLogsHeldOnceNotEverySweep(t *testing.T) {
+	const host = "chatty.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	armTimer(t, reg, host, clk.now().Add(21*time.Minute))
+	clk.advance(16 * time.Minute) // idle past the window; tick still 5m out
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	a.sweepOnce()
+	a.sweepOnce()
+	a.sweepOnce()
+
+	if n := strings.Count(buf.String(), "held awake"); n != 1 {
+		t.Errorf("logged %d held-awake lines over three sweeps, want exactly 1:\n%s", n, buf.String())
+	}
+	a.mu.Lock()
+	held := a.entries[host] != nil && a.entries[host].heldForTick
+	a.mu.Unlock()
+	if !held {
+		t.Error("entry does not record that it is being held for a tick")
+	}
+	// And the host is still resident: the guard did its job, quietly.
+	if buf.String() != "" && strings.Contains(buf.String(), "hibernating") {
+		t.Errorf("host hibernated while held:\n%s", buf.String())
 	}
 }

@@ -266,6 +266,15 @@ type actEntry struct {
 	inflight   int
 	lastActive time.Time
 
+	// heldForTick is "the guard is currently keeping this host resident",
+	// carried across sweeps for one reason: so the log line fires on the
+	// TRANSITION rather than on every sweep. A held host trips the guard on
+	// every pass — every 30s at the 15m window, every 22s at 90s — and a line
+	// per pass per host would bury the events an operator actually reads.
+	// It is only ever cleared by the entry going away, because the sweep's
+	// only exit from "held" is the hibernate below it.
+	heldForTick bool
+
 	rep  Rep
 	proc Proc
 
@@ -978,6 +987,16 @@ func (a *Service) sweepOnce() {
 				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
 				a.beginStopLocked(e)
 				continue
+			}
+			// Say so, once, when the guard first takes hold. Without this the
+			// only evidence that the guard is working is the ABSENCE of a
+			// hibernate line, which makes "confirm the window change did what
+			// we expected" an argument from silence. One line per host per
+			// spell of residency is enough to answer it positively.
+			if !e.heldForTick {
+				e.heldForTick = true
+				log.Printf("activator: %s held awake — next scheduled delivery at %s, inside the %s idle window",
+					e.host, time.Unix(next, 0).UTC().Format(time.RFC3339), a.cfg.Idle)
 			}
 			// Fall through to the convergence check below: a host held awake
 			// for its schedule never reaches a "next wake" to converge on, so
