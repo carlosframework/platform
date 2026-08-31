@@ -575,18 +575,25 @@ stops it.
 ### carlos services
 
 Credentials a server holds rather than a person: a CI job that ships, a
-sidecar that reads instances. Reach is fixed at mint, so adding you to
-another account later does not widen it, and it has its own rate-limit budget.
+sidecar that reads instances, an app that mints an instance per customer at
+signup. Reach is fixed at mint, so adding you to another account later does
+not widen it, and it has its own rate-limit budget.
 
 ```sh
 carlos services create --role publish --app hello ci-shipper
 ```
 
-Pick the narrowest role that works. `publish` ships releases, `instance` is
-what a box-side reader wants, `operate` administers, and `admin` includes
-`store grant`, which mints a path-scoped IAM user; treat that one as a real
-handover. `--app` binds the credential to one app, which also means it cannot
-create apps.
+Pick the narrowest role that works. `publish` ships releases; `instance`
+provisions an app's instances — create, delete, upstreams and moves, plus its
+domains and logs — which is the role a self-serve signup path wants; `operate`
+administers; and `admin` includes `store grant`, which mints a path-scoped IAM
+user, so treat that one as a real handover. `--app` binds the credential to
+one app, which also means it cannot create apps.
+
+One door stays shut to every role: `carlos instances enable`, which writes the
+manifest bounding which domain, pool and regions an instance may be created
+in. A person enables the app once and the credential provisions inside those
+bounds afterwards.
 
 The secret prints once, same as a fleet token, and the same distinction
 applies at the other end: `rotate` refuses the credential's next call with
