@@ -383,6 +383,28 @@ func newTestServiceAwake(t *testing.T, host string) *Service {
 	return a
 }
 
+// arrangeAwake drives rt's host to actAwake on an already-built Service via a
+// real beginRequest/release round trip — the same arrange block
+// newTestServiceAwake uses, but against a caller-supplied Service/route
+// instead of building its own.
+func arrangeAwake(t *testing.T, a *Service, rt registry.Route) {
+	t.Helper()
+	release, err := a.beginRequest(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("beginRequest %s: %v", rt.Host, err)
+	}
+	release()
+}
+
+// okHandler is a proxy stand-in that writes 200 OK — for tests asserting
+// only that a request reached the handler, not what a real instance would
+// return.
+func okHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
 // waitFor polls until a condition holds — the stop path runs on its own
 // goroutine, so tests observe its completion rather than assuming it.
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -1329,6 +1351,92 @@ func TestServeHTTPUnmanagedRouteReturnsFalse(t *testing.T) {
 	}
 	if acquires, _, starts := b.counts(); acquires != 0 || starts != 0 {
 		t.Fatalf("declined routes touched the backend (acquires=%d starts=%d)", acquires, starts)
+	}
+}
+
+// A scheduled tick must not move lastActive: it is the platform's own clock
+// poking the instance, not a visitor. A tick that counted would make any
+// schedule tighter than the idle window a permanent keep-awake.
+func TestServeScheduledDoesNotStampActivity(t *testing.T) {
+	const host = "tick.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt) // a real beginRequest round trip, then release
+
+	a.mu.Lock()
+	before := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	clk.advance(time.Minute)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false for a managed route")
+	}
+
+	a.mu.Lock()
+	after := a.entries[rt.Host].lastActive
+	inflight := a.entries[rt.Host].inflight
+	a.mu.Unlock()
+
+	if !after.Equal(before) {
+		t.Errorf("lastActive moved %v -> %v; a scheduled tick must not count as activity", before, after)
+	}
+	if inflight != 0 {
+		t.Errorf("inflight = %d after delivery, want 0 (the hold is released even though the stamp is not written)", inflight)
+	}
+}
+
+// The other half of the same coin, asserted against the first so the two
+// paths can never quietly become one again — which is the bug this fixes.
+func TestServeHTTPStillStampsActivity(t *testing.T) {
+	const host = "visitor.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	a.mu.Lock()
+	before := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	clk.advance(time.Minute)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://carlos/", nil)
+	if !a.ServeHTTP(rec, req, rt, okHandler()) {
+		t.Fatal("ServeHTTP returned false for a managed route")
+	}
+
+	a.mu.Lock()
+	after := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	if !after.After(before) {
+		t.Errorf("lastActive did not move on a visitor request (%v -> %v)", before, after)
+	}
+}
+
+// A tick is a wake source and must stay one: an instance asleep when its
+// timer comes due has to be woken by the delivery itself.
+func TestServeScheduledWakesASleepingInstance(t *testing.T) {
+	const host = "asleep.bab.oncarlos.com"
+	a, _, _, _ := testActivator(t, time.Hour) // no entries yet: the host is asleep
+	rt := testRoute(host)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false for a managed route")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200 — the tick must wake the instance, not be refused", rec.Code)
+	}
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("instance is not awake after a scheduled delivery")
 	}
 }
 

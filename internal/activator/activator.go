@@ -430,10 +430,15 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 	return a
 }
 
-// beginRequest ensures the host's instance is awake and registers one in-flight
-// request against it. The returned release must be called when the request
-// finishes (it stamps last-activity, which starts the idle clock).
-func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release func(), err error) {
+// begin registers a request against rt's instance, waking it if asleep.
+//
+// stamp is what separates a visitor from the platform's own clock. Both take
+// the in-flight count — a delivery in progress must never be cut off by a
+// concurrent sweep — but only a visitor's release moves lastActive. A
+// scheduled tick that stamped would reset the idle window on every fire, so
+// any schedule tighter than that window would pin its instance awake forever
+// for however little work the handler does.
+func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (release func(), err error) {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	for {
@@ -475,7 +480,7 @@ func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release 
 			}
 			e.inflight++
 			a.mu.Unlock()
-			return a.releaseFunc(e), nil
+			return a.releaseFunc(e, stamp), nil
 
 		case actWaking:
 			ready := e.ready
@@ -508,6 +513,11 @@ func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release 
 			}
 		}
 	}
+}
+
+// beginRequest is begin for member traffic: activity counts.
+func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release func(), err error) {
+	return a.begin(ctx, rt, true)
 }
 
 // errSidecarAsleep: a sidecar-marked request arrived for a host with no awake
@@ -585,13 +595,15 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 // proxying it away would only trade a short wait for a loud lease race) —
 // and awakeCount() for the fleet status page.
 
-func (a *Service) releaseFunc(e *actEntry) func() {
+func (a *Service) releaseFunc(e *actEntry, stamp bool) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			a.mu.Lock()
 			e.inflight--
-			e.lastActive = a.now()
+			if stamp {
+				e.lastActive = a.now()
+			}
 			a.mu.Unlock()
 		})
 	}
@@ -1127,6 +1139,23 @@ func (a *Service) Shutdown(ctx context.Context) {
 // it); false means "not activator-managed — proxy straight", so the edge can
 // call it unconditionally.
 func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	return a.serve(w, r, rt, proxy, true)
+}
+
+// ServeScheduled is ServeHTTP for a platform-delivered scheduled tick: same
+// wake, same in-flight hold, same error mapping — no activity credit.
+//
+// A dedicated method rather than a wire marker like SidecarHeader, and the
+// difference is the delivery path, not taste. The sidecar dials its
+// instance's public URL, so its traffic arrives through the edge and the
+// request is the only place a signal could ride. A tick never leaves the
+// process (schedule_wiring.go: "the tick never leaves the box"), so the call
+// site IS the signal, and there is no header for an outsider to send.
+func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	return a.serve(w, r, rt, proxy, false)
+}
+
+func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {
 	// Per-host gating: only a hibernate-flagged instance is activator-managed;
 	// unflagged instances and sibling services are the edge's to proxy
 	// straight — the deploy-safety property that lets the bucket env ship
@@ -1169,7 +1198,7 @@ func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.
 	// entry stayed local — placement converges at the next sleep boundary,
 	// since its state is already in S3. Single-box v1 always wakes locally.
 
-	release, err := a.beginRequest(r.Context(), rt)
+	release, err := a.begin(r.Context(), rt, stamp)
 	if err != nil {
 		var held *errLeaseHeld
 		switch {
