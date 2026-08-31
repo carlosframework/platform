@@ -40,6 +40,33 @@ func TestHoldsAwakeWhenTheIntervalIsInsideTheIdleWindow(t *testing.T) {
 	}
 }
 
+// Hibernation is armed PER ROUTE (rt.Hibernate), not just per box: a route
+// with Hibernate off was never going to sleep, so no schedule on it can
+// hold anything awake, however tight. StatusFor must zero the window before
+// holdsAwake ever sees it — a box-wide idle window alone is not enough.
+func TestStatusForNeverClaimsHoldsAwakeOffARouteWithHibernateOff(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	rt := registry.Route{Host: "resident.bab.oncarlos.com", Kind: "instance", Account: "bab", App: "app", Status: "ready", Hibernate: false}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	now := at("2026-08-23T13:07:00Z")
+	if err := reg.UpsertTimer(registry.Timer{Host: rt.Host, Name: "sweep", Kind: KindSchedule, Spec: "every 5m", Path: "/jobs/sweep", CreatedAt: now.Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := StatusFor(reg, rt, "box1", now, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Timers) != 1 || st.Timers[0].HoldsAwake {
+		t.Fatalf("HoldsAwake = %v on a Hibernate:false route, want false regardless of the box's idle window", st.Timers[0].HoldsAwake)
+	}
+}
+
 func convergeFixture(t *testing.T) (*registry.Registry, *release.DirStore) {
 	t.Helper()
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))

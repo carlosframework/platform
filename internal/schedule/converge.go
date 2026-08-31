@@ -312,12 +312,22 @@ const StatusNeverFires = "never fires"
 
 // StatusFor builds the host's report from its rows. idle is the activator's
 // idle window on this box, threaded through to holdsAwake — zero when no
-// hibernation is armed.
+// hibernation is armed on the box at all.
+//
+// Hibernation is also armed PER ROUTE (rt.Hibernate — activator.go will not
+// sweep a host unless Hibernate && Status == "ready"), so a box-wide window
+// is not sufficient on its own: a route with Hibernate false was never
+// going to sleep, schedule or no schedule, and holds_awake must say so by
+// reporting false for every one of its rows, not by naming a tight timer
+// that changes nothing for it.
 func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.Time, idle time.Duration) (Status, error) {
 	st := Status{Schema: 1, Host: rt.Host, Box: box, ReportedAt: now.UTC().Format(time.RFC3339), Timers: []TimerStatus{}}
 	if rt.Backing == registry.BackingUnit {
 		st.Unsupported = UnsupportedUnit
 		return st, nil
+	}
+	if !rt.Hibernate {
+		idle = 0
 	}
 	rows, err := reg.TimersFor(rt.Host)
 	if err != nil {
@@ -347,10 +357,18 @@ func toStatus(t registry.Timer, idle time.Duration, now time.Time) TimerStatus {
 // keeps the process resident indefinitely.
 //
 // The gap comes from two Next calls rather than Spec.Every, so a cron gets a
-// real answer instead of a special case. idle <= 0 means hibernation is not
-// armed on this box: nothing holds anything awake, because nothing sleeps.
-// A once-timer fires once and cannot hold anything. An unparseable spec is
-// not evidence of a problem, so it makes no claim.
+// real answer instead of a special case — but for an irregular cron (e.g.
+// "0,5 * * * *": five minutes then fifty-five) that first gap is a SAMPLE,
+// not a bound: the same row can answer true at :59 and false at :01,
+// depending on when the report happens to be built. That is the direction
+// to err in — over-warning about a bill beats missing one — and is chosen
+// deliberately, not an oversight.
+//
+// idle <= 0 means hibernation is not armed — either the box has no
+// activator, or (StatusFor) the route itself has Hibernate off — so
+// nothing holds anything awake, because nothing sleeps. A once-timer fires
+// once and cannot hold anything. An unparseable spec is not evidence of a
+// problem, so it makes no claim.
 func holdsAwake(t registry.Timer, idle time.Duration, now time.Time) bool {
 	if idle <= 0 || t.Kind != KindSchedule {
 		return false
