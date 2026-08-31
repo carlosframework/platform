@@ -16,6 +16,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"path/filepath"
 	"strconv"
@@ -528,5 +529,77 @@ func TestUnixProxyKeepsTheShapeCloseIdleNeeds(t *testing.T) {
 	}
 	if _, ok := rp.Transport.(*http.Transport); !ok {
 		t.Fatal("edge.UnixProxy's Transport is no longer an *http.Transport — closeIdle is now a no-op")
+	}
+}
+
+// The bug, as a test: a schedule that fires more often than the idle window
+// used to pin its instance awake forever, because each tick stamped activity
+// and bought another full window. With the tick activity-invisible, the
+// instance sleeps between ticks and wakes again for the next one.
+//
+// No timer rows are armed here, deliberately: this exercises the delivery
+// leg alone. The sweep guard (which reads the timers table) would correctly
+// hold a host awake for a tick due this soon, and that is Task 3's test.
+func TestDeliveryDoesNotHoldTheInstanceAwake(t *testing.T) {
+	const host = "ticky.bab.oncarlos.com"
+	const idle = 300 * time.Millisecond
+	reg, inst, svc, _ := wakeFixture(t, host, idle, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	rt, err := reg.Get(host)
+	if err != nil {
+		t.Fatalf("get route: %v", err)
+	}
+	d := &activatorDeliverer{svc: svc}
+
+	// Tick twice per idle window for a few windows. Under the old accounting
+	// the instance could never reach the sweep's threshold; now it does,
+	// between ticks, and the next tick wakes it again.
+	deadline := time.Now().Add(20 * time.Second)
+	for inst.startCount() < 2 && time.Now().Before(deadline) {
+		req := httptest.NewRequest(http.MethodPost, "http://carlos/jobs/sweep", nil)
+		if _, err := d.Deliver(context.Background(), *rt, req); err != nil {
+			t.Fatalf("Deliver: %v", err)
+		}
+		time.Sleep(idle / 2)
+	}
+	if n := inst.startCount(); n < 2 {
+		t.Fatalf("the instance started %d time(s): it never hibernated between ticks, so the tick is still buying residency", n)
+	}
+}
+
+// The app-facing half of the tick contract is untouched by any of this.
+func TestDeliveryStillCarriesScheduleAtHeader(t *testing.T) {
+	const host = "hdr.bab.oncarlos.com"
+	seen := make(chan string, 1)
+	reg, _, svc, _ := wakeFixture(t, host, time.Hour, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case seen <- r.Header.Get("X-Carlos-Schedule-At"):
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	rt, err := reg.Get(host)
+	if err != nil {
+		t.Fatalf("get route: %v", err)
+	}
+	d := &activatorDeliverer{svc: svc}
+
+	req := httptest.NewRequest(http.MethodPost, "http://carlos/jobs/sweep", nil)
+	req.Header.Set("X-Carlos-Schedule-At", "1788126300")
+	status, err := d.Deliver(context.Background(), *rt, req)
+	if err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if status != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", status)
+	}
+	select {
+	case got := <-seen:
+		if got != "1788126300" {
+			t.Errorf("handler saw X-Carlos-Schedule-At = %q, want it passed through unchanged", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never ran")
 	}
 }

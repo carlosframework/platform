@@ -214,8 +214,12 @@ func scheduleLegFor(sd *scheduleDeps) func(ctx context.Context) {
 // Two properties come from that and only that:
 //
 //   - a hibernating instance WAKES for its tick, exactly as it would for a
-//     visitor, and stays awake for the tick's duration because the activator's
-//     in-flight count holds it open. No separate keep-awake to get wrong.
+//     visitor, and is held awake for the tick's duration because the
+//     activator's in-flight count holds it open — but the tick earns no
+//     activity credit, so it does not keep the instance awake afterwards.
+//     A schedule firing more often than the idle window does not pin the
+//     instance up forever; it sleeps between ticks and wakes again for the
+//     next one.
 //   - the tick never leaves the box: no DNS, no TLS, no edge auth, nothing an
 //     outsider could aim at the same path.
 type activatorDeliverer struct {
@@ -324,10 +328,12 @@ func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req
 	}
 	proxy := d.proxyFor(rt.Socket)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// ServeHTTP reports false for a route it does not manage (not an
-		// instance, or not hibernate-flagged); that route is proxied straight,
-		// the same call shape the edge itself uses.
-		if d.svc == nil || !d.svc.ServeHTTP(w, r, rt, proxy) {
+		// ServeScheduled, not ServeHTTP: a tick wakes the instance and is
+		// held in flight for its duration, but must not reset the idle
+		// clock. Reports false for a route it does not manage (not an
+		// instance, or not hibernate-flagged); that route is proxied
+		// straight, the same call shape the edge itself uses.
+		if d.svc == nil || !d.svc.ServeScheduled(w, r, rt, proxy) {
 			proxy.ServeHTTP(w, r)
 		}
 	})
