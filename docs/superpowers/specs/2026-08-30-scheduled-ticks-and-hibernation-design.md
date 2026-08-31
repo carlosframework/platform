@@ -148,7 +148,17 @@ with the idle window rather than fighting it:
 | 15m | every 5m | stays resident (today's behaviour, unchanged) |
 | 90s | every 5m | sleeps ~3.5 of every 5 minutes |
 | 90s | every 60s | stays resident |
-| 15m | every 1h | sleeps ~59 minutes |
+| 15m | every 1h | sleeps ~45 minutes |
+
+Residency is measured from each WAKE, not from each tick: a tick that wakes a
+sleeping instance stamps `lastActive` via the wake path's own stamp, so the
+instance gets one full idle window of residency starting at that wake before
+it becomes eligible to sleep again. That is why the 15m/1h row sleeps ~45
+minutes (60 minus the 15-minute window it earns on waking), not 59 (60 minus
+the one-minute tick that would apply if the clock started at delivery). Rows
+2 and 3 were already computed this way; anyone extending this table — or the
+§1 billing arithmetic that reads off it — should keep using the wake, not the
+tick, as the start of the window.
 
 **Implementation constraint, from the code as it stands:** `sweepOnce` does
 its `DueInstances` read deliberately before taking `a.mu` — "it's a registry
@@ -195,17 +205,36 @@ silent, not that it was allowed.
 
 ## 4. The consequence to be explicit about
 
-**On the flagship as configured, this change is inert.** Idle is 15m, the
-sweep is 5m, and the guard's answer at those numbers is "stay awake" — which
-is what happens now. `jam` will not begin sleeping when this lands.
+**Not every host is inert under this change — it depends which side of the
+idle window the host's schedule sits on.**
 
-That is deliberate and it is the point of the sequencing. This change runs
-under every tenant instance on every box; shipping the mechanism in a state
-where it provably alters nothing, and then turning it on with a single
-per-box env var, is a far better rollout than doing both at once and having
-one revert for two causes. The behaviour change arrives with the separate
-`CARLOS_HIBERNATE_IDLE` 15m → 90s branch, which the 2026-08-30 capacity
-measurement already recommends on its own evidence.
+A host whose schedule fires *more often* than the idle window — `jam`, 5m
+against the flagship's 15m window — is unaffected. The guard holds it
+resident for the same reason the accounting bug used to: its next tick is
+always inside the window, so the sweeper's answer is "stay awake" today and
+after this lands. `jam` will not begin sleeping when this ships.
+
+A host whose schedule fires *less often* than the idle window is not inert,
+if that host also takes visitor traffic. Before this branch, every tick —
+regardless of how far apart — reset `lastActive`, so a tick landing between
+two visits kept pushing hibernation out. After this branch a tick no longer
+resets the clock, so that host loses the extra runway its ticks used to buy
+it: it can now hibernate up to one full idle window earlier than before,
+measured from its last real visitor request rather than from whichever tick
+last happened to land. That is the fix working as designed — a tick was
+never meant to count as activity — but it is a real, observable behaviour
+change on *this* branch, not a case of "provably alters nothing". Whether the
+flagship carries any host in this shape today is exactly what §7's rollout
+check exists to establish before rolling.
+
+The sequencing that remains deliberate is narrower than "inert, then
+behaviour change": this change runs under every tenant instance on every
+box, so shipping it and confirming its effect matches §7's expectations
+before separately tightening `CARLOS_HIBERNATE_IDLE` 15m → 90s keeps the two
+changes distinguishable if something needs reverting. The idle-window
+tightening is the change that turns `jam` from "stays resident" into
+"sleeps and wakes"; this branch is the change that stops loose-schedule
+hosts getting undeserved extra runway from their ticks.
 
 **(ruling — Paul, 2026-08-30)** The two land as separate branches.
 
@@ -269,10 +298,18 @@ All of it runs without a box.
 
 ## 7. Rollout
 
-Ordinary: merge, roll the fleet, confirm inert. The confirmation is
-specific and cheap — `jam` must still be resident afterwards, and
-`seapointish` must still be doing its ten wake/sleep cycles a day. A change to
-either on this branch is a bug, not a win.
+Ordinary: merge, roll the fleet, confirm the change lands where it should
+and nowhere else — see §4, this is not a blanket "confirm inert". Two checks:
 
-The behaviour change is verified on the *next* branch, against the same two
-apps.
+- **`jam`-shaped hosts — schedule interval shorter than the box's idle
+  window — must not move at all.** `jam` itself must still be resident
+  afterwards, and `seapointish` (no schedule) must still be doing its ten
+  wake/sleep cycles a day. A change to either here is a bug, not a win.
+- **Before rolling, enumerate hosts whose schedule interval is longer than
+  the idle window.** Expect their wake/sleep cycle counts to rise slightly —
+  this branch stops their ticks buying free runway between real visits, so a
+  small rise there is the change working as designed. Only a large or
+  otherwise unexplained jump is worth investigating.
+
+The separate idle-window tightening (15m → 90s) is verified on the *next*
+branch, against the same apps.

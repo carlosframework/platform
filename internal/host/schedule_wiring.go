@@ -225,10 +225,14 @@ func scheduleLegFor(sd *scheduleDeps) func(ctx context.Context) {
 //   - a hibernating instance WAKES for its tick, exactly as it would for a
 //     visitor, and is held awake for the tick's duration because the
 //     activator's in-flight count holds it open — but the tick earns no
-//     activity credit, so it does not keep the instance awake afterwards.
-//     A schedule firing more often than the idle window does not pin the
-//     instance up forever; it sleeps between ticks and wakes again for the
-//     next one.
+//     activity credit, so it does not by itself keep the instance awake
+//     afterwards. Separately, the sweeper's schedule guard (activator.go,
+//     sweepOnce) holds a host resident whenever its next tick is due sooner
+//     than the idle window, so a schedule firing more often than the idle
+//     window stays resident by that guard's design rather than thrashing
+//     through a wake/sleep pair on every tick. A schedule looser than the
+//     idle window is not covered by the guard and does sleep between ticks,
+//     waking again for the next one.
 //   - the tick never leaves the box: no DNS, no TLS, no edge auth, nothing an
 //     outsider could aim at the same path.
 type activatorDeliverer struct {

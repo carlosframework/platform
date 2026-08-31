@@ -935,9 +935,15 @@ func (a *Service) sweepOnce() {
 		log.Printf("activator: due-time sweep: %v", err)
 	}
 	// The guard's input, read here for the same reason the due query is:
-	// nothing under a.mu may wait on SQLite. A failure degrades to "no
-	// timers", i.e. today's behaviour — a guard that cannot read must not
-	// pin every instance on the box awake.
+	// nothing under a.mu may wait on SQLite. A failure does NOT degrade to
+	// today's behaviour: earliest ends up nil, so no host is held, and a
+	// host with a schedule tighter than the idle window flips from one
+	// resident process into a wake/sleep pair every tick — a 5m schedule
+	// becomes ~288 checkpoint-and-restore traversals a day, precisely the
+	// trade the guard exists to refuse. Fail open anyway: refusing to
+	// hibernate anything until the query recovers would hold every
+	// instance on the box awake, which is worse than losing the guard for
+	// the instances that have one.
 	earliest, err := a.due.EarliestTimers()
 	if err != nil {
 		log.Printf("activator: earliest-timer sweep: %v — hibernating without the schedule guard", err)
