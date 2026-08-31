@@ -191,6 +191,13 @@ Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
 box's reconcile pass materializes the route.
 
+create stamps a channel on the record, and prints the one it chose. Named
+with --channel it is yours; omitted, it is the app's own enable channel, else
+the channel this app's other instances already follow, else its pipeline
+entry — where "carlos deploy" lands, so a brand-new app's first instance is
+deployable without a passkey. Instances that follow SEVERAL channels are
+refused rather than guessed at: pass --channel.
+
 set-channel moves ONE route onto a different release channel. The channel
 lives in the instance record, which the box converges the route from every
 pass — so this is the verb that changes it, not "carlos route --channel",
@@ -243,7 +250,7 @@ func runInstancesCreate(args []string) {
 	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
-	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then stable)")
+	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then this app's other instances, then its pipeline entry)")
 	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
 	healthPath := fs.String("health-path", "", "states the whole probe alongside --health-status: request path (default \"/\"); honoured for a single --addr too")

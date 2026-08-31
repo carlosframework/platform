@@ -538,9 +538,12 @@ func TestAPIInstanceCreateEmptyRegionAllowList(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &rec); err != nil {
 		t.Fatal(err)
 	}
-	// No manifest channel either: stable is the documented default.
-	if rec.Channel != "stable" {
-		t.Fatalf("channel = %q, want the stable default", rec.Channel)
+	// No manifest channel either, and this app has no pipeline, so the
+	// record follows the entry channel every app's releases land on.
+	// apiinstanceschannel_test.go is where that resolution is pinned; here
+	// it is only asserted so an open allow-list cannot quietly change it.
+	if rec.Channel != "edge" {
+		t.Fatalf("channel = %q, want the entry-channel default", rec.Channel)
 	}
 	if status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"beta.go.tito.io"}`); status != http.StatusCreated {
 		t.Fatalf("create with no region = %d %s, want 201", status, out)
