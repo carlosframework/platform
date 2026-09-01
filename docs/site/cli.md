@@ -103,15 +103,28 @@ so write it for the person doing a rollback at 2am.
 
 ### carlos promote
 
-Points a channel at a version you have already shipped. The ladder is
-`canary → edge → beta → stable`: beta is entered from edge and stable from
+Points a channel at a version you have already shipped.
+
+**Channels belong to the app, not to the platform.** A new app is born with
+one channel — `edge` by default — and that one channel is its production.
+More channels are opt-in, declared by a pipeline, and named whatever the app
+calls them. So there is no universal ladder to memorise: `carlos channels`
+lists what this app has, and `carlos pipeline` shows the order promotion must
+follow through them.
+
+Leave the channel off and an app with one channel promotes onto it. An app
+with several says so, and names them, rather than guessing:
+
+```sh
+carlos promote --app hello a1b2c3d          # the app's one channel
+carlos promote --app hello a1b2c3d edge     # or name it
+```
+
+An app that declares no pipeline keeps the frozen legacy ladder,
+`canary → edge → beta → stable` — beta entered from edge and stable from
 beta, so "it was signed off on beta" means something, and reaching stable
 cuts the release's semver tag. Channels named `canary/<something>` are never
 refused, because that is what the fleet itself runs on.
-
-```sh
-carlos promote --app hello a1b2c3d edge
-```
 
 Promoting the same version twice succeeds and does nothing. `--hotfix` skips
 the ladder and is an operator act: it works on the direct-bucket path only,

@@ -31,6 +31,22 @@ func TestMemberSafeWakeReason(t *testing.T) {
 			nil,
 		},
 		{
+			// skills#29: a static head under an instance route. This one is
+			// ordered BEFORE the "no adoptable head" case in the renderer,
+			// and the ordering is the whole point — materialize's sentence
+			// contains both markers, and matching the generic one first
+			// would throw away the only diagnosis that names the real
+			// problem and print the reassuring falsehood instead.
+			"a static release under an instance route",
+			errors.New(`materialize techarena.bak.platform.tito.io: the head is a static release: techarena 0.1.0 ` +
+				`is promoted on edge, but a static site is served straight off the channel pointer and has no ` +
+				`binary to run, so this route can never wake into it. A static site needs a static route: ` +
+				"`carlos instances delete --app techarena --host techarena.bak.platform.tito.io`, then " +
+				"`carlos deploy --app techarena --kind static --host techarena.bak.platform.tito.io <site-dir>`"),
+			[]string{"static release", "--kind static", "0.1.0", "carlos deploy"},
+			[]string{"nothing is promoted"}, // the contradiction that cost a real session its afternoon
+		},
+		{
 			"unknown errors keep meaning, lose layout",
 			errors.New(`seed h: fork/exec /opt/carlos/versions/ledgerpay/1.2.3/ledgerpay: permission denied`),
 			[]string{"wake failed", "permission denied", "ledgerpay"},

@@ -53,7 +53,7 @@ func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub e
 	target, err := os.Readlink(link)
 	switch {
 	case err != nil && os.IsNotExist(err):
-		return fmt.Errorf("materialize %s: no adoptable head (nothing promoted for its channel, or the head is bake-held)", host)
+		return fmt.Errorf("materialize %s: %s", host, noHeadReason(ctx, reg, s, pub, host))
 	case err != nil:
 		return fmt.Errorf("materialize %s: read live link %s: %w", host, link, err)
 	}
@@ -63,4 +63,57 @@ func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub e
 		return fmt.Errorf("materialize %s: live link %s points at %s, which does not resolve (%v) — the staged version was removed; re-promote the channel or run `carlos adopt` on the box", host, link, target, err)
 	}
 	return nil
+}
+
+// noAdoptableHead is what an absent live link means when nothing more
+// specific can be PROVEN: the channel has no pointer, the pointer would not
+// verify, or its head is sitting out a bake window. All three leave the same
+// absence behind and all three are answered the same way — wait, or promote.
+const noAdoptableHead = "no adoptable head (nothing promoted for its channel, or the head is bake-held)"
+
+// StaticHeadUnderInstance is the marker internal/activator matches to render
+// the one absent-link cause that is neither "wait" nor "promote": a channel
+// whose head is a STATIC release, under a route that execs a binary.
+// Exported so the member-facing renderer and this diagnosis cannot drift into
+// matching on different words.
+const StaticHeadUnderInstance = "the head is a static release"
+
+// noHeadReason explains an absent live link, in the member's terms where it
+// can and in the generic terms above where it cannot.
+//
+// It exists for one case the generic sentence gets actively WRONG. A static
+// release's manifest keys its artifact "site", not "<goos>-<goarch>", so
+// ensureStaged refuses to stage it ("no linux-arm64 build — skipping"), the
+// pass logs that box-side and moves on, and the link is never written. The
+// member is then told nothing is promoted for the channel while `carlos
+// channels` shows the promote that plainly did happen — two contradictory
+// true statements, and no way from either to the actual problem, which is
+// that an instance route can never serve a static site (skills#29).
+//
+// The route class is checked, not assumed: only a Kind=="instance" route
+// execs a binary, and only for one is the mismatch this names real.
+//
+// Two bucket reads, on the failure path only. A wake that already failed can
+// afford them, and nothing on the success path pays anything. Every step
+// degrades to the generic reason — a diagnosis that cannot be made must not
+// become a second, worse error on top of the first.
+func noHeadReason(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, host string) string {
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil || rt.Kind != "instance" {
+		return noAdoptableHead
+	}
+	acct, channel := RouteAccount(*rt), routeChannel(*rt)
+	ptr, err := Channel(ctx, s, pub, acct, rt.App, channel)
+	if err != nil || ptr == nil || ptr.Version == "" {
+		return noAdoptableHead // genuinely nothing promoted, or a pointer that would not verify
+	}
+	m, err := GetManifest(ctx, s, acct, rt.App, ptr.Version)
+	if err != nil || m == nil || m.Kind != "static" {
+		return noAdoptableHead
+	}
+	return fmt.Sprintf("%s: %s %s is promoted on %s, but a static site is served straight off the "+
+		"channel pointer and has no binary to run, so this route can never wake into it. "+
+		"A static site needs a static route: `carlos instances delete --app %s --host %s`, then "+
+		"`carlos deploy --app %s --kind static --host %s <site-dir>`",
+		StaticHeadUnderInstance, rt.App, ptr.Version, channel, rt.App, host, rt.App, host)
 }

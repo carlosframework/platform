@@ -1064,3 +1064,67 @@ func TestNotesFileAndNotesConflict(t *testing.T) {
 		t.Fatalf("refusal does not name --notes-file:\n%s", out)
 	}
 }
+
+// pickPromoteChannel is what makes `carlos promote <version>` legal without a
+// channel. The rule it has to hold is not "guess well" but "resolve when the
+// answer is unambiguous, and otherwise say what this app actually has" —
+// skills#29 went wrong at the second half: --help documented a four-rung
+// ladder, the app had two channels of its own, and the guess landed on a name
+// the app did not have.
+func TestPickPromoteChannel(t *testing.T) {
+	// One channel is the shape of most apps: a new app is born with exactly
+	// one, and that one is its production.
+	if ch, err := pickPromoteChannel(apiChannelsResult{Channels: []apiChannel{{Channel: "edge"}}}, "a"); err != nil || ch != "edge" {
+		t.Fatalf("one channel: %q %v", ch, err)
+	}
+
+	// The reported app: a canary someone cut this morning beside the one real
+	// channel. canary/* is a reserved per-session dead end outside any
+	// pipeline, so it must not turn an ordinary promote into an ambiguity.
+	got, err := pickPromoteChannel(apiChannelsResult{Channels: []apiChannel{
+		{Channel: "canary"}, {Channel: "edge"},
+	}}, "techarena")
+	if err != nil || got != "edge" {
+		t.Fatalf("canary beside edge: %q %v — a canary must not make the real channel ambiguous", got, err)
+	}
+
+	// A pipeline's DECLARED list wins over the promoted rows: a channel with
+	// no pointer yet is still one you may promote onto.
+	if ch, err := pickPromoteChannel(apiChannelsResult{
+		PipelineChannels: []string{"review"}, PipelineEntry: "review",
+		Channels: []apiChannel{{Channel: "edge"}},
+	}, "a"); err != nil || ch != "review" {
+		t.Fatalf("one-channel pipeline: %q %v", ch, err)
+	}
+
+	// Several: refuse, and NAME them. This is the half the reporter needed
+	// and the reason a bare default would be the wrong fix — a promote that
+	// silently picked one of these could ship to production.
+	_, err = pickPromoteChannel(apiChannelsResult{
+		PipelineChannels: []string{"edge", "beta", "stable"}, PipelineEntry: "edge",
+	}, "a")
+	if err == nil {
+		t.Fatal("a multi-channel pipeline must refuse, not pick")
+	}
+	for _, want := range []string{"edge", "beta", "stable", "entry channel is edge"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not name %q", err, want)
+		}
+	}
+
+	_, err = pickPromoteChannel(apiChannelsResult{Channels: []apiChannel{
+		{Channel: "edge"}, {Channel: "production"},
+	}}, "a")
+	if err == nil {
+		t.Fatal("two channels must refuse, not pick")
+	}
+	if !strings.Contains(err.Error(), "edge, production") {
+		t.Errorf("refusal %q does not list the app's own channels", err)
+	}
+
+	// Nothing to resolve from is its own sentence, not a confusing "0 channels".
+	if _, err := pickPromoteChannel(apiChannelsResult{}, "a"); err == nil ||
+		!strings.Contains(err.Error(), "no channels yet") {
+		t.Fatalf("no channels: %v", err)
+	}
+}

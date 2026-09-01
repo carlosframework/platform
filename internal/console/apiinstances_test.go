@@ -2201,6 +2201,103 @@ func TestAPIInstanceCreateArmedPlacementGate(t *testing.T) {
 // single-box deployment states the intent harmlessly and becomes HA the day
 // it arms a second edge. `carlos steering --app x --host y off` is the
 // escape hatch, and nothing here ever converges an existing record.
+// shipStaticRelease ships a STATIC release: a "site" artifact and no build
+// for any box's platform. That absence is the whole bug — a box stages
+// nothing, writes no live symlink, and every wake of an instance route on
+// this channel fails forever (skills#29).
+func shipStaticRelease(t *testing.T, fx *consoleFixture, app, version string) {
+	t.Helper()
+	m := release.Manifest{
+		Schema: 1, App: app, Version: version, Kind: "static",
+		BuiltAt:   "2026-09-01T23:16:21Z",
+		Artifacts: map[string]release.Artifact{"site": {File: "site.tar"}},
+	}
+	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, m,
+		map[string][]byte{"site": []byte("<h1>" + version + "</h1>")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// skills#29, at the door that could have prevented it. A member shipped a
+// static site, promoted it, and then declared an INSTANCE for it — the kind
+// this door defaults to. The record was created happily and the route it
+// provisioned could never wake, because a static release carries no binary to
+// run. What they saw was "nothing is promoted for this instance's channel"
+// against a `carlos channels` showing the promote plainly there.
+//
+// The refusal has to do more than refuse: an agent that reads it must be able
+// to act on it without another round of discovery, so it names both ways out.
+func TestAPIInstanceCreateRefusesAnInstanceOnAStaticHead(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-head")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	shipStaticRelease(t, fx, "titogo", "0.1.0")
+	seedChannel(t, fx, "titogo", "edge", "0.1.0")
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	// No "kind" at all — the CLI's default, and exactly the request that was
+	// made in the reported session.
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("create = %d %s, want 422 — an instance on a static head can never wake", status, out)
+	}
+	for _, want := range []string{"static release", "0.1.0", "--kind static", "carlos deploy"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("refusal %q does not name %q — the member is refused without being told the way out", out, want)
+		}
+	}
+	if _, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host); err == nil {
+		t.Error("the refused create wrote a record anyway")
+	}
+
+	// The way out the refusal names actually works, in the same fixture.
+	status, _, out = rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge","kind":"static"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("static create = %d %s, want 201 — the refusal named a door that is shut", status, out)
+	}
+}
+
+// The guard is about the SHAPE mismatch, not about static apps: an app whose
+// channel head is an ordinary binary release still gets an ordinary instance
+// with no kind named, which is most creates on the platform.
+func TestAPIInstanceCreateAllowsAnInstanceOnABinaryHead(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-binary-head")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	shipVersion(t, fx, "titogo", "v1")
+	seedChannel(t, fx, "titogo", "edge", "v1")
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201", status, out)
+	}
+}
+
+// A brand-new app with nothing promoted anywhere is the FIRST-instance case,
+// and it must stay exactly as it was: nothing to read, nothing to refuse.
+func TestAPIInstanceCreateUnaffectedWithNothingPromoted(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-no-head")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201 — the first instance of an app that has shipped nothing", status, out)
+	}
+}
+
 func TestAPIInstanceCreateStaticSteersByDefault(t *testing.T) {
 	fx, member := instanceFixture(t, "code-inst-static-steer")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
