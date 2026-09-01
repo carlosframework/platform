@@ -53,6 +53,14 @@ func memberSafeWakeReason(err error) string {
 		// The stale-socket wake trap (#129): every later wake fails until
 		// the leftover socket goes away. Say that, not the bind syscall.
 		return "wake failed: instance socket already in use — a previous run's socket was left behind (this wake will keep failing until the platform clears it)"
+	case strings.Contains(s, release.StaticHeadUnderInstance):
+		// The one wake failure `carlos channels` appears to CONTRADICT: the
+		// channel does have a head, it is just a static one under a route
+		// that execs a binary (skills#29). materialize's sentence already
+		// names the app, the version, the channel and both commands out of
+		// it — it is composed for a member, so it is passed through whole
+		// rather than summarised into something less actionable.
+		return "wake failed: " + RedactPaths(s)
 	case strings.Contains(s, "no adoptable head"):
 		return "wake failed: nothing is promoted for this instance's channel (or the head is still bake-held) — promote a build, or check `carlos channels`"
 	}

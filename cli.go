@@ -2065,15 +2065,21 @@ func runPromote(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	usage := "usage: carlos promote --app <a> [--hotfix] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <version> <channel>"
-	if fs.NArg() != 2 {
+	usage := "usage: carlos promote --app <a> [--hotfix] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <version> [channel]"
+	if fs.NArg() != 1 && fs.NArg() != 2 {
 		log.Fatal(usage)
 	}
-	version, channel := fs.Arg(0), fs.Arg(1)
+	version, channel := fs.Arg(0), fs.Arg(1) // Arg(1) is "" for the one-arg form
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if channel == "" && sess == nil {
+		// Direct mode is the operator's, against a bucket rather than a
+		// console: there is no channels door to ask, and an operator
+		// promoting by hand is the one caller who always knows the name.
+		log.Fatal(usage)
 	}
 	if sess != nil {
 		// --hotfix now travels over the wire (release pipelines v2, Task 10):
@@ -2084,6 +2090,13 @@ func runPromote(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
+		if channel == "" {
+			resolved, cerr := promoteChannel(context.Background(), sess, acct, app2)
+			if cerr != nil {
+				log.Fatal(cerr)
+			}
+			channel = resolved
+		}
 		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix)
 		if err != nil {
 			var prop *apiProposedError
@@ -2135,6 +2148,65 @@ func runPromote(args []string) {
 	}
 	if res.TagWarning != "" {
 		fmt.Fprintf(stdout, "%s\n", colorFor(stdout).warn(res.TagWarning))
+	}
+}
+
+// promoteChannel resolves the channel a one-arg `carlos promote` lands on,
+// from the app's own channels rather than from the ladder in --help.
+//
+// The ladder printed by --help (canary → edge → beta → stable) is the LEGACY
+// frozen one, and a pipelined app's channels are its own names, in its own
+// order. An agent reading that help and promoting onto "beta" is reading a
+// document about a different app — which is exactly what happened
+// (skills#29): a two-channel app, a confident guess at a third name, and a
+// refusal that (to its credit) named the real one.
+//
+// So the rule is the same one staticDeployChannel uses: resolve when the
+// answer is unambiguous, and when it is not, say what this app actually has
+// and let a human pick. A pipeline's declared list wins over the promoted
+// rows — a channel with no pointer yet is still a channel you may promote
+// onto, and it is the rows that are the incomplete picture, not the pipeline.
+//
+// canary/* is excluded from the count, not from the choice: it is a reserved
+// per-session namespace outside any pipeline (a dead end by design, always
+// allowed, zero bake), so a canary someone cut this morning must not turn
+// tomorrow's ordinary promote into an ambiguity. Naming one explicitly works
+// exactly as it always did.
+func promoteChannel(ctx context.Context, sess *apiSession, acct apiAcct, app string) (string, error) {
+	res, err := sess.channels(ctx, acct, app)
+	if err != nil {
+		return "", fmt.Errorf("promote: list channels: %w (name the channel to promote onto)", err)
+	}
+	return pickPromoteChannel(res, app)
+}
+
+// pickPromoteChannel is promoteChannel's decision, split from its round trip
+// so the rules above can be read — and tested — without a console. Same shape
+// as staticDeployChannel, for the same reason.
+func pickPromoteChannel(res apiChannelsResult, app string) (string, error) {
+	if len(res.PipelineChannels) == 1 {
+		return res.PipelineChannels[0], nil
+	}
+	if len(res.PipelineChannels) > 1 {
+		return "", fmt.Errorf("promote: %s releases through %s — name which one to promote onto "+
+			"(its entry channel is %s; see carlos pipeline)",
+			app, strings.Join(res.PipelineChannels, " → "), res.PipelineEntry)
+	}
+	var named []string
+	for _, ch := range res.Channels {
+		if rung, ok := release.Rung(ch.Channel); ok && rung == release.RungCanary {
+			continue
+		}
+		named = append(named, ch.Channel)
+	}
+	switch len(named) {
+	case 1:
+		return named[0], nil
+	case 0:
+		return "", fmt.Errorf("promote: %s has no channels yet — name the channel to promote onto", app)
+	default:
+		return "", fmt.Errorf("promote: %s has %d channels (%s) — name which one to promote onto",
+			app, len(named), strings.Join(named, ", "))
 	}
 }
 

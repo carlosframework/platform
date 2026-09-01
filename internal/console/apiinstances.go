@@ -641,6 +641,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, "invalid channel name")
 		return
 	}
+	if ref := s.staticHeadRefusal(ctx, acct.Sqid, app, channel, strings.TrimSpace(req.Kind), host); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	rec := provision.Record{
 		Schema:  1,
 		Host:    host,
@@ -804,6 +808,50 @@ func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provi
 		return p.Entry(), nil
 	}
 	return release.DefaultPipelineChannels()[0].Name, nil
+}
+
+// staticHeadRefusal refuses the one instance record that can never work: a
+// process-backed route on a channel whose head is a STATIC release.
+//
+// The record would be created happily, provisioned into a real route, and
+// then fail every wake forever — a static release's manifest carries a "site"
+// tar and no build for any box's platform, so nothing is ever staged and no
+// live symlink is ever written. What the member saw before this door existed
+// was "nothing is promoted for this instance's channel" against a `carlos
+// channels` that showed the promote plainly there, with no path from either
+// to the real problem (skills#29). internal/release's noHeadReason now names
+// that state honestly when a box is already in it; this is the door that
+// stops it being reachable.
+//
+// Only the exec shapes are gated. A "service" record proxies to declared
+// upstreams and a "static" record reads the channel pointer directly —
+// neither stages a binary, so neither has anything to mismatch. An empty kind
+// is the default, which IS "instance": that is precisely the request the
+// reporter made.
+//
+// The check spends two bucket reads on a create, and only a create. Every
+// failure to read degrades to nil — this is a guard against a shape mistake,
+// not a rail against a hostile caller, and a bucket hiccup must not stop an
+// ordinary member declaring an ordinary instance. A brand-new app with
+// nothing promoted yet reads as nil too, which is the common first-instance
+// case and stays exactly as fast as it was.
+func (s *Server) staticHeadRefusal(ctx context.Context, sqid, app, channel, kind, host string) *doorRefusal {
+	if kind != "" && kind != "instance" {
+		return nil
+	}
+	ptr, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, channel)
+	if err != nil || ptr == nil || ptr.Version == "" {
+		return nil
+	}
+	m, err := release.GetManifest(ctx, s.cfg.Releases, sqid, app, ptr.Version)
+	if err != nil || m == nil || m.Kind != "static" {
+		return nil
+	}
+	return &doorRefusal{http.StatusUnprocessableEntity,
+		"channel " + channel + " serves a static release (" + ptr.Version + "), and an instance runs a process — " +
+			"a static site is served straight off the channel pointer, so it needs no instance at all. " +
+			"Pass --kind static, or let one command do the whole thing: carlos deploy --app " + app +
+			" --kind static --host " + host + " <site-dir>"}
 }
 
 // handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET, probe

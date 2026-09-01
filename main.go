@@ -161,8 +161,9 @@ Your apps — ship and run software on a CARLOS deployment
                    fleet or back to ""
   ship            publish a release of an app — --label and --notes name it,
                    and --version is optional once a version target is set
-  promote         move a version up the ladder: canary → edge → beta → stable
-                   (reaching stable cuts the release's semver tag)
+  promote         move a shipped version onto one of the app's own channels —
+                   the channel is optional when the app has only one
+                   ("carlos channels" lists them; "carlos pipeline" orders them)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
   schedule        recurring or one-shot work per app: ls | set | rm | run
