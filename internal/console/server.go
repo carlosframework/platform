@@ -519,6 +519,17 @@ type Config struct {
 	// create buckets and mint keys refuse. The console holds the identity
 	// that MINTS app credentials and never an app's own.
 	StoreProvisioner objstore.Provisioner
+	// StoreScanner is the virus-scanning engine, built at boot from
+	// CARLOS_STORE_SCANNER. nil is the ordinary shape — scanning is opt-in and
+	// off by default — and it means the sweep never runs and the operator
+	// doors that enable an engine refuse. It does NOT stop a member RECORDING
+	// a request, for the same reason a nil StoreProvisioner does not stop a
+	// declaration: a member cannot see whether their deployment has one.
+	//
+	// Teardown needs it too. A store with scanning enabled must have its
+	// engine released before its bucket goes, so a nil scanner over an enabled
+	// record is a refusal rather than a skip.
+	StoreScanner objstore.Scanner
 	// StoreDeployment is the deployment-wide half of every store: which
 	// backend, which region and endpoint buckets are made in, and the prefix
 	// minted bucket names carry. Threaded into every walk so this config is
