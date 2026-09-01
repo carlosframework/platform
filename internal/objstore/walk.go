@@ -159,6 +159,32 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return nil, err
 		}
 	}
+	// 2. the principal and its policy. EnsureUser runs UNCONDITIONALLY, before
+	// the idempotence short-circuit below — the same fix internal/mail's walk
+	// made as "C2", for the same reason.
+	//
+	// EnsureUser is the ONLY place this user's policy is written
+	// (PutUserPolicy overwrites wholesale), and the deny in it is recomputed
+	// from the CURRENT record on every call. Behind the short-circuit, turning
+	// enforcement on for an already-provisioned store — which is every store
+	// it would ever be turned on for — changed the record and nothing else,
+	// forever. There is no other convergence path: Rotate never writes a
+	// policy either.
+	//
+	// It needs only the bucket ARN string, resolved above, not an existing
+	// bucket, so EnsureBucket stays behind the short-circuit. EnsureUser is
+	// cheap to re-run (idempotent CreateUser, one PutUserPolicy); it is the
+	// reap-and-mint below that spends IAM's two-key ceiling, and THAT is what
+	// the short-circuit still has to gate.
+	var deny *DenyTag
+	if rec.Scanning != nil {
+		deny = rec.Scanning.Enforce
+	}
+	user := UserName(acct, app)
+	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
+	}
 	// Idempotence short-circuit: "healthy" means the record says provisioned
 	// with THIS deployment's endpoint AND every delivered var is present, of
 	// the right kind, in config.json. Anything less and the walk runs, because
@@ -175,15 +201,10 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return rec, nil
 		}
 	}
-	// 2–3. backend resources
+	// 3. the bucket
 	region, err := p.EnsureBucket(ctx, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
-	}
-	user := UserName(acct, app)
-	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket)
-	if err != nil {
-		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
 	// 4. key. Reap first: reaching here means delivery is missing, so any
 	// existing CURRENT key is either undelivered (its secret died with a

@@ -479,7 +479,7 @@ func TestEnsureUserAlreadyExists(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1")
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestEnsureUserFresh(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1")
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,8 +547,15 @@ func assertStorePolicyDocument(t *testing.T, doc, bucketARN string) {
 	if list.Effect != "Allow" || len(list.Action) != 1 || list.Action[0] != "s3:ListBucket" || list.Resource != bucketARN {
 		t.Fatalf("ListBucket statement = %+v", list)
 	}
-	wantActions := map[string]bool{"s3:GetObject": true, "s3:PutObject": true, "s3:DeleteObject": true}
-	if objects.Effect != "Allow" || len(objects.Action) != 3 || objects.Resource != bucketARN+"/*" {
+	// s3:GetObjectTagging is here so an app can read the scan verdict on its
+	// own object. s3:PutObjectTagging is deliberately absent and must stay
+	// absent: the scanning Deny statement is only meaningful while an app
+	// cannot mark its own object clean.
+	wantActions := map[string]bool{
+		"s3:GetObject": true, "s3:PutObject": true, "s3:DeleteObject": true,
+		"s3:GetObjectTagging": true,
+	}
+	if objects.Effect != "Allow" || len(objects.Action) != 4 || objects.Resource != bucketARN+"/*" {
 		t.Fatalf("object statement = %+v", objects)
 	}
 	for _, a := range objects.Action {

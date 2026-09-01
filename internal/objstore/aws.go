@@ -113,6 +113,9 @@ type policyStatement struct {
 	Effect   string   `json:"Effect"`
 	Action   []string `json:"Action"`
 	Resource string   `json:"Resource"`
+	// Condition is omitted entirely when nil, so a store with no enforcement
+	// carries exactly the two Allow statements and no Condition key at all.
+	Condition map[string]map[string]string `json:"Condition,omitempty"`
 }
 
 type policyDocument struct {
@@ -121,14 +124,46 @@ type policyDocument struct {
 }
 
 // storePolicyJSON is the exact document every store user's inline policy
-// carries: ListBucket on the bucket itself, object verbs scoped under it.
-func storePolicyJSON(bucketARN string) string {
+// carries: ListBucket on the bucket itself, object verbs scoped under it, and
+// — when deny is non-nil — a Deny on reading an object the scanner has tagged
+// infected (spec §8).
+//
+// s3:GetObjectTagging is in the Allow so an app can read the verdict on its
+// own object. s3:PutObjectTagging is NOT, and MUST NEVER BE: the deny below
+// is only meaningful while an app cannot mark its own object clean. That
+// absence is the whole anti-forgery property, and it is load-bearing rather
+// than an oversight.
+//
+// Adding GetObjectTagging changes this document for every existing store,
+// which is picked up on the next grant re-walk. That is a deliberate one-time
+// rewrite, not a regression: PutUserPolicy overwrites wholesale and is
+// idempotent, so the cost is one extra IAM call per re-walk.
+//
+// The deny is weaker than AWS's own tag-based access control example, which
+// denies reads UNLESS an object is tagged clean and so blocks unscanned
+// objects too. This one blocks only known-infected objects; unscanned ones
+// stay readable. That is the right trade when the goal is evidence rather
+// than enforcement, but anyone quoting it in a compliance answer needs to
+// know which of the two they have.
+func storePolicyJSON(bucketARN string, deny *DenyTag) string {
 	doc := policyDocument{
 		Version: "2012-10-17",
 		Statement: []policyStatement{
 			{Effect: "Allow", Action: []string{"s3:ListBucket"}, Resource: bucketARN},
-			{Effect: "Allow", Action: []string{"s3:GetObject", "s3:PutObject", "s3:DeleteObject"}, Resource: bucketARN + "/*"},
+			{Effect: "Allow", Action: []string{
+				"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging",
+			}, Resource: bucketARN + "/*"},
 		},
+	}
+	if deny != nil {
+		doc.Statement = append(doc.Statement, policyStatement{
+			Effect:   "Deny",
+			Action:   []string{"s3:GetObject"},
+			Resource: bucketARN + "/*",
+			Condition: map[string]map[string]string{
+				"StringEquals": {"s3:ExistingObjectTag/" + deny.Key: deny.Value},
+			},
+		})
 	}
 	b, err := json.Marshal(doc)
 	if err != nil {
@@ -279,7 +314,7 @@ func (p *awsProvisioner) DeleteBucket(ctx context.Context, name string) error {
 // a crash between CreateUser and PutUserPolicy) is resolved to its ARN via
 // GetUser rather than treated as an error; PutUserPolicy is an idempotent
 // overwrite, so it always runs regardless of which branch produced the ARN.
-func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string) (string, error) {
+func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag) (string, error) {
 	var arn string
 	out, err := p.iam.CreateUser(ctx, &iam.CreateUserInput{
 		UserName: aws.String(name),
@@ -302,7 +337,7 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN s
 	_, err = p.iam.PutUserPolicy(ctx, &iam.PutUserPolicyInput{
 		UserName:       aws.String(name),
 		PolicyName:     aws.String(policyName),
-		PolicyDocument: aws.String(storePolicyJSON(bucketARN)),
+		PolicyDocument: aws.String(storePolicyJSON(bucketARN, deny)),
 	})
 	if err != nil {
 		return "", fmt.Errorf("objstore: put policy for user %q: %w", name, err)
