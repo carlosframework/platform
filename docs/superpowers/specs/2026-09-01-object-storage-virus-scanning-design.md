@@ -540,9 +540,26 @@ where it previously did none. That is the intended trade and the plan should
 expect it.
 
 `policyStatement` (`aws.go:112-116`) has no `Condition` field today; it gains
-one, marshalled `omitempty`, so a nil deny still produces today's document
-byte for byte. `MemProvisioner` mirrors the signature and gains policy state,
-which `MemUser` lacks (`memprovisioner.go:12-15`).
+one, marshalled `omitempty`, so a nil deny emits no `Condition` key at all.
+
+**The document does change once, estate-wide, and pretending otherwise was a
+contradiction in draft 4.** Adding `s3:GetObjectTagging` to the Allow — which
+apps need to read their own verdicts — changes the bytes by definition, so
+"identical byte for byte when the deny is nil" cannot also be true. The
+correct requirement, and what §13 tests, is narrower: **with a nil deny the
+document has exactly two statements and no `Condition`**, so an
+enforcement-off store never carries a Deny. Every store's policy is rewritten
+on its next grant re-walk to gain the new action. That is a one-time,
+idempotent change, it costs three IAM calls per re-walk (already accepted
+above), and `assertStorePolicyDocument` in `aws_test.go` must be updated to
+expect four actions rather than three — it asserts the count, so it fails as a
+logic error rather than a compile error and is easy to miss.
+
+`MemProvisioner` mirrors the signature and gains policy state, which `MemUser`
+lacks (`memprovisioner.go:12-15`). Note its `EnsureUser` early-returns for an
+existing user, so the policy must be written on **both** branches or
+enforcement never reaches a store that already has its principal — which is
+every store this feature will ever be turned on for.
 
 **Anti-forgery, stated at its real strength.** AWS's documented tag-based
 access control denies reads *unless* the tag says clean, so unscanned objects
@@ -640,9 +657,9 @@ obligation.
 - **Migration.** A sidecar whose `Account` disagrees with its path is refused.
 - **Purge guard, additive.** A record carrying `scanning` still makes
   `PurgeApp` refuse on `grant`/`provisioned` and ignore the new key.
-- **Policy round-trip.** `EnsureUser` with `deny == nil` produces today's
-  two-statement document byte for byte; with a `DenyTag`, three statements,
-  a `Condition`, and no `PutObjectTagging`.
+- **Policy round-trip.** `EnsureUser` with `deny == nil` produces exactly two
+  statements and no `Condition` key; with a `DenyTag`, three statements, a
+  `Condition` on the verdict tag, and no `PutObjectTagging` in any of them.
 - **Enforcement converges** on a healthy provisioned store, and `enforce off`
   works with no engine built (§6's deadlock, asserted).
 - **Teardown** disables first, deletes the sidecar, refuses on a nil scanner.
