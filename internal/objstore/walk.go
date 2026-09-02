@@ -140,6 +140,13 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
 	}
+	// The key this walk started from, for the step-6 retry's guard below. ""
+	// is the ordinary case: a first grant, or a re-run of one that died before
+	// it recorded anything.
+	startKeyID := ""
+	if rec.Provisioned != nil {
+		startKeyID = rec.Provisioned.KeyID
+	}
 	bucket := adoptBucket
 	if rec.Grant != nil && rec.Grant.Bucket != "" {
 		bucket = rec.Grant.Bucket // a re-run never re-chooses the bucket
@@ -216,7 +223,43 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
 		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
-		return nil, err
+		if !errors.Is(err, release.ErrCASConflict) {
+			return nil, err
+		}
+		// Same window, same rule, same retry as Rotate's step five — see its
+		// doc comment for the full argument. A lost CAS here is the one shape
+		// of the gap that is NOT survivable: the secret has already been
+		// delivered (step 5), so the app is running on `id`, while the record
+		// would keep naming whatever it named before. The next rotation reaps
+		// every key the record does not name, and would delete the key in use.
+		//
+		// Before self-serve object storage (#381) this needed two operators
+		// running `grant` at once. Now a member's own `carlos store create`
+		// drives this walk, and the console's declare door writes this very
+		// object, so the window is ordinary rather than exotic.
+		//
+		// Re-read and try once more, carrying THEIR blocks and only our
+		// Provisioned one — but only if the record still names the key this
+		// walk started from. If it names another, a concurrent walk minted and
+		// DELIVERED a credential of its own; overwriting it would strand
+		// exactly what this retry protects against, so that conflict is the
+		// caller's to see.
+		fresh, freshEtag, gerr := Get(ctx, s, acct, app)
+		if gerr != nil {
+			return nil, err
+		}
+		freshKeyID := ""
+		if fresh != nil && fresh.Provisioned != nil {
+			freshKeyID = fresh.Provisioned.KeyID
+		}
+		if fresh == nil || freshKeyID != startKeyID {
+			return nil, err
+		}
+		fresh.Provisioned = rec.Provisioned
+		if _, perr := Put(ctx, s, acct, app, fresh, freshEtag); perr != nil {
+			return nil, perr
+		}
+		return fresh, nil
 	}
 	return rec, nil
 }
