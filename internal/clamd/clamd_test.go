@@ -235,3 +235,74 @@ func TestZeroTimeoutsTakeDefaults(t *testing.T) {
 		t.Fatalf("zero timeouts left an infinite wait: %+v", c.timeouts)
 	}
 }
+
+// The address decides the network, and a leading slash is the whole rule: a
+// unix socket is always an absolute path and a host never is.
+func TestNetworkForAddress(t *testing.T) {
+	for addr, want := range map[string]string{
+		"/run/clamav/clamd.ctl": "unix",
+		"/tmp/clamd.sock":       "unix",
+		"scanner.internal:3310": "tcp",
+		"127.0.0.1:3310":        "tcp",
+		"[::1]:3310":            "tcp",
+	} {
+		if got := networkFor(addr); got != want {
+			t.Errorf("networkFor(%q) = %q, want %q", addr, got, want)
+		}
+	}
+}
+
+// A TCP client dials TCP and speaks the same protocol. The framing, deadlines
+// and reply parsing are transport-independent, so this asserts the dial and
+// then the whole INSTREAM exchange over a real socket.
+func TestScanStreamOverTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	got := make(chan []byte, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			got <- nil
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(fakeDeadline))
+		br := bufio.NewReader(conn)
+		if _, err := br.ReadString(0); err != nil {
+			got <- nil
+			return
+		}
+		payload, _ := io.ReadAll(&frameReader{r: br, cmdRead: true})
+		got <- payload
+		_, _ = conn.Write([]byte("stream: OK\x00"))
+	}()
+
+	c := New(ln.Addr().String(), Timeouts{})
+	if c.network != "tcp" {
+		t.Fatalf("network = %q, want tcp", c.network)
+	}
+	res, err := c.ScanStream(context.Background(), bytes.NewReader([]byte("hello")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != StatusClean {
+		t.Fatalf("status = %v, want clean", res.Status)
+	}
+	if b := <-got; !bytes.Equal(b, []byte("hello")) {
+		t.Fatalf("payload over tcp = %q", b)
+	}
+}
+
+// An empty address is refused rather than dialled, and the message says
+// address rather than socket now that either shape is legitimate.
+func TestDialRefusesEmptyAddress(t *testing.T) {
+	c := New("", Timeouts{})
+	if _, err := c.Version(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "no address configured") {
+		t.Fatalf("err = %v", err)
+	}
+}

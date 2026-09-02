@@ -92,11 +92,12 @@ func (t Timeouts) withDefaults() Timeouts {
 	return t
 }
 
-// Client talks to one clamd over a unix socket. It holds no connection between
-// calls: clamd's INSTREAM is one command per connection, so each call dials,
-// scans and hangs up. That also means a Client is safe to share.
+// Client talks to one clamd, over a unix socket or TCP. It holds no connection
+// between calls: clamd's INSTREAM is one command per connection, so each call
+// dials, scans and hangs up. That also means a Client is safe to share.
 type Client struct {
-	socket   string
+	network  string // "unix" or "tcp"
+	addr     string
 	timeouts Timeouts
 
 	// conn, when set, is used for exactly one call and then dropped. Tests set
@@ -105,10 +106,28 @@ type Client struct {
 	conn net.Conn
 }
 
-// New returns a Client dialling socket, which is a unix socket path such as
-// /run/clamav/clamd.ctl.
-func New(socket string, timeouts Timeouts) *Client {
-	return &Client{socket: socket, timeouts: timeouts.withDefaults()}
+// New returns a Client dialling addr — a unix socket path such as
+// /run/clamav/clamd.ctl, or a host:port such as scanner.internal:3310.
+//
+// The two are told apart by a leading slash, and that is the whole rule: a
+// unix socket is always an absolute path and a host is never one.
+//
+// THE TCP CASE HAS NO AUTHENTICATION. clamd has none at all — anything that
+// can reach the port can have it scan arbitrary bytes and answer back — so a
+// TCP address MUST be on a private interface with the port firewalled to the
+// console, never a public one. The design spec records this as a hard
+// constraint on the infrastructure, not a recommendation, and it is the reason
+// an earlier draft refused TCP outright.
+func New(addr string, timeouts Timeouts) *Client {
+	return &Client{network: networkFor(addr), addr: addr, timeouts: timeouts.withDefaults()}
+}
+
+// networkFor picks the dial network from the shape of the address.
+func networkFor(addr string) string {
+	if strings.HasPrefix(addr, "/") {
+		return "unix"
+	}
+	return "tcp"
 }
 
 // newWithConn returns a Client that will run its next — and only its next —
@@ -123,13 +142,13 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		c.conn = nil
 		return conn, nil
 	}
-	if c.socket == "" {
-		return nil, errors.New("clamd: no socket configured")
+	if c.addr == "" {
+		return nil, errors.New("clamd: no address configured")
 	}
 	d := net.Dialer{Timeout: c.timeouts.Dial}
-	conn, err := d.DialContext(ctx, "unix", c.socket)
+	conn, err := d.DialContext(ctx, c.network, c.addr)
 	if err != nil {
-		return nil, fmt.Errorf("clamd: dial %s: %w", c.socket, err)
+		return nil, fmt.Errorf("clamd: dial %s %s: %w", c.network, c.addr, err)
 	}
 	return conn, nil
 }
