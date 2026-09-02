@@ -188,6 +188,32 @@ var (
 	_ SizeLister = (*S3Store)(nil)
 )
 
+// PageLister is the optional BOUNDED listing. List, ListMod and ListSizes all
+// return every key under a prefix, which is right for a sweep that wants the
+// whole picture and wrong for a queue drain that wants the oldest few.
+//
+// The scan queue is the caller. It caps how many items it handles per app per
+// tick, and without a bounded listing it would enumerate a flooded app's whole
+// queue every 30 seconds regardless of that cap — paying for the listing it
+// deliberately declined to act on.
+//
+// Optional and type-asserted, like ModLister and SizeLister above, NOT a Store
+// method: Store has eleven implementations across the real stores, the prefix
+// wrapper, fleetapi and seven test fakes, and a new method would break all of
+// them for one caller's benefit. Callers degrade to List.
+//
+// startAfter is EXCLUSIVE and keys come back sorted, so paging is
+// "startAfter = the last key I saw". limit <= 0 means no bound.
+type PageLister interface {
+	ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error)
+}
+
+// Both real stores answer ListPage; only fakes fall back.
+var (
+	_ PageLister = (*DirStore)(nil)
+	_ PageLister = (*S3Store)(nil)
+)
+
 // ---- DirStore ---------------------------------------------------------------
 
 // DirStore keeps objects as files under a root directory — the test double
@@ -284,6 +310,26 @@ func (d *DirStore) List(ctx context.Context, prefix string) ([]string, error) {
 		out[i] = km.Key
 	}
 	return out, err
+}
+
+// ListPage is the bounded listing. It leans on ListMod being key-sorted, so
+// "after" and "limit" are a filter and a slice rather than a second walk.
+func (d *DirStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
+	kms, err := d.ListMod(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(kms))
+	for _, km := range kms {
+		if km.Key <= startAfter {
+			continue
+		}
+		out = append(out, km.Key)
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // ListMod is the listing with each file's mtime alongside, key-sorted.
@@ -548,6 +594,31 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
 		out[i] = km.Key
 	}
 	return out, nil
+}
+
+// ListPage is the bounded listing, and unlike its siblings it does NOT
+// paginate: one request, at most limit keys, which is the whole point.
+//
+// S3 returns keys in lexicographic order and StartAfter is exclusive, so this
+// maps onto the API directly.
+func (s *S3Store) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
+	in := &awss3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: &prefix}
+	if startAfter != "" {
+		in.StartAfter = &startAfter
+	}
+	if limit > 0 {
+		n := int32(limit)
+		in.MaxKeys = &n
+	}
+	out, err := s.Client.ListObjectsV2(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(out.Contents))
+	for _, o := range out.Contents {
+		keys = append(keys, aws.ToString(o.Key))
+	}
+	return keys, nil
 }
 
 // ListMod is the listing keeping the LastModified S3 already sends with
