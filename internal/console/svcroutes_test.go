@@ -67,7 +67,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause"}
+	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -130,6 +130,13 @@ var closedDoors = []string{
 	// whose rules it never met. Shut for the same reason the manifest door
 	// is — an app may not rewrite the bounds it runs inside.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
+	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
+	// X-Carlos-Version header — the header being the thing that reports a
+	// release before any process has restarted. A credential that could
+	// repoint the probe could therefore make its own deploys report success
+	// over a process that never cycled, which is the precise failure the
+	// probe exists to prevent. Setting it is a person's one-time act.
+	"POST /api/cli/apps/{account}/{app}/build-probe",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -686,8 +693,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 17 {
-		t.Errorf("walked %d closed doors, want all %d (and 17 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause)",
+	if seen != len(closedDoors) || seen != 18 {
+		t.Errorf("walked %d closed doors, want all %d (and 18 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe)",
 			seen, len(closedDoors))
 	}
 }

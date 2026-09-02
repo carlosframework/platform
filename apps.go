@@ -34,7 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app>
+const appsUsage = `usage: carlos apps <create|place|build-probe|delete|restore> [flags] <app>
 
   create --app <name> [flags]   claim a new app name in an account, through
                   the console API — the same claim the console's New app
@@ -72,6 +72,16 @@ const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app
                   "" spelling — leaving it off is a usage error, never a
                   silent clear (a fleet box retires an app's routes on its
                   next reconcile the moment placement reads empty).
+
+  build-probe --app <name> </path|->   set (or clear, with "-") the path whose
+                  response body names the RUNNING build, on an app that
+                  already exists. "carlos deploy" polls it instead of the
+                  X-Carlos-Version header, which the edge stamps from the
+                  route row and which therefore reports the new build before
+                  the process has actually restarted — the whole reason a
+                  deploy can print "live" over an old binary. Settable only
+                  at claim time until now, which meant the fix was out of
+                  reach of every app that already had the problem.
 
   delete [flags] <app>    move an app to the Trash: every route drops
                   (custom domains included), its name stays reserved, and it
@@ -121,6 +131,8 @@ func RunApps(args []string) {
 		runAppsCreate(args[1:])
 	case "place":
 		runAppsPlace(args[1:])
+	case "build-probe":
+		runAppsBuildProbe(args[1:])
 	case "delete":
 		runAppsDelete(args[1:])
 	case "restore":

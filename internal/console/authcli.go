@@ -711,6 +711,12 @@ func (s *Server) registerCLIRoutes() {
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/place", svcrole.Allow(svcrole.Admin), s.handleAPIPlace)
+	// The build probe on an EXISTING app (discussion #13). An empty role set:
+	// the probe is what the deploy watch trusts instead of the header, so a
+	// credential that could rewrite it could make its own deploys report
+	// success over a process that never restarted — which is the exact bug
+	// the probe exists to prevent, handed to the wrong caller.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/build-probe", svcrole.Set{}, s.handleAPIBuildProbe)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,

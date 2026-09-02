@@ -3130,6 +3130,38 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 	return nil
 }
 
+// setBuildProbe stamps (or, with "", clears) an existing app's build-probe
+// path — the path `carlos deploy` polls INSTEAD of the X-Carlos-Version
+// header, which reports the adopted release rather than the running process.
+//
+// It returns what the console echoes back, which is what the store actually
+// holds: this is the field the deploy watch trusts, so a write that silently
+// failed has to be a loud error rather than a quiet lie. Same discipline the
+// claim door's own echo has.
+func (s *apiSession) setBuildProbe(ctx context.Context, a apiAcct, app, probe string) (string, error) {
+	in := struct {
+		BuildProbe string `json:"build_probe"`
+	}{probe}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/build-probe"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return "", fmt.Errorf("not found — either %s is not an app in this account, "+
+				"or this console predates `carlos apps build-probe` (deploy a console built from current main)", app)
+		}
+		return "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		BuildProbe string `json:"build_probe"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("apps build-probe: unreadable response: %w", err)
+	}
+	return out.BuildProbe, nil
+}
+
 // ---- service credentials (services.go's `carlos services` verbs) ---------
 
 // servicePath builds one /api/cli/services/{account}... path — the service
