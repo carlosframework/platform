@@ -171,36 +171,6 @@ func layout(v *ArchView) {
 	v.Height = padding*2 + maxRows*nodeH + (maxRows-1)*gapY
 }
 
-// RenderArchSVG emits the diagram. Every string that came from a hostname,
-// a tag or a label goes through template.HTMLEscapeString — these are
-// operator-supplied values from a registry and a cloud account, and the one
-// thing this page must never do is execute one of them.
-//
-// width/height are emitted ALONGSIDE the viewBox, and they are what make the
-// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
-// so a browser sizes it at 100% of its container and scales the drawing to
-// fit: a full estate is 1918 units wide and the console's main column is
-// ~1024px, which renders 13px node titles at ~7px and no scrollbar ever
-// appears, because the SVG never overflows anything. With an intrinsic size
-// the drawing renders 1:1 and .archwrap (overflow-x: auto) scrolls when the
-// viewport is narrower — legible everywhere, at the cost of a sideways
-// scroll on the widest graphs, which is the right trade for a diagram whose
-// labels are the content.
-// RenderArchSVG emits the diagram. Every string that came from a hostname,
-// a tag or a label goes through template.HTMLEscapeString — these are
-// operator-supplied values from a registry and a cloud account, and the one
-// thing this page must never do is execute one of them.
-//
-// width/height are emitted ALONGSIDE the viewBox, and they are what make the
-// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
-// so a browser sizes it at 100% of its container and scales the drawing to
-// fit: a full estate is 1918 units wide and the console's main column is
-// ~1024px, which renders 13px node titles at ~7px and no scrollbar ever
-// appears, because the SVG never overflows anything. With an intrinsic size
-// the drawing renders 1:1 and .archwrap (overflow-x: auto) scrolls when the
-// viewport is narrower — legible everywhere, at the cost of a sideways
-// scroll on the widest graphs, which is the right trade for a diagram whose
-// labels are the content.
 // The text-fitting budget. There are no font metrics in a server-rendered
 // SVG, so the width of a string is estimated: for the ui-sans stack these
 // nodes use, an average glyph runs a little over half its point size, and
@@ -237,14 +207,24 @@ func fitText(s string, px, avail int) string {
 	return string(r[:max-1]) + "…"
 }
 
-// alarmRoom is the width the alarm marks occupy on the title line, so a
-// title stops before running underneath them.
-func alarmRoom(n Node) int {
-	if len(n.Alarms) == 0 {
-		return 0
-	}
-	return len(n.Alarms)*alarmStep + alarmR
-}
+// alarmRow is the y centre of the alarm marks: the node's BOTTOM edge, below
+// the subtitle's baseline, not the title's line.
+//
+// They used to share the title's line, and the title had to stop before
+// running underneath them — `alarmRoom` reserved len(Alarms)*14 + 5 pixels of
+// it. With two alarms that left 133px of a 190px node, which at 13px and the
+// 0.58 glyph ratio is 17 characters, and every flagship box is named
+// `carlos-flagship-XX`: 18. Each one truncated exactly one character before
+// the character that tells it apart from the other three (discussion #9),
+// which is the worst possible place to run out of room.
+//
+// The alarms did not need that space. A node is 64 tall and carries two
+// baselines, at +24 and +44; a 5px mark centred at +56 clears the subtitle's
+// descenders and sits inside the rect's rounded corner. So the marks moved
+// down and BOTH lines of text got the node's full width back. #322 fixed text
+// overflowing its box by taking width away from the title; this gives it back
+// without putting the overflow back.
+func alarmRow(n Node) int { return n.Y + n.H - 8 }
 
 // nodeTitleText is the node in full for the hover title: what the boxes
 // say, plus every alarm riding it, none of it truncated.
@@ -259,6 +239,29 @@ func nodeTitleText(n Node) string {
 	return out
 }
 
+// RenderArchSVG emits the diagram. Every string that came from a hostname,
+// a tag or a label goes through template.HTMLEscapeString — these are
+// operator-supplied values from a registry and a cloud account, and the one
+// thing this page must never do is execute one of them.
+//
+// width/height are emitted ALONGSIDE the viewBox, and they are what make the
+// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
+// so a browser sizes it at 100% of its container and scales the drawing to
+// fit: a full estate is 1918 units wide, which at ~1024px renders 13px node
+// titles at ~7px, with no scrollbar ever appearing because the SVG never
+// overflows anything. With an intrinsic size the drawing renders 1:1 and
+// .archwrap scrolls instead — legible everywhere, at the cost of a sideways
+// scroll on the widest graphs, which is the right trade for a diagram whose
+// labels are the content.
+//
+// What changed in #9: .archwrap is now sized to the VIEWPORT rather than the
+// 64rem content column (layout.html). The cap did not move with the window,
+// so 1024px of a 1918-unit drawing showed the DNS and the IPs and hid every
+// box, every app and the deployment bucket — 47% of the picture on every
+// desktop and 77% on mobile, always the same 47%. A page whose subject is
+// how a request reaches a process was hiding the process. It still scrolls
+// when even the viewport is narrower, and the page now says so under the
+// drawing rather than leaving a reader to guess the diagram continues.
 func RenderArchSVG(v ArchView) template.HTML {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg class="archsvg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="Deployment architecture">`,
@@ -280,6 +283,35 @@ func RenderArchSVG(v ArchView) template.HTML {
 		}
 		x1, y1 := from.X+from.W, from.Y+from.H/2
 		x2, y2 := to.X, to.Y+to.H/2
+		if archLayer[to.Kind]-archLayer[from.Kind] > 1 {
+			// A LAYER-SKIPPING edge, routed around the columns it skips
+			// rather than through them.
+			//
+			// The plain three-segment route below turns at the midpoint,
+			// which for a skipping edge is inside an intervening node
+			// COLUMN. Nodes paint after edges, so the line ran under a node
+			// and came out the other side, and the picture read as a
+			// continuous chain through a hop that does not exist: on the
+			// flagship, `13.55.0.44 -> carlos-flagship-au` passed straight
+			// under `10 inbound-smtp.eu-west-1…`, whose MX target is a dead
+			// end with no outgoing edge at all, and a reader had no way to
+			// know (discussion #9).
+			//
+			// This is the same failure archgraph.go records as the reason
+			// alarms stopped being nodes — an edge running under a node
+			// makes the picture read as a request flowing through it. It was
+			// fixed for the alarm column and not for edges.
+			//
+			// The lane is below every node, so it crosses nothing, and both
+			// vertical runs sit in the middle of an inter-layer GAP (90 wide,
+			// nodes never enter it) rather than in a column. Skipping edges
+			// share one lane and read as a bus, which is honest: they are the
+			// edges that do not follow the left-to-right story.
+			lane := v.Height - padding/2
+			fmt.Fprintf(&b, `<path class="archedge archedge-skip" d="M%d %d H%d V%d H%d V%d H%d" />`,
+				x1, y1, x1+gapX/2, lane, x2-gapX/2, y2, x2)
+			continue
+		}
 		mid := (x1 + x2) / 2
 		fmt.Fprintf(&b, `<path class="archedge" d="M%d %d H%d V%d H%d" />`, x1, y1, mid, y2, x2)
 	}
@@ -291,12 +323,12 @@ func RenderArchSVG(v ArchView) template.HTML {
 		fmt.Fprintf(&b, `<title>%s</title>`, template.HTMLEscapeString(nodeTitleText(n)))
 		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="8" />`, n.X, n.Y, n.W, n.H)
 		fmt.Fprintf(&b, `<text x="%d" y="%d" class="archtitle">%s</text>`,
-			n.X+textPad, n.Y+24, template.HTMLEscapeString(fitText(n.Title, titlePx, n.W-2*textPad-alarmRoom(n))))
+			n.X+textPad, n.Y+24, template.HTMLEscapeString(fitText(n.Title, titlePx, n.W-2*textPad)))
 		if n.Subtitle != "" {
 			fmt.Fprintf(&b, `<text x="%d" y="%d" class="archsub">%s</text>`,
 				n.X+textPad, n.Y+44, template.HTMLEscapeString(fitText(n.Subtitle, subPx, n.W-2*textPad)))
 		}
-		// One mark per alarm, top-right, filling leftwards. A firing alarm
+		// One mark per alarm, bottom-right, filling leftwards. A firing alarm
 		// gets its own class so it reads as different at a glance rather
 		// than only in the words of its hover title.
 		for i, a := range n.Alarms {
@@ -306,7 +338,7 @@ func RenderArchSVG(v ArchView) template.HTML {
 			}
 			cx := n.X + n.W - alarmInset - i*alarmStep
 			fmt.Fprintf(&b, `<circle class="%s" cx="%d" cy="%d" r="%d"><title>%s</title></circle>`,
-				cls, cx, n.Y+alarmInset, alarmR,
+				cls, cx, alarmRow(n), alarmR,
 				template.HTMLEscapeString(a.Name+" "+a.State))
 		}
 		b.WriteString(`</g>`)

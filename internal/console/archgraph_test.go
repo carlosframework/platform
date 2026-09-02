@@ -405,7 +405,12 @@ func TestEveryEdgeReachesThePage(t *testing.T) {
 	})
 	v := BuildArch(in)
 	out := string(RenderArchSVG(v))
-	if got := strings.Count(out, `<path class="archedge"`); got != len(v.Edges) {
+	// Counted on the class PREFIX, not on `class="archedge"` exactly: a
+	// layer-skipping edge is drawn with `archedge archedge-skip` (it routes
+	// around the columns it skips rather than under the nodes in them), and
+	// an exact match silently stopped counting those — which is this test's
+	// own failure mode, an edge that reaches the page and is not counted.
+	if got := strings.Count(out, `<path class="archedge`); got != len(v.Edges) {
 		t.Errorf("page draws %d edges, view carries %d", got, len(v.Edges))
 	}
 }

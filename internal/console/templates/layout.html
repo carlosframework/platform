@@ -413,7 +413,21 @@
      with no second palette to keep in sync, and the SVG scrolls inside its
      own wrapper rather than making the page scroll sideways — the drawing
      has a minimum readable width the viewport may not have. */
-  .archwrap { overflow-x: auto; margin: 1rem 0 2rem; }
+  /* Sized to the VIEWPORT, not to main's 64rem column. The cap did not move
+     with the window, so a full estate — 1918 units — showed the DNS and the
+     IPs and hid every box, every app and the deployment bucket: 47% of the
+     picture on every desktop and 77% on mobile, always the same 47%. A page
+     whose subject is how a request reaches a process was hiding the process.
+     Bounded by the viewport rather than set to 100vw, deliberately: 100vw
+     includes the scrollbar on several browsers and would give the whole PAGE
+     a sideways scroll to fix a diagram that already had its own. The 1.5rem
+     gutter is kept on both sides at every width. */
+  .archwrap {
+    overflow-x: auto;
+    margin: 1rem 0 2rem calc(50% - min(61.875rem, 50vw - 1.5rem));
+    width: min(123.75rem, calc(100vw - 3rem));
+  }
+  .archscroll { margin: -1.5rem 0 2rem; }
   /* No width rule: the SVG carries its own width/height (RenderArchSVG), so
      it renders 1:1 and .archwrap scrolls when the viewport is narrower.
      Sizing it to the container instead would scale a 1918-unit-wide drawing
@@ -434,9 +448,12 @@
      rather than only in the words of its hover title. */
   .archsvg .archalarm { fill: var(--good); }
   .archsvg .archalarm-firing { fill: var(--bad); }
+  /* 64rem, not 44rem: the resource tables below run the full width of the
+     column, and a 44rem card left the column edge stepping in and out down
+     the page (discussion #9). */
   .archbox {
     border: 1px solid var(--rule); border-radius: 0.6rem;
-    padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 44rem;
+    padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 64rem;
   }
   .archbox h3 { margin: 0 0 0.3rem; }
   .archbox p { margin: 0 0 0.2rem; }

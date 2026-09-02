@@ -13,31 +13,103 @@ import (
 // line hides it and the picture reads as a connection that does not
 // exist — an IP appearing to reach its box THROUGH an alarm.
 //
-// The edge is drawn as three segments (out, across, in), so the check is
-// the two horizontal runs at the endpoints' own y values plus the vertical
-// hop between them.
+// An adjacent-layer edge is drawn as three segments (out, across, in), so
+// the check is the two horizontal runs at the endpoints' own y values plus
+// the vertical hop between them. A LAYER-SKIPPING edge is drawn as five,
+// around a lane below every node — see edgeSegments, which mirrors
+// RenderArchSVG exactly. Mirroring matters: a test that modelled the
+// three-segment path for both would be checking geometry the renderer does
+// not emit, and would pass while the picture lied.
 func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
 	v := BuildArch(archFixture())
+	assertNoNodeOnAnEdge(t, v)
+}
+
+// TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips is the case #9 caught in
+// a browser and this file's fixture did not have: an ip -> box edge with an
+// `external` node (an MX target, a dead end that leaves the estate) sitting
+// in the layer between them, on the same row.
+//
+// With the plain three-segment route the line turned at the midpoint, which
+// for such an edge is INSIDE the skipped column, so it ran under that node
+// and out the other side. Nodes paint after edges, so the top row read as one
+// continuous chain — `carloku.com -> au.oncarlos.com -> 13.55.0.44 -> 10
+// inbound-smtp… -> carlos-flagship-au -> kass -> bucket` — of which two hops
+// are fiction.
+func TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips(t *testing.T) {
+	v := ArchView{
+		Nodes: []Node{
+			{ID: "ip:13.55.0.44", Kind: "ip", Title: "13.55.0.44"},
+			{ID: "ext:mx", Kind: "external", Title: "10 inbound-smtp.eu-west-1.amazonaws.com"},
+			{ID: "box:au", Kind: "box", Title: "carlos-flagship-au"},
+		},
+		// The one edge, skipping the external column the MX node occupies.
+		Edges: []Edge{{From: "ip:13.55.0.44", To: "box:au", Kind: "routes"}},
+	}
+	layout(&v)
+	assertNoNodeOnAnEdge(t, v)
+
+	// And it is the skip routing that is drawn, not the plain one.
+	out := string(RenderArchSVG(v))
+	if !strings.Contains(out, "archedge-skip") {
+		t.Errorf("a layer-skipping edge must be routed around, not straight through:\n%s", out)
+	}
+}
+
+// assertNoNodeOnAnEdge checks every drawn edge against every node that is not
+// one of its endpoints.
+func assertNoNodeOnAnEdge(t *testing.T, v ArchView) {
+	t.Helper()
 	pos := map[string]Node{}
 	for _, n := range v.Nodes {
 		pos[n.ID] = n
 	}
 	for _, e := range v.Edges {
 		from, to := pos[e.From], pos[e.To]
-		x1, y1 := from.X+from.W, from.Y+from.H/2
-		x2, y2 := to.X, to.Y+to.H/2
-		mid := (x1 + x2) / 2
+		hs, vs := edgeSegments(v, from, to)
 		for _, n := range v.Nodes {
 			if n.ID == e.From || n.ID == e.To {
 				continue
 			}
-			if segmentHitsNode(x1, mid, y1, n) || segmentHitsNode(mid, x2, y2, n) ||
-				verticalHitsNode(mid, y1, y2, n) {
-				t.Errorf("edge %s -> %s passes through node %s (%d,%d %dx%d)",
-					e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+			for _, h := range hs {
+				if segmentHitsNode(h.a, h.b, h.at, n) {
+					t.Errorf("edge %s -> %s runs horizontally through node %s (%d,%d %dx%d)",
+						e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+				}
+			}
+			for _, vv := range vs {
+				if verticalHitsNode(vv.at, vv.a, vv.b, n) {
+					t.Errorf("edge %s -> %s runs vertically through node %s (%d,%d %dx%d)",
+						e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+				}
 			}
 		}
 	}
+}
+
+// seg is one axis-aligned run: `at` is the fixed coordinate, a..b the span.
+type seg struct{ at, a, b int }
+
+// edgeSegments is RenderArchSVG's routing, in the same two branches and with
+// the same numbers. Kept beside the renderer's own code deliberately: the
+// value of this whole file is that it checks what is DRAWN.
+func edgeSegments(v ArchView, from, to Node) (horizontal, vertical []seg) {
+	x1, y1 := from.X+from.W, from.Y+from.H/2
+	x2, y2 := to.X, to.Y+to.H/2
+	if archLayer[to.Kind]-archLayer[from.Kind] > 1 {
+		lane := v.Height - padding/2
+		return []seg{
+				{at: y1, a: x1, b: x1 + gapX/2},
+				{at: lane, a: x1 + gapX/2, b: x2 - gapX/2},
+				{at: y2, a: x2 - gapX/2, b: x2},
+			}, []seg{
+				{at: x1 + gapX/2, a: y1, b: lane},
+				{at: x2 - gapX/2, a: lane, b: y2},
+			}
+	}
+	mid := (x1 + x2) / 2
+	return []seg{{at: y1, a: x1, b: mid}, {at: y2, a: mid, b: x2}},
+		[]seg{{at: mid, a: y1, b: y2}}
 }
 
 func segmentHitsNode(xa, xb, y int, n Node) bool {

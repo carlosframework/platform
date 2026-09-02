@@ -134,6 +134,30 @@ type ArchView struct {
 	Account       string
 	Partial       []string
 	Missing       string // "" | "never" | "ungranted" | "unreadable"
+	// Firing names every alarm currently in ALARM, with the node it watches,
+	// so the page can say so above the fold.
+	//
+	// The marks themselves ride their nodes, which is right — an alarm is a
+	// property of the thing it watches — but it made a firing alarm invisible
+	// on arrival: the marks are off to the right of a drawing wider than the
+	// window, and the Alarms table is thousands of pixels down (discussion
+	// #9). A page that knows something is on fire has to say so where the
+	// reader already is.
+	Firing []string
+}
+
+// firingAlarms collects the ALARM-state marks across the drawn nodes, in the
+// nodes' own order so the summary is as deterministic as the diagram.
+func firingAlarms(nodes []Node) []string {
+	var out []string
+	for _, n := range nodes {
+		for _, a := range n.Alarms {
+			if a.Firing {
+				out = append(out, a.Name+" ("+n.Title+")")
+			}
+		}
+	}
+	return out
 }
 
 // BuildArch joins the estate to the platform's own model of itself. It reads
@@ -178,6 +202,11 @@ func BuildArch(in ArchInput) ArchView {
 	// left the shipped ArchView carrying edges to nodes it does not draw.
 	layout(&v)
 	pruneDanglingEdges(&v)
+	// After layout, for the same reason the pruning is: layout is what makes
+	// the node set final, and a summary that named an alarm on a node the
+	// diagram does not draw would send a reader looking for a mark that is
+	// not there.
+	v.Firing = firingAlarms(v.Nodes)
 	return v
 }
 
