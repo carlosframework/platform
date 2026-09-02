@@ -325,14 +325,23 @@ func runInstances(args []string) {
 	// app's default bundle, which is a real answer, so it prints blank
 	// rather than being singled out. Off-box, `carlos routes` answers the
 	// same question through the console.
-	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tENV\tSTATUS\tVERSION\tHIB\tBACKING\tUNIT")
+	//
+	// REPL is the rung of the replication ladder this route's database is
+	// replicated on (discussion #10). It prints beside HIB because the two
+	// are one fact: the class is read only where the activator replicates,
+	// which is a hibernating route. An empty cell means the pre-ladder
+	// default — change-driven ~1s sync — and until `carlos route
+	// --replication` existed it was the honest answer for every route on
+	// every box, which is precisely why the column had to become visible at
+	// the same moment it became settable.
+	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tENV\tSTATUS\tVERSION\tHIB\tREPL\tBACKING\tUNIT")
 	for _, t := range routes {
 		hib := ""
 		if t.Hibernate {
 			hib = "yes"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Host, t.App, t.Kind, t.Channel, t.Environment, t.Status, t.Version, hib, t.Backing, t.Unit)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Host, t.App, t.Kind, t.Channel, t.Environment, t.Status, t.Version, hib, t.Replication, t.Backing, t.Unit)
 	}
 	w.Flush()
 }
@@ -475,6 +484,8 @@ func runRoute(args []string) {
 		`systemd unit that owns this route's process (e.g. console.service), so adoption can cycle it; "-" clears the stamp (host only, no --app)`)
 	tunnel := fs.String("tunnel", "",
 		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no --app)`)
+	replication := fs.String("replication", "",
+		`replication ladder rung for this route's database: `+strings.Join(registry.ReplicationClasses(), " | ")+`; "-" clears to the default (host only, no --app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
@@ -495,7 +506,11 @@ func runRoute(args []string) {
 	// "--unit -", the sentinel --environment and --tunnel already use, so that a
 	// bare `--unit ""` reads as the mistake it almost certainly is rather than
 	// as a silent unstamp.
-	hibernateSet, backingSet, unitSet := false, false, false
+	// --replication is tri-state on --unit's exact grounds: "" is this
+	// column's default (the pre-ladder every-second sync), so a flag left
+	// unmentioned and a flag set to "" cannot be told apart by value, and its
+	// CLEAR spelling is the same "-" sentinel.
+	hibernateSet, backingSet, unitSet, replicationSet := false, false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "hibernate":
@@ -504,6 +519,8 @@ func runRoute(args []string) {
 			backingSet = true
 		case "unit":
 			unitSet = true
+		case "replication":
+			replicationSet = true
 		}
 	})
 
@@ -513,7 +530,8 @@ func runRoute(args []string) {
 		"   or: carlos route --host <host> (--grant | --revoke) <port:n|host-role> [--registry <db>] [--dry-run]\n" +
 		"   or: carlos route --host <host> --hibernate[=false] [--registry <db>] [--dry-run]\n" +
 		"   or: carlos route --host <host> --backing <unit|\"\"> [--registry <db>] [--dry-run]\n" +
-		`   or: carlos route --host <host> --unit <name.service|-> [--registry <db>] [--dry-run]`
+		"   or: carlos route --host <host> --unit <name.service|-> [--registry <db>] [--dry-run]\n" +
+		`   or: carlos route --host <host> --replication <stream|batched|daily|-> [--registry <db>] [--dry-run]`
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
@@ -545,15 +563,23 @@ func runRoute(args []string) {
 		log.Fatal("route: --backing is mutually exclusive with --grant/--revoke and --hibernate — run them as two commands, so each meets its own rail alone. " +
 			"The order is not arbitrary either: --backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
 	}
+	// --replication is held to the same exclusions as the other single-route
+	// axes, and for the reason recorded above --backing: the switch below
+	// runs one arm, so a command naming two axes would write one of them and
+	// drop the other on the floor without a word.
+	if replicationSet && (grantAxis || hibernateSet || backingSet || unitSet) {
+		log.Fatal("route: --replication is mutually exclusive with --grant/--revoke, --hibernate, --backing and --unit — run them as two commands, so each meets its own rail alone. " +
+			"--hibernate in particular decides whether this route's class is read AT ALL (the activator replicates hibernating routes; /etc/litestream.yml covers the rest), so the two in one command would leave the answer depending on which arm ran")
+	}
 	if unitSet && (grantAxis || hibernateSet || backingSet) {
 		log.Fatal("route: --unit is mutually exclusive with --grant/--revoke, --hibernate and --backing — run them as two commands, so each meets its own rail alone. " +
 			"--unit and --backing in particular are two different answers to the same question (who owns this route's process), and a command that wrote both would leave the row saying both")
 	}
-	if (grantAxis || hibernateSet || backingSet || unitSet) && (*channel != "" || *environment != "" || *tunnel != "") {
-		log.Fatal("route: --grant/--revoke/--hibernate/--backing/--unit cannot be combined with --channel, --environment or --tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	if (grantAxis || hibernateSet || backingSet || unitSet || replicationSet) && (*channel != "" || *environment != "" || *tunnel != "") {
+		log.Fatal("route: --grant/--revoke/--hibernate/--backing/--unit/--replication cannot be combined with --channel, --environment or --tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
 	}
-	if (grantAxis || hibernateSet || backingSet || unitSet) && *host == "" {
-		log.Fatal("route: --grant/--revoke/--hibernate/--backing/--unit require --host, never --app: grants, process backing and the owning unit are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
+	if (grantAxis || hibernateSet || backingSet || unitSet || replicationSet) && *host == "" {
+		log.Fatal("route: --grant/--revoke/--hibernate/--backing/--unit/--replication require --host, never --app: grants, process backing and the owning unit are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
 	}
 	// The token is checked BEFORE the registry is opened for writing: a typo
 	// should cost nothing and reach nothing.
@@ -598,11 +624,32 @@ func runRoute(args []string) {
 			log.Fatalf("route: unit %q: want a systemd service unit name (e.g. console.service), or \"-\" to clear the stamp", *unit)
 		}
 	}
+	// --replication's value is checked at the flag, before the registry is
+	// opened, on --unit's exact grounds: an unknown class reaches
+	// replicationSyncInterval, which answers anything it does not recognise
+	// with litestream's default — so `--replication dayly` would be written,
+	// reported as done, and discovered as a route that quietly never left the
+	// most expensive rung. "-" is the clear sentinel and resolves to "", the
+	// column's own default; a bare `--replication ""` is refused, because the
+	// doors that CLEAR say so out loud (see --unit).
+	replicationClear := *replication == "-"
+	resolvedReplication := *replication
+	if replicationClear {
+		resolvedReplication = ""
+	}
+	if replicationSet && !replicationClear {
+		if *replication == "" {
+			log.Fatalf(`route: --replication "" is refused — use "--replication -" to clear the rung, or name one: %s`, strings.Join(registry.ReplicationClasses(), ", "))
+		}
+		if !registry.ValidReplication(*replication) {
+			log.Fatalf("route: replication %q: want one of %s, or \"-\" to clear to the default", *replication, strings.Join(registry.ReplicationClasses(), ", "))
+		}
+	}
 	if *tunnel != "" && *app != "" {
 		log.Fatal("route: --tunnel is only supported with --host — bulk --app tunnel repointing is not implemented\n\n" + usage)
 	}
-	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet && !unitSet {
-		log.Fatal(`route: at least one of --channel, --environment, --tunnel, --grant, --revoke, --hibernate, --backing or --unit is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet && !unitSet && !replicationSet {
+		log.Fatal(`route: at least one of --channel, --environment, --tunnel, --grant, --revoke, --hibernate, --backing, --unit or --replication is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -664,7 +711,7 @@ func runRoute(args []string) {
 	// The single-route axes short-circuit here, before the channel/environment
 	// machinery below: they write one column of one row, through one narrow
 	// setter, and share none of that batch's all-or-nothing plumbing.
-	if grantAxis || hibernateSet || backingSet || unitSet {
+	if grantAxis || hibernateSet || backingSet || unitSet || replicationSet {
 		rt, err := r.Get(*host)
 		if err != nil {
 			log.Fatal(err)
@@ -679,6 +726,8 @@ func runRoute(args []string) {
 			runRouteHibernate(r, *rt, *hibernate, *dryRun)
 		case backingSet:
 			runRouteBacking(r, *rt, *backing, *dryRun)
+		case replicationSet:
+			runRouteReplication(r, *rt, resolvedReplication, *dryRun)
 		default:
 			runRouteUnit(r, *rt, resolvedUnit, *dryRun)
 		}
@@ -1475,6 +1524,85 @@ func unitWord(unit string) string {
 		return `"" (no unit named — adoption dispatches on backing)`
 	}
 	return unit
+}
+
+// runRouteReplication puts one route on a rung of the replication ladder.
+//
+// The ladder was built and honoured and had no door: three named rungs, one
+// of them reachable, and it was the most expensive one. Every route on the
+// fleet therefore ran on the every-second default, which for one tenant was
+// about 100x the S3 traffic the alternative would have cost — a 610 MiB
+// database, low write volume, compacted several times a day (discussion
+// #10). This verb is the smallest thing that closes that: the activator
+// already reads the column on wake and hands the interval to litestream, so
+// nothing new happens on the box.
+//
+// It is deliberately the OPERATOR's door and not a member-facing knob. The
+// loss window is a durability promise the platform makes — `daily` means up
+// to a day of writes lost with the box — and whether a member may choose it,
+// or whether it belongs to a plan tier, is a design question #10 filed
+// rather than answered. Nothing here forecloses either answer.
+//
+// One rail, structural: a route that does not hibernate is refused. The
+// class is read in exactly one place — the activator's wake path — and
+// /etc/litestream.yml deliberately EXCLUDES hibernating databases and covers
+// everything else at its own interval (internal/ops/litestream.go). So on a
+// non-hibernating route the column would be written, reported as set, and
+// read by nothing, which is the same silent no-op the missing door was.
+//
+// The value's shape is checked at the flag, before the registry is opened.
+func runRouteReplication(r *registry.Registry, rt registry.Route, class string, dryRun bool) {
+	if err := replicationRail(rt); err != nil {
+		log.Fatalf("route: %s: %v", rt.Host, err)
+	}
+	prefix := ""
+	if dryRun {
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
+	}
+	if rt.Replication == class {
+		mutedf(os.Stdout, "%s: replication already %s — nothing to do\n", rt.Host, replicationWord(class))
+		return
+	}
+	if !dryRun {
+		if err := r.SetReplication(rt.Host, class); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
+	fmt.Printf("%s%s: replication %s -> %s\n", prefix, rt.Host, replicationWord(rt.Replication), replicationWord(class))
+	// Said every time, because the write is not the change: the activator
+	// hands the interval to litestream when it wakes the instance, so an
+	// instance that is awake right now keeps its current interval until it
+	// next sleeps and wakes.
+	fmt.Printf("  takes effect on this instance's next wake — the sync interval is handed to litestream at wake, so an instance awake now keeps the old one until it sleeps\n")
+}
+
+// replicationRail is runRouteReplication's one refusal, split out as a pure
+// function for the reason unitRail and backingRail are: a rail nobody can
+// exercise without running the process is a rail nobody tests.
+func replicationRail(rt registry.Route) error {
+	if !rt.Hibernate {
+		return fmt.Errorf("route does not hibernate — the replication class is read only where the activator replicates, on wake, and /etc/litestream.yml (which covers every NON-hibernating database on this box) has its own interval. "+
+			"Setting a rung here would write a column nothing reads. Use `carlos route --host %s --hibernate` first if this route should be activator-managed", rt.Host)
+	}
+	return nil
+}
+
+// replicationWord renders a replication column value for an operator — "" is
+// this column's default and a real answer, and printing it as "" reads as a
+// bug rather than as the rung every route was on before there was a door.
+func replicationWord(class string) string {
+	if class == "" {
+		return `"" (the default: change-driven ~1s sync, same as stream)`
+	}
+	switch class {
+	case registry.ReplicationStream:
+		return "stream (change-driven ~1s — loss window seconds)"
+	case registry.ReplicationBatched:
+		return "batched (at most every 5m — loss window minutes)"
+	case registry.ReplicationDaily:
+		return "daily (at wake and every 24h — loss window up to a day)"
+	}
+	return class
 }
 
 // backingWord renders a backing column value for an operator — the empty
