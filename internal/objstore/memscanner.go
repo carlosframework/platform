@@ -13,6 +13,7 @@ type MemScanner struct {
 	enabled  map[string]bool
 	verdicts map[string]scanRecord
 	failures map[string]error
+	scanAs   map[string]Verdict
 }
 
 // scanRecord is one object's verdict AND the etag it was judged against. The
@@ -103,8 +104,24 @@ func (s *MemScanner) Scan(ctx context.Context, bucket, key, etag string, size in
 	if err := s.takeFailure("Scan"); err != nil {
 		return VerdictUnknown, err
 	}
-	s.verdicts[memScanKey(bucket, key)] = scanRecord{etag: etag, verdict: VerdictClean}
-	return VerdictClean, nil
+	v := VerdictClean
+	if got, ok := s.scanAs[key]; ok {
+		v = got
+	}
+	s.verdicts[memScanKey(bucket, key)] = scanRecord{etag: etag, verdict: v}
+	return v, nil
+}
+
+// ScanAs makes Scan answer v for key rather than clean, so a test can stage a
+// skipped or infected object without a real engine. Skipped in particular is
+// not a hypothetical: it is every object over the size ceiling.
+func (s *MemScanner) ScanAs(key string, v Verdict) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scanAs == nil {
+		s.scanAs = map[string]Verdict{}
+	}
+	s.scanAs[key] = v
 }
 
 func (s *MemScanner) Enforcement() DenyTag {
