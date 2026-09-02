@@ -130,8 +130,14 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // in the sequence — is repaired by walking it again. adoptBucket names an
 // existing bucket to adopt instead of minting one; it is honoured only on the
 // FIRST grant, since the recorded bucket is what the app's data is in.
+//
+// source is GrantSourceOperator or GrantSourceAccountApproval — why this grant
+// is authorised — and lands in the grant block beside actor. It is recorded
+// only on the FIRST grant, with the block itself: a re-run repairs an estate
+// whose authority was already established and must not restate it, exactly as
+// it must not re-choose the bucket.
 func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, actor, adoptBucket string, now time.Time) (*Record, error) {
+	sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -161,7 +167,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		return nil, fmt.Errorf("objstore: invalid bucket name %q", bucket)
 	}
 	if rec.Grant == nil {
-		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, At: now, By: actor}
+		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
 		if etag, err = Put(ctx, s, acct, app, rec, etag); err != nil {
 			return nil, err
 		}

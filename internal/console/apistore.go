@@ -538,7 +538,7 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, addr, bucket, time.Now())
+		pub, acct.Sqid, app, addr, objstore.GrantSourceOperator, bucket, time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
 		// The operator's verb never invents the member's half: the env prefix

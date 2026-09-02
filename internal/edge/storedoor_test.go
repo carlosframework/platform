@@ -150,6 +150,19 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"domains/app.example.com.json", opDelete, false, "nor delete them"},
 		{"domains", opRead, false, "an object AT the bare name, not the claims prefix"},
 
+		// --- the self-serve storage entitlement is console-only (#381) ---
+		// store/entitlements/<sqid>.json carries the applicant's note, the
+		// deciding operator's address and the decline REASON — an operator's
+		// commentary about a tenant. It lives outside accounts/ precisely so
+		// that no fleet credential can read it; had it gone to the obvious
+		// accounts/<sqid>/store.json, the account's own boxes could.
+		{"store/entitlements/" + testSqid + ".json", opRead, false, "a box never reads its account's entitlement, own sqid or not"},
+		{"store/entitlements/zz99.json", opRead, false, "still less another account's"},
+		{"store/entitlements/" + testSqid + ".json", opWrite, false, "and never writes one"},
+		{"store/entitlements/" + testSqid + ".json", opDelete, false, "nor deletes one"},
+		{"store/", opRead, false, "no listing-shaped key reaches the prefix either"},
+		{"store", opRead, false, "nor an object at the bare name"},
+
 		// --- shapes canonicalKey must kill before the ACL is consulted ---
 		{"apps/ab12/../zz99/web/channels/stable.json", opRead, false, "traversal out of own account"},
 		{"fleets/pi/../other/status/boxes/box-a.json", opWrite, false, "traversal out of own fleet"},
