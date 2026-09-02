@@ -6,7 +6,7 @@
 // there is nothing a headless box could do here that this CLI could
 // meaningfully drive on its own.
 //
-// Four sub-verbs, one flag family:
+// Five sub-verbs, one flag family:
 //
 //	create   declare that an app wants a store, under an env prefix. A
 //	         REQUEST, not a provision — see printStoreCreate.
@@ -17,6 +17,9 @@
 //	         credentials. The one verb here that spends the deployment's
 //	         own money.
 //	rotate   mint a fresh credential; --finish retires the previous one.
+//	scan     the virus-scanning family (scan.go): request, status, grant,
+//	         revoke, sweep, enforce. Off by default and opt-in — a
+//	         deployment that sets nothing has no engine and no sweep.
 //
 // The output-honesty rule every line here follows is restart.go's: say what
 // was REQUESTED or RECORDED, never what a box has since done with it. A grant
@@ -38,7 +41,7 @@ import (
 	"time"
 )
 
-const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
+const storeUsage = `usage: carlos store <create|status|grant|rotate|scan> [flags]
 
   create --app <a> [--env-prefix <PREFIX>]
                           declare that this app wants object storage, under
@@ -59,6 +62,12 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
                           mint a fresh credential, leaving the old one live
                           until --finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
+  scan <sub-verb> --app <a>
+                          virus scanning over the store's objects — off by
+                          default. Run carlos store scan on its own to list
+                          the sub-verbs. A clean result on a client-encrypted
+                          store means nothing, and the CLI says so rather
+                          than claiming coverage it cannot have.
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
@@ -70,7 +79,7 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
 
 Signed-in only (carlos auth login): the store record lives in the console's
 own deployment bucket and its grant/rotate walks touch the deployment's own
-cloud account — there is no direct-bucket equivalent for any of these four
+cloud account — there is no direct-bucket equivalent for any of these
 verbs.
 `
 
@@ -91,6 +100,8 @@ func runStore(args []string) {
 		runStoreGrant(args[1:])
 	case "rotate":
 		runStoreRotate(args[1:])
+	case "scan":
+		runStoreScan(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, storeUsage)
 		os.Exit(1)
