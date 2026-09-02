@@ -246,3 +246,48 @@ func TestScanStatusCarriesProvenance(t *testing.T) {
 		t.Fatal("status carries no signature-database version")
 	}
 }
+
+// `carlos store status` carries the scan block once it exists. Additive only:
+// release.PurgeApp parses this same object with its own struct and freezes the
+// grant and provisioned names, so a new key is safe and a renamed one is a
+// purge that stops working.
+func TestStoreStatusCarriesScanningBlock(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-store-status-scan")
+
+	status, out := getJSON(t, storeURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("store status = %d %v", status, out)
+	}
+	if _, present := out["scanning"]; !present {
+		t.Fatal("store status carries no scanning key at all")
+	}
+	if out["scanning"] != nil {
+		t.Fatalf("a store nobody requested scanning for reported %v", out["scanning"])
+	}
+
+	if s, o := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, token); s != http.StatusOK {
+		t.Fatalf("scan request = %d %v", s, o)
+	}
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("scan grant = %d %v", s, o)
+	}
+
+	status, out = getJSON(t, storeURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("store status = %d %v", status, out)
+	}
+	sc, ok := out["scanning"].(map[string]any)
+	if !ok {
+		t.Fatalf("scanning = %#v, want an object", out["scanning"])
+	}
+	if _, ok := sc["enabled"]; !ok {
+		t.Fatalf("scanning block does not report the enabled engine: %v", sc)
+	}
+	// The grant and provisioned names PurgeApp parses must still be there and
+	// still be spelled the same.
+	for _, frozen := range []string{"grant", "provisioned", "declared"} {
+		if _, present := out[frozen]; !present {
+			t.Fatalf("the %q key PurgeApp parses is gone from the reply", frozen)
+		}
+	}
+}

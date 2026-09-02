@@ -365,6 +365,14 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	if res.PendingFinish {
 		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
 	}
+	// Scanning, once it exists. Deliberately three distinct states rather
+	// than a boolean: "requested" is a member waiting on an operator,
+	// "enabled" is an engine looking at objects, and "enforcing" is infected
+	// objects actually being blocked. Collapsing those would let someone read
+	// "scanning: on" and believe reads were denied when they were only
+	// recorded.
+	printStoreScanLine(w, res)
+
 	if len(res.MissingVars) > 0 {
 		// Named as drift, not as a fresh failure: this is the same state a
 		// healthy store passes through for a few seconds after every grant
@@ -374,5 +382,26 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		// rather than pronouncing a verdict.
 		warnf(w, "drift: %s not yet delivered to this app's config — re-run `carlos store grant --app %s` to "+
 			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), res.App)
+	}
+}
+
+// printStoreScanLine is store status's one-line summary of the scan family.
+// The detail lives behind `carlos store scan status`; this exists so a member
+// reading store status is never left believing nothing is looking at their
+// objects when something is, or the reverse.
+func printStoreScanLine(w io.Writer, res apiStoreReply) {
+	sc := res.Scanning
+	if sc == nil || (sc.Requested == nil && sc.Enabled == nil) {
+		return
+	}
+	switch {
+	case sc.Enabled != nil && sc.Enforce != nil:
+		fmt.Fprintf(w, "  scanning: %s, enforcing — infected objects cannot be read by this app\n", sc.Enabled.Engine)
+	case sc.Enabled != nil:
+		fmt.Fprintf(w, "  scanning: %s, recording only — infected objects are NOT blocked\n", sc.Enabled.Engine)
+	case sc.Requested != nil && sc.Requested.Encrypted:
+		mutedf(w, "  scanning: requested, attested client-encrypted — no coverage will be claimed")
+	default:
+		mutedf(w, "  scanning: requested, no engine enabled yet (carlos store scan status --app %s)", res.App)
 	}
 }

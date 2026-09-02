@@ -1554,6 +1554,10 @@ type apiStoreReply struct {
 	EnvNames      []string             `json:"env_names"`
 	PendingFinish bool                 `json:"pending_finish"`
 	MissingVars   []string             `json:"missing_vars"`
+	// Scanning is nil on every store that never opted in — which is all of
+	// them by default — so an older console that does not send it renders
+	// exactly as it always did.
+	Scanning *apiScanBlock `json:"scanning,omitempty"`
 }
 
 // ---- store scanning (scan.go) ----------------------------------------
