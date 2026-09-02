@@ -588,6 +588,34 @@ Setting `CARLOS_STORE_SCANNER` without `CARLOS_STORE_BACKEND` is refused at
 boot — a scanner with no object stores to scan is a misconfiguration, and one
 loud failure beats a pass that silently finds nothing forever.
 
+### carlos system
+
+Deployment-wide settings an operator owns, as against `carlos store` and
+`carlos apps`, which are about one app.
+
+```sh
+carlos system antivirus status
+carlos system antivirus enable
+carlos system antivirus disable
+```
+
+`antivirus status` answers "is object scanning actually working here" without
+logging into a box. It reports **wiring** and **policy** separately, because
+they fail separately: an engine can be wired with scanning switched off, and
+scanning can be switched on with the engine unreachable. It also prints the
+signature-database version and warns when it is stale.
+
+`enable` and `disable` are the switch. It lives in a record rather than in the
+unit file, so turning scanning on or off takes effect on the next tick with no
+restart — and `disable` stops every path, including `carlos store scan sweep`,
+not just the hourly pass. `enable` is refused when no engine is wired: a record
+claiming enabled with nothing behind it would report health for a deployment
+where no scan can run.
+
+Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
+itself — a member still requests scanning for their app and an operator still
+grants it per store.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one

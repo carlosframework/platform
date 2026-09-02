@@ -81,6 +81,12 @@ var (
 // Only an equality catches both; "no empty Sets" catches neither, and "these
 // are empty" catches only the first.
 var closedDoors = []string{
+	// Deployment-wide scanning policy. There is no {account} to scope a
+	// service credential to, and enabling it starts reading tenant bytes
+	// across every store on the deployment — an owner's decision, not a
+	// credential's.
+	"GET /api/cli/system/antivirus",
+	"POST /api/cli/system/antivirus",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
@@ -686,8 +692,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 17 {
-		t.Errorf("walked %d closed doors, want all %d (and 17 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause)",
+	if seen != len(closedDoors) || seen != 19 {
+		t.Errorf("walked %d closed doors, want all %d (and 19 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, two deployment-wide antivirus)",
 			seen, len(closedDoors))
 	}
 }

@@ -1560,6 +1560,64 @@ type apiStoreReply struct {
 	Scanning *apiScanBlock `json:"scanning,omitempty"`
 }
 
+// ---- deployment-wide system settings (system.go) ----------------------
+
+// apiSystemAntivirusReply reports WIRING and POLICY as separate fields on
+// purpose: an engine can be wired with scanning off, and scanning can be on
+// with the engine unreachable, and an operator debugging "nothing is scanning"
+// needs to know which half is missing.
+type apiSystemAntivirusReply struct {
+	Wired   bool   `json:"wired"`
+	Enabled bool   `json:"enabled"`
+	Engine  string `json:"engine,omitempty"` // the engine the RECORD names
+	At      string `json:"at,omitempty"`
+	By      string `json:"by,omitempty"`
+	// EngineWired is what the wired engine calls itself, which can differ from
+	// the record's name — that difference is engine drift, and it is why the
+	// two are separate fields rather than one.
+	EngineWired            string `json:"engine_wired,omitempty"`
+	EngineError            string `json:"engine_error,omitempty"`
+	RecordError            string `json:"record_error,omitempty"`
+	Signature              string `json:"signature,omitempty"`
+	MaxSignatureAgeSeconds int64  `json:"max_signature_age_seconds,omitempty"`
+}
+
+func (s *apiSession) systemAntivirusStatus(ctx context.Context) (apiSystemAntivirusReply, error) {
+	status, body, err := s.getJSON(ctx, "/api/cli/system/antivirus")
+	if err != nil {
+		return apiSystemAntivirusReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSystemAntivirusReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiSystemAntivirusReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSystemAntivirusReply{}, fmt.Errorf("system antivirus status: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// systemAntivirusSet sends enabled explicitly — never omitted. The door
+// refuses a body that says neither, because there is no safe default for a
+// switch that decides whether tenant bytes get read.
+func (s *apiSession) systemAntivirusSet(ctx context.Context, on bool) (apiSystemAntivirusReply, error) {
+	in := struct {
+		Enabled bool `json:"enabled"`
+	}{on}
+	status, body, err := s.postJSON(ctx, "/api/cli/system/antivirus", in)
+	if err != nil {
+		return apiSystemAntivirusReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSystemAntivirusReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiSystemAntivirusReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSystemAntivirusReply{}, fmt.Errorf("system antivirus: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // ---- store scanning (scan.go) ----------------------------------------
 
 // The scan reply's blocks, mirrored here rather than imported from

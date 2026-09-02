@@ -736,6 +736,12 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/revoke", svcrole.Allow(svcrole.Admin), s.handleAPIScanRevoke)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/sweep", svcrole.Allow(svcrole.Admin), s.handleAPIScanSweep)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/enforce", svcrole.Allow(svcrole.Admin), s.handleAPIScanEnforce)
+	// The deployment-wide doors (internal/console/apisystem.go). No {account}
+	// segment, so no service credential can be scoped to them at all: an empty
+	// Set shuts them to every credential, and closedDoors pins that shut.
+	// Authority is the CARLOS_STORE_OPERATORS address list, checked inside.
+	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
+	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
 }
 
 // clientIP is who the rate limiter counts against.
