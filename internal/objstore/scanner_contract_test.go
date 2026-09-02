@@ -30,7 +30,7 @@ func scannerContract(t *testing.T, s Scanner, bucket string) {
 	}
 
 	for i := 0; i < 2; i++ {
-		if _, err := s.Scan(ctx, bucket, "a.txt", "etag-1", 10); err != nil {
+		if _, _, err := s.Scan(ctx, bucket, "a.txt", "etag-1", 10); err != nil {
 			t.Fatalf("Scan call %d: %v", i+1, err)
 		}
 	}

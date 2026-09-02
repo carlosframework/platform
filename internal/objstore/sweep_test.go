@@ -477,11 +477,11 @@ func (g *goneScanner) Verdict(context.Context, string, string, string) (Verdict,
 	return VerdictUnknown, nil
 }
 
-func (g *goneScanner) Scan(_ context.Context, _, key, _ string, _ int64) (Verdict, error) {
+func (g *goneScanner) Scan(_ context.Context, _, key, _ string, _ int64) (Verdict, bool, error) {
 	if g.gone[key] {
-		return VerdictUnknown, ErrObjectGone
+		return VerdictUnknown, false, ErrObjectGone
 	}
-	return VerdictClean, nil
+	return VerdictClean, true, nil
 }
 
 func (g *goneScanner) Provenance(context.Context) (string, string, error) {

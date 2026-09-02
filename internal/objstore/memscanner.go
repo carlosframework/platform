@@ -3,6 +3,7 @@ package objstore
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // MemScanner is the in-memory Scanner every walk test runs against, mirroring
@@ -14,6 +15,13 @@ type MemScanner struct {
 	verdicts map[string]scanRecord
 	failures map[string]error
 	scanAs   map[string]Verdict
+	// objects is what a listing would have said about a key. Status needs it:
+	// a caller holding only a key has no listing page to take a version from.
+	objects map[string]ScanObject
+	// unrecordable are keys whose verdict cannot be persisted — the ten-tag
+	// cap, in production. A hook rather than a stub, because the case is the
+	// reason Scan reports `recorded` at all.
+	unrecordable map[string]bool
 }
 
 // scanRecord is one object's verdict AND the object version it was judged
@@ -41,6 +49,51 @@ func (s *MemScanner) Fail(method string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failures[method] = err
+}
+
+// PutObject seeds what a listing would have said about a key, so Status can
+// answer. Without it Status cannot tell an absent object from an unscanned
+// one, and those are different answers.
+func (s *MemScanner) PutObject(bucket, key, etag string, modified time.Time, size int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.objects == nil {
+		s.objects = map[string]ScanObject{}
+	}
+	s.objects[memScanKey(bucket, key)] = ScanObject{
+		Key: key, ETag: etag, Modified: modified, Size: size,
+	}
+}
+
+// Unrecordable makes Scan reach a verdict it cannot persist, the way the
+// ten-tag cap does in production.
+func (s *MemScanner) Unrecordable(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unrecordable == nil {
+		s.unrecordable = map[string]bool{}
+	}
+	s.unrecordable[key] = true
+}
+
+// Status answers about the CURRENT version, and reports what the record SAYS
+// — denied and failed included. The re-issue rule below is Verdict's, and
+// applying it here would make a failed scan read as pending forever.
+func (s *MemScanner) Status(ctx context.Context, bucket, key string) (Verdict, ScanObject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.takeFailure("Status"); err != nil {
+		return VerdictUnknown, ScanObject{}, err
+	}
+	obj, ok := s.objects[memScanKey(bucket, key)]
+	if !ok {
+		return VerdictUnknown, ScanObject{}, ErrObjectGone
+	}
+	rec, ok := s.verdicts[memScanKey(bucket, key)]
+	if !ok || rec.version != obj.Version() {
+		return VerdictUnknown, obj, nil
+	}
+	return rec.verdict, obj, nil
 }
 
 // Put seeds a verdict so a test can start from a partly-scanned bucket.
@@ -96,21 +149,34 @@ func (s *MemScanner) Verdict(ctx context.Context, bucket, key, version string) (
 	if !ok || rec.version != version {
 		return VerdictUnknown, nil
 	}
+	// The SWEEP's reading: denied and failed are re-issued rather than
+	// inherited, because both are transient and the object is not rewritten,
+	// so its version never changes and the repair would never take. Status
+	// deliberately does not do this — see the Scanner interface.
+	switch rec.verdict {
+	case VerdictDenied, VerdictFailed:
+		return VerdictUnknown, nil
+	}
 	return rec.verdict, nil
 }
 
-func (s *MemScanner) Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, error) {
+func (s *MemScanner) Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.takeFailure("Scan"); err != nil {
-		return VerdictUnknown, err
+		return VerdictUnknown, false, err
 	}
 	v := VerdictClean
 	if got, ok := s.scanAs[key]; ok {
 		v = got
 	}
+	if s.unrecordable[key] {
+		// A verdict reached and not persisted: the engine judged the object,
+		// but nothing on the object says so.
+		return v, false, nil
+	}
 	s.verdicts[memScanKey(bucket, key)] = scanRecord{version: version, verdict: v}
-	return v, nil
+	return v, true, nil
 }
 
 // ScanAs makes Scan answer v for key rather than clean, so a test can stage a

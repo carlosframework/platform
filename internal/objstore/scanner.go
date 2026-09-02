@@ -28,6 +28,28 @@ type Scanner interface {
 	// no verdict. Absent is (VerdictUnknown, nil) too — the same idiom Get
 	// uses for an absent record, because "not scanned" is a state.
 	Verdict(ctx context.Context, bucket, key, version string) (Verdict, error)
+	// Status answers what is known about the CURRENT version of one object,
+	// and returns the object as a listing page would have described it so the
+	// caller can go on to Scan it without a HeadObject of its own.
+	//
+	// TWO DIFFERENCES FROM Verdict, and both matter.
+	//
+	// It finds the current version itself, because a caller holding only a key
+	// — the on-demand drain, the status door — has no listing page to take one
+	// from. Handing them the token to reconstruct would leak an internal
+	// format and hand them the laundering bug as a correctness bug.
+	//
+	// And it does NOT apply Verdict's re-issue rule. A stored `denied` or
+	// `failed` comes back as itself here. That rule is SWEEP RETRY POLICY —
+	// re-scan the transient ones — and it is the wrong answer to "what
+	// happened to this object": left in place, a failed scan would read as
+	// pending forever, because the drain deletes the item as scanned and
+	// nothing would ever change the answer.
+	//
+	// ErrObjectGone when the object is not there. A denied HeadObject is
+	// (VerdictDenied, ScanObject{}, nil) — there is no version or size to
+	// scan with, so a caller must not go on to Scan a zero ScanObject.
+	Status(ctx context.Context, bucket, key string) (Verdict, ScanObject, error)
 	// Scan scans one object and records its verdict against etag. It returns
 	// the verdict when the engine is synchronous (ClamAV) and VerdictUnknown
 	// when the engine scans asynchronously (GuardDuty). The sweep counts what
@@ -39,7 +61,18 @@ type Scanner interface {
 	// egress for bytes the scanner will reject is pure waste, and the
 	// alternative — a HeadObject per object per sweep — is a round trip on
 	// every object forever.
-	Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, error)
+	// recorded reports whether the verdict was actually PERSISTED to the
+	// object. It is not always: tag() declines to write when the object
+	// already carries eight foreign tags (S3 caps an object at ten) or when
+	// the pre-write tag read is denied. Both are deliberate — they stop one
+	// object stalling a whole sweep — and the sweep tolerates them because it
+	// re-lists every 24h.
+	//
+	// A queue item does not. Without this flag the on-demand drain would
+	// report clean, delete the item, and the status door would answer pending
+	// forever, because the tag is not there — the app's declared source of
+	// truth never arriving while a callback said otherwise.
+	Scan(ctx context.Context, bucket, key, version string, size int64) (verdict Verdict, recorded bool, err error)
 	// Enforcement names the object tag this engine writes for an infected
 	// object, so the IAM policy writer can deny reads on it (spec §8).
 	// Engine-specific by necessity: a Deny statement must name a literal key

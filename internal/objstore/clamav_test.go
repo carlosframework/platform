@@ -25,6 +25,7 @@ type stubScanS3 struct {
 	t *testing.T
 
 	getObject  func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error)
+	headObject func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error)
 	getTagging func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error)
 	putTagging func(*awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error)
 }
@@ -34,6 +35,21 @@ func (s *stubScanS3) GetObject(_ context.Context, in *awss3.GetObjectInput, _ ..
 		s.t.Fatal("unexpected GetObject call — bytes were fetched that should not have been")
 	}
 	return s.getObject(in)
+}
+
+func (s *stubScanS3) HeadObject(_ context.Context, in *awss3.HeadObjectInput, _ ...func(*awss3.Options)) (*awss3.HeadObjectOutput, error) {
+	if s.headObject == nil {
+		s.t.Fatal("unexpected HeadObject call")
+	}
+	return s.headObject(in)
+}
+
+// headOK makes HeadObject describe an object of the given shape, which is what
+// Status needs in order to know the CURRENT version.
+func (s *stubScanS3) headOK(etag string, modified time.Time, size int64) {
+	s.headObject = func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error) {
+		return &awss3.HeadObjectOutput{ETag: &etag, LastModified: &modified, ContentLength: &size}, nil
+	}
 }
 
 func (s *stubScanS3) GetObjectTagging(_ context.Context, in *awss3.GetObjectTaggingInput, _ ...func(*awss3.Options)) (*awss3.GetObjectTaggingOutput, error) {
@@ -115,7 +131,7 @@ func TestClamAVSkipsOversizeWithoutFetching(t *testing.T) {
 	eng := &fakeEngine{}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 10}
 
-	v, err := c.Scan(context.Background(), "b", "big.iso", "abc", 11)
+	v, _, err := c.Scan(context.Background(), "b", "big.iso", "abc", 11)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +162,7 @@ func TestClamAVTagsVerdictWithETag(t *testing.T) {
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
 
-	v, err := c.Scan(context.Background(), "b", "k", "d41d8cd9@2026-09-01T10:00:00Z", 5)
+	v, _, err := c.Scan(context.Background(), "b", "k", "d41d8cd9@2026-09-01T10:00:00Z", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +191,7 @@ func TestClamAVDialFailureWritesNoVerdict(t *testing.T) {
 	eng := &fakeEngine{err: errors.New("dial unix /run/clamav/clamd.ctl: connection refused")}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
 
-	v, err := c.Scan(context.Background(), "b", "k", "e", 5)
+	v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 	if err == nil {
 		t.Fatal("an unreachable engine reported success")
 	}
@@ -199,7 +215,7 @@ func TestClamAVSizeExceededMapsToSkipped(t *testing.T) {
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusSizeExceeded}}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 0} // no local ceiling: the engine's own
 
-	v, err := c.Scan(context.Background(), "b", "k", "e", 999)
+	v, _, err := c.Scan(context.Background(), "b", "k", "e", 999)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +243,7 @@ func TestClamAVEngineErrorIsRecordedAsFailed(t *testing.T) {
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusError, Raw: "stream: broken ERROR"}}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
 
-	v, err := c.Scan(context.Background(), "b", "k", "e", 5)
+	v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +268,7 @@ func TestClamAVInfectedVerdictMatchesEnforcementTag(t *testing.T) {
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Signature"}}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
 
-	if _, err := c.Scan(context.Background(), "b", "k", "e", 6); err != nil {
+	if _, _, err := c.Scan(context.Background(), "b", "k", "e", 6); err != nil {
 		t.Fatal(err)
 	}
 	deny := c.Enforcement()
@@ -404,7 +420,7 @@ func TestClamAVUnreadableObjectIsDeniedNotAPassFailure(t *testing.T) {
 			}
 			c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
-			v, err := c.Scan(context.Background(), "b", "k", "e", 5)
+			v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 			if err != nil {
 				t.Fatalf("an unreadable object failed the pass: %v", err)
 			}
@@ -431,7 +447,7 @@ func TestClamAVDeletedObjectIsGone(t *testing.T) {
 	}
 	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
-	if _, err := c.Scan(context.Background(), "b", "k", "e", 5); !errors.Is(err, ErrObjectGone) {
+	if _, _, err := c.Scan(context.Background(), "b", "k", "e", 5); !errors.Is(err, ErrObjectGone) {
 		t.Fatalf("err = %v, want ErrObjectGone", err)
 	}
 }
@@ -463,7 +479,7 @@ func TestClamAVTransportErrorStillFailsThePass(t *testing.T) {
 	}
 	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
-	v, err := c.Scan(context.Background(), "b", "k", "e", 5)
+	v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 	if err == nil {
 		t.Fatal("a transport failure was recorded as a verdict")
 	}
@@ -490,7 +506,7 @@ func TestClamAVPreservesForeignTags(t *testing.T) {
 	}
 	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
-	if _, err := c.Scan(context.Background(), "b", "k", "fresh", 5); err != nil {
+	if _, _, err := c.Scan(context.Background(), "b", "k", "fresh", 5); err != nil {
 		t.Fatal(err)
 	}
 	if wrote["cost-centre"] != "research" {
@@ -562,7 +578,7 @@ func TestClamAVDoesNotBlindWriteWhenTagReadFails(t *testing.T) {
 	}
 	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
-	if _, err := c.Scan(context.Background(), "b", "k", "v1", 5); err == nil {
+	if _, _, err := c.Scan(context.Background(), "b", "k", "v1", 5); err == nil {
 		t.Fatal("an unreadable tag set was written over anyway")
 	}
 }
@@ -583,11 +599,201 @@ func TestClamAVSkipsTagWriteRatherThanStallAtTheTagLimit(t *testing.T) {
 	s3.allowTagRead(foreign...)
 	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
-	v, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	v, _, err := c.Scan(context.Background(), "b", "k", "v1", 5)
 	if err != nil {
 		t.Fatalf("a heavily tagged object stalled the sweep: %v", err)
 	}
 	if v != VerdictClean {
 		t.Fatalf("verdict = %q, want clean — it was scanned, just not recorded", v)
+	}
+}
+
+// Status finds the CURRENT version itself and hands back the object, so a
+// caller holding only a key can go on to Scan without a HeadObject of its own.
+//
+// That second return is the whole point: Scan needs a version and a size, the
+// on-demand drain has no listing page, and asking it to reconstruct the token
+// would leak an internal format and hand it the laundering bug as a
+// correctness bug.
+func TestStatusReturnsObjectSoCallerCanScan(t *testing.T) {
+	mod := time.Date(2026, 9, 2, 8, 0, 0, 0, time.UTC)
+	s3 := &stubScanS3{t: t}
+	s3.headOK(`"d41d8cd9"`, mod, 4096)
+	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return taggingOutput(), nil // no tag yet
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+	v, obj, err := c.Status(context.Background(), "b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictUnknown {
+		t.Fatalf("verdict = %q, want unknown for an untagged object", v)
+	}
+	if obj.Size != 4096 || obj.ETag != "d41d8cd9" || !obj.Modified.Equal(mod) {
+		t.Fatalf("object = %+v — a caller cannot Scan without these", obj)
+	}
+	if obj.Version() == "" {
+		t.Fatal("no version token to scan against")
+	}
+}
+
+// Status reports what the tag SAYS. Verdict decides what the SWEEP does about
+// it. Conflating them makes a failed scan read as pending forever: the drain
+// deletes the item as scanned, and nothing would ever change the answer.
+func TestStatusDoesNotApplyTheReIssueRule(t *testing.T) {
+	mod := time.Date(2026, 9, 2, 8, 0, 0, 0, time.UTC)
+	version := ScanObject{ETag: "abc", Modified: mod}.Version()
+
+	for _, stuck := range []Verdict{VerdictDenied, VerdictFailed} {
+		t.Run(string(stuck), func(t *testing.T) {
+			s3 := &stubScanS3{t: t}
+			s3.headOK("abc", mod, 10)
+			s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+				return taggingOutput(TagVerdict, string(stuck), TagVersion, version), nil
+			}
+			c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+			// Status: as written.
+			got, _, err := c.Status(context.Background(), "b", "k")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != stuck {
+				t.Fatalf("Status = %q, want %q reported as itself", got, stuck)
+			}
+
+			// Verdict: re-issued, so the sweep retries it.
+			sweepView, err := c.Verdict(context.Background(), "b", "k", version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sweepView != VerdictUnknown {
+				t.Fatalf("Verdict = %q, want unknown so the sweep re-scans", sweepView)
+			}
+		})
+	}
+}
+
+// A tag about bytes that have since changed is not an answer about the bytes
+// that are there now.
+func TestStatusIgnoresStaleTag(t *testing.T) {
+	mod := time.Date(2026, 9, 2, 8, 0, 0, 0, time.UTC)
+	s3 := &stubScanS3{t: t}
+	s3.headOK("new-etag", mod, 10)
+	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return taggingOutput(TagVerdict, "clean",
+			TagVersion, ScanObject{ETag: "old-etag", Modified: mod}.Version()), nil
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+	v, _, err := c.Status(context.Background(), "b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictUnknown {
+		t.Fatalf("a rewritten object reported %q from its predecessor's tag", v)
+	}
+}
+
+// A denied HeadObject leaves no version and no size, so the caller must not go
+// on to Scan — the zero ScanObject is how it knows.
+func TestStatusOnDeniedHead(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.headObject = func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error) {
+		return nil, apiErr("AccessDenied")
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+	v, obj, err := c.Status(context.Background(), "b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictDenied {
+		t.Fatalf("verdict = %q, want denied", v)
+	}
+	if obj != (ScanObject{}) {
+		t.Fatalf("object = %+v, want the zero value so nobody tries to scan it", obj)
+	}
+}
+
+func TestStatusOnMissingObject(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.headObject = func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error) {
+		return nil, apiErr("NotFound")
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+	if _, _, err := c.Status(context.Background(), "b", "k"); !errors.Is(err, ErrObjectGone) {
+		t.Fatalf("err = %v, want ErrObjectGone", err)
+	}
+}
+
+// A verdict reached but not persisted says so. Without the flag the on-demand
+// drain would report clean, delete the item, and the status door would answer
+// pending forever — the app's source of truth never arriving while a callback
+// said otherwise.
+func TestScanReportsUnrecordedAtTheTagLimit(t *testing.T) {
+	var foreign []string
+	for i := 0; i < 8; i++ {
+		foreign = append(foreign, "own-"+string(rune('a'+i)), "v")
+	}
+	s3 := &stubScanS3{t: t} // putTagging unset: an 11-tag write fails the test
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead(foreign...)
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+
+	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictClean {
+		t.Fatalf("verdict = %q, want clean — it WAS scanned", v)
+	}
+	if recorded {
+		t.Fatal("recorded = true, but nothing was written to the object")
+	}
+}
+
+// The ordinary path records, so `recorded` is not simply always false.
+func TestScanReportsRecordedOnTheOrdinaryPath(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead()
+	s3.putTagging = func(*awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+
+	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil || v != VerdictClean || !recorded {
+		t.Fatalf("= %q, %v, %v", v, recorded, err)
+	}
+}
+
+// A denied fetch is never "recorded", whether or not the best-effort tag
+// landed: nothing may depend on a trace we could not verify.
+func TestScanDeniedIsNeverRecorded(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return nil, apiErr("AccessDenied")
+	}
+	s3.allowTagRead()
+	s3.putTagging = func(*awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+
+	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil || v != VerdictDenied {
+		t.Fatalf("= %q, %v", v, err)
+	}
+	if recorded {
+		t.Fatal("a denied object reported its verdict as recorded")
 	}
 }

@@ -24,6 +24,7 @@ import (
 // other's powers.
 type scanS3API interface {
 	GetObject(ctx context.Context, in *awss3.GetObjectInput, optFns ...func(*awss3.Options)) (*awss3.GetObjectOutput, error)
+	HeadObject(ctx context.Context, in *awss3.HeadObjectInput, optFns ...func(*awss3.Options)) (*awss3.HeadObjectOutput, error)
 	GetObjectTagging(ctx context.Context, in *awss3.GetObjectTaggingInput, optFns ...func(*awss3.Options)) (*awss3.GetObjectTaggingOutput, error)
 	PutObjectTagging(ctx context.Context, in *awss3.PutObjectTaggingInput, optFns ...func(*awss3.Options)) (*awss3.PutObjectTaggingOutput, error)
 }
@@ -119,21 +120,37 @@ func (c *clamavScanner) Enforcement() DenyTag {
 // choose. A tag whose recorded version does not match reads as unknown, and
 // the sweep scans it again.
 func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string) (Verdict, error) {
+	verdict, taggedVersion, err := c.readTag(ctx, bucket, key)
+	if err != nil {
+		return VerdictUnknown, err
+	}
+	if verdict == VerdictDenied && taggedVersion == "" {
+		// The tag set itself was unreadable. A fact about the object, not a
+		// transport failure, and it must not fail the pass.
+		return VerdictDenied, nil
+	}
+	return c.interpretForSweep(verdict, taggedVersion, version), nil
+}
+
+// readTag is the one place tags are read, shared by Verdict and Status so the
+// two cannot drift on what a tag SAYS while differing, deliberately, on what
+// it MEANS.
+//
+// A denied read comes back as (VerdictDenied, "", nil): unreadable tags are a
+// fact about the object.
+func (c *clamavScanner) readTag(ctx context.Context, bucket, key string) (Verdict, string, error) {
 	out, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
 		Bucket: &bucket,
 		Key:    &key,
 	})
 	if err != nil {
 		if isGone(err) {
-			return VerdictUnknown, ErrObjectGone
+			return VerdictUnknown, "", ErrObjectGone
 		}
 		if isDenied(err) {
-			// We cannot read this object's tags and never will without a
-			// permissions change. That is a fact about the object, not a
-			// transport failure, and it must not fail the pass.
-			return VerdictDenied, nil
+			return VerdictDenied, "", nil
 		}
-		return VerdictUnknown, fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
+		return VerdictUnknown, "", fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
 	}
 
 	var verdict, taggedVersion string
@@ -145,8 +162,15 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string
 			taggedVersion = aws2s(t.Value)
 		}
 	}
+	return Verdict(verdict), taggedVersion, nil
+}
+
+// interpretForSweep applies the SWEEP's reading of a tag: unknown when it does
+// not match the current version, and unknown for denied and failed so they are
+// re-issued rather than inherited.
+func (c *clamavScanner) interpretForSweep(verdict Verdict, taggedVersion, version string) Verdict {
 	if verdict == "" || taggedVersion == "" {
-		return VerdictUnknown, nil
+		return VerdictUnknown
 	}
 	// denied and failed are RE-ISSUED every sweep, never carried forward.
 	//
@@ -157,29 +181,71 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string
 	// version never changes, so it would never be retried and the repair would
 	// never take. An SSE-KMS denial is the case that bites, because the
 	// tagging call needs no KMS access and therefore succeeds.
-	switch Verdict(verdict) {
+	switch verdict {
 	case VerdictDenied, VerdictFailed:
-		return VerdictUnknown, nil
+		return VerdictUnknown
 	}
 	if taggedVersion != version {
 		// The bytes changed under the verdict. Not a failure — just unknown
 		// again, which is exactly what makes the next sweep re-scan it.
-		return VerdictUnknown, nil
+		return VerdictUnknown
 	}
-	return Verdict(verdict), nil
+	return verdict
+}
+
+// Status answers about the CURRENT version of one object, finding that version
+// itself, and reports what the tag SAYS rather than what the sweep should do
+// about it. See the Scanner interface for why those are different questions.
+func (c *clamavScanner) Status(ctx context.Context, bucket, key string) (Verdict, ScanObject, error) {
+	head, err := c.s3.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		if isGone(err) {
+			return VerdictUnknown, ScanObject{}, ErrObjectGone
+		}
+		if isDenied(err) {
+			// No version and no size, so a caller must not go on to Scan.
+			return VerdictDenied, ScanObject{}, nil
+		}
+		return VerdictUnknown, ScanObject{}, fmt.Errorf("objstore: head %s/%s: %w", bucket, key, err)
+	}
+	obj := ScanObject{Key: key, ETag: normalizeETag(aws2s(head.ETag))}
+	if head.LastModified != nil {
+		obj.Modified = *head.LastModified
+	}
+	if head.ContentLength != nil {
+		obj.Size = *head.ContentLength
+	}
+
+	verdict, taggedVersion, err := c.readTag(ctx, bucket, key)
+	if err != nil {
+		return VerdictUnknown, obj, err
+	}
+	if verdict == VerdictDenied && taggedVersion == "" {
+		return VerdictDenied, obj, nil
+	}
+	if verdict == "" || taggedVersion == "" || taggedVersion != obj.Version() {
+		// No tag, or a tag about bytes that have since changed. Either way
+		// nothing is known about what is there now.
+		return VerdictUnknown, obj, nil
+	}
+	// Reported as written: denied and failed included. The re-issue rule is
+	// the sweep's, and applying it here would make a failed scan read as
+	// pending forever.
+	return verdict, obj, nil
 }
 
 // Scan streams one object past the engine and records the result.
-func (c *clamavScanner) Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, error) {
+func (c *clamavScanner) Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, bool, error) {
 	// The ceiling is checked BEFORE the fetch. The size is already on the
 	// listing page that got us here, so paying egress to pull bytes clamd has
 	// told us it will refuse is pure waste — and on a bucket full of large
 	// media that waste is the entire bill.
 	if c.maxBytes > 0 && size > c.maxBytes {
-		if err := c.tag(ctx, bucket, key, version, VerdictSkipped); err != nil {
-			return VerdictUnknown, err
+		recorded, err := c.tag(ctx, bucket, key, version, VerdictSkipped)
+		if err != nil {
+			return VerdictUnknown, false, err
 		}
-		return VerdictSkipped, nil
+		return VerdictSkipped, recorded, nil
 	}
 
 	obj, err := c.s3.GetObject(ctx, &awss3.GetObjectInput{Bucket: &bucket, Key: &key})
@@ -200,16 +266,18 @@ func (c *clamavScanner) Scan(ctx context.Context, bucket, key, version string, s
 			// and the verdict still stands for this sweep's count. The tag is
 			// only an audit trace here — Verdict re-issues denied rather than
 			// reading it back, so nothing depends on this landing.
-			_ = c.tag(ctx, bucket, key, version, VerdictDenied)
-			return VerdictDenied, nil
+			_, _ = c.tag(ctx, bucket, key, version, VerdictDenied)
+			// recorded is false whether or not the tag landed: nothing may
+			// depend on a trace we could not verify.
+			return VerdictDenied, false, nil
 		}
 		// Deleted between the listing and the fetch. Routine on a bucket
 		// anyone is using, and not a failure of anything — the sweep drops it
 		// rather than counting an object that no longer exists.
 		if isGone(err) {
-			return VerdictUnknown, ErrObjectGone
+			return VerdictUnknown, false, ErrObjectGone
 		}
-		return VerdictUnknown, fmt.Errorf("objstore: get %s/%s: %w", bucket, key, err)
+		return VerdictUnknown, false, fmt.Errorf("objstore: get %s/%s: %w", bucket, key, err)
 	}
 	defer obj.Body.Close()
 
@@ -225,14 +293,15 @@ func (c *clamavScanner) Scan(ctx context.Context, bucket, key, version string, s
 		// with nothing to distinguish them from objects that genuinely broke
 		// the scanner. Fail the pass instead; the object stays unknown and
 		// the next sweep picks it up.
-		return VerdictUnknown, fmt.Errorf("objstore: scan %s/%s: %w", bucket, key, err)
+		return VerdictUnknown, false, fmt.Errorf("objstore: scan %s/%s: %w", bucket, key, err)
 	}
 
 	v := verdictFor(res.Status)
-	if err := c.tag(ctx, bucket, key, version, v); err != nil {
-		return VerdictUnknown, err
+	recorded, err := c.tag(ctx, bucket, key, version, v)
+	if err != nil {
+		return VerdictUnknown, false, err
 	}
-	return v, nil
+	return v, recorded, nil
 }
 
 // verdictFor maps an engine status onto the recorded verdict.
@@ -266,7 +335,7 @@ func verdictFor(s clamd.Status) Verdict {
 // may carry tags written long before CARLOS scoped any credentials, by tooling
 // that is still using them for lifecycle rules or cost allocation. Replacing
 // the set blindly would delete them, silently, on first scan.
-func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v Verdict) error {
+func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v Verdict) (recorded bool, err error) {
 	set := []s3types.Tag{
 		{Key: s2aws(TagVerdict), Value: s2aws(string(v))},
 		{Key: s2aws(TagVersion), Value: s2aws(version)},
@@ -279,7 +348,7 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 		Bucket: &bucket,
 		Key:    &key,
 	})
-	if err != nil {
+	if err != nil { //nolint:nestif // the three outcomes are the point
 		// A tag set we cannot read must NOT be written over. PutObjectTagging
 		// replaces the whole set, so proceeding here would destroy exactly the
 		// foreign tags this merge exists to protect — silently, and on the one
@@ -287,9 +356,12 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 		// same object's tags moments ago through Verdict, so a failure now is
 		// transient: fail the page and let the next tick retry.
 		if isDenied(err) || isGone(err) {
-			return nil // nothing we could ever write, and not a pass failure
+			// Nothing we could ever write, and not a pass failure. NOT
+			// recorded, which is what stops a caller believing the object
+			// carries a verdict it does not.
+			return false, nil
 		}
-		return fmt.Errorf("objstore: read tags before writing %s/%s: %w", bucket, key, err)
+		return false, fmt.Errorf("objstore: read tags before writing %s/%s: %w", bucket, key, err)
 	}
 	for _, t := range existing.TagSet {
 		if !isScanTag(aws2s(t.Key)) {
@@ -304,7 +376,7 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 	// and move on; the object is simply re-scanned next time rather than
 	// blocking every object behind it.
 	if len(set) > maxObjectTags {
-		return nil
+		return false, nil
 	}
 
 	if _, err := c.s3.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
@@ -312,9 +384,9 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 		Key:     &key,
 		Tagging: &s3types.Tagging{TagSet: set},
 	}); err != nil {
-		return fmt.Errorf("objstore: tag %s/%s: %w", bucket, key, err)
+		return false, fmt.Errorf("objstore: tag %s/%s: %w", bucket, key, err)
 	}
-	return nil
+	return true, nil
 }
 
 // maxObjectTags is S3's per-object tag limit.

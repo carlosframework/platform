@@ -251,7 +251,11 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 				// neither can stall the page: an error here abandons the page
 				// unwritten, and a page that fails identically every tick
 				// means the bucket's sweep never advances past it.
-				v, err = sc.Scan(ctx, bucket, o.Key, o.Version(), o.Size)
+				// The recorded flag is the on-demand drain's business, not
+				// the sweep's: Fresh and Reused count verdicts REACHED, and
+				// the sweep re-lists every cycle anyway, so an unpersisted
+				// verdict simply gets reached again.
+				v, _, err = sc.Scan(ctx, bucket, o.Key, o.Version(), o.Size)
 				if errors.Is(err, ErrObjectGone) {
 					continue
 				}
