@@ -92,6 +92,15 @@ var closedDoors = []string{
 	// the registration says so where the role table can be read.
 	"GET /api/cli/apps/{account}/{app}/routes",
 	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
+	// The fleet-wide live tenancy read (discussion #11). Shut to every
+	// credential for a reason that is about the door's SUBJECT rather than
+	// any role: the answer names every account's instances on every box.
+	// There is no app-scoped reading of it — narrowing it to the caller's
+	// own account would be a different door answering a different question —
+	// so no service role can be the right holder, whatever roles exist
+	// later. The operator check itself is in the handler, because cliRoute's
+	// Set only narrows service principals and a person always passes it.
+	"GET /api/cli/status/instances",
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
 	"POST /api/cli/fleets/{account}/new",
@@ -693,8 +702,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 18 {
-		t.Errorf("walked %d closed doors, want all %d (and 18 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe)",
+	if seen != len(closedDoors) || seen != 19 {
+		t.Errorf("walked %d closed doors, want all %d (and 19 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read)",
 			seen, len(closedDoors))
 	}
 }

@@ -818,6 +818,21 @@ its stale readings.
 carlos status --live
 ```
 
+`--instances` answers the other question an operator has about a fleet: who is
+using what, right now. One row per awake instance across every box, with the
+account and app it belongs to and what it is consuming.
+
+```sh
+carlos status --instances --account bac
+```
+
+It goes through the console rather than the status bucket, so it needs no AWS
+credentials — which is the point of it existing. Operator only: a token
+without the fleet-operator bit gets the same bare 404 an unknown route gets,
+because the answer names other people's accounts. A sleeping instance has no
+process and so no reading; it does not appear, and the command says so rather
+than letting a short list read as the whole tenancy.
+
 `--dry-run <dir>` is the self-hoster's leak check. It builds a throwaway fleet
 stuffed with fixture secrets, runs it through the real publish path into a
 scratch directory, reads every published object back, and fails if any

@@ -209,15 +209,28 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 // own unit, system units — attributes to release.OpsAccount, app "": platform
 // overhead.
 func unitOwner(routes []registry.Route, unit string) (acct, app string, ok bool) {
+	rt, ok := routeForUnit(routes, unit)
+	if !ok {
+		return release.OpsAccount, "", false
+	}
+	return release.RouteAccount(rt), rt.App, true
+}
+
+// routeForUnit is the matching rule itself, split out of unitOwner so that a
+// second reader of the same sampled units — `carlos status --instances`,
+// which needs the route's HOST and not only its owner — cannot end up with a
+// private second notion of which route a cgroup belongs to. The comment above
+// unitOwner is the rationale for the rule; this is the rule.
+func routeForUnit(routes []registry.Route, unit string) (registry.Route, bool) {
 	for _, rt := range routes {
 		if rt.Unit != "" && rt.Unit == unit {
-			return release.RouteAccount(rt), rt.App, true
+			return rt, true
 		}
 		if rt.Host != "" && (unit == activator.UnitName(rt.Host) || unit == activator.ExecName(rt.Host)) {
-			return release.RouteAccount(rt), rt.App, true
+			return rt, true
 		}
 	}
-	return release.OpsAccount, "", false
+	return registry.Route{}, false
 }
 
 // usageSweep is sweepUsage's result: the box- and account-shaped meters
