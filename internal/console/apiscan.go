@@ -38,11 +38,40 @@ import (
 // still costs one request rather than a console goroutine.
 const scanSweepTimeout = 2 * time.Minute
 
-// scanNoEngine is the 503 the doors that need an engine give. It names the
+// scanNoEngine is the 503 for a deployment with no clamd WIRED. It names the
 // variable, because that is the one thing the person reading it can act on.
+//
+// Distinct from scanDisabled below, and deliberately: "there is no engine on
+// this box" and "an operator turned scanning off" want different actions, and
+// a single message would send someone to edit a unit file when a command would
+// have done.
 func scanNoEngine(w http.ResponseWriter) {
 	jsonError(w, http.StatusServiceUnavailable,
-		"no virus-scanning engine is configured for this deployment (CARLOS_STORE_SCANNER)")
+		"no virus-scanning engine is configured for this deployment (CARLOS_CLAMD_ADDR)")
+}
+
+// scanDisabled is the 503 for a deployment whose engine is wired but whose
+// scanning is switched off. Names the command, not a variable: this one is
+// restartless.
+func scanDisabled(w http.ResponseWriter) {
+	jsonError(w, http.StatusServiceUnavailable,
+		"object scanning is disabled for this deployment — run `carlos system antivirus enable`")
+}
+
+// scanEnabledForDeployment is the door-side read of the deployment switch. A
+// read error is neither on nor off, so it answers 502 rather than guessing.
+func (s *Server) scanEnabledForDeployment(ctx context.Context, w http.ResponseWriter) bool {
+	on, err := release.AntivirusEnabled(ctx, s.cfg.Releases)
+	if err != nil {
+		log.Printf("console: api scan: read antivirus record: %v", err)
+		jsonError(w, http.StatusBadGateway, "could not read the scanning state — try again")
+		return false
+	}
+	if !on {
+		scanDisabled(w)
+		return false
+	}
+	return true
 }
 
 // scanReply is the single shape every door here answers with, so status and
@@ -76,7 +105,7 @@ func (s *Server) scanReply(ctx context.Context, acct *Account, app string, rec *
 		// that nothing is running. Say it plainly instead.
 		if rec.Scanning != nil && rec.Scanning.Enabled != nil {
 			out["engine_error"] = "no scanning engine is configured on this deployment " +
-				"(CARLOS_STORE_SCANNER) — the record says one is enabled, but no sweep is running"
+				"(CARLOS_CLAMD_ADDR) — the record says one is enabled, but no sweep is running"
 		}
 		return out, nil
 	}
@@ -256,6 +285,9 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
 
+	if !s.scanEnabledForDeployment(ctx, w) {
+		return
+	}
 	rec, _, ok := s.scanRecord(ctx, w, acct, app)
 	if !ok {
 		return
@@ -536,6 +568,10 @@ func (s *Server) handleAPIScanSweep(w http.ResponseWriter, r *http.Request) {
 		// stays "see the log": a backend error carries bucket names, ARNs and
 		// request ids, and none of that belongs in a client sentence.
 		switch {
+		case errors.Is(err, objstore.ErrScanningDisabled):
+			// Not an incident — a command away. The sweep verb reaches
+			// RunSweep by its own path, so this is where `disable` stops it.
+			scanDisabled(w)
 		case errors.Is(err, objstore.ErrEngineUnreachable):
 			jsonError(w, http.StatusServiceUnavailable,
 				"the scanning engine is not answering — check clamd on the console box, then re-run")

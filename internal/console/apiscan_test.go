@@ -1,11 +1,15 @@
 package console
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func scanURL(fx *consoleFixture, app string) string { return storeURL(fx, app) + "/scan" }
@@ -27,6 +31,7 @@ func scanArmed(t *testing.T, code string) (*consoleFixture, *objstore.MemScanner
 	grantStore(t, fx, token)
 	sc := objstore.NewMemScanner()
 	fx.srv.cfg.StoreScanner = sc
+	enableDeploymentScanning(t, fx)
 	return fx, sc, token
 }
 
@@ -82,8 +87,8 @@ func TestScanGrantRequires503WithoutScanner(t *testing.T) {
 		if status != http.StatusServiceUnavailable {
 			t.Fatalf("scan%s with no engine = %d %v, want 503", door, status, out)
 		}
-		if msg := str(t, out, "error"); !strings.Contains(msg, "CARLOS_STORE_SCANNER") {
-			t.Fatalf("scan%s error = %q, want the scanner variable named", door, msg)
+		if msg := str(t, out, "error"); !strings.Contains(msg, "CARLOS_CLAMD_ADDR") {
+			t.Fatalf("scan%s error = %q, want the wiring variable named", door, msg)
 		}
 	}
 	// enforce ON also needs one — the tag denied on comes from the engine.
@@ -205,6 +210,7 @@ func TestScanEnforceWritesTheDenyToThePolicy(t *testing.T) {
 	fx, fake, token, _ := storeArmed(t, "code-scan-policy")
 	grantStore(t, fx, token)
 	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	enableDeploymentScanning(t, fx)
 	requestScanning(t, fx, token, false)
 
 	if status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
@@ -350,7 +356,130 @@ func TestScanStatusReportsMissingEngineOnEnabledRecord(t *testing.T) {
 		t.Fatalf("scan status = %d %v", status, out)
 	}
 	msg, _ := out["engine_error"].(string)
-	if !strings.Contains(msg, "CARLOS_STORE_SCANNER") {
+	if !strings.Contains(msg, "CARLOS_CLAMD_ADDR") {
 		t.Fatalf("engine_error = %q, want it to say no engine is configured", msg)
+	}
+}
+
+// `disable` has to disable everywhere, or it disables nothing.
+//
+// The hourly pass going quiet is not the same as scanning being off: the sweep
+// verb and the grant door reach the engine by their own paths. Without these
+// checks an operator could disable scanning, watch the tick stop, and still
+// have `carlos store scan sweep` read tenant bytes.
+func TestDeploymentDisableStopsEveryPath(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-disabled")
+	requestScanning(t, fx, token, false)
+
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("setup grant = %d %v", s, o)
+	}
+
+	// Now switch the deployment off, the way `carlos system antivirus disable`
+	// will. The engine stays wired — this is policy, not wiring.
+	disableDeploymentScanning(t, fx)
+
+	for _, door := range []string{"/grant", "/sweep"} {
+		status, out := postJSON(t, scanURL(fx, "titogo")+door, map[string]any{}, token)
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("scan%s while disabled = %d %v, want 503", door, status, out)
+		}
+		msg := str(t, out, "error")
+		if !strings.Contains(msg, "carlos system antivirus enable") {
+			t.Fatalf("scan%s error = %q, want it to name the command that fixes it", door, msg)
+		}
+		// And NOT the wiring variable: an operator whose engine is wired and
+		// whose record is off must not be sent to edit a unit file.
+		if strings.Contains(msg, "CARLOS_CLAMD_ADDR") {
+			t.Fatalf("scan%s conflated a disabled record with missing wiring: %q", door, msg)
+		}
+	}
+}
+
+// The two 503s stay distinct. Wired-but-off and not-wired want different
+// actions, and a single message would send someone to the wrong one.
+func TestDisabledAndUnwiredAreDifferent503s(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-two-503s")
+	requestScanning(t, fx, token, false)
+
+	disableDeploymentScanning(t, fx)
+	_, offBody := postJSON(t, scanURL(fx, "titogo")+"/sweep", map[string]any{}, token)
+	offMsg := str(t, offBody, "error")
+
+	enableDeploymentScanning(t, fx)
+	fx.srv.cfg.StoreScanner = nil
+	_, unwiredBody := postJSON(t, scanURL(fx, "titogo")+"/sweep", map[string]any{}, token)
+	unwiredMsg := str(t, unwiredBody, "error")
+
+	if offMsg == unwiredMsg {
+		t.Fatalf("both states answer identically: %q", offMsg)
+	}
+	if !strings.Contains(unwiredMsg, "CARLOS_CLAMD_ADDR") {
+		t.Fatalf("the unwired message does not name the wiring: %q", unwiredMsg)
+	}
+}
+
+// RunSweep itself refuses, not merely the door in front of it. The sweep verb
+// is not the only caller, and a check that lived only in a handler would be a
+// check the next caller forgets.
+func TestRunSweepRefusesWhenDeploymentDisabled(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	enableStoreRecordOnly(t, fx, fixtureAcct, fixtureApp)
+	// No deployment record at all: absent means not enabled.
+
+	_, err := objstore.RunSweep(ctx, fx.rel, &countingLister{keys: []string{"a.txt"}},
+		objstore.NewMemScanner(), fixtureAcct, fixtureApp, time.Minute)
+	if !errors.Is(err, objstore.ErrScanningDisabled) {
+		t.Fatalf("RunSweep with no deployment record = %v, want ErrScanningDisabled", err)
+	}
+}
+
+// The member's own verbs keep working while scanning is disabled. Otherwise
+// disabling would strand every enforcing record, with the door that clears it
+// refusing for the very reason it needs using.
+func TestMemberVerbsSurviveDeploymentDisable(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-disabled-member")
+	requestScanning(t, fx, token, false)
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("setup grant = %d %v", s, o)
+	}
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token); s != http.StatusOK {
+		t.Fatalf("setup enforce = %d %v", s, o)
+	}
+
+	disableDeploymentScanning(t, fx)
+
+	if s, o := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, token); s != http.StatusOK {
+		t.Fatalf("request while disabled = %d %v", s, o)
+	}
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": false}, token); s != http.StatusOK {
+		t.Fatalf("enforce off while disabled = %d %v", s, o)
+	}
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/revoke", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("revoke while disabled = %d %v", s, o)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning.Enforce != nil {
+		t.Fatal("enforce off left a live deny while scanning was disabled")
+	}
+}
+
+// disableDeploymentScanning flips the switch off, leaving the engine wired.
+func disableDeploymentScanning(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	ctx := context.Background()
+	av, etag, err := release.GetAntivirus(ctx, fx.rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if av == nil {
+		av = &release.AntivirusSettings{Engine: "clamav"}
+	}
+	av.Enabled = false
+	av.At = time.Now().UTC()
+	av.By = "test"
+	if _, err := release.PutAntivirus(ctx, fx.rel, av, etag); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -27,6 +27,17 @@ func enableScanning(t *testing.T, s release.Store, acct, app string) {
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		t.Fatal(err)
 	}
+	// The DEPLOYMENT switch too. Absent record = not enabled, and every
+	// fixture that arms a scanner and expects a sweep needs both halves.
+	if av, _, err := release.GetAntivirus(ctx, s); err != nil {
+		t.Fatal(err)
+	} else if av == nil {
+		if _, err := release.PutAntivirus(ctx, s, &release.AntivirusSettings{
+			Enabled: true, Engine: "clamav", At: time.Now().UTC(), By: "test",
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // The scanner is released BEFORE the bucket goes, while the record naming it

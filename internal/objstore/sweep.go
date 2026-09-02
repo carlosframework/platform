@@ -107,6 +107,10 @@ var errStandDown = errors.New("objstore: sweep standing down")
 var (
 	// ErrEngineUnreachable is the engine not answering at all.
 	ErrEngineUnreachable = errors.New("objstore: the scanning engine is not answering")
+	// ErrScanningDisabled is the deployment switch being off. Its own sentinel
+	// because a door must tell "nobody turned this on" apart from "the engine
+	// is broken": one is a command away, the other is an incident.
+	ErrScanningDisabled = errors.New("objstore: object scanning is disabled for this deployment")
 	// ErrEngineDrift is a record naming a different engine than the one
 	// configured. Refusing beats recounting another engine's verdicts as
 	// unscanned, which would destroy the coverage history.
@@ -161,7 +165,22 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 
 	if sc == nil {
 		return nil, fmt.Errorf("objstore: %s/%s has scanning enabled but no engine is configured "+
-			"(set CARLOS_STORE_SCANNER)", acct, app)
+			"(set CARLOS_CLAMD_ADDR)", acct, app)
+	}
+
+	// The DEPLOYMENT switch, checked here and not only in the pass.
+	//
+	// A tick that goes quiet is not the same as scanning being off: the
+	// on-demand sweep verb reaches this function by its own path, so without
+	// this an operator could run `carlos system antivirus disable`, watch the
+	// hourly pass stop, and still have `carlos store scan sweep` read tenant
+	// bytes. Disable has to disable everywhere or it disables nothing.
+	on, err := release.AntivirusEnabled(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if !on {
+		return nil, fmt.Errorf("%w (%s/%s)", ErrScanningDisabled, acct, app)
 	}
 
 	engine, signature, err := sc.Provenance(ctx)
