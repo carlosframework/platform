@@ -234,6 +234,35 @@ func bootstrap(root string, consumers []string) error {
 		}
 	}
 
+	// The registry file, created here and by nothing else on a fresh box.
+	//
+	// It has to exist BEFORE the units below are armed, because four of them
+	// (carlos-adopt, -stage, -restart, -config-sync) run `carlos adopt` as
+	// root and open this same file — and on a fresh box adopt's .path and
+	// .timer can fire before the edge has ever started. Whoever creates the
+	// file owns it, and an edge running as serviceUser cannot write a
+	// root-owned registry: that is discussion #8, three region boxes left
+	// unstartable on 2026-08-31. Creating it here puts it inside the
+	// `chown -R /data` that privilegedPlan already runs, so it is
+	// serviceUser's before anything can race for it.
+	//
+	// An empty file is a valid empty SQLite database — the first opener
+	// (edge or adopt) runs the migrations into it. Deliberately NOT opened
+	// as a registry here: on a re-run over a live box this must not touch
+	// the schema of a database the running edge holds open, and "the file
+	// exists, owned by the right user" is the whole job.
+	regPath := filepath.Join(dataDir, "registry.db")
+	if _, err := os.Stat(regPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(regPath, os.O_CREATE|os.O_WRONLY, 0o640)
+		if err != nil {
+			return fmt.Errorf("create %s: %v", regPath, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("create %s: %v", regPath, err)
+		}
+		fmt.Printf("  created %s\n", regPath)
+	}
+
 	names, err := unitNames()
 	if err != nil {
 		return err

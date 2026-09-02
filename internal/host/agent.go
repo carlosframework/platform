@@ -198,6 +198,9 @@ func RunAgent(args []string) {
 	// one feeds the activator's due-time index and the adopt loop.
 	reg, err := registry.Open(regPath)
 	if err != nil {
+		if hint := registryOpenHint(regPath, err); hint != "" {
+			log.Fatalf("agent: open registry %s: %v\nagent: %s", regPath, err, hint)
+		}
 		log.Fatalf("agent: open registry %s: %v", regPath, err)
 	}
 
@@ -2813,8 +2816,16 @@ func RunAdopt(args []string) {
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {
+		if hint := registryOpenHint(*regPath, err); hint != "" {
+			log.Fatalf("adopt: open registry %s: %v\nadopt: %s", *regPath, err, hint)
+		}
 		log.Fatalf("adopt: open registry %s: %v", *regPath, err)
 	}
+	// This pass runs as root (carlos-adopt/-stage/-restart/-config-sync have
+	// no User=), and opening the registry is what creates its -wal/-shm. Hand
+	// them back to the user the edge runs as, on every pass — see
+	// registryowner.go for why once is not enough.
+	chownRegistryToService(*regPath)
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
