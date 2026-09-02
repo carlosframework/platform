@@ -530,6 +530,24 @@ type Config struct {
 	// engine released before its bucket goes, so a nil scanner over an enabled
 	// record is a refusal rather than a skip.
 	StoreScanner objstore.Scanner
+	// ScanBudget bounds how much scanning ONE app gets per tick
+	// (CARLOS_STORE_SCAN_BUDGET, default 60s). The arithmetic matters and is
+	// stated in the spec: an hourly tick at 60s is 24 minutes of scanning per
+	// app per day, so at a few hundred objects a minute over INSTREAM a
+	// million-object bucket takes months. The default is honest for small and
+	// medium stores; a deployment with large ones raises it or shortens the
+	// tick.
+	ScanBudget time.Duration
+	// ScanInterval is the floor before a COMPLETED sweep is started again
+	// (CARLOS_STORE_SCAN_INTERVAL, default 24h). A sweep still in flight
+	// ignores it — that is how a bucket bigger than one budget finishes.
+	ScanInterval time.Duration
+	// ScanMaxSigAge is how old an engine's signature database may be before
+	// `store scan status` warns (CARLOS_CLAMD_MAX_SIG_AGE, default 168h). A
+	// clean verdict from three-month-old signatures is not the same claim as
+	// a fresh one, and an audit answer that cannot tell them apart is worth
+	// less than it looks.
+	ScanMaxSigAge time.Duration
 	// StoreDeployment is the deployment-wide half of every store: which
 	// backend, which region and endpoint buckets are made in, and the prefix
 	// minted bucket names carry. Threaded into every walk so this config is
@@ -648,6 +666,12 @@ type Server struct {
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
 	// sweep can be proven to degrade ("unswept") without live AWS.
 	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
+
+	// storeListerFor is the scan pass's test seam for listing a provisioned
+	// bucket, the same shape and for the same reason as storeSizer above: the
+	// sweep is driven against a MemProvisioner's buckets with no S3 and no
+	// credentials.
+	storeListerFor func(ctx context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error)
 	// ceCosts is billPass's test/fake seam for Cost Explorer (cepull.go,
 	// economicspass.go): nil means "use the real, lazily-built CE client"
 	// (s.realCECosts); tests inject a fake so a pull can be proven to

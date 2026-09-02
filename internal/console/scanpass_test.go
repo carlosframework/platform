@@ -1,0 +1,227 @@
+package console
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/objstore"
+)
+
+// countingLister serves one small page from an in-memory key set and counts
+// how many times it was asked. The count is the assertion for "did a sweep
+// actually run", which a timestamp cannot answer reliably at test speed.
+type countingLister struct {
+	keys  []string
+	calls int
+	err   error
+}
+
+func (l *countingLister) ListPage(_ context.Context, _, startAfter string, _ int32) ([]objstore.ScanObject, bool, error) {
+	l.calls++
+	if l.err != nil {
+		return nil, false, l.err
+	}
+	var objs []objstore.ScanObject
+	for _, k := range l.keys {
+		if k > startAfter {
+			objs = append(objs, objstore.ScanObject{Key: k, ETag: "etag-" + k, Size: 10})
+		}
+	}
+	return objs, false, nil
+}
+
+// refusingLister fails the test if it is ever consulted.
+type refusingLister struct{ t *testing.T }
+
+func (l *refusingLister) ListPage(context.Context, string, string, int32) ([]objstore.ScanObject, bool, error) {
+	l.t.Fatal("a bucket was listed that should never have been swept")
+	return nil, false, nil
+}
+
+// enableStore writes a provisioned, scanning-enabled record for acct/app.
+func enableStore(t *testing.T, fx *consoleFixture, acct, app string, enabled bool) {
+	t.Helper()
+	ctx := context.Background()
+	rec := &objstore.Record{
+		Provisioned: &objstore.Provisioned{
+			Bucket: "carlos-" + acct + "-" + app,
+			Region: "eu-west-1",
+		},
+	}
+	if enabled {
+		rec.Scanning = &objstore.ScanBlock{
+			Requested: &objstore.ScanRequested{At: time.Now().UTC(), By: "m@example.com"},
+			Enabled:   &objstore.ScanEnabled{Engine: "clamav", At: time.Now().UTC(), By: "op@example.com"},
+		}
+	}
+	if _, err := objstore.Put(ctx, fx.rel, acct, app, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func withLister(fx *consoleFixture, l objstore.ObjectLister) {
+	fx.srv.storeListerFor = func(context.Context, *objstore.Provisioned) (objstore.ObjectLister, error) {
+		return l, nil
+	}
+}
+
+// No scanner configured: the pass does nothing and touches no backend. This is
+// every deployment that has not opted in, which is all of them by default.
+func TestScanPassInertWithoutScanner(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	enableStore(t, fx, fixtureAcct, fixtureApp, true)
+	withLister(fx, &refusingLister{t: t})
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	side, _, err := objstore.GetSidecar(ctx, fx.rel, fixtureAcct, fixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if side != nil {
+		t.Fatalf("a deployment with no engine wrote coverage: %+v", side)
+	}
+}
+
+// The pass sweeps only stores that are provisioned AND enabled. A store nobody
+// opted in for must not acquire a scan record as a side effect of living in
+// the same bucket as one that did.
+func TestScanPassSweepsOnlyEnabledStores(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+
+	enableStore(t, fx, fixtureAcct, fixtureApp, true)
+	enableStore(t, fx, fixtureAcct, "unopted", false)
+	withLister(fx, &countingLister{keys: []string{"a.txt", "b.txt"}})
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	side, _, err := objstore.GetSidecar(ctx, fx.rel, fixtureAcct, fixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if side == nil || side.LastComplete == nil || side.LastComplete.Objects != 2 {
+		t.Fatalf("the enabled store was not swept: %+v", side)
+	}
+
+	other, _, err := objstore.GetSidecar(ctx, fx.rel, fixtureAcct, "unopted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other != nil {
+		t.Fatalf("a store nobody opted in for was swept: %+v", other)
+	}
+}
+
+// A completed sweep is not restarted before the interval, so LastComplete
+// stays stable long enough to quote in an audit answer instead of being
+// rebuilt from scratch every hour.
+func TestScanPassHonoursReSweepInterval(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	fx.srv.cfg.ScanInterval = time.Hour
+	enableStore(t, fx, fixtureAcct, fixtureApp, true)
+
+	l := &countingLister{keys: []string{"a.txt"}}
+	withLister(fx, l)
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l.calls != 1 {
+		t.Fatalf("first pass listed %d times, want 1", l.calls)
+	}
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l.calls != 1 {
+		t.Fatalf("a completed sweep was restarted inside the interval: %d listings", l.calls)
+	}
+
+	// Once the interval has passed, it sweeps again — otherwise coverage
+	// would be a one-time claim that ages silently.
+	fx.srv.cfg.ScanInterval = time.Nanosecond
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l.calls != 2 {
+		t.Fatalf("a stale sweep was not restarted: %d listings", l.calls)
+	}
+}
+
+// One app's failure does not stop the rest. A pass that gave up on the first
+// unreachable bucket would leave every store after it in the listing order
+// permanently unswept — an ordering-dependent coverage gap, which is the worst
+// kind to diagnose.
+func TestScanPassContinuesPastOneAppsFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+
+	enableStore(t, fx, fixtureAcct, "aaa-broken", true)
+	enableStore(t, fx, fixtureAcct, fixtureApp, true)
+
+	good := &countingLister{keys: []string{"a.txt"}}
+	fx.srv.storeListerFor = func(_ context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error) {
+		if p.Bucket == "carlos-"+fixtureAcct+"-aaa-broken" {
+			return nil, errors.New("endpoint down")
+		}
+		return good, nil
+	}
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatalf("one app's failure failed the whole pass: %v", err)
+	}
+	side, _, err := objstore.GetSidecar(ctx, fx.rel, fixtureAcct, fixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if side == nil || side.LastComplete == nil {
+		t.Fatal("a healthy store after a broken one was never swept")
+	}
+}
+
+// A sweep still in flight ignores the interval entirely. This is the only way
+// a bucket larger than one budget ever finishes: if a part-done sweep waited
+// out the re-sweep floor, a big store would advance one page a day.
+func TestScanPassAlwaysContinuesAnInFlightSweep(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.ScanInterval = 365 * 24 * time.Hour
+
+	side := &objstore.ScanSidecar{
+		Current: &objstore.Sweep{StartedAt: time.Now().UTC(), At: time.Now().UTC(), After: "a.txt"},
+	}
+	if _, err := objstore.PutSidecar(ctx, fx.rel, fixtureAcct, fixtureApp, side, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	due, err := fx.srv.storeIsDue(ctx, fixtureAcct, fixtureApp, fx.srv.scanInterval())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !due {
+		t.Fatal("an in-flight sweep was parked until the re-sweep interval")
+	}
+}
+
+// The on-demand verb refuses plainly when no engine is configured, rather than
+// reporting a sweep that never happened.
+func TestSweepNowRefusesWithoutScanner(t *testing.T) {
+	fx := newConsoleFixture(t)
+	enableStore(t, fx, fixtureAcct, fixtureApp, true)
+
+	_, err := fx.srv.sweepNow(context.Background(), fixtureAcct, fixtureApp)
+	if !errors.Is(err, errNoScanner) {
+		t.Fatalf("err = %v, want errNoScanner", err)
+	}
+}

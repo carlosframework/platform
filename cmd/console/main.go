@@ -78,6 +78,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -258,6 +259,7 @@ func serve() {
 	}
 	st := openConsoleDB()
 	storeProvisioner, storeDeployment := storeBackend()
+	storeScanner := storeScannerFor(storeDeployment)
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	srv, err := console.NewServer(console.Config{
@@ -280,6 +282,10 @@ func serve() {
 		RedirectHosts:    redirectHosts(),
 		DenyDomains:      denyDomains(),
 		StoreProvisioner: storeProvisioner,
+		StoreScanner:     storeScanner,
+		ScanBudget:       envDuration("CARLOS_STORE_SCAN_BUDGET", time.Minute),
+		ScanInterval:     envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
+		ScanMaxSigAge:    envDuration("CARLOS_CLAMD_MAX_SIG_AGE", 168*time.Hour),
 		StoreDeployment:  storeDeployment,
 		StoreOperators:   storeOperators(),
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
@@ -328,6 +334,11 @@ func serve() {
 	// /fleet/architecture (internal/console/infrapass.go). Same placement
 	// rule as the economics pass: started here, never in NewServer.
 	go srv.StartInfraPass(context.Background())
+	// The object-storage scan pass advances each opted-in store's coverage
+	// (internal/console/scanpass.go). Same placement rule again: started
+	// here, never in NewServer. It returns immediately when no engine is
+	// configured, which is every deployment that has not opted in.
+	go srv.StartScanPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -727,6 +738,78 @@ func denyDomains() []string {
 		out = append(out, strings.TrimSuffix(h, "."))
 	}
 	return out
+}
+
+// storeScannerFor builds the object-storage virus-scanning engine from the
+// environment, or returns nil — which is the ordinary shape. Scanning is
+// opt-in and off by default: a deployment that sets nothing gets a nil
+// Scanner, no pass goroutine, and doors that refuse.
+//
+// CARLOS_STORE_SCANNER   "clamav" (the only value this build accepts)
+// CARLOS_CLAMD_SOCKET    default /run/clamav/clamd.ctl
+// CARLOS_CLAMD_MAX_BYTES default 25 MB — mirror clamd's own StreamMaxLength
+//
+// The unknown-value posture is storeBackend's, and for the same reason: a
+// typo that silently disabled scanning would leave an operator believing a
+// compliance control is on when nothing is running.
+func storeScannerFor(d objstore.Deployment) objstore.Scanner {
+	engine := strings.TrimSpace(os.Getenv("CARLOS_STORE_SCANNER"))
+	if engine == "" {
+		return nil
+	}
+	if engine != "clamav" {
+		// GuardDuty is deliberately not wired in this build (spec §4.2): its
+		// 25-protected-buckets-per-account-per-Region quota is not
+		// adjustable, so it cannot be the primary engine for a platform whose
+		// unit of tenancy is a bucket. The spec §7.4 refusal for
+		// "guardduty with a non-empty endpoint" is unreachable while this is
+		// the only accepted value, which is why there is no dead branch for
+		// it here.
+		log.Fatalf("console: CARLOS_STORE_SCANNER %q is not an engine this build knows — the only value is \"clamav\" (leave it unset for a deployment with no object scanning)", engine)
+	}
+	// A scanner with no store to scan is a misconfiguration, and one loud
+	// failure at boot beats a pass that silently finds nothing forever.
+	if d.Backend == "" {
+		log.Fatal("console: CARLOS_STORE_SCANNER is set but CARLOS_STORE_BACKEND is not — there are no object stores on this deployment to scan")
+	}
+	socket := envOr("CARLOS_CLAMD_SOCKET", "/run/clamav/clamd.ctl")
+	maxBytes := envBytes("CARLOS_CLAMD_MAX_BYTES", 25<<20)
+	sc, err := objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, socket, maxBytes)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return sc
+}
+
+// envDuration reads a Go duration ("90s", "12h"). A value that does not parse
+// is fatal rather than silently defaulted: a deployment that meant to scan
+// hourly and typed it wrong should be told, not quietly given 24h.
+func envDuration(k string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Fatalf("console: %s %q is not a duration (e.g. 90s, 30m, 24h): %v", k, v, err)
+	}
+	if d <= 0 {
+		log.Fatalf("console: %s %q must be positive", k, v)
+	}
+	return d
+}
+
+// envBytes reads a plain byte count. Same fatal-on-garbage posture.
+func envBytes(k string, def int64) int64 {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		log.Fatalf("console: %s %q must be a positive number of bytes", k, v)
+	}
+	return n
 }
 
 func envOr(k, def string) string {
