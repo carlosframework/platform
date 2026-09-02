@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/carlosframework/platform/internal/clamd"
 )
@@ -116,6 +118,15 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, etag string) (
 		Key:    &key,
 	})
 	if err != nil {
+		if isGone(err) {
+			return VerdictUnknown, ErrObjectGone
+		}
+		if isDenied(err) {
+			// We cannot read this object's tags and never will without a
+			// permissions change. That is a fact about the object, not a
+			// transport failure, and it must not fail the pass.
+			return VerdictDenied, nil
+		}
 		return VerdictUnknown, fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
 	}
 
@@ -154,6 +165,31 @@ func (c *clamavScanner) Scan(ctx context.Context, bucket, key, etag string, size
 
 	obj, err := c.s3.GetObject(ctx, &awss3.GetObjectInput{Bucket: &bucket, Key: &key})
 	if err != nil {
+		// An object we are not allowed to read is DENIED — a permanent fact
+		// about this object that a permissions fix repairs, not a retry.
+		//
+		// This classification is load-bearing, not tidiness. Returning a plain
+		// error here fails the whole page, unwritten; the next tick re-lists
+		// the same page, meets the same object and fails identically, and the
+		// bucket's sweep never advances past it. One SSE-KMS object the
+		// console's key policy does not cover, or one object owned by another
+		// account in an adopted bucket, would stall that store's coverage
+		// forever while every surface reported a sweep merely "in progress".
+		if isDenied(err) {
+			if terr := c.tag(ctx, bucket, key, etag, VerdictDenied); terr != nil {
+				// Tagging it is best effort: if we cannot read the object we
+				// may well not be able to tag it either. The verdict still
+				// stands for this sweep's count.
+				return VerdictDenied, nil
+			}
+			return VerdictDenied, nil
+		}
+		// Deleted between the listing and the fetch. Routine on a bucket
+		// anyone is using, and not a failure of anything — the sweep drops it
+		// rather than counting an object that no longer exists.
+		if isGone(err) {
+			return VerdictUnknown, ErrObjectGone
+		}
 		return VerdictUnknown, fmt.Errorf("objstore: get %s/%s: %w", bucket, key, err)
 	}
 	defer obj.Body.Close()
@@ -238,3 +274,43 @@ func aws2s(p *string) string {
 }
 
 func s2aws(s string) *string { return &s }
+
+// ErrObjectGone is an object that vanished between the listing page and the
+// fetch. The sweep drops it rather than counting it: it is neither covered nor
+// a gap, it simply is not there any more.
+var ErrObjectGone = errors.New("objstore: object no longer exists")
+
+// deniedCodes are the S3 and KMS answers that mean "not allowed, and a retry
+// will not change that". Matched on the API error code rather than the message
+// so a wording change upstream does not silently reclassify them as failures.
+var deniedCodes = map[string]bool{
+	"AccessDenied":              true,
+	"AccessDeniedException":     true, // KMS, on an SSE-KMS object
+	"Forbidden":                 true,
+	"AllAccessDisabled":         true,
+	"KMS.AccessDeniedException": true,
+	"InvalidObjectState":        true, // GLACIER / DEEP_ARCHIVE: unreadable until restored
+}
+
+func isDenied(err error) bool {
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		return deniedCodes[ae.ErrorCode()]
+	}
+	return false
+}
+
+// isGone is an object that is not there — deleted between the listing and the
+// fetch, which happens routinely on a bucket in use.
+func isGone(err error) bool {
+	var nsk *s3types.NoSuchKey
+	if errors.As(err, &nsk) {
+		return true
+	}
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		code := ae.ErrorCode()
+		return code == "NoSuchKey" || code == "NotFound"
+	}
+	return false
+}

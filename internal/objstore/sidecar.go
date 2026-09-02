@@ -49,7 +49,15 @@ type Sweep struct {
 	Denied    int64  `json:"denied"`
 	Failed    int64  `json:"failed"`
 	Unscanned int64  `json:"unscanned"`
-	Bytes     int64  `json:"bytes"`
+	// Fresh and Reused split Scanned by WHEN the verdict was reached. A clean
+	// tag is reused for as long as the object's ETag matches, so a completed
+	// sweep can be built almost entirely from judgements made months ago,
+	// against a signature database that is not the one named above. Without
+	// this split, Signature reads as a claim about every object in the rollup,
+	// and it is not one.
+	Fresh  int64 `json:"fresh"`
+	Reused int64 `json:"reused"`
+	Bytes  int64 `json:"bytes"`
 	// After is the last key of the last written page — the resume point.
 	// A key, not a ListObjectsV2 continuation token: a token's lifetime across
 	// processes is unspecified and, on Ceph, unmeasured, while a key is

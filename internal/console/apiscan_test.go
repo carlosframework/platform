@@ -30,6 +30,16 @@ func scanArmed(t *testing.T, code string) (*consoleFixture, *objstore.MemScanner
 	return fx, sc, token
 }
 
+// requestScanning is the member's half. An operator cannot enable an engine
+// without it — the attestation it carries is what says whether these objects
+// can be read at all.
+func requestScanning(t *testing.T, fx *consoleFixture, token string, encrypted bool) {
+	t.Helper()
+	if s, o := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": encrypted}, token); s != http.StatusOK {
+		t.Fatalf("scan request = %d %v", s, o)
+	}
+}
+
 // The member gate runs FIRST: a stranger gets the same byte-identical 404 the
 // store doors give, never a 403 that would confirm the app exists.
 func TestScanDoorsGateOrder(t *testing.T) {
@@ -89,6 +99,7 @@ func TestScanGrantRequires503WithoutScanner(t *testing.T) {
 // refusing for the very reason it needs fixing.
 func TestScanRevokeAndEnforceOffWorkWithoutScanner(t *testing.T) {
 	fx, _, token := scanArmed(t, "code-scan-nodeadlock")
+	requestScanning(t, fx, token, false)
 
 	// Get into the bad state honestly: enable and enforce with an engine.
 	if status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
@@ -194,6 +205,7 @@ func TestScanEnforceWritesTheDenyToThePolicy(t *testing.T) {
 	fx, fake, token, _ := storeArmed(t, "code-scan-policy")
 	grantStore(t, fx, token)
 	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	requestScanning(t, fx, token, false)
 
 	if status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
 		t.Fatalf("scan grant = %d %v", status, out)
@@ -289,5 +301,56 @@ func TestStoreStatusCarriesScanningBlock(t *testing.T) {
 		if _, present := out[frozen]; !present {
 			t.Fatalf("the %q key PurgeApp parses is gone from the reply", frozen)
 		}
+	}
+}
+
+// Enabling an engine requires the MEMBER's request, and specifically their
+// attestation. Without one, Requested stays nil — and nil reads as "not
+// encrypted" everywhere downstream, so a client-encrypted store nobody
+// attested would be swept and reported entirely clean. It also skips the
+// consent point: this engine reads tenant object bytes.
+func TestScanGrantRefusedWithoutMemberRequest(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-no-request")
+
+	status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("scan grant with no member request = %d %v, want 409", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "scan request") {
+		t.Fatalf("error = %q, want it to name the verb the member runs", msg)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning != nil && rec.Scanning.Enabled != nil {
+		t.Fatal("a refused grant still enabled the engine")
+	}
+
+	// With the attestation on record it goes through.
+	if s, o := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, token); s != http.StatusOK {
+		t.Fatalf("scan request = %d %v", s, o)
+	}
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("scan grant after a request = %d %v, want 200", s, o)
+	}
+}
+
+// Status says so when the record names an engine this deployment no longer
+// has. Silence there reads as health: the reply would carry the engine, the
+// enforcement state and the coverage, and never mention that nothing runs.
+func TestScanStatusReportsMissingEngineOnEnabledRecord(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-engine-gone")
+	if s, o := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, token); s != http.StatusOK {
+		t.Fatalf("scan request = %d %v", s, o)
+	}
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("scan grant = %d %v", s, o)
+	}
+	fx.srv.cfg.StoreScanner = nil
+
+	status, out := getJSON(t, scanURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("scan status = %d %v", status, out)
+	}
+	msg, _ := out["engine_error"].(string)
+	if !strings.Contains(msg, "CARLOS_STORE_SCANNER") {
+		t.Fatalf("engine_error = %q, want it to say no engine is configured", msg)
 	}
 }

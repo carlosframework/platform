@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/smithy-go"
+
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
@@ -346,5 +348,97 @@ func TestClamAVProvenanceCarriesSignatureVersion(t *testing.T) {
 	}
 	if !strings.Contains(version, "27500") {
 		t.Fatalf("version = %q, want the signature database in it", version)
+	}
+}
+
+// apiErr is an AWS API error with a given code, which is what isDenied and
+// isGone classify on.
+func apiErr(code string) error {
+	return &smithy.GenericAPIError{Code: code, Message: code}
+}
+
+// An object we are not allowed to read is DENIED, and the sweep goes on.
+//
+// This is not tidiness. A plain error here fails the whole page unwritten; the
+// next tick re-lists the same page, meets the same object and fails
+// identically, and the bucket's sweep never advances past it. One SSE-KMS
+// object outside the console's key policy would stall a store's coverage
+// forever while every surface said "in progress".
+func TestClamAVUnreadableObjectIsDeniedNotAPassFailure(t *testing.T) {
+	for _, code := range []string{"AccessDenied", "AccessDeniedException", "Forbidden", "InvalidObjectState"} {
+		t.Run(code, func(t *testing.T) {
+			var wrote map[string]string
+			s3 := &stubScanS3{t: t}
+			s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+				return nil, apiErr(code)
+			}
+			s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+				wrote = tagsOf(in)
+				return &awss3.PutObjectTaggingOutput{}, nil
+			}
+			c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+
+			v, err := c.Scan(context.Background(), "b", "k", "e", 5)
+			if err != nil {
+				t.Fatalf("an unreadable object failed the pass: %v", err)
+			}
+			if v != VerdictDenied {
+				t.Fatalf("verdict = %q, want denied", v)
+			}
+			if wrote[TagVerdict] != string(VerdictDenied) {
+				t.Fatalf("tags = %v", wrote)
+			}
+		})
+	}
+}
+
+// An object deleted between the listing and the fetch is GONE — neither
+// covered nor a gap. Routine on any bucket in use, and it must not stall the
+// page either.
+func TestClamAVDeletedObjectIsGone(t *testing.T) {
+	s3 := &stubScanS3{t: t} // putTagging unset: nothing may be written
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return nil, apiErr("NoSuchKey")
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+
+	if _, err := c.Scan(context.Background(), "b", "k", "e", 5); !errors.Is(err, ErrObjectGone) {
+		t.Fatalf("err = %v, want ErrObjectGone", err)
+	}
+}
+
+// Unreadable TAGS are denied too, by the same argument: Verdict is called for
+// every object on every page, so an error there stalls just as hard.
+func TestClamAVUnreadableTagsAreDenied(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return nil, apiErr("AccessDenied")
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+	v, err := c.Verdict(context.Background(), "b", "k", "e")
+	if err != nil {
+		t.Fatalf("an unreadable tag set failed the pass: %v", err)
+	}
+	if v != VerdictDenied {
+		t.Fatalf("verdict = %q, want denied", v)
+	}
+}
+
+// A genuine transport failure is still a pass failure — the classification
+// must not swallow everything.
+func TestClamAVTransportErrorStillFailsThePass(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return nil, apiErr("InternalError")
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+
+	v, err := c.Scan(context.Background(), "b", "k", "e", 5)
+	if err == nil {
+		t.Fatal("a transport failure was recorded as a verdict")
+	}
+	if v != VerdictUnknown {
+		t.Fatalf("verdict = %q, want unknown", v)
 	}
 }

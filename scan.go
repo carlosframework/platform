@@ -209,16 +209,28 @@ func printScanStatus(w io.Writer, res apiScanReply) {
 	c := colorFor(w)
 	fmt.Fprintf(w, "%s %s\n", c.head("object scanning for"), res.App)
 
-	if res.Scanning == nil || res.Scanning.Requested == nil {
+	if res.Scanning == nil || (res.Scanning.Requested == nil && res.Scanning.Enabled == nil) {
 		mutedf(w, "not requested — carlos store scan request --app %s --plaintext", res.App)
 		return
 	}
+
+	// An engine can be enabled with no request on record — it should not be,
+	// and the console now refuses it, but a record written before that refusal
+	// existed can still look like this. Returning early on a nil Requested
+	// would print "not requested" while an engine was actively reading these
+	// objects, which is the worst sentence this command could produce.
 	req := res.Scanning.Requested
-	fmt.Fprintf(w, "  requested: by %s at %s\n", req.By, req.At.Format(time.RFC3339))
+	switch {
+	case req == nil:
+		warnf(w, "no attestation is on record for this store, but an engine is enabled — "+
+			"run carlos store scan request --app %s to say whether these objects are readable", res.App)
+	default:
+		fmt.Fprintf(w, "  requested: by %s at %s\n", req.By, req.At.Format(time.RFC3339))
+	}
 
 	// Rule 2, and it returns: an encrypted store gets no coverage line at all,
 	// not a zeroed one.
-	if req.Encrypted {
+	if req != nil && req.Encrypted {
 		mutedf(w, "  attested client-encrypted — a scanner cannot read these objects,")
 		mutedf(w, "  so NO coverage is claimed for this store and none can be.")
 		return

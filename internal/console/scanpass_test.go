@@ -205,7 +205,11 @@ func TestScanPassAlwaysContinuesAnInFlightSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	due, err := fx.srv.storeIsDue(ctx, fixtureAcct, fixtureApp, fx.srv.scanInterval())
+	rec, _, err := objstore.Get(ctx, fx.rel, fixtureAcct, fixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due, err := fx.srv.storeIsDue(ctx, rec, fixtureAcct, fixtureApp, fx.srv.scanInterval())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,5 +227,72 @@ func TestSweepNowRefusesWithoutScanner(t *testing.T) {
 	_, err := fx.srv.sweepNow(context.Background(), fixtureAcct, fixtureApp)
 	if !errors.Is(err, errNoScanner) {
 		t.Fatalf("err = %v, want errNoScanner", err)
+	}
+}
+
+// A store re-attested from --client-encrypted back to --plaintext must be
+// swept again.
+//
+// The stale not_applicable sidecar outlives the record change, and reading
+// only the sidecar meant such a store was never swept by any tick again — for
+// as long as it existed — while `store status` reported "scanning: clamav".
+// The RECORD is the authority on the attestation; the sidecar is a cache of a
+// decision made from it.
+func TestScanPassResweepsAfterReattestationToPlaintext(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	enableStore(t, fx, fixtureAcct, fixtureApp, true) // record says plaintext
+
+	// The sidecar still carries the answer from when it was encrypted.
+	if _, err := objstore.PutSidecar(ctx, fx.rel, fixtureAcct, fixtureApp,
+		&objstore.ScanSidecar{NotApplicable: true}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	l := &countingLister{keys: []string{"a.txt"}}
+	withLister(fx, l)
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l.calls == 0 {
+		t.Fatal("a store re-attested as plaintext was never swept again")
+	}
+	side, _, err := objstore.GetSidecar(ctx, fx.rel, fixtureAcct, fixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if side.NotApplicable {
+		t.Fatal("the stale not_applicable flag survived a sweep of a plaintext store")
+	}
+	if side.LastComplete == nil || side.LastComplete.Objects != 1 {
+		t.Fatalf("coverage = %+v", side.LastComplete)
+	}
+}
+
+// The mirror: a store the record still says is encrypted stays skipped, and
+// costs no listing at all.
+func TestScanPassStillSkipsEncryptedStore(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	enableStore(t, fx, fixtureAcct, fixtureApp, true)
+
+	rec, etag, err := objstore.Get(ctx, fx.rel, fixtureAcct, fixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Scanning.Requested.Encrypted = true
+	if _, err := objstore.Put(ctx, fx.rel, fixtureAcct, fixtureApp, rec, etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objstore.PutSidecar(ctx, fx.rel, fixtureAcct, fixtureApp,
+		&objstore.ScanSidecar{NotApplicable: true}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	withLister(fx, &refusingLister{t: t})
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

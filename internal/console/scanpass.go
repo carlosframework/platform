@@ -117,7 +117,7 @@ func (s *Server) scanOneApp(ctx context.Context, acct, app string, budget, inter
 		return nil
 	}
 
-	due, err := s.storeIsDue(ctx, acct, app, interval)
+	due, err := s.storeIsDue(ctx, rec, acct, app, interval)
 	if err != nil {
 		return err
 	}
@@ -139,7 +139,7 @@ func (s *Server) scanOneApp(ctx context.Context, acct, app string, budget, inter
 // one budget ever finishes. Only a COMPLETED sweep waits out the interval, so
 // LastComplete stays stable long enough to be quoted in an audit answer
 // instead of being rebuilt from scratch every hour.
-func (s *Server) storeIsDue(ctx context.Context, acct, app string, interval time.Duration) (bool, error) {
+func (s *Server) storeIsDue(ctx context.Context, rec *objstore.Record, acct, app string, interval time.Duration) (bool, error) {
 	side, _, err := objstore.GetSidecar(ctx, s.cfg.Releases, acct, app)
 	if err != nil {
 		// A sidecar we cannot read is not a reason to re-sweep blindly: it is
@@ -154,9 +154,16 @@ func (s *Server) storeIsDue(ctx context.Context, acct, app string, interval time
 		return true, nil // mid-sweep: keep going
 	}
 	if side.NotApplicable {
-		// Client-encrypted. Re-checking hourly costs a listing and can never
-		// change until the member re-attests, which rewrites the record.
-		return false, nil
+		// Client-encrypted — but the RECORD decides that, not the sidecar.
+		//
+		// A member can re-attest from --client-encrypted to --plaintext, which
+		// rewrites store.json and leaves the stale not_applicable sidecar
+		// behind. Reading only the sidecar here meant that store was never
+		// swept again by any tick, for as long as it existed, while
+		// `store status` cheerfully reported "scanning: clamav". Only the
+		// on-demand sweep verb could unstick it, and nothing told anyone to
+		// run it.
+		return recordSaysEncrypted(rec) == false, nil
 	}
 	if side.LastComplete == nil {
 		return true, nil
@@ -203,4 +210,11 @@ func (s *Server) sweepNow(ctx context.Context, acct, app string) (*objstore.Scan
 		return nil, err
 	}
 	return objstore.RunSweep(ctx, s.cfg.Releases, lister, s.cfg.StoreScanner, acct, app, s.scanBudget())
+}
+
+// recordSaysEncrypted is the single reading of the member's attestation. The
+// record is the authority; the sidecar is a cache of a decision made from it.
+func recordSaysEncrypted(rec *objstore.Record) bool {
+	return rec != nil && rec.Scanning != nil &&
+		rec.Scanning.Requested != nil && rec.Scanning.Requested.Encrypted
 }

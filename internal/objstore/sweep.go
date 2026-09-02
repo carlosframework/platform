@@ -158,12 +158,22 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 		if err != nil {
 			return nil, err
 		}
+		// Verdicts reached on THIS page versus verdicts carried forward from an
+		// earlier sweep. A clean tag is reused whenever the ETag still matches,
+		// so a completed rollup can consist almost entirely of judgements made
+		// months ago — against signatures that are not the ones the sidecar now
+		// names. Counting the two apart is what stops "engine database" being
+		// read as "every object below was judged against this".
+		var fresh, reused int64
 
 		for _, o := range objs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			v, err := sc.Verdict(ctx, bucket, o.Key, o.ETag)
+			if errors.Is(err, ErrObjectGone) {
+				continue // deleted since the listing; not ours to count
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -173,13 +183,29 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 				// without writing. Nothing is lost but the listing — every
 				// verdict already reached is a tag in the bucket, so the
 				// re-run reads them back without re-scanning a byte.
-				if v, err = sc.Scan(ctx, bucket, o.Key, o.ETag, o.Size); err != nil {
+				//
+				// Per-object facts do NOT arrive here as errors. An object we
+				// are not allowed to read comes back as VerdictDenied and one
+				// that has been deleted as ErrObjectGone, precisely so that
+				// neither can stall the page: an error here abandons the page
+				// unwritten, and a page that fails identically every tick
+				// means the bucket's sweep never advances past it.
+				v, err = sc.Scan(ctx, bucket, o.Key, o.ETag, o.Size)
+				if errors.Is(err, ErrObjectGone) {
+					continue
+				}
+				if err != nil {
 					return nil, err
 				}
+				fresh++
+			} else {
+				reused++
 			}
 			side.Current.count(v, o.Size)
 		}
 
+		side.Current.Fresh += fresh
+		side.Current.Reused += reused
 		side.Current.At = time.Now().UTC()
 		if len(objs) > 0 {
 			side.Current.After = objs[len(objs)-1].Key

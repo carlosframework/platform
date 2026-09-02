@@ -71,6 +71,14 @@ func (s *Server) scanReply(ctx context.Context, acct *Account, app string, rec *
 	}
 	if s.cfg.StoreScanner == nil {
 		out["engine"] = ""
+		// A record can say "enabled" on a deployment whose engine has since
+		// been unset. Silence there reads as health: status would print the
+		// engine, the enforcement state and the coverage, and never mention
+		// that nothing is running. Say it plainly instead.
+		if rec.Scanning != nil && rec.Scanning.Enabled != nil {
+			out["engine_error"] = "no scanning engine is configured on this deployment " +
+				"(CARLOS_STORE_SCANNER) — the record says one is enabled, but no sweep is running"
+		}
 		return out, nil
 	}
 	engine, version, perr := s.cfg.StoreScanner.Provenance(ctx)
@@ -256,6 +264,24 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 	if rec.Provisioned == nil {
 		jsonError(w, http.StatusConflict,
 			"this store has not been granted yet — run `carlos store grant` first")
+		return
+	}
+	// The member's request is a PRECONDITION, not a formality, and this is
+	// the second place that has to hold the line.
+	//
+	// The attestation only exists in Requested. Enabling without one leaves
+	// Requested nil, and nil reads as "not encrypted" everywhere downstream —
+	// so a client-encrypted store nobody attested would be swept and reported
+	// entirely clean, which is the exact failure §2.2 exists to prevent. It
+	// also skips the consent point: this engine reads tenant object bytes,
+	// and an operator must not be able to start that on their own.
+	//
+	// Same posture as objstore.Grant refusing ErrNotDeclared: an operator
+	// verb never invents the member's half.
+	if rec.Scanning == nil || rec.Scanning.Requested == nil {
+		jsonError(w, http.StatusConflict,
+			"the member has not requested scanning for this app — they run `carlos store scan request` first, "+
+				"and their attestation is what says whether these objects can be read at all")
 		return
 	}
 	engine, _, err := s.cfg.StoreScanner.Provenance(ctx)

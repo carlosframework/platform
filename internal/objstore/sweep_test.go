@@ -348,3 +348,126 @@ func TestSweepIgnoresStoreWithoutScanning(t *testing.T) {
 		t.Fatalf("a store that never opted in was swept: %+v", side)
 	}
 }
+
+// The CAS retry guard, which the pre-write re-read does NOT cover.
+//
+// Two writes are in play. The FIRST write of a fresh sweep is create-only, and
+// the pre-write re-read is what protects that one. A LATER page's write is
+// conditional on an etag, and losing that CAS means someone else moved the
+// sidecar — another driver (the on-demand sweep verb races the hourly tick by
+// design), or a teardown deleting it. A conditional write against a DELETED
+// key also reads as ErrCASConflict, so a blind retry falls back to create-only
+// and resurrects the object teardown just removed.
+//
+// Here the sidecar is deleted between this sweep's page-two write attempt and
+// its conflict re-read. The sweep must stand down, not resurrect.
+func TestSweepStandsDownWhenSidecarVanishesMidRetry(t *testing.T) {
+	ctx := context.Background()
+	s, p, sc, _ := sweepFixture(t, 5)
+	l := &memLister{p: p, pageSize: 2}
+
+	// One page, so a real sidecar with a Current exists and the next write is
+	// a conditional replace rather than a create.
+	if _, err := RunSweep(ctx, s, l, sc, "bab", "titogo", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Get(ctx, ScanKey("bab", "titogo")); err != nil {
+		t.Fatalf("setup: no sidecar to conflict against: %v", err)
+	}
+
+	// Now make the next write lose its CAS *and* find the key gone. Writing a
+	// different body under a new etag invalidates the caller's etag; deleting
+	// it afterwards is the teardown.
+	l.before = func() {
+		l.before = nil // once: only the second page races
+		if _, err := PutSidecar(ctx, s, "bab", "titogo",
+			&ScanSidecar{Current: &Sweep{After: "somewhere-else"}}, ""); err == nil {
+			t.Fatal("expected the create-only write to conflict with the existing sidecar")
+		}
+		// Delete it outright — the teardown case.
+		if err := s.Delete(ctx, ScanKey("bab", "titogo")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	side, err := RunSweep(ctx, s, l, sc, "bab", "titogo", 0)
+	if err != nil {
+		t.Fatalf("standing down is not an error: %v", err)
+	}
+	_ = side
+	if _, _, err := s.Get(ctx, ScanKey("bab", "titogo")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the sweep resurrected a sidecar that had been deleted: %v", err)
+	}
+}
+
+// Fresh and reused verdicts are counted apart. A clean tag is reused for as
+// long as the ETag matches, so a completed rollup can be built almost entirely
+// from judgements made months ago — against a different signature database
+// than the one the sidecar names. Without this split, "engine database" reads
+// as a claim about every object in the rollup, and it is not one.
+func TestSweepCountsFreshAndReusedVerdictsApart(t *testing.T) {
+	ctx := context.Background()
+	s, p, sc, _ := sweepFixture(t, 3)
+
+	first, err := RunSweep(ctx, s, &memLister{p: p}, sc, "bab", "titogo", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.LastComplete.Fresh != 3 || first.LastComplete.Reused != 0 {
+		t.Fatalf("first sweep: fresh=%d reused=%d, want 3/0",
+			first.LastComplete.Fresh, first.LastComplete.Reused)
+	}
+
+	// Nothing changed in the bucket, so the second sweep reaches no new
+	// verdicts at all — it reads back the tags the first one wrote.
+	second, err := RunSweep(ctx, s, &memLister{p: p}, sc, "bab", "titogo", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.LastComplete.Fresh != 0 || second.LastComplete.Reused != 3 {
+		t.Fatalf("second sweep: fresh=%d reused=%d, want 0/3 — every verdict was carried forward",
+			second.LastComplete.Fresh, second.LastComplete.Reused)
+	}
+	if second.LastComplete.Scanned != 3 {
+		t.Fatalf("scanned = %d, want 3 — reused verdicts are still coverage",
+			second.LastComplete.Scanned)
+	}
+}
+
+// An object that vanishes between the listing and the fetch is dropped, not
+// counted. It is neither covered nor a gap — it is not there.
+func TestSweepDropsObjectsThatDisappearMidPage(t *testing.T) {
+	ctx := context.Background()
+	s, p, _, _ := sweepFixture(t, 3)
+	sc := &goneScanner{gone: map[string]bool{objectName(1): true}}
+
+	side, err := RunSweep(ctx, s, &memLister{p: p}, sc, "bab", "titogo", time.Minute)
+	if err != nil {
+		t.Fatalf("a deleted object failed the sweep: %v", err)
+	}
+	if side.LastComplete.Objects != 2 {
+		t.Fatalf("objects = %d, want 2 — the deleted one must not be counted",
+			side.LastComplete.Objects)
+	}
+}
+
+// goneScanner answers ErrObjectGone for named keys and clean for the rest.
+type goneScanner struct {
+	MemScanner
+	gone map[string]bool
+}
+
+func (g *goneScanner) Verdict(context.Context, string, string, string) (Verdict, error) {
+	return VerdictUnknown, nil
+}
+
+func (g *goneScanner) Scan(_ context.Context, _, key, _ string, _ int64) (Verdict, error) {
+	if g.gone[key] {
+		return VerdictUnknown, ErrObjectGone
+	}
+	return VerdictClean, nil
+}
+
+func (g *goneScanner) Provenance(context.Context) (string, string, error) {
+	return "clamav", "test/0/never", nil
+}
