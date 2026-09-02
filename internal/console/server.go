@@ -616,6 +616,11 @@ type Server struct {
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
 	cliNotified chan struct{}
+	// storeWalks serialises the object-storage walks per app (storelock.go).
+	// objstore's own teardown reasoning assumes this exists — "The console
+	// door serialises these verbs per app" (objstore/walk.go:560) — and until
+	// #381 nothing did.
+	storeWalks *storeWalkLocks
 	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
 	// km.SendApp in production, a capture in tests. A field rather than a
 	// direct call so an alertPass assertion needs no keymail server.
@@ -917,6 +922,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
+		storeWalks:     newStoreWalkLocks(),
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp

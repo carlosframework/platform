@@ -558,7 +558,13 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 // This narrows the window; it does not close it. A grant landing between the
 // re-read and the Delete still loses its record, and only a CAS delete in the
 // Store interface could fix that. The console door serialises these verbs per
-// app, so the remaining window is a fraction of one round trip.
+// app (internal/console/storelock.go), so the remaining window is a fraction
+// of one round trip.
+//
+// That serialisation was asserted here long before it existed — no lock of any
+// kind guarded these walks until #381 — so if this reference ever stops
+// resolving, the sentence above is a claim about nothing and this window is a
+// whole walk wide again.
 func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, startKeyID, startBucket string) error {
 	fresh, _, err := Get(ctx, s, acct, app)
 	if err != nil {

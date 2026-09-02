@@ -536,6 +536,7 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
 	defer cancel()
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
 		pub, acct.Sqid, app, addr, bucket, time.Now())
 	switch {
@@ -598,6 +599,7 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	// either, so a CLI can POST with nothing at all.
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.Rotate(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):
@@ -661,6 +663,7 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.RotateFinish(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app)
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned):
