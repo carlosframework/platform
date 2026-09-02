@@ -1,0 +1,240 @@
+package objstore
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+
+	"github.com/carlosframework/platform/internal/clamd"
+)
+
+// scanS3API is the subset of *s3.Client the scanner calls, narrowed the same
+// way s3API is so a test can stand a stub in with no network or credentials.
+//
+// It is deliberately separate from s3API: the provisioner creates and destroys
+// buckets and never reads an object, the scanner reads objects and never
+// touches a bucket. Keeping them apart means neither can quietly grow the
+// other's powers.
+type scanS3API interface {
+	GetObject(ctx context.Context, in *awss3.GetObjectInput, optFns ...func(*awss3.Options)) (*awss3.GetObjectOutput, error)
+	GetObjectTagging(ctx context.Context, in *awss3.GetObjectTaggingInput, optFns ...func(*awss3.Options)) (*awss3.GetObjectTaggingOutput, error)
+	PutObjectTagging(ctx context.Context, in *awss3.PutObjectTaggingInput, optFns ...func(*awss3.Options)) (*awss3.PutObjectTaggingOutput, error)
+}
+
+// streamScanner is the engine seam: what clamavScanner needs from a clamd.
+// *clamd.Client satisfies it. The wire protocol is tested in internal/clamd,
+// so tests here fake this interface rather than restaging a socket.
+type streamScanner interface {
+	ScanStream(ctx context.Context, r io.Reader) (clamd.Result, error)
+	Version(ctx context.Context) (string, error)
+}
+
+// clamavScanner scans objects by streaming them past a local clamd and records
+// the verdict as object tags.
+//
+// Nothing about the bucket changes: there is no per-bucket plan to enable, no
+// quota to consume and no per-bucket cost. That is the whole reason ClamAV is
+// the primary engine — the bought alternative caps at 25 protected buckets per
+// account per Region and cannot be raised.
+type clamavScanner struct {
+	s3       scanS3API
+	engine   streamScanner
+	maxBytes int64
+}
+
+var _ Scanner = (*clamavScanner)(nil)
+
+// NewClamAVScanner builds a Scanner against S3 in region and a clamd on
+// socket. maxBytes is the size ceiling above which an object is recorded as
+// skipped without being fetched; it should mirror clamd's own StreamMaxLength.
+//
+// This does NOT ping clamd. An engine that is down at boot — mid signature
+// update, say — must not take the console with it: object scanning is an
+// opt-in feature of one subsystem, and failing the whole control plane closed
+// because a scanner is restarting would be a far worse outage than the one it
+// prevents. An unreachable engine surfaces through Provenance, which is what
+// `carlos store scan status` reports, and fails the pass loudly per tick.
+func NewClamAVScanner(ctx context.Context, region, endpoint, socket string, maxBytes int64) (Scanner, error) {
+	s3c, err := S3ClientFor(ctx, region, endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: clamav scanner: %w", err)
+	}
+	return &clamavScanner{
+		s3:       s3c,
+		engine:   clamd.New(socket, clamd.Timeouts{}),
+		maxBytes: maxBytes,
+	}, nil
+}
+
+// EnsureEnabled is a no-op. There is nothing on the bucket to configure: the
+// engine is reached from the control plane, not attached to the store.
+func (c *clamavScanner) EnsureEnabled(ctx context.Context, bucket string) error { return nil }
+
+// EnsureDisabled is a no-op for the same reason. Nothing was attached, so
+// nothing leaks when a bucket is destroyed.
+func (c *clamavScanner) EnsureDisabled(ctx context.Context, bucket string) error { return nil }
+
+// Capacity reports no limit. -1 is "unbounded", distinct from 0, which would
+// mean a real engine with nothing left.
+func (c *clamavScanner) Capacity(ctx context.Context) (remaining, capacity int, err error) {
+	return -1, -1, nil
+}
+
+// Provenance names the engine and its signature database — the two facts an
+// audit answer needs beside a count. A scan is only as good as the signatures
+// it ran against, so "clean" without a database version is not evidence.
+func (c *clamavScanner) Provenance(ctx context.Context) (engine, version string, err error) {
+	v, err := c.engine.Version(ctx)
+	if err != nil {
+		return "clamav", "", err
+	}
+	return "clamav", v, nil
+}
+
+// Enforcement is the tag the store user's policy denies on.
+func (c *clamavScanner) Enforcement() DenyTag {
+	return DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}
+}
+
+// Verdict reports what the engine previously said about this exact version of
+// the object.
+//
+// A verdict is bound to the ETag it judged. An object rewritten under the same
+// key is a different object, and inheriting the old verdict would let anyone
+// launder a payload through a key that once held something clean — upload
+// clean, get tagged clean, overwrite with the payload, keep the tag. So a tag
+// whose recorded ETag does not match the caller's reads as unknown, and the
+// sweep scans it again.
+func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, etag string) (Verdict, error) {
+	out, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	if err != nil {
+		return VerdictUnknown, fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
+	}
+
+	var verdict, taggedETag string
+	for _, t := range out.TagSet {
+		switch aws2s(t.Key) {
+		case TagVerdict:
+			verdict = aws2s(t.Value)
+		case TagETag:
+			taggedETag = aws2s(t.Value)
+		}
+	}
+	if verdict == "" || taggedETag == "" {
+		return VerdictUnknown, nil
+	}
+	if normalizeETag(taggedETag) != normalizeETag(etag) {
+		// The bytes changed under the verdict. Not a failure — just unknown
+		// again, which is exactly what makes the next sweep re-scan it.
+		return VerdictUnknown, nil
+	}
+	return Verdict(verdict), nil
+}
+
+// Scan streams one object past the engine and records the result.
+func (c *clamavScanner) Scan(ctx context.Context, bucket, key, etag string, size int64) (Verdict, error) {
+	// The ceiling is checked BEFORE the fetch. The size is already on the
+	// listing page that got us here, so paying egress to pull bytes clamd has
+	// told us it will refuse is pure waste — and on a bucket full of large
+	// media that waste is the entire bill.
+	if c.maxBytes > 0 && size > c.maxBytes {
+		if err := c.tag(ctx, bucket, key, etag, VerdictSkipped); err != nil {
+			return VerdictUnknown, err
+		}
+		return VerdictSkipped, nil
+	}
+
+	obj, err := c.s3.GetObject(ctx, &awss3.GetObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		return VerdictUnknown, fmt.Errorf("objstore: get %s/%s: %w", bucket, key, err)
+	}
+	defer obj.Body.Close()
+
+	// Straight from S3 into the socket. The object is never buffered: a
+	// gigabyte object costs a chunk of memory, not a gigabyte, and the console
+	// holds no copy of tenant data at any point.
+	res, err := c.engine.ScanStream(ctx, obj.Body)
+	if err != nil {
+		// The engine could not be reached or did not answer. That is a fact
+		// about the ENGINE, not about this object, and it must not be written
+		// as a per-object verdict: a clamd that is down for an hour would
+		// otherwise leave thousands of objects permanently tagged failed,
+		// with nothing to distinguish them from objects that genuinely broke
+		// the scanner. Fail the pass instead; the object stays unknown and
+		// the next sweep picks it up.
+		return VerdictUnknown, fmt.Errorf("objstore: scan %s/%s: %w", bucket, key, err)
+	}
+
+	v := verdictFor(res.Status)
+	if err := c.tag(ctx, bucket, key, etag, v); err != nil {
+		return VerdictUnknown, err
+	}
+	return v, nil
+}
+
+// verdictFor maps an engine status onto the recorded verdict.
+//
+// StatusSizeExceeded becomes VerdictSkipped, not VerdictFailed. Nothing
+// failed: the object was simply never judged, and an audit that cannot tell
+// "we looked and it was clean" from "we never looked" is not evidence.
+func verdictFor(s clamd.Status) Verdict {
+	switch s {
+	case clamd.StatusClean:
+		return VerdictClean
+	case clamd.StatusInfected:
+		return VerdictInfected
+	case clamd.StatusSizeExceeded:
+		return VerdictSkipped
+	default:
+		return VerdictFailed
+	}
+}
+
+// tag writes the verdict, the ETag it applies to, and when it was reached.
+//
+// PutObjectTagging replaces the whole tag set, which is safe here precisely
+// because of the permission the anti-forgery property already depends on: the
+// store user has no s3:PutObjectTagging, and AWS requires that same permission
+// to set tags through x-amz-tagging on upload. So an app cannot have put a tag
+// on its own object by either route, and there is nothing of the tenant's to
+// destroy. One permission, two properties.
+func (c *clamavScanner) tag(ctx context.Context, bucket, key, etag string, v Verdict) error {
+	set := []s3types.Tag{
+		{Key: s2aws(TagVerdict), Value: s2aws(string(v))},
+		{Key: s2aws(TagETag), Value: s2aws(normalizeETag(etag))},
+		{Key: s2aws(TagAt), Value: s2aws(time.Now().UTC().Format(time.RFC3339))},
+	}
+	_, err := c.s3.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
+		Bucket:  &bucket,
+		Key:     &key,
+		Tagging: &s3types.Tagging{TagSet: set},
+	})
+	if err != nil {
+		return fmt.Errorf("objstore: tag %s/%s: %w", bucket, key, err)
+	}
+	return nil
+}
+
+// normalizeETag strips the quotes S3 wraps an ETag in. The listing and the tag
+// must compare equal or every object re-scans forever, and only one of the two
+// arrives quoted.
+func normalizeETag(etag string) string {
+	return strings.Trim(strings.TrimSpace(etag), `"`)
+}
+
+func aws2s(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func s2aws(s string) *string { return &s }
