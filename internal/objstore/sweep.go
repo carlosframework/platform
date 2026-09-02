@@ -26,13 +26,28 @@ import (
 // work lost when a tick's budget runs out mid-page.
 const sweepPageSize = 1000
 
-// ScanObject is one key as the listing reports it. Size and ETag come free on
-// the listing page, which is why the sweep never needs a HeadObject: the size
-// decides the ceiling before any fetch, and the ETag binds the verdict.
+// ScanObject is one key as the listing reports it. Size, ETag and
+// last-modified all come free on the listing page, which is why the sweep
+// never needs a HeadObject: the size decides the ceiling before any fetch, and
+// the other two bind the verdict.
 type ScanObject struct {
-	Key  string
-	ETag string
-	Size int64
+	Key      string
+	ETag     string
+	Modified time.Time
+	Size     int64
+}
+
+// Version is the token a verdict is bound to: this exact version of these
+// exact bytes.
+//
+// Both halves earn their place. The ETag alone would be the content hash, and
+// for a single-part upload that hash is MD5 — chosen-prefix MD5 collisions are
+// practical, so an attacker controlling both uploads could give a payload the
+// ETag of the clean object it replaces and inherit its verdict. Last-modified
+// alone would be too coarse. Together they are cheap and neither is the
+// uploader's to choose.
+func (o ScanObject) Version() string {
+	return normalizeETag(o.ETag) + "@" + o.Modified.UTC().Format(time.RFC3339)
 }
 
 // ObjectLister is the one listing call the sweep makes, narrowed so the walk
@@ -71,6 +86,9 @@ func (l *s3Lister) ListPage(ctx context.Context, bucket, startAfter string, limi
 		if o.Size != nil {
 			obj.Size = *o.Size
 		}
+		if o.LastModified != nil {
+			obj.Modified = *o.LastModified
+		}
 		objs = append(objs, obj)
 	}
 	truncated := out.IsTruncated != nil && *out.IsTruncated
@@ -81,6 +99,19 @@ func (l *s3Lister) ListPage(ctx context.Context, bucket, startAfter string, limi
 // another driver, or a teardown — is ahead of it, and that the right move is
 // to stop writing. RunSweep converts it to a nil error.
 var errStandDown = errors.New("objstore: sweep standing down")
+
+// The two sweep failures an operator can actually act on, named so a door can
+// tell them apart from a transport error and say which it was. Everything else
+// stays a logged detail: bucket names, ARNs and request ids do not belong in a
+// client sentence.
+var (
+	// ErrEngineUnreachable is the engine not answering at all.
+	ErrEngineUnreachable = errors.New("objstore: the scanning engine is not answering")
+	// ErrEngineDrift is a record naming a different engine than the one
+	// configured. Refusing beats recounting another engine's verdicts as
+	// unscanned, which would destroy the coverage history.
+	ErrEngineDrift = errors.New("objstore: the record names a different scanning engine")
+)
 
 // RunSweep advances one bucket's coverage by up to budget of work and returns
 // the sidecar as it now stands.
@@ -124,15 +155,15 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 
 	engine, signature, err := sc.Provenance(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("objstore: %s/%s: engine unreachable: %w", acct, app, err)
+		return nil, fmt.Errorf("%w (%s/%s): %v", ErrEngineUnreachable, acct, app, err)
 	}
 	// Engine drift refuses rather than guesses. Verdicts already in the bucket
 	// were written by a different engine under its own conventions, and
 	// recounting them as unscanned would destroy the coverage history. An
 	// operator changes engine by revoking and re-granting, deliberately.
 	if rec.Scanning.Enabled.Engine != engine {
-		return nil, fmt.Errorf("objstore: %s/%s: record says engine %q, configured engine is %q",
-			acct, app, rec.Scanning.Enabled.Engine, engine)
+		return nil, fmt.Errorf("%w (%s/%s): record says %q, configured engine is %q",
+			ErrEngineDrift, acct, app, rec.Scanning.Enabled.Engine, engine)
 	}
 
 	side, etag, err := GetSidecar(ctx, s, acct, app)
@@ -170,7 +201,7 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			v, err := sc.Verdict(ctx, bucket, o.Key, o.ETag)
+			v, err := sc.Verdict(ctx, bucket, o.Key, o.Version())
 			if errors.Is(err, ErrObjectGone) {
 				continue // deleted since the listing; not ours to count
 			}
@@ -190,7 +221,7 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 				// neither can stall the page: an error here abandons the page
 				// unwritten, and a page that fails identically every tick
 				// means the bucket's sweep never advances past it.
-				v, err = sc.Scan(ctx, bucket, o.Key, o.ETag, o.Size)
+				v, err = sc.Scan(ctx, bucket, o.Key, o.Version(), o.Size)
 				if errors.Is(err, ErrObjectGone) {
 					continue
 				}

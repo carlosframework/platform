@@ -16,11 +16,12 @@ type MemScanner struct {
 	scanAs   map[string]Verdict
 }
 
-// scanRecord is one object's verdict AND the etag it was judged against. The
-// etag is not decoration: Verdict answers Unknown when it disagrees, which is
-// what stops a rewritten object inheriting the old bytes' verdict.
+// scanRecord is one object's verdict AND the object version it was judged
+// against. The version is not decoration: Verdict answers Unknown when it
+// disagrees, which is what stops a rewritten object inheriting the old bytes'
+// verdict.
 type scanRecord struct {
-	etag    string
+	version string
 	verdict Verdict
 }
 
@@ -43,10 +44,10 @@ func (s *MemScanner) Fail(method string, err error) {
 }
 
 // Put seeds a verdict so a test can start from a partly-scanned bucket.
-func (s *MemScanner) Put(bucket, key, etag string, v Verdict) {
+func (s *MemScanner) Put(bucket, key, version string, v Verdict) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.verdicts[memScanKey(bucket, key)] = scanRecord{etag: etag, verdict: v}
+	s.verdicts[memScanKey(bucket, key)] = scanRecord{version: version, verdict: v}
 }
 
 // IsEnabled lets Teardown's test prove the scanner was disabled while the
@@ -85,20 +86,20 @@ func (s *MemScanner) EnsureDisabled(ctx context.Context, bucket string) error {
 	return nil
 }
 
-func (s *MemScanner) Verdict(ctx context.Context, bucket, key, etag string) (Verdict, error) {
+func (s *MemScanner) Verdict(ctx context.Context, bucket, key, version string) (Verdict, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.takeFailure("Verdict"); err != nil {
 		return VerdictUnknown, err
 	}
 	rec, ok := s.verdicts[memScanKey(bucket, key)]
-	if !ok || rec.etag != etag {
+	if !ok || rec.version != version {
 		return VerdictUnknown, nil
 	}
 	return rec.verdict, nil
 }
 
-func (s *MemScanner) Scan(ctx context.Context, bucket, key, etag string, size int64) (Verdict, error) {
+func (s *MemScanner) Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.takeFailure("Scan"); err != nil {
@@ -108,7 +109,7 @@ func (s *MemScanner) Scan(ctx context.Context, bucket, key, etag string, size in
 	if got, ok := s.scanAs[key]; ok {
 		v = got
 	}
-	s.verdicts[memScanKey(bucket, key)] = scanRecord{etag: etag, verdict: v}
+	s.verdicts[memScanKey(bucket, key)] = scanRecord{version: version, verdict: v}
 	return v, nil
 }
 

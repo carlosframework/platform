@@ -513,8 +513,10 @@ would confirm the app exists.
 #### carlos store scan
 
 Virus scanning over the objects in an app's store. **Off by default and
-opt-in**: a deployment that sets nothing has no engine, runs no sweep, and
-these verbs refuse with a sentence naming the variable that would wire one up.
+opt-in**: a deployment that sets nothing has no engine and runs no sweep. The
+verbs that need an engine — `grant`, `sweep`, `enforce on` — refuse with a
+sentence naming the variable that would wire one up. The rest keep working
+without one, deliberately; see below.
 
 ```sh
 carlos store scan request --app hello --plaintext
@@ -554,19 +556,33 @@ actually been looked at. A sweep still in progress says so and says which
 numbers are stale; a first sweep that has not finished claims no coverage at
 all. Signature-database age is printed, and called out when it is old, because
 a clean verdict from three-month-old definitions is a weaker claim than a
-fresh one.
+fresh one. The engine's database version is reported as what it is **now** —
+a verdict is kept for as long as an object's bytes do not change, so a store
+that has been quiet for months can show full coverage made up entirely of older
+judgements. `status` prints how many verdicts this sweep actually reached and
+how many it carried forward, so the two are never confused.
 
 **Enabled is not enforcing.** With scanning on but enforcement off, infected
 objects are recorded and still readable. `carlos store status` says which of
 the two you have.
 
-The operator side is three environment variables on the console:
+The operator side is six environment variables on the console:
 
 | variable | default | meaning |
 | --- | --- | --- |
 | `CARLOS_STORE_SCANNER` | unset | `clamav` is the only engine this build accepts. Unset means no scanning at all. |
 | `CARLOS_CLAMD_SOCKET` | `/run/clamav/clamd.ctl` | the unix socket to reach `clamd` on |
 | `CARLOS_CLAMD_MAX_BYTES` | 25 MB | objects larger than this are recorded as skipped without being fetched; mirror `clamd`'s own `StreamMaxLength` |
+| `CARLOS_CLAMD_MAX_SIG_AGE` | 168h | how old the signature database may get before `scan status` warns |
+| `CARLOS_STORE_SCAN_BUDGET` | 60s | how much scanning one app gets per hourly tick |
+| `CARLOS_STORE_SCAN_INTERVAL` | 24h | the floor before a *completed* sweep is run again. A sweep still in progress ignores it — that is how a bucket bigger than one budget ever finishes. |
+
+The budget arithmetic is worth stating rather than discovering. An hourly tick
+at 60s is 24 minutes of scanning per app per day; at a few hundred objects a
+minute over `clamd`'s INSTREAM, a million-object bucket takes months, not days.
+The default is honest for small and medium stores. A deployment with large ones
+raises the budget or shortens the tick, and `scan status` says when a sweep has
+spanned more than one tick rather than implying its numbers are current.
 
 Setting `CARLOS_STORE_SCANNER` without `CARLOS_STORE_BACKEND` is refused at
 boot — a scanner with no object stores to scan is a misconfiguration, and one

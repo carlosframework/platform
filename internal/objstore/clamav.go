@@ -106,13 +106,19 @@ func (c *clamavScanner) Enforcement() DenyTag {
 // Verdict reports what the engine previously said about this exact version of
 // the object.
 //
-// A verdict is bound to the ETag it judged. An object rewritten under the same
-// key is a different object, and inheriting the old verdict would let anyone
-// launder a payload through a key that once held something clean — upload
-// clean, get tagged clean, overwrite with the payload, keep the tag. So a tag
-// whose recorded ETag does not match the caller's reads as unknown, and the
-// sweep scans it again.
-func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, etag string) (Verdict, error) {
+// A verdict is bound to the object VERSION it judged — see ObjectVersion: the
+// ETag and the last-modified time together.
+//
+// Without that binding a key that once held something clean is a laundering
+// channel: upload clean, get tagged clean, overwrite with the payload, keep
+// the tag. The ETag alone is not quite enough for it, either. For a
+// single-part upload the ETag is the content MD5, and chosen-prefix MD5
+// collisions are practical on ordinary hardware — so an attacker who controls
+// both uploads could produce a payload with the ETag of the clean object it
+// replaces. Last-modified moves on every overwrite and is not theirs to
+// choose. A tag whose recorded version does not match reads as unknown, and
+// the sweep scans it again.
+func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string) (Verdict, error) {
 	out, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
 		Bucket: &bucket,
 		Key:    &key,
@@ -130,19 +136,19 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, etag string) (
 		return VerdictUnknown, fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
 	}
 
-	var verdict, taggedETag string
+	var verdict, taggedVersion string
 	for _, t := range out.TagSet {
 		switch aws2s(t.Key) {
 		case TagVerdict:
 			verdict = aws2s(t.Value)
-		case TagETag:
-			taggedETag = aws2s(t.Value)
+		case TagVersion:
+			taggedVersion = aws2s(t.Value)
 		}
 	}
-	if verdict == "" || taggedETag == "" {
+	if verdict == "" || taggedVersion == "" {
 		return VerdictUnknown, nil
 	}
-	if normalizeETag(taggedETag) != normalizeETag(etag) {
+	if taggedVersion != version {
 		// The bytes changed under the verdict. Not a failure — just unknown
 		// again, which is exactly what makes the next sweep re-scan it.
 		return VerdictUnknown, nil
@@ -151,13 +157,13 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, etag string) (
 }
 
 // Scan streams one object past the engine and records the result.
-func (c *clamavScanner) Scan(ctx context.Context, bucket, key, etag string, size int64) (Verdict, error) {
+func (c *clamavScanner) Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, error) {
 	// The ceiling is checked BEFORE the fetch. The size is already on the
 	// listing page that got us here, so paying egress to pull bytes clamd has
 	// told us it will refuse is pure waste — and on a bucket full of large
 	// media that waste is the entire bill.
 	if c.maxBytes > 0 && size > c.maxBytes {
-		if err := c.tag(ctx, bucket, key, etag, VerdictSkipped); err != nil {
+		if err := c.tag(ctx, bucket, key, version, VerdictSkipped); err != nil {
 			return VerdictUnknown, err
 		}
 		return VerdictSkipped, nil
@@ -176,7 +182,7 @@ func (c *clamavScanner) Scan(ctx context.Context, bucket, key, etag string, size
 		// account in an adopted bucket, would stall that store's coverage
 		// forever while every surface reported a sweep merely "in progress".
 		if isDenied(err) {
-			if terr := c.tag(ctx, bucket, key, etag, VerdictDenied); terr != nil {
+			if terr := c.tag(ctx, bucket, key, version, VerdictDenied); terr != nil {
 				// Tagging it is best effort: if we cannot read the object we
 				// may well not be able to tag it either. The verdict still
 				// stands for this sweep's count.
@@ -210,7 +216,7 @@ func (c *clamavScanner) Scan(ctx context.Context, bucket, key, etag string, size
 	}
 
 	v := verdictFor(res.Status)
-	if err := c.tag(ctx, bucket, key, etag, v); err != nil {
+	if err := c.tag(ctx, bucket, key, version, v); err != nil {
 		return VerdictUnknown, err
 	}
 	return v, nil
@@ -236,18 +242,37 @@ func verdictFor(s clamd.Status) Verdict {
 
 // tag writes the verdict, the ETag it applies to, and when it was reached.
 //
-// PutObjectTagging replaces the whole tag set, which is safe here precisely
-// because of the permission the anti-forgery property already depends on: the
+// PutObjectTagging REPLACES the whole tag set, so anything already on the
+// object is preserved explicitly here rather than assumed absent.
+//
+// An earlier version of this reasoned that nothing could be there to lose: the
 // store user has no s3:PutObjectTagging, and AWS requires that same permission
-// to set tags through x-amz-tagging on upload. So an app cannot have put a tag
-// on its own object by either route, and there is nothing of the tenant's to
-// destroy. One permission, two properties.
-func (c *clamavScanner) tag(ctx context.Context, bucket, key, etag string, v Verdict) error {
+// to set tags via x-amz-tagging on upload, so an app cannot tag its own object
+// by either route. That holds for a bucket CARLOS minted. It does not hold for
+// an ADOPTED one — `store grant --bucket` takes over a bucket whose objects
+// may carry tags written long before CARLOS scoped any credentials, by tooling
+// that is still using them for lifecycle rules or cost allocation. Replacing
+// the set blindly would delete them, silently, on first scan.
+func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v Verdict) error {
 	set := []s3types.Tag{
 		{Key: s2aws(TagVerdict), Value: s2aws(string(v))},
-		{Key: s2aws(TagETag), Value: s2aws(normalizeETag(etag))},
+		{Key: s2aws(TagVersion), Value: s2aws(version)},
 		{Key: s2aws(TagAt), Value: s2aws(time.Now().UTC().Format(time.RFC3339))},
 	}
+	// Read-merge-write. One extra call per object per LIFETIME, not per sweep:
+	// an object whose verdict still matches its ETag never reaches Scan again.
+	if existing, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
+		Bucket: &bucket,
+		Key:    &key,
+	}); err == nil {
+		for _, t := range existing.TagSet {
+			if !isScanTag(aws2s(t.Key)) {
+				set = append(set, t)
+			}
+		}
+	}
+	// A tag set we cannot read is not a reason to refuse to record a verdict:
+	// the verdict is the point, and S3 caps the set at ten anyway.
 	_, err := c.s3.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
 		Bucket:  &bucket,
 		Key:     &key,
@@ -257,6 +282,12 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, etag string, v Ver
 		return fmt.Errorf("objstore: tag %s/%s: %w", bucket, key, err)
 	}
 	return nil
+}
+
+// isScanTag is the set this scanner owns and may overwrite. Everything else on
+// the object belongs to whoever put it there.
+func isScanTag(key string) bool {
+	return key == TagVerdict || key == TagVersion || key == TagAt
 }
 
 // normalizeETag strips the quotes S3 wraps an ETag in. The listing and the tag

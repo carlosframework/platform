@@ -27,7 +27,7 @@ type Scanner interface {
 	// has been rewritten since it was judged, and bytes nobody looked at have
 	// no verdict. Absent is (VerdictUnknown, nil) too — the same idiom Get
 	// uses for an absent record, because "not scanned" is a state.
-	Verdict(ctx context.Context, bucket, key, etag string) (Verdict, error)
+	Verdict(ctx context.Context, bucket, key, version string) (Verdict, error)
 	// Scan scans one object and records its verdict against etag. It returns
 	// the verdict when the engine is synchronous (ClamAV) and VerdictUnknown
 	// when the engine scans asynchronously (GuardDuty). The sweep counts what
@@ -39,7 +39,7 @@ type Scanner interface {
 	// egress for bytes the scanner will reject is pure waste, and the
 	// alternative — a HeadObject per object per sweep — is a round trip on
 	// every object forever.
-	Scan(ctx context.Context, bucket, key, etag string, size int64) (Verdict, error)
+	Scan(ctx context.Context, bucket, key, version string, size int64) (Verdict, error)
 	// Enforcement names the object tag this engine writes for an infected
 	// object, so the IAM policy writer can deny reads on it (spec §8).
 	// Engine-specific by necessity: a Deny statement must name a literal key
@@ -93,12 +93,19 @@ type DenyTag struct {
 	Value string `json:"value"`
 }
 
-// The tags the ClamAV engine writes. TagETag is what binds a verdict to the
+// The tags the ClamAV engine writes. TagVersion is what binds a verdict to the
 // bytes it judged: without it a tag says only "some bytes under this key were
 // clean once", and a re-uploaded object would inherit its predecessor's
 // verdict.
+//
+// The version is the ETag AND the last-modified time (ScanObject.Version), not
+// the ETag alone. A single-part upload's ETag is the content MD5, and
+// chosen-prefix MD5 collisions are practical on ordinary hardware — an
+// attacker controlling both uploads could otherwise give a payload the ETag of
+// the clean object it replaces. Last-modified moves on every overwrite and is
+// not theirs to choose.
 const (
 	TagVerdict = "carlos-scan"
-	TagETag    = "carlos-scan-etag"
+	TagVersion = "carlos-scan-version"
 	TagAt      = "carlos-scan-at"
 )

@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/smithy-go"
 
@@ -76,6 +77,15 @@ func (f *fakeEngine) Version(_ context.Context) (string, error) {
 	return f.version, nil
 }
 
+// allowTagRead lets tag()'s read-merge-write see an empty tag set. Scan now
+// reads the existing tags before replacing them, so that a bucket CARLOS
+// adopted does not lose tags someone else's tooling put there.
+func (s *stubScanS3) allowTagRead(tags ...string) {
+	s.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return taggingOutput(tags...), nil
+	}
+}
+
 func objectBody(s string) *awss3.GetObjectOutput {
 	return &awss3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(s))}
 }
@@ -97,6 +107,7 @@ func tagsOf(in *awss3.PutObjectTaggingInput) map[string]string {
 func TestClamAVSkipsOversizeWithoutFetching(t *testing.T) {
 	var wrote map[string]string
 	s3 := &stubScanS3{t: t} // getObject deliberately unset: calling it fails the test
+	s3.allowTagRead()
 	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		wrote = tagsOf(in)
 		return &awss3.PutObjectTaggingOutput{}, nil
@@ -127,6 +138,7 @@ func TestClamAVTagsVerdictWithETag(t *testing.T) {
 	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 		return objectBody("hello"), nil
 	}
+	s3.allowTagRead()
 	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		wrote = tagsOf(in)
 		return &awss3.PutObjectTaggingOutput{}, nil
@@ -134,15 +146,15 @@ func TestClamAVTagsVerdictWithETag(t *testing.T) {
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}
 	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
 
-	v, err := c.Scan(context.Background(), "b", "k", `"d41d8cd9"`, 5)
+	v, err := c.Scan(context.Background(), "b", "k", "d41d8cd9@2026-09-01T10:00:00Z", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if v != VerdictClean {
 		t.Fatalf("verdict = %q", v)
 	}
-	if wrote[TagETag] != "d41d8cd9" {
-		t.Fatalf("verdict is not bound to the etag it judged: %v", wrote)
+	if wrote[TagVersion] != "d41d8cd9@2026-09-01T10:00:00Z" {
+		t.Fatalf("verdict is not bound to the object version it judged: %v", wrote)
 	}
 	if wrote[TagAt] == "" {
 		t.Fatalf("no scan time recorded: %v", wrote)
@@ -179,6 +191,7 @@ func TestClamAVSizeExceededMapsToSkipped(t *testing.T) {
 	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 		return objectBody("hello"), nil
 	}
+	s3.allowTagRead()
 	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		wrote = tagsOf(in)
 		return &awss3.PutObjectTaggingOutput{}, nil
@@ -206,6 +219,7 @@ func TestClamAVEngineErrorIsRecordedAsFailed(t *testing.T) {
 	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 		return objectBody("hello"), nil
 	}
+	s3.allowTagRead()
 	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		wrote = tagsOf(in)
 		return &awss3.PutObjectTaggingOutput{}, nil
@@ -229,6 +243,7 @@ func TestClamAVInfectedVerdictMatchesEnforcementTag(t *testing.T) {
 	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 		return objectBody("x5O!P%"), nil
 	}
+	s3.allowTagRead()
 	var wrote map[string]string
 	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		wrote = tagsOf(in)
@@ -261,7 +276,7 @@ func taggingOutput(pairs ...string) *awss3.GetObjectTaggingOutput {
 func TestClamAVVerdictIgnoresStaleETag(t *testing.T) {
 	s3 := &stubScanS3{t: t}
 	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
-		return taggingOutput(TagVerdict, "clean", TagETag, "old-etag"), nil
+		return taggingOutput(TagVerdict, "clean", TagVersion, "old-etag"), nil
 	}
 	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
 
@@ -274,22 +289,32 @@ func TestClamAVVerdictIgnoresStaleETag(t *testing.T) {
 	}
 }
 
-// The listing gives a quoted ETag and the tag holds an unquoted one. If those
-// never compare equal, every object re-scans on every sweep forever — an
-// invisible bug that costs money rather than correctness.
-func TestClamAVVerdictMatchesAcrossETagQuoting(t *testing.T) {
-	s3 := &stubScanS3{t: t}
-	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
-		return taggingOutput(TagVerdict, "clean", TagETag, "d41d8cd9"), nil
+// S3 hands back a QUOTED ETag. Normalisation happens once, where the version
+// token is built, so a stored tag and a fresh listing compare equal. If they
+// never did, every object would re-scan on every sweep forever — an invisible
+// bug that costs money rather than correctness.
+func TestScanObjectVersionNormalisesQuoting(t *testing.T) {
+	at := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	quoted := ScanObject{Key: "k", ETag: `"d41d8cd9"`, Modified: at}
+	bare := ScanObject{Key: "k", ETag: "d41d8cd9", Modified: at}
+	if quoted.Version() != bare.Version() {
+		t.Fatalf("quoting changed the version token: %q vs %q", quoted.Version(), bare.Version())
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+}
 
-	v, err := c.Verdict(context.Background(), "b", "k", `"d41d8cd9"`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v != VerdictClean {
-		t.Fatalf("verdict = %q, want clean — quoting broke the comparison", v)
+// The version moves when the object is overwritten, even if the bytes hash to
+// the same ETag. That is the whole point of folding last-modified in: a
+// single-part upload's ETag is the content MD5, and chosen-prefix MD5
+// collisions are practical — an attacker controlling both uploads could give a
+// payload the ETag of the clean object it replaces and inherit its verdict.
+// Last-modified is not theirs to choose.
+func TestScanObjectVersionChangesOnOverwriteWithCollidingETag(t *testing.T) {
+	etag := "d41d8cd9" // same hash, as a collision would give
+	before := ScanObject{Key: "k", ETag: etag, Modified: time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)}
+	after := ScanObject{Key: "k", ETag: etag, Modified: time.Date(2026, 9, 1, 11, 0, 0, 0, time.UTC)}
+	if before.Version() == after.Version() {
+		t.Fatalf("an overwrite kept the same version token (%q) — the old verdict would be inherited",
+			before.Version())
 	}
 }
 
@@ -372,6 +397,7 @@ func TestClamAVUnreadableObjectIsDeniedNotAPassFailure(t *testing.T) {
 			s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 				return nil, apiErr(code)
 			}
+			s3.allowTagRead()
 			s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 				wrote = tagsOf(in)
 				return &awss3.PutObjectTaggingOutput{}, nil
@@ -440,5 +466,35 @@ func TestClamAVTransportErrorStillFailsThePass(t *testing.T) {
 	}
 	if v != VerdictUnknown {
 		t.Fatalf("verdict = %q, want unknown", v)
+	}
+}
+
+// An adopted bucket's objects can carry tags written long before CARLOS ever
+// scoped credentials to it — lifecycle rules, cost allocation. PutObjectTagging
+// replaces the whole set, so those have to be carried across explicitly.
+// Deleting a tenant's tags silently on first scan would be a real loss with no
+// trace of what went.
+func TestClamAVPreservesForeignTags(t *testing.T) {
+	var wrote map[string]string
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead("cost-centre", "research", TagVerdict, "clean", TagVersion, "stale")
+	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		wrote = tagsOf(in)
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+
+	if _, err := c.Scan(context.Background(), "b", "k", "fresh", 5); err != nil {
+		t.Fatal(err)
+	}
+	if wrote["cost-centre"] != "research" {
+		t.Fatalf("a tag this scanner does not own was destroyed: %v", wrote)
+	}
+	// Its own tags ARE replaced, not duplicated.
+	if wrote[TagVersion] != "fresh" {
+		t.Fatalf("the scanner did not overwrite its own stale etag tag: %v", wrote)
 	}
 }

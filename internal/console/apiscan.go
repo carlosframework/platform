@@ -24,7 +24,6 @@ import (
 	"context"
 	"crypto/ecdh"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -533,8 +532,21 @@ func (s *Server) handleAPIScanSweep(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("console: api scan sweep %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway,
-			fmt.Sprintf("the sweep did not finish: %s", "see the console log; re-run to resume"))
+		// The two causes an operator can act on are named. Everything else
+		// stays "see the log": a backend error carries bucket names, ARNs and
+		// request ids, and none of that belongs in a client sentence.
+		switch {
+		case errors.Is(err, objstore.ErrEngineUnreachable):
+			jsonError(w, http.StatusServiceUnavailable,
+				"the scanning engine is not answering — check clamd on the console box, then re-run")
+		case errors.Is(err, objstore.ErrEngineDrift):
+			jsonError(w, http.StatusConflict,
+				"this store was scanned by a different engine — `carlos store scan revoke` then "+
+					"`carlos store scan grant` to move it, which restarts its coverage history")
+		default:
+			jsonError(w, http.StatusBadGateway,
+				"the sweep did not finish — see the console log; re-run to resume from where it stopped")
+		}
 		return
 	}
 	rec, _, ok := s.scanRecord(ctx, w, acct, app)

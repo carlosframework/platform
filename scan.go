@@ -166,7 +166,18 @@ func runStoreScanEnforce(args []string) {
 	var on bool
 	var seen bool
 	rest := make([]string, 0, len(args))
-	for _, a := range args {
+	// Only a BARE on/off is the switch. `--app on` names an app called "on",
+	// and eating it here would send the enforcement change to whatever app the
+	// session happened to default to — a wrong-target mutation that looks like
+	// it worked. Anything sitting in a flag's value position is left alone.
+	takesValue := map[string]bool{"--app": true, "-app": true,
+		"--account": true, "-account": true, "--account-id": true, "-account-id": true,
+		"--console": true, "-console": true}
+	for i, a := range args {
+		if i > 0 && takesValue[args[i-1]] {
+			rest = append(rest, a)
+			continue
+		}
 		switch a {
 		case "on":
 			on, seen = true, true
@@ -268,7 +279,10 @@ func printScanSignature(w io.Writer, res apiScanReply) {
 	if res.Signature == "" {
 		return
 	}
-	fmt.Fprintf(w, "  signatures: %s\n", res.Signature)
+	// "now", not bare "signatures". A clean tag is reused for as long as the
+	// object's ETag matches, so most of the rollup below may have been judged
+	// against an older database than this one. printScanCoverage says how much.
+	fmt.Fprintf(w, "  engine database now: %s\n", res.Signature)
 	age, ok := signatureAge(res.Signature, time.Now())
 	if !ok {
 		return
@@ -326,6 +340,19 @@ func printScanCoverage(w io.Writer, res apiScanReply) {
 	if last.Unscanned > 0 {
 		fmt.Fprintf(w, "  not scanned: %d too large or refused, %d denied, %d failed\n",
 			last.Skipped, last.Denied, last.Failed)
+	}
+	// How much of that coverage was actually reached by THIS sweep. A verdict
+	// is kept for as long as the object's bytes do not change, so a store that
+	// has been quiet for months can report full coverage made up entirely of
+	// old judgements — against signatures that are not the ones named above.
+	// Printing the split is the difference between an honest number and a
+	// number that merely looks current.
+	if last.Reused > 0 {
+		fmt.Fprintf(w, "  of those, %d were judged during this sweep and %d carried forward\n",
+			last.Fresh, last.Reused)
+		mutedf(w, "  a carried-forward verdict was reached against whatever database was")
+		mutedf(w, "  current then, not the one above; carlos store scan sweep re-runs nothing")
+		mutedf(w, "  whose bytes have not changed")
 	}
 	if last.Infected > 0 {
 		warnf(w, "%d infected object(s) found — carlos store scan enforce --app %s on blocks reads of them",

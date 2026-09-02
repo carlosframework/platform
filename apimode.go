@@ -1605,8 +1605,13 @@ type apiSweep struct {
 	Denied    int64     `json:"denied"`
 	Failed    int64     `json:"failed"`
 	Unscanned int64     `json:"unscanned"`
-	Bytes     int64     `json:"bytes"`
-	After     string    `json:"after,omitempty"`
+	// Fresh and Reused split Scanned by WHEN the verdict was reached. A clean
+	// tag is kept while the object's bytes do not change, so a rollup can be
+	// built almost entirely from old judgements against an older database.
+	Fresh  int64  `json:"fresh"`
+	Reused int64  `json:"reused"`
+	Bytes  int64  `json:"bytes"`
+	After  string `json:"after,omitempty"`
 }
 
 type apiScanCoverage struct {
