@@ -1,0 +1,87 @@
+# region-host: bringing the box up
+
+> 🤖 Written by an LLM (Claude), per factor X.
+
+`tofu apply` gives you a machine with an IP, an IAM role and no CARLOS on
+it. This is the other half: what to put on the box and what to tell it, so
+that it becomes a region of your deployment.
+
+It lives beside the module on purpose. The knowledge here used to sit only
+in the private infrastructure repo, which meant a deployment could triple
+its fleet with no committed way to bring a box up — and did (discussion #7).
+
+## The four steps
+
+Run them over SSM Session Manager. There is no SSH ingress and there is not
+meant to be.
+
+1. **Put the `linux/arm64` binary at `/opt/carlos/carlos`**, mode 755. How it
+   gets there is your deployment's business — the host role can read your
+   deployment bucket, so pulling it from wherever your build publishes it is
+   the usual answer. The binary is static and has no runtime dependencies.
+
+2. **Write `/etc/carlos/host.env`**, mode 0600, root-owned. The minimum:
+
+   ```sh
+   CARLOS_DEPLOYMENT_BUCKET=carlos-myco-platform-123456789012
+   CARLOS_RELEASE_PUBKEY=<the deployment's public release key>
+   CARLOS_REGION=ie
+   AWS_REGION=eu-west-1
+   ```
+
+   `AWS_REGION` is the one that bites. It must name the region the
+   **deployment bucket** lives in, not the region this box is in. The AWS Go
+   SDK does not follow S3's cross-region redirects, so a box in Sydney
+   pointed at an Irish deployment bucket with `AWS_REGION=ap-southeast-2`
+   fails every read with `PermanentRedirect: 301` — a day was lost to this in
+   one deployment before anyone wrote it down.
+
+   `CARLOS_REGION` is the region **code** this box serves (`ie`, `au`, `pi`),
+   not an AWS region name. It is what makes the box claim its own region's
+   work.
+
+3. **Run `carlos bootstrap`** (as root). It creates the service user and the
+   consumers group, writes the data and runtime dirs, installs the systemd
+   units from inside the binary, and arms the timers and path units. It is
+   idempotent: re-running it is how you refresh unit files after a binary
+   upgrade, and `carlos bootstrap -root <dir>` stages the same files into a
+   directory tree without touching the live system, which is what an
+   automated upgrade path should use.
+
+4. **Start the edge**: `systemctl start carlos-edge`. From here the box
+   polls `control/serial`, adopts releases, and serves.
+
+## There is no per-region secret
+
+Worth stating plainly, because at least one deployment's region files
+asserted the opposite and the wrong comment was copy-pasted into three more
+before anyone caught it. Following it would have put the root signing key in
+six regions.
+
+A host **verifies** releases. It does that with `CARLOS_RELEASE_PUBKEY`,
+which is public — the whole point of the signing scheme is that the private
+half never leaves your secret store and never touches a box. There is
+nothing region-specific to create, copy or rotate when you add a region.
+
+What a region does need is in the four steps above and nothing more: the
+binary, `host.env`, `carlos bootstrap`, start the edge.
+
+## Arming the root passes
+
+Two path units let the unprivileged agent ask a root pass to do something it
+cannot do itself — stage a release into `/opt/carlos` (`carlos-stage.path`)
+and cycle a unit-backed route (`carlos-restart.path`). `carlos bootstrap`
+arms both. If you upgrade the binary by hand rather than through your own
+platform-update script, re-run `carlos bootstrap` so any new unit is
+installed and armed; a stage relay that is not armed fails silently, which
+looks exactly like a deploy that did nothing.
+
+## Checking it worked
+
+```sh
+systemctl status carlos-edge
+curl -sI --resolve <host>:443:<eip> https://<host>/ | grep -i x-carlos-version
+```
+
+Use `--resolve` against the box's own EIP rather than trusting DNS: a stale
+answer from a resolver has produced more than one false "verified" report.
