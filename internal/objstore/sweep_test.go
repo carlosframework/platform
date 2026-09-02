@@ -20,9 +20,20 @@ type memLister struct {
 	p        *MemProvisioner
 	pageSize int
 	calls    int
+	// modified is each key's last-modified time. It is half of the version a
+	// verdict binds to, so a lister that left it zero would make every sweep
+	// test blind to that half.
+	modified map[string]time.Time
 	// before runs at the top of each ListPage, so a test can make the world
 	// change underneath a sweep at the one moment that matters.
 	before func()
+}
+
+func (l *memLister) touch(key string, at time.Time) {
+	if l.modified == nil {
+		l.modified = map[string]time.Time{}
+	}
+	l.modified[key] = at
 }
 
 func (l *memLister) ListPage(_ context.Context, bucket, startAfter string, _ int32) ([]ScanObject, bool, error) {
@@ -50,10 +61,15 @@ func (l *memLister) ListPage(_ context.Context, bucket, startAfter string, _ int
 	for _, k := range keys {
 		body := l.p.Buckets[bucket][k]
 		sum := md5.Sum(body)
+		mod := l.modified[k]
+		if mod.IsZero() {
+			mod = time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+		}
 		objs = append(objs, ScanObject{
-			Key:  k,
-			ETag: hex.EncodeToString(sum[:]),
-			Size: int64(len(body)),
+			Key:      k,
+			ETag:     hex.EncodeToString(sum[:]),
+			Modified: mod,
+			Size:     int64(len(body)),
 		})
 	}
 	return objs, truncated, nil
@@ -470,4 +486,83 @@ func (g *goneScanner) Scan(_ context.Context, _, key, _ string, _ int64) (Verdic
 
 func (g *goneScanner) Provenance(context.Context) (string, string, error) {
 	return "clamav", "test/0/never", nil
+}
+
+// The sweep binds verdicts to the object VERSION, not the ETag alone.
+//
+// Same bytes, later last-modified: an overwrite that happened to produce the
+// same content hash. A chosen-prefix MD5 collision is exactly this shape, and
+// it is the case enforcement exists for — an app that accepts uploads and
+// serves them back. Passing only the ETag here would let the payload inherit
+// the clean verdict of the object it replaced, and every existing sweep test
+// would still have passed.
+func TestSweepRescansWhenOnlyLastModifiedChanges(t *testing.T) {
+	ctx := context.Background()
+	s, p, sc, bucket := sweepFixture(t, 1)
+	l := &memLister{p: p}
+
+	first, err := RunSweep(ctx, s, l, sc, "bab", "titogo", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.LastComplete.Fresh != 1 {
+		t.Fatalf("setup: fresh = %d, want 1", first.LastComplete.Fresh)
+	}
+
+	// The bytes are untouched — so the ETag is identical — but the object was
+	// rewritten.
+	_ = bucket
+	l.touch(objectName(0), time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC))
+
+	second, err := RunSweep(ctx, s, l, sc, "bab", "titogo", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.LastComplete.Fresh != 1 || second.LastComplete.Reused != 0 {
+		t.Fatalf("fresh=%d reused=%d — an overwritten object inherited its old verdict",
+			second.LastComplete.Fresh, second.LastComplete.Reused)
+	}
+}
+
+// Fresh and Reused split SCANNED, not the object count. An object that was
+// skipped was never judged, so counting its verdict as "judged during this
+// sweep" makes the printed arithmetic — "N of M scanned, of those X judged
+// now" — visibly wrong the moment one object is too large.
+func TestSweepFreshAndReusedSplitScannedNotObjects(t *testing.T) {
+	s, p, sc, _ := sweepFixture(t, 3)
+	sc.ScanAs(objectName(1), VerdictSkipped)
+
+	side, err := RunSweep(context.Background(), s, &memLister{p: p}, sc, "bab", "titogo", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := side.LastComplete
+	if got.Fresh+got.Reused != got.Scanned {
+		t.Fatalf("fresh(%d)+reused(%d) = %d, but scanned = %d of %d objects",
+			got.Fresh, got.Reused, got.Fresh+got.Reused, got.Scanned, got.Objects)
+	}
+	if got.Fresh != 2 {
+		t.Fatalf("fresh = %d, want 2 — the skipped object was never judged", got.Fresh)
+	}
+}
+
+// An engine enabled with no attestation on record is refused, not swept.
+// Sweeping reads tenant object bytes and the attestation is the consent for
+// that; guessing "probably plaintext" is not this walk's decision to make.
+func TestSweepRefusesWhenNoAttestationIsOnRecord(t *testing.T) {
+	ctx := context.Background()
+	s, p, sc, _ := sweepFixture(t, 1)
+
+	rec, etag, err := Get(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Scanning.Requested = nil
+	if _, err := Put(ctx, s, "bab", "titogo", rec, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := RunSweep(ctx, s, &memLister{p: p}, sc, "bab", "titogo", time.Minute); err == nil {
+		t.Fatal("a store with no attestation on record was swept anyway")
+	}
 }

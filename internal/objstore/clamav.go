@@ -148,6 +148,19 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string
 	if verdict == "" || taggedVersion == "" {
 		return VerdictUnknown, nil
 	}
+	// denied and failed are RE-ISSUED every sweep, never carried forward.
+	//
+	// Both are transient by nature — a permissions fix, a Glacier restore, an
+	// engine that was having a bad day — and the tag is an audit trace of what
+	// happened last time, not a verdict to inherit. Reading them back as
+	// answers would make them permanent: the object is not rewritten, so its
+	// version never changes, so it would never be retried and the repair would
+	// never take. An SSE-KMS denial is the case that bites, because the
+	// tagging call needs no KMS access and therefore succeeds.
+	switch Verdict(verdict) {
+	case VerdictDenied, VerdictFailed:
+		return VerdictUnknown, nil
+	}
 	if taggedVersion != version {
 		// The bytes changed under the verdict. Not a failure — just unknown
 		// again, which is exactly what makes the next sweep re-scan it.
@@ -182,12 +195,12 @@ func (c *clamavScanner) Scan(ctx context.Context, bucket, key, version string, s
 		// account in an adopted bucket, would stall that store's coverage
 		// forever while every surface reported a sweep merely "in progress".
 		if isDenied(err) {
-			if terr := c.tag(ctx, bucket, key, version, VerdictDenied); terr != nil {
-				// Tagging it is best effort: if we cannot read the object we
-				// may well not be able to tag it either. The verdict still
-				// stands for this sweep's count.
-				return VerdictDenied, nil
-			}
+			// Tagging is best effort and its failure is deliberately ignored:
+			// if we may not read the object we may well not be able to tag it,
+			// and the verdict still stands for this sweep's count. The tag is
+			// only an audit trace here — Verdict re-issues denied rather than
+			// reading it back, so nothing depends on this landing.
+			_ = c.tag(ctx, bucket, key, version, VerdictDenied)
 			return VerdictDenied, nil
 		}
 		// Deleted between the listing and the fetch. Routine on a bucket
@@ -260,29 +273,52 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 		{Key: s2aws(TagAt), Value: s2aws(time.Now().UTC().Format(time.RFC3339))},
 	}
 	// Read-merge-write. One extra call per object per LIFETIME, not per sweep:
-	// an object whose verdict still matches its ETag never reaches Scan again.
-	if existing, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
+	// an object whose verdict still matches its version never reaches Scan
+	// again.
+	existing, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
 		Bucket: &bucket,
 		Key:    &key,
-	}); err == nil {
-		for _, t := range existing.TagSet {
-			if !isScanTag(aws2s(t.Key)) {
-				set = append(set, t)
-			}
+	})
+	if err != nil {
+		// A tag set we cannot read must NOT be written over. PutObjectTagging
+		// replaces the whole set, so proceeding here would destroy exactly the
+		// foreign tags this merge exists to protect — silently, and on the one
+		// path where we know least about what is there. The sweep read this
+		// same object's tags moments ago through Verdict, so a failure now is
+		// transient: fail the page and let the next tick retry.
+		if isDenied(err) || isGone(err) {
+			return nil // nothing we could ever write, and not a pass failure
+		}
+		return fmt.Errorf("objstore: read tags before writing %s/%s: %w", bucket, key, err)
+	}
+	for _, t := range existing.TagSet {
+		if !isScanTag(aws2s(t.Key)) {
+			set = append(set, t)
 		}
 	}
-	// A tag set we cannot read is not a reason to refuse to record a verdict:
-	// the verdict is the point, and S3 caps the set at ten anyway.
-	_, err := c.s3.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
+
+	// S3 caps an object at ten tags. An object already carrying eight foreign
+	// ones cannot also hold our three, and erroring here would abandon the
+	// page unwritten every single tick — the exact permanent stall the denied
+	// classification was added to remove. Record the verdict for this sweep
+	// and move on; the object is simply re-scanned next time rather than
+	// blocking every object behind it.
+	if len(set) > maxObjectTags {
+		return nil
+	}
+
+	if _, err := c.s3.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
 		Bucket:  &bucket,
 		Key:     &key,
 		Tagging: &s3types.Tagging{TagSet: set},
-	})
-	if err != nil {
+	}); err != nil {
 		return fmt.Errorf("objstore: tag %s/%s: %w", bucket, key, err)
 	}
 	return nil
 }
+
+// maxObjectTags is S3's per-object tag limit.
+const maxObjectTags = 10
 
 // isScanTag is the set this scanner owns and may overwrite. Everything else on
 // the object belongs to whoever put it there.

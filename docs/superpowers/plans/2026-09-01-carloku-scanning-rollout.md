@@ -108,7 +108,7 @@ step 2, and a `last complete` timestamp. Then verify the two properties that
 are easy to assume and worth proving:
 
 - **Verdicts are on the objects.** `aws s3api get-object-tagging` on any
-  scanned key shows `carlos-scan`, `carlos-scan-etag` and `carlos-scan-at`,
+  scanned key shows `carlos-scan`, `carlos-scan-version` and `carlos-scan-at`,
   and the etag matches the object's current one.
 - **A rewrite invalidates the verdict.** Overwrite one object, re-run
   `scan status` — that object must count as unscanned until the next sweep

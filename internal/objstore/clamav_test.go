@@ -411,6 +411,9 @@ func TestClamAVUnreadableObjectIsDeniedNotAPassFailure(t *testing.T) {
 			if v != VerdictDenied {
 				t.Fatalf("verdict = %q, want denied", v)
 			}
+			// The tag is an audit trace, not an answer: the next sweep
+			// re-issues denied rather than reading it back. See
+			// TestClamAVDeniedAndFailedAreReIssuedNotInherited.
 			if wrote[TagVerdict] != string(VerdictDenied) {
 				t.Fatalf("tags = %v", wrote)
 			}
@@ -496,5 +499,95 @@ func TestClamAVPreservesForeignTags(t *testing.T) {
 	// Its own tags ARE replaced, not duplicated.
 	if wrote[TagVersion] != "fresh" {
 		t.Fatalf("the scanner did not overwrite its own stale etag tag: %v", wrote)
+	}
+}
+
+// denied and failed are RE-ISSUED every sweep, never carried forward.
+//
+// Both are transient — a permissions fix, a Glacier restore, an engine having
+// a bad day. Reading them back as answers would make them permanent: the
+// object is not rewritten, so its version never changes, so it would never be
+// retried and the repair would never take. The SSE-KMS case is the one that
+// bites, because tagging needs no KMS access and so the tag does land.
+func TestClamAVDeniedAndFailedAreReIssuedNotInherited(t *testing.T) {
+	for _, stuck := range []Verdict{VerdictDenied, VerdictFailed} {
+		t.Run(string(stuck), func(t *testing.T) {
+			s3 := &stubScanS3{t: t}
+			s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+				return taggingOutput(TagVerdict, string(stuck), TagVersion, "v1"), nil
+			}
+			c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+
+			v, err := c.Verdict(context.Background(), "b", "k", "v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v != VerdictUnknown {
+				t.Fatalf("verdict = %q, want unknown — %q must be retried, not inherited", v, stuck)
+			}
+		})
+	}
+
+	// clean and infected ARE carried forward: they are answers about bytes
+	// that have not changed.
+	for _, keep := range []Verdict{VerdictClean, VerdictInfected, VerdictSkipped} {
+		t.Run(string(keep), func(t *testing.T) {
+			s3 := &stubScanS3{t: t}
+			s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+				return taggingOutput(TagVerdict, string(keep), TagVersion, "v1"), nil
+			}
+			c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+			v, err := c.Verdict(context.Background(), "b", "k", "v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v != keep {
+				t.Fatalf("verdict = %q, want %q carried forward", v, keep)
+			}
+		})
+	}
+}
+
+// A tag set we cannot READ must never be written over. PutObjectTagging
+// replaces the whole set, so writing blind here destroys exactly the foreign
+// tags the merge exists to protect — on the one path where we know least about
+// what is there.
+func TestClamAVDoesNotBlindWriteWhenTagReadFails(t *testing.T) {
+	s3 := &stubScanS3{t: t} // putTagging unset: any write fails the test
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return nil, apiErr("SlowDown")
+	}
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+
+	if _, err := c.Scan(context.Background(), "b", "k", "v1", 5); err == nil {
+		t.Fatal("an unreadable tag set was written over anyway")
+	}
+}
+
+// An object already carrying eight foreign tags cannot also hold our three —
+// S3 caps an object at ten. Erroring there would abandon the page unwritten
+// every tick forever, which is the exact permanent stall the denied
+// classification was added to remove. Record the verdict, skip the write.
+func TestClamAVSkipsTagWriteRatherThanStallAtTheTagLimit(t *testing.T) {
+	var foreign []string
+	for i := 0; i < 8; i++ {
+		foreign = append(foreign, "own-"+string(rune('a'+i)), "v")
+	}
+	s3 := &stubScanS3{t: t} // putTagging unset: an 11-tag write fails the test
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead(foreign...)
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+
+	v, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil {
+		t.Fatalf("a heavily tagged object stalled the sweep: %v", err)
+	}
+	if v != VerdictClean {
+		t.Fatalf("verdict = %q, want clean — it was scanned, just not recorded", v)
 	}
 }

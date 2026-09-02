@@ -148,6 +148,17 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 		return markNotApplicable(ctx, s, acct, app)
 	}
 
+	// An engine enabled with no attestation on record is refused rather than
+	// swept. The grant door will not create that state any more, so this is
+	// unreachable in practice — but sweeping reads tenant object bytes, and
+	// the attestation is the consent for that. Guessing "probably plaintext"
+	// is not a decision this walk gets to make on the member's behalf.
+	if rec.Scanning.Requested == nil {
+		return nil, fmt.Errorf("objstore: %s/%s: scanning is enabled but no attestation is on record "+
+			"— the member runs `carlos store scan request` to say whether these objects are readable",
+			acct, app)
+	}
+
 	if sc == nil {
 		return nil, fmt.Errorf("objstore: %s/%s has scanning enabled but no engine is configured "+
 			"(set CARLOS_STORE_SCANNER)", acct, app)
@@ -228,8 +239,10 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 				if err != nil {
 					return nil, err
 				}
-				fresh++
-			} else {
+				if isCoverage(v) {
+					fresh++
+				}
+			} else if isCoverage(v) {
 				reused++
 			}
 			side.Current.count(v, o.Size)
@@ -265,6 +278,15 @@ func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scan
 			return side, nil
 		}
 	}
+}
+
+// isCoverage is a verdict that counts as Scanned. Fresh and Reused split THAT
+// number, not the object count: an object that was skipped or denied was never
+// judged at all, so calling its verdict "fresh" would make the printed
+// arithmetic — "N of M scanned, of those X judged now" — visibly wrong the
+// moment a single object is too large.
+func isCoverage(v Verdict) bool {
+	return v == VerdictClean || v == VerdictInfected
 }
 
 // count folds one object's verdict into the rollup.

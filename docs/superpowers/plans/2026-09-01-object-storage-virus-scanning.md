@@ -218,7 +218,7 @@ type DenyTag struct {
 // the bytes it judged.
 const (
 	TagVerdict = "carlos-scan"
-	TagETag    = "carlos-scan-etag"
+	TagETag    = "carlos-scan-version"
 	TagAt      = "carlos-scan-at"
 )
 ```
@@ -1278,7 +1278,7 @@ func TestClamAVSkipsOversizeWithoutFetching(t *testing.T) { /* stub s3API, asser
 
 // A verdict is written with the etag it judged, so a later rewrite reads as
 // unknown rather than inheriting the old verdict.
-func TestClamAVTagsVerdictWithETag(t *testing.T) { /* assert PutObjectTagging carries carlos-scan-etag */ }
+func TestClamAVTagsVerdictWithETag(t *testing.T) { /* assert PutObjectTagging carries carlos-scan-version */ }
 
 // clamd being unreachable is a PASS error, not thousands of failed tags.
 // "The engine is unreachable" and "the engine read this object and failed on
