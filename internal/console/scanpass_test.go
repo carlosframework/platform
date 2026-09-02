@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // countingLister serves one small page from an in-memory key set and counts
@@ -40,10 +41,32 @@ func (l *refusingLister) ListPage(context.Context, string, string, int32) ([]obj
 	return nil, false, nil
 }
 
-// enableStore writes a provisioned, scanning-enabled record for acct/app.
+// enableDeploymentScanning turns scanning on for the whole deployment.
+//
+// Absent record = NOT enabled, so every fixture that arms a scanner and
+// expects a sweep needs this. It is idempotent: a second call finds the record
+// and leaves it alone.
+func enableDeploymentScanning(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	ctx := context.Background()
+	if av, _, err := release.GetAntivirus(ctx, fx.rel); err != nil {
+		t.Fatal(err)
+	} else if av != nil {
+		return
+	}
+	if _, err := release.PutAntivirus(ctx, fx.rel, &release.AntivirusSettings{
+		Enabled: true, Engine: "clamav", At: time.Now().UTC(), By: "test",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// enableStore writes a provisioned, scanning-enabled record for acct/app, and
+// turns the deployment switch on so a sweep can actually run.
 func enableStore(t *testing.T, fx *consoleFixture, acct, app string, enabled bool) {
 	t.Helper()
 	ctx := context.Background()
+	enableDeploymentScanning(t, fx)
 	rec := &objstore.Record{
 		Provisioned: &objstore.Provisioned{
 			Bucket: "carlos-" + acct + "-" + app,
@@ -293,6 +316,125 @@ func TestScanPassStillSkipsEncryptedStore(t *testing.T) {
 
 	withLister(fx, &refusingLister{t: t})
 	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The seed carries forward an intent the operator already expressed. Refusing
+// to seed would not withhold consent — it would silently withdraw consent
+// already given.
+func TestScanPassSeedsRecordOnFirstTick(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	fx.srv.cfg.ScanSeedFromDeprecatedEnv = true
+	withLister(fx, &countingLister{})
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	av, _, err := release.GetAntivirus(ctx, fx.rel)
+	if err != nil || av == nil || !av.Enabled {
+		t.Fatalf("record after first tick = %+v, %v", av, err)
+	}
+	if av.By != "migration from CARLOS_STORE_SCANNER" {
+		t.Fatalf("by = %q, want the migration to be legible in the record", av.By)
+	}
+}
+
+// An operator who runs `disable` is not overridden on the next restart. The
+// seed is create-only, so it only ever fires when there is no record.
+func TestScanPassSeedDoesNotOverrideExistingRecord(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	fx.srv.cfg.ScanSeedFromDeprecatedEnv = true
+
+	if _, err := release.PutAntivirus(ctx, fx.rel, &release.AntivirusSettings{
+		Enabled: false, Engine: "clamav", At: time.Now().UTC(), By: "op@example.com",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	withLister(fx, &refusingLister{t: t})
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	av, _, err := release.GetAntivirus(ctx, fx.rel)
+	if err != nil || av == nil || av.Enabled {
+		t.Fatalf("a deliberate disable was overridden by the seed: %+v, %v", av, err)
+	}
+}
+
+// Without the deprecated variable there is no seed, and nothing scans until an
+// operator enables it.
+func TestScanPassDoesNotSeedWithoutTheDeprecatedVar(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	enableStoreRecordOnly(t, fx, fixtureAcct, fixtureApp)
+	withLister(fx, &refusingLister{t: t})
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if av, _, err := release.GetAntivirus(ctx, fx.rel); err != nil || av != nil {
+		t.Fatalf("a record appeared with no migration to justify it: %+v, %v", av, err)
+	}
+}
+
+// A read error is neither enabled nor disabled: it is an error. Seeding on a
+// failed read would enable scanning on a deployment that had disabled it.
+func TestScanPassSeedIsSilentOnReadError(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	fx.srv.cfg.ScanSeedFromDeprecatedEnv = true
+
+	// A record this build cannot read at all.
+	if _, err := fx.rel.Put(ctx, release.SystemKey(release.AntivirusName),
+		[]byte(`{"schema":99,"enabled":true}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	withLister(fx, &refusingLister{t: t})
+
+	if err := fx.srv.scanPass(ctx); err == nil {
+		t.Fatal("an unreadable record was treated as a state rather than an error")
+	}
+}
+
+// Disabled means the tick does nothing — not that there is no goroutine, which
+// is what would make enabling need a restart.
+func TestScanPassDoesNothingWhenDisabled(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	enableStoreRecordOnly(t, fx, fixtureAcct, fixtureApp)
+
+	if _, err := release.PutAntivirus(ctx, fx.rel, &release.AntivirusSettings{
+		Enabled: false, Engine: "clamav", At: time.Now().UTC(), By: "op@example.com",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	withLister(fx, &refusingLister{t: t})
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// enableStoreRecordOnly writes the per-app record without touching the
+// deployment switch, for the tests that are about the switch itself.
+func enableStoreRecordOnly(t *testing.T, fx *consoleFixture, acct, app string) {
+	t.Helper()
+	rec := &objstore.Record{
+		Provisioned: &objstore.Provisioned{Bucket: "carlos-" + acct + "-" + app, Region: "eu-west-1"},
+		Scanning: &objstore.ScanBlock{
+			Requested: &objstore.ScanRequested{At: time.Now().UTC(), By: "m@example.com"},
+			Enabled:   &objstore.ScanEnabled{Engine: "clamav", At: time.Now().UTC(), By: "op@example.com"},
+		},
+	}
+	if _, err := objstore.Put(context.Background(), fx.rel, acct, app, rec, ""); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // scanPassInterval is how often the pass ticks. The re-sweep FLOOR is a
@@ -51,6 +52,47 @@ func (s *Server) StartScanPass(ctx context.Context) {
 	}
 }
 
+// antivirusEnabled reads the deployment record, seeding it once when the
+// retired CARLOS_STORE_SCANNER supplied this deployment's wiring.
+//
+// The seed carries an intent the operator already expressed. Refusing to seed
+// would not withhold consent — it would silently withdraw consent already
+// given, which is the failure cmd/console refuses to permit elsewhere: "a typo
+// that silently disabled scanning would leave an operator believing a
+// compliance control is on when nothing is running."
+//
+// A read error is neither "enabled" nor "disabled": it is an error. Seeding on
+// a failed read would enable scanning on a deployment that had disabled it.
+func (s *Server) antivirusEnabled(ctx context.Context) (bool, error) {
+	av, _, err := release.GetAntivirus(ctx, s.cfg.Releases)
+	if err != nil {
+		return false, err
+	}
+	if av != nil {
+		return av.Enabled, nil
+	}
+	if !s.cfg.ScanSeedFromDeprecatedEnv {
+		// Wired with no record: nothing scans until an operator enables it.
+		// Said once per tick rather than silently, because the difference
+		// between "off" and "nobody told it to be on" is the whole point.
+		log.Printf("console: a clamd address is configured but object scanning is not enabled — run `carlos system antivirus enable`")
+		return false, nil
+	}
+	// Create-only: two consoles, or a restart loop, converge on one seed, and
+	// an operator who later runs `disable` is never overridden on the next
+	// restart. A conflict means somebody else got there first, which is
+	// success.
+	if _, err := release.PutAntivirus(ctx, s.cfg.Releases, &release.AntivirusSettings{
+		Enabled: true,
+		Engine:  "clamav",
+		At:      time.Now().UTC(),
+		By:      "migration from CARLOS_STORE_SCANNER",
+	}, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *Server) scanBudget() time.Duration {
 	if s.cfg.ScanBudget > 0 {
 		return s.cfg.ScanBudget
@@ -77,6 +119,16 @@ func (s *Server) scanInterval() time.Duration {
 // is logged and skipped: the pass exists to make progress on what it can.
 func (s *Server) scanPass(ctx context.Context) error {
 	if s.cfg.Releases == nil || s.cfg.StoreScanner == nil {
+		return nil
+	}
+	// Policy is read every tick, so `carlos system antivirus enable` takes
+	// effect without a restart. Disabled means this tick does nothing — not
+	// that there is no goroutine, which is what would make enabling need one.
+	enabled, err := s.antivirusEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if !enabled {
 		return nil
 	}
 	acctPrefixes, err := s.cfg.Releases.ListDirs(ctx, "apps/")

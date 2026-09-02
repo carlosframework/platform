@@ -530,6 +530,15 @@ type Config struct {
 	// engine released before its bucket goes, so a nil scanner over an enabled
 	// record is a refusal rather than a skip.
 	StoreScanner objstore.Scanner
+	// ScanSeedFromDeprecatedEnv says the retired CARLOS_STORE_SCANNER supplied
+	// this deployment's clamd address. The first scan-pass tick then seeds
+	// system/antivirus.json enabled, once, carrying forward an intent the
+	// operator already expressed.
+	//
+	// Read at the first tick rather than at boot because cmd/console builds
+	// the Scanner before it opens the release store, so there is nowhere to
+	// write when the decision is made.
+	ScanSeedFromDeprecatedEnv bool
 	// ScanBudget bounds how much scanning ONE app gets per tick
 	// (CARLOS_STORE_SCAN_BUDGET, default 60s). The arithmetic matters and is
 	// stated in the spec: an hourly tick at 60s is 24 minutes of scanning per

@@ -259,7 +259,7 @@ func serve() {
 	}
 	st := openConsoleDB()
 	storeProvisioner, storeDeployment := storeBackend()
-	storeScanner := storeScannerFor(storeDeployment)
+	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	srv, err := console.NewServer(console.Config{
@@ -271,23 +271,24 @@ func serve() {
 		// opens it with — /fleet/architecture draws the box -> bucket edge
 		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
 		// correctly draws no bucket node.
-		Bucket:           os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
-		HomeRegion:       strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
-		ReleasePub:       pub,
-		Key:              key,
-		EdgeIPs:          edgeIPs(),
-		SecretsPub:       secretsPub(),
-		AppsDomain:       appsDomain(),
-		SteeringHost:     steeringHost(),
-		RedirectHosts:    redirectHosts(),
-		DenyDomains:      denyDomains(),
-		StoreProvisioner: storeProvisioner,
-		StoreScanner:     storeScanner,
-		ScanBudget:       envDuration("CARLOS_STORE_SCAN_BUDGET", time.Minute),
-		ScanInterval:     envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
-		ScanMaxSigAge:    envDuration("CARLOS_CLAMD_MAX_SIG_AGE", 168*time.Hour),
-		StoreDeployment:  storeDeployment,
-		StoreOperators:   storeOperators(),
+		Bucket:                    os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
+		HomeRegion:                strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
+		ReleasePub:                pub,
+		Key:                       key,
+		EdgeIPs:                   edgeIPs(),
+		SecretsPub:                secretsPub(),
+		AppsDomain:                appsDomain(),
+		SteeringHost:              steeringHost(),
+		RedirectHosts:             redirectHosts(),
+		DenyDomains:               denyDomains(),
+		StoreProvisioner:          storeProvisioner,
+		StoreScanner:              storeScanner,
+		ScanSeedFromDeprecatedEnv: seedAntivirus,
+		ScanBudget:                envDuration("CARLOS_STORE_SCAN_BUDGET", time.Minute),
+		ScanInterval:              envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
+		ScanMaxSigAge:             envDuration("CARLOS_CLAMD_MAX_SIG_AGE", 168*time.Hour),
+		StoreDeployment:           storeDeployment,
+		StoreOperators:            storeOperators(),
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
 		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
@@ -745,40 +746,73 @@ func denyDomains() []string {
 // opt-in and off by default: a deployment that sets nothing gets a nil
 // Scanner, no pass goroutine, and doors that refuse.
 //
-// CARLOS_STORE_SCANNER   "clamav" (the only value this build accepts)
-// CARLOS_CLAMD_SOCKET    default /run/clamav/clamd.ctl
+// CARLOS_CLAMD_ADDR      host:port, or a path when it begins "/"
+// CARLOS_CLAMD_SOCKET    accepted alias for the same thing
+// CARLOS_STORE_SCANNER   deprecated: "clamav" still wires the default socket
 // CARLOS_CLAMD_MAX_BYTES default 25 MB — mirror clamd's own StreamMaxLength
 //
-// The unknown-value posture is storeBackend's, and for the same reason: a
-// typo that silently disabled scanning would leave an operator believing a
-// compliance control is on when nothing is running.
-func storeScannerFor(d objstore.Deployment) objstore.Scanner {
-	engine := strings.TrimSpace(os.Getenv("CARLOS_STORE_SCANNER"))
-	if engine == "" {
-		return nil
+// WIRING ONLY. Whether scanning is ON lives in system/antivirus.json, so an
+// operator turns it on with `carlos system antivirus enable` rather than by
+// editing a unit file and restarting the control plane.
+func storeScannerFor(d objstore.Deployment) (objstore.Scanner, bool) {
+	addr, seed, err := scannerWiring(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
 	}
-	if engine != "clamav" {
-		// GuardDuty is deliberately not wired in this build (spec §4.2): its
-		// 25-protected-buckets-per-account-per-Region quota is not
-		// adjustable, so it cannot be the primary engine for a platform whose
-		// unit of tenancy is a bucket. The spec §7.4 refusal for
-		// "guardduty with a non-empty endpoint" is unreachable while this is
-		// the only accepted value, which is why there is no dead branch for
-		// it here.
-		log.Fatalf("console: CARLOS_STORE_SCANNER %q is not an engine this build knows — the only value is \"clamav\" (leave it unset for a deployment with no object scanning)", engine)
+	if addr == "" {
+		return nil, false
 	}
 	// A scanner with no store to scan is a misconfiguration, and one loud
 	// failure at boot beats a pass that silently finds nothing forever.
 	if d.Backend == "" {
-		log.Fatal("console: CARLOS_STORE_SCANNER is set but CARLOS_STORE_BACKEND is not — there are no object stores on this deployment to scan")
+		log.Fatal("console: a clamd address is configured but CARLOS_STORE_BACKEND is not — there are no object stores on this deployment to scan")
 	}
-	socket := envOr("CARLOS_CLAMD_SOCKET", "/run/clamav/clamd.ctl")
 	maxBytes := envBytes("CARLOS_CLAMD_MAX_BYTES", 25<<20)
-	sc, err := objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, socket, maxBytes)
+	sc, err := objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, addr, maxBytes)
 	if err != nil {
 		log.Fatal(err)
 	}
-	return sc
+	return sc, seed
+}
+
+// scannerWiring resolves the clamd address from the environment, and reports
+// whether the deprecated variable was the thing that supplied it.
+//
+// Pure, and takes its own getenv, so the refusals are testable — a fatal path
+// nobody can exercise is a fatal path nobody has checked.
+//
+// The deprecated variable REMAINS A WIRING SOURCE, retaining today's socket
+// default. Without that, a deployment that set only CARLOS_STORE_SCANNER=clamav
+// would get no address, no Scanner, no pass goroutine, and scanning would stop
+// silently on upgrade — the exact failure this file already refuses to permit
+// elsewhere. The second return is what lets the first pass tick seed
+// system/antivirus.json and carry the operator's existing intent forward.
+func scannerWiring(getenv func(string) string) (addr string, fromDeprecated bool, err error) {
+	trimmed := func(k string) string { return strings.TrimSpace(getenv(k)) }
+
+	explicit, socket := trimmed("CARLOS_CLAMD_ADDR"), trimmed("CARLOS_CLAMD_SOCKET")
+	if explicit != "" && socket != "" && explicit != socket {
+		return "", false, fmt.Errorf("CARLOS_CLAMD_ADDR (%s) and CARLOS_CLAMD_SOCKET (%s) disagree — set one", explicit, socket)
+	}
+	if explicit == "" {
+		explicit = socket
+	}
+
+	switch engine := trimmed("CARLOS_STORE_SCANNER"); engine {
+	case "":
+		return explicit, false, nil
+	case "clamav":
+		// GuardDuty is deliberately not wired in this build: its
+		// 25-protected-buckets-per-account-per-Region quota is not adjustable,
+		// so it cannot be the primary engine for a platform whose unit of
+		// tenancy is a bucket.
+		if explicit == "" {
+			explicit = "/run/clamav/clamd.ctl"
+		}
+		return explicit, true, nil
+	default:
+		return "", false, fmt.Errorf("CARLOS_STORE_SCANNER %q is not an engine this build knows — it is deprecated in favour of CARLOS_CLAMD_ADDR, and the only value it ever accepted is \"clamav\"", engine)
+	}
 }
 
 // envDuration reads a Go duration ("90s", "12h"). A value that does not parse
