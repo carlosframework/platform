@@ -1,0 +1,248 @@
+package console
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/objstore"
+)
+
+func scanURL(fx *consoleFixture, app string) string { return storeURL(fx, app) + "/scan" }
+
+// grantStore drives the real operator grant so the store is provisioned — the
+// state every scan verb but `request` needs to act on.
+func grantStore(t *testing.T, fx *consoleFixture, token string) {
+	t.Helper()
+	declareStore(t, fx, token)
+	if status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("grant = %d %v", status, out)
+	}
+}
+
+// scanArmed is storeArmed plus a granted store and a working engine.
+func scanArmed(t *testing.T, code string) (*consoleFixture, *objstore.MemScanner, string) {
+	t.Helper()
+	fx, _, token, _ := storeArmed(t, code)
+	grantStore(t, fx, token)
+	sc := objstore.NewMemScanner()
+	fx.srv.cfg.StoreScanner = sc
+	return fx, sc, token
+}
+
+// The member gate runs FIRST: a stranger gets the same byte-identical 404 the
+// store doors give, never a 403 that would confirm the app exists.
+func TestScanDoorsGateOrder(t *testing.T) {
+	fx, _, token, _ := storeArmed(t, "code-scan-gate")
+	fx.srv.cfg.StoreOperators = []string{"eve@keymail.dev", "alice@keymail.dev"}
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-scan-gate-eve")
+
+	for _, door := range []string{"", "/grant", "/revoke", "/sweep", "/enforce"} {
+		t.Run("scan"+door, func(t *testing.T) {
+			// (a) an operator who is a member of nothing, against a real app.
+			statusA, bodyA := postRaw(t, scanURL(fx, "titogo")+door, map[string]any{}, eve)
+			// (b) a member, against an account that does not exist.
+			statusB, bodyB := postRaw(t, fx.ts.URL+"/api/cli/apps/zzzz/titogo/store/scan"+door, map[string]any{}, token)
+			// (c) a member of the account, against an app it never claimed.
+			statusC, bodyC := postRaw(t, scanURL(fx, "ghost-app")+door, map[string]any{}, token)
+			if statusA != http.StatusNotFound || statusB != http.StatusNotFound || statusC != http.StatusNotFound {
+				t.Fatalf("scan%s gate = %d / %d / %d, want 404 for all three", door, statusA, statusB, statusC)
+			}
+			if bodyA != bodyB || bodyB != bodyC {
+				t.Fatalf("scan%s refusals are not byte-identical:\n(a) %q\n(b) %q\n(c) %q", door, bodyA, bodyB, bodyC)
+			}
+			if bodyA != "404 page not found\n" {
+				t.Fatalf("scan%s refusal body = %q, want the stdlib http.NotFound output", door, bodyA)
+			}
+		})
+	}
+	if status, _ := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, ""); status != http.StatusUnauthorized {
+		t.Fatalf("scan request with no token = %d, want 401", status)
+	}
+}
+
+// grant and sweep 503 naming CARLOS_STORE_SCANNER when no engine is built.
+func TestScanGrantRequires503WithoutScanner(t *testing.T) {
+	fx, _, token, _ := storeArmed(t, "code-scan-noengine")
+	grantStore(t, fx, token)
+	fx.srv.cfg.StoreScanner = nil
+
+	for _, door := range []string{"/grant", "/sweep"} {
+		status, out := postJSON(t, scanURL(fx, "titogo")+door, map[string]any{}, token)
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("scan%s with no engine = %d %v, want 503", door, status, out)
+		}
+		if msg := str(t, out, "error"); !strings.Contains(msg, "CARLOS_STORE_SCANNER") {
+			t.Fatalf("scan%s error = %q, want the scanner variable named", door, msg)
+		}
+	}
+	// enforce ON also needs one — the tag denied on comes from the engine.
+	status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("enforce on with no engine = %d %v, want 503", status, out)
+	}
+}
+
+// request, revoke and enforce off work with NO engine built. Otherwise
+// unsetting the scanner on a deployment with an enforcing record would leave
+// the deny unclearable and the store unrepairable — the door that fixes it
+// refusing for the very reason it needs fixing.
+func TestScanRevokeAndEnforceOffWorkWithoutScanner(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-nodeadlock")
+
+	// Get into the bad state honestly: enable and enforce with an engine.
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("scan grant = %d %v", status, out)
+	}
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token); status != http.StatusOK {
+		t.Fatalf("enforce on = %d %v", status, out)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning == nil || rec.Scanning.Enforce == nil {
+		t.Fatal("setup: enforcement was never recorded")
+	}
+
+	// Now the engine goes away, exactly as unsetting the variable would do.
+	fx.srv.cfg.StoreScanner = nil
+
+	if status, out := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, token); status != http.StatusOK {
+		t.Fatalf("scan request with no engine = %d %v, want 200", status, out)
+	}
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": false}, token); status != http.StatusOK {
+		t.Fatalf("enforce off with no engine = %d %v, want 200", status, out)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning.Enforce != nil {
+		t.Fatal("enforce off left the deny standing on the record")
+	}
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/revoke", map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("revoke with no engine = %d %v, want 200", status, out)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning.Enabled != nil {
+		t.Fatal("revoke left the engine recorded")
+	}
+}
+
+// Non-operators cannot grant, and the check runs after the member gate.
+func TestScanGrantRequiresOperator(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-operator")
+	fx.srv.cfg.StoreOperators = []string{"someone-else@keymail.dev"}
+
+	for _, door := range []string{"/grant", "/revoke", "/sweep", "/enforce"} {
+		status, out := postJSON(t, scanURL(fx, "titogo")+door, map[string]any{"on": false}, token)
+		if status != http.StatusForbidden {
+			t.Fatalf("scan%s as a non-operator = %d %v, want 403", door, status, out)
+		}
+		if msg := str(t, out, "error"); !strings.Contains(msg, "CARLOS_STORE_OPERATORS") {
+			t.Fatalf("scan%s error = %q, want the operator variable named", door, msg)
+		}
+	}
+	// The member's own verbs are unaffected: requesting and reading status are
+	// theirs, and always were.
+	if status, out := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": false}, token); status != http.StatusOK {
+		t.Fatalf("scan request as a member = %d %v, want 200", status, out)
+	}
+	if status, out := getJSON(t, scanURL(fx, "titogo"), token); status != http.StatusOK {
+		t.Fatalf("scan status as a member = %d %v, want 200", status, out)
+	}
+}
+
+// A client-encrypted store refuses enforce: nothing will ever be tagged
+// infected, so it would be theatre — a record claiming a control that cannot
+// possibly act.
+func TestScanEnforceRefusedOnEncryptedStore(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-encrypted")
+
+	if status, out := postJSON(t, scanURL(fx, "titogo"), map[string]any{"encrypted": true}, token); status != http.StatusOK {
+		t.Fatalf("scan request = %d %v", status, out)
+	}
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("scan grant = %d %v", status, out)
+	}
+
+	status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("enforce on an encrypted store = %d %v, want 409", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "encrypted") {
+		t.Fatalf("error = %q, want it to say why", msg)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning.Enforce != nil {
+		t.Fatal("a refused enforce still wrote the deny")
+	}
+}
+
+// The attestation has no default. "Are these objects readable" is the question
+// the whole coverage claim rests on, and neither answer is safe to assume.
+func TestScanRequestRequiresAttestation(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-attest")
+
+	status, out := postJSON(t, scanURL(fx, "titogo"), map[string]any{}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("request with no attestation = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "--client-encrypted") {
+		t.Fatalf("error = %q, want it to name the flags", msg)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Scanning != nil && rec.Scanning.Requested != nil {
+		t.Fatal("a refused request still recorded an attestation")
+	}
+}
+
+// Enforcement actually reaches the app's IAM policy, not just the record. A
+// record that said enforcing while the live policy allowed reads would be
+// worse than never having offered the switch.
+func TestScanEnforceWritesTheDenyToThePolicy(t *testing.T) {
+	fx, fake, token, _ := storeArmed(t, "code-scan-policy")
+	grantStore(t, fx, token)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("scan grant = %d %v", status, out)
+	}
+	user := objstore.UserName(fx.sqid, "titogo")
+	if strings.Contains(fake.PolicyFor(user), `"Effect":"Deny"`) {
+		t.Fatal("enabling the engine alone wrote a deny — enforcement is a separate switch")
+	}
+
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token); status != http.StatusOK {
+		t.Fatalf("enforce on = %d %v", status, out)
+	}
+	if !strings.Contains(fake.PolicyFor(user), `"Effect":"Deny"`) {
+		t.Fatalf("enforce on never reached the policy:\n%s", fake.PolicyFor(user))
+	}
+
+	if status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": false}, token); status != http.StatusOK {
+		t.Fatalf("enforce off = %d %v", status, out)
+	}
+	if strings.Contains(fake.PolicyFor(user), `"Effect":"Deny"`) {
+		t.Fatalf("enforce off left a live deny standing:\n%s", fake.PolicyFor(user))
+	}
+}
+
+// Enforcement before an engine is enabled is refused. Otherwise a store could
+// carry a Deny keyed on a tag nothing will ever write, which denies nothing
+// and reads in the record as protection.
+func TestScanEnforceRefusedBeforeGrant(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-enforce-early")
+
+	status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("enforce before scan grant = %d %v, want 409", status, out)
+	}
+}
+
+// Status reports the engine and its signature database. A clean verdict from
+// three-month-old signatures is not the same claim as a fresh one.
+func TestScanStatusCarriesProvenance(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-status")
+
+	status, out := getJSON(t, scanURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("scan status = %d %v", status, out)
+	}
+	if got := str(t, out, "engine"); got != "clamav" {
+		t.Fatalf("engine = %q", got)
+	}
+	if str(t, out, "signature") == "" {
+		t.Fatal("status carries no signature-database version")
+	}
+}
