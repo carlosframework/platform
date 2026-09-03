@@ -109,8 +109,32 @@ func TestSetClaimPathsIsOwnerGated(t *testing.T) {
 		t.Fatalf("err = %v, want ErrHostUnavailable for a non-owner", err)
 	}
 	if _, err := SetClaimPaths(ctx, s, "never-claimed.example", "tito", "classic",
-		map[string]string{"a": "b"}); !errors.Is(err, ErrHostUnavailable) {
+		map[string]string{"a": "b.example.com"}); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v, want the identical ErrHostUnavailable for an absent claim", err)
+	}
+}
+
+// TestSetClaimPathsRejectsUnnormalisedTarget: a target that is not a
+// normalised hostname (no interior dot, wrong case, trailing dot, ...) is
+// refused with a validation error distinct from ErrHostUnavailable — this is
+// an owned, existing claim, so the failure can only be about the target
+// shape, not about who is asking or whether the host exists.
+func TestSetClaimPathsRejectsUnnormalisedTarget(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if _, _, err := AttachClaim(ctx, s, Claim{
+		Schema: 1, Host: "ti.to", Account: "tito", App: "classic",
+		Route: "ti.to", CreatedAt: "2026-09-03T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := SetClaimPaths(ctx, s, "ti.to", "tito", "classic",
+		map[string]string{"paulca": "notahostname"})
+	if err == nil {
+		t.Fatal("err = nil, want a validation error for an unnormalised target")
+	}
+	if errors.Is(err, ErrHostUnavailable) {
+		t.Fatalf("err = %v, want a validation error, not ErrHostUnavailable", err)
 	}
 }
 

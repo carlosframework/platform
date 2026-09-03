@@ -389,6 +389,20 @@ func validPathPrefix(p string) bool {
 // the claim gets the neutral ErrHostUnavailable, and a missing claim answers
 // identically, so this door is not an existence oracle.
 func SetClaimPaths(ctx context.Context, s release.Store, host, account, app string, paths map[string]string) (changed bool, err error) {
+	if len(paths) > MaxPathsPerClaim {
+		return false, ErrTooManyPaths
+	}
+	for prefix, target := range paths {
+		if !validPathPrefix(prefix) {
+			return false, ErrBadPathPrefix
+		}
+		// The target must be a plausible hostname. Whether it is a route this
+		// account owns is decided by the reconcile pass, which — unlike this
+		// door — can see the registry.
+		if n, ok := NormalizeAliasHost(target); !ok || n != target {
+			return false, fmt.Errorf("domains: path prefix %q: target %q is not a normalised hostname", prefix, target)
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		cur, etag, err := getClaimETag(ctx, s, host)
 		if errors.Is(err, os.ErrNotExist) {
@@ -398,25 +412,6 @@ func SetClaimPaths(ctx context.Context, s release.Store, host, account, app stri
 		}
 		if cur.Account != account || cur.App != app {
 			return false, ErrHostUnavailable
-		}
-		// Input validation happens only after existence and ownership are
-		// confirmed: a malformed map submitted against a host the caller
-		// doesn't hold must still surface the neutral ErrHostUnavailable,
-		// never a validation error that would tell a non-owner their input
-		// was even looked at.
-		if len(paths) > MaxPathsPerClaim {
-			return false, ErrTooManyPaths
-		}
-		for prefix, target := range paths {
-			if !validPathPrefix(prefix) {
-				return false, ErrBadPathPrefix
-			}
-			// The target must be a plausible hostname. Whether it is a route
-			// this account owns is decided by the reconcile pass, which —
-			// unlike this door — can see the registry.
-			if n, ok := NormalizeAliasHost(target); !ok || n != target {
-				return false, fmt.Errorf("domains: path prefix %q: target %q is not a normalised hostname", prefix, target)
-			}
 		}
 		if samePaths(cur.Paths, paths) {
 			return false, nil
