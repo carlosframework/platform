@@ -254,6 +254,18 @@ type upstream struct {
 	// the flag exists so wildcard parent derivation (currentHosts) never
 	// treats a customer hostname as a platform host.
 	alias bool
+	// paths, when non-nil, splits this hostname's traffic by leading URL
+	// segment: a bare first segment ("paulca") mapped to the HOSTNAME of the
+	// route that serves it, resolved against the same live map at request
+	// time. Nil for every host that does not use prefix routing, which is
+	// every host on the platform until a claim publishes a map — the nil
+	// check in lookupUpstreamPath is the entire cost this feature imposes on
+	// everyone else.
+	//
+	// Hostnames rather than resolved upstreams, deliberately: an upstream
+	// captured here would be a stale copy of the target's entry the moment
+	// the target's route changed within the same map build.
+	paths map[string]string
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -581,6 +593,33 @@ func (e *Edge) Reload() error {
 		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
 	}
+	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
+	// hostname inherits its map along with everything else it copies — an
+	// alias is meant to be indistinguishable from its primary, and a
+	// hostname that routed by prefix under one name but not the other would
+	// be a trap.
+	//
+	// Targets are recorded as hostnames, not resolved here: every route is
+	// already in m by this point, but resolving now would freeze a copy of
+	// the target's entry, and the target's own row may still be rewritten by
+	// the alias fold below.
+	paths, err := e.reg.ListPaths()
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		up, ok := m[p.Host]
+		if !ok {
+			// The hostname has no route on this box. The reconcile pass
+			// should not have produced this row; nothing to attach it to.
+			continue
+		}
+		if up.paths == nil {
+			up.paths = make(map[string]string)
+		}
+		up.paths[p.Prefix] = p.Target
+		m[p.Host] = up
+	}
 	// Attached hostnames (#151): each alias resolves to the primary's OWN
 	// entry — same proxy value, same route (so activator keying, version
 	// header, and purge tenancy are all the primary's). Routes always win
@@ -849,13 +888,13 @@ func (e *Edge) deploymentHost(host string) bool {
 	return e.Allowed(host) || e.homes.Load().KnownHost(host)
 }
 
-// lookupUpstream resolves host to its upstream entry — the request-routing
-// lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy — see the comment
-// there). An exact match (a real route, or a plain #151 alias landed in the
-// same map) always wins; on a miss, a one-label wildcard key folds in:
-// "*.<parent>" is the shape Task 3's reconcile pass derives from a claim's
-// catch-all row, and it lands in the SAME map as every other alias
-// (up.alias = true, primary's route + proxy verbatim) so this fallback
+// lookupIn resolves host to its upstream entry within a given map — the
+// request-routing lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy —
+// see the comment there). An exact match (a real route, or a plain #151
+// alias landed in the same map) always wins; on a miss, a one-label wildcard
+// key folds in: "*.<parent>" is the shape Task 3's reconcile pass derives
+// from a claim's catch-all row, and it lands in the SAME map as every other
+// alias (up.alias = true, primary's route + proxy verbatim) so this fallback
 // resolves to the primary's own entry — the identical map value the
 // #151/#152 agreed rule requires, not a value that merely behaves the same.
 // A wildcard matches exactly one label, mirroring the TLS cert: host[i:]
@@ -863,8 +902,7 @@ func (e *Edge) deploymentHost(host string) bool {
 // (a.b.woodstar.app) composes "*.b.woodstar.app" and misses, and the apex
 // itself (woodstar.app) composes "*.app" — never its own "*.woodstar.app" —
 // so it can never match its own wildcard.
-func (e *Edge) lookupUpstream(host string) (upstream, bool) {
-	m := e.current()
+func lookupIn(m map[string]upstream, host string) (upstream, bool) {
 	if up, ok := m[host]; ok {
 		return up, true
 	}
@@ -874,6 +912,66 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 		}
 	}
 	return upstream{}, false
+}
+
+// lookupUpstream resolves a hostname alone. Kept as the primitive because not
+// every caller is answering "where does this REQUEST go" — the :80->:443
+// routability check in httpFallbackHandler asks only whether this box serves
+// the hostname at all, and giving that question a path would make a
+// hostname's routability depend on which URL happened to ask.
+func (e *Edge) lookupUpstream(host string) (upstream, bool) {
+	return lookupIn(e.current(), host)
+}
+
+// lookupUpstreamPath resolves a request: the hostname exactly as
+// lookupUpstream does, then — only for a hostname carrying a prefix map — the
+// first path segment.
+//
+// Both lookups read ONE snapshot of the map. Calling lookupUpstream and then
+// current() again would let a reload land between them and resolve a prefix
+// against a different table than the host came from.
+//
+// Every miss falls through to the hostname's own route rather than failing:
+// an unlisted prefix, a dangling target, a request for "/". A prefix map is a
+// migration in progress, and the un-migrated answer is always the safe one.
+func (e *Edge) lookupUpstreamPath(host, path string) (upstream, bool) {
+	m := e.current()
+	up, ok := lookupIn(m, host)
+	if !ok || up.paths == nil {
+		return up, ok
+	}
+	seg := firstSegment(path)
+	if seg == "" {
+		return up, true
+	}
+	target, ok := up.paths[seg]
+	if !ok {
+		return up, true
+	}
+	tu, ok := m[target]
+	if !ok {
+		return up, true
+	}
+	return tu, true
+}
+
+// firstSegment returns the first path segment of an absolute URL path,
+// without slashes: "/paulca/awesomeconf" -> "paulca". "" for "/", for the
+// empty string, and for anything not starting with "/".
+//
+// Returning the segment rather than testing a string prefix is what makes
+// matching segment-bounded: "/paulcarson" yields "paulcarson", which is not
+// equal to "paulca", so a longer account name can never be dragged across a
+// migration by a shorter one.
+func firstSegment(p string) string {
+	if p == "" || p[0] != '/' {
+		return ""
+	}
+	p = p[1:]
+	if i := strings.IndexByte(p, '/'); i >= 0 {
+		p = p[:i]
+	}
+	return p
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -927,7 +1025,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
 
-	up, ok := e.lookupUpstream(host)
+	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	if !ok {
 		if hopped {
 			// A PROVEN hop from a sibling edge, for a host that has moved (or
