@@ -152,3 +152,70 @@ func DeleteScanResult(ctx context.Context, s release.Store, acct, app, objectKey
 	}
 	return nil
 }
+
+// DeleteScanResults drops an app's whole fallback set — called when the app
+// may no longer be scanned at all. A result object outliving consent is a
+// verdict no door is allowed to answer from, and it is the orphan that blocks
+// the app-name claim gate.
+func DeleteScanResults(ctx context.Context, s release.Store, acct, app string) error {
+	keys, err := s.List(ctx, ScanResultsPrefix(acct, app))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, k := range keys {
+		if err := s.Delete(ctx, k); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// CollectScanResults deletes an app's results older than before, and reports
+// how many it removed.
+//
+// WHY AGE AT ALL. A result exists because a verdict could not be written onto
+// the object, and the conditions that cause that — a ten-tag object, a denied
+// tagging call — do not clear themselves. Nothing else deletes these: the
+// drain only removes one when a LATER scan records a real verdict on the same
+// key, which for a permanently untaggable object never happens. Without a
+// collector an app accumulates one small object per such key forever.
+//
+// The TTL is the queue's, for the same reason the queue's is what it is: after
+// a sweep cycle the ordinary walk has had its chance at the object, and the
+// door's answer falls back to reading the tag itself.
+//
+// ModLister is optional (release/store.go:161), exactly as storagePass treats
+// SizeLister: a store that cannot answer is skipped, not an error — the caller
+// logs once rather than failing a tick over a capability a test fake lacks.
+func CollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (int, error) {
+	ml, ok := s.(release.ModLister)
+	if !ok {
+		return 0, ErrNoModLister
+	}
+	entries, err := ml.ListMod(ctx, ScanResultsPrefix(acct, app))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.Mod.Before(before) {
+			continue
+		}
+		if err := s.Delete(ctx, e.Key); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+// ErrNoModLister is a store that cannot rank by modification time. The caller
+// skips the age sweep and says so once, rather than treating a missing
+// capability as a failure.
+var ErrNoModLister = errors.New("objstore: this store cannot list modification times")

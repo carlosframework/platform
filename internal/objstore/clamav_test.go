@@ -695,6 +695,25 @@ func TestStatusIgnoresStaleTag(t *testing.T) {
 	if v != VerdictUnknown {
 		t.Fatalf("a rewritten object reported %q from its predecessor's tag", v)
 	}
+
+	// THE case the version binding exists for, and the one the check above
+	// does not make: the ETag is IDENTICAL and only the timestamp moved.
+	// Single-part ETag is the content MD5, and chosen-prefix MD5 collisions
+	// are practical — so an attacker who can get one file scanned can upload a
+	// second with the same ETag and inherit its clean verdict. Comparing only
+	// the half before the "@" passes the first assertion and fails this one.
+	s3.headOK("same-etag", mod.Add(time.Hour), 10)
+	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return taggingOutput(TagVerdict, "clean",
+			TagVersion, ScanObject{ETag: "same-etag", Modified: mod}.Version()), nil
+	}
+	v, _, err = c.Status(context.Background(), "b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictUnknown {
+		t.Fatalf("an object rewritten with a colliding ETag reported %q — the timestamp half of the version is not being compared", v)
+	}
 }
 
 // A denied HeadObject leaves no version and no size, so the caller must not go

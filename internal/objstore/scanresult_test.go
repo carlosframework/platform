@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -113,9 +114,84 @@ func TestScanResultKeyIsUnderTheAppPrefix(t *testing.T) {
 	if ScanResultKey("bab", "titogo", "a") == ScanResultKey("bab", "titogo", "b") {
 		t.Fatal("two object keys share a result object")
 	}
-	// The same key is stable, or the door could never find it again.
-	if ScanResultKey("bab", "titogo", "a") != ScanResultKey("bab", "titogo", "a") {
-		t.Fatal("result keys are not stable")
+	// PINNED, not merely "deterministic". A key that is stable within one
+	// build is stable enough to pass a self-comparison and still be a
+	// different key from the one the last build wrote — and every result
+	// written before the change becomes an object nothing will ever read or
+	// delete, under the prefix that decides whether the app's name can be
+	// claimed again.
+	if want := release.AppPrefix("bab", "titogo") +
+		"scan-results/c681b33175d57d52dc74238a2e327f0982614eeab6142d8e893dd83cb617488b.json"; got != want {
+		t.Fatalf("key = %q, want %q — the key format moved and the old results are now unreachable", got, want)
+	}
+}
+
+// The fallback set is deleted with the app's consent, and swept by age
+// otherwise. Nothing else removes one: the drain drops a result only when a
+// LATER scan records a real verdict on the same key, which for a permanently
+// untaggable object never happens.
+func TestResultObjectCollectedByAge(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s := release.NewDirStore(dir)
+
+	for _, k := range []string{"uploads/old", "uploads/new"} {
+		if err := WriteScanResult(ctx, s, "bab", "titogo", resultFixture(k, "clean", "v1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	aged := filepath.Join(dir, filepath.FromSlash(ScanResultKey("bab", "titogo", "uploads/old")))
+	if err := os.Chtimes(aged, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := CollectScanResults(ctx, s, "bab", "titogo", time.Now().Add(-QueueTTL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("collected %d, want the one past its TTL", n)
+	}
+	if _, _, err := s.Get(ctx, ScanResultKey("bab", "titogo", "uploads/old")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the aged result survived: %v", err)
+	}
+	if _, _, err := s.Get(ctx, ScanResultKey("bab", "titogo", "uploads/new")); err != nil {
+		t.Fatalf("the age sweep took a result still inside its TTL: %v", err)
+	}
+}
+
+// A store that cannot rank by modification time is SKIPPED, not an error —
+// the same degradation storagePass accepts for SizeLister. A tick that failed
+// over a capability a fake lacks would be a tick that stopped draining.
+func TestCollectScanResultsWithoutModLister(t *testing.T) {
+	if _, err := CollectScanResults(context.Background(), plainStore{}, "bab", "titogo", time.Now()); !errors.Is(err, ErrNoModLister) {
+		t.Fatalf("err = %v, want ErrNoModLister", err)
+	}
+}
+
+// plainStore implements release.Store and nothing optional.
+type plainStore struct{ release.Store }
+
+// A whole app's results go when the app's consent does.
+func TestDeleteScanResults(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	for _, k := range []string{"uploads/a", "uploads/b"} {
+		if err := WriteScanResult(ctx, s, "bab", "titogo", resultFixture(k, "clean", "v1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := DeleteScanResults(ctx, s, "bab", "titogo"); err != nil {
+		t.Fatal(err)
+	}
+	left, err := s.List(ctx, ScanResultsPrefix("bab", "titogo"))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("results survived: %v, %v", left, err)
+	}
+	// Deleting an empty set is not an error.
+	if err := DeleteScanResults(ctx, s, "bab", "titogo"); err != nil {
+		t.Fatal(err)
 	}
 }
 

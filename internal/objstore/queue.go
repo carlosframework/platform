@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"sync"
@@ -181,8 +182,15 @@ func (i *QueueIndex) Len() int {
 // strands that item until the next boot rebuild, which is recoverable. The
 // other order would mark an app whose item was never written, and a caller
 // answered 202 in between would stop retrying an item nothing points at.
-func Enqueue(ctx context.Context, s release.Store, idx *QueueIndex, acct, app string, item *QueueItem) (string, error) {
+//
+// ENQUEUE OWNS THE TIMESTAMP, which is why now is a parameter and At is not a
+// field the caller fills in. The id is derived from At and the TTL is measured
+// from it, so a door that forgot to stamp it would mint an id sorting at year
+// one and an item the very next drain discards as expired — a 202 that means
+// nothing. One writer, one clock.
+func Enqueue(ctx context.Context, s release.Store, idx *QueueIndex, acct, app string, item *QueueItem, now time.Time) (string, error) {
 	item.Schema = QueueSchema
+	item.At = now.UTC()
 	body, err := json.MarshalIndent(item, "", "  ")
 	if err != nil {
 		return "", err
@@ -210,17 +218,26 @@ type Drained struct {
 	// Scanned is whether the engine actually ran, as against the verdict being
 	// read back from an existing tag. The meter counts on-demand work; an
 	// answer the sweep already paid for is not the tenant's to be charged.
-	Scanned      bool
-	Size         int64
-	Engine       string
-	Signature    string
-	CallbackPath string
+	Scanned   bool
+	Size      int64
+	Engine    string
+	Signature string
+	// CallbackPaths is EVERY path that asked about this key in this page, not
+	// one. The drain dedupes by object key so the engine reads an object once,
+	// and an earlier draft deleted the duplicate items along with their
+	// callbacks: two requests for the same key with different paths returned
+	// two 202s and delivered one callback. Deduplicate the WORK, never the
+	// promises made about it.
+	CallbackPaths []string
 }
 
 // ErrQueueNotPermitted is a queue that must not be drained: the record is
 // gone, the app is in the trash, or the consent chain no longer holds. The
 // caller deletes the items rather than retrying them.
 var ErrQueueNotPermitted = errors.New("objstore: this store may not be scanned")
+
+// ErrNoEngine is a drain asked to run with no scanner behind it.
+var ErrNoEngine = errors.New("objstore: no scanning engine")
 
 // DrainApp scans up to cap of one app's queued items.
 //
@@ -230,6 +247,13 @@ var ErrQueueNotPermitted = errors.New("objstore: this store may not be scanned")
 func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
 	acct, app string, cap int, now time.Time) (done []Drained, listedEmpty bool, err error) {
 
+	// In words rather than as a nil dereference, the way RunSweep refuses
+	// (sweep.go). The console gates its goroutine on a wired engine, but a
+	// package that dereferences whatever it is handed is one call site away
+	// from taking the control plane down.
+	if sc == nil {
+		return nil, false, ErrNoEngine
+	}
 	ref := AppRef{Account: acct, App: app}
 	observed := idx.Observe(ref)
 
@@ -261,6 +285,14 @@ func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
 				return nil, false, derr
 			}
 		}
+		// And the fallback results with them. A result object is a verdict no
+		// door may answer from once the app may not be scanned, and it is the
+		// worse orphan of the two: a stranded queue item is drained next tick,
+		// while a stranded result is found by nothing, blocks the app-name
+		// claim gate, and resurrects a deleted app on the next boot.
+		if derr := DeleteScanResults(ctx, s, acct, app); derr != nil {
+			return nil, false, derr
+		}
 		return nil, false, ErrQueueNotPermitted
 	}
 
@@ -274,32 +306,14 @@ func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
 	}
 
 	bucket := rec.Provisioned.Bucket
-	seen := map[string]bool{}
-	for _, qk := range keys {
-		item, ierr := readQueueItem(ctx, s, qk)
-		if ierr != nil {
-			// An item we cannot read is not one we can act on, and leaving it
-			// would block the app's entry forever.
-			if derr := s.Delete(ctx, qk); derr != nil && !errors.Is(derr, os.ErrNotExist) {
-				return done, false, derr
-			}
-			continue
-		}
-		// Expired, or a key already handled this tick. Both are deletions
-		// rather than work: re-scanning the same key twice in one pass buys
-		// nothing, and the dedupe is what stops one app's flood being
-		// amplified into repeated fetches.
-		if now.Sub(item.At) > QueueTTL || seen[item.Key] {
-			if derr := s.Delete(ctx, qk); derr != nil && !errors.Is(derr, os.ErrNotExist) {
-				return done, false, derr
-			}
-			continue
-		}
-		seen[item.Key] = true
-
-		out, derr := drainOne(ctx, s, sc, acct, app, bucket, engine, signature, item)
+	groups, err := groupQueue(ctx, s, keys, now)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, g := range groups {
+		out, derr := drainOne(ctx, s, sc, acct, app, bucket, engine, signature, g)
 		if errors.Is(derr, ErrObjectGone) {
-			if delErr := s.Delete(ctx, qk); delErr != nil && !errors.Is(delErr, os.ErrNotExist) {
+			if delErr := deleteQueueItems(ctx, s, g.queueKeys); delErr != nil {
 				return done, false, delErr
 			}
 			continue
@@ -309,7 +323,7 @@ func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
 			// item and the index entry, and let the next tick retry.
 			return done, false, derr
 		}
-		if delErr := s.Delete(ctx, qk); delErr != nil && !errors.Is(delErr, os.ErrNotExist) {
+		if delErr := deleteQueueItems(ctx, s, g.queueKeys); delErr != nil {
 			return done, false, delErr
 		}
 		done = append(done, out)
@@ -319,31 +333,121 @@ func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
 	return done, listedEmpty, nil
 }
 
-// drainOne scans a single item and records the outcome wherever it can go.
-func drainOne(ctx context.Context, s release.Store, sc Scanner, acct, app, bucket, engine, signature string,
-	item *QueueItem) (Drained, error) {
+// scanGroup is every queued request in this page that asks about ONE object
+// key: the object is read once, and every request that asked gets its answer.
+type scanGroup struct {
+	key string
+	// queueKeys is every item object standing for this key, all deleted
+	// together once the group has an outcome.
+	queueKeys []string
+	// callbackPaths is one entry per DISTINCT path that asked. Empty when
+	// every request was long-poll only.
+	callbackPaths []string
+}
 
-	verdict, obj, err := sc.Status(ctx, bucket, item.Key)
+// groupQueue reads a listed page into scan groups, deleting what can never be
+// acted on and KEEPING what a later tick might still read.
+//
+// The distinction is §7.5's, and getting it wrong loses a tenant's request for
+// good: deletion is driven by ABSENCE and by content that no tick will ever
+// parse, never by a store error. An earlier draft deleted on any read failure,
+// so one transient 500 on a GET discarded an accepted request silently.
+func groupQueue(ctx context.Context, s release.Store, keys []string, now time.Time) ([]*scanGroup, error) {
+	var groups []*scanGroup
+	byKey := map[string]*scanGroup{}
+	for _, qk := range keys {
+		item, err := readQueueItem(ctx, s, qk)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			continue // already gone; nothing to delete and nothing to do
+		case errors.Is(err, errQueueItemUnreadable):
+			// Unparseable, or a schema this build does not know. No tick will
+			// ever read it, and leaving it would hold the app's index entry
+			// open forever.
+			if derr := s.Delete(ctx, qk); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+				return nil, derr
+			}
+			continue
+		case err != nil:
+			// A STORE error. Reversible: keep the item, keep the entry, and
+			// let the next tick have it. The rest of the page still drains —
+			// one bad round trip is not a reason to stall an app's queue.
+			log.Printf("objstore: scan queue: read %s: %v", qk, err)
+			continue
+		}
+		if now.Sub(item.At) > QueueTTL {
+			if derr := s.Delete(ctx, qk); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+				return nil, derr
+			}
+			continue
+		}
+		g := byKey[item.Key]
+		if g == nil {
+			g = &scanGroup{key: item.Key}
+			byKey[item.Key] = g
+			groups = append(groups, g)
+		}
+		g.queueKeys = append(g.queueKeys, qk)
+		if item.CallbackPath != "" && !containsString(g.callbackPaths, item.CallbackPath) {
+			g.callbackPaths = append(g.callbackPaths, item.CallbackPath)
+		}
+	}
+	return groups, nil
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func deleteQueueItems(ctx context.Context, s release.Store, keys []string) error {
+	for _, k := range keys {
+		if err := s.Delete(ctx, k); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// drainOne scans a single object and records the outcome wherever it can go.
+func drainOne(ctx context.Context, s release.Store, sc Scanner, acct, app, bucket, engine, signature string,
+	g *scanGroup) (Drained, error) {
+
+	verdict, obj, err := sc.Status(ctx, bucket, g.key)
 	if err != nil {
 		return Drained{}, err
 	}
 	out := Drained{
-		Key: item.Key, Version: obj.Version(), ETag: obj.ETag, Size: obj.Size,
-		Engine: engine, Signature: signature, CallbackPath: item.CallbackPath,
+		Key: g.key, Version: obj.Version(), ETag: obj.ETag, Size: obj.Size,
+		Engine: engine, Signature: signature, CallbackPaths: g.callbackPaths,
 	}
 
 	// The drain applies the re-issue rule ITSELF: denied and failed are
 	// transient, and answering an on-demand request from such a tag forever
 	// would make this path strictly less able than the hourly sweep it exists
-	// to improve on. A zero ScanObject means HeadObject was denied, so there
-	// is no version or size to scan with.
+	// to improve on.
 	needsScan := verdict == VerdictUnknown || verdict == VerdictFailed || verdict == VerdictDenied
-	if !needsScan || obj == (ScanObject{}) {
+	if !needsScan {
+		// The object carries this verdict, at this version, right now.
 		out.Verdict, out.Recorded = verdict, true
 		return out, nil
 	}
+	if obj == (ScanObject{}) {
+		// HeadObject itself was denied, so there is no version and no size to
+		// scan with — and NOTHING WAS RECORDED. Saying recorded here would put
+		// "denied" in a callback beside a claim that the object carries it,
+		// when the console never even saw a tag; the enforcement deny matches
+		// on a tag that is not there, and the app would be told a durable
+		// answer exists that no door can produce.
+		out.Verdict, out.Recorded = verdict, false
+		return out, nil
+	}
 
-	v, recorded, err := sc.Scan(ctx, bucket, item.Key, obj.Version(), obj.Size)
+	v, recorded, err := sc.Scan(ctx, bucket, g.key, obj.Version(), obj.Size)
 	if err != nil {
 		return Drained{}, err
 	}
@@ -351,7 +455,7 @@ func drainOne(ctx context.Context, s release.Store, sc Scanner, acct, app, bucke
 
 	if recorded {
 		// A real verdict is on the object now, so any fallback must go.
-		if err := DeleteScanResult(ctx, s, acct, app, item.Key); err != nil {
+		if err := DeleteScanResult(ctx, s, acct, app, g.key); err != nil {
 			return Drained{}, err
 		}
 		return out, nil
@@ -364,7 +468,7 @@ func drainOne(ctx context.Context, s release.Store, sc Scanner, acct, app, bucke
 		return out, err
 	}
 	if err := WriteScanResult(ctx, s, acct, app, &ScanResult{
-		Key: item.Key, Verdict: string(v), Version: obj.Version(),
+		Key: g.key, Verdict: string(v), Version: obj.Version(),
 		Engine: engine, Signature: signature, At: time.Now().UTC(),
 	}); err != nil {
 		return Drained{}, err
@@ -423,6 +527,13 @@ func listQueue(ctx context.Context, s release.Store, acct, app string, cap int) 
 	return keys, nil
 }
 
+// errQueueItemUnreadable marks an item whose BYTES are the problem — bad JSON,
+// or a schema this build does not know. It is the one read failure that is
+// permanent, and the drain deletes on it; every other read failure is the
+// store having a bad moment and the item stays. Wrapped rather than compared
+// so the caller can tell the two apart with errors.Is and nothing else.
+var errQueueItemUnreadable = errors.New("objstore: unreadable queue item")
+
 func readQueueItem(ctx context.Context, s release.Store, key string) (*QueueItem, error) {
 	raw, _, err := s.Get(ctx, key)
 	if err != nil {
@@ -430,10 +541,10 @@ func readQueueItem(ctx context.Context, s release.Store, key string) (*QueueItem
 	}
 	var item QueueItem
 	if err := json.Unmarshal(raw, &item); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w %s: %v", errQueueItemUnreadable, key, err)
 	}
 	if item.Schema != QueueSchema {
-		return nil, fmt.Errorf("objstore: queue item %s: schema %d is not %d", key, item.Schema, QueueSchema)
+		return nil, fmt.Errorf("%w %s: schema %d is not %d", errQueueItemUnreadable, key, item.Schema, QueueSchema)
 	}
 	return &item, nil
 }

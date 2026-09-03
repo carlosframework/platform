@@ -22,6 +22,14 @@ type MemScanner struct {
 	// cap, in production. A hook rather than a stub, because the case is the
 	// reason Scan reports `recorded` at all.
 	unrecordable map[string]bool
+	// deniedHead are keys whose HeadObject is refused, so Status answers
+	// denied with a ZERO ScanObject — the one shape that leaves a caller with
+	// no version and no size.
+	deniedHead map[string]bool
+	// scans counts Scan calls per key, so a test can assert that deduping
+	// really stopped the engine reading the same object twice rather than
+	// merely folding two outcomes into one.
+	scans map[string]int
 }
 
 // scanRecord is one object's verdict AND the object version it was judged
@@ -84,6 +92,13 @@ func (s *MemScanner) Status(ctx context.Context, bucket, key string) (Verdict, S
 	defer s.mu.Unlock()
 	if err := s.takeFailure("Status"); err != nil {
 		return VerdictUnknown, ScanObject{}, err
+	}
+	if s.deniedHead[memScanKey(bucket, key)] {
+		// HeadObject itself refused: no version, no size, nothing to scan
+		// with. The production shape is a bucket policy the console is not
+		// covered by, as against the SSE-KMS case where the head succeeds and
+		// the GET is what fails.
+		return VerdictDenied, ScanObject{}, nil
 	}
 	obj, ok := s.objects[memScanKey(bucket, key)]
 	if !ok {
@@ -166,6 +181,10 @@ func (s *MemScanner) Scan(ctx context.Context, bucket, key, version string, size
 	if err := s.takeFailure("Scan"); err != nil {
 		return VerdictUnknown, false, err
 	}
+	if s.scans == nil {
+		s.scans = map[string]int{}
+	}
+	s.scans[key]++
 	v := VerdictClean
 	if got, ok := s.scanAs[key]; ok {
 		v = got
@@ -177,6 +196,23 @@ func (s *MemScanner) Scan(ctx context.Context, bucket, key, version string, size
 	}
 	s.verdicts[memScanKey(bucket, key)] = scanRecord{version: version, verdict: v}
 	return v, true, nil
+}
+
+// DenyHead makes Status refuse the head of one key.
+func (s *MemScanner) DenyHead(bucket, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deniedHead == nil {
+		s.deniedHead = map[string]bool{}
+	}
+	s.deniedHead[memScanKey(bucket, key)] = true
+}
+
+// Scans is how many times the engine was asked to read one key.
+func (s *MemScanner) Scans(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.scans[key]
 }
 
 // ScanAs makes Scan answer v for key rather than clean, so a test can stage a
@@ -202,6 +238,14 @@ func (s *MemScanner) Capacity(ctx context.Context) (int, int, error) { return -1
 // and test fixtures write Engine: "clamav" — a fake that named itself would
 // make every one of those fixtures refuse instead of sweep.
 func (s *MemScanner) Provenance(ctx context.Context) (string, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Armable like the others: an engine that will not say what it is, is a
+	// state the drain and the sweep both have to survive, and a fake that
+	// could never be in it left that path untested.
+	if err := s.takeFailure("Provenance"); err != nil {
+		return "", "", err
+	}
 	return "clamav", "MemScanner/0/never", nil
 }
 
