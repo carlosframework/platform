@@ -282,7 +282,7 @@ func TestAPIStorePrefixIsFixedOnceProvisioned(t *testing.T) {
 	putRecord(t, fx, "titogo", &objstore.Record{
 		Declared:    &objstore.Declared{EnvPrefix: "BLOBS", At: now, By: "alice@keymail.dev"},
 		Grant:       &objstore.GrantBlock{Backend: "aws", At: now, By: "paul@keymail.dev"},
-		Provisioned: &objstore.Provisioned{Bucket: "carlos-bab-titogo", Region: "eu-west-1", IAMUser: "carlos-store-bab-titogo", KeyID: "AKIAEXAMPLE", At: now},
+		Provisioned: &objstore.Provisioned{Bucket: "carlos-bab-titogo", Region: "eu-west-1", Principal: "carlos-store-bab-titogo", KeyID: "AKIAEXAMPLE", At: now},
 	})
 
 	status, out := postJSON(t, storeURL(fx, "titogo"), map[string]any{"env_prefix": "OTHER"}, token)
@@ -342,7 +342,7 @@ func TestAPIStoreStatusReportsDeliveryAndPendingFinish(t *testing.T) {
 		Grant:    &objstore.GrantBlock{Backend: "aws", At: now, By: "paul@keymail.dev"},
 		Provisioned: &objstore.Provisioned{
 			Bucket: "carlos-bab-titogo", Region: "eu-west-1", Endpoint: "https://s3.example.com",
-			IAMUser: "carlos-store-bab-titogo", UserARN: "arn:aws:iam::1:user/carlos-store-bab-titogo",
+			Principal: "carlos-store-bab-titogo", PrincipalRef: "arn:aws:iam::1:user/carlos-store-bab-titogo",
 			KeyID: "AKIANEW", PrevKeyID: "AKIAOLD", At: now,
 		},
 	})
@@ -1135,5 +1135,140 @@ func TestAPIStoreGrantFailureSaysResume(t *testing.T) {
 	}
 	if _, ok := fake.Buckets["carlos-bab-titogo"]; !ok {
 		t.Fatalf("buckets after the resume = %v", fake.Buckets)
+	}
+}
+
+// ---- backends with no credential API -------------------------------------
+
+// storeArmedAdopt is storeArmed for the OTHER kind of deployment: a backend
+// that cannot mint, where the operator supplies the key pair. Same fixture,
+// different fake, so the door tests below differ only in what they are
+// actually about.
+func storeArmedAdopt(t *testing.T, code string) (*consoleFixture, *objstore.MemAdoptProvisioner, string) {
+	t.Helper()
+	fx, token := storeFixture(t, code)
+	pub, _, _ := sealedFor(t, "irrelevant")
+	fake := objstore.NewMemAdoptProvisioner("nbg1")
+	fx.srv.cfg.SecretsPub = pub
+	fx.srv.cfg.StoreProvisioner = fake
+	fx.srv.cfg.StoreDeployment = objstore.Deployment{
+		Backend: "s3", Region: "nbg1", Endpoint: "https://nbg1.your-objectstorage.com", BucketPrefix: "carlos-"}
+	fx.srv.cfg.StoreOperators = []string{"Alice@Keymail.dev"}
+	return fx, fake, token
+}
+
+// A grant with no supplied pair on a backend that cannot mint is a 400 that
+// tells the operator exactly what to go and do — not a 502 promising a re-run
+// would help, because it would not: nothing is wrong with the store.
+func TestAPIStoreGrantWithoutACredentialNamesTheManualStep(t *testing.T) {
+	fx, fake, token := storeArmedAdopt(t, "code-store-adopt-nocred")
+	declareStore(t, fx, token)
+
+	status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("grant with no supplied pair = %d %v, want 400", status, out)
+	}
+	msg := str(t, out, "error")
+	for _, want := range []string{"--access-key", "--secret-key", "no API for creating keys"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error = %q, want it to contain %q", msg, want)
+		}
+	}
+	if len(fake.Buckets) != 0 {
+		t.Fatalf("a refused grant created a bucket: %v", fake.Buckets)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Provisioned != nil {
+		t.Fatalf("a refused grant recorded a provision: %+v", rec.Provisioned)
+	}
+}
+
+// With the pair, the grant delivers it: the app's config holds the operator's
+// own key, and the record names it.
+func TestAPIStoreGrantDeliversTheSuppliedCredential(t *testing.T) {
+	fx, fake, token := storeArmedAdopt(t, "code-store-adopt-happy")
+	declareStore(t, fx, token)
+
+	status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{
+		"access_key_id": "HETZKEY", "secret_key": "hetzsecret",
+	}, token)
+	if status != http.StatusOK {
+		t.Fatalf("grant with a supplied pair = %d %v, want 200", status, out)
+	}
+	if got := str(t, out, "isolation"); got != string(objstore.IsolationBucketPolicy) {
+		t.Fatalf("reply isolation = %q, want %q", got, objstore.IsolationBucketPolicy)
+	}
+	if mints, _ := out["mints_keys"].(bool); mints {
+		t.Fatal("reply says this backend mints keys; it cannot")
+	}
+	rec := storedRecord(t, fx, "titogo")
+	if rec.Provisioned == nil || rec.Provisioned.KeyID != "HETZKEY" {
+		t.Fatalf("recorded key = %+v, want the supplied HETZKEY", rec.Provisioned)
+	}
+	if got := fake.Allowed[rec.Provisioned.Bucket]; len(got) != 1 || got[0] != "HETZKEY" {
+		t.Fatalf("bucket allow-list = %v, want [HETZKEY]", got)
+	}
+	if v, ok := appVars(t, fx, "titogo")["CARLOS_STORE_SECRET_KEY"]; !ok || v.Kind != "secret" {
+		t.Fatalf("secret key var = %+v, want a sealed secret", v)
+	}
+}
+
+// The mirror refusal: a pair aimed at a backend that mints its own is turned
+// away, and the message says to treat what was just sent as exposed. Ignoring
+// it would be the friendlier answer and the wrong one — the secret has already
+// travelled.
+func TestAPIStoreGrantRefusesACredentialAMintingBackendDidNotWant(t *testing.T) {
+	fx, fake, token, _ := storeArmed(t, "code-store-cred-unwanted")
+	declareStore(t, fx, token)
+
+	status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{
+		"access_key_id": "AKIAWHATEVER", "secret_key": "s",
+	}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("grant with an unwanted pair = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "exposed") {
+		t.Fatalf("error = %q, want it to name the pair as exposed", msg)
+	}
+	if len(fake.Buckets) != 0 {
+		t.Fatalf("a refused grant created a bucket: %v", fake.Buckets)
+	}
+}
+
+// Rotating onto the key the app already runs on is refused: recording it
+// would make the current and pending key the same string, and the next finish
+// would revoke the live one.
+func TestAPIStoreRotateRefusesTheCurrentKey(t *testing.T) {
+	fx, _, token := storeArmedAdopt(t, "code-store-adopt-samekey")
+	declareStore(t, fx, token)
+	if status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{
+		"access_key_id": "HETZKEY", "secret_key": "s",
+	}, token); status != http.StatusOK {
+		t.Fatalf("grant = %d %v", status, out)
+	}
+
+	status, out := postJSON(t, storeURL(fx, "titogo")+"/rotate", map[string]any{
+		"access_key_id": "HETZKEY", "secret_key": "s",
+	}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("rotate onto the current key = %d %v, want 409", status, out)
+	}
+}
+
+// A deployment with a minting backend reports so, and reports the isolation
+// its credentials actually carry. These two fields are what let `store
+// status` stop describing an AWS-shaped estate to everybody.
+func TestAPIStoreStatusReportsBackendCapabilities(t *testing.T) {
+	fx, _, token, _ := storeArmed(t, "code-store-caps")
+	declareStore(t, fx, token)
+
+	status, out := getJSON(t, storeURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if mints, _ := out["mints_keys"].(bool); !mints {
+		t.Fatal("a minting backend must report mints_keys true")
+	}
+	if got := str(t, out, "isolation"); got != string(objstore.IsolationCredential) {
+		t.Fatalf("isolation = %q, want %q", got, objstore.IsolationCredential)
 	}
 }

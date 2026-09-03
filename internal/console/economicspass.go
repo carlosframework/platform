@@ -980,15 +980,22 @@ func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned) (int64,
 	if s.storeSizer != nil {
 		return s.storeSizer(ctx, p)
 	}
-	return sizeProvisionedStore(ctx, p)
+	return sizeProvisionedStore(ctx, p, s.cfg.StoreAdmin)
 }
 
 // sizeProvisionedStore sums a tenant object store's live bytes with a
-// paginated ListObjectsV2, using an S3 client built exactly the way
-// objstore.NewAWSProvisioner builds its own (objstore.S3ClientFor: region +
-// optional endpoint override for S3-compatible backends).
-func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned) (int64, error) {
-	client, err := objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
+// paginated ListObjectsV2, using an S3 client built exactly the way every
+// backend's bucket half builds its own (objstore.S3ClientFor).
+//
+// The coordinates come from the RECORD, not from the current deployment
+// config: a bucket is sized where it actually lives, which may be an endpoint
+// this deployment has since moved off. The identity comes from the config,
+// because a record never holds a credential.
+func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned, admin objstore.Credential) (int64, error) {
+	client, err := objstore.S3ClientFor(ctx, objstore.S3Config{
+		Region: p.Region, Endpoint: p.Endpoint,
+		AccessKeyID: admin.AccessKeyID, SecretKey: admin.SecretKey,
+	})
 	if err != nil {
 		return 0, err
 	}

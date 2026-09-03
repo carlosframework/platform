@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -171,7 +172,7 @@ func TestAPISessionStoreGrantWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "")
+	res, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", apiStoreCredential{})
 	if err != nil {
 		t.Fatalf("storeGrant: %v", err)
 	}
@@ -198,7 +199,7 @@ func TestAPISessionStoreGrantSendsChosenBucket(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if _, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "my-existing-bucket"); err != nil {
+	if _, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "my-existing-bucket", apiStoreCredential{}); err != nil {
 		t.Fatalf("storeGrant: %v", err)
 	}
 	var sent struct {
@@ -220,7 +221,7 @@ func TestAPISessionStoreGrant403SurfacesVerbatim(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "")
+	_, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", apiStoreCredential{})
 	if err == nil || err.Error() != "store grants need a deployment operator (CARLOS_STORE_OPERATORS)" {
 		t.Fatalf("storeGrant 403 = %v, want the console's own text byte-for-byte", err)
 	}
@@ -245,7 +246,7 @@ func TestAPISessionStoreRotateWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", false)
+	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", false, apiStoreCredential{})
 	if err != nil {
 		t.Fatalf("storeRotate: %v", err)
 	}
@@ -277,7 +278,7 @@ func TestAPISessionStoreRotateFinishHitsFinishDoor(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", true)
+	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", true, apiStoreCredential{})
 	if err != nil {
 		t.Fatalf("storeRotate(finish=true): %v", err)
 	}
@@ -298,7 +299,7 @@ func TestAPISessionStoreRotateConflictSurfacesVerbatim(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", false)
+	_, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", false, apiStoreCredential{})
 	if err == nil || !strings.Contains(err.Error(), "grant one first") {
 		t.Fatalf("storeRotate 409 = %v, want the console's own text", err)
 	}
@@ -357,7 +358,7 @@ func TestPrintStoreGrant(t *testing.T) {
 	printStoreGrant(&buf, apiStoreReply{
 		App: "keymail",
 		Provisioned: &apiStoreProvisioned{
-			Bucket: "carlos-keymail-abc", Region: "eu-west-1", IAMUser: "carlos-keymail",
+			Bucket: "carlos-keymail-abc", Region: "eu-west-1", Principal: "carlos-keymail",
 		},
 	})
 	out := buf.String()
@@ -410,7 +411,7 @@ func TestPrintStoreStatusPendingFinishNag(t *testing.T) {
 		Backend:  "aws",
 		Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"},
 		Provisioned: &apiStoreProvisioned{
-			Bucket: "b1", Region: "eu-west-1", IAMUser: "u1", KeyID: "AKIA2", PrevKeyID: "AKIA1",
+			Bucket: "b1", Region: "eu-west-1", Principal: "u1", KeyID: "AKIA2", PrevKeyID: "AKIA1",
 		},
 		PendingFinish: true,
 	})
@@ -440,7 +441,7 @@ func TestPrintStoreStatusMissingVarsWarnsDriftAndRepair(t *testing.T) {
 		Backend:  "aws",
 		Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"},
 		Provisioned: &apiStoreProvisioned{
-			Bucket: "b1", Region: "eu-west-1", IAMUser: "u1", KeyID: "AKIA1",
+			Bucket: "b1", Region: "eu-west-1", Principal: "u1", KeyID: "AKIA1",
 		},
 		MissingVars: []string{"CARLOS_STORE_SECRET_KEY"},
 	})
@@ -556,5 +557,151 @@ func TestStoreVerbDispatchAndRefusals(t *testing.T) {
 	}
 	if !strings.Contains(out, "not a usable app name") {
 		t.Fatalf("bad app name = %q, want the name gate", out)
+	}
+}
+
+// ---- what the CLI must not claim on a backend that cannot mint -----------
+
+// A grant on a bucket-policy backend says how the key is confined. The
+// sentence exists because the AWS-shaped assumption — "this credential only
+// reaches my bucket, full stop" — is very nearly true here but not exactly,
+// and the gap is one an operator can act on and a member cannot.
+func TestPrintStoreGrantNamesBucketPolicyIsolation(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreGrant(&buf, apiStoreReply{
+		App:       "keymail",
+		Backend:   "s3",
+		Isolation: "bucket-policy",
+		Provisioned: &apiStoreProvisioned{
+			Bucket: "carlos-keymail-abc", Region: "nbg1", Principal: "carlos-keymail",
+		},
+	})
+	out := buf.String()
+	for _, want := range []string{"bucket's own policy", "did not create is not covered"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printStoreGrant missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// A deployment that turned the policy off gets a WARNING, not a muted aside:
+// the delivered key reaches every bucket the deployment's own credential
+// reaches, and somebody is about to put data in it.
+func TestPrintStoreGrantWarnsWhenNothingConfinesTheKey(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreGrant(&buf, apiStoreReply{
+		App: "keymail", Backend: "s3", Isolation: "none",
+		Provisioned: &apiStoreProvisioned{Bucket: "b", Region: "nbg1", Principal: "p"},
+	})
+	out := buf.String()
+	for _, want := range []string{"without per-bucket isolation", "CARLOS_STORE_BUCKET_POLICY=off"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printStoreGrant missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// A credential-scoped backend says nothing at all: the confinement is exactly
+// what anyone would assume, and a line restating it would be noise on the
+// flagship path.
+func TestPrintStoreGrantSaysNothingAboutIsolationOnAWS(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreGrant(&buf, apiStoreReply{
+		App: "keymail", Backend: "aws", Isolation: "credential", MintsKeys: true,
+		Provisioned: &apiStoreProvisioned{Bucket: "b", Region: "eu-west-1", Principal: "p"},
+	})
+	if out := buf.String(); strings.Contains(out, "isolation") || strings.Contains(out, "policy") {
+		t.Fatalf("printStoreGrant should not discuss isolation on a credential-scoped backend:\n%s", out)
+	}
+}
+
+// "deleted" is only true where the console could delete it. On a backend with
+// no key API the key was revoked from the bucket and still EXISTS in the
+// operator's account — saying "deleted" would leave a live credential nobody
+// goes back to clean up.
+func TestPrintStoreRotateFinishDoesNotClaimAKeyItCannotDelete(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreRotate(&buf, apiStoreReply{App: "keymail", Backend: "s3", MintsKeys: false}, true)
+	out := buf.String()
+	if strings.Contains(out, "deleted") {
+		t.Fatalf("finish on a non-minting backend must not claim the key was deleted:\n%s", out)
+	}
+	for _, want := range []string{"revoked", "still exists", "delete it there"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printStoreRotate(finish) missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// The flagship path is unmoved: where the console really did delete the key,
+// it still says so.
+func TestPrintStoreRotateFinishStillSaysDeletedOnAMintingBackend(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreRotate(&buf, apiStoreReply{App: "keymail", Backend: "aws", MintsKeys: true}, true)
+	if out := buf.String(); !strings.Contains(out, "previous key deleted") {
+		t.Fatalf("finish on a minting backend must still say deleted:\n%s", out)
+	}
+}
+
+// status tells a member how rotation works here BEFORE they need it. A member
+// who discovers at 2am that rotating means finding an operator with access to
+// the Hetzner console has discovered it too late.
+func TestPrintStoreStatusSaysHowToRotateOnANonMintingBackend(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreStatus(&buf, apiStoreReply{
+		App: "keymail", Backend: "s3", MintsKeys: false, Isolation: "bucket-policy",
+		Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"},
+		Provisioned: &apiStoreProvisioned{
+			Bucket: "carlos-keymail-abc", Region: "nbg1", Principal: "bucket-policy:carlos-keymail-abc", KeyID: "HETZKEY",
+		},
+	})
+	out := buf.String()
+	for _, want := range []string{"no API for creating keys", "--access-key"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printStoreStatus missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// And says nothing of the sort where rotation IS the member's own verb.
+func TestPrintStoreStatusIsQuietAboutRotationOnAMintingBackend(t *testing.T) {
+	var buf bytes.Buffer
+	printStoreStatus(&buf, apiStoreReply{
+		App: "keymail", Backend: "aws", MintsKeys: true, Isolation: "credential",
+		Declared:    &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"},
+		Provisioned: &apiStoreProvisioned{Bucket: "b", Region: "eu-west-1", Principal: "p", KeyID: "AKIA1"},
+	})
+	if out := buf.String(); strings.Contains(out, "no API for creating keys") {
+		t.Fatalf("printStoreStatus must not print the manual-rotation note on AWS:\n%s", out)
+	}
+}
+
+// The secret may come from the environment instead of the command line, which
+// is the difference between a credential in your shell history and one not.
+func TestStoreCredentialFlagsReadTheSecretFromTheEnvironment(t *testing.T) {
+	t.Setenv("CARLOS_STORE_SUPPLIED_SECRET", "from-the-env")
+	fs := flag.NewFlagSet("store grant", flag.ContinueOnError)
+	credFor := storeCredentialFlags(fs, "deliver to this app")
+	if err := fs.Parse([]string{"--access-key", "HETZKEY"}); err != nil {
+		t.Fatal(err)
+	}
+	got := credFor()
+	if got.AccessKeyID != "HETZKEY" || got.SecretKey != "from-the-env" {
+		t.Fatalf("credential = %+v, want HETZKEY/from-the-env", got)
+	}
+}
+
+// An explicit --secret-key wins over the environment: the flag is what the
+// operator just typed, and silently preferring a stale environment variable
+// would deliver a credential they did not choose.
+func TestStoreCredentialFlagsPreferTheExplicitSecret(t *testing.T) {
+	t.Setenv("CARLOS_STORE_SUPPLIED_SECRET", "from-the-env")
+	fs := flag.NewFlagSet("store grant", flag.ContinueOnError)
+	credFor := storeCredentialFlags(fs, "deliver to this app")
+	if err := fs.Parse([]string{"--access-key", "K", "--secret-key", "typed"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := credFor(); got.SecretKey != "typed" {
+		t.Fatalf("secret = %q, want the typed one", got.SecretKey)
 	}
 }

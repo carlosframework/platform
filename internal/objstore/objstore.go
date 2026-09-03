@@ -37,14 +37,21 @@ type GrantBlock struct {
 }
 
 type Provisioned struct {
-	Bucket    string    `json:"bucket"`
-	Region    string    `json:"region"`
-	Endpoint  string    `json:"endpoint,omitempty"`
-	IAMUser   string    `json:"iam_user"`
-	UserARN   string    `json:"user_arn"`
-	KeyID     string    `json:"key_id"`
-	PrevKeyID string    `json:"prev_key_id,omitempty"`
-	At        time.Time `json:"at"`
+	Bucket   string `json:"bucket"`
+	Region   string `json:"region"`
+	Endpoint string `json:"endpoint,omitempty"`
+	// Principal and PrincipalRef name whatever owns the store's credentials
+	// on this backend. On AWS that is an IAM user and its ARN, which is why
+	// the JSON keys still read iam_user/user_arn: they are persisted in every
+	// existing store record, and renaming them would strand those. On a
+	// backend with no IAM they hold the equivalent — the key label Linode and
+	// B2 scope by, or "bucket-policy:<bucket>" for a store whose confinement
+	// is the bucket's own policy.
+	Principal    string    `json:"iam_user"`
+	PrincipalRef string    `json:"user_arn"`
+	KeyID        string    `json:"key_id"`
+	PrevKeyID    string    `json:"prev_key_id,omitempty"`
+	At           time.Time `json:"at"`
 }
 
 // Record is apps/<acct>/<app>/store.json — three blocks for three actors

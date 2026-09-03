@@ -526,6 +526,16 @@ type Config struct {
 	// lives — a walk that guessed would create the next bucket somewhere
 	// else, and the record would say so afterwards.
 	StoreDeployment objstore.Deployment
+	// StoreAdmin is this deployment's OWN store credential — the one the
+	// console creates and deletes buckets with. Never an app's, never
+	// delivered anywhere, and never rendered into an API reply: it exists
+	// here only because two things outside the Provisioner need it. The
+	// economics storage sweep sizes a tenant bucket directly, and on a
+	// deployment whose store backend is a different provider from its
+	// control-plane bucket the ambient AWS chain is the wrong identity for
+	// that. Zero value means "use the ambient chain", which is right whenever
+	// the two are the same provider.
+	StoreAdmin objstore.Credential
 	// StoreOperators are the addresses allowed to drive the GRANT door, and
 	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
 	// console ownership on purpose: granting CREATES backend estate and

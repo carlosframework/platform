@@ -110,6 +110,21 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // fails it. Disclosure-wise it is the same class as secrets_pubkey and the
 // apps domain: a deployment-wide fact about the platform, carrying nothing
 // about any tenant, and every member of it can already see the consequences.
+// storeMintsKeys and storeIsolation read the backend's self-description for
+// the API reply, answering the shape of a deployment with NO backend the same
+// way storeReply's "backend" does: an empty/false answer a client can render
+// as "this deployment has no object storage" rather than a nil dereference.
+func storeMintsKeys(p objstore.Provisioner) bool {
+	return p != nil && p.Capabilities().MintsKeys
+}
+
+func storeIsolation(p objstore.Provisioner) string {
+	if p == nil {
+		return ""
+	}
+	return string(p.Capabilities().Isolation)
+}
+
 func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec *objstore.Record) (map[string]any, error) {
 	prefix := storeEffectivePrefix(rec)
 	wantEndpoint := rec.Provisioned != nil && rec.Provisioned.Endpoint != ""
@@ -128,8 +143,19 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 		missing = append(missing, got...)
 	}
 	return map[string]any{
-		"app":         app,
-		"backend":     s.cfg.StoreDeployment.Backend,
+		"app":     app,
+		"backend": s.cfg.StoreDeployment.Backend,
+		// What this deployment's backend can do for itself, and how a
+		// delivered credential is confined. Both are deployment-wide facts a
+		// member cannot see any other way, and both change what the member's
+		// own next command is: mints_keys false means a rotation needs an
+		// operator with a key pair rather than being the member's own 2am
+		// safety verb, and isolation "none" means the credential in their
+		// config reaches more than their own bucket. Hiding either would
+		// leave `store status` describing an AWS-shaped estate to somebody
+		// who does not have one.
+		"mints_keys":  storeMintsKeys(s.cfg.StoreProvisioner),
+		"isolation":   storeIsolation(s.cfg.StoreProvisioner),
 		"declared":    rec.Declared,
 		"grant":       rec.Grant,
 		"provisioned": rec.Provisioned,
@@ -464,6 +490,65 @@ func (s *Server) storeWalkReply(ctx context.Context, w http.ResponseWriter, acct
 	writeJSON(w, http.StatusOK, out)
 }
 
+// storeSuppliedCredential turns the two optional body fields into the walk's
+// optional Credential. Both blank is nil — the ordinary request on every
+// minting backend — and anything else is passed through for the walk to
+// judge, including a half-filled pair, which ErrCredentialRequired names
+// better than a second copy of the rule here could.
+func storeSuppliedCredential(accessKeyID, secretKey string) *objstore.Credential {
+	accessKeyID, secretKey = strings.TrimSpace(accessKeyID), strings.TrimSpace(secretKey)
+	if accessKeyID == "" && secretKey == "" {
+		return nil
+	}
+	return &objstore.Credential{AccessKeyID: accessKeyID, SecretKey: secretKey}
+}
+
+// storeCredentialRefusal answers the five ways a supplied key pair can be
+// wrong, and reports whether it answered. Shared by the grant and rotate
+// doors because both take the same pair and both owe the same sentences.
+//
+// Every one of these is a 4xx that has spent NOTHING: the walk checks them
+// before it touches a backend (objstore.checkCredential's doc says why that
+// matters here more than elsewhere — the repair is a human in the provider's
+// web console, not a retry). So each message names the next action rather
+// than apologising, and none of them says "re-run to resume", which is the
+// grant's sentence for a half-finished walk and would be a lie about these.
+//
+// ErrPolicyNotEnforced is the odd one out: it IS a walk that ran, and it fails
+// the grant on purpose, because the bucket policy is the only thing confining
+// the credential on that backend. Its own message names both repairs.
+func (s *Server) storeCredentialRefusal(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, objstore.ErrCredentialRequired):
+		jsonError(w, http.StatusBadRequest,
+			"this deployment's storage backend ("+s.cfg.StoreDeployment.Backend+") has no API for creating keys, so CARLOS cannot mint one — create an S3 key in your provider's console and pass it with --access-key and --secret-key")
+		return true
+	case errors.Is(err, objstore.ErrCredentialNotWanted):
+		jsonError(w, http.StatusBadRequest,
+			"this deployment's storage backend ("+s.cfg.StoreDeployment.Backend+") mints its own keys — drop --access-key and --secret-key, and treat the pair you just sent as exposed")
+		return true
+	case errors.Is(err, objstore.ErrCredentialUnchanged):
+		jsonError(w, http.StatusConflict,
+			"that is the key this app is already using — a rotation needs a key you have just created, not the current one")
+		return true
+	case errors.Is(err, objstore.ErrSuppliedIsConsoleKey):
+		jsonError(w, http.StatusBadRequest,
+			"that is this deployment's own store-admin key — it opens every app's bucket, so it must not be delivered to one app; create a key of its own")
+		return true
+	case errors.Is(err, objstore.ErrPolicyNotEnforced):
+		jsonError(w, http.StatusBadGateway,
+			"this store did not enforce the bucket policy CARLOS wrote, so the supplied key would not be confined to this app's bucket — nothing was delivered; check CARLOS_STORE_PRINCIPAL_TEMPLATE matches how this provider spells principals, or set CARLOS_STORE_BUCKET_POLICY=off to grant without per-bucket isolation")
+		return true
+	case errors.Is(err, objstore.ErrNotAdopter):
+		// A wiring bug in this build, not anything the operator did.
+		log.Printf("console: api store: backend %q reports it cannot mint but implements no adopt path", s.cfg.StoreDeployment.Backend)
+		jsonError(w, http.StatusInternalServerError,
+			"this console's storage backend is misconfigured — it can neither mint a key nor accept one")
+		return true
+	}
+	return false
+}
+
 // handleAPIStoreGrant answers `carlos store grant`: provision the declared
 // store and deliver its credentials. THIS IS THE AUTHORITY DOOR — the one
 // request in the whole API that creates a bucket, mints an IAM key and starts
@@ -520,10 +605,13 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// The body carries one optional field: a bucket to ADOPT instead of
-	// minting. `{}` is the ordinary request, as on the create door.
+	// The body carries a bucket to ADOPT instead of minting, and — only for a
+	// backend with no credential API — the key pair the operator created by
+	// hand. `{}` is the ordinary request, as on the create door.
 	var req struct {
-		Bucket string `json:"bucket"`
+		Bucket      string `json:"bucket"`
+		AccessKeyID string `json:"access_key_id"`
+		SecretKey   string `json:"secret_key"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -537,8 +625,12 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
 	defer cancel()
 	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, addr, bucket, time.Now())
+		pub, acct.Sqid, app, addr,
+		objstore.GrantOpts{AdoptBucket: bucket, Credential: storeSuppliedCredential(req.AccessKeyID, req.SecretKey)},
+		time.Now())
 	switch {
+	case s.storeCredentialRefusal(w, err):
+		return
 	case errors.Is(err, objstore.ErrNotDeclared):
 		// The operator's verb never invents the member's half: the env prefix
 		// is the member's choice and there is nothing to deliver into.
@@ -593,13 +685,26 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// No body: a rotation has no arguments, and handleAPIRestart — the other
-	// verb whose whole request is "do the thing to this app" — reads none
-	// either, so a CLI can POST with nothing at all.
+	// The body is empty on a minting backend — a rotation there has no
+	// arguments, and handleAPIRestart, the other verb whose whole request is
+	// "do the thing to this app", reads none either, so a CLI can POST with
+	// nothing at all. On a backend with no credential API it carries the
+	// replacement pair the operator made by hand, because there is nothing
+	// here that could produce one.
+	var req struct {
+		AccessKeyID string `json:"access_key_id"`
+		SecretKey   string `json:"secret_key"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
-	rec, err := objstore.Rotate(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, time.Now())
+	rec, err := objstore.Rotate(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app,
+		storeSuppliedCredential(req.AccessKeyID, req.SecretKey), time.Now())
 	switch {
+	case s.storeCredentialRefusal(w, err):
+		return
 	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):
 		// Rotation edits an existing estate; it never creates one, because the
 		// coordinates it reseals come from the record and there is no

@@ -17,7 +17,7 @@ import (
 // default credential chain loads without ever making a call), and the
 // returned value must satisfy Provisioner.
 func TestNewAWSProvisioner(t *testing.T) {
-	p, err := NewAWSProvisioner(context.Background(), "eu-west-1", "")
+	p, err := NewAWSProvisioner(context.Background(), S3Config{Region: "eu-west-1"})
 	if err != nil {
 		t.Fatalf("NewAWSProvisioner: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestNewAWSProvisioner(t *testing.T) {
 // the unexported s3 field because this is the only seam that observes what
 // awss3.NewFromConfig actually built, short of a live request.
 func TestNewAWSProvisionerEndpointOptions(t *testing.T) {
-	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "http://127.0.0.1:9000")
+	prov, err := NewAWSProvisioner(context.Background(), S3Config{Region: "eu-west-1", Endpoint: "http://127.0.0.1:9000"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestNewAWSProvisionerEndpointOptions(t *testing.T) {
 // endpoint) leaves those four options untouched, matching s3compat.Options'
 // own no-op guarantee for a client that talks to real S3.
 func TestNewAWSProvisionerNoEndpointOptions(t *testing.T) {
-	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "")
+	prov, err := NewAWSProvisioner(context.Background(), S3Config{Region: "eu-west-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +92,7 @@ type stubS3 struct {
 	t *testing.T
 
 	createBucket  func(*awss3.CreateBucketInput) (*awss3.CreateBucketOutput, error)
+	headBucket    func(*awss3.HeadBucketInput) (*awss3.HeadBucketOutput, error)
 	deleteBucket  func(*awss3.DeleteBucketInput) (*awss3.DeleteBucketOutput, error)
 	listObjectsV2 func(*awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error)
 	deleteObjects func(*awss3.DeleteObjectsInput) (*awss3.DeleteObjectsOutput, error)
@@ -102,6 +103,13 @@ func (s *stubS3) CreateBucket(_ context.Context, in *awss3.CreateBucketInput, _ 
 		s.t.Fatal("unexpected CreateBucket call")
 	}
 	return s.createBucket(in)
+}
+
+func (s *stubS3) HeadBucket(_ context.Context, in *awss3.HeadBucketInput, _ ...func(*awss3.Options)) (*awss3.HeadBucketOutput, error) {
+	if s.headBucket == nil {
+		s.t.Fatal("unexpected HeadBucket call")
+	}
+	return s.headBucket(in)
 }
 
 func (s *stubS3) DeleteBucket(_ context.Context, in *awss3.DeleteBucketInput, _ ...func(*awss3.Options)) (*awss3.DeleteBucketOutput, error) {
@@ -205,7 +213,7 @@ func TestDeleteKeyAbsentIsNil(t *testing.T) {
 			return nil, &iamtypes.NoSuchEntityException{Message: aws.String("gone")}
 		},
 	}}
-	if err := p.DeleteKey(context.Background(), "u1", "AKIAABSENT"); err != nil {
+	if err := p.DeleteKey(context.Background(), Target{Principal: "u1", Bucket: "b1"}, "AKIAABSENT"); err != nil {
 		t.Fatalf("DeleteKey on absent key: %v", err)
 	}
 }
@@ -240,7 +248,7 @@ func TestDeleteUserAbsentIsNilAndOrdered(t *testing.T) {
 		},
 	}
 	p := &awsProvisioner{iam: stub}
-	if err := p.DeleteUser(context.Background(), "u1"); err != nil {
+	if err := p.DeleteUser(context.Background(), Target{Principal: "u1", Bucket: "b1"}); err != nil {
 		t.Fatalf("DeleteUser on absent user: %v", err)
 	}
 	want := []string{"list", "deleteKey:AKIAPENDING", "deletePolicy", "deleteUser"}
@@ -261,7 +269,7 @@ func TestReapKeysAbsentUserIsNil(t *testing.T) {
 			return nil, &iamtypes.NoSuchEntityException{Message: aws.String("gone")}
 		},
 	}}
-	if err := p.ReapKeys(context.Background(), "ghost", []string{"keep-me"}); err != nil {
+	if err := p.ReapKeys(context.Background(), Target{Principal: "ghost", Bucket: "b1"}, []string{"keep-me"}); err != nil {
 		t.Fatalf("ReapKeys on absent user: %v", err)
 	}
 }
@@ -285,7 +293,7 @@ func TestReapKeysDeletesUnkept(t *testing.T) {
 			return &iam.DeleteAccessKeyOutput{}, nil
 		},
 	}}
-	if err := p.ReapKeys(context.Background(), "u1", []string{"KEEP"}); err != nil {
+	if err := p.ReapKeys(context.Background(), Target{Principal: "u1", Bucket: "b1"}, []string{"KEEP"}); err != nil {
 		t.Fatal(err)
 	}
 	if !deleted["REAP1"] || !deleted["REAP2"] {
@@ -301,11 +309,11 @@ func TestReapKeysDeletesUnkept(t *testing.T) {
 // s3types.NoSuchBucket) — teardown resume after a crash between DeleteBucket
 // and DeleteUser re-runs EmptyBucket on a gone bucket.
 func TestEmptyBucketAbsentIsNil(t *testing.T) {
-	p := &awsProvisioner{s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{s3: &stubS3{t: t,
 		listObjectsV2: func(*awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
 			return nil, &smithyAPIErrorStub{code: "NoSuchBucket", msg: "The specified bucket does not exist"}
 		},
-	}}
+	}}}
 	if err := p.EmptyBucket(context.Background(), "gone-bucket"); err != nil {
 		t.Fatalf("EmptyBucket on absent bucket: %v", err)
 	}
@@ -314,11 +322,11 @@ func TestEmptyBucketAbsentIsNil(t *testing.T) {
 // Same, but via the typed s3types.NoSuchBucket rather than a generic
 // smithy.APIError — both forms must be recognized.
 func TestEmptyBucketAbsentTypedErrorIsNil(t *testing.T) {
-	p := &awsProvisioner{s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{s3: &stubS3{t: t,
 		listObjectsV2: func(*awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
 			return nil, &s3types.NoSuchBucket{Message: aws.String("gone")}
 		},
-	}}
+	}}}
 	if err := p.EmptyBucket(context.Background(), "gone-bucket"); err != nil {
 		t.Fatalf("EmptyBucket on absent bucket (typed): %v", err)
 	}
@@ -335,7 +343,7 @@ func TestEmptyBucketBatchesAndPaginates(t *testing.T) {
 
 	var listCalls int
 	var deleteBatchSizes []int
-	p := &awsProvisioner{s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{s3: &stubS3{t: t,
 		listObjectsV2: func(in *awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
 			listCalls++
 			if listCalls == 1 {
@@ -357,7 +365,7 @@ func TestEmptyBucketBatchesAndPaginates(t *testing.T) {
 			deleteBatchSizes = append(deleteBatchSizes, len(in.Delete.Objects))
 			return &awss3.DeleteObjectsOutput{}, nil
 		},
-	}}
+	}}}
 	if err := p.EmptyBucket(context.Background(), "b1"); err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +390,7 @@ func TestEmptyBucketBatchesAndPaginates(t *testing.T) {
 // swallowed this would hang forever retrying DeleteBucket's later
 // BucketNotEmpty with no clue which object is stuck.
 func TestEmptyBucketSurfacesPerKeyDeleteErrors(t *testing.T) {
-	p := &awsProvisioner{s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{s3: &stubS3{t: t,
 		listObjectsV2: func(*awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
 			return &awss3.ListObjectsV2Output{
 				Contents: []s3types.Object{
@@ -399,7 +407,7 @@ func TestEmptyBucketSurfacesPerKeyDeleteErrors(t *testing.T) {
 				},
 			}, nil
 		},
-	}}
+	}}}
 	err := p.EmptyBucket(context.Background(), "b1")
 	if err == nil {
 		t.Fatal("expected an error from a DeleteObjects batch with populated Errors, got nil")
@@ -412,11 +420,11 @@ func TestEmptyBucketSurfacesPerKeyDeleteErrors(t *testing.T) {
 
 // DeleteBucket on an absent bucket must be nil.
 func TestDeleteBucketAbsentIsNil(t *testing.T) {
-	p := &awsProvisioner{s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{s3: &stubS3{t: t,
 		deleteBucket: func(*awss3.DeleteBucketInput) (*awss3.DeleteBucketOutput, error) {
 			return nil, &s3types.NoSuchBucket{Message: aws.String("gone")}
 		},
-	}}
+	}}}
 	if err := p.DeleteBucket(context.Background(), "gone-bucket"); err != nil {
 		t.Fatalf("DeleteBucket on absent bucket: %v", err)
 	}
@@ -425,11 +433,11 @@ func TestDeleteBucketAbsentIsNil(t *testing.T) {
 // EnsureBucket treats BucketAlreadyOwnedByYou as success and answers the
 // configured region.
 func TestEnsureBucketAlreadyOwnedByYou(t *testing.T) {
-	p := &awsProvisioner{region: "eu-west-1", s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{cfg: S3Config{Region: "eu-west-1"}, s3: &stubS3{t: t,
 		createBucket: func(*awss3.CreateBucketInput) (*awss3.CreateBucketOutput, error) {
 			return nil, &s3types.BucketAlreadyOwnedByYou{Message: aws.String("already yours")}
 		},
-	}}
+	}}}
 	region, err := p.EnsureBucket(context.Background(), "b1")
 	if err != nil {
 		t.Fatalf("EnsureBucket on already-owned bucket: %v", err)
@@ -443,12 +451,12 @@ func TestEnsureBucketAlreadyOwnedByYou(t *testing.T) {
 // with no LocationConstraint value of its own).
 func TestEnsureBucketUsEast1NoLocationConstraint(t *testing.T) {
 	var gotConstraint bool
-	p := &awsProvisioner{region: "us-east-1", s3: &stubS3{t: t,
+	p := &awsProvisioner{s3Buckets: s3Buckets{cfg: S3Config{Region: "us-east-1"}, s3: &stubS3{t: t,
 		createBucket: func(in *awss3.CreateBucketInput) (*awss3.CreateBucketOutput, error) {
 			gotConstraint = in.CreateBucketConfiguration != nil
 			return &awss3.CreateBucketOutput{}, nil
 		},
-	}}
+	}}}
 	if _, err := p.EnsureBucket(context.Background(), "b1"); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +487,7 @@ func TestEnsureUserAlreadyExists(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1")
+	arn, err := p.EnsureUser(context.Background(), Target{Principal: "u1", Bucket: "b1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +520,7 @@ func TestEnsureUserFresh(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1")
+	arn, err := p.EnsureUser(context.Background(), Target{Principal: "u1", Bucket: "b1"})
 	if err != nil {
 		t.Fatal(err)
 	}

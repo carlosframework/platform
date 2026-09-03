@@ -41,9 +41,15 @@
 // platform.carlosframework.com for CLI tokens, is simply left off).
 //
 // Object storage (issue #55) is off unless CARLOS_STORE_BACKEND is set, in
-// which case it must be "aws" and CARLOS_STORE_REGION and
-// CARLOS_STORE_BUCKET_PREFIX are required (CARLOS_STORE_ENDPOINT is optional
-// — set it for an S3-compatible backend). CARLOS_STORE_OPERATORS
+// which case it is one of "aws", "linode", "b2" or "s3" (see storeBackend)
+// and CARLOS_STORE_REGION and CARLOS_STORE_BUCKET_PREFIX are required.
+// CARLOS_STORE_ENDPOINT is optional for aws and required for the other three;
+// CARLOS_STORE_ACCESS_KEY/CARLOS_STORE_SECRET_KEY are this console's own
+// store-admin pair (optional in general, required for "s3"). Each non-AWS
+// backend adds the credentials for its own API: CARLOS_STORE_LINODE_TOKEN,
+// CARLOS_STORE_B2_KEY_ID + CARLOS_STORE_B2_APP_KEY, and for "s3" the
+// bucket-policy settings CARLOS_STORE_PRINCIPAL_TEMPLATE and
+// CARLOS_STORE_BUCKET_POLICY. CARLOS_STORE_OPERATORS
 // (comma-separated addresses) gates the GRANT door only — rotate is the
 // member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
@@ -257,7 +263,7 @@ func serve() {
 		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
 	}
 	st := openConsoleDB()
-	storeProvisioner, storeDeployment := storeBackend()
+	storeProvisioner, storeDeployment, storeAdmin := storeBackend()
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	srv, err := console.NewServer(console.Config{
@@ -281,6 +287,7 @@ func serve() {
 		DenyDomains:      denyDomains(),
 		StoreProvisioner: storeProvisioner,
 		StoreDeployment:  storeDeployment,
+		StoreAdmin:       storeAdmin,
 		StoreOperators:   storeOperators(),
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
@@ -473,10 +480,25 @@ func appsDomain() string {
 }
 
 // storeBackend builds the object-storage half of the console's config from
-// CARLOS_STORE_* (issue #55): the Provisioner that creates buckets and mints
-// keys, and the deployment-wide coordinates every store inherits. Unset
-// CARLOS_STORE_BACKEND is a legal deployment — members may still declare
-// stores, and the operator doors refuse with a nil provisioner.
+// CARLOS_STORE_* (issue #55): the Provisioner that creates buckets and issues
+// keys, the deployment-wide coordinates every store inherits, and this
+// console's own store-admin credential. Unset CARLOS_STORE_BACKEND is a legal
+// deployment — members may still declare stores, and the operator doors
+// refuse with a nil provisioner.
+//
+// FOUR BACKENDS, and what separates them is only ever the credential half —
+// the bucket half is plain S3 everywhere (objstore's Provisioner doc):
+//
+//	aws     S3 + IAM. Mints a per-app IAM user with an inline policy.
+//	linode  S3 + Linode's object-storage keys API. Mints a per-app key
+//	        scoped by bucket_access. Needs CARLOS_STORE_LINODE_TOKEN.
+//	b2      S3 + Backblaze's application keys API. Mints a per-app key
+//	        scoped to one bucket id. Needs CARLOS_STORE_B2_KEY_ID and
+//	        CARLOS_STORE_B2_APP_KEY.
+//	s3      any S3-compatible store with NO credential API — Hetzner above
+//	        all, whose keys exist only in its web console. CARLOS cannot
+//	        mint here, so an operator supplies the key pair at grant time and
+//	        the backend confines it with a bucket policy.
 //
 // EVERY DEFECT IS FATAL HERE, at boot, rather than surfaced as a refusal
 // later, and the backend name most of all: a typo'd backend that fell back to
@@ -484,22 +506,28 @@ func appsDomain() string {
 // object storage" to an operator who configured one — the single most
 // confusing answer available, on the box least able to explain it. The
 // coordinates are fatal for a harder reason: region and bucket prefix are
-// stamped into the bucket names and IAM policies this console creates, so a
+// stamped into the bucket names and policies this console creates, so a
 // console booted without them would create an estate somewhere the operator
 // did not choose, and the RECORD would then say that is where the app's data
-// lives. CARLOS_STORE_ENDPOINT stays optional: an empty endpoint is what
-// "real AWS S3" means (objstore.NewAWSProvisioner).
-func storeBackend() (objstore.Provisioner, objstore.Deployment) {
+// lives.
+//
+// CARLOS_STORE_ENDPOINT stays optional for aws — an empty endpoint is what
+// "real AWS S3" means — and is REQUIRED for the other three, which have no
+// meaning against AWS's own endpoint and would otherwise silently point a
+// Linode or Hetzner deployment at S3.
+func storeBackend() (objstore.Provisioner, objstore.Deployment, objstore.Credential) {
 	backend := strings.TrimSpace(os.Getenv("CARLOS_STORE_BACKEND"))
 	if backend == "" {
-		return nil, objstore.Deployment{}
+		return nil, objstore.Deployment{}, objstore.Credential{}
 	}
-	if backend != "aws" {
-		log.Fatalf("console: CARLOS_STORE_BACKEND %q is not a backend this build knows — the only value is \"aws\" (leave it unset for a deployment with no object storage)", backend)
+	switch backend {
+	case "aws", "linode", "b2", "s3":
+	default:
+		log.Fatalf("console: CARLOS_STORE_BACKEND %q is not a backend this build knows — the values are \"aws\", \"linode\", \"b2\" and \"s3\" (any S3-compatible store whose keys an operator supplies by hand, e.g. Hetzner); leave it unset for a deployment with no object storage", backend)
 	}
 	region := strings.TrimSpace(os.Getenv("CARLOS_STORE_REGION"))
 	if region == "" {
-		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_REGION (the region buckets are created in, e.g. eu-west-1)")
+		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_REGION (the region buckets are created in, e.g. eu-west-1 for aws, nbg1 for Hetzner, us-east for Backblaze)")
 	}
 	prefix := strings.TrimSpace(os.Getenv("CARLOS_STORE_BUCKET_PREFIX"))
 	if prefix == "" {
@@ -516,11 +544,86 @@ func storeBackend() (objstore.Provisioner, objstore.Deployment) {
 		log.Fatalf("console: CARLOS_STORE_BUCKET_PREFIX %q cannot start an S3 bucket name — lowercase letters, digits, dots and hyphens only, starting alphanumeric (e.g. carlos-)", prefix)
 	}
 	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
-	p, err := objstore.NewAWSProvisioner(context.Background(), region, endpoint)
+	if backend != "aws" && endpoint == "" {
+		log.Fatalf("console: CARLOS_STORE_BACKEND=%s — also set CARLOS_STORE_ENDPOINT (the store's own S3 endpoint, e.g. https://nbg1.your-objectstorage.com; only the aws backend may leave it unset)", backend)
+	}
+	// The console's own store-admin credential. Optional in general — empty
+	// means the ambient AWS chain, which is right when the store and the
+	// control-plane bucket are the same provider — and mandatory for the s3
+	// backend, which has to name itself in the bucket policies it writes
+	// (NewSuppliedProvisioner says why). Both halves or neither: a half-set
+	// pair is a typo that would otherwise fall back to the ambient chain and
+	// look like a permissions problem hours later.
+	cred := objstore.Credential{
+		AccessKeyID: strings.TrimSpace(os.Getenv("CARLOS_STORE_ACCESS_KEY")),
+		SecretKey:   strings.TrimSpace(os.Getenv("CARLOS_STORE_SECRET_KEY")),
+	}
+	if (cred.AccessKeyID == "") != (cred.SecretKey == "") {
+		log.Fatal("console: set both CARLOS_STORE_ACCESS_KEY and CARLOS_STORE_SECRET_KEY, or neither (neither = this console's ambient AWS credentials)")
+	}
+	cfg := objstore.S3Config{
+		Region: region, Endpoint: endpoint,
+		AccessKeyID: cred.AccessKeyID, SecretKey: cred.SecretKey,
+	}
+	ctx := context.Background()
+	var (
+		p   objstore.Provisioner
+		err error
+	)
+	switch backend {
+	case "aws":
+		p, err = objstore.NewAWSProvisioner(ctx, cfg)
+	case "linode":
+		token := strings.TrimSpace(os.Getenv("CARLOS_STORE_LINODE_TOKEN"))
+		if token == "" {
+			log.Fatal("console: CARLOS_STORE_BACKEND=linode — also set CARLOS_STORE_LINODE_TOKEN (a Linode API v4 personal access token with object-storage read/write, which is what mints each app's scoped key)")
+		}
+		p, err = objstore.NewLinodeProvisioner(ctx, cfg, token)
+	case "b2":
+		keyID := strings.TrimSpace(os.Getenv("CARLOS_STORE_B2_KEY_ID"))
+		appKey := strings.TrimSpace(os.Getenv("CARLOS_STORE_B2_APP_KEY"))
+		if keyID == "" || appKey == "" {
+			log.Fatal("console: CARLOS_STORE_BACKEND=b2 — also set CARLOS_STORE_B2_KEY_ID and CARLOS_STORE_B2_APP_KEY (a Backblaze application key allowed to create keys, which is what mints each app's bucket-scoped key)")
+		}
+		p, err = objstore.NewB2Provisioner(ctx, cfg, keyID, appKey)
+	case "s3":
+		p, err = objstore.NewSuppliedProvisioner(ctx, cfg, storeSuppliedConfig())
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
-	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix}
+	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix}, cred
+}
+
+// storeSuppliedConfig reads the two settings only the "s3" backend has, both
+// of which describe the STORE rather than CARLOS.
+//
+// CARLOS_STORE_PRINCIPAL_TEMPLATE is how this provider spells a principal in
+// a bucket policy. The default suits Ceph RGW and Minio; Hetzner scopes the
+// name by project, so a Hetzner deployment sets
+// "arn:aws:iam:::user/p1234567:{key}". Getting it wrong is caught at the
+// first grant rather than assumed — the backend proves the policy it wrote is
+// actually enforced before it delivers anything — so this is a value an
+// operator can set by trying it.
+//
+// CARLOS_STORE_BUCKET_POLICY=off is the deliberate escape hatch for a store
+// with no usable policy support. It is a real reduction in what a grant
+// promises (every app's key reaches every app's bucket), so it must be typed
+// out, it is refused as a silent default, and `carlos store status` reports
+// the deployment's isolation as "none" wherever it is set.
+func storeSuppliedConfig() objstore.SuppliedConfig {
+	policy := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_STORE_BUCKET_POLICY")))
+	switch policy {
+	case "", "on":
+		policy = "on"
+	case "off":
+	default:
+		log.Fatalf("console: CARLOS_STORE_BUCKET_POLICY %q is not a value — use \"on\" (the default: confine each app's key to its own bucket) or \"off\" (grant without per-bucket isolation)", policy)
+	}
+	return objstore.SuppliedConfig{
+		PrincipalTemplate: strings.TrimSpace(os.Getenv("CARLOS_STORE_PRINCIPAL_TEMPLATE")),
+		EnforcePolicy:     policy == "on",
+	}
 }
 
 // storeOperators parses CARLOS_STORE_OPERATORS (comma-separated addresses) —

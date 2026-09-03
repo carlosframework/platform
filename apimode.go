@@ -1535,14 +1535,27 @@ type apiStoreGrantBlock struct {
 }
 
 type apiStoreProvisioned struct {
-	Bucket    string    `json:"bucket"`
-	Region    string    `json:"region"`
-	Endpoint  string    `json:"endpoint,omitempty"`
-	IAMUser   string    `json:"iam_user"`
-	UserARN   string    `json:"user_arn"`
-	KeyID     string    `json:"key_id"`
-	PrevKeyID string    `json:"prev_key_id,omitempty"`
-	At        time.Time `json:"at"`
+	Bucket   string `json:"bucket"`
+	Region   string `json:"region"`
+	Endpoint string `json:"endpoint,omitempty"`
+	// Principal/PrincipalRef keep the iam_user/user_arn JSON keys the server
+	// still writes; the Go names say what they hold on a backend with no IAM
+	// (a key label on Linode and B2, "bucket-policy:<bucket>" on s3).
+	Principal    string    `json:"iam_user"`
+	PrincipalRef string    `json:"user_arn"`
+	KeyID        string    `json:"key_id"`
+	PrevKeyID    string    `json:"prev_key_id,omitempty"`
+	At           time.Time `json:"at"`
+}
+
+// apiStoreCredential is the operator-supplied key pair the grant and rotate
+// requests carry on a backend with no credential API. Omitted entirely when
+// blank, so an ordinary grant still sends the `{}`-shaped body those doors
+// document — and so a secret never appears in a request that did not need
+// one.
+type apiStoreCredential struct {
+	AccessKeyID string `json:"access_key_id,omitempty"`
+	SecretKey   string `json:"secret_key,omitempty"`
 }
 
 type apiStoreReply struct {
@@ -1554,6 +1567,15 @@ type apiStoreReply struct {
 	EnvNames      []string             `json:"env_names"`
 	PendingFinish bool                 `json:"pending_finish"`
 	MissingVars   []string             `json:"missing_vars"`
+	// MintsKeys and Isolation describe the DEPLOYMENT's backend, not this
+	// app's store: whether the console can create a key at all, and what
+	// confines a delivered one to this app's bucket ("credential",
+	// "bucket-policy", "none"; "" from a console that has no backend, or an
+	// older one that did not send them). They change what the member's next
+	// command is, which is why a wire client carries them at all — see
+	// printStoreStatus.
+	MintsKeys bool   `json:"mints_keys"`
+	Isolation string `json:"isolation"`
 }
 
 // storeCreate asks the console to declare (or re-declare) a store for app,
@@ -1614,10 +1636,11 @@ func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app string) (apiSt
 // bucket == "" mints a fresh bucket; a non-empty bucket asks the walk to
 // ADOPT that existing one instead. Same omitempty shape as storeCreate's
 // prefix: a bare `--app x` with no `--bucket` sends `{}`.
-func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket string) (apiStoreReply, error) {
+func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket string, cred apiStoreCredential) (apiStoreReply, error) {
 	in := struct {
 		Bucket string `json:"bucket,omitempty"`
-	}{bucket}
+		apiStoreCredential
+	}{bucket, cred}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store/grant"), in)
 	if err != nil {
 		return apiStoreReply{}, err
@@ -1640,12 +1663,12 @@ func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket stri
 // rather than by a body field, matching the server's own route table
 // (internal/console/authcli.go) and restart's "no body, the whole request is
 // which door you POST to" shape (handleAPIStoreRotate's doc comment).
-func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, finish bool) (apiStoreReply, error) {
+func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, finish bool, cred apiStoreCredential) (apiStoreReply, error) {
 	tail := "/store/rotate"
 	if finish {
 		tail = "/store/rotate/finish"
 	}
-	status, body, err := s.postJSON(ctx, apiPath(a, app, tail), struct{}{})
+	status, body, err := s.postJSON(ctx, apiPath(a, app, tail), cred)
 	if err != nil {
 		return apiStoreReply{}, err
 	}

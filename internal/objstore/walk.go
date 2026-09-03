@@ -43,9 +43,75 @@ var ErrNotProvisioned = errors.New("objstore: store is not provisioned")
 // already did, has a different picture of the estate than the estate does.
 var ErrNoPendingFinish = errors.New("objstore: no pending key to finish")
 
-// UserPath is the IAM path every store principal lives under, so an operator
-// (or a policy) can name the whole population in one place.
-const UserPath = "/carlos-store/"
+// refuseUnwantedCredential rejects a supplied key pair aimed at a backend
+// that mints its own. It runs FIRST in every walk that takes one, ahead of
+// even reading whether there is any work to do, because it is a statement
+// about the CALLER's request rather than about the store: the secret has
+// already been typed and sent, so the answer must be the same whether or not
+// the walk would otherwise have done anything.
+func refuseUnwantedCredential(p Provisioner, cred *Credential) error {
+	if p.Capabilities().MintsKeys && cred != nil {
+		return ErrCredentialNotWanted
+	}
+	return nil
+}
+
+// requireCredential is the other half: a backend with no credential API needs
+// the operator's pair, and this is where a walk that is actually going to
+// provision something says so.
+//
+// It runs LATE enough to skip a walk with nothing to do — re-running a grant
+// over a healthy store is a no-op, and demanding a key pair for a no-op would
+// make the repair command unusable as the safe idempotent thing it is — and
+// EARLY enough that a walk which will act has not yet acted. Between those
+// two constraints there is exactly one place, and it is before EnsureBucket.
+//
+// The earliness matters more here than it would on a minting backend. There,
+// a failed mint is repaired by re-running the command a second later. Here the
+// repair is a person opening the provider's web console and creating a key —
+// minutes, in another window, possibly somebody else entirely — and the store
+// must be exactly as they left it when they get back. So a walk that stops
+// here has spent nothing, moved nothing, and written nothing.
+func requireCredential(p Provisioner, cred *Credential) error {
+	if p.Capabilities().MintsKeys {
+		return nil
+	}
+	if cred == nil || cred.AccessKeyID == "" || cred.SecretKey == "" {
+		return ErrCredentialRequired
+	}
+	if _, ok := p.(CredentialAdopter); !ok {
+		return ErrNotAdopter
+	}
+	return nil
+}
+
+// keyFor produces the credential a walk is about to deliver: minted by the
+// backend, or adopted from the operator when the backend has no credential
+// API. requireCredential has already settled which of those applies, so the
+// fork here is a branch on the same capability rather than a second policy.
+//
+// The adopt path returns the operator's OWN pair as the delivered one. That
+// is the honest thing for it to return — nothing was created, so nothing new
+// exists to hand over — and it is why the record's KeyID on such a backend
+// names a key this console cannot delete, which Teardown and RotateFinish
+// both have to know (and do).
+func keyFor(ctx context.Context, p Provisioner, t Target, cred *Credential) (id, secret string, err error) {
+	if p.Capabilities().MintsKeys {
+		id, secret, err = p.MintKey(ctx, t)
+		if err != nil {
+			return "", "", fmt.Errorf("objstore: mint key for %s: %w", t.Principal, err)
+		}
+		return id, secret, nil
+	}
+	adopter, ok := p.(CredentialAdopter)
+	if !ok {
+		return "", "", ErrNotAdopter
+	}
+	if err := adopter.AdoptKey(ctx, t, *cred); err != nil {
+		return "", "", fmt.Errorf("objstore: adopt supplied credential for %s: %w", t.Bucket, err)
+	}
+	return cred.AccessKeyID, cred.SecretKey, nil
+}
 
 // Deployment is the per-deployment backend configuration the walks need: who
 // provisions (Backend), where (Region), an optional non-AWS Endpoint
@@ -124,15 +190,38 @@ var bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 // 9 reuses this function, so the API's refusal and the walk's cannot drift).
 func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 
+// GrantOpts carries the two choices an operator can make at grant time. Both
+// are absent in the ordinary grant, which is why they are a struct rather
+// than two more positional arguments on an already long call.
+type GrantOpts struct {
+	// AdoptBucket names an existing bucket to adopt instead of minting one.
+	// Honoured only on the FIRST grant, since the recorded bucket is what the
+	// app's data is in.
+	AdoptBucket string
+
+	// Credential is the key pair an operator supplies for a backend that has
+	// no credential API of its own (Capabilities.MintsKeys false — Hetzner).
+	// Nil for every minting backend, where supplying one would be a secret
+	// travelling for no reason; ErrCredentialRequired when it is nil and the
+	// backend needed it.
+	Credential *Credential
+}
+
 // Grant provisions the declared store and delivers its credentials, in spec
 // §5 order. It is idempotent: a healthy provisioned store makes a re-run a
 // no-op (no fresh key, no rewrite), and an unhealthy one — a crash anywhere
-// in the sequence — is repaired by walking it again. adoptBucket names an
-// existing bucket to adopt instead of minting one; it is honoured only on the
-// FIRST grant, since the recorded bucket is what the app's data is in.
+// in the sequence — is repaired by walking it again.
 func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, actor, adoptBucket string, now time.Time) (*Record, error) {
-	// 1. resolve + write the grant block
+	sealPub *ecdh.PublicKey, acct, app, actor string, opts GrantOpts, now time.Time) (*Record, error) {
+	adoptBucket := opts.AdoptBucket
+	// A key pair this backend never asked for is refused before anything at
+	// all, including the read: it is the caller's mistake, and the answer must
+	// not depend on what the store happens to look like.
+	if err := refuseUnwantedCredential(p, opts.Credential); err != nil {
+		return nil, err
+	}
+	// 1. resolve the bucket. The grant block that records it is written a few
+	// steps down, once every refusal that costs nothing has had its say.
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return nil, err
@@ -153,12 +242,6 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	if !ValidBucketName(bucket) {
 		return nil, fmt.Errorf("objstore: invalid bucket name %q", bucket)
 	}
-	if rec.Grant == nil {
-		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, At: now, By: actor}
-		if etag, err = Put(ctx, s, acct, app, rec, etag); err != nil {
-			return nil, err
-		}
-	}
 	// Idempotence short-circuit: "healthy" means the record says provisioned
 	// with THIS deployment's endpoint AND every delivered var is present, of
 	// the right kind, in config.json. Anything less and the walk runs, because
@@ -175,13 +258,39 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return rec, nil
 		}
 	}
+	// Past the short-circuit, this walk is going to provision. On a backend
+	// with no credential API that needs the operator's key pair, and this is
+	// the last moment at which refusing costs nothing — see requireCredential.
+	if err := requireCredential(p, opts.Credential); err != nil {
+		return nil, err
+	}
+	// The grant block is written HERE: after every refusal that costs nothing,
+	// and before the first backend call that costs something. Both halves of
+	// that are load-bearing.
+	//
+	// Before EnsureBucket, because §5's ordering rule is that nothing exists
+	// in a cloud account which no record names — a crash anywhere below leaves
+	// a record pointing at exactly the bucket this walk was building, which is
+	// what makes Teardown's "grant but no provisioned" branch able to find it.
+	//
+	// After the refusals, because a grant block is not free: release.PurgeApp
+	// reads one as "this app still has backend estate" and refuses the
+	// box-side auto-purge on the strength of it. A walk that refused before
+	// creating anything must not leave that mark behind.
+	if rec.Grant == nil {
+		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, At: now, By: actor}
+		if etag, err = Put(ctx, s, acct, app, rec, etag); err != nil {
+			return nil, err
+		}
+	}
 	// 2–3. backend resources
 	region, err := p.EnsureBucket(ctx, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
 	}
 	user := UserName(acct, app)
-	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket)
+	target := Target{Principal: user, Bucket: bucket}
+	ref, err := p.EnsureUser(ctx, target)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
@@ -190,16 +299,22 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	// failed config write — unrecoverable) or stranded by a crash between mint
 	// and record, which no record can name. Only list-and-delete finds both; a
 	// pending-finish key from an old rotation is kept for its explicit finish.
+	//
+	// On a non-minting backend the reap is a no-op by construction and the
+	// mint becomes an adopt: there is nothing this console created to be
+	// stranded, because every key on such a store was made by a human in the
+	// provider's own console. keyFor holds that fork in one place, so the
+	// steps around it read the same on every backend.
 	keep := []string(nil)
 	if rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "" {
 		keep = append(keep, rec.Provisioned.PrevKeyID)
 	}
-	if err := p.ReapKeys(ctx, user, keep); err != nil {
+	if err := p.ReapKeys(ctx, target, keep); err != nil {
 		return nil, fmt.Errorf("objstore: reap keys for %s: %w", user, err)
 	}
-	id, secret, err := p.MintKey(ctx, user)
+	id, secret, err := keyFor(ctx, p, target, opts.Credential)
 	if err != nil {
-		return nil, fmt.Errorf("objstore: mint key for %s: %w", user, err)
+		return nil, err
 	}
 	// 5. deliver — the secret's ONLY landing place (§7)
 	if err := writeEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret); err != nil {
@@ -214,7 +329,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		prev = rec.Provisioned.PrevKeyID
 	}
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
-		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
+		Principal: user, PrincipalRef: ref, KeyID: id, PrevKeyID: prev, At: now}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
@@ -262,8 +377,24 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 // names the key this walk started from, i.e. no other rotation landed in
 // between. A blind retry would clobber a concurrent rotate and strand ITS
 // delivered key, which is the exact failure the retry exists to prevent.
+// cred is the operator-supplied replacement pair on a backend with no
+// credential API (Hetzner): there, "rotate" means the operator made a fresh
+// key in the provider's console and is handing it over, and the two-key
+// overlap below is the SAME overlap — the old key stays live until finish —
+// with only the minting step swapped for an adopt. Nil on every minting
+// backend, where supplying one is refused outright (refuseUnwantedCredential).
 func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
-	acct, app string, now time.Time) (*Record, error) {
+	acct, app string, cred *Credential, now time.Time) (*Record, error) {
+	// Both gates at the top, before the pending-key delete in step one, which
+	// is destructive. There is no idempotence short-circuit in a rotation —
+	// every rotation acts — so unlike Grant there is nothing here to skip
+	// ahead of, and the two checks fall together.
+	if err := refuseUnwantedCredential(p, cred); err != nil {
+		return nil, err
+	}
+	if err := requireCredential(p, cred); err != nil {
+		return nil, err
+	}
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return nil, err
@@ -275,23 +406,31 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 		return nil, ErrNotDeclared // no prefix to deliver into
 	}
 	pr := rec.Provisioned
+	target := Target{Principal: pr.Principal, Bucket: pr.Bucket}
 	startKeyID := pr.KeyID // the key the app is holding, and the retry guard
 	// 1. finish the pending rotation late. The reap below would collect this
 	// key too, but doing it by name first keeps the intent legible and means
 	// a backend that refuses the delete stops the walk here, before a mint.
 	if pr.PrevKeyID != "" {
-		if err := p.DeleteKey(ctx, pr.IAMUser, pr.PrevKeyID); err != nil {
-			return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.IAMUser, err)
+		if err := p.DeleteKey(ctx, target, pr.PrevKeyID); err != nil {
+			return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.Principal, err)
 		}
 	}
 	// 2. collect anything no record names — only list-and-delete finds it.
-	if err := p.ReapKeys(ctx, pr.IAMUser, []string{pr.KeyID}); err != nil {
-		return nil, fmt.Errorf("objstore: reap keys for %s: %w", pr.IAMUser, err)
+	if err := p.ReapKeys(ctx, target, []string{pr.KeyID}); err != nil {
+		return nil, fmt.Errorf("objstore: reap keys for %s: %w", pr.Principal, err)
 	}
 	// 3. mint into the now-guaranteed free slot
-	id, secret, err := p.MintKey(ctx, pr.IAMUser)
+	id, secret, err := keyFor(ctx, p, target, cred)
 	if err != nil {
-		return nil, fmt.Errorf("objstore: mint key for %s: %w", pr.IAMUser, err)
+		return nil, err
+	}
+	// A non-minting backend can be handed the key the app is ALREADY running
+	// on — an operator who pastes the current pair by mistake. Recording that
+	// as a rotation would make PrevKeyID and KeyID the same string, so the
+	// next finish would delete the live key. Nothing was rotated, so say so.
+	if id == pr.KeyID {
+		return nil, ErrCredentialUnchanged
 	}
 	// 4. deliver — same names, same single CAS write, same validation of the
 	// credential halves before sealing (writeEnv owns that rail).
@@ -349,8 +488,8 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 	if pr.PrevKeyID == "" {
 		return nil, ErrNoPendingFinish
 	}
-	if err := p.DeleteKey(ctx, pr.IAMUser, pr.PrevKeyID); err != nil {
-		return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.IAMUser, err)
+	if err := p.DeleteKey(ctx, Target{Principal: pr.Principal, Bucket: pr.Bucket}, pr.PrevKeyID); err != nil {
+		return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.Principal, err)
 	}
 	// Recorded after the delete: a record that forgot the key before the
 	// backend did would strand a live credential nothing names, which is the
@@ -426,7 +565,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 	bucket, user := "", UserName(acct, app)
 	switch {
 	case rec.Provisioned != nil:
-		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.IAMUser
+		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.Principal
 	default:
 		bucket = rec.Grant.Bucket
 	}
@@ -448,7 +587,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 	// DeleteUser reaps the keys and the inline policy, so the credential dies
 	// with the estate it was scoped to — no orphan principal keeps a key that
 	// names a bucket that no longer exists.
-	if err := p.DeleteUser(ctx, user); err != nil {
+	if err := p.DeleteUser(ctx, Target{Principal: user, Bucket: bucket}); err != nil {
 		return fmt.Errorf("objstore: delete user %s: %w", user, err)
 	}
 	// The delivered set goes even though the credentials behind it are already
