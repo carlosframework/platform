@@ -622,6 +622,20 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainGet)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
+	// The prefix-map publish (path-based routing): replace the WHOLE map of
+	// leading path segments a claimed hostname splits its traffic by. The
+	// tenant's own platform is the writer and the source of truth — it
+	// regenerates the map from its database and republishes it — which is
+	// why there is no per-prefix verb and no CLI writer at all.
+	//
+	// `Publish` ONLY, and deliberately narrower than the three doors above
+	// it: those carry `Instance` for compatibility with a router that has
+	// always re-attached its hostnames, and this door has no such history to
+	// preserve. Deciding which accounts' traffic leaves the legacy app is a
+	// deployment-shaped act, and an instance-scoped token has no business
+	// making it. Being new, it is not in TestInstanceRoleMatchesTodaysAppTokenReach's
+	// legacy map either — nothing to exempt, because nothing reached it before.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/domains/{host}/paths", svcrole.Allow(svcrole.Publish), s.handleAPIDomainPaths)
 	// App feature flags (apifeatures.go, #347). The read carries Instance
 	// because the app IS the consumer — its router reads its own switches
 	// with the CARLOS_INSTANCE_TOKEN, the same credential and the same

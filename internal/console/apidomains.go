@@ -5,15 +5,15 @@
 // the whole authorization; the agent's domains pass turns it into an alias
 // row, on the box that actually owns the route.
 //
-// Attach and detach go through domainsGate, below — the instance family's
-// principal, binding and readiness checks, but with the instance-verb
-// WORKLOAD budget swapped for a CONVERGENCE-RATE ceiling (domainsCeilingBurst,
-// spec §4a): a Pages hub with wildcard DNS makes no per-repo hostname call at
-// all, so gating attach/detach on the per-minute instance budget would uplift
-// a call that isn't the workload that budget was sized for. The exemption
-// applies to every principal, person and service alike — it was never about
-// who is calling, only about what the door is. A debugging session chasing a
-// 429 here wants domainsCeilingBurst, not cliInstanceBurst.
+// Attach, detach and the prefix-map publish go through domainsGate, below —
+// the instance family's principal, binding and readiness checks, but with the
+// instance-verb WORKLOAD budget swapped for a CONVERGENCE-RATE ceiling
+// (domainsCeilingBurst, spec §4a): a Pages hub with wildcard DNS makes no
+// per-repo hostname call at all, so gating these on the per-minute instance
+// budget would uplift a call that isn't the workload that budget was sized
+// for. The exemption applies to every principal, person and service alike —
+// it was never about who is calling, only about what the door is. A debugging
+// session chasing a 429 here wants domainsCeilingBurst, not cliInstanceBurst.
 //
 // The rest of the gate IS the instance family's, verbatim: the same bearer
 // shapes reach it, and every refusal before the ceiling is the same
@@ -527,6 +527,138 @@ func (s *Server) delegationCNAMEDelegated(ctx context.Context, host string) bool
 	}
 	want := "_acme-challenge." + host + "." + s.delegationZone
 	return strings.EqualFold(strings.TrimSuffix(got, "."), strings.TrimSuffix(want, "."))
+}
+
+// maxPathsBody is the byte cap on a prefix-map publish, and it is the ONE
+// door in this family that cannot live inside readJSON's 8KiB: the ceiling is
+// MaxPathsPerClaim entries, each a segment of up to 255 bytes pointing at a
+// hostname of up to 253, which is a legitimate ~5MB body. Sized with headroom
+// above that rather than to it, so the refusal a caller at the ceiling meets
+// is the 422 that NAMES the cap — never a 413 whose fix ("split the request")
+// is wrong advice for a map that is wholesale by contract.
+const maxPathsBody = 8 << 20
+
+// handleAPIDomainPaths answers `PUT /api/cli/apps/{account}/{app}/domains/{host}/paths`:
+// publish the WHOLE prefix map for a hostname the app already claims.
+//
+// Wholesale by contract. The caller regenerates the map from its own database
+// and publishes the result, so this replaces rather than merges — that is what
+// makes a republish a full repair and lets a removal express a rollback. There
+// is deliberately no per-prefix add or delete verb: two ways to write the same
+// state is two ways for it to drift from the caller's own.
+//
+// It writes ONE field of an existing claim and creates nothing, which is what
+// separates it from attach: a hostname this app does not already hold has no
+// prefix map to publish, and says so with the family's neutral 404.
+func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
+	p, acct, app, ok := s.domainsGate(w, r)
+	if !ok {
+		return
+	}
+	// Straight after domainsGate, exactly as the attach door places its own:
+	// after the family's byte-identical 404, before any read or write. A
+	// prefix map on the control plane's own hostname hands a slice of the
+	// console's URL space to another route — /admin served by whatever the
+	// account points it at — and that is not something a CI credential
+	// should be able to decide. SERVICE-ONLY, and the split is attach's: a
+	// person doing it is an ordinary operator act, a machine doing it is the
+	// console's own address being carved up by something with no standing.
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "publish path routes for it") {
+		return
+	}
+	principal := auditActor(p, acct)
+	// Shape-checked BEFORE the key builder, exactly as the detach and get
+	// doors do: a {host} segment arrives percent-decoded, so
+	// "..%2f..%2finstances.json" would reach ClaimKey as a path with
+	// separators in it. There is no path through this handler on which an
+	// unnormalized host reaches the store.
+	//
+	// And before the BODY, unlike attach — whose hostname arrives in the body
+	// and cannot be checked any earlier. Here the host is in the path, so
+	// checking it first means a request naming a malformed one is refused
+	// without first buffering up to maxPathsBody of it. No neutrality cost:
+	// this check reads the URL and nothing else, so its answer cannot depend
+	// on who holds the claim.
+	host, ok := domains.NormalizeAliasHost(r.PathValue("host"))
+	if !ok {
+		jsonError(w, http.StatusBadRequest, "invalid hostname")
+		return
+	}
+	// A POINTER to the map, so that an ABSENT paths field is refused rather
+	// than read as an empty one. The distinction matters here in a way it
+	// does not on a merging door: this write is wholesale, so a body whose
+	// field name is misspelled would otherwise be an empty publish — a silent
+	// clearing of every prefix on the hostname, answered with 200. An empty
+	// map is a legitimate instruction and still means exactly that; it just
+	// has to be said.
+	var in struct {
+		Paths *map[string]string `json:"paths"`
+	}
+	if !readJSONLimit(w, r, &in, maxPathsBody) {
+		return
+	}
+	if in.Paths == nil {
+		jsonError(w, http.StatusBadRequest,
+			"send the whole prefix map as {\"paths\": {...}} — {\"paths\": {}} is how you clear it")
+		return
+	}
+	paths := *in.Paths
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	changed, err := domains.SetClaimPaths(ctx, s.cfg.Releases, host, acct.Sqid, app, paths)
+	if errors.Is(err, domains.ErrTooManyPaths) {
+		jsonError(w, http.StatusUnprocessableEntity,
+			fmt.Sprintf("a hostname may carry at most %d path prefixes", domains.MaxPathsPerClaim))
+		return
+	} else if errors.Is(err, domains.ErrBadPathPrefix) {
+		jsonError(w, http.StatusUnprocessableEntity,
+			"each path prefix must be a single bare segment: \"paulca\", not \"/paulca\"")
+		return
+	} else if errors.Is(err, domains.ErrBadPathTarget) {
+		// The caller's error, not ours, so it must not land in the 502 below
+		// telling them to retry a body that will fail identically forever.
+		// The wrapped message names the offending entry — the one thing that
+		// makes a 10,000-entry map fixable.
+		jsonError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	} else if errors.Is(err, domains.ErrHostUnavailable) {
+		// The family's byte-identical 404 discipline, copied verbatim from
+		// setDomainCapabilities (not jsonError — a distinct shape here would
+		// itself be a tell): a caller who does not hold this claim cannot
+		// tell "somebody else holds it" from "nobody has claimed it".
+		http.NotFound(w, r)
+		return
+	} else if err != nil {
+		log.Printf("console: api domains paths %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not update the hostname's path routes — try again")
+		return
+	}
+	if changed {
+		// The COUNT, never the map: a published map runs to MaxPathsPerClaim
+		// entries, and an audit row is a sentence an operator reads, not a
+		// copy of the payload. What the trail has to answer is "who moved
+		// this hostname's routing, and when".
+		s.audit(acct, app, principal, "domain-paths",
+			fmt.Sprintf("published %d path prefixes for %s (cli)", len(paths), host))
+		// A box-consumed write like every other claim write here: the
+		// reconcile pass derives route_paths from this field, so announce it
+		// and the flipped accounts are serving seconds after the call
+		// instead of on the hour. Gated on `changed` for the reason
+		// SetClaimPaths has a no-op check at all — the caller republishes
+		// wholesale as a repair, and a bump per republish would keep every
+		// box converging onto nothing.
+		s.bumpSerial(ctx)
+	}
+	// The normalized host is the one thing the caller could not already
+	// know; the map it just sent is not echoed back, both because it is
+	// megabytes of the caller's own bytes and because nothing here derives
+	// or alters it. `changed` is the same answer `created` and `removed`
+	// give on the doors either side of this one.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"host":     host,
+		"prefixes": len(paths),
+		"changed":  changed,
+	})
 }
 
 // handleAPIDomainDetach releases a hostname. Always 200, whatever was there:

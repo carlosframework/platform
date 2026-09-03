@@ -32,6 +32,11 @@ traffic, which release channel it follows, and which named config
 environment it is bound to — the binding that decides which secrets the
 route's process is delivered (see carlos env, carlos secrets).
 
+A hostname whose traffic is split by leading path segment lists those
+prefixes indented beneath it, naming the route each one is served by.
+Read-only: prefix maps are published wholesale by the platform that owns
+them, so there is no carlos verb that writes one.
+
 Signed-in only (carlos auth login). On a box, the local listing is
 "carlos instances".`
 
@@ -47,7 +52,7 @@ func runRoutes(args []string) {
 	sess := requireAPISession("routes", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, routesUsage)
-	rows, err := sess.routeList(context.Background(), acct, app2)
+	rows, paths, err := sess.routeList(context.Background(), acct, app2)
 	if err != nil {
 		log.Fatalf("routes: %v", err)
 	}
@@ -65,6 +70,26 @@ func runRoutes(args []string) {
 			// app's default bundle — so it prints as a dash rather than a
 			// blank cell a reader would take for missing data.
 			dashIfEmpty(r.Environment), dashIfEmpty(r.Status), dashIfEmpty(r.Health))
+		// Path routes indented under the hostname whose traffic they split.
+		// A flipped prefix set has to be visible from the command operators
+		// already use, or a migration is invisible until something breaks.
+		//
+		// KIND says "path" and UPSTREAM names the TARGET ROUTE rather than
+		// an address, because that is all a path row is: a pointer, whose
+		// channel, environment and health are the target's own row's, listed
+		// wherever that route appears. Dashes rather than blanks in the
+		// remaining columns, for the reason ENVIRONMENT prints one above —
+		// a blank cell reads as data this client failed to fetch.
+		//
+		// Read-only, here and everywhere in the CLI: the tenant's own
+		// platform publishes these wholesale and is their source of truth,
+		// and a second writer would drift from it the first time it was used.
+		for _, p := range paths {
+			if p.Host != r.Host {
+				continue
+			}
+			fmt.Fprintf(w, "  /%s\tpath\t%s\t—\t—\t—\t—\n", p.Prefix, dashIfEmpty(p.Target))
+		}
 	}
 	w.Flush()
 	if shown == 0 {

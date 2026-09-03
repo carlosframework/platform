@@ -2438,22 +2438,38 @@ type apiRouteRow struct {
 	Provisioned bool   `json:"provisioned"`
 }
 
-// routeList reads one app's routes on the console's own box (issue #64).
-func (s *apiSession) routeList(ctx context.Context, a apiAcct, app string) ([]apiRouteRow, error) {
+// apiRoutePathRow is one path route of the same answer: a leading URL
+// segment on Host served by the route at Target rather than by Host's own
+// route. Additive like every field above — a console that predates path
+// routing sends no `paths` key and this decodes as an empty list, which is
+// the same thing it means on a console that has one and no rows in it.
+type apiRoutePathRow struct {
+	Host   string `json:"host"`
+	Prefix string `json:"prefix"`
+	Target string `json:"target"`
+}
+
+// routeList reads one app's routes on the console's own box (issue #64), and
+// the path routes hanging off them. Two returns rather than one joined
+// structure: a path row is a pointer at a route, not a kind of route, and
+// flattening them into one list would make every existing caller's loop
+// start having to ask which it was looking at.
+func (s *apiSession) routeList(ctx context.Context, a apiAcct, app string) ([]apiRouteRow, []apiRoutePathRow, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/routes"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return nil, nil, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Routes []apiRouteRow `json:"routes"`
+		Routes []apiRouteRow     `json:"routes"`
+		Paths  []apiRoutePathRow `json:"paths"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("routes: unreadable response: %w", err)
+		return nil, nil, fmt.Errorf("routes: unreadable response: %w", err)
 	}
-	return res.Routes, nil
+	return res.Routes, res.Paths, nil
 }
 
 // apiLogsResponse is the console's logs answer (internal/console/apilogs.go)

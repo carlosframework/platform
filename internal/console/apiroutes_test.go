@@ -207,3 +207,49 @@ func TestAPIRoutesAppTokenIsRefused(t *testing.T) {
 		t.Fatal("an app token reached the routes door — it must not")
 	}
 }
+
+// TestAPIRoutesListsPathRoutes: a hostname whose traffic is split by leading
+// path segment reports those prefixes, so an operator can read a migration's
+// flipped set from the command they already use. Same tenant boundary as the
+// routes beside them — a path row stamped to another account or another app
+// is another tenant's routing table.
+func TestAPIRoutesListsPathRoutes(t *testing.T) {
+	fx, token := routesFixture(t, "code-routes-paths")
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []registry.RoutePath{
+		{Host: "connect.go.tito.io", Prefix: "paulca", Target: "router-a.go.tito.io", Account: "bab", App: "titogo"},
+		{Host: "connect.go.tito.io", Prefix: "bigcorp", Target: "router-a.go.tito.io", Account: "bab", App: "titogo"},
+		// A neighbouring app's row, and another account's: the answer must
+		// carry neither, exactly as it carries neither of their routes.
+		{Host: "neighbour.example.com", Prefix: "paulca", Target: "connect.go.tito.io", Account: "bab", App: "kass"},
+		{Host: "foreign.example.com", Prefix: "paulca", Target: "foreign.example.com", Account: "zzzz", App: "titogo"},
+	} {
+		if err := reg.UpsertPath(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, out := getJSON(t, routesURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %v", status, out)
+	}
+	rows, ok := out["paths"].([]any)
+	if !ok {
+		t.Fatalf("response has no paths array: %v", out)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("paths = %v, want exactly titogo's two rows in this account", out["paths"])
+	}
+	// ListPaths orders by host then prefix, and the CLI prints them in the
+	// order they arrive — so the order is part of the answer.
+	first, _ := rows[0].(map[string]any)
+	second, _ := rows[1].(map[string]any)
+	if str(t, first, "prefix") != "bigcorp" || str(t, second, "prefix") != "paulca" {
+		t.Fatalf("paths = %v, want them ordered by host then prefix", out["paths"])
+	}
+	if str(t, first, "host") != "connect.go.tito.io" || str(t, first, "target") != "router-a.go.tito.io" {
+		t.Fatalf("path row = %v, want the host it splits and the route it points at", first)
+	}
+}

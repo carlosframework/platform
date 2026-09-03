@@ -351,6 +351,13 @@ var ErrTooManyPaths = errors.New("too many path prefixes")
 // single path segment.
 var ErrBadPathPrefix = errors.New("path prefix must be a single bare segment")
 
+// ErrBadPathTarget is returned by SetClaimPaths for a VALUE that is not a
+// normalised hostname. A sentinel rather than a bare fmt.Errorf so the API
+// door above can answer it as the caller's error (422, naming the entry) —
+// without it, the only way to tell a malformed target from a store failure
+// would be to match on the message text.
+var ErrBadPathTarget = errors.New("path target is not a normalised hostname")
+
 // validPathPrefix reports whether p is a bare first path segment: non-empty,
 // no slashes, and nothing that would not survive a URL path intact. The edge
 // matches the request's first segment by EQUALITY, so anything that cannot be
@@ -400,7 +407,7 @@ func SetClaimPaths(ctx context.Context, s release.Store, host, account, app stri
 		// account owns is decided by the reconcile pass, which — unlike this
 		// door — can see the registry.
 		if n, ok := NormalizeAliasHost(target); !ok || n != target {
-			return false, fmt.Errorf("domains: path prefix %q: target %q is not a normalised hostname", prefix, target)
+			return false, fmt.Errorf("domains: path prefix %q: target %q: %w", prefix, target, ErrBadPathTarget)
 		}
 	}
 	for attempt := 0; ; attempt++ {
