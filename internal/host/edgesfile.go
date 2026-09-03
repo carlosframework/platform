@@ -258,11 +258,25 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 			hosts[key] = prev
 			continue
 		}
-		role := "wildcard"
+		// Marked alias whenever the DIAL half is on, and the mark is
+		// load-bearing rather than cosmetic. The catch-all key never reaches
+		// the alias loop above (it skips "*." rows on purpose), so this is
+		// the only place its class can be set — and edgesfile.DeploymentRoutes
+		// reads exactly `Role == RoleHome && !Alias` as "some live box serves
+		// this hostname as a real route". Published unmarked, a served
+		// catch-all is therefore evidence against itself: the next
+		// domains.ReconcileAliases pass reads our own file back, refuses the
+		// claim that produced the row, and drops the alias — which turns the
+		// dial half off, unmarks nothing, and lets the pass after that
+		// recreate it. That loop is not theoretical; it ran on *.woodstar.app
+		// every 5-6 minutes, taking the name down about half of every hour.
+		// A catch-all we serve IS a materialized claim, which is what the
+		// mark means, so say so.
+		role, alias := "wildcard", false
 		if catchallServed[wd.Host] {
-			role = "home"
+			role, alias = "home", true
 		}
-		hosts[key] = edgeHost{Role: role, Wildcard: true}
+		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias}
 	}
 
 	if eip == "" && *last != nil {
