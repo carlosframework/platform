@@ -746,28 +746,79 @@ func TestEdgesFilePublishesDelegatedWildcardParents(t *testing.T) {
 			Role     string `json:"role"`
 			Platform bool   `json:"platform"`
 			Wildcard bool   `json:"wildcard"`
+			Alias    bool   `json:"alias"`
 		} `json:"hosts"`
 	}
 	if err := json.Unmarshal(body, &f); err != nil {
 		t.Fatal(err)
 	}
+	// Marked alias BECAUSE the dial half is on: a catch-all we serve is a
+	// materialized claim, and DeploymentRoutes keys the whole "is this
+	// somebody's real route" question on that mark. See the end-to-end
+	// tripwire below for what an unmarked row does to the claim.
 	h, ok := f.Hosts["*.customer.example"]
-	if !ok || h.Role != "home" || !h.Wildcard || h.Platform {
-		t.Fatalf("*.customer.example = %+v, %v; want home, wildcard, not platform", h, ok)
+	if !ok || h.Role != "home" || !h.Wildcard || h.Platform || !h.Alias {
+		t.Fatalf("*.customer.example = %+v, %v; want home, wildcard, alias, not platform", h, ok)
 	}
 	for _, name := range []string{"*.certonly.example", "*.pending.example"} {
 		h, ok := f.Hosts[name]
-		if !ok || h.Role != "wildcard" || !h.Wildcard || h.Platform {
-			t.Errorf("%s = %+v, %v; want the cert half only (role wildcard)", name, h, ok)
+		if !ok || h.Role != "wildcard" || !h.Wildcard || h.Platform || h.Alias {
+			t.Errorf("%s = %+v, %v; want the cert half only (role wildcard, unmarked)", name, h, ok)
 		}
 	}
 	if _, ok := f.Hosts["*.*.odd.example"]; ok {
 		t.Error("a malformed wildcard_domains row was published")
 	}
 	// A real route owns the key: it keeps role and class, and the parent's
-	// class is added — the reader must still load the PEM everywhere.
-	if h := f.Hosts["*.taken.example"]; !h.Platform || !h.Wildcard || h.Role != "home" {
-		t.Errorf("route-owned key = %+v; want platform AND wildcard, role home", h)
+	// class is added — the reader must still load the PEM everywhere. It
+	// stays UNMARKED, which is the other half of the mark's meaning: this
+	// hostname really is served as a route, so it must go on outranking any
+	// claim another box makes on the same name.
+	if h := f.Hosts["*.taken.example"]; !h.Platform || !h.Wildcard || h.Role != "home" || h.Alias {
+		t.Errorf("route-owned key = %+v; want platform AND wildcard, role home, unmarked", h)
+	}
+}
+
+// The tripwire on a loop that ran in production: a served catch-all published
+// without the alias mark is read back by DeploymentRoutes as evidence that
+// some live box serves that hostname as a REAL route, so the next
+// domains.ReconcileAliases pass refuses the very claim that produced the row
+// and deletes the alias. Deleting it turns the dial half off, which drops the
+// row, which lets the pass after that recreate it — and the name flaps
+// on/off forever (*.woodstar.app, every 5-6 minutes, down about half the
+// time). Neither half is wrong alone, so only an end-to-end check catches it:
+// publish with the real publisher, then fold with the real reader.
+func TestEdgesFileServedCatchAllIsNotItsOwnDeploymentRoute(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.acct.apps.test")
+	if err := reg.UpsertAlias(registry.RouteAlias{
+		Alias: "*.customer.example", Host: "app.acct.apps.test", Account: "acct", App: "app",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertWildcardDomain(registry.WildcardDomain{
+		Host: "customer.example", Account: "acct", App: "app",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, edgesFile{Box: "annie"}, "1.2.3.4", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := status.WriteBox(context.Background(), s, status.Box{Label: "annie", GeneratedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	routes := edgesfile.DeploymentRoutes(context.Background(), s, now)
+	if routes["*.customer.example"] {
+		t.Errorf("routes = %v, want the served catch-all NOT counted as a real route — counting it makes the claim refuse itself every pass", routes)
+	}
+	// The join really happened: without this, an empty set would pass the
+	// assertion above for the wrong reason (a snapshot/label mismatch reads
+	// as "nothing known", which is permissive by contract).
+	if !routes["app.acct.apps.test"] {
+		t.Fatalf("routes = %v, want the box's real route counted — the fold did not join", routes)
 	}
 }
 
