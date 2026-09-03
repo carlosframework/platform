@@ -90,6 +90,22 @@ func withLister(fx *consoleFixture, l objstore.ObjectLister) {
 	}
 }
 
+// noSweeps fails the test if the pass gets as far as ASKING for a lister.
+//
+// refusingLister is a weaker assertion than it looks: RunSweep applies its own
+// refusals before it lists anything, so a pass that reached RunSweep with the
+// switch off would still never call ListPage — and scanPass only logs per-app
+// errors, so nothing would surface either. The seam is scanOneApp's last step
+// before RunSweep (scanpass.go), which makes it the earliest place a test can
+// tell "did not sweep" from "was not stopped".
+func noSweeps(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	fx.srv.storeListerFor = func(context.Context, *objstore.Provisioned) (objstore.ObjectLister, error) {
+		t.Error("the pass went looking for a bucket to sweep")
+		return &refusingLister{t: t}, nil
+	}
+}
+
 // No scanner configured: the pass does nothing and touches no backend. This is
 // every deployment that has not opted in, which is all of them by default.
 func TestScanPassInertWithoutScanner(t *testing.T) {
@@ -416,11 +432,63 @@ func TestScanPassDoesNothingWhenDisabled(t *testing.T) {
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
-	withLister(fx, &refusingLister{t: t})
+	noSweeps(t, fx)
 
 	if err := fx.srv.scanPass(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The seed is create-only, and losing that race is NOT the same as winning it.
+//
+// An operator running `disable` in the same instant as a migrating console's
+// first tick is the case: the console read no record, the operator's write
+// landed, and the seed came back ErrCASConflict. Treating the conflict as
+// success — "somebody else got there first, so it must be on" — would run a
+// whole pass over tenant bytes against the switch that operator had just
+// turned off. The winner is read, not assumed.
+func TestScanPassSeedYieldsToAConcurrentDisable(t *testing.T) {
+	ctx := context.Background()
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.StoreScanner = objstore.NewMemScanner()
+	fx.srv.cfg.ScanSeedFromDeprecatedEnv = true
+	enableStoreRecordOnly(t, fx, fixtureAcct, fixtureApp)
+	noSweeps(t, fx)
+
+	// The operator's write lands between the console's read and its own
+	// create-only write.
+	fx.srv.cfg.Releases = &seedRaceStore{Store: fx.rel, race: func() {
+		if _, err := release.PutAntivirus(ctx, fx.rel, &release.AntivirusSettings{
+			Enabled: false, Engine: "clamav", At: time.Now().UTC(), By: "op@example.com",
+		}, ""); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	if err := fx.srv.scanPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	av, _, err := release.GetAntivirus(ctx, fx.rel)
+	if err != nil || av == nil || av.Enabled {
+		t.Fatalf("the operator's disable was overwritten or ignored: %+v, %v", av, err)
+	}
+}
+
+// seedRaceStore runs race() once, immediately after the first read of the
+// antivirus record — the instant between the seed's read and its write.
+type seedRaceStore struct {
+	release.Store
+	race func()
+	seen bool
+}
+
+func (s *seedRaceStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	body, etag, err := s.Store.Get(ctx, key)
+	if !s.seen && key == release.SystemKey(release.AntivirusName) {
+		s.seen = true
+		s.race()
+	}
+	return body, etag, err
 }
 
 // enableStoreRecordOnly writes the per-app record without touching the

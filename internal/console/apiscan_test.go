@@ -483,3 +483,53 @@ func disableDeploymentScanning(t *testing.T, fx *consoleFixture) {
 		t.Fatal(err)
 	}
 }
+
+// A per-app record saying `enabled: clamav` while the deployment switch is off
+// describes a control that is not running. `carlos store scan status` prints
+// this reply, so omitting the deployment half is a new way for the status
+// output to lie — the same lie the engine_error branch already refuses to tell
+// about the wiring half.
+func TestScanStatusReportsTheDeploymentSwitch(t *testing.T) {
+	ctx := context.Background()
+	fx, _, token := scanArmed(t, "code-scan-depstate")
+	requestScanning(t, fx, token, false)
+	if s, o := postJSON(t, scanURL(fx, "titogo")+"/grant", map[string]any{}, token); s != http.StatusOK {
+		t.Fatalf("grant = %d %v", s, o)
+	}
+
+	status, out := getJSON(t, scanURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if on, _ := out["deployment_enabled"].(bool); !on {
+		t.Fatalf("deployment_enabled = %v with the switch on", out["deployment_enabled"])
+	}
+	if _, bad := out["deployment_error"]; bad {
+		t.Fatalf("a healthy deployment reported %v", out["deployment_error"])
+	}
+
+	// Now turn the deployment off underneath an app whose own record still
+	// says enabled. Nothing sweeps it, and the status has to say so.
+	av, etag, err := release.GetAntivirus(ctx, fx.rel)
+	if err != nil || av == nil {
+		t.Fatalf("record = %+v, %v", av, err)
+	}
+	av.Enabled = false
+	if _, err := release.PutAntivirus(ctx, fx.rel, av, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	_, out = getJSON(t, scanURL(fx, "titogo"), token)
+	if on, _ := out["deployment_enabled"].(bool); on {
+		t.Fatal("deployment_enabled stayed true after a disable")
+	}
+	msg := str(t, out, "deployment_error")
+	if !strings.Contains(msg, "carlos system antivirus enable") {
+		t.Fatalf("deployment_error = %q, want the command that fixes it", msg)
+	}
+	// The per-app record is UNCHANGED — the two facts are reported
+	// separately, never collapsed.
+	if out["scanning"] == nil {
+		t.Fatal("the per-app record vanished from the reply")
+	}
+}

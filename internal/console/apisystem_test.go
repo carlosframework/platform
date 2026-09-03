@@ -132,3 +132,34 @@ func TestSystemAntivirusNeedsAnExplicitState(t *testing.T) {
 		t.Fatalf("empty body = %d %v, want 400", status, out)
 	}
 }
+
+// A record this build cannot parse already stops every sweep — so `disable`
+// refusing over it strands the operator in a state no door can leave. The one
+// verb whose whole job is "stop" must not refuse for the reason it is needed,
+// which is the same argument apiscan.go makes for revoke and enforce-off.
+//
+// `enable` still refuses: repairing by overwriting is a way OUT of a bad
+// state, never a way into an enabled one.
+func TestSystemAntivirusDisableRepairsAnUnreadableRecord(t *testing.T) {
+	ctx := context.Background()
+	fx, token := systemArmed(t, "code-sys-repair")
+
+	if _, err := fx.rel.Put(ctx, release.SystemKey(release.AntivirusName),
+		[]byte(`{"schema":99,"enabled":true}`), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if s, o := postJSON(t, fx.ts.URL+systemAntivirusURL, map[string]any{"enabled": true}, token); s != http.StatusBadGateway {
+		t.Fatalf("enable over an unreadable record = %d %v, want 502 — enabling must never guess", s, o)
+	}
+	if s, o := postJSON(t, fx.ts.URL+systemAntivirusURL, map[string]any{"enabled": false}, token); s != http.StatusOK {
+		t.Fatalf("disable over an unreadable record = %d %v, want 200", s, o)
+	}
+	av, _, err := release.GetAntivirus(ctx, fx.rel)
+	if err != nil || av == nil || av.Enabled {
+		t.Fatalf("record after the repair = %+v, %v", av, err)
+	}
+	if av.By != "alice@keymail.dev" {
+		t.Fatalf("by = %q, want the operator who repaired it", av.By)
+	}
+}

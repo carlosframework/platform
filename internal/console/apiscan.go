@@ -97,6 +97,22 @@ func (s *Server) scanReply(ctx context.Context, acct *Account, app string, rec *
 		"coverage":                  side,
 		"max_signature_age_seconds": int64(s.scanMaxSigAge() / time.Second),
 	}
+	// THE DEPLOYMENT SWITCH IS PART OF THE ANSWER, not context somebody else
+	// holds. A per-app record saying `enabled: clamav` while the deployment is
+	// disabled describes a control that is not running, and this reply is what
+	// `carlos store scan status` prints — so leaving it out is a new way for
+	// the status output to lie, in exactly the shape the engine_error branch
+	// below already refuses to allow for the wiring half.
+	on, averr := release.AntivirusEnabled(ctx, s.cfg.Releases)
+	out["deployment_enabled"] = on
+	switch {
+	case averr != nil:
+		log.Printf("console: api scan status %s/%s: antivirus record: %v", acct.Sqid, app, averr)
+		out["deployment_error"] = "the deployment's scanning state could not be read — no sweep is running"
+	case !on && rec.Scanning != nil && rec.Scanning.Enabled != nil:
+		out["deployment_error"] = "object scanning is disabled for this deployment " +
+			"(`carlos system antivirus enable`) — this store is enabled, but nothing is sweeping it"
+	}
 	if s.cfg.StoreScanner == nil {
 		out["engine"] = ""
 		// A record can say "enabled" on a deployment whose engine has since

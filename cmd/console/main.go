@@ -762,6 +762,16 @@ func storeScannerFor(d objstore.Deployment) (objstore.Scanner, bool) {
 	if addr == "" {
 		return nil, false
 	}
+	// LOUDLY, on every boot, as the migration says. The variable still works,
+	// which is exactly why it needs saying: a deployment can sit on it
+	// indefinitely and nobody would learn that the seed only fires while it is
+	// set, or that the switch is now a command rather than an edit to a unit
+	// file. One line an operator greps for beats a release note nobody reads.
+	if seed {
+		log.Printf("console: CARLOS_STORE_SCANNER is DEPRECATED and is being read as the clamd address (%s). "+
+			"Set CARLOS_CLAMD_ADDR instead, and use `carlos system antivirus enable|disable` for the switch — "+
+			"the first tick seeds system/antivirus.json from this variable, and only while it is still set.", addr)
+	}
 	// A scanner with no store to scan is a misconfiguration, and one loud
 	// failure at boot beats a pass that silently finds nothing forever.
 	if d.Backend == "" {

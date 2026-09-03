@@ -606,10 +606,29 @@ func (s *S3Store) ListPage(ctx context.Context, prefix, startAfter string, limit
 	if startAfter != "" {
 		in.StartAfter = &startAfter
 	}
-	if limit > 0 {
-		n := int32(limit)
-		in.MaxKeys = &n
+	if limit <= 0 {
+		// "No bound" has to MEAN no bound. One ListObjectsV2 returns at most
+		// a thousand keys and reports IsTruncated; a version of this that
+		// ignored that would answer a caller asking for everything with the
+		// first page and no hint there was more — and DirStore, which really
+		// does return everything, would disagree with it silently. The
+		// bounded case below is deliberately still one request: that is the
+		// whole point of the interface.
+		var keys []string
+		p := awss3.NewListObjectsV2Paginator(s.Client, in)
+		for p.HasMorePages() {
+			page, err := p.NextPage(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, o := range page.Contents {
+				keys = append(keys, aws.ToString(o.Key))
+			}
+		}
+		return keys, nil
 	}
+	n := int32(limit)
+	in.MaxKeys = &n
 	out, err := s.Client.ListObjectsV2(ctx, in)
 	if err != nil {
 		return nil, err

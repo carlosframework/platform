@@ -21,8 +21,10 @@ package console
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -140,9 +142,29 @@ func (s *Server) handleAPISystemAntivirusSet(w http.ResponseWriter, r *http.Requ
 
 	av, etag, err := release.GetAntivirus(ctx, s.cfg.Releases)
 	if err != nil {
-		log.Printf("console: api system antivirus: read: %v", err)
-		jsonError(w, http.StatusBadGateway, "could not read the scanning state — try again")
-		return
+		if *req.Enabled {
+			log.Printf("console: api system antivirus: read: %v", err)
+			jsonError(w, http.StatusBadGateway, "could not read the scanning state — try again")
+			return
+		}
+		// DISABLE REPAIRS, and this is the same deadlock argument apiscan.go
+		// makes for revoke and enforce-off. A record this build cannot parse
+		// already stops every sweep — GetAntivirus errors, so the tick returns
+		// early and both doors refuse — but it also leaves the operator with
+		// no door that can put the deployment back into a state it can read.
+		// The one verb whose whole job is "stop" must not be the verb that
+		// refuses for the very reason it is needed.
+		//
+		// The CAS is still honest: the etag comes from a raw read, so a
+		// concurrent writer still wins. Only the CONTENT is being replaced.
+		_, raw, gerr := s.cfg.Releases.Get(ctx, release.SystemKey(release.AntivirusName))
+		if gerr != nil && !errors.Is(gerr, os.ErrNotExist) {
+			log.Printf("console: api system antivirus: raw read: %v", gerr)
+			jsonError(w, http.StatusBadGateway, "could not read the scanning state — try again")
+			return
+		}
+		log.Printf("console: api system antivirus: replacing an unreadable record on disable: %v", err)
+		av, etag = &release.AntivirusSettings{}, raw
 	}
 	if av == nil {
 		av = &release.AntivirusSettings{}

@@ -80,14 +80,32 @@ func (s *Server) antivirusEnabled(ctx context.Context) (bool, error) {
 	}
 	// Create-only: two consoles, or a restart loop, converge on one seed, and
 	// an operator who later runs `disable` is never overridden on the next
-	// restart. A conflict means somebody else got there first, which is
-	// success.
-	if _, err := release.PutAntivirus(ctx, s.cfg.Releases, &release.AntivirusSettings{
+	// restart.
+	_, err = release.PutAntivirus(ctx, s.cfg.Releases, &release.AntivirusSettings{
 		Enabled: true,
 		Engine:  "clamav",
 		At:      time.Now().UTC(),
 		By:      "migration from CARLOS_STORE_SCANNER",
-	}, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
+	}, "")
+	if errors.Is(err, release.ErrCASConflict) {
+		// Somebody else got there first — and NOT NECESSARILY WITH A SEED.
+		// The race that matters is an operator running `disable` in the same
+		// instant: the read above saw no record, the operator's write landed,
+		// and answering "enabled" here would run a whole pass over tenant
+		// bytes against the switch the operator had just turned off. So read
+		// the winner rather than assuming it agrees with us.
+		av, _, rerr := release.GetAntivirus(ctx, s.cfg.Releases)
+		if rerr != nil {
+			return false, rerr
+		}
+		if av == nil {
+			// Created and gone again between the two calls. Neither on nor
+			// off: say off and let the next tick decide.
+			return false, nil
+		}
+		return av.Enabled, nil
+	}
+	if err != nil {
 		return false, err
 	}
 	return true, nil
