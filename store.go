@@ -49,16 +49,21 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
                           which delivered variables have not reached the
                           app's config yet, and whether a rotation is only
                           half finished.
-  grant --app <a> [--bucket <name>]
+  grant --app <a> [--bucket <name>] [--access-key <id> --secret-key <s>]
                           provision the declared store and deliver its
                           credentials. Needs a deployment operator
                           (CARLOS_STORE_OPERATORS) — a 403 for anyone else,
                           member or not. --bucket adopts an existing bucket
-                          instead of minting one.
-  rotate --app <a> [--finish]
+                          instead of minting one. --access-key/--secret-key
+                          supply a key pair for a backend that has no API for
+                          creating one (Hetzner); every other backend mints
+                          its own and REFUSES a supplied pair.
+  rotate --app <a> [--finish] [--access-key <id> --secret-key <s>]
                           mint a fresh credential, leaving the old one live
-                          until --finish deletes it. A member verb: spends
-                          nothing new, so there is no operator gate here.
+                          until --finish retires it. A member verb: spends
+                          nothing new, so there is no operator gate here. On a
+                          backend with no key API, pass the pair you just
+                          created in your provider's console instead.
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
@@ -180,16 +185,46 @@ func runStoreStatus(args []string) {
 	printStoreStatus(stdout, res)
 }
 
+// storeCredentialFlags registers --access-key/--secret-key on a sub-verb, and
+// answers a reader for what the operator typed.
+//
+// They exist for exactly one deployment shape: a storage backend with no API
+// for creating keys (Hetzner Object Storage above all, whose S3 keys are made
+// by a person in its web console). On every other backend the console mints
+// the key itself and these flags are REFUSED rather than ignored — a secret
+// typed on a command line has already been exposed, and quietly accepting one
+// would teach the habit.
+//
+// A secret on a command line is not something to encourage even where it is
+// required, so the help text names the alternative: leaving --secret-key
+// unset and letting it be read from CARLOS_STORE_SUPPLIED_SECRET, which keeps
+// it out of the shell history and the process table.
+func storeCredentialFlags(fs *flag.FlagSet, verb string) func() apiStoreCredential {
+	accessKey := fs.String("access-key", "", "S3 access key id to "+verb+" (only for a backend with no key API, e.g. Hetzner)")
+	secretKey := fs.String("secret-key", "", "its secret (or set CARLOS_STORE_SUPPLIED_SECRET, which keeps it out of your shell history)")
+	return func() apiStoreCredential {
+		secret := strings.TrimSpace(*secretKey)
+		if secret == "" {
+			secret = strings.TrimSpace(os.Getenv("CARLOS_STORE_SUPPLIED_SECRET"))
+		}
+		return apiStoreCredential{
+			AccessKeyID: strings.TrimSpace(*accessKey),
+			SecretKey:   secret,
+		}
+	}
+}
+
 func runStoreGrant(args []string) {
 	fs := flag.NewFlagSet("store grant", flag.ExitOnError)
 	app := appFlag(fs, "app to grant a store for")
 	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one")
+	credFor := storeCredentialFlags(fs, "deliver to this app")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to grant through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--access-key <id> --secret-key <secret>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store grant: %v", err)
@@ -200,7 +235,7 @@ func runStoreGrant(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*bucket))
+	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*bucket), credFor())
 	if err != nil {
 		log.Fatalf("store grant: %v", err)
 	}
@@ -210,13 +245,14 @@ func runStoreGrant(args []string) {
 func runStoreRotate(args []string) {
 	fs := flag.NewFlagSet("store rotate", flag.ExitOnError)
 	app := appFlag(fs, "app whose store credential to rotate")
-	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
+	finish := fs.Bool("finish", false, "retire the previous key instead of minting a new one")
+	credFor := storeCredentialFlags(fs, "rotate onto")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to rotate through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store rotate --app <a> [--finish] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store rotate --app <a> [--finish] [--access-key <id> --secret-key <secret>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store rotate: %v", err)
@@ -227,7 +263,7 @@ func runStoreRotate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeRotate(context.Background(), acct, name, *finish)
+	res, err := sess.storeRotate(context.Background(), acct, name, *finish, credFor())
 	if err != nil {
 		log.Fatalf("store rotate: %v", err)
 	}
@@ -281,9 +317,35 @@ func printStoreGrant(w io.Writer, res apiStoreReply) {
 		return
 	}
 	p := res.Provisioned
-	fmt.Fprintf(w, "%s %s — bucket %s in %s, user %s\n",
-		c.ok("store granted for"), res.App, p.Bucket, p.Region, p.IAMUser)
+	fmt.Fprintf(w, "%s %s — bucket %s in %s, credential %s\n",
+		c.ok("store granted for"), res.App, p.Bucket, p.Region, p.Principal)
 	mutedf(w, "credentials are sealed into the app's config — running instances pick them up within seconds")
+	printStoreIsolation(w, res)
+}
+
+// printStoreIsolation is the one line that keeps a grant on a non-AWS backend
+// from over-promising. On a backend that mints per-app keys there is nothing
+// to say — the credential reaches this bucket and nothing else, which is what
+// anyone would assume — so it prints nothing at all. It speaks only where the
+// truth is narrower than the assumption:
+//
+//	bucket-policy  the key is confined by the BUCKET, not by itself. Every
+//	               store CARLOS made denies it; a bucket CARLOS did not make
+//	               does not, and the operator is the only person who can know
+//	               what else is in that project.
+//	none           the operator turned the policy off. The delivered key
+//	               reaches whatever their own key reaches, and a member
+//	               reading `store status` deserves to know that before they
+//	               put anything in the bucket.
+func printStoreIsolation(w io.Writer, res apiStoreReply) {
+	switch res.Isolation {
+	case "bucket-policy":
+		mutedf(w, "this key is confined to this bucket by the bucket's own policy — every store CARLOS "+
+			"provisions here denies every other app's key, but a bucket CARLOS did not create is not covered")
+	case "none":
+		warnf(w, "this deployment grants without per-bucket isolation (CARLOS_STORE_BUCKET_POLICY=off) — "+
+			"this key reaches every bucket the deployment's own store credential reaches")
+	}
 }
 
 // printStoreRotate answers both `carlos store rotate` and `carlos store
@@ -293,9 +355,22 @@ func printStoreGrant(w io.Writer, res apiStoreReply) {
 func printStoreRotate(w io.Writer, res apiStoreReply, finish bool) {
 	c := colorFor(w)
 	if finish {
-		// The walk deletes the previous key; the reply's own Provisioned
+		// The walk retires the previous key; the reply's own Provisioned
 		// block (PrevKeyID now empty, PendingFinish now false) is the
 		// record of that, not a claim this line re-derives.
+		//
+		// "deleted" is only true where the console could delete it. On a
+		// backend with no key API the key was removed from the bucket's
+		// policy — it can no longer reach this app's data, which is what
+		// finish is for — but it still EXISTS in the operator's project, and
+		// saying "deleted" would leave a live credential nobody goes back to
+		// clean up.
+		if res.Backend != "" && !res.MintsKeys {
+			fmt.Fprintf(w, "%s for %s\n", c.ok("previous key revoked"), res.App)
+			mutedf(w, "it can no longer reach this bucket — but this backend has no key API, so the key "+
+				"itself still exists in your provider's account: delete it there")
+			return
+		}
 		fmt.Fprintf(w, "%s for %s\n", c.ok("previous key deleted"), res.App)
 		return
 	}
@@ -342,8 +417,9 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 
 	if res.Provisioned != nil {
 		p := res.Provisioned
-		fmt.Fprintf(w, "  provisioned: bucket %s in %s, user %s, key %s — last credential change %s\n",
-			p.Bucket, p.Region, p.IAMUser, p.KeyID, p.At.Format(time.RFC3339))
+		fmt.Fprintf(w, "  provisioned: bucket %s in %s, credential %s, key %s — last credential change %s\n",
+			p.Bucket, p.Region, p.Principal, p.KeyID, p.At.Format(time.RFC3339))
+		printStoreIsolation(w, res)
 	} else {
 		mutedf(w, "  nothing is provisioned yet — waiting on a deployment operator (carlos store grant --app %s)", res.App)
 	}
@@ -353,6 +429,16 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	}
 	if res.PendingFinish {
 		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
+	}
+	// Rotation is normally the member's own verb, and the whole point of it
+	// is that a leaked key can be cycled at 2am without finding anybody. On a
+	// backend with no key API that is not true: someone has to make a key in
+	// the provider's console first. A member who discovers that at the moment
+	// they need it has discovered it too late, so status says it up front.
+	if res.Backend != "" && !res.MintsKeys {
+		mutedf(w, "this deployment's backend (%s) has no API for creating keys — rotating means creating one "+
+			"in your provider's console and passing it to `carlos store rotate --access-key ... --app %s`",
+			res.Backend, res.App)
 	}
 	if len(res.MissingVars) > 0 {
 		// Named as drift, not as a fresh failure: this is the same state a

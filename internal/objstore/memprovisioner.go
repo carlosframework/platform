@@ -71,21 +71,31 @@ func (p *MemProvisioner) EnsureBucket(ctx context.Context, name string) (string,
 	return p.region, nil
 }
 
-func (p *MemProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string) (string, error) {
+// Capabilities: the fake stands in for a minting backend, because that is
+// what the walk tests exercise. The adopt path has its own fake
+// (MemAdoptProvisioner) rather than a mode switch here, so neither fake has
+// to carry the other's behaviour.
+func (p *MemProvisioner) Capabilities() Capabilities {
+	return Capabilities{MintsKeys: true, Isolation: IsolationCredential}
+}
+
+func (p *MemProvisioner) EnsureUser(ctx context.Context, t Target) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("EnsureUser"); err != nil {
 		return "", err
 	}
+	name := t.Principal
 	if u, ok := p.Users[name]; ok {
 		return u.ARN, nil
 	}
-	arn := "arn:mem:iam::user" + path + name
+	arn := "arn:mem:iam::user" + UserPath + name
 	p.Users[name] = MemUser{ARN: arn, Keys: map[string]string{}}
 	return arn, nil
 }
 
-func (p *MemProvisioner) MintKey(ctx context.Context, user string) (string, string, error) {
+func (p *MemProvisioner) MintKey(ctx context.Context, t Target) (string, string, error) {
+	user := t.Principal
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("MintKey"); err != nil {
@@ -105,7 +115,8 @@ func (p *MemProvisioner) MintKey(ctx context.Context, user string) (string, stri
 	return id, secret, nil
 }
 
-func (p *MemProvisioner) DeleteKey(ctx context.Context, user, id string) error {
+func (p *MemProvisioner) DeleteKey(ctx context.Context, t Target, id string) error {
+	user := t.Principal
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("DeleteKey"); err != nil {
@@ -117,7 +128,8 @@ func (p *MemProvisioner) DeleteKey(ctx context.Context, user, id string) error {
 	return nil
 }
 
-func (p *MemProvisioner) ReapKeys(ctx context.Context, user string, keep []string) error {
+func (p *MemProvisioner) ReapKeys(ctx context.Context, t Target, keep []string) error {
+	user := t.Principal
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("ReapKeys"); err != nil {
@@ -163,7 +175,8 @@ func (p *MemProvisioner) DeleteBucket(ctx context.Context, name string) error {
 	return nil
 }
 
-func (p *MemProvisioner) DeleteUser(ctx context.Context, user string) error {
+func (p *MemProvisioner) DeleteUser(ctx context.Context, t Target) error {
+	user := t.Principal
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("DeleteUser"); err != nil {
@@ -171,4 +184,120 @@ func (p *MemProvisioner) DeleteUser(ctx context.Context, user string) error {
 	}
 	delete(p.Users, user)
 	return nil
+}
+
+// MemAdoptProvisioner is the in-memory fake for the OTHER kind of backend:
+// one with no credential API, where a grant adopts the operator's pair. It is
+// a separate type rather than a flag on MemProvisioner so that a walk test
+// gets a fake whose every method behaves like the backend it stands for,
+// including the ones that must do nothing.
+type MemAdoptProvisioner struct {
+	*MemProvisioner
+	// Allowed records, per bucket, the key ids that bucket answers to — the
+	// in-memory stand-in for a bucket policy, and what a test asserts on to
+	// see that a finish really did revoke the old key.
+	Allowed map[string][]string
+	// Reject, when non-nil, is what AdoptKey answers instead of admitting the
+	// pair: the seam for testing a credential that cannot reach the bucket.
+	Reject error
+}
+
+func NewMemAdoptProvisioner(region string) *MemAdoptProvisioner {
+	return &MemAdoptProvisioner{
+		MemProvisioner: NewMemProvisioner(region),
+		Allowed:        map[string][]string{},
+	}
+}
+
+var (
+	_ Provisioner       = (*MemAdoptProvisioner)(nil)
+	_ CredentialAdopter = (*MemAdoptProvisioner)(nil)
+)
+
+func (p *MemAdoptProvisioner) Capabilities() Capabilities {
+	return Capabilities{MintsKeys: false, Isolation: IsolationBucketPolicy}
+}
+
+func (p *MemAdoptProvisioner) EnsureUser(ctx context.Context, t Target) (string, error) {
+	if err := p.takeFailureLocked("EnsureUser"); err != nil {
+		return "", err
+	}
+	return "bucket-policy:" + t.Bucket, nil
+}
+
+func (p *MemAdoptProvisioner) MintKey(ctx context.Context, t Target) (string, string, error) {
+	return "", "", ErrCannotMint
+}
+
+func (p *MemAdoptProvisioner) AdoptKey(ctx context.Context, t Target, cred Credential) error {
+	if err := p.takeFailureLocked("AdoptKey"); err != nil {
+		return err
+	}
+	if p.Reject != nil {
+		return p.Reject
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, id := range p.Allowed[t.Bucket] {
+		if id == cred.AccessKeyID {
+			return nil
+		}
+	}
+	p.Allowed[t.Bucket] = append(p.Allowed[t.Bucket], cred.AccessKeyID)
+	return nil
+}
+
+// DeleteKey and ReapKeys edit the allow-list rather than deleting anything:
+// the real backend cannot delete a key it did not create either.
+func (p *MemAdoptProvisioner) DeleteKey(ctx context.Context, t Target, id string) error {
+	if err := p.takeFailureLocked("DeleteKey"); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var next []string
+	for _, k := range p.Allowed[t.Bucket] {
+		if k != id {
+			next = append(next, k)
+		}
+	}
+	p.Allowed[t.Bucket] = next
+	return nil
+}
+
+func (p *MemAdoptProvisioner) ReapKeys(ctx context.Context, t Target, keep []string) error {
+	if err := p.takeFailureLocked("ReapKeys"); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var next []string
+	for _, k := range p.Allowed[t.Bucket] {
+		for _, keeper := range keep {
+			if k == keeper {
+				next = append(next, k)
+				break
+			}
+		}
+	}
+	p.Allowed[t.Bucket] = next
+	return nil
+}
+
+func (p *MemAdoptProvisioner) DeleteUser(ctx context.Context, t Target) error {
+	if err := p.takeFailureLocked("DeleteUser"); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.Allowed, t.Bucket)
+	return nil
+}
+
+// takeFailureLocked is takeFailure with the lock taken around it, for the
+// adopt fake's methods, which take the lock later than MemProvisioner's do.
+func (p *MemProvisioner) takeFailureLocked(method string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.takeFailure(method)
 }

@@ -424,6 +424,49 @@ deployment's own cloud account, so it also wants an address on
 stranger still meets the same 404 as everyone else rather than a 403 that
 would confirm the app exists.
 
+#### Stores that are not on AWS
+
+The bucket a store lives in can be on AWS S3, Linode Object Storage,
+Backblaze B2, or any S3-compatible store — the deployment picks one with
+`CARLOS_STORE_BACKEND`. What differs between them is not the bucket, which
+behaves the same everywhere, but how the app's credential is created and what
+confines it to the app's own bucket. `carlos store status` reports both, and
+they change what your next command is:
+
+| backend | who makes the app's key | what confines it |
+| --- | --- | --- |
+| `aws` | CARLOS, as an IAM user per app | the credential itself |
+| `linode` | CARLOS, as a key scoped by `bucket_access` | the credential itself |
+| `b2` | CARLOS, as an application key scoped to one bucket | the credential itself |
+| `s3` | **you**, in your provider's console | the bucket's own policy |
+
+The `s3` backend is for a store with no API for creating keys — Hetzner Object
+Storage most of all, whose S3 keys exist only in the Hetzner Console and are
+valid for every bucket in the project by default. CARLOS cannot mint one
+there, so grant takes the pair you made by hand:
+
+```sh
+carlos store grant --app hello --access-key HETZNERKEYID --secret-key ...
+```
+
+Set `CARLOS_STORE_SUPPLIED_SECRET` instead of passing `--secret-key` to keep
+the secret out of your shell history.
+
+Because CARLOS did not issue that key, it cannot confine it by issuing it
+narrowly. Instead every bucket CARLOS provisions carries a policy denying
+every principal but its own app's key and the deployment's own — so one app's
+key cannot reach another app's bucket. The grant proves that policy is
+actually enforced before it delivers anything, and refuses rather than hand
+over a credential it could not confine. The honest limit: a bucket in the same
+project that CARLOS did not create carries no policy of ours, and a delivered
+key still reaches it.
+
+Rotating on such a backend means creating a second key in your provider's
+console and passing it the same way; the old one stays live until `--finish`,
+exactly as elsewhere. `--finish` there revokes the old key's access to the
+bucket — it cannot delete a key it did not create, so delete that yourself
+once CARLOS reports it revoked.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one
@@ -599,8 +642,8 @@ carlos services create --role publish --app hello ci-shipper
 Pick the narrowest role that works. `publish` ships releases; `instance`
 provisions an app's instances — create, delete, upstreams and moves, plus its
 domains and logs — which is the role a self-serve signup path wants; `operate`
-administers; and `admin` includes `store grant`, which mints a path-scoped IAM
-user, so treat that one as a real handover. `--app` binds the credential to
+administers; and `admin` includes `store grant`, which issues an app's store
+credential, so treat that one as a real handover. `--app` binds the credential to
 one app, which also means it cannot create apps.
 
 One door stays shut to every role: `carlos instances enable`, which writes the

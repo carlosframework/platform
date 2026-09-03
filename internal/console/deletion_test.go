@@ -486,11 +486,11 @@ func seedStore(t *testing.T, fx *consoleFixture, fake *objstore.MemProvisioner, 
 	}
 	fake.Buckets[bucket]["customer/data.bin"] = []byte("the customer's objects")
 	user := objstore.UserName(fx.sqid, app)
-	arn, err := fake.EnsureUser(ctx, user, objstore.UserPath, "arn:aws:s3:::"+bucket)
+	arn, err := fake.EnsureUser(ctx, objstore.Target{Principal: user, Bucket: bucket})
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyID, _, err := fake.MintKey(ctx, user)
+	keyID, _, err := fake.MintKey(ctx, objstore.Target{Principal: user, Bucket: bucket})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,8 +500,8 @@ func seedStore(t *testing.T, fx *consoleFixture, fake *objstore.MemProvisioner, 
 		Grant:    &objstore.GrantBlock{Backend: "mem", Bucket: bucket, At: now, By: "paul@keymail.dev"},
 	}
 	if !crashed {
-		rec.Provisioned = &objstore.Provisioned{Bucket: bucket, Region: "eu-west-1", IAMUser: user,
-			UserARN: arn, KeyID: keyID, At: now}
+		rec.Provisioned = &objstore.Provisioned{Bucket: bucket, Region: "eu-west-1", Principal: user,
+			PrincipalRef: arn, KeyID: keyID, At: now}
 		// The delivered half: the coordinates a grant writes into the app's
 		// config. Teardown unsets these, so their presence is what "nothing was
 		// destroyed" means on the config side, and their absence is half of what
