@@ -1287,11 +1287,10 @@ func TestControlPlaneAppRefusesAServiceDomainAttach(t *testing.T) {
 // That is not a decision a CI credential should be able to take.
 //
 // Service-only, like the attach above and unlike detach: a PERSON publishing a
-// prefix map for the control plane is an ordinary operator act. Only Publish
-// is exercised because it is the only role the route admits at all — an
-// instance credential never reaches the handler to be refused by this guard
-// (TestAPIDomainPathsIsPublishOnly pins that it gets a 403 from cliRoute
-// instead).
+// prefix map for the control plane is an ordinary operator act. BOTH service
+// roles the route admits are exercised (Publish and Instance — see
+// TestAPIDomainPathsReachesPublishAndInstance), because this guard, not the
+// role table, is what keeps either of them off the console's own hostname.
 func TestControlPlaneAppRefusesAServicePathPublish(t *testing.T) {
 	const host = "docs.example.com"
 	fx, person := cpDetachFixture(t, "code-cp-paths", host)
@@ -1305,6 +1304,19 @@ func TestControlPlaneAppRefusesAServicePathPublish(t *testing.T) {
 	}
 	if !strings.Contains(out, "a person must") {
 		t.Fatalf("refusal %q does not say a person is the principal this needs", out)
+	}
+	if c := claimOf(t, fx, host); len(c.Paths) != 0 {
+		t.Fatalf("claim paths = %v, want none — a refused publish must not land", c.Paths)
+	}
+
+	// The other role the door admits, refused identically: an app's router
+	// holding a CARLOS_INSTANCE_TOKEN reaches this handler (that is the
+	// widening in spec §7) and meets the same guard.
+	inst := serviceToken(t, fx.st, OpsAccountID, "router", "kass", svcrole.Instance)
+	instStatus, _, instOut := rawReq(t, http.MethodPut, u, inst, body)
+	if instStatus != status || instOut != out {
+		t.Fatalf("an INSTANCE publishing paths for the control plane = %d %s, want the same %d %s a PUBLISH gets",
+			instStatus, instOut, status, out)
 	}
 	if c := claimOf(t, fx, host); len(c.Paths) != 0 {
 		t.Fatalf("claim paths = %v, want none — a refused publish must not land", c.Paths)

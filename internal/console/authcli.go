@@ -628,14 +628,24 @@ func (s *Server) registerCLIRoutes() {
 	// regenerates the map from its database and republishes it — which is
 	// why there is no per-prefix verb and no CLI writer at all.
 	//
-	// `Publish` ONLY, and deliberately narrower than the three doors above
-	// it: those carry `Instance` for compatibility with a router that has
-	// always re-attached its hostnames, and this door has no such history to
-	// preserve. Deciding which accounts' traffic leaves the legacy app is a
-	// deployment-shaped act, and an instance-scoped token has no business
-	// making it. Being new, it is not in TestInstanceRoleMatchesTodaysAppTokenReach's
-	// legacy map either — nothing to exempt, because nothing reached it before.
-	s.cliRoute("PUT /api/cli/apps/{account}/{app}/domains/{host}/paths", svcrole.Allow(svcrole.Publish), s.handleAPIDomainPaths)
+	// `Publish` AND `Instance`, matching the READ of the same state on
+	// handleAPIDomainGet above. An earlier revision made this Publish-only on
+	// the reasoning that a flip is deployment-shaped; the objection that
+	// carried is internal coherence — as Publish-only, an Instance credential
+	// could read a hostname's published prefix map and not write it, and this
+	// file's own header names titogo's router, calling the domains family
+	// with its CARLOS_INSTANCE_TOKEN, as the caller this door exists for.
+	//
+	// Widening crosses no tenancy boundary. The door is already owner-gated
+	// on account and app (domainsGate) and guarded by
+	// refuseServiceControlPlane, so an Instance token can only ever publish
+	// its OWN app's map, naming targets the reconcile pass then re-checks
+	// against the same account (aliases.go). It is not in
+	// TestInstanceRoleMatchesTodaysAppTokenReach's legacy map, because
+	// nothing reached it before service principals existed — see
+	// exemptFromLegacyPin, where the deliberate grant is recorded. Design
+	// spec §7.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/domains/{host}/paths", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainPaths)
 	// App feature flags (apifeatures.go, #347). The read carries Instance
 	// because the app IS the consumer — its router reads its own switches
 	// with the CARLOS_INSTANCE_TOKEN, the same credential and the same

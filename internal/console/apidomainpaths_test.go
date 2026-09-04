@@ -314,21 +314,35 @@ func getPaths(t *testing.T, fx *consoleFixture, token, host string) map[string]s
 	return got.Paths
 }
 
-// TestAPIDomainPathsIsPublishOnly: publishing a prefix map decides where an
-// account's traffic goes, which is a deployment-shaped act. The instance
-// credential an app's own router holds reaches the attach and detach doors
-// beside this one for compatibility; it does not reach this one.
-func TestAPIDomainPathsIsPublishOnly(t *testing.T) {
+// TestAPIDomainPathsReachesPublishAndInstance is the door's role contract.
+//
+// Publish AND Instance, matching the READ of the same state beside it (GET
+// .../domains/{host} carries both). An earlier revision was Publish-only on
+// the reasoning that a flip is deployment-shaped; that left an instance
+// credential able to READ a hostname's published prefix map and not write
+// it, while apidomains.go's own header names titogo's router — calling this
+// family with its CARLOS_INSTANCE_TOKEN — as the caller the door exists for.
+// The widening crosses no tenancy boundary: the door is owner-gated on
+// account and app and refuses a control-plane app, so an instance token can
+// only publish its OWN app's map.
+//
+// Operate is the negative control: widening the door must widen it to a
+// named pair, not to every service role.
+func TestAPIDomainPathsReachesPublishAndInstance(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-paths-roles")
 	claimedHost(t, fx, member, "ti.to")
 	body := pathsBody(t, map[string]string{"paulca": "go.tito.io"})
 
 	inst := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
-	if code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), inst, body); code != http.StatusForbidden {
-		t.Fatalf("instance-role publish = %d %s, want 403", code, out)
+	if code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), inst, body); code != http.StatusOK {
+		t.Fatalf("instance-role publish = %d %s, want 200 — the router that reads this map must be able to write it", code, out)
 	}
 	pub := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
 	if code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), pub, body); code != http.StatusOK {
 		t.Fatalf("publish-role publish = %d %s, want 200", code, out)
+	}
+	op := serviceToken(t, fx.st, OpsAccountID, "ops", "titogo", svcrole.Operate)
+	if code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), op, body); code != http.StatusForbidden {
+		t.Fatalf("operate-role publish = %d %s, want 403 — the door is two named roles, not every service role", code, out)
 	}
 }
