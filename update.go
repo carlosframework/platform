@@ -76,7 +76,7 @@ func newerVersion(latest, current string) bool {
 var noHintVerbs = map[string]bool{
 	"edge": true, "agent": true, "adopt": true, "bootstrap": true,
 	"add": true, "remove": true, "route": true, "ops": true,
-	"status": true, "canary": true, "vet": true, "release-keygen": true,
+	"status": true, "vet": true, "release-keygen": true,
 	"version": true, "help": true, "-h": true, "--help": true,
 	"update": true,
 }
