@@ -13,7 +13,9 @@ package domains
 import (
 	"context"
 	"log"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -123,6 +125,14 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		// for the same reason: the prefix map belongs to that route, so a box
 		// that does not serve the route derives nothing.
 		//
+		// The TARGET is resolved through the same local byHost, which makes
+		// co-location a hard constraint of the feature: a prefix's target
+		// route must be homed on the same box as the hostname's own route.
+		// There is no backhaul equivalent for a path target — backhaul fires
+		// on a host miss, and the host resolves fine here — so a target on
+		// another box derives no row anywhere at all. See the unresolved log
+		// below, and design spec §6.
+		//
 		// Ordered BEFORE the wildcard section on purpose: Paths is a third
 		// claim capability independent of Wildcard (claims.go's comment on
 		// the field), and the wildcard section below `continue`s for every
@@ -150,6 +160,14 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 						c.Host, len(prefixes), MaxPathsPerClaim, len(prefixes)-MaxPathsPerClaim)
 					prefixes = prefixes[:MaxPathsPerClaim]
 				}
+				// Unresolved targets are counted and named ONCE per host per
+				// pass, not logged per prefix: this pass runs every ~2s on
+				// every box, and a 10k-entry map whose targets are all
+				// elsewhere would otherwise write 10k lines every two
+				// seconds. The count is the operator's signal; the first few
+				// names are enough to identify which map is wrong.
+				unresolved := 0
+				var unresolvedEg []string
 				for _, prefix := range prefixes {
 					target := c.Paths[prefix]
 					if !validPathPrefix(prefix) {
@@ -157,26 +175,59 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 						continue
 					}
 					tgtRt, ok := byHost[target]
-					if !ok {
-						// Target is not a route on this box. No row, so the
-						// prefix falls through to the host's own route — the
-						// right failure direction for a migration: a missing
-						// destination serves the ORIGIN, never a 404.
-						continue
-					}
 					// The authorization rule this feature adds: a prefix must
 					// never point another tenant's traffic at your backend.
 					// Account only — an account routing between its own apps
 					// (classic and Go ARE two apps) is the whole use case.
-					if release.RouteAccount(tgtRt) != c.Account {
+					// Checked before readiness so a cross-tenant target is
+					// named as cross-tenant rather than swept into the
+					// unresolved count below.
+					if ok && release.RouteAccount(tgtRt) != c.Account {
 						log.Printf("domains: path %s/%s refused: target %s belongs to %s, claim says %s",
 							c.Host, prefix, target, release.RouteAccount(tgtRt), c.Account)
+						continue
+					}
+					if !ok || tgtRt.Status != "ready" {
+						// The target is not a local READY route, which has
+						// three distinct causes with three different
+						// remedies, and the log below cannot tell them apart
+						// from here:
+						//
+						//  1. The target route does not exist anywhere — a
+						//     typo in the published map, or a route deleted
+						//     out from under it. Remedy: fix the map, or
+						//     re-create the route.
+						//  2. The target exists but is HOMED ON ANOTHER BOX.
+						//     byHost holds this box's routes only, and there
+						//     is no backhaul equivalent for a path target
+						//     (backhaul fires on a HOST miss), so nothing
+						//     derives the row anywhere. Remedy: co-locate —
+						//     a prefix's target must be homed on the same box
+						//     as the hostname's own route (design spec §6).
+						//  3. The target is local but not ready yet — a
+						//     route mid-provision. Self-resolving; the row
+						//     appears on the pass after it goes ready.
+						//
+						// No row either way, so the prefix falls through to
+						// the host's own route — the right failure direction
+						// for a migration: a missing destination serves the
+						// ORIGIN, never a 404. Silent traffic is the danger
+						// here, not broken traffic, which is why this is
+						// logged at all.
+						unresolved++
+						if len(unresolvedEg) < 3 && !slices.Contains(unresolvedEg, target) {
+							unresolvedEg = append(unresolvedEg, target)
+						}
 						continue
 					}
 					desiredPaths[c.Host+"\x00"+prefix] = registry.RoutePath{
 						Host: c.Host, Prefix: prefix, Target: target,
 						Account: c.Account, App: c.App,
 					}
+				}
+				if unresolved > 0 {
+					log.Printf("domains: paths on %s: %d prefix(es) name no local ready route (e.g. %s) — the target is missing, or it is homed on another box; a path target must be homed on the SAME box as %s. Those prefixes serve %s's own route.",
+						c.Host, unresolved, strings.Join(unresolvedEg, ", "), c.Host, c.Host)
 				}
 			}
 		}
