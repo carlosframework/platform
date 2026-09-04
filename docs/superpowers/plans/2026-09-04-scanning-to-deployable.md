@@ -214,18 +214,37 @@ which delayed them behind another team.
 
 - [x] Head/List version agreement — a contract subtest, on every push.
 - [x] The app cannot tag its own object, **by either route** — same test.
-- [ ] **THREE MORE TAGGING ROUTES, untested and each authorised as plain
-  `s3:PutObject`.** "By either route" is two routes; the property has more:
-  `CreateMultipartUpload` with `x-amz-tagging` (any upload over the SDK's
-  multipart threshold), `CopyObject` with `x-amz-tagging-directive: REPLACE`,
-  and — the one that matters most — a **POST-policy form upload with a
-  `tagging` field**, which is the standard direct-from-browser pattern, i.e.
-  exactly what an app storing user uploads does. Whether a gateway populates
-  `s3:RequestObjectTagKeys` in those handlers is the same gateway-specific fact
-  that already bit once. Three more contract subtests; cheap.
-- [ ] Add `s3:PutObjectVersionTagging`/`s3:DeleteObjectVersionTagging` to the
-  first Deny. Nothing in `internal/objstore` ever calls `PutBucketVersioning`,
-  so it costs nothing and closes the shape before a bucket is ever versioned.
+- [ ] **THE POST-POLICY ROUTE IS OPEN, AND IAM CANNOT CLOSE IT — discussion
+  #19.** Verified against MinIO: a browser-direct form upload carrying
+  `carlos-scan=clean` **succeeds** (204) with the current policy, because the
+  gateway does not populate `s3:RequestObjectTagKeys` for that handler. The
+  control passes, so the route works and the Deny simply does not fire. It is
+  the worst of the three findings in this property, because it is not an exotic
+  call — it is the standard way to take a file from a user, which is the
+  workload scanning exists for.
+
+  The fix is to make the tag **unforgeable rather than unwritable**: a signed
+  fourth tag, `HMAC(deployment key, bucket|key|version|verdict|at)`, verified in
+  `readTag`, so a tag that does not verify is treated as no tag and the object
+  is scanned. Gateway-independent, and it closes every route including the ones
+  nobody has thought of. It needs a key the console does not have — by design it
+  holds only `CARLOS_SECRETS_PUBKEY` — so it is the same new deployment secret
+  §6.3 introduces for callback signing, and should be decided once for both.
+
+  **This gates the first member grant, not the first deploy.** Rollout steps 1–4
+  are inert. The moment a member's store is granted and swept, a clean verdict
+  is being reported, and this is the route by which it can be false.
+- [x] Two more tagging routes, closed and now pinned (`0fcba4b`):
+  `CreateMultipartUpload` with `x-amz-tagging` and `CopyObject` with a REPLACE
+  directive. Both **were** open in the sense that nothing tested them; the
+  `s3:RequestObjectTagKeys` Deny already covered them, verified by mutation —
+  remove the Deny and all of them succeed. Each carries a control asserting the
+  verb itself still works, without which the refusal proves nothing.
+- [ ] ~~THREE MORE TAGGING ROUTES, untested and each authorised as plain
+  `s3:PutObject`.~~ Done, above — and the third one is a hole, not a check. "By either route" is two routes; the property has more:
+- [x] `s3:PutObjectVersionTagging`/`s3:DeleteObjectVersionTagging` added to the
+  first Deny (`0fcba4b`) — unreachable today, which is when a shape is cheapest
+  to close.
 - [ ] `x-amz-tagging` against **real AWS** — and for all the routes above, not
   just the header on `PutObject`. AWS documents that one as requiring
   `s3:PutObjectTagging`; it is far less explicit about multipart and POST
@@ -388,8 +407,12 @@ section is not shipped twice.
 
 Not the timestamps — that is settled and pinned. The live ones:
 
-- **`x-amz-tagging` on real AWS behaving like MinIO**, by any of the routes in
-  Phase 0.5. Then the policy fixes are not belt-and-braces on Tito but the only
+- **Real AWS not populating `s3:RequestObjectTagKeys` for POST policy either**
+  (#19). Then the signed-tag fix is not a hardening for self-hosters, it is the
+  only thing standing between an app and a forged clean verdict on Tito, and it
+  moves ahead of tasks 11–17 rather than beside them.
+- **`x-amz-tagging` on real AWS behaving like MinIO**, by any of the other
+  routes in Phase 0.5. Then the policy fixes are not belt-and-braces on Tito but the only
   thing between an app and a forged clean verdict — which changes the urgency of
   Phase 0.5, not the shape of Phase 1: the fixes ride the first half either way.
 - **The `enforce` Deny not denying.** A `storePolicyJSON` change rewrites every
