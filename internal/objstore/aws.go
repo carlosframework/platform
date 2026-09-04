@@ -186,8 +186,15 @@ func storePolicyJSON(bucketARN string, deny *DenyTag) string {
 	// exists and why the first is not sufficient on its own.
 	doc.Statement = append(doc.Statement,
 		policyStatement{
-			Effect:   "Deny",
-			Action:   []string{"s3:PutObjectTagging", "s3:DeleteObjectTagging"},
+			Effect: "Deny",
+			Action: []string{
+				"s3:PutObjectTagging", "s3:DeleteObjectTagging",
+				// Nothing here ever calls PutBucketVersioning, so these two
+				// are unreachable today. They cost nothing and close the shape
+				// before a bucket is ever versioned — which is the cheap half
+				// of the lesson this policy has already learned once.
+				"s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging",
+			},
 			Resource: bucketARN + "/*",
 		},
 		policyStatement{
