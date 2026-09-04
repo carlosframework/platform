@@ -53,8 +53,12 @@ func TestPrintRestartNoticeNamesEachHost(t *testing.T) {
 			t.Fatalf("output %q does not name %q", got, want)
 		}
 	}
-	if n := strings.Count(got, "\n"); n != 2 {
-		t.Fatalf("output has %d lines, want one per host:\n%s", n, got)
+	// One line per host, plus the single trailing scope caveat.
+	if n := strings.Count(got, "\n"); n != 3 {
+		t.Fatalf("output has %d lines, want one per host plus one caveat:\n%s", n, got)
+	}
+	if n := strings.Count(got, restartCopyScope); n != 1 {
+		t.Fatalf("scope caveat appears %d times, want exactly once:\n%s", n, got)
 	}
 }
 

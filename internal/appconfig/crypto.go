@@ -201,7 +201,7 @@ func CheckEnvelope(envelopeB64 string) error {
 	// secret: `carlos env set KEY=` stores one, and it is not sealed
 	// because there is nothing in it to protect.
 	if len(raw) == minLen {
-		return errors.New("envelope seals an empty value — to remove a secret use `carlos secrets unset`, and for a deliberately empty value use `carlos env set`")
+		return errors.New("envelope seals an empty value. To remove a secret use `carlos secrets unset`. For a deliberately empty value use `carlos env set`")
 	}
 	return nil
 }
