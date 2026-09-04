@@ -1278,3 +1278,98 @@ func TestControlPlaneAppRefusesAServiceDomainAttach(t *testing.T) {
 	}
 	claimOf(t, fx, "other.example.com")
 }
+
+// TestControlPlaneAppRefusesAServicePathPublish is the prefix-map door's place
+// in this family. A published prefix map splits a hostname's traffic by leading
+// URL segment, and the reconcile pass admits any target route in the same
+// account — so a map on the CONTROL PLANE's own hostname hands a slice of the
+// console's URL space (`/admin`, `/api`) to whatever else that account runs.
+// That is not a decision a CI credential should be able to take.
+//
+// Service-only, like the attach above and unlike detach: a PERSON publishing a
+// prefix map for the control plane is an ordinary operator act. BOTH service
+// roles the route admits are exercised (Publish and Instance — see
+// TestAPIDomainPathsReachesPublishAndInstance), because this guard, not the
+// role table, is what keeps either of them off the console's own hostname.
+func TestControlPlaneAppRefusesAServicePathPublish(t *testing.T) {
+	const host = "docs.example.com"
+	fx, person := cpDetachFixture(t, "code-cp-paths", host)
+	u := fx.ts.URL + "/api/cli/apps/bab/kass/domains/" + host + "/paths"
+	body := pathsBody(t, map[string]string{"paulca": "kass.carlosapp.dev"})
+
+	svc := serviceToken(t, fx.st, OpsAccountID, "ci", "kass", svcrole.Publish)
+	status, _, out := rawReq(t, http.MethodPut, u, svc, body)
+	if status != http.StatusForbidden {
+		t.Fatalf("a SERVICE publishing paths for the control plane = %d %s, want 403", status, out)
+	}
+	if !strings.Contains(out, "a person must") {
+		t.Fatalf("refusal %q does not say a person is the principal this needs", out)
+	}
+	if c := claimOf(t, fx, host); len(c.Paths) != 0 {
+		t.Fatalf("claim paths = %v, want none — a refused publish must not land", c.Paths)
+	}
+
+	// The other role the door admits, refused identically: an app's router
+	// holding a CARLOS_INSTANCE_TOKEN reaches this handler (that is the
+	// widening in spec §7) and meets the same guard.
+	inst := serviceToken(t, fx.st, OpsAccountID, "router", "kass", svcrole.Instance)
+	instStatus, _, instOut := rawReq(t, http.MethodPut, u, inst, body)
+	if instStatus != status || instOut != out {
+		t.Fatalf("an INSTANCE publishing paths for the control plane = %d %s, want the same %d %s a PUBLISH gets",
+			instStatus, instOut, status, out)
+	}
+	if c := claimOf(t, fx, host); len(c.Paths) != 0 {
+		t.Fatalf("claim paths = %v, want none — a refused publish must not land", c.Paths)
+	}
+
+	// The guard sits BEFORE the hostname is normalized, so its answer cannot
+	// vary with host SHAPE: a flagged app refuses a malformed host and a valid
+	// one with the identical status and the identical body. Were the order
+	// reversed, the 400 "invalid hostname" would reach a prober first and this
+	// door would report whether a name is well-formed before reporting that
+	// the app is off limits — a small oracle, but the same class as the ones
+	// the domains family is built to close.
+	//
+	// Only shapes that actually REACH the handler are comparable here. A
+	// segment of "." or ".." is collapsed by net/http's own path cleaning
+	// before routing, so it lands on a different pattern entirely (405) and
+	// says nothing about this guard's ordering. The percent-encoded traversal
+	// does reach it, which is the case the normalization below the guard
+	// exists for.
+	for _, bad := range []string{"not a host", "no-dot", "%2e%2e%2fclaims", "UPPER.example.com."} {
+		badStatus, _, badOut := rawReq(t, http.MethodPut,
+			fx.ts.URL+"/api/cli/apps/bab/kass/domains/"+bad+"/paths", svc, body)
+		if badStatus != status || badOut != out {
+			t.Fatalf("host %q answered %d %q; the flagged-app refusal must be constant across host shapes (%d %q)",
+				bad, badStatus, badOut, status, out)
+		}
+	}
+
+	// A non-member still meets the family's byte-identical 404, never the
+	// refusal: the guard sits after domainsGate, so it is not an oracle for
+	// which accounts hold a control-plane app.
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-cp-paths-eve")
+	eveStatus, eveH, eveOut := rawReq(t, http.MethodPut, u, eve, body)
+	assertNotFound(t, "non-member path publish on a flagged app", canonicalNotFound(t), eveStatus, eveH, eveOut)
+
+	// The half that must keep working: a person publishes.
+	if status, _, out := rawReq(t, http.MethodPut, u, person, body); status != http.StatusOK {
+		t.Fatalf("a PERSON publishing paths for the control plane = %d %s, want 200", status, out)
+	}
+	if c := claimOf(t, fx, host); c.Paths["paulca"] != "kass.carlosapp.dev" {
+		t.Fatalf("claim paths = %v, want the person's publish to have landed", c.Paths)
+	}
+
+	// The control: with the flag cleared, the identical service call lands.
+	// The flag is the only variable between these two outcomes.
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", false); err != nil {
+		t.Fatal(err)
+	}
+	cleared := pathsBody(t, map[string]string{"bigcorp": "kass.carlosapp.dev"})
+	if status, _, out := rawReq(t, http.MethodPut, u, svc, cleared); status != http.StatusOK {
+		t.Fatalf("a SERVICE publishing once the flag is cleared = %d %s, want 200", status, out)
+	}
+	if c := claimOf(t, fx, host); c.Paths["bigcorp"] != "kass.carlosapp.dev" {
+		t.Fatalf("claim paths = %v, want the service's publish to have landed once the flag was cleared", c.Paths)
+	}
+}

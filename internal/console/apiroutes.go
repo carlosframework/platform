@@ -63,6 +63,18 @@ type apiRoute struct {
 	Provisioned bool   `json:"provisioned"`
 }
 
+// apiRoutePath is one path route: a leading URL segment on Host that is
+// served by the route at Target instead of by Host's own route. It carries
+// no upstream, channel or environment of its own — it is a POINTER, and
+// everything about how that traffic is served comes from Target's ordinary
+// row above. Additive on the wire: a CLI that predates it decodes nothing
+// and lists routes exactly as it always did.
+type apiRoutePath struct {
+	Host   string `json:"host"`
+	Prefix string `json:"prefix"`
+	Target string `json:"target"`
+}
+
 // routeUpstream renders the one cell answering "where does this route send
 // traffic": a socket wins over addresses (registry.Route's own
 // precedence), a multi-upstream set is shown whole rather than reduced to
@@ -138,5 +150,48 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	// Sorted by host: registry order is not stable across passes, and a
 	// listing that reshuffles between calls is one nobody can diff.
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
-	writeJSON(w, http.StatusOK, map[string]any{"routes": rows})
+	// The path routes hanging off those hosts. A flipped prefix set has to be
+	// visible from the command operators already use, or a migration is
+	// invisible until something breaks.
+	//
+	// Best-effort, and NOT a reason to fail the listing: the routes are the
+	// answer, the prefixes are a detail of some of them, and a console whose
+	// route_paths table cannot be read should still say what routes exist.
+	// Same tenant boundary as the rows above, read off the row's own stamped
+	// columns — ListPaths returns every path route on this box.
+	// make, not a nil slice: an empty answer must serialise as [] like
+	// `routes` beside it does, never as null. A client that has to handle
+	// both spellings of "none" for two keys in one object is a client that
+	// will handle one of them wrong.
+	paths := make([]apiRoutePath, 0)
+	if all, err := reg.ListPaths(); err != nil {
+		log.Printf("console: api routes: registry list paths: %v", err)
+	} else {
+		for _, p := range all {
+			// The host filter is what keeps this from listing a prefix whose
+			// hostname is not in the answer above: the reconcile pass only
+			// derives a row when the claim's host is a local route of the
+			// same app and account, so in practice every row passes — but a
+			// listing must not depend on another package's invariant.
+			// release.RouteAccount, matching the routes filter above rather
+			// than comparing the column raw. The warning there applies here
+			// word for word: a second, private notion of "whose row is this"
+			// is exactly how a listing ends up disagreeing with the
+			// reconciler about ownership. A raw compare fails CLOSED today
+			// (an unstamped account never equals a sqid, so the row is just
+			// hidden), but "fails closed" is not the rule this file states,
+			// and the two filters must resolve ownership identically or a
+			// route can appear with its own prefixes missing.
+			if p.App != app || release.RouteAccount(registry.Route{Account: p.Account}) != acct.Sqid {
+				continue
+			}
+			if _, shown := routeFor[p.Host]; !shown {
+				continue
+			}
+			paths = append(paths, apiRoutePath{Host: p.Host, Prefix: p.Prefix, Target: p.Target})
+		}
+	}
+	// ListPaths already orders by host then prefix, which is the order the
+	// CLI prints them in under each host.
+	writeJSON(w, http.StatusOK, map[string]any{"routes": rows, "paths": paths})
 }

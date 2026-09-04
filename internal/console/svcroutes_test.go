@@ -230,9 +230,22 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // credential that may already CREATE and DELETE instances (both in `want`)
 // is not gaining authority by relocating one. TestAPIInstanceMoveVerbs
 // pins what the doors themselves refuse.
+//
+// PUT .../domains/{host}/paths is the seventh, and on the same footing: path
+// routing did not exist before service principals, so listing it in `want`
+// would make the legacy map lie. The instance role reaches it DELIBERATELY,
+// to match the READ of the same state (GET .../domains/{host}, exempted
+// above) — an app's router that may read its own published prefix map with
+// its CARLOS_INSTANCE_TOKEN is the writer this door was built for, and a
+// credential that may already attach and detach that hostname is not gaining
+// authority by saying how its traffic splits. The door is owner-gated on
+// account and app and refuses a control-plane app outright, so an instance
+// token can only ever publish its OWN app's map.
+// TestAPIDomainPathsReachesPublishAndInstance pins the contract itself.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps": true,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
+	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":       true,
 	"GET /api/cli/apps/{account}/{app}/features":                   true,
 	"GET /api/cli/apps/{account}/{app}/regions":                    true,
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/move":      true,
