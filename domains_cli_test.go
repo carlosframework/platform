@@ -271,6 +271,12 @@ type fakeDomainsConsole struct {
 	attachCreated  bool
 	lastDetachPath string
 	detachRemoved  bool
+	// paths is what the per-host GET answers as the hostname's PUBLISHED
+	// prefix map, and lastPathsPath records the URL it was asked for. nil
+	// means the console sends no `paths` key at all — the shape a deployment
+	// predating path routing sends.
+	paths         map[string]string
+	lastPathsPath string
 }
 
 func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
@@ -299,6 +305,18 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 		case r.Method == http.MethodDelete:
 			fc.lastDetachPath = r.URL.Path
 			json.NewEncoder(w).Encode(map[string]any{"host": "x", "removed": fc.detachRemoved})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/domains/"):
+			// The per-host claim door, which carries the published prefix
+			// map. Matched BEFORE the catch-all list GET below, which would
+			// otherwise answer it with a list body and no `paths` key at all
+			// — making an assertion about the map impossible to distinguish
+			// from a client that never read it.
+			fc.lastPathsPath = r.URL.Path
+			body := map[string]any{"domain": map[string]any{"host": "tickets.example.com"}}
+			if fc.paths != nil {
+				body["paths"] = fc.paths
+			}
+			json.NewEncoder(w).Encode(body)
 		case r.Method == http.MethodGet:
 			json.NewEncoder(w).Encode(map[string]any{
 				"domains": []map[string]any{
@@ -586,6 +604,81 @@ func TestRunDomainsAttachWildcardFlagSentOnlyWhenNamed(t *testing.T) {
 	}
 }
 
+// TestRunDomainsPathsPrintsThePublishedMap: the read surface for path
+// routing. It prints the map as PUBLISHED, sorted by prefix, and says in
+// words that this is desired state — because the other surface (`carlos
+// routes`) prints the rows a box DERIVED, and the difference between the two
+// is the whole diagnostic: the reconcile pass drops an entry whose target is
+// not a same-account route on that box, so a prefix visible here and not
+// there is a flip the deployment refused.
+func TestRunDomainsPathsPrintsThePublishedMap(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	// Deliberately out of alphabetical order in the map, and with one target
+	// that is not a route of this deployment at all — the refused entry this
+	// surface exists to make visible.
+	fc.paths = map[string]string{
+		"paulca":  "go.tito.io",
+		"bigcorp": "not-deployed-here.example",
+		"acme":    "go.tito.io",
+	}
+	buf := captureStdout(t)
+
+	runDomains([]string{"paths", "-app", "tito", "ti.to"})
+
+	out := buf.String()
+	// It asked the per-host claim door for the hostname it was given.
+	if !strings.HasSuffix(fc.lastPathsPath, "/domains/ti.to") {
+		t.Fatalf("asked for %q, want the per-host claim door for ti.to", fc.lastPathsPath)
+	}
+	for _, want := range []string{
+		"PREFIX", "TARGET",
+		"/acme", "/bigcorp", "/paulca",
+		"go.tito.io", "not-deployed-here.example",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	// Sorted by prefix: a map has no order, and a listing that reshuffles
+	// between calls is one nobody can diff.
+	acme, bigcorp, paulca := strings.Index(out, "/acme"), strings.Index(out, "/bigcorp"), strings.Index(out, "/paulca")
+	if !(acme < bigcorp && bigcorp < paulca) {
+		t.Fatalf("rows are not prefix-sorted (acme=%d bigcorp=%d paulca=%d):\n%s", acme, bigcorp, paulca, out)
+	}
+	// And it says which KIND of state this is. Without that line a reader
+	// takes a published map for what is serving, which is the exact confusion
+	// that makes a refused flip look like a working one.
+	if !strings.Contains(out, "published desired state") || !strings.Contains(out, "carlos routes") {
+		t.Fatalf("stdout does not distinguish published state from what a box serves:\n%s", out)
+	}
+}
+
+// TestRunDomainsPathsSaysSoWhenThereAreNone: a hostname with no prefix map
+// prints a line, not a bare header. An older console sends no `paths` key at
+// all and must read the same way — "this hostname splits no traffic by path"
+// is the true answer for a deployment that has no path routing.
+func TestRunDomainsPathsSaysSoWhenThereAreNone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		paths map[string]string
+	}{
+		{"an empty published map", map[string]string{}},
+		{"a console that predates path routing", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := domainsCLIFixture(t)
+			fc.paths = tc.paths
+			buf := captureStdout(t)
+
+			runDomains([]string{"paths", "-app", "tito", "ti.to"})
+
+			if out := buf.String(); !strings.Contains(out, "splits no traffic by path") {
+				t.Fatalf("stdout = %q, want a line saying there are none", out)
+			}
+		})
+	}
+}
+
 // ---- subprocess: the usage-error / bad-argument paths ---------------------
 
 // TestDomainsCLIUsageErrors drives every domains verb with missing or
@@ -623,6 +716,8 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 		{"detach no app", []string{"domains", "detach", "tickets.example.com"}, "no deployment target configured"},
 		{"detach no positional host", []string{"domains", "detach", "-app", "tito"}, "usage: carlos domains detach"},
 		{"list no app", []string{"domains", "list"}, "no deployment target configured"},
+		{"paths no app", []string{"domains", "paths", "ti.to"}, "no deployment target configured"},
+		{"paths no positional host", []string{"domains", "paths", "-app", "tito"}, "usage: carlos domains paths"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := run(tc.args...)

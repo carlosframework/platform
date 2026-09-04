@@ -661,6 +661,17 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// pathsOrEmpty renders a claim's prefix map for the wire as an object even
+// when it is absent. Claim.Paths is omitempty, so nil and empty are one
+// stored state; letting nil marshal to `null` would make a consumer tell two
+// spellings of the same answer apart before it could iterate.
+func pathsOrEmpty(paths map[string]string) map[string]string {
+	if paths == nil {
+		return map[string]string{}
+	}
+	return paths
+}
+
 // handleAPIDomainDetach releases a hostname. Always 200, whatever was there:
 // `removed` reports whether this call is what removed it, and the three ways
 // of removing nothing — already gone, never claimed, claimed by someone else
@@ -962,6 +973,23 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 			warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(), now,
 			c.Wildcard && s.delegationZone != ""),
 		"deployment": s.domainCapability(ctx, acct.Sqid, app),
+		// The prefix map as PUBLISHED, and this is the only surface that
+		// answers for it. `carlos routes` shows the route_paths rows the
+		// reconcile pass derived, which is ACTUAL state on one box — the pass
+		// silently drops an entry whose target is not a same-account local
+		// route, so an entry it refused appears on no other surface at all.
+		// That is exactly the state an operator debugs, and a migration whose
+		// refusals are invisible fails silently.
+		//
+		// A sibling key rather than a field on domainItem, deliberately: the
+		// list door shares that struct, and a host at MaxPathsPerClaim would
+		// put 10,000 entries into every row of `carlos domains list`. The
+		// whole map belongs on the door that already narrows to one hostname.
+		//
+		// Always an object, never null: an absent map and an empty one are one
+		// state (Claim.Paths is omitempty), and a client should not have to
+		// tell a nil from a {} to loop over it.
+		"paths": pathsOrEmpty(c.Paths),
 	})
 }
 

@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -220,6 +221,97 @@ func TestAPIDomainPathsRejectsBadPrefix(t *testing.T) {
 	if c := claimOf(t, fx, "ti.to"); len(c.Paths) != 0 {
 		t.Fatalf("claim paths = %v, want none — a refused map must not partially land", c.Paths)
 	}
+}
+
+// TestAPIDomainPathsRejectsBadTarget is the OTHER half of the prefix map, and
+// the half that is easiest to get wrong in the handler rather than the store: a
+// malformed target hostname is the CALLER's error, so it must answer 422
+// naming the entry — never the 502 "try again" that a store failure answers
+// with, which would tell the publishing platform to retry a body that will
+// fail identically forever.
+//
+// Pinned here at the REQUEST level as well as in
+// TestSetClaimPathsRejectsUnnormalisedTarget, because the two can fail
+// independently: the store can classify the error correctly while the door
+// drops it into the wrong branch, and dropping the %w wrap in claims.go is
+// enough to move every case in this test from 422 to 502.
+func TestAPIDomainPathsRejectsBadTarget(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-paths-badtarget")
+	claimedHost(t, fx, member, "ti.to")
+	for _, target := range []string{"notahostname", "GO.tito.io", "go.tito.io.", "go tito io"} {
+		code, _, out := rawReq(t, http.MethodPut, pathsURL(fx, "bab", "titogo", "ti.to"), member,
+			pathsBody(t, map[string]string{"paulca": target}))
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("target %q = %d %s, want 422 — a malformed target is the caller's error, not ours", target, code, out)
+		}
+		// The offending ENTRY is named. With 10,000 prefixes in a published
+		// map, a refusal that does not say which one is unactionable.
+		if !strings.Contains(out, "paulca") || !strings.Contains(out, target) {
+			t.Fatalf("target %q refusal = %s, want it to name the prefix and the target", target, out)
+		}
+		if c := claimOf(t, fx, "ti.to"); len(c.Paths) != 0 {
+			t.Fatalf("target %q: claim paths = %v, want none — a refused map must not partially land", target, c.Paths)
+		}
+	}
+}
+
+// TestAPIDomainGetAnswersThePublishedMap is the READ half of the feature, and
+// the reason it cannot be left to `carlos routes`: that command lists the
+// route_paths rows a box DERIVED, and the reconcile pass silently drops any
+// entry whose target is not a route of the same account on that box. So an
+// entry the deployment REFUSED — a cross-tenant target, a target that is not
+// deployed here — appears on no registry-derived surface at all. This door
+// answers the map as PUBLISHED, which is the only place that refused entry is
+// visible, and the state an operator debugging a stalled migration is looking
+// for.
+//
+// Asserted with a target that is a plausible hostname but NOT a route of this
+// deployment, i.e. exactly the entry the pass would drop. It has to come back
+// regardless: this door reports what was published, and makes no judgement
+// about what a box did with it.
+func TestAPIDomainGetAnswersThePublishedMap(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get-paths")
+	claimedHost(t, fx, member, "ti.to")
+
+	// Before anything is published: an object, never null, so a client can
+	// loop without telling two spellings of "none" apart.
+	if got := getPaths(t, fx, member, "ti.to"); got == nil || len(got) != 0 {
+		t.Fatalf("paths on a fresh claim = %v (nil=%t), want an empty object", got, got == nil)
+	}
+
+	publishPaths(t, fx, member, "ti.to", map[string]string{
+		"paulca":  "go.tito.io",
+		"bigcorp": "not-deployed-here.example",
+	})
+	got := getPaths(t, fx, member, "ti.to")
+	if len(got) != 2 || got["paulca"] != "go.tito.io" {
+		t.Fatalf("paths = %v, want both published entries", got)
+	}
+	if got["bigcorp"] != "not-deployed-here.example" {
+		t.Fatalf("paths = %v, want the entry whose target is not a route here — a refused flip is exactly what this door exists to show", got)
+	}
+
+	// And it tracks a republish, so it can be used to check a rollback landed.
+	publishPaths(t, fx, member, "ti.to", map[string]string{})
+	if got := getPaths(t, fx, member, "ti.to"); len(got) != 0 {
+		t.Fatalf("paths after a clearing publish = %v, want none", got)
+	}
+}
+
+// getPaths reads one hostname's published map off the per-host claim door.
+func getPaths(t *testing.T, fx *consoleFixture, token, host string) map[string]string {
+	t.Helper()
+	code, _, out := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", host), token, "")
+	if code != http.StatusOK {
+		t.Fatalf("get %s = %d %s, want 200", host, code, out)
+	}
+	var got struct {
+		Paths map[string]string `json:"paths"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("get body %s: %v", out, err)
+	}
+	return got.Paths
 }
 
 // TestAPIDomainPathsIsPublishOnly: publishing a prefix map decides where an

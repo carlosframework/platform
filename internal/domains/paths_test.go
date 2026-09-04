@@ -116,9 +116,17 @@ func TestSetClaimPathsIsOwnerGated(t *testing.T) {
 
 // TestSetClaimPathsRejectsUnnormalisedTarget: a target that is not a
 // normalised hostname (no interior dot, wrong case, trailing dot, ...) is
-// refused with a validation error distinct from ErrHostUnavailable — this is
-// an owned, existing claim, so the failure can only be about the target
-// shape, not about who is asking or whether the host exists.
+// refused with ErrBadPathTarget — this is an owned, existing claim, so the
+// failure can only be about the target shape, not about who is asking or
+// whether the host exists.
+//
+// Asserted through the SENTINEL, not merely as "non-nil and not
+// ErrHostUnavailable". The API door answers this class as the CALLER's error
+// (422, naming the entry) rather than as a store failure (502, "try again"),
+// and errors.Is is the only thing that tells it which it has — so a lost %w
+// wrap would silently start telling the publishing platform to retry a body
+// that will fail identically forever. A non-nil check passes either way and
+// would not catch it.
 func TestSetClaimPathsRejectsUnnormalisedTarget(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
@@ -128,13 +136,23 @@ func TestSetClaimPathsRejectsUnnormalisedTarget(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := SetClaimPaths(ctx, s, "ti.to", "tito", "classic",
-		map[string]string{"paulca": "notahostname"})
-	if err == nil {
-		t.Fatal("err = nil, want a validation error for an unnormalised target")
-	}
-	if errors.Is(err, ErrHostUnavailable) {
-		t.Fatalf("err = %v, want a validation error, not ErrHostUnavailable", err)
+	// Every shape NormalizeAliasHost turns away, and each one is something a
+	// generated map could plausibly carry.
+	for _, target := range []string{"notahostname", "GO.tito.io", "go.tito.io.", "", "go tito io"} {
+		_, err := SetClaimPaths(ctx, s, "ti.to", "tito", "classic",
+			map[string]string{"paulca": target})
+		if !errors.Is(err, ErrBadPathTarget) {
+			t.Fatalf("target %q: err = %v, want ErrBadPathTarget", target, err)
+		}
+		if errors.Is(err, ErrHostUnavailable) {
+			t.Fatalf("target %q: err = %v, want the target-shape error, not ErrHostUnavailable", target, err)
+		}
+		// Refused WHOLE: a map with one bad entry stores none of it.
+		if c, err := GetClaim(ctx, s, "ti.to"); err != nil {
+			t.Fatal(err)
+		} else if len(c.Paths) != 0 {
+			t.Fatalf("target %q: claim paths = %v, want none", target, c.Paths)
+		}
 	}
 }
 
