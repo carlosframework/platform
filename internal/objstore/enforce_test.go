@@ -24,15 +24,17 @@ func TestStorePolicyJSONShapeWithoutDeny(t *testing.T) {
 	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
 		t.Fatalf("not valid JSON: %v\n%s", err, doc)
 	}
-	if len(parsed.Statement) != 2 {
-		t.Fatalf("want exactly two statements without a deny, got %d:\n%s",
+	// Two Allows plus the two anti-forgery Denys, which are NOT conditional on
+	// enforcement: an app must not be able to tag its own object whether or
+	// not this store denies reads of infected ones. The old shape asserted
+	// "no Deny at all without enforcement", which was the belief that let the
+	// upload-tagging route stay open.
+	if len(parsed.Statement) != 4 {
+		t.Fatalf("want two Allows and the two anti-forgery Denys, got %d:\n%s",
 			len(parsed.Statement), doc)
 	}
-	if strings.Contains(doc, "Condition") {
-		t.Fatalf("a nil deny must emit no Condition key:\n%s", doc)
-	}
-	if strings.Contains(doc, `"Effect":"Deny"`) {
-		t.Fatalf("a nil deny must emit no Deny statement:\n%s", doc)
+	if strings.Contains(doc, "s3:ExistingObjectTag") {
+		t.Fatalf("a nil deny must emit no ENFORCEMENT deny:\n%s", doc)
 	}
 	if !strings.Contains(doc, "s3:GetObjectTagging") {
 		t.Fatalf("an app cannot read its own verdict without GetObjectTagging:\n%s", doc)
@@ -50,26 +52,63 @@ func TestStorePolicyJSONWithDeny(t *testing.T) {
 	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
 		t.Fatalf("not valid JSON: %v\n%s", err, doc)
 	}
-	if len(parsed.Statement) != 3 {
-		t.Fatalf("want three statements with a deny, got %d:\n%s", len(parsed.Statement), doc)
+	if len(parsed.Statement) != 5 {
+		t.Fatalf("want five statements with a deny, got %d:\n%s", len(parsed.Statement), doc)
 	}
-	deny := parsed.Statement[2]
+	deny := parsed.Statement[4]
 	if deny.Effect != "Deny" || len(deny.Action) != 1 || deny.Action[0] != "s3:GetObject" {
 		t.Fatalf("deny statement = %+v", deny)
 	}
-	if got := deny.Condition["StringEquals"]["s3:ExistingObjectTag/"+TagVerdict]; got != "infected" {
+	if got, _ := deny.Condition["StringEquals"]["s3:ExistingObjectTag/"+TagVerdict].(string); got != "infected" {
 		t.Fatalf("deny does not condition on the verdict tag: %+v", deny.Condition)
 	}
 	assertNoPutObjectTagging(t, doc)
 }
 
-// The anti-forgery property, asserted in one place: the app must never be able
-// to tag its own objects, or it could mark an infected object clean and walk
-// straight through the deny.
+// The anti-forgery property, asserted in one place — and asserted about BOTH
+// routes, because it turned out to have two.
+//
+// The old version of this helper searched the whole document for the string
+// "s3:PutObjectTagging" and failed if it appeared anywhere. That was the right
+// instinct aimed one level too shallow: it proved the permission was not
+// granted, which is not the same as proving an app cannot tag. The second
+// route — x-amz-tagging on the upload — names no action at all, so no search
+// for an action name could ever have found it. See storePolicyJSON's comment
+// for what a real server did with it.
 func assertNoPutObjectTagging(t *testing.T, doc string) {
 	t.Helper()
-	if strings.Contains(doc, "s3:PutObjectTagging") {
-		t.Fatalf("app must never be able to tag its own objects:\n%s", doc)
+
+	var parsed policyDocument
+	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
+		t.Fatalf("not valid JSON: %v\n%s", err, doc)
+	}
+
+	var deniesCall, deniesHeader bool
+	for _, st := range parsed.Statement {
+		for _, a := range st.Action {
+			if st.Effect == "Allow" && (a == "s3:PutObjectTagging" || a == "s3:DeleteObjectTagging") {
+				t.Fatalf("app must never be able to tag its own objects:\n%s", doc)
+			}
+			if st.Effect == "Deny" && a == "s3:PutObjectTagging" {
+				deniesCall = true
+			}
+		}
+		if st.Effect != "Deny" {
+			continue
+		}
+		keys, _ := st.Condition["ForAnyValue:StringEquals"]["s3:RequestObjectTagKeys"].([]any)
+		for _, k := range keys {
+			if k == TagVerdict {
+				deniesHeader = true
+			}
+		}
+	}
+	if !deniesCall {
+		t.Fatalf("nothing denies the PutObjectTagging call:\n%s", doc)
+	}
+	if !deniesHeader {
+		// The one a reviewer will not miss twice.
+		t.Fatalf("nothing denies x-amz-tagging carrying %s on upload — an app can ship a payload pre-marked clean:\n%s", TagVerdict, doc)
 	}
 }
 
@@ -84,14 +123,16 @@ func TestMemProvisionerRewritesPolicyForExistingUser(t *testing.T) {
 	if _, err := p.EnsureUser(ctx, "u", UserPath, "arn:aws:s3:::b", nil); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(p.PolicyFor("u"), `"Effect":"Deny"`) {
-		t.Fatal("no deny was asked for")
+	// The ENFORCEMENT deny, specifically: the anti-forgery Denys are in every
+	// policy now, so `"Effect":"Deny"` no longer tells the two states apart.
+	if strings.Contains(p.PolicyFor("u"), "s3:ExistingObjectTag") {
+		t.Fatal("no enforcement deny was asked for")
 	}
 	if _, err := p.EnsureUser(ctx, "u", UserPath, "arn:aws:s3:::b",
 		&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(p.PolicyFor("u"), `"Effect":"Deny"`) {
+	if !strings.Contains(p.PolicyFor("u"), "s3:ExistingObjectTag") {
 		t.Fatal("EnsureUser did not rewrite an existing user's policy")
 	}
 }
@@ -114,8 +155,10 @@ func TestGrantWritesDenyOnHealthyStore(t *testing.T) {
 	// exact state the short-circuit returns early on.
 	rotateFixture(t, s, pub, p)
 	user := UserName("bab", "titogo")
-	if strings.Contains(p.PolicyFor(user), `"Effect":"Deny"`) {
-		t.Fatal("no deny was asked for yet")
+	// The ENFORCEMENT deny: every policy now carries the two anti-forgery
+	// Denys, so the presence of a Deny no longer means enforcement is on.
+	if strings.Contains(p.PolicyFor(user), "s3:ExistingObjectTag") {
+		t.Fatal("no enforcement deny was asked for yet")
 	}
 
 	// Turn enforcement on. Read-modify-write with the real etag: Put with ""
@@ -181,7 +224,11 @@ func TestGrantClearsDenyWhenEnforceIsCleared(t *testing.T) {
 		"bab", "titogo", "op@example.com", "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(p.PolicyFor(user), `"Effect":"Deny"`) {
-		t.Fatalf("clearing Enforce left a live Deny standing:\n%s", p.PolicyFor(user))
+	if strings.Contains(p.PolicyFor(user), "s3:ExistingObjectTag") {
+		t.Fatalf("clearing Enforce left a live enforcement Deny standing:\n%s", p.PolicyFor(user))
 	}
+	// And clearing enforcement must NOT have taken the anti-forgery Denys with
+	// it — they are unconditional, and a store that stops enforcing is exactly
+	// where a forged clean tag would go unnoticed longest.
+	assertNoPutObjectTagging(t, p.PolicyFor(user))
 }

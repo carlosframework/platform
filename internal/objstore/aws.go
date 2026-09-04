@@ -113,9 +113,12 @@ type policyStatement struct {
 	Effect   string   `json:"Effect"`
 	Action   []string `json:"Action"`
 	Resource string   `json:"Resource"`
-	// Condition is omitted entirely when nil, so a store with no enforcement
-	// carries exactly the two Allow statements and no Condition key at all.
-	Condition map[string]map[string]string `json:"Condition,omitempty"`
+	// Condition is omitted entirely when nil. The value side is `any` because
+	// IAM condition values are sometimes a string (StringEquals on one tag)
+	// and sometimes a list (ForAnyValue:StringEquals over tag KEYS); a
+	// map[string]string could only express the first, and the second is what
+	// closes the upload-tagging route below.
+	Condition map[string]map[string]any `json:"Condition,omitempty"`
 }
 
 type policyDocument struct {
@@ -129,10 +132,34 @@ type policyDocument struct {
 // infected (spec §8).
 //
 // s3:GetObjectTagging is in the Allow so an app can read the verdict on its
-// own object. s3:PutObjectTagging is NOT, and MUST NEVER BE: the deny below
-// is only meaningful while an app cannot mark its own object clean. That
-// absence is the whole anti-forgery property, and it is load-bearing rather
-// than an oversight.
+// own object. s3:PutObjectTagging is NOT, and MUST NEVER BE: every verdict
+// this platform reports is only worth anything while an app cannot mark its
+// own object clean.
+//
+// ABSENCE IS NOT ENOUGH, which cost this design a real hole. There are TWO
+// ways to put a tag on an object, and leaving the permission out of the Allow
+// only closes one of them: PutObjectTagging, the explicit call. The other is
+// the `x-amz-tagging` header on PutObject itself, which sets tags during the
+// upload without ever naming the tagging action. AWS documents that header as
+// requiring s3:PutObjectTagging; a gateway that does not enforce that reading
+// hands any app with s3:PutObject the ability to upload a payload already
+// marked clean — and the sweep, finding a version-matching clean tag, will
+// never scan it. `carlos store scan status` then reports it clean forever.
+//
+// This is not hypothetical. Against MinIO RELEASE.2025-09-07T16-13-09Z, run
+// from CI's own contract fixture (.amadan/ci.d/30-minio-contract), the upload
+// succeeded with the tag attached. Adding an explicit Deny on
+// s3:PutObjectTagging — the obvious fix, and the first one tried — did NOT
+// close it, because the gateway never attributed the header to that action.
+// Only denying s3:PutObject itself when the request carries one of our tag
+// keys did. Both Denys are therefore below, unconditionally, for every store
+// whether or not enforcement is on: an explicit Deny costs nothing where the
+// permission was already absent, and it is the only form that travels to a
+// backend whose IAM does not read the header the way AWS's does.
+//
+// TestDeliveredContractMinio holds the live half of this against a real
+// server on every push. Do not weaken either statement without watching that
+// test fail first.
 //
 // Adding GetObjectTagging changes this document for every existing store,
 // which is picked up on the next grant re-walk. That is a deliberate one-time
@@ -155,12 +182,31 @@ func storePolicyJSON(bucketARN string, deny *DenyTag) string {
 			}, Resource: bucketARN + "/*"},
 		},
 	}
+	// The two anti-forgery Denys, always. See above for why the second one
+	// exists and why the first is not sufficient on its own.
+	doc.Statement = append(doc.Statement,
+		policyStatement{
+			Effect:   "Deny",
+			Action:   []string{"s3:PutObjectTagging", "s3:DeleteObjectTagging"},
+			Resource: bucketARN + "/*",
+		},
+		policyStatement{
+			Effect:   "Deny",
+			Action:   []string{"s3:PutObject"},
+			Resource: bucketARN + "/*",
+			Condition: map[string]map[string]any{
+				"ForAnyValue:StringEquals": {
+					"s3:RequestObjectTagKeys": []string{TagVerdict, TagVersion, TagAt},
+				},
+			},
+		},
+	)
 	if deny != nil {
 		doc.Statement = append(doc.Statement, policyStatement{
 			Effect:   "Deny",
 			Action:   []string{"s3:GetObject"},
 			Resource: bucketARN + "/*",
-			Condition: map[string]map[string]string{
+			Condition: map[string]map[string]any{
 				"StringEquals": {"s3:ExistingObjectTag/" + deny.Key: deny.Value},
 			},
 		})

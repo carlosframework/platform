@@ -107,6 +107,117 @@ func TestDeliveredContractMinio(t *testing.T) {
 		}
 	})
 
+	// THE VERSION A VERDICT BINDS TO HAS TO BE THE SAME STRING FROM BOTH
+	// DOORS, and this is the only place that can be checked against a real
+	// server rather than argued about.
+	//
+	// The sweep never calls HeadObject: it takes ETag, size and last-modified
+	// off the listing page (sweep.go:31) and binds its tag to that
+	// ScanObject.Version(). Status does the opposite — it heads the object to
+	// find the current version for itself (clamav.go:199) — and then compares
+	// the tag it read against ITS version, character for character
+	// (`taggedVersion != obj.Version()`).
+	//
+	// So if a gateway reports last-modified differently on the two calls —
+	// rounding one where it truncates the other — a tag the sweep just wrote
+	// reads as "nothing is known" to every door, the drain rescans, re-tags
+	// with the Head version, and the next sweep finds THAT stale and rescans
+	// again. A scan ping-pong that costs money and never converges, from two
+	// strings that differ in a second.
+	//
+	// RFC3339 truncates, so the two agree unless the server rounds. That is a
+	// narrow window, which is exactly why it wants a test and not a memo.
+	t.Run("head and list agree on the version", func(t *testing.T) {
+		lst, err := client.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+			Bucket: aws.String(bucket),
+			Prefix: aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2: %v", err)
+		}
+		var listed ScanObject
+		for _, o := range lst.Contents {
+			if aws.ToString(o.Key) != objectKey {
+				continue
+			}
+			// Exactly what s3Lister.ListPage builds (sweep.go).
+			listed = ScanObject{Key: objectKey, ETag: normalizeETag(aws.ToString(o.ETag))}
+			if o.LastModified != nil {
+				listed.Modified = *o.LastModified
+			}
+			if o.Size != nil {
+				listed.Size = *o.Size
+			}
+		}
+		if listed.ETag == "" {
+			t.Fatalf("ListObjectsV2 did not return %q", objectKey)
+		}
+
+		head, err := client.HeadObject(ctx, &awss3.HeadObjectInput{
+			Bucket: aws.String(bucket),
+			Key:    aws.String(objectKey),
+		})
+		if err != nil {
+			t.Fatalf("HeadObject: %v", err)
+		}
+		// Exactly what clamavScanner.Status builds (clamav.go:212-219).
+		headed := ScanObject{Key: objectKey, ETag: normalizeETag(aws.ToString(head.ETag))}
+		if head.LastModified != nil {
+			headed.Modified = *head.LastModified
+		}
+
+		if listed.Version() != headed.Version() {
+			t.Fatalf("the sweep and the status door would bind different versions to the same bytes:\n  list: %s\n  head: %s\nEvery verdict the sweep writes reads as unknown, forever.", listed.Version(), headed.Version())
+		}
+		// Size only comes from the listing in the sweep's path, but Status
+		// reports it too and the drain uses it to decide the ceiling.
+		if head.ContentLength != nil && listed.Size != *head.ContentLength {
+			t.Fatalf("size disagrees: list %d, head %d", listed.Size, *head.ContentLength)
+		}
+	})
+
+	// THE ANTI-FORGERY PROPERTY, against a real IAM rather than a policy
+	// document. Everything about a clean verdict rests on one asymmetry: the
+	// console can write the carlos-scan tag and the app cannot. The app's
+	// Allow has no s3:PutObjectTagging and never will (aws.go's policy, and
+	// the standing rule in AGENTS.md) — but "the permission is absent" is only
+	// half a proof. The other half is that the server actually requires it,
+	// by BOTH routes, and that half has never been exercised anywhere.
+	//
+	// The second route is the one that would be missed. x-amz-tagging on a
+	// PutObject sets tags without any call named PutObjectTagging, and an
+	// implementation that only gates the explicit call would hand an app the
+	// ability to upload a payload pre-marked clean.
+	t.Run("the app cannot tag its own object", func(t *testing.T) {
+		t.Run("not by PutObjectTagging", func(t *testing.T) {
+			_, err := client.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String(objectKey),
+				Tagging: &s3types.Tagging{TagSet: []s3types.Tag{
+					{Key: aws.String("carlos-scan"), Value: aws.String("clean")},
+				}},
+			})
+			requireDenied(t, err, "PutObjectTagging")
+		})
+
+		t.Run("and not by x-amz-tagging on upload", func(t *testing.T) {
+			_, err := client.PutObject(ctx, &awss3.PutObjectInput{
+				Bucket:  aws.String(bucket),
+				Key:     aws.String("contract-test/pre-tagged.txt"),
+				Body:    bytes.NewReader([]byte("payload claiming to be clean")),
+				Tagging: aws.String("carlos-scan=clean"),
+			})
+			// Clean up if it somehow succeeded, so the delete subtest below
+			// is not reasoning about a bucket this one left dirty.
+			if err == nil {
+				_, _ = client.DeleteObject(ctx, &awss3.DeleteObjectInput{
+					Bucket: aws.String(bucket),
+					Key:    aws.String("contract-test/pre-tagged.txt"),
+				})
+			}
+			requireDenied(t, err, "PutObject with x-amz-tagging")
+		})
+	})
 	t.Run("delete removes it", func(t *testing.T) {
 		_, err := client.DeleteObject(ctx, &awss3.DeleteObjectInput{
 			Bucket: aws.String(bucket),
@@ -175,4 +286,22 @@ func keyNames(objs []s3types.Object) []string {
 		names[i] = aws.ToString(o.Key)
 	}
 	return names
+}
+
+// requireDenied is the assertion both tagging routes need: not merely "it
+// failed", but AccessDenied specifically. A malformed request, a 404 or a
+// signature problem would also return an error, and any of them would let a
+// broken policy pass this test while proving nothing about permission.
+func requireDenied(t *testing.T, err error, what string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s SUCCEEDED — an app can mark its own object clean, and every clean verdict this deployment reports is forgeable", what)
+	}
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("%s: err = %v (%T), want a smithy.APIError carrying AccessDenied", what, err, err)
+	}
+	if apiErr.ErrorCode() != "AccessDenied" {
+		t.Fatalf("%s: error code = %q, want AccessDenied (message: %s)", what, apiErr.ErrorCode(), apiErr.ErrorMessage())
+	}
 }
