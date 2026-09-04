@@ -521,7 +521,7 @@ func TestStoreVerbDispatchAndRefusals(t *testing.T) {
 		if err == nil {
 			t.Fatalf("carlos %v exited 0:\n%s", args, out)
 		}
-		if !strings.Contains(out, "usage: carlos store <create|status|grant|rotate>") {
+		if !strings.Contains(out, "usage: carlos store <create|status|grant|rotate|scan>") {
 			t.Fatalf("carlos %v = %q, want the store usage block", args, out)
 		}
 	}
