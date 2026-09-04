@@ -158,6 +158,45 @@ having no instances to resolve a channel from.
 carlos deploy --app website --kind static --host www.example.com ./dist
 ```
 
+### carlos canary
+
+Deploy onto a host and a channel belonging to this branch alone, so nothing
+the app already serves changes. It creates the canary's instance record if
+it needs to, ships, promotes, and then waits on the canary URL's own
+`X-Carlos-Version` — the same proof [carlos deploy](/docs/cli#carlos-deploy)
+demands, pointed somewhere that cannot disturb production.
+
+```sh
+carlos canary --app jam ./jam
+```
+
+The name defaults to the current git branch, slugified; `--name` overrides
+it. A branch called `new-queue` gives you the channel `canary/new-queue` and
+the host `new-queue.jam.<your account>.<apps domain>`. Since the same string
+has to be both a channel segment and a hostname label, an explicit `--name`
+is checked rather than quietly repaired — lowercase letters, digits and
+dashes.
+
+Promotion into a canary is never refused, on any app, from any rung. Nor
+does a canary cost you a rung: canary channels sit outside every pipeline, so
+a build that has been on one still enters the pipeline as a fresh build.
+Canary, then promote to your entry channel, and the ladder is untouched.
+
+```sh
+carlos canary ls --app jam
+carlos canary rm --app jam --name new-queue
+```
+
+`ls` shows each canary's host, what it is serving, and what is left of its
+seven-day lease — refreshed every time you re-promote, so an active canary
+never expires and a forgotten one starts saying so. `rm` deletes the
+instance record: the host stops being served and the process goes away. The
+channel itself remains, followed by nothing, and lapses at the end of its
+lease; there is no pointer to delete.
+
+One thing this is not: traffic splitting. A canary is a URL, not a
+percentage of production traffic on the app's own hostname.
+
 ### carlos restart
 
 Cycles an app's processes with no new version and no config change. This is
@@ -781,17 +820,10 @@ carlos ops restore-verify
 
 ## Everything else
 
-`carlos help` belongs to all three roles above; `carlos canary` belongs
-to none of them yet.
+`carlos help` belongs to all three roles above.
 
 ### carlos help
 
 Prints the command list, grouped the way this page is. It goes to stdout and
 exits 0, so `carlos help | less` works. A bare `carlos` with no arguments
 prints the same text on stderr and exits 2, because that one is a mistake.
-
-### carlos canary
-
-Reserved, and not implemented: typing it exits with `not implemented`.
-Canary releases today are ordinary channels named `canary/<something>`,
-promoted with [carlos promote](/docs/cli#carlos-promote) like any other rung.

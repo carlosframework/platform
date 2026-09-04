@@ -129,7 +129,7 @@ func main() {
 	case "update":
 		runUpdate(args)
 	case "canary":
-		log.Fatalf("not implemented: %s", cmd)
+		runCanary(args)
 	default:
 		usage(os.Stderr)
 		os.Exit(2)
@@ -165,6 +165,8 @@ Your apps — ship and run software on a CARLOS deployment
                    the channel is optional when the app has only one
                    ("carlos channels" lists them; "carlos pipeline" orders them)
   deploy          ship + promote + wait until the URL serves the new version
+  canary          the same, onto a host and channel of this branch's own, so
+                   nothing the app already serves changes: deploy | ls | rm
   restart         cycle an app's instances — no new version, no config change
   schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
