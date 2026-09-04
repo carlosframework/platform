@@ -165,32 +165,45 @@ func TestPathRouteDoesNotStripThePrefix(t *testing.T) {
 	}
 }
 
-// TestPathMatchNormalisesBeforeMatching is the flip-bypass pin. Rails (and
-// most backends) serve "//paulca/foo" as "/paulca/foo", so a matcher that
-// splits the raw path yields "" there and falls the request through to the
-// app the account was flipped AWAY from — a one-character way to make the
-// pre-migration app answer for a migrated account, silently, during a
-// reversible dual-run. The match is made on the path.Clean'd form; the
-// upstream still receives the original bytes (pinned below).
-func TestPathMatchNormalisesBeforeMatching(t *testing.T) {
+// TestPathMatchTriesBothFormsOfTheFirstSegment is the flip-bypass pin, and it
+// pins BOTH directions of it, because the matcher's two halves fail opposite
+// ways and each one alone reopens what the other closes.
+//
+// The invariant: during a reversible dual-run migration, the app an account
+// was flipped AWAY from must never answer for that account.
+//
+//   - Raw-split alone yields "" for "//flipped/foo", so the request falls
+//     through to classic — which most backends then serve as
+//     "/flipped/foo". One character, silent. (The original I2 finding.)
+//   - Clean-first alone yields "notflipped" for "/flipped/../notflipped", so
+//     THAT falls through to classic — and a backend which does not collapse
+//     ".." (or which routes "/:account/*rest") serves flipped's page from
+//     classic. Same bypass, reached from the other side.
+//
+// Consulting both closes both. The cost is the benign direction: a
+// normalising target gets asked for an account it was not given and 404s.
+func TestPathMatchTriesBothFormsOfTheFirstSegment(t *testing.T) {
 	classic, _ := hostEchoBackend(t, "classic")
-	seen := make(chan string, 8)
+	seen := make(chan string, 16)
 	golive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.URL.Path
 		w.Write([]byte("go"))
 	}))
 	t.Cleanup(golive.Close)
+	beta, _ := hostEchoBackend(t, "beta")
 
 	reg := openReg(t)
 	for _, rt := range []registry.Route{
 		{Host: "ti.to", Kind: "service", Addr: classic.Listener.Addr().String(), Status: "ready"},
 		{Host: "go.tito.io", Kind: "service", Addr: golive.Listener.Addr().String(), Status: "ready"},
+		{Host: "beta.tito.io", Kind: "service", Addr: beta.Listener.Addr().String(), Status: "ready"},
 	} {
 		if err := reg.Upsert(rt); err != nil {
 			t.Fatal(err)
 		}
 	}
 	upsertPath(t, reg, "ti.to", "flipped", "go.tito.io")
+	upsertPath(t, reg, "ti.to", "onbeta", "beta.tito.io")
 
 	e, err := New(reg, nil)
 	if err != nil {
@@ -199,32 +212,51 @@ func TestPathMatchNormalisesBeforeMatching(t *testing.T) {
 	srv := httptest.NewServer(e)
 	t.Cleanup(srv.Close)
 
-	for _, tc := range []struct{ path, want string }{
-		{"//flipped", "go"},
-		{"//flipped/event", "go"},
-		{"///flipped/event", "go"},
-		{"/./flipped", "go"},
-		// Resolves to another account's subtree, so it is that account's
-		// request — and that account is not flipped.
-		{"/flipped/../notflipped", "classic"},
-		// Resolves to the root, which is the host's own route.
-		{"/flipped/..", "classic"},
+	for _, tc := range []struct{ path, want, why string }{
+		// Only the CLEANED form finds the account.
+		{"//flipped", "go", "leading empty segment"},
+		{"//flipped/event", "go", "leading empty segment"},
+		{"///flipped/event", "go", "leading empty segments"},
+		{"/./flipped", "go", "dot segment"},
+		// Only the RAW form finds it. These are the rows that would go to
+		// classic under a clean-only matcher — the regression this test
+		// exists to prevent.
+		{"/flipped/../notflipped", "go", "raw first segment is still flipped"},
+		{"/flipped/..", "go", "raw first segment is still flipped"},
+		{"/flipped/../", "go", "raw first segment is still flipped"},
+		// BOTH forms hit, and they name different prefixes: the CLEANED one
+		// wins, because that is the account a normalising backend will serve.
+		{"/flipped/../onbeta", "beta", "cleaned wins when both hit"},
+		// Neither form names a flipped account: the origin still answers.
+		{"/notflipped", "classic", "no prefix matches"},
+		{"/notflipped/../alsonot", "classic", "no prefix matches either way"},
+		{"/", "classic", "root"},
+		{"//", "classic", "root, however spelled"},
+		// Segment-bounded as ever; normalisation must not have loosened it.
+		{"/flippedxyz", "classic", "segment equality, never HasPrefix"},
+		{"//flippedxyz/event", "classic", "segment equality after cleaning too"},
 	} {
 		code, body := getHostPath(t, srv.URL, "ti.to", tc.path)
 		if code != http.StatusOK {
 			t.Fatalf("%s: status = %d, want 200", tc.path, code)
 		}
 		if body != tc.want {
-			t.Fatalf("%s: body = %q, want %q", tc.path, body, tc.want)
+			t.Fatalf("%s: body = %q, want %q (%s)", tc.path, body, tc.want, tc.why)
 		}
 	}
 
 	// Matching normalises; PROXYING does not. The upstream must still receive
 	// the request's original, uncleaned path — no stripping, no rewriting, so
 	// the flipped and unflipped URL spaces stay byte-identical (spec §6).
-	got := <-seen
-	if got != "//flipped" {
-		t.Fatalf("upstream saw %q for //flipped, want the original uncleaned path", got)
+	for _, want := range []string{"//flipped", "//flipped/event", "///flipped/event", "/./flipped"} {
+		if got := <-seen; got != want {
+			t.Fatalf("upstream saw %q, want the original uncleaned path %q", got, want)
+		}
+	}
+	for _, want := range []string{"/flipped/../notflipped", "/flipped/..", "/flipped/../"} {
+		if got := <-seen; got != want {
+			t.Fatalf("upstream saw %q, want the original uncleaned path %q", got, want)
+		}
 	}
 }
 
@@ -368,40 +400,52 @@ func TestPathRoutedRequestMetersAgainstTheTarget(t *testing.T) {
 	}
 }
 
-// TestFirstSegment is the matcher itself, tested directly because every
-// routing decision in this feature rests on it.
+// TestFirstSegment is the matcher's two halves, tested directly because every
+// routing decision in this feature rests on them. Both columns are pinned for
+// every row, INCLUDING the rows where they disagree — the disagreements are
+// the whole reason lookupUpstreamPath consults both (see its match block).
 func TestFirstSegment(t *testing.T) {
-	for _, tc := range []struct{ in, want string }{
-		{"/paulca", "paulca"},
-		{"/paulca/", "paulca"},
-		{"/paulca/awesomeconf", "paulca"},
-		{"/paulca/awesomeconf/admin", "paulca"},
-		{"/", ""},
-		{"", ""},
-		{"paulca", ""}, // not an absolute path; never matches
-		{"//", ""},
-		// Normalised shapes. The rule is "match the segment the BACKEND will
-		// serve": Rails and friends serve //paulca/foo as /paulca/foo, so a
-		// raw split would fall a flipped account through to the app it was
-		// flipped away from — a one-character flip bypass. Each row here is
-		// a decision, not an observation; see firstSegment's doc comment
-		// before changing one.
-		{"//paulca", "paulca"},
-		{"//paulca/foo", "paulca"},
-		{"///paulca/foo", "paulca"},
-		{"/./paulca", "paulca"},
-		{"/paulca/./awesomeconf", "paulca"},
-		{"/paulca/../bob", "bob"}, // the backend serves bob's page
-		{"/paulca/..", ""},        // resolves to the host's own root
-		{"/paulca/../", ""},       //
-		{"/../bob", "bob"},        // above the root is still the root
-		{"/..", ""},               //
-		{"/.", ""},                //
-		{"/paulca//awesomeconf", "paulca"},
-		{"/paulca/awesomeconf/", "paulca"},
+	for _, tc := range []struct{ in, wantRaw, wantClean string }{
+		// Ordinary shapes: the two halves agree, and this is every real
+		// request on the platform.
+		{"/paulca", "paulca", "paulca"},
+		{"/paulca/", "paulca", "paulca"},
+		{"/paulca/awesomeconf", "paulca", "paulca"},
+		{"/paulca/awesomeconf/admin", "paulca", "paulca"},
+		{"/paulca/awesomeconf/", "paulca", "paulca"},
+		{"/paulcarson", "paulcarson", "paulcarson"}, // segment equality, never HasPrefix
+		{"/", "", ""},
+		{"", "", ""},
+		{"paulca", "", ""}, // not an absolute path; never matches
+		{"//", "", ""},
+
+		// Leading empty segments and dot segments: only the CLEANED half
+		// finds the account. Rails and friends serve //paulca/foo as
+		// /paulca/foo, so without this half a flipped account falls through
+		// to the app it was flipped away from — the original I2 bypass.
+		{"//paulca", "", "paulca"},
+		{"//paulca/foo", "", "paulca"},
+		{"///paulca/foo", "", "paulca"},
+		{"/./paulca", ".", "paulca"},
+		{"/paulca/./awesomeconf", "paulca", "paulca"},
+		{"/paulca//awesomeconf", "paulca", "paulca"},
+
+		// ".." shapes: the two halves DISAGREE, and only the RAW half still
+		// names paulca. A backend that does not collapse ".." would serve
+		// paulca's page, so dropping the raw half here reopens the same
+		// bypass from the other side. Consulting both is what closes it.
+		{"/paulca/../bob", "paulca", "bob"},
+		{"/paulca/..", "paulca", ""},
+		{"/paulca/../", "paulca", ""},
+		{"/../bob", "..", "bob"}, // ".." can never be a prefix (validPathPrefix)
+		{"/..", "..", ""},
+		{"/.", ".", ""},
 	} {
-		if got := firstSegment(tc.in); got != tc.want {
-			t.Fatalf("firstSegment(%q) = %q, want %q", tc.in, got, tc.want)
+		if got := firstSegment(tc.in); got != tc.wantRaw {
+			t.Fatalf("firstSegment(%q) = %q, want %q", tc.in, got, tc.wantRaw)
+		}
+		if got := firstSegmentClean(tc.in); got != tc.wantClean {
+			t.Fatalf("firstSegmentClean(%q) = %q, want %q", tc.in, got, tc.wantClean)
 		}
 	}
 }

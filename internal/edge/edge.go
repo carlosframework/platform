@@ -980,11 +980,58 @@ func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	if !ok || up.paths == nil {
 		return up, ok
 	}
-	seg := firstSegment(urlPath)
-	if seg == "" {
-		return up, true
-	}
+	// BOTH FORMS, cleaned first. The prefix map is consulted for the
+	// path.Clean'd first segment and then, if that missed and the two differ,
+	// for the raw one. When both name a prefix, the cleaned one wins.
+	//
+	// Neither form alone is safe, and they fail in OPPOSITE directions. The
+	// invariant being protected is one-way: during a reversible dual-run
+	// migration, the app an account was flipped AWAY from must never answer
+	// for that account. Serving a not-yet-flipped account from the NEW app is
+	// the benign direction — at worst a 404 while the migration runs.
+	//
+	//   - RAW alone misses "//paulca/foo". Rails and most other backends
+	//     collapse that to "/paulca/foo" and serve it, so the request falls
+	//     through to the legacy app, which then answers for a flipped
+	//     account. One character, silent.
+	//   - CLEANED alone misses "/paulca/../bob", which resolves to "bob". A
+	//     backend that does NOT collapse ".." — or that routes on the first
+	//     segment with a glob like "/:account/*rest" — then serves paulca's
+	//     page from the legacy app. The same bypass, reached the other way.
+	//
+	// Taking a hit from either form closes both: "//paulca/foo" hits on the
+	// cleaned form, "/paulca/../bob" hits on the raw one, and a flipped
+	// account reaches its new app whatever the backend does with the odd
+	// shape. The cost is that "/paulca/../bob" reaches the NEW app carrying
+	// "/paulca/../bob", which a normalising target resolves to "/bob" and
+	// 404s — an account it was not given. Benign direction, and deliberate.
+	//
+	// Residue, measured rather than assumed. None of it crosses the
+	// invariant above, and it is written down so nobody has to re-derive it:
+	//
+	//   - "/%2e%2e/bob": r.URL.Path is already percent-DECODED, so this
+	//     cleans to "/bob" and matches "bob". The upstream receives the raw
+	//     "/%2e%2e/bob" and will most likely 404 it. Harmless.
+	//   - "/paulca%2ffoo": decodes to "/paulca/foo", so both forms match
+	//     "paulca" and the request reaches paulca's new app — while a strict
+	//     backend treats the upstream path as the SINGLE segment
+	//     "paulca/foo". A mis-flip toward the NEW app: the safe direction.
+	//   - A prefix literally named "." or ".." cannot exist: validPathPrefix
+	//     (internal/domains/claims.go) refuses both, so the raw form of
+	//     "/../bob" ("..") can never match anything.
+	//
+	// Do not collapse this back to a single form. Whichever one you keep,
+	// you reopen the bypass the other one closes.
+	//
+	// No guard is needed for the empty segment ("/", "//", ""): validPathPrefix
+	// refuses an empty prefix, so no row can be keyed on one and both lookups
+	// below simply miss, falling through to the host's own route.
+	seg := firstSegmentClean(urlPath)
+	raw := firstSegment(urlPath)
 	target, ok := up.paths[seg]
+	if !ok && raw != seg {
+		target, ok = up.paths[raw]
+	}
 	if !ok {
 		return up, true
 	}
@@ -1011,55 +1058,45 @@ func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 }
 
 // firstSegment returns the first path segment of an absolute URL path,
-// without slashes: "/paulca/awesomeconf" -> "paulca". "" for "/", for the
-// empty string, and for anything not starting with "/".
+// without slashes, splitting the path EXACTLY as it arrived:
+// "/paulca/awesomeconf" -> "paulca". "" for "/", for the empty string, and
+// for anything not starting with "/".
 //
 // Returning the segment rather than testing a string prefix is what makes
 // matching segment-bounded: "/paulcarson" yields "paulcarson", which is not
 // equal to "paulca", so a longer account name can never be dragged across a
 // migration by a shorter one.
 //
-// The path is path.Clean'd FIRST, and that is a deliberate choice with a
-// direction — do not "simplify" it back to a raw split. The rule is: match
-// the segment the BACKEND will serve, because that is the account whose
-// traffic the flip is about. Rails, and every other server that normalises,
-// serves "//paulca/foo" as "/paulca/foo"; a raw split yields "" there and
-// falls the request through to the UN-MIGRATED app, which then answers for a
-// migrated account. During a reversible dual-run migration that is a
-// one-character way to bypass a flip, silently. The shapes, and where each
-// one routes:
-//
-//	"//paulca/foo"      -> "paulca"  (leading empty segments collapse)
-//	"/./paulca"         -> "paulca"  (dot segment collapses)
-//	"/paulca/../bob"    -> "bob"     (the backend serves bob's page, so bob
-//	                                  is the account this request is about)
-//	"/paulca/.."        -> ""        (resolves to "/", the host's own root)
-//	"/paulca/"          -> "paulca"  (trailing slash is not a second segment)
-//	"/paulcarson"       -> "paulcarson" (segment equality, never HasPrefix)
-//	"paulca"            -> ""        (not an absolute path; matches nothing)
-//
-// Only the MATCHING decision uses the cleaned form. The upstream still
-// receives the request's original, uncleaned path — no prefix stripping and
-// no rewriting, per design spec §6, so the flipped and unflipped URL spaces
-// stay byte-identical.
-//
-// One residue, accepted: r.URL.Path is already percent-DECODED, so
-// "/%2e%2e/bob" cleans to "/bob" and routes to bob's route, which then
-// receives the raw escaped path and will most likely 404 it. That is a 404
-// on a pathological URL, not a flip bypass — the direction that matters here
-// is that a flipped account can never be served by the app it was flipped
-// away from.
+// This is the RAW half of the matcher. See lookupUpstreamPath's match block
+// for why both halves exist and why neither is safe alone.
 func firstSegment(p string) string {
+	if p == "" || p[0] != '/' {
+		return ""
+	}
+	p = p[1:]
+	if i := strings.IndexByte(p, '/'); i >= 0 {
+		p = p[:i]
+	}
+	return p
+}
+
+// firstSegmentClean is firstSegment over the path.Clean'd path, so leading
+// empty segments and dot segments resolve before the split:
+//
+//	"//paulca/foo"   -> "paulca"   (leading empty segments collapse)
+//	"/./paulca"      -> "paulca"   (dot segment collapses)
+//	"/paulca/../bob" -> "bob"      (".." resolves)
+//	"/paulca/.."     -> ""         (resolves to "/", the host's own root)
+//	"/paulca/"       -> "paulca"   (a trailing slash is not a second segment)
+//
+// This is the CLEANED half of the matcher; the raw half is firstSegment.
+func firstSegmentClean(p string) string {
 	if p == "" || p[0] != '/' {
 		return ""
 	}
 	// Clean of a rooted path is rooted, and is "/" when everything resolves
 	// away — so the slice below is always safe and yields "" for the root.
-	p = path.Clean(p)[1:]
-	if i := strings.IndexByte(p, '/'); i >= 0 {
-		p = p[:i]
-	}
-	return p
+	return firstSegment(path.Clean(p))
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
