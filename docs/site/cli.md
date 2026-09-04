@@ -182,13 +182,27 @@ does a canary cost you a rung: canary channels sit outside every pipeline, so
 a build that has been on one still enters the pipeline as a fresh build.
 Canary, then promote to your entry channel, and the ladder is untouched.
 
+**If your app carries config, reach for `--environment`.** A canary is a
+second instance standing alongside a live one, and config in CARLOS is
+per-app: with no bundle of its own the canary serves the app's default one,
+where every origin-shaped value names the app's *main* host. Anything keyed
+to that single scalar — the `Origin` header the app compares against,
+magic-link URLs, a WebAuthn RP ID, the cookie `Secure` flag — refuses
+requests on the canary host, so the canary serves GETs perfectly and fails
+every form submission. The verb says so when you leave the flag off.
+
+```sh
+carlos env --app jam --environment jam-canary JAM_ORIGIN=https://new-queue.jam.bab.oncarlos.com
+carlos canary --app jam --environment jam-canary ./jam
+```
+
 ```sh
 carlos canary ls --app jam
 carlos canary rm --app jam --name new-queue
 ```
 
-`ls` shows each canary's host, what it is serving, and what is left of its
-seven-day lease — refreshed every time you re-promote, so an active canary
+`ls` shows each canary's host, what it is serving, which config bundle it is
+bound to, and what is left of its seven-day lease — refreshed every time you re-promote, so an active canary
 never expires and a forgotten one starts saying so. `rm` deletes the
 instance record: the host stops being served and the process goes away. The
 channel itself remains, followed by nothing, and lapses at the end of its
@@ -317,9 +331,17 @@ carlos env set --app hello LOG_LEVEL=debug
 ```
 
 Values land in the app's default bundle. `--environment <name>` writes a named
-bundle instead, layered on top of the default when config is materialized,
-and `carlos route --environment` is what binds a route to one.
+bundle instead, layered on top of the default when config is materialized.
 `carlos env environments --app hello` lists the bundle names an app has.
+
+Binding a route to a bundle is a different verb depending on the route.
+[carlos instances set-environment](/docs/cli#carlos-instances) is the one to
+reach for: on a provisioned route the binding lives in the instance record,
+and the reconciler converges the row from that record every pass — so
+`carlos route --environment`, the box-local operator form, is reverted within
+seconds and refuses such a row by name. `carlos instances create` takes
+`--environment` too, which is how a route is born on the right bundle rather
+than moved onto it.
 
 ### carlos secrets
 
@@ -338,9 +360,9 @@ pair, and it is always local to your terminal.
 
 An app's instances are the places it actually runs. `carlos instances enable`
 is the app's opt-in to provisioning, and until it is set the API refuses to
-create anything. After that, `create`, `list`, `delete` and `set-upstreams`
-work on records through the console, and the box's reconcile pass turns a
-record into a live route.
+create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
+`set-channel` and `set-environment` work on records through the console, and
+the box's reconcile pass turns a record into a live route.
 
 ```sh
 carlos instances enable --app hello
@@ -350,6 +372,20 @@ carlos instances list --app hello
 `--health <slug>` narrows the listing to one state: `running`, `asleep`,
 `not-responding` and the rest. That is usually what you want when something
 is wrong.
+
+`--environment <e>` on `create`, and `set-environment` on a route that
+already exists, bind one instance to one of the app's named config bundles.
+This matters most for a route standing **alongside** a live one. Config is
+per-app, so a second instance inherits the default bundle, and for anything
+the app keys off a single origin — the `Origin` header it compares against,
+magic-link URLs, a WebAuthn RP ID, the cookie `Secure` flag — that bundle
+names the *other* host. The result is a host that serves every GET perfectly
+and refuses every POST. Write the bundle with `carlos env --environment`,
+bind it here, then restart the instance to pick the values up.
+
+```sh
+carlos instances set-environment --app jam --host new-queue.jam.bab.oncarlos.com --environment jam-canary
+```
 
 Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
