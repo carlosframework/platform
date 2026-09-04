@@ -317,6 +317,20 @@ invariant above:
 - A prefix literally named `.` or `..` cannot exist — `validPathPrefix`
   refuses both — so the raw spelling of `/../bob` can never match anything.
 
+**The scope of the guarantee**, stated so it is not over-read. The two
+spellings model exactly two normalisations — percent-decoding and dot-segment
+removal — and the invariant holds across every combination of a backend doing
+or not doing those two. It is *not* a claim that no other normalisation
+exists. A backend that folds case (`/PAULCA/foo`), strips servlet-style path
+parameters (`/paulca;jsessionid=x/foo`), accepts backslash separators, strips
+trailing dots, or double-decodes could resolve a path neither spelling matches
+into a flipped account's subtree.
+
+Rails does none of these — Rack keeps `;` in `PATH_INFO`, and routing is
+case-sensitive — so Tito is not exposed, which is why this is recorded rather
+than defended against. A future consumer with different normalisation
+behaviour needs this reasoning redone, not inherited.
+
 **Three call sites, and they do not all want a path** (this is the subtle part):
 
 - `edge.go:930` — the ServeHTTP dispatch. Takes the path.

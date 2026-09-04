@@ -1023,6 +1023,19 @@ func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	// Do not collapse this back to a single form. Whichever one you keep,
 	// you reopen the bypass the other one closes.
 	//
+	// The scope of the guarantee, stated so it is not over-read: the two
+	// forms model percent-decoding and dot-segment removal, and the
+	// invariant holds across every combination of a backend doing or not
+	// doing those two. It is NOT a claim that no normalisation exists. A
+	// backend that folds case ("/PAULCA/foo"), strips servlet-style path
+	// parameters ("/paulca;jsessionid=x/foo"), accepts backslash
+	// separators, strips trailing dots, or double-decodes could resolve a
+	// path neither form matches into a flipped account's subtree. Rails
+	// does none of these — Rack keeps ";" in PATH_INFO and routing is
+	// case-sensitive — so Tito is not exposed, but a future consumer with
+	// different normalisation would need this reasoning redone rather than
+	// inherited.
+	//
 	// No guard is needed for the empty segment ("/", "//", ""): validPathPrefix
 	// refuses an empty prefix, so no row can be keyed on one and both lookups
 	// below simply miss, falling through to the host's own route.
