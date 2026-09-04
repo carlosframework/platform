@@ -1,5 +1,14 @@
 # Path-Based Routing Implementation Plan
 
+> **HISTORICAL ARTIFACT — superseded by the code that shipped.** This plan was
+> written before implementation and is kept for the reasoning, not as a
+> description of the system. Its code blocks are NOT what shipped: implementers
+> found at least three defects in them (a missing serial bump on the write
+> door, a validation ordering in `SetClaimPaths`, and a wire shape the door
+> tightened to `{"paths": {...}}`). Read the design spec
+> (`docs/superpowers/specs/2026-09-02-path-based-routing-design.md`) for intent
+> and the source for behaviour; do not copy anything from here.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let one hostname route to different upstreams by leading URL path segment, so Tito can migrate accounts from classic to Tito Go one at a time and reverse any of them.
