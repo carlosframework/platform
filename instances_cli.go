@@ -30,6 +30,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -179,13 +180,14 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 }
 
 const instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h> [--region <r>] [--channel <c>]
-                                [--kind instance|service|static]
+                                [--kind instance|service|static] [--environment <e>]
                                 [--addr <a:p,...>] [--health-path <p>] [--health-status <n>]
-       carlos instances list          --app <a> [--match <substr>] [--health <slug>]
-       carlos instances delete        --app <a> --host <h>
-       carlos instances set-upstreams --app <a> --host <h> [--addrs <a:p,...>]
-                                       [--health-path <p>] [--health-status <n>]
-       carlos instances set-channel   --app <a> --host <h> --channel <c>
+       carlos instances list            --app <a> [--match <substr>] [--health <slug>]
+       carlos instances delete          --app <a> --host <h>
+       carlos instances set-upstreams   --app <a> --host <h> [--addrs <a:p,...>]
+                                         [--health-path <p>] [--health-status <n>]
+       carlos instances set-channel     --app <a> --host <h> --channel <c>
+       carlos instances set-environment --app <a> --host <h> --environment <e>
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
@@ -203,6 +205,18 @@ lives in the instance record, which the box converges the route from every
 pass — so this is the verb that changes it, not "carlos route --channel",
 which edits a row the next reconcile overwrites. A move that the app's
 pipeline gates is proposed and finished in the console, like a promote.
+
+--environment binds a route to one of the app's named config bundles
+("carlos env environments" lists them; "carlos env --environment <e>" writes
+them). Omitted, a route serves the app's default bundle — which matters most
+when a route stands ALONGSIDE a live one: config is per-app, so a second
+instance inherits values naming the first one's host, and anything the app
+keys off a single origin (the Origin header it checks, magic-link URLs, a
+WebAuthn RP ID, the cookie Secure flag) fails closed on the new host while
+GETs look healthy. set-environment rebinds an existing route the same way,
+and for the same reason set-channel exists rather than "carlos route
+--environment": the reconciler reverts the box-side edit within seconds.
+Restart the instance afterwards to pick the new values up.
 
 set-upstreams-only flags:
 
@@ -252,6 +266,7 @@ func runInstancesCreate(args []string) {
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
 	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then this app's other instances, then its pipeline entry)")
 	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
+	environment := fs.String("environment", "", "named config bundle this route binds to (default: the app's default bundle) — carlos env environments lists them")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
 	healthPath := fs.String("health-path", "", "states the whole probe alongside --health-status: request path (default \"/\"); honoured for a single --addr too")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
@@ -273,11 +288,12 @@ func runInstancesCreate(args []string) {
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
-		strings.TrimSpace(*kind), addrs, probe)
+		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
-	fmt.Fprintf(stdout, "%s %s (channel %s)\n", colorFor(stdout).ok("created instance"), rec.Host, rec.Channel)
+	fmt.Fprintf(stdout, "%s %s (channel %s%s)\n", colorFor(stdout).ok("created instance"),
+		rec.Host, rec.Channel, environmentSuffix(rec.Environment))
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
 }
 
@@ -603,4 +619,83 @@ func runInstancesSetChannel(args []string) {
 	} else {
 		mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
 	}
+}
+
+// environmentSuffix renders a record's config binding for a one-line
+// confirmation, and renders NOTHING for the default bundle. The empty case
+// is the common one and naming it ("environment default") on every create
+// would train people to skim the parenthetical that matters.
+func environmentSuffix(env string) string {
+	if strings.TrimSpace(env) == "" {
+		return ""
+	}
+	return ", environment " + env
+}
+
+// runInstancesSetEnvironment is `carlos instances set-environment` — rebind
+// ONE route to a named config bundle.
+//
+// This is the door that did not exist until 2026-09-04, and its absence had
+// a specific shape. Config in CARLOS is per-app, so a second instance
+// standing alongside a live one inherits the default bundle. For any app
+// whose framework keys behaviour off a single origin scalar — the Origin
+// header it compares against, the magic-link base URL, the WebAuthn RP ID,
+// the cookie Secure flag — that bundle names the OTHER host, and every POST
+// to the new one fails closed while every GET looks perfectly healthy.
+//
+// It is an instances verb and not `carlos route --environment` for exactly
+// the reason set-channel is: the record is where a provisioned route's
+// Environment lives, and convergeOwned (internal/provision/reconcile.go)
+// reverts a box-side edit within seconds of the next serial bump — that
+// function's own doc comment names `carlos route -environment` as the write
+// it undoes.
+//
+// An explicit empty --environment is a real request (return this route to
+// the app's default bundle), so the flag's PRESENCE is what is required
+// here, never a non-empty value.
+func runInstancesSetEnvironment(args []string) {
+	fs := flag.NewFlagSet("instances set-environment", flag.ExitOnError)
+	app := appFlag(fs, "app the instance belongs to")
+	host := fs.String("host", "", "instance host whose config binding to change")
+	environment := fs.String("environment", "", "named config bundle to bind to; empty returns the route to the app's default bundle")
+	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
+	fs.Parse(args)
+	if *host == "" || !flagWasSet(fs, "environment") {
+		log.Fatal(instancesRecordsUsage)
+	}
+	env := strings.TrimSpace(*environment)
+	// Checked here as well as at the door, so a typo costs a refusal rather
+	// than a round trip. "default" is not a bundle name — it is the absence
+	// of one, spelled by an empty string (appconfig.ValidEnvironmentName
+	// refuses the literal for exactly this reason).
+	if env != "" && !appconfig.ValidEnvironmentName(env) {
+		log.Fatalf("carlos instances set-environment: %q is not a config environment — want [a-z0-9-]{1,32}; pass an empty --environment to return this route to the app's default bundle", env)
+	}
+	sess := requireAPISession("set-environment", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	rec, err := sess.instanceSetEnvironment(context.Background(), acct, app2, strings.TrimSpace(*host), env)
+	if err != nil {
+		var prop *apiProposedError
+		if errors.As(err, &prop) {
+			fmt.Fprintf(stdout, "rebinding %s is proposed and needs %d confirmation(s) at %s\n",
+				strings.TrimSpace(*host), prop.Needed, prop.ConsoleURL)
+			return
+		}
+		log.Fatalf("instances set-environment: %v", err)
+	}
+	if rec.Environment == "" {
+		fmt.Fprintf(stdout, "%s %s to the app's default bundle\n", colorFor(stdout).ok("bound"), rec.Host)
+	} else {
+		fmt.Fprintf(stdout, "%s %s to environment %s\n", colorFor(stdout).ok("bound"), rec.Host, rec.Environment)
+	}
+	// The config a process was started with is the config it keeps: this
+	// changes which bundle the box DELIVERS, and the running process picks
+	// it up when it is next started. Saying so is the difference between
+	// "it didn't work" and "it needs a restart".
+	mutedf(stdout, "  the binding lands within seconds; restart the instance to pick the new values up: carlos restart --app %s\n", app2)
 }

@@ -2236,6 +2236,12 @@ type apiInstanceRecord struct {
 	// on a pre-steering console's response too — the field predates it, not
 	// a proof steering is off.
 	Steering string `json:"steering"`
+	// Environment is the named config bundle this route binds to ("" = the
+	// app's default bundle). The list door has always carried it — the row
+	// embeds provision.Record — but nothing on this side decoded it until
+	// the binding became something a member could set (2026-09-04), and a
+	// column the CLI cannot read is a column the CLI cannot show is wrong.
+	Environment string `json:"environment"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -2272,15 +2278,16 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
-		Host    string            `json:"host"`
-		Region  string            `json:"region,omitempty"`
-		Channel string            `json:"channel,omitempty"`
-		Kind    string            `json:"kind,omitempty"`
-		Addrs   []string          `json:"addrs,omitempty"`
-		Probe   *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, kind, addrs, probe}
+		Host        string            `json:"host"`
+		Region      string            `json:"region,omitempty"`
+		Channel     string            `json:"channel,omitempty"`
+		Kind        string            `json:"kind,omitempty"`
+		Environment string            `json:"environment,omitempty"`
+		Addrs       []string          `json:"addrs,omitempty"`
+		Probe       *instanceProbeReq `json:"probe,omitempty"`
+	}{host, region, channel, kind, environment, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -2362,6 +2369,42 @@ func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, h
 // steering is always sent (never omitted): unlike addrs/probe there is no
 // "leave it alone" spelling this verb needs — every invocation states the
 // value the caller wants, "latency" or "" (off).
+// instanceSetEnvironment rebinds one route to a named config bundle —
+// `carlos instances set-environment`, over the same PATCH door
+// set-upstreams and set-steering use.
+//
+// environment is always sent, never omitted, for the same reason steering
+// is: every invocation states the value the caller wants. "" is a real
+// request — return this route to the app's default bundle — and not a
+// "leave it alone", which is why the field carries no omitempty and why
+// this signature takes a plain string rather than a pointer. The CLI's own
+// flag handling is what refuses an invocation that named nothing.
+//
+// This is the door that closes the gap `carlos canary` opened. Config is
+// per-app, so a canary route created without it inherits the default bundle
+// — including the single origin the app's framework compares against — and
+// every POST to the canary host fails closed while every GET looks fine.
+func (s *apiSession) instanceSetEnvironment(ctx context.Context, a apiAcct, app, host, environment string) (apiInstanceRecord, error) {
+	in := struct {
+		Environment string `json:"environment"`
+	}{environment}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status == http.StatusAccepted {
+		return apiInstanceRecord{}, proposedFromBody(body)
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-environment: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, host, steering string) (apiInstanceRecord, error) {
 	in := struct {
 		Steering string `json:"steering"`

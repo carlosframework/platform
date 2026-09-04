@@ -31,11 +31,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/release"
 )
 
 const canaryUsage = `usage: carlos canary [deploy] --app <a> [--name <n>] [--version <sha>] [--kind binary|static]
-                     [--target <goos-goarch>] [--label <l>] [--timeout 120s] <files-or-site-dir>
+                     [--environment <e>] [--target <goos-goarch>] [--label <l>]
+                     [--timeout 120s] <files-or-site-dir>
        carlos canary ls --app <a>
        carlos canary rm --app <a> --name <n>
 
@@ -46,6 +48,14 @@ is deploy.
 --name defaults to the current git branch, slugified. The canary's host is
 <name>.<app>.<your account's platform domain>, and its channel is
 canary/<name>.
+
+--environment binds the canary to one of the app's named config bundles.
+Reach for it whenever the app carries config: bundles are per-app, so without
+one the canary serves values naming the app's MAIN host, and anything keyed to
+a single origin — the Origin header the app compares against, magic-link URLs,
+a WebAuthn RP ID, the cookie Secure flag — refuses requests on the canary host
+while GETs look healthy. "carlos env --app <a> --environment <e> KEY=V" writes
+a bundle; this flag points the canary at it.
 
 Promotion into a canary is never refused, and a canary costs no rung: a build
 that has been on one still enters the pipeline as a fresh build, so canarying
@@ -332,6 +342,7 @@ func runCanaryDeploy(args []string) {
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console to deploy through (default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
+	environment := fs.String("environment", "", "named config bundle the canary binds to (default: the app's default bundle)")
 	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	label := fs.String("label", "", "one line for humans — shows up in carlos releases and in the console")
@@ -385,14 +396,19 @@ func runCanaryDeploy(args []string) {
 		recKind = "static"
 	}
 
+	env := strings.TrimSpace(*environment)
+	if env != "" && !appconfig.ValidEnvironmentName(env) {
+		log.Fatalf("canary: %q is not a config environment — want [a-z0-9-]{1,32}; carlos env environments --app %s lists this app's", env, app2)
+	}
+
 	pal := colorFor(stdout)
 	switch canaryRecordPlan(recs, host, channel) {
 	case canaryPlanCreate:
-		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, "", channel, recKind, nil, nil)
+		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, "", channel, recKind, env, nil, nil)
 		if cerr != nil {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}
-		fmt.Fprintf(stdout, "%s %s (channel %s)\n", pal.ok("canary host"), rec.Host, rec.Channel)
+		fmt.Fprintf(stdout, "%s %s (channel %s%s)\n", pal.ok("canary host"), rec.Host, rec.Channel, environmentSuffix(rec.Environment))
 	case canaryPlanRechannel:
 		// set-channel, not `carlos route --channel`: the record is where a
 		// provisioned route's channel lives, and the reconciler reverts the
@@ -404,6 +420,37 @@ func runCanaryDeploy(args []string) {
 		fmt.Fprintf(stdout, "%s %s (now on %s)\n", pal.ok("canary host"), rec.Host, rec.Channel)
 	case canaryPlanReady:
 		mutedf(stdout, "canary host %s already follows %s\n", host, channel)
+	}
+
+	// --environment on an EXISTING record is its own write: create carried
+	// it above, but the two converge paths did not, and a re-canary that
+	// silently kept yesterday's binding is the failure this flag exists to
+	// prevent. Only ever sent when the flag was actually typed — an omitted
+	// flag must leave a deliberate binding alone rather than clear it.
+	if flagWasSet(fs, "environment") && canaryRecordPlan(recs, host, channel) != canaryPlanCreate {
+		rec, eerr := sess.instanceSetEnvironment(ctx, acct, app2, host, env)
+		if eerr != nil {
+			log.Fatalf("canary: bind %s to environment %q: %v", host, env, eerr)
+		}
+		if rec.Environment == "" {
+			fmt.Fprintf(stdout, "%s %s to the app's default bundle\n", pal.ok("bound"), rec.Host)
+		} else {
+			fmt.Fprintf(stdout, "%s %s to environment %s\n", pal.ok("bound"), rec.Host, rec.Environment)
+		}
+	}
+
+	// The one thing this verb cannot do for you, said once, at the moment it
+	// is actionable. Config is per-app: with no bundle of its own the canary
+	// serves the app's default one, and for anything that keys off a single
+	// origin scalar — the Origin header the framework compares against,
+	// magic-link URLs, a WebAuthn RP ID, the cookie Secure flag — those
+	// values name the app's OTHER host. GETs look perfectly healthy and
+	// every POST fails closed, which is the worst way for this to be
+	// discovered.
+	if env == "" && recKind != "static" {
+		mutedf(stdout, "no --environment: this canary serves %s's default config, so anything keyed to the app's\n"+
+			"  main origin (CORS, magic links, WebAuthn, cookie flags) will refuse requests on this host.\n"+
+			"  carlos env --app %s --environment <e> writes a bundle; --environment <e> binds it here.\n", app2, app2)
 	}
 
 	// printBanner false: printUsing above already said it once.
@@ -470,14 +517,21 @@ func runCanaryList(args []string) {
 
 	now := time.Now()
 	w := newTable(stdout)
-	fmt.Fprintln(w, "NAME\tHOST\tCHANNEL\tVERSION\tLEASE")
+	// CONFIG earns its column: "default" on a canary standing beside a live
+	// instance is the state in which every POST to that host fails closed,
+	// and it is invisible from the outside — the host serves GETs perfectly.
+	fmt.Fprintln(w, "NAME\tHOST\tCHANNEL\tVERSION\tCONFIG\tLEASE")
 	for _, r := range canaries {
 		version := r.StagedVersion
 		if version == "" {
 			version = "—"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
-			canaryNameOf(r.Channel), r.Host, r.Channel, version, canaryLeaseLabel(promoted[r.Channel], now))
+		env := r.Environment
+		if env == "" {
+			env = "default"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			canaryNameOf(r.Channel), r.Host, r.Channel, version, env, canaryLeaseLabel(promoted[r.Channel], now))
 	}
 	if err := w.Flush(); err != nil {
 		log.Fatalf("canary ls: %v", err)

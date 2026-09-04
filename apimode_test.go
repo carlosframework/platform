@@ -771,7 +771,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 
 	s := newTestSession(ts.URL)
 	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"a.example.com", "", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
+		"a.example.com", "", "", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
 		&instanceProbeReq{Path: "/healthz", Status: 200})
 	if err != nil {
 		t.Fatalf("instanceCreate: %v", err)
@@ -799,7 +799,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 	// No addrs/probe given at all: neither key crosses the wire.
 	gotBody = ""
 	if _, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"b.example.com", "", "", "", nil, nil); err != nil {
+		"b.example.com", "", "", "", "", nil, nil); err != nil {
 		t.Fatalf("instanceCreate (no addrs/probe): %v", err)
 	}
 	if strings.Contains(gotBody, "addrs") || strings.Contains(gotBody, "probe") {
@@ -3760,7 +3760,7 @@ func TestAPISessionInstanceCreateSendsKind(t *testing.T) {
 			defer ts.Close()
 
 			rec, err := newTestSession(ts.URL).instanceCreate(context.Background(),
-				apiAcct{Seg: "bab"}, "mysite", "mysite.bab.oncarlos.test", "", "edge", tc.kind, nil, nil)
+				apiAcct{Seg: "bab"}, "mysite", "mysite.bab.oncarlos.test", "", "edge", tc.kind, "", nil, nil)
 			if err != nil {
 				t.Fatalf("instanceCreate: %v", err)
 			}

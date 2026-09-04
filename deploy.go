@@ -809,7 +809,10 @@ func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, 
 	if err != nil {
 		return "", err
 	}
-	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", nil, nil)
+	// No environment: the app's apex serves its default config bundle, which
+	// is exactly right — this is the app's primary host, the one every other
+	// bundle's origin values are written to name.
+	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", "", nil, nil)
 	if err != nil {
 		return "", err
 	}

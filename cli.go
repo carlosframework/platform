@@ -292,6 +292,9 @@ func runInstances(args []string) {
 		case "set-channel":
 			runInstancesSetChannel(args[1:])
 			return
+		case "set-environment":
+			runInstancesSetEnvironment(args[1:])
+			return
 		}
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
