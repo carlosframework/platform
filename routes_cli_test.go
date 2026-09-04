@@ -207,10 +207,38 @@ func TestRoutesShowsPathRoutesUnderTheirHost(t *testing.T) {
 	if !strings.Contains(lines[prefixAt["paulca"]], "\u2014") {
 		t.Fatalf("path row = %q, want em dashes in the columns a pointer has none of", lines[prefixAt["paulca"]])
 	}
-	// And they are not routes: a host with only path rows under it must not
-	// make the "no routes" line disappear, nor inflate the count of what is.
-	if strings.Contains(out.String(), "no routes for titogo") {
-		t.Fatalf("routes output claims there are none:\n%s", out.String())
+}
+
+// TestRoutesPathRowsAreNotCountedAsRoutes: a path row is a pointer at a
+// route, not a route. It is printed under its host, so when --match filters
+// every host away nothing is printed at all — and the "no routes" line must
+// still appear, because path rows must not inflate the count of what was
+// shown. The obvious spelling of this check (assert the line is ABSENT from
+// a listing that prints two routes) cannot fail, which is why it is written
+// the other way round.
+func TestRoutesPathRowsAreNotCountedAsRoutes(t *testing.T) {
+	useTempCredentials(t)
+	origin := routesConsolePaths(t,
+		[]map[string]any{
+			{"host": "connect.go.tito.io", "kind": "instance", "upstream": "127.0.0.1:9001",
+				"channel": "stable", "status": "ready", "health": "Running"},
+		},
+		[]map[string]any{
+			{"host": "connect.go.tito.io", "prefix": "paulca", "target": "router-a.go.tito.io"},
+		})
+	var out bytes.Buffer
+	old := stdout
+	stdout = &out
+	t.Cleanup(func() { stdout = old })
+
+	runRoutes([]string{"-app", "titogo", "-account-id", "bae", "-console", origin,
+		"-match", "nothing-matches-this"})
+
+	if !strings.Contains(out.String(), "no routes for titogo") {
+		t.Fatalf("every route was filtered away, so the listing must say so:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "/paulca") {
+		t.Fatalf("a path row survived a filter its host did not:\n%s", out.String())
 	}
 }
 

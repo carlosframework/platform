@@ -159,7 +159,11 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	// route_paths table cannot be read should still say what routes exist.
 	// Same tenant boundary as the rows above, read off the row's own stamped
 	// columns — ListPaths returns every path route on this box.
-	var paths []apiRoutePath
+	// make, not a nil slice: an empty answer must serialise as [] like
+	// `routes` beside it does, never as null. A client that has to handle
+	// both spellings of "none" for two keys in one object is a client that
+	// will handle one of them wrong.
+	paths := make([]apiRoutePath, 0)
 	if all, err := reg.ListPaths(); err != nil {
 		log.Printf("console: api routes: registry list paths: %v", err)
 	} else {
@@ -169,7 +173,16 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			// derives a row when the claim's host is a local route of the
 			// same app and account, so in practice every row passes — but a
 			// listing must not depend on another package's invariant.
-			if p.App != app || p.Account != acct.Sqid {
+			// release.RouteAccount, matching the routes filter above rather
+			// than comparing the column raw. The warning there applies here
+			// word for word: a second, private notion of "whose row is this"
+			// is exactly how a listing ends up disagreeing with the
+			// reconciler about ownership. A raw compare fails CLOSED today
+			// (an unstamped account never equals a sqid, so the row is just
+			// hidden), but "fails closed" is not the rule this file states,
+			// and the two filters must resolve ownership identically or a
+			// route can appear with its own prefixes missing.
+			if p.App != app || release.RouteAccount(registry.Route{Account: p.Account}) != acct.Sqid {
 				continue
 			}
 			if _, shown := routeFor[p.Host]; !shown {

@@ -1675,8 +1675,9 @@ func (r *Registry) DeletePath(host, prefix string) error {
 	return err
 }
 
-// Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases and
-// wildcard_domains tables over a fresh connection, for the edge's cheap
+// Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases,
+// wildcard_domains and route_paths tables over a fresh connection, for the
+// edge's cheap
 // change poll. It is content-accurate: it hashes the actual VALUES of the
 // reload-relevant columns, not a length-weighted aggregate, so two
 // DIFFERENT values of the SAME length

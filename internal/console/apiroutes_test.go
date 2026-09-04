@@ -9,6 +9,7 @@ package console
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -208,6 +209,21 @@ func TestAPIRoutesAppTokenIsRefused(t *testing.T) {
 	}
 }
 
+// TestAPIRoutesPathsIsAnEmptyArrayNotNull: no path rows must serialise as [],
+// the way `routes` beside it always does. A key that is sometimes null and
+// sometimes an array is a key a client eventually handles wrong, and every
+// deployment on the platform hits this branch until someone publishes a map.
+func TestAPIRoutesPathsIsAnEmptyArrayNotNull(t *testing.T) {
+	fx, token := routesFixture(t, "code-routes-nopaths")
+	status, body := getRaw(t, routesURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %s", status, body)
+	}
+	if !strings.Contains(body, `"paths":[]`) {
+		t.Fatalf("routes body = %s, want an empty paths ARRAY, not null", body)
+	}
+}
+
 // TestAPIRoutesListsPathRoutes: a hostname whose traffic is split by leading
 // path segment reports those prefixes, so an operator can read a migration's
 // flipped set from the command they already use. Same tenant boundary as the
@@ -226,6 +242,15 @@ func TestAPIRoutesListsPathRoutes(t *testing.T) {
 		// carry neither, exactly as it carries neither of their routes.
 		{Host: "neighbour.example.com", Prefix: "paulca", Target: "connect.go.tito.io", Account: "bab", App: "kass"},
 		{Host: "foreign.example.com", Prefix: "paulca", Target: "foreign.example.com", Account: "zzzz", App: "titogo"},
+		// The rows that actually exercise the TENANCY compare. The two above
+		// sit on hostnames that are not in routeFor at all, so the host
+		// filter excludes them whatever their stamps say — delete the
+		// account/app compare and the test still passes. These two sit on
+		// connect.go.tito.io, which IS in the answer, and are stamped to
+		// another app and another account: only the tenancy compare keeps
+		// them out.
+		{Host: "connect.go.tito.io", Prefix: "otherapp", Target: "router-a.go.tito.io", Account: "bab", App: "kass"},
+		{Host: "connect.go.tito.io", Prefix: "otheracct", Target: "router-a.go.tito.io", Account: "zzzz", App: "titogo"},
 	} {
 		if err := reg.UpsertPath(p); err != nil {
 			t.Fatal(err)
@@ -241,6 +266,12 @@ func TestAPIRoutesListsPathRoutes(t *testing.T) {
 	}
 	if len(rows) != 2 {
 		t.Fatalf("paths = %v, want exactly titogo's two rows in this account", out["paths"])
+	}
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		if p := str(t, m, "prefix"); p == "otherapp" || p == "otheracct" {
+			t.Fatalf("paths carries %q — a row on a hostname in the answer but stamped to another app or account is another tenant's routing table", p)
+		}
 	}
 	// ListPaths orders by host then prefix, and the CLI prints them in the
 	// order they arrive — so the order is part of the answer.
