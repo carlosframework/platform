@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"time"
 
@@ -336,11 +337,14 @@ func verdictFor(s clamd.Status) Verdict {
 // that is still using them for lifecycle rules or cost allocation. Replacing
 // the set blindly would delete them, silently, on first scan.
 func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v Verdict) (recorded bool, err error) {
-	set := []s3types.Tag{
+	scanTagSet := []s3types.Tag{
 		{Key: s2aws(TagVerdict), Value: s2aws(string(v))},
 		{Key: s2aws(TagVersion), Value: s2aws(version)},
 		{Key: s2aws(TagAt), Value: s2aws(time.Now().UTC().Format(time.RFC3339))},
 	}
+	// OURS FIRST, so that truncating to the limit below drops foreign tags
+	// and never one of the three this whole mechanism exists to write.
+	set := append([]s3types.Tag(nil), scanTagSet...)
 	// Read-merge-write. One extra call per object per LIFETIME, not per sweep:
 	// an object whose verdict still matches its version never reaches Scan
 	// again.
@@ -369,14 +373,39 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 		}
 	}
 
-	// S3 caps an object at ten tags. An object already carrying eight foreign
-	// ones cannot also hold our three, and erroring here would abandon the
-	// page unwritten every single tick — the exact permanent stall the denied
-	// classification was added to remove. Record the verdict for this sweep
-	// and move on; the object is simply re-scanned next time rather than
-	// blocking every object behind it.
+	// S3 caps an object at ten tags, and an object already carrying eight
+	// foreign ones cannot also hold our three. What happens next depends on
+	// the verdict, and the two cases are genuinely different.
+	//
+	// CLEAN (or failed, or skipped): yield. Erroring would abandon the page
+	// unwritten every single tick — the exact permanent stall the denied
+	// classification was added to remove — and the only cost of not recording
+	// is that the object is scanned again next time. A tenant's tags, which on
+	// an ADOPTED bucket may predate CARLOS entirely, are worth more than one
+	// avoided re-scan.
+	//
+	// INFECTED: do not yield. `scan enforce on` writes a Deny keyed on
+	// `s3:ExistingObjectTag/carlos-scan = infected` (aws.go), so the Deny only
+	// ever engages if this tag is WRITTEN. Yielding here means an app that
+	// attaches eight tags of its own to an upload makes its objects
+	// permanently unmarkable — verdict reached, write skipped, Deny never
+	// matches, malware readable through the app's own credential, and nothing
+	// anywhere alarms: the sweep counts the object as reached, the result
+	// object says recorded:false, and the status door reads no tag and answers
+	// unknown.
+	//
+	// So an infected verdict evicts foreign tags to fit. That is a real loss
+	// of a tenant's metadata and it is the right trade against a known-
+	// infected object that enforcement cannot touch. It takes the minimum the
+	// limit forces — our three go in, as many foreign tags as still fit are
+	// kept — because taking more than necessary would be gratuitous.
 	if len(set) > maxObjectTags {
-		return false, nil
+		if v != VerdictInfected {
+			return false, nil
+		}
+		log.Printf("objstore: %s/%s is infected and carries %d foreign tags — evicting %d of them so the verdict can be recorded and enforcement can see it",
+			bucket, key, len(set)-len(scanTagSet), len(set)-maxObjectTags)
+		set = set[:maxObjectTags]
 	}
 
 	if _, err := c.s3.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{

@@ -816,3 +816,135 @@ func TestScanDeniedIsNeverRecorded(t *testing.T) {
 		t.Fatal("a denied object reported its verdict as recorded")
 	}
 }
+
+// AN INFECTED VERDICT MUST ALWAYS BE RECORDABLE, AND FOREIGN TAGS DO NOT
+// OUTRANK IT.
+//
+// The tag limit tolerance above is right for a clean verdict: the object is
+// simply re-scanned next tick, and an app's own tags — which on an ADOPTED
+// bucket may predate CARLOS entirely — are worth more than one avoided
+// re-scan. For infected it is a bypass of the whole enforcement mechanism.
+//
+// `scan enforce on` writes a Deny keyed on `s3:ExistingObjectTag/carlos-scan =
+// infected` (aws.go). That Deny only ever engages if the tag gets WRITTEN. An
+// app that attaches eight tags of its own to an upload makes its object
+// permanently unmarkable: the verdict is reached, the write is skipped, the
+// Deny never matches, and the malware stays readable through the app's own
+// credential. Nothing alarms — the sweep counts the object as reached, the
+// result object says recorded:false, and the status door reads no tag and
+// answers unknown.
+//
+// So: for infected, foreign tags are evicted to make room. That is a real
+// cost to a tenant's metadata and it is the right trade, because the
+// alternative is a known-infected object that enforcement cannot touch.
+func TestInfectedIsRecordedEvenWhenForeignTagsCrowdItOut(t *testing.T) {
+	var foreign []string
+	for i := 0; i < 8; i++ {
+		foreign = append(foreign, "own-"+string(rune('a'+i)), "v")
+	}
+	var written []s3types.Tag
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead(foreign...)
+	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		written = in.Tagging.TagSet
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{
+		s3:       s3,
+		engine:   &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Test"}},
+		maxBytes: 1 << 20,
+	}
+
+	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictInfected {
+		t.Fatalf("verdict = %q, want infected", v)
+	}
+	if !recorded {
+		t.Fatal("an infected verdict went unrecorded — `scan enforce on` denies on the TAG, so an object that cannot be tagged cannot be quarantined")
+	}
+	if len(written) == 0 {
+		t.Fatal("nothing was written to the object at all")
+	}
+	if len(written) > maxObjectTags {
+		t.Fatalf("wrote %d tags, over S3's limit of %d — the write would be rejected", len(written), maxObjectTags)
+	}
+	var gotVerdict string
+	for _, tg := range written {
+		if aws2s(tg.Key) == TagVerdict {
+			gotVerdict = aws2s(tg.Value)
+		}
+	}
+	if gotVerdict != string(VerdictInfected) {
+		t.Fatalf("the written set carries carlos-scan=%q, want infected:\n%v", gotVerdict, written)
+	}
+}
+
+// The eviction is only as large as it needs to be: our three go in, and as
+// many foreign tags as still fit are kept. Dropping all of them would be a
+// simpler implementation and a gratuitous one — the object is a tenant's, and
+// this takes the minimum the limit forces.
+func TestInfectedEvictsOnlyAsManyForeignTagsAsItMustNot(t *testing.T) {
+	var foreign []string
+	for i := 0; i < 8; i++ {
+		foreign = append(foreign, "own-"+string(rune('a'+i)), "v")
+	}
+	var written []s3types.Tag
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead(foreign...)
+	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		written = in.Tagging.TagSet
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{
+		s3:       s3,
+		engine:   &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Test"}},
+		maxBytes: 1 << 20,
+	}
+	if _, _, err := c.Scan(context.Background(), "b", "k", "v1", 5); err != nil {
+		t.Fatal(err)
+	}
+
+	var kept int
+	for _, tg := range written {
+		if !isScanTag(aws2s(tg.Key)) {
+			kept++
+		}
+	}
+	// Ten minus our three.
+	if want := maxObjectTags - 3; kept != want {
+		t.Fatalf("kept %d foreign tags, want %d — evict the minimum the limit forces, not all of them:\n%v", kept, want, written)
+	}
+}
+
+// And a CLEAN verdict still yields, which is the behaviour the two tests above
+// this one pin. The split is deliberate: clean costs one re-scan, infected
+// costs the enforcement Deny never engaging.
+func TestCleanStillYieldsToForeignTagsAtTheLimit(t *testing.T) {
+	var foreign []string
+	for i := 0; i < 8; i++ {
+		foreign = append(foreign, "own-"+string(rune('a'+i)), "v")
+	}
+	s3 := &stubScanS3{t: t} // putTagging unset: any write fails the test
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead(foreign...)
+	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+
+	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictClean || recorded {
+		t.Fatalf("clean = %q recorded=%v, want clean and unrecorded — a tenant's tags outrank one avoided re-scan", v, recorded)
+	}
+}
