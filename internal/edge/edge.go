@@ -36,6 +36,7 @@ import (
 	"net/textproto"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -889,8 +890,10 @@ func (e *Edge) deploymentHost(host string) bool {
 }
 
 // lookupIn resolves host to its upstream entry within a given map — the
-// request-routing lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy —
-// see the comment there). An exact match (a real route, or a plain #151
+// HOST half of the request-routing lookup (NOT Allowed's autocert HostPolicy
+// — see the comment there). ServeHTTP does not call it directly: it calls
+// lookupUpstreamPath, which wraps this and then resolves a leading path
+// segment for the hostnames that carry a prefix map. An exact match (a real route, or a plain #151
 // alias landed in the same map) always wins; on a miss, a one-label wildcard
 // key folds in: "*.<parent>" is the shape Task 3's reconcile pass derives
 // from a claim's catch-all row, and it lands in the SAME map as every other
@@ -934,13 +937,50 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 // Every miss falls through to the hostname's own route rather than failing:
 // an unlisted prefix, a dangling target, a request for "/". A prefix map is a
 // migration in progress, and the un-migrated answer is always the safe one.
-func (e *Edge) lookupUpstreamPath(host, path string) (upstream, bool) {
+//
+// ATTRIBUTION: a path hit returns the TARGET's upstream entry wholesale, so
+// everything downstream that reads up.route reads the target's row, not the
+// requested hostname's. Four consequences, named here because this is where a
+// reader will look for them:
+//
+//  1. Usage metering bills the TARGET's route, account and app (the
+//     UsageMeter wrap in ServeHTTP keys on up.route.Host). Correct: the
+//     target's backend did the work and burned the bytes. Pinned by
+//     TestPathRoutedRequestMetersAgainstTheTarget — a later "fix" that
+//     attributes to the requested hostname would double-count nothing and
+//     bill the wrong app.
+//  2. The X-Carlos-Version response header reports the TARGET's release.
+//     Correct: it names the code that produced the response.
+//  3. Purge tenancy is the TARGET's app and account (purgeModifier is built
+//     from up.route). Correct as tenancy — but it is also a real GAP, see
+//     below.
+//  4. Activator keying and hibernation are the TARGET's (up.hibernating and
+//     up.route come from the same entry), so a request for a flipped prefix
+//     wakes the target instance, not the requested hostname's. Correct: the
+//     target is the process that has to be awake to answer.
+//
+// The gap in (3): the response CACHE keys on the REQUESTED host
+// (CacheKey{Host: host} in ServeHTTP), while purgeModifier resolves the purge
+// host from the target's route. So a path-routed app emitting Carlos-Purge
+// purges under go.tito.io while its entry is stored under ti.to, and nothing
+// is dropped; the documented Carlos-Purge-Host: ti.to escape hatch does not
+// help either, because resolvePurgeHost requires the override to name a host
+// in the SAME app — and path routing exists precisely to cross an app
+// boundary. Aliases never hit this: an alias key maps to the primary's own
+// route, so the app comparison passes trivially.
+//
+// The bound on that gap: a path-routed response can go stale for at most the
+// cache's max TTL, and only for responses that opted into caching with a
+// positive max-age. Uncached responses are unaffected. Widening the purge
+// tenancy model to follow a prefix map is a design change this feature did
+// not make; it is recorded as a known gap in design spec §11.
+func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	m := e.current()
 	up, ok := lookupIn(m, host)
 	if !ok || up.paths == nil {
 		return up, ok
 	}
-	seg := firstSegment(path)
+	seg := firstSegment(urlPath)
 	if seg == "" {
 		return up, true
 	}
@@ -948,10 +988,25 @@ func (e *Edge) lookupUpstreamPath(host, path string) (upstream, bool) {
 	if !ok {
 		return up, true
 	}
+	// m[target], not lookupIn(m, target): the TARGET is resolved exactly,
+	// while the host half above also accepts a one-label wildcard key. The
+	// asymmetry is deliberate and it is documented rather than removed —
+	// route_paths targets are hostnames the reconcile pass verified against a
+	// real local route (aliases.go), and a real route is always an exact key,
+	// so a target reachable ONLY through "*.parent" cannot be produced by any
+	// supported writer. If one ever were, it would miss here and fall through
+	// to the host's own route, which is this function's safe direction
+	// anyway.
 	tu, ok := m[target]
 	if !ok {
 		return up, true
 	}
+	// ONE HOP, deliberately: if tu itself carries a prefix map, it is NOT
+	// re-resolved against this request's path. A prefix selects a route, and
+	// the selected route's own map belongs to ITS hostname's traffic, not to
+	// this one's. Do not add recursion here — chaining buys nothing the
+	// publisher cannot express by pointing the prefix at the final target
+	// directly, and it would introduce a cycle to detect.
 	return tu, true
 }
 
@@ -963,11 +1018,44 @@ func (e *Edge) lookupUpstreamPath(host, path string) (upstream, bool) {
 // matching segment-bounded: "/paulcarson" yields "paulcarson", which is not
 // equal to "paulca", so a longer account name can never be dragged across a
 // migration by a shorter one.
+//
+// The path is path.Clean'd FIRST, and that is a deliberate choice with a
+// direction — do not "simplify" it back to a raw split. The rule is: match
+// the segment the BACKEND will serve, because that is the account whose
+// traffic the flip is about. Rails, and every other server that normalises,
+// serves "//paulca/foo" as "/paulca/foo"; a raw split yields "" there and
+// falls the request through to the UN-MIGRATED app, which then answers for a
+// migrated account. During a reversible dual-run migration that is a
+// one-character way to bypass a flip, silently. The shapes, and where each
+// one routes:
+//
+//	"//paulca/foo"      -> "paulca"  (leading empty segments collapse)
+//	"/./paulca"         -> "paulca"  (dot segment collapses)
+//	"/paulca/../bob"    -> "bob"     (the backend serves bob's page, so bob
+//	                                  is the account this request is about)
+//	"/paulca/.."        -> ""        (resolves to "/", the host's own root)
+//	"/paulca/"          -> "paulca"  (trailing slash is not a second segment)
+//	"/paulcarson"       -> "paulcarson" (segment equality, never HasPrefix)
+//	"paulca"            -> ""        (not an absolute path; matches nothing)
+//
+// Only the MATCHING decision uses the cleaned form. The upstream still
+// receives the request's original, uncleaned path — no prefix stripping and
+// no rewriting, per design spec §6, so the flipped and unflipped URL spaces
+// stay byte-identical.
+//
+// One residue, accepted: r.URL.Path is already percent-DECODED, so
+// "/%2e%2e/bob" cleans to "/bob" and routes to bob's route, which then
+// receives the raw escaped path and will most likely 404 it. That is a 404
+// on a pathological URL, not a flip bypass — the direction that matters here
+// is that a flipped account can never be served by the app it was flipped
+// away from.
 func firstSegment(p string) string {
 	if p == "" || p[0] != '/' {
 		return ""
 	}
-	p = p[1:]
+	// Clean of a rooted path is rooted, and is "/" when everything resolves
+	// away — so the slice below is always safe and yields "" for the root.
+	p = path.Clean(p)[1:]
 	if i := strings.IndexByte(p, '/'); i >= 0 {
 		p = p[:i]
 	}

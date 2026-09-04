@@ -165,6 +165,69 @@ func TestPathRouteDoesNotStripThePrefix(t *testing.T) {
 	}
 }
 
+// TestPathMatchNormalisesBeforeMatching is the flip-bypass pin. Rails (and
+// most backends) serve "//paulca/foo" as "/paulca/foo", so a matcher that
+// splits the raw path yields "" there and falls the request through to the
+// app the account was flipped AWAY from — a one-character way to make the
+// pre-migration app answer for a migrated account, silently, during a
+// reversible dual-run. The match is made on the path.Clean'd form; the
+// upstream still receives the original bytes (pinned below).
+func TestPathMatchNormalisesBeforeMatching(t *testing.T) {
+	classic, _ := hostEchoBackend(t, "classic")
+	seen := make(chan string, 8)
+	golive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.URL.Path
+		w.Write([]byte("go"))
+	}))
+	t.Cleanup(golive.Close)
+
+	reg := openReg(t)
+	for _, rt := range []registry.Route{
+		{Host: "ti.to", Kind: "service", Addr: classic.Listener.Addr().String(), Status: "ready"},
+		{Host: "go.tito.io", Kind: "service", Addr: golive.Listener.Addr().String(), Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsertPath(t, reg, "ti.to", "flipped", "go.tito.io")
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct{ path, want string }{
+		{"//flipped", "go"},
+		{"//flipped/event", "go"},
+		{"///flipped/event", "go"},
+		{"/./flipped", "go"},
+		// Resolves to another account's subtree, so it is that account's
+		// request — and that account is not flipped.
+		{"/flipped/../notflipped", "classic"},
+		// Resolves to the root, which is the host's own route.
+		{"/flipped/..", "classic"},
+	} {
+		code, body := getHostPath(t, srv.URL, "ti.to", tc.path)
+		if code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.path, code)
+		}
+		if body != tc.want {
+			t.Fatalf("%s: body = %q, want %q", tc.path, body, tc.want)
+		}
+	}
+
+	// Matching normalises; PROXYING does not. The upstream must still receive
+	// the request's original, uncleaned path — no stripping, no rewriting, so
+	// the flipped and unflipped URL spaces stay byte-identical (spec §6).
+	got := <-seen
+	if got != "//flipped" {
+		t.Fatalf("upstream saw %q for //flipped, want the original uncleaned path", got)
+	}
+}
+
 // TestPathPreservesInboundHost: the upstream sees the hostname the browser
 // asked for, matching the alias contract. Tito Go must be able to build
 // absolute URLs that keep the visitor on ti.to.
@@ -252,6 +315,59 @@ func TestHostsWithoutPathsAreUnaffected(t *testing.T) {
 	}
 }
 
+// TestPathRoutedRequestMetersAgainstTheTarget pins the attribution ruling
+// documented on lookupUpstreamPath: a path hit returns the TARGET's upstream
+// entry wholesale, so the usage meter bills the target's route, account and
+// app — not the hostname the browser asked for. That is correct (the target's
+// backend burned the bytes) and it is easy to "fix" the wrong way later, so
+// it is pinned here. The same entry is what makes the version header, the
+// purge tenancy and the activator keying the target's; see that doc comment.
+func TestPathRoutedRequestMetersAgainstTheTarget(t *testing.T) {
+	body := "go"
+	classic, _ := hostEchoBackend(t, "classic")
+	golive, _ := hostEchoBackend(t, body)
+	reg := openReg(t)
+	for _, rt := range []registry.Route{
+		{Host: "ti.to", Kind: "service", Addr: classic.Listener.Addr().String(),
+			Status: "ready", Account: "tito", App: "classic"},
+		{Host: "go.tito.io", Kind: "service", Addr: golive.Listener.Addr().String(),
+			Status: "ready", Account: "tito", App: "titogo"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsertPath(t, reg, "ti.to", "flipped", "go.tito.io")
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meter := NewUsageMeter()
+	e.EnableUsage(meter)
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+
+	if code, got := getHostPath(t, srv.URL, "ti.to", "/flipped/event"); code != http.StatusOK || got != body {
+		t.Fatalf("flipped request = %d %q, want 200 %q", code, got, body)
+	}
+
+	rows := meter.Drain()
+	row, ok := rows["go.tito.io"]
+	if !ok {
+		t.Fatalf("usage rows = %+v, want the TARGET route metered", rows)
+	}
+	if row.Requests != 1 || row.BytesOut != int64(len(body)) {
+		t.Fatalf("go.tito.io row = %+v, want Requests=1 BytesOut=%d", row, len(body))
+	}
+	if row.App != "titogo" {
+		t.Fatalf("go.tito.io row = %+v, want the TARGET's app, not the requested hostname's", row)
+	}
+	if _, ok := rows["ti.to"]; ok {
+		t.Fatalf("usage rows = %+v, want nothing billed to the requested hostname for a path-routed request", rows)
+	}
+}
+
 // TestFirstSegment is the matcher itself, tested directly because every
 // routing decision in this feature rests on it.
 func TestFirstSegment(t *testing.T) {
@@ -264,6 +380,25 @@ func TestFirstSegment(t *testing.T) {
 		{"", ""},
 		{"paulca", ""}, // not an absolute path; never matches
 		{"//", ""},
+		// Normalised shapes. The rule is "match the segment the BACKEND will
+		// serve": Rails and friends serve //paulca/foo as /paulca/foo, so a
+		// raw split would fall a flipped account through to the app it was
+		// flipped away from — a one-character flip bypass. Each row here is
+		// a decision, not an observation; see firstSegment's doc comment
+		// before changing one.
+		{"//paulca", "paulca"},
+		{"//paulca/foo", "paulca"},
+		{"///paulca/foo", "paulca"},
+		{"/./paulca", "paulca"},
+		{"/paulca/./awesomeconf", "paulca"},
+		{"/paulca/../bob", "bob"}, // the backend serves bob's page
+		{"/paulca/..", ""},        // resolves to the host's own root
+		{"/paulca/../", ""},       //
+		{"/../bob", "bob"},        // above the root is still the root
+		{"/..", ""},               //
+		{"/.", ""},                //
+		{"/paulca//awesomeconf", "paulca"},
+		{"/paulca/awesomeconf/", "paulca"},
 	} {
 		if got := firstSegment(tc.in); got != tc.want {
 			t.Fatalf("firstSegment(%q) = %q, want %q", tc.in, got, tc.want)
