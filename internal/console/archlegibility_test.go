@@ -17,24 +17,27 @@ import (
 // the two horizontal runs at the endpoints' own y values plus the vertical
 // hop between them.
 func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
-	v := BuildArch(archFixture())
-	pos := map[string]Node{}
-	for _, n := range v.Nodes {
-		pos[n.ID] = n
-	}
-	for _, e := range v.Edges {
-		from, to := pos[e.From], pos[e.To]
-		x1, y1 := from.X+from.W, from.Y+from.H/2
-		x2, y2 := to.X, to.Y+to.H/2
-		mid := (x1 + x2) / 2
-		for _, n := range v.Nodes {
-			if n.ID == e.From || n.ID == e.To {
-				continue
-			}
-			if segmentHitsNode(x1, mid, y1, n) || segmentHitsNode(mid, x2, y2, n) ||
-				verticalHitsNode(mid, y1, y2, n) {
-				t.Errorf("edge %s -> %s passes through node %s (%d,%d %dx%d)",
-					e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+	// Per picture: a node in the other diagram cannot obscure this one's
+	// lines, and coordinates only mean anything inside one picture.
+	for name, est := range eachEstate(BuildArch(archFixture())) {
+		pos := map[string]Node{}
+		for _, n := range est.Nodes {
+			pos[n.ID] = n
+		}
+		for _, e := range est.Edges {
+			from, to := pos[e.From], pos[e.To]
+			x1, y1 := from.X+from.W, from.Y+from.H/2
+			x2, y2 := to.X, to.Y+to.H/2
+			mid := (x1 + x2) / 2
+			for _, n := range est.Nodes {
+				if n.ID == e.From || n.ID == e.To {
+					continue
+				}
+				if segmentHitsNode(x1, mid, y1, n) || segmentHitsNode(mid, x2, y2, n) ||
+					verticalHitsNode(mid, y1, y2, n) {
+					t.Errorf("%s: edge %s -> %s passes through node %s (%d,%d %dx%d)",
+						name, e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+				}
 			}
 		}
 	}
@@ -93,7 +96,7 @@ func TestAlarmsRideTheNodeTheyWatch(t *testing.T) {
 		t.Errorf("firing state not carried per alarm: %+v", box.Alarms)
 	}
 
-	out := string(RenderArchSVG(v))
+	out := renderBoth(v)
 	if !strings.Contains(out, "archalarm-firing") {
 		t.Error("a firing alarm must render differently from a healthy one")
 	}
@@ -109,13 +112,14 @@ func TestSVGTextIsFittedToItsBox(t *testing.T) {
 	in := archFixture()
 	v := BuildArch(in)
 	long := "console, kass, keymail, platform-site, woodstar, status, carloku-site"
-	for i := range v.Nodes {
-		if v.Nodes[i].Kind == "apps" {
-			v.Nodes[i].Title = long
-			v.Nodes[i].Subtitle = "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3"
+	// apps nodes are CARLOS by definition — a box's apps belong to the box.
+	for i := range v.CARLOS.Nodes {
+		if v.CARLOS.Nodes[i].Kind == "apps" {
+			v.CARLOS.Nodes[i].Title = long
+			v.CARLOS.Nodes[i].Subtitle = "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3"
 		}
 	}
-	out := string(RenderArchSVG(v))
+	out := renderBoth(v)
 	if strings.Contains(out, ">"+long+"<") {
 		t.Error("a title wider than its rect must be truncated, not drawn past the box")
 	}

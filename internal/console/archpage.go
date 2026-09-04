@@ -95,7 +95,12 @@ func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
 		v.Partial = append(append([]string{}, v.Partial...), failed...)
 	}
 	p := page{Title: "Architecture", Address: addr, CSRF: raw,
-		Arch: &v, ArchSVG: RenderArchSVG(v), ArchBoxesUnread: boxesUnread}
+		Arch: &v, ArchBoxesUnread: boxesUnread,
+		// One picture per estate, rendered here rather than in the template
+		// for the reason the single picture was: html/template cannot call
+		// RenderArchSVG, and the SVG must be built in Go so it stays
+		// deterministic and testable as a whole.
+		ArchSVG: RenderArchSVG(v.CARLOS), ArchRestSVG: RenderArchSVG(v.Rest)}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "architecture", p)
 }

@@ -26,12 +26,23 @@
 <p class="small">Estate {{.Account}} &middot; inventoried {{fmtTime .TakenAt}}</p>
 {{end}}
 
+{{/* Two estates, one above the other, never one picture with a line
+     through it. The account holds a CARLOS deployment and, very often,
+     whatever was already there — Tito's own account carries a Kubernetes
+     estate CARLOS deliberately sits beside so it can reach the legacy
+     database. Drawn together that is one unreadable graph; drawn apart it
+     is two readable ones.
+
+     NOTHING IS FILTERED. Every node and every resource on the old single
+     page is still here, under one of the two headings — the split groups,
+     it does not hide (archestate.go). */}}
+<h2>CARLOS</h2>
 <div class="archwrap">{{$.ArchSVG}}</div>
 
-<h2>Boxes</h2>
+<h3>Boxes</h3>
 {{range .Boxes}}
 <section class="archbox">
-  <h3>{{.Label}}{{if .Region}} <span class="small">{{.Region}}</span>{{end}}</h3>
+  <h4>{{.Label}}{{if .Region}} <span class="small">{{.Region}}</span>{{end}}</h4>
   {{/* Each fact is its own span and the separators are drawn by CSS
        (.fact + .fact::before), because every one of these is independently
        absent — a deployment with no rate card entry has no size and no
@@ -72,12 +83,23 @@
 {{else}}<p>No box has reported to this deployment yet.</p>{{end}}
 {{end}}
 
-{{range .Groups}}
-<h2>{{.Title}}</h2>
-<div class="tablewrap"><table>
-  <tr><th>Name</th><th>Type</th><th>Region</th><th>Detail</th></tr>
-  {{range .Rows}}<tr><td>{{.Name}}</td><td><code>{{.NativeType}}</code></td><td>{{.Region}}</td><td class="small">{{.Detail}}</td></tr>{{end}}
-</table></div>
+{{range .CARLOS.Groups}}
+<h3>{{.Title}}</h3>
+{{template "archtable" .}}
+{{end}}
+
+{{/* The second bank is named for what is TRUE of it in every deployment,
+     not for what it happens to be here. This console serves every CARLOS
+     estate; "legacy" describes Tito's Kubernetes cluster and would be
+     wrong, and unexplained, on the next account. */}}
+<h2>Also in this account</h2>
+<p class="small">Everything else the account is carrying. The console has no
+first-hand knowledge of these — it can see them, and it cannot trace a path
+to any of them from a box it runs or the bucket it deploys from.</p>
+<div class="archwrap">{{$.ArchRestSVG}}</div>
+{{range .Rest.Groups}}
+<h3>{{.Title}}</h3>
+{{template "archtable" .}}
 {{end}}
 
 {{/* The inventory's own partial-read list: which service or region the
@@ -94,3 +116,10 @@
   <button type="submit">Refresh inventory</button>
 </form>
 {{template "bottom" .}}{{end}}
+
+{{/* One resource table, rendered identically in both banks — the two halves
+     of this page differ in what they contain and in nothing else. */}}
+{{define "archtable"}}<div class="tablewrap"><table>
+  <tr><th>Name</th><th>Type</th><th>Region</th><th>Detail</th></tr>
+  {{range .Rows}}<tr><td>{{.Name}}</td><td><code>{{.NativeType}}</code></td><td>{{.Region}}</td><td class="small">{{.Detail}}</td></tr>{{end}}
+</table></div>{{end}}
