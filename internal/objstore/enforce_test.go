@@ -179,8 +179,11 @@ func TestGrantWritesDenyOnHealthyStore(t *testing.T) {
 		"bab", "titogo", "op@example.com", "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(p.PolicyFor(user), `"Effect":"Deny"`) {
-		t.Fatalf("re-walking a healthy store did not write the deny — the hoist is not working:\n%s",
+	// s3:ExistingObjectTag, not `"Effect":"Deny"`: every policy carries the two
+	// anti-forgery Denys now, so the looser check would pass with the hoist
+	// entirely broken — a green test asserting nothing.
+	if !strings.Contains(p.PolicyFor(user), "s3:ExistingObjectTag") {
+		t.Fatalf("re-walking a healthy store did not write the enforcement deny — the hoist is not working:\n%s",
 			p.PolicyFor(user))
 	}
 }
@@ -208,8 +211,8 @@ func TestGrantClearsDenyWhenEnforceIsCleared(t *testing.T) {
 		"bab", "titogo", "op@example.com", "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(p.PolicyFor(user), `"Effect":"Deny"`) {
-		t.Fatal("setup: the deny was never written")
+	if !strings.Contains(p.PolicyFor(user), "s3:ExistingObjectTag") {
+		t.Fatal("setup: the enforcement deny was never written")
 	}
 
 	stored, etag, err = Get(ctx, s, "bab", "titogo")

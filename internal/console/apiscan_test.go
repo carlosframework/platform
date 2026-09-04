@@ -217,22 +217,36 @@ func TestScanEnforceWritesTheDenyToThePolicy(t *testing.T) {
 		t.Fatalf("scan grant = %d %v", status, out)
 	}
 	user := objstore.UserName(fx.sqid, "titogo")
-	if strings.Contains(fake.PolicyFor(user), `"Effect":"Deny"`) {
-		t.Fatal("enabling the engine alone wrote a deny — enforcement is a separate switch")
+
+	// The ENFORCEMENT deny specifically, which is the one keyed on the verdict
+	// tag. Every policy also carries the two anti-forgery Denys, unconditional
+	// and unrelated to this switch, so `"Effect":"Deny"` — what this test used
+	// to look for — no longer tells the two states apart. It would now report
+	// enforcement on from the moment the store was granted.
+	const enforcementDeny = "s3:ExistingObjectTag"
+
+	if strings.Contains(fake.PolicyFor(user), enforcementDeny) {
+		t.Fatal("enabling the engine alone wrote an enforcement deny — enforcement is a separate switch")
 	}
 
 	if status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": true}, token); status != http.StatusOK {
 		t.Fatalf("enforce on = %d %v", status, out)
 	}
-	if !strings.Contains(fake.PolicyFor(user), `"Effect":"Deny"`) {
+	if !strings.Contains(fake.PolicyFor(user), enforcementDeny) {
 		t.Fatalf("enforce on never reached the policy:\n%s", fake.PolicyFor(user))
 	}
 
 	if status, out := postJSON(t, scanURL(fx, "titogo")+"/enforce", map[string]any{"on": false}, token); status != http.StatusOK {
 		t.Fatalf("enforce off = %d %v", status, out)
 	}
-	if strings.Contains(fake.PolicyFor(user), `"Effect":"Deny"`) {
-		t.Fatalf("enforce off left a live deny standing:\n%s", fake.PolicyFor(user))
+	if strings.Contains(fake.PolicyFor(user), enforcementDeny) {
+		t.Fatalf("enforce off left a live enforcement deny standing:\n%s", fake.PolicyFor(user))
+	}
+	// And turning enforcement off must not have taken the anti-forgery Denys
+	// with it: a store that has stopped denying infected reads is exactly
+	// where a forged clean tag would sit unnoticed longest.
+	if !strings.Contains(fake.PolicyFor(user), "s3:RequestObjectTagKeys") {
+		t.Fatalf("enforce off dropped the anti-forgery denys:\n%s", fake.PolicyFor(user))
 	}
 }
 
