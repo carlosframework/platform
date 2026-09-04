@@ -2873,7 +2873,7 @@ func TestAPISessionConfigApplyUnsetBody(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	removed, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+	res, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
 		Environment: "",
 		Unset:       []string{"OLD_KEY", "ALSO_MISSING"},
 	})
@@ -2885,8 +2885,14 @@ func TestAPISessionConfigApplyUnsetBody(t *testing.T) {
 	}
 	// removed is the server's ACTUAL count, never the argument count — two
 	// keys were asked for, only one was really removed.
-	if removed != 1 {
-		t.Fatalf("removed = %d, want 1 (the server's count, not len(Unset)==2)", removed)
+	if res.Removed != 1 {
+		t.Fatalf("removed = %d, want 1 (the server's count, not len(Unset)==2)", res.Removed)
+	}
+	// A response with no "restart" key at all leaves Restart nil — the
+	// "console said nothing" state, which the CLI renders as silence rather
+	// than as "nothing needs restarting".
+	if res.Restart != nil {
+		t.Fatalf("Restart = %+v, want nil for a response that omits the field", res.Restart)
 	}
 }
 

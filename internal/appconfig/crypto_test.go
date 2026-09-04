@@ -115,10 +115,17 @@ func TestOpenRejectsTamperedCiphertext(t *testing.T) {
 }
 
 // TestCheckEnvelopeAcceptsSealed pins the property the console door relies
-// on: anything Seal produces passes the structural check, including the
-// shortest legal envelope (empty plaintext, which is still a full GCM tag).
-// If these two ever diverge, the door starts refusing envelopes the box
-// could have opened.
+// on: anything Seal produces passes the structural check. If these two ever
+// diverge, the door starts refusing envelopes the box could have opened.
+//
+// Empty plaintext is the ONE deliberate exception, and it is the next test
+// rather than a case here. It is not a structural refusal — the envelope is
+// perfectly well formed and the box could open it and find "" — it is a
+// refusal of the VALUE, added because an empty secret is nearly always a
+// substitution that produced nothing (discussion #16). Keeping the two
+// tests apart keeps that distinction where the next person will see it: the
+// invariant this test protects is still "Seal's output is structurally
+// valid", not "the door takes everything".
 func TestCheckEnvelopeAcceptsSealed(t *testing.T) {
 	_, pub, err := GenerateKey()
 	if err != nil {
@@ -128,7 +135,7 @@ func TestCheckEnvelopeAcceptsSealed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	for _, plaintext := range [][]byte{[]byte("s3kr1t"), {}} {
+	for _, plaintext := range [][]byte{[]byte("s3kr1t"), []byte("x")} {
 		envelope, err := Seal(pubKey, plaintext)
 		if err != nil {
 			t.Fatalf("Seal(%q): %v", plaintext, err)
@@ -136,6 +143,52 @@ func TestCheckEnvelopeAcceptsSealed(t *testing.T) {
 		if err := CheckEnvelope(envelope); err != nil {
 			t.Fatalf("CheckEnvelope rejected a Seal envelope for plaintext %q: %v", plaintext, err)
 		}
+	}
+}
+
+// TestCheckEnvelopeRefusesEmptyValue pins the length-read the refusal rests
+// on, because it is the whole mechanism and it is not obvious: AES-GCM is
+// length-preserving, so an envelope of EXACTLY ephLen+nonceLen+16 sealed an
+// empty plaintext and one byte longer did not. That is the only fact about a
+// secret's value this side of the seal can know without a key, and if it
+// ever stopped being true this refusal would start rejecting real
+// one-character secrets — hence the boundary is asserted from both sides,
+// against real Seal output rather than against a hand-built buffer.
+func TestCheckEnvelopeRefusesEmptyValue(t *testing.T) {
+	_, pub, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubKey, err := ParsePublicKey(pub, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+	empty, err := Seal(pubKey, []byte{})
+	if err != nil {
+		t.Fatalf("Seal(empty): %v", err)
+	}
+	err = CheckEnvelope(empty)
+	if err == nil {
+		t.Fatal("CheckEnvelope accepted an envelope sealing an empty value")
+	}
+	if !strings.Contains(err.Error(), "empty value") {
+		t.Fatalf("error %q does not name the defect (want it to mention %q)", err, "empty value")
+	}
+	// The refusal points somewhere useful rather than just saying no: the
+	// two things an operator might actually have meant.
+	for _, want := range []string{"secrets unset", "env set"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not offer %q", err, want)
+		}
+	}
+	// One byte over the floor is a real secret and must survive — the
+	// shortest value this check must never eat.
+	oneByte, err := Seal(pubKey, []byte("x"))
+	if err != nil {
+		t.Fatalf("Seal(x): %v", err)
+	}
+	if err := CheckEnvelope(oneByte); err != nil {
+		t.Fatalf("CheckEnvelope rejected a one-byte secret: %v", err)
 	}
 }
 

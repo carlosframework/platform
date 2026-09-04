@@ -1897,22 +1897,60 @@ type apiConfigApply struct {
 // the server's count of unsets ACTUALLY present, never the argument count —
 // the same rule unsetVars already follows for direct mode (a count of
 // arguments reads as success for a typo'd key).
-func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (int, error) {
+func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (apiConfigApplyResult, error) {
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
 	if err != nil {
-		return 0, err
+		return apiConfigApplyResult{}, err
 	}
 	if status != http.StatusOK {
-		return 0, apiErrorFromBody(status, body)
+		return apiConfigApplyResult{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Result  string `json:"result"`
-		Removed int    `json:"removed"`
+		Result  string            `json:"result"`
+		Removed int               `json:"removed"`
+		Restart *apiConfigRestart `json:"restart"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return 0, fmt.Errorf("config: unreadable response: %w", err)
+		return apiConfigApplyResult{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
-	return res.Removed, nil
+	return apiConfigApplyResult{Removed: res.Removed, Restart: res.Restart}, nil
+}
+
+// apiConfigApplyResult is one config write's answer — a struct rather than
+// a bare count for the reason apiPromoteResult is one: a second thing worth
+// returning arrived, and growing a third return value would have meant
+// touching every call site to ignore it.
+type apiConfigApplyResult struct {
+	// Removed is how many vars the unset half ACTUALLY removed, which is
+	// not necessarily how many were asked for.
+	Removed int
+	// Restart is what the write landed on that will not read it, and it
+	// has three states, all meaningful. NIL means the console never
+	// mentioned it — a console older than this field, whose silence must
+	// not be rendered as "nothing to restart", because it is not a claim
+	// at all (the same precedent apiRetentionResult.Eligible sets for a
+	// console that could not compute a number). Present with Known false
+	// means the console looked and could not tell. Present with Known true
+	// means these are the routes, and an empty Hosts there really does mean
+	// none.
+	Restart *apiConfigRestart
+}
+
+// apiConfigRestart mirrors the console's own restart notice across the wire
+// (internal/console/apiconfig.go). Additive: an older console omits it
+// entirely and a newer one may add fields this binary ignores.
+type apiConfigRestart struct {
+	Known      bool                   `json:"known"`
+	Hosts      []apiConfigRestartHost `json:"hosts"`
+	Unresolved []string               `json:"unresolved"`
+}
+
+// apiConfigRestartHost is one delivered-to route. Unit decides which remedy
+// the renderer offers, so it is carried rather than derived: a plain
+// TCP-addr route is one `carlos restart` cannot cycle at all.
+type apiConfigRestartHost struct {
+	Host string `json:"host"`
+	Unit string `json:"unit"`
 }
 
 // configSync asks the console to touch app's generation object — the remote

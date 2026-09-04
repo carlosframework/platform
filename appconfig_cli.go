@@ -8,13 +8,146 @@ import (
 	"crypto/ecdh"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+)
+
+// restartAnswer is what one config write can be said to have left behind
+// on the box, and it exists to keep THREE outcomes apart where a bool or an
+// empty slice would keep two.
+//
+// A nil *restartAnswer means "no claim was made" — an older console that
+// does not send the field, or a direct-mode run with no registry anywhere
+// near it. Nothing is printed: silence about a question nobody was in a
+// position to ask is honest, where a "could not check" line printed on
+// every laptop-side `env set` would be noise that teaches people to skip
+// the line that matters.
+//
+// known == false means the opposite: someone WAS in a position to look and
+// could not. That gets said out loud. Conflating it with "all clear" is
+// discussion #16's bug, and reproducing it inside the fix would be a poor
+// joke.
+type restartAnswer struct {
+	known   bool
+	pending appconfig.RestartPending
+}
+
+// restartFromAPI converts the console's answer, preserving the nil case.
+func restartFromAPI(r *apiConfigRestart) *restartAnswer {
+	if r == nil {
+		return nil
+	}
+	out := &restartAnswer{known: r.Known}
+	out.pending.Unresolved = r.Unresolved
+	for _, h := range r.Hosts {
+		out.pending.Hosts = append(out.pending.Hosts, appconfig.RestartHost{Host: h.Host, Unit: h.Unit})
+	}
+	return out
+}
+
+// localRestartAnswer is the direct-mode (on-box, CARLOS_DEPLOYMENT_BUCKET)
+// half: the same question asked of this box's own registry file.
+//
+// A registry that is not THERE returns nil rather than known:false. Direct
+// mode is equally the mode an operator runs from a laptop against the
+// bucket, where no registry exists, none is expected, and there is no box
+// in the picture to have routes on. A registry that exists but will not
+// open or list is the other thing entirely — a box that should be able to
+// answer and cannot — and that one says so.
+//
+// Deliberately os.Stat before registry.Open: Open CREATES an empty database
+// at a path that has none (see SyncExec's own note on this), so opening
+// optimistically would answer "no routes, nothing to restart" with complete
+// confidence, having just minted the empty file it read that from.
+func localRestartAnswer(ctx context.Context, s release.Store, regPath, acct, app, env string, keys []string) *restartAnswer {
+	path := regPath
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	reg, err := registry.Open(path)
+	if err != nil {
+		return &restartAnswer{}
+	}
+	defer reg.Close()
+	routes, err := reg.List()
+	if err != nil {
+		return &restartAnswer{}
+	}
+	return &restartAnswer{known: true, pending: appconfig.AwaitingRestart(ctx, s, routes, acct, app, env, keys)}
+}
+
+// printRestartNotice writes the line discussion #16 was filed for: the
+// config write landed, and here is what is still running without it.
+//
+// One renderer for all four writing verbs (env set/unset, secrets
+// set/unset) and both modes, because the thing being reported is a property
+// of the write rather than of the verb — and because four hand-written
+// variants of one sentence is how they end up disagreeing about which
+// routes count.
+func printRestartNotice(w io.Writer, app string, a *restartAnswer) {
+	if a == nil {
+		return
+	}
+	c := colorFor(w)
+	if !a.known {
+		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), restartCopyUnknown)
+		return
+	}
+	if a.pending.Empty() {
+		return
+	}
+	for _, h := range a.pending.Hosts {
+		line := fmt.Sprintf(restartCopyPlain, h.Host)
+		if h.Unit != "" {
+			line = fmt.Sprintf(restartCopyUnit, h.Host, app, h.Unit)
+		}
+		fmt.Fprintf(w, "%s %s %s\n", c.warn("note:"), line, c.muted(restartCopyScope))
+	}
+	for _, h := range a.pending.Unresolved {
+		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyUnresolved, h))
+	}
+}
+
+// checkNoEmptyValues refuses a `secrets set` carrying any empty value, and
+// is a returned error rather than an inline log.Fatalf so that it can be
+// tested for what it says as well as for whether it fires.
+//
+// Keys are named, values never — parseKV's rule, for the same reason: a
+// mistyped `secrets set` argument IS a secret, and this text lands in stderr
+// and in shell scrollback. All of them at once, sorted, because a caller who
+// mistyped one field name has usually mistyped several and Go's map order
+// would otherwise pick a different one to complain about each run.
+func checkNoEmptyValues(kv map[string]string) error {
+	var empty []string
+	for k, v := range kv {
+		if v == "" {
+			empty = append(empty, k)
+		}
+	}
+	if len(empty) == 0 {
+		return nil
+	}
+	sort.Strings(empty)
+	return fmt.Errorf(secretsCopyEmpty, strings.Join(empty, ", "))
+}
+
+// The notice's words, in one block because they are one message in four
+// shapes and were reviewed as one. The verb sites format these; they do not
+// write their own.
+const (
+	secretsCopyEmpty      = "TODO(copy-review) %s: empty"
+	restartCopyPlain      = "TODO(copy-review) %s: plain"
+	restartCopyUnit       = "TODO(copy-review) %s %s %s: unit"
+	restartCopyUnresolved = "TODO(copy-review) %s: unresolved"
+	restartCopyUnknown    = "TODO(copy-review): unknown"
+	restartCopyScope      = "TODO(copy-review): scope"
 )
 
 const envUsage = `usage: carlos env <command>
@@ -203,7 +336,7 @@ func runEnvSet(args []string) {
 	fs := flag.NewFlagSet("env set", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
-	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -226,28 +359,44 @@ func runEnvSet(args []string) {
 		for k, v := range kv {
 			set[k] = appconfig.Var{Kind: "env", Value: v}
 		}
-		if _, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Set: set}); err != nil {
+		res, err := sess.configApply(context.Background(), acct, app2,
+			apiConfigApply{Environment: *environment, Set: set})
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
+		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
 	}
-	if err := saveEnvVars(context.Background(), openStore(), acctOf(), *app, *environment, kv); err != nil {
+	store := openStore()
+	if err := saveEnvVars(context.Background(), store, acctOf(), *app, *environment, kv); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
+	printRestartNotice(os.Stdout, *app, localRestartAnswer(context.Background(), store, *regPath, acctOf(), *app, *environment, mapKeys(kv)))
+}
+
+// mapKeys is the key set of a KEY=value map, for the writtenKeys argument
+// AwaitingRestart narrows on. Sorted, so a notice is deterministic across
+// runs where Go's map order is not.
+func mapKeys(kv map[string]string) []string {
+	out := make([]string, 0, len(kv))
+	for k := range kv {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func runEnvUnset(args []string) {
 	fs := flag.NewFlagSet("env unset", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
-	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -265,23 +414,31 @@ func runEnvUnset(args []string) {
 		printUsing(os.Stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		removed, err := sess.configApply(context.Background(), acct, app2,
+		res, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), app2, bundleLabel(*environment))
+		fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), res.Removed, fs.NArg(), app2, bundleLabel(*environment))
+		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
 	}
-	removed, err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args())
+	store := openStore()
+	removed, err := unsetVars(context.Background(), store, acctOf(), *app, *environment, fs.Args())
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
+	// Gated on removed: an unset that removed nothing moved no file, so
+	// there is nothing for anyone to restart over — the same test the
+	// console door applies before it computes its own notice.
+	if removed > 0 {
+		printRestartNotice(os.Stdout, *app, localRestartAnswer(context.Background(), store, *regPath, acctOf(), *app, *environment, fs.Args()))
+	}
 }
 
 func runEnvList(args []string) {
@@ -392,7 +549,7 @@ func runEnvExecDelivery(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs,
 		"named environment bundle to set the flag in (omit for the app's default bundle)")
-	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -432,6 +589,12 @@ func runEnvExecDelivery(args []string) {
 		log.Fatal(err)
 	}
 	appName := *app
+	// Turning delivery ON is the write that creates a route's file for the
+	// first time, with the same never-bounced process on the other end of
+	// it, so it carries the same notice as a var write. No keys are passed:
+	// there is nothing to shadow here, and the file appears (or does not)
+	// regardless of which vars the bundle happens to hold.
+	var restart *restartAnswer
 	if sess != nil {
 		printUsing(os.Stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -446,23 +609,28 @@ func runEnvExecDelivery(args []string) {
 		if value != "" {
 			wire = value
 		}
-		if _, err := sess.configApply(context.Background(), acct, appName,
-			apiConfigApply{Environment: *environment, ExecDelivery: &wire}); err != nil {
+		res, err := sess.configApply(context.Background(), acct, appName,
+			apiConfigApply{Environment: *environment, ExecDelivery: &wire})
+		if err != nil {
 			log.Fatal(err)
 		}
+		restart = restartFromAPI(res.Restart)
 	} else {
 		if *app == "" {
 			log.Fatal(usage)
 		}
-		if err := appconfig.SetExecDeliveryAt(context.Background(), openStore(), acctOf(), *app, *environment, value); err != nil {
+		store := openStore()
+		if err := appconfig.SetExecDeliveryAt(context.Background(), store, acctOf(), *app, *environment, value); err != nil {
 			log.Fatal(err)
 		}
+		restart = localRestartAnswer(context.Background(), store, *regPath, acctOf(), *app, *environment, nil)
 	}
 	word := value
 	if value == "" {
 		word = cleared
 	}
 	fmt.Printf("%s %s for %s (%s)\n", colorFor(os.Stdout).ok("exec-delivery"), word, appName, bundleLabel(*environment))
+	printRestartNotice(os.Stdout, appName, restart)
 }
 
 // bundleAppName renders --app for a refusal printed BEFORE the app has been
@@ -656,7 +824,7 @@ func runSecretsSet(args []string) {
 	fs := flag.NewFlagSet("secrets set", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
-	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -664,6 +832,30 @@ func runSecretsSet(args []string) {
 	checkEnvironmentFlag(*environment)
 	kv, err := parseKV(fs.Args())
 	if err != nil {
+		log.Fatalf("secrets set: %v", err)
+	}
+	// Empty values first, and as a group: they are the likeliest thing to
+	// be wrong about a `secrets set` invocation and the cheapest to catch,
+	// and a caller who mistyped one field name has usually mistyped
+	// several. Discussion #16 — values arrive as "$(op read ...)", `op
+	// read` on a field that does not exist prints nothing and exits 0, so
+	// the shell hands us an empty string, we seal it, store it, and report
+	// success. The symptom lands hours later somewhere else entirely: with
+	// both halves of a credential pair empty the app reads "not
+	// configured" and silently offers no OAuth provider; with one empty it
+	// refuses to boot.
+	//
+	// Keys only, never values — parseKV's rule above, for the same reason:
+	// a mistyped `secrets set` argument IS a secret, and this text lands in
+	// stderr and shell scrollback.
+	//
+	// The console door refuses these too (appconfig.CheckEnvelope, which
+	// reads emptiness off the envelope's length). This check exists in
+	// front of it because it is the ONLY one in direct mode, because it
+	// fires before the network round-trip that fetches the sealing key,
+	// and because it can name every offending key at once where the door,
+	// which validates var by var, names the first.
+	if err := checkNoEmptyValues(kv); err != nil {
 		log.Fatalf("secrets set: %v", err)
 	}
 	// Validate every value while the plaintext is still in hand, before
@@ -699,11 +891,13 @@ func runSecretsSet(args []string) {
 			}
 			set[k] = appconfig.Var{Kind: "secret", Envelope: env}
 		}
-		if _, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Set: set}); err != nil {
+		res, err := sess.configApply(context.Background(), acct, app2,
+			apiConfigApply{Environment: *environment, Set: set})
+		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
+		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
@@ -719,17 +913,19 @@ func runSecretsSet(args []string) {
 		}
 		sealed[k] = env
 	}
-	if err := saveSecrets(context.Background(), openStore(), acctOf(), *app, *environment, sealed); err != nil {
+	store := openStore()
+	if err := saveSecrets(context.Background(), store, acctOf(), *app, *environment, sealed); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
+	printRestartNotice(os.Stdout, *app, localRestartAnswer(context.Background(), store, *regPath, acctOf(), *app, *environment, mapKeys(kv)))
 }
 
 func runSecretsUnset(args []string) {
 	fs := flag.NewFlagSet("secrets unset", flag.ExitOnError)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
-	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
 	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -747,23 +943,29 @@ func runSecretsUnset(args []string) {
 		printUsing(os.Stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		removed, err := sess.configApply(context.Background(), acct, app2,
+		res, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), app2, bundleLabel(*environment))
+		fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), res.Removed, fs.NArg(), app2, bundleLabel(*environment))
+		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
 	}
 
 	if *app == "" {
 		log.Fatal(usage)
 	}
-	removed, err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args())
+	store := openStore()
+	removed, err := unsetVars(context.Background(), store, acctOf(), *app, *environment, fs.Args())
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
+	// Gated on removed, exactly as `env unset`'s direct branch is.
+	if removed > 0 {
+		printRestartNotice(os.Stdout, *app, localRestartAnswer(context.Background(), store, *regPath, acctOf(), *app, *environment, fs.Args()))
+	}
 }
 
 // printSecretsList renders `secrets list`'s output — header line, then

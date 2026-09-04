@@ -172,6 +172,37 @@ func CheckEnvelope(envelopeB64 string) error {
 	if _, err := ecdh.P256().NewPublicKey(raw[:ephLen]); err != nil {
 		return errors.New("envelope has no valid ephemeral key")
 	}
+	// LAST, and deliberately after the structural checks: this one is about
+	// the VALUE inside a well-formed envelope, where every check above is
+	// about whether there is a well-formed envelope at all. Run earlier it
+	// would answer "seals an empty value" for a 93-byte run of garbage that
+	// seals nothing — naming a defect the caller does not have, which is
+	// the one thing every refusal here must not do.
+	//
+	// EXACTLY the floor means the plaintext was empty: AES-GCM is
+	// length-preserving, so an envelope carries len(plaintext) bytes beyond
+	// the ephemeral point, the nonce and the tag. That makes emptiness the
+	// one property of a secret's VALUE this side of the seal can read
+	// without a key — and reading it is worth doing, because an empty
+	// secret is almost always a substitution that produced nothing rather
+	// than a value someone meant. Discussion #16: values arriving as
+	// "$(op read ...)" where a mistyped field name returns empty, sealed
+	// and stored and reported as set, surfacing hours later as an OAuth
+	// provider silently not offered.
+	//
+	// Enforced HERE as well as in `carlos secrets set` for the reason the
+	// environment-name check above it is: a door must not depend on its
+	// client's manners. The CLI's check is on the plaintext, before Seal
+	// and before any network; this one is the same rule expressed on the
+	// far side of the seal, and it also covers an older CLI that has not
+	// got the first one.
+	//
+	// A caller who genuinely wants an empty value wants an env var, not a
+	// secret: `carlos env set KEY=` stores one, and it is not sealed
+	// because there is nothing in it to protect.
+	if len(raw) == minLen {
+		return errors.New("envelope seals an empty value — to remove a secret use `carlos secrets unset`, and for a deliberately empty value use `carlos env set`")
+	}
 	return nil
 }
 
