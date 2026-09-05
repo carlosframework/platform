@@ -489,6 +489,13 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
+	// The NARROWED form (discussion #16): one route, or everything reading one
+	// config environment, plus the dry run that shows the set first. A
+	// SEPARATE path rather than a body on the door above, and deliberately so:
+	// that one reads no body, so a console predating this would answer a
+	// narrowed request by cycling the whole app. Here it answers 404 and the
+	// CLI says why. Same role — the subject is still a running process.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart/scope", svcrole.Allow(svcrole.Operate), s.handleAPIRestartScope)
 	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
 	// recurring work, take it back, and make it fire now. The RESTART class,
 	// not the publish one — operating a running app rather than moving a

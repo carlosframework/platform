@@ -1436,12 +1436,14 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
-	// The restart check's memory (issue #113), seeded ONCE here — one read per
-	// app at arming and never again except on a serial move, which is what
-	// keeps an idle box at exactly one serial GET per tick. See restartSeed for
-	// why the baseline cannot wait for the first request to establish itself.
-	restartCache := map[[2]string]string{}
-	restartSeed(ctx, reg, store, dd, restartCache)
+	// The restart check's memory (issue #113, narrowed requests added by
+	// discussion #16), seeded ONCE here — two reads per app at arming (the
+	// app-wide generation and the narrowed request log) and never again except
+	// on a serial move, which is what keeps an idle box at exactly one serial
+	// GET per tick. See restartSeed for why the baseline cannot wait for the
+	// first request to establish itself.
+	restartMem := newRestartMemory()
+	restartSeed(ctx, reg, store, dd, restartMem)
 	restartBounce := bounceFn(svc)
 	// The schedule converge's own seed, on restartSeed's precedent and for the
 	// same shape of reason: the leg below runs only on a serial MOVE, so
@@ -1496,7 +1498,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 			log.Printf("agent: restart check: list routes: %v", err)
 			return
 		}
-		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
+		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartMem)
 	}
 	// The schedule leg: converge this box's timer rows from the apps'
 	// declarations. Nil when the box has no scheduled work armed, which

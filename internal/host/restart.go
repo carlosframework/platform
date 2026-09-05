@@ -188,7 +188,7 @@ func bounceExecRoutes(routes []registry.Route, moved [][2]string, bounce func(ho
 	}
 	n := 0
 	for _, rt := range routes {
-		if !release.Adoptable(rt) || rt.Unit != "" || rt.Backing == registry.BackingUnit {
+		if !release.Adoptable(rt) || !execBounceable(rt) {
 			continue
 		}
 		if !want[[2]string{release.RouteAccount(rt), rt.App}] {
@@ -266,6 +266,19 @@ func restartMarksPath(dd string) string { return filepath.Join(dd, restartMarksF
 type restartMarks struct {
 	Schema int               `json:"schema"` // 1
 	Apps   map[string]string `json:"apps"`
+	// Scopes is the same memory for NARROWED requests (discussion #16),
+	// keyed identically: the id of the last request in
+	// release.RestartScopeKey's log this box has acted on, or
+	// release.RestartScopeNone for "looked, nothing there".
+	//
+	// Additive in both directions, because this file is read and written by
+	// two binaries that roll at different times. A binary that predates the
+	// field ignores it on read (encoding/json drops unknown keys) and DROPS
+	// it on write — which costs a downgraded box exactly one re-baseline,
+	// after which it cycles nothing it was not asked to. The other direction
+	// is free: a marks file with no `scopes` key is a box that has never
+	// looked at the log, which is a first sight, which is a seed.
+	Scopes map[string]string `json:"scopes,omitempty"`
 }
 
 // restartAbsent is the marks value for an app this box has SEEN and found to
@@ -316,6 +329,13 @@ func lockRestartMarks(path string) (unlock func(), err error) {
 	}, nil
 }
 
+// newRestartMarks is an empty memory: both maps non-nil, so every caller can
+// write to them without a nil check and a marks file that predates one of them
+// cannot leave a nil map behind.
+func newRestartMarks() *restartMarks {
+	return &restartMarks{Schema: 1, Apps: map[string]string{}, Scopes: map[string]string{}}
+}
+
 // loadRestartMarks reads the marks file. `known` is the seed-don't-replay
 // switch and the only subtle thing here: it is FALSE when the file is missing,
 // unreadable, or does not parse — three different accidents with one correct
@@ -330,7 +350,7 @@ func lockRestartMarks(path string) (unlock func(), err error) {
 // other way is a box that cycles every app it serves the moment its state file
 // goes missing.
 func loadRestartMarks(path string) (marks *restartMarks, known bool) {
-	m := &restartMarks{Schema: 1, Apps: map[string]string{}}
+	m := newRestartMarks()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -340,10 +360,16 @@ func loadRestartMarks(path string) (marks *restartMarks, known bool) {
 	}
 	if err := json.Unmarshal(raw, m); err != nil {
 		log.Printf("adopt: restart marks %s do not parse (%v) — re-baselining, no restarts this pass", path, err)
-		return &restartMarks{Schema: 1, Apps: map[string]string{}}, false
+		return newRestartMarks(), false
 	}
 	if m.Apps == nil {
 		m.Apps = map[string]string{}
+	}
+	// A file written before narrowed restarts existed carries no `scopes` key
+	// at all; that is a first sight of every app's log, not an empty memory of
+	// one, and the seed rules below turn it into exactly that.
+	if m.Scopes == nil {
+		m.Scopes = map[string]string{}
 	}
 	m.Schema = 1
 	return m, true
@@ -413,8 +439,8 @@ func (m *restartMarks) save(path string) error {
 // Absent objects ARE recorded, with restartAbsent: "looked, nothing there" is
 // the fact that makes an app's first ever request movement rather than a first
 // sight.
-func seedRestartMarks(path string, cache map[[2]string]string) error {
-	if len(cache) == 0 {
+func seedRestartMarks(path string, mem *restartMemory) error {
+	if mem == nil || len(mem.gen) == 0 {
 		return nil // nothing was seen; nothing may be claimed
 	}
 	if _, err := os.Stat(path); err == nil {
@@ -422,9 +448,16 @@ func seedRestartMarks(path string, cache map[[2]string]string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	m := &restartMarks{Schema: 1, Apps: map[string]string{}}
-	for k, etag := range cache {
+	m := newRestartMarks()
+	for k, etag := range mem.gen {
 		m.Apps[restartMarkKey(k[0], k[1])] = etag
+	}
+	// Both memories or neither: restartSeed only gets here when every app's
+	// BOTH objects read cleanly, so a baseline that recorded one and left the
+	// other for the root pass to establish would be a baseline with a known
+	// hole in it — which is the one shape restartPass refuses to write.
+	for k, id := range mem.scope {
+		m.Scopes[restartMarkKey(k[0], k[1])] = id
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -514,6 +547,10 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 	marks, known := loadRestartMarks(marksPath)
 	changed := false
 	readFailed := false
+	// What this pass has already cycled. A route restarted by an app-wide
+	// request must not be restarted a second time by a narrowed one that
+	// landed in the same window: one pass, one cycle per host.
+	already := map[string]bool{}
 	for _, k := range apps {
 		_, etag, err := store.Get(ctx, release.RestartGenKey(k[0], k[1]))
 		switch {
@@ -554,6 +591,7 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 				log.Printf("adopt: restart requested for %s/%s: %s did not cycle: %v", k[0], k[1], rt.Host, err)
 				continue
 			}
+			already[rt.Host] = true
 			dispatched++
 		}
 		// One line per APP, not per route, and it says DISPATCHED rather than
@@ -566,6 +604,12 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 		marks.Apps[key] = etag
 		changed = true
 	}
+	// The narrowed half (discussion #16), under the SAME lock, against the
+	// same marks file and the same seed rules — a second pass with a second
+	// lock would be two memories of one box's restarts, free to disagree.
+	scopeChanged, scopeReadFailed := restartScopeLeg(ctx, routes, store, apps, marks, known, restart, already)
+	changed = changed || scopeChanged
+	readFailed = readFailed || scopeReadFailed
 	if !known && readFailed {
 		// A baseline that omits the apps a blip hid is worse than no baseline:
 		// this pass would write "known", and the next one would read those
@@ -599,22 +643,30 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 // instant, while the marker write can block on a busy /data, and the children
 // bounced here are the ones cycled here or nowhere.
 func restartRequestLeg(ctx context.Context, routes []registry.Route, store release.Store, dd string,
-	bounce func(host string) bool, cache map[[2]string]string) bool {
-	moved, readErrs := restartGenPass(ctx, routes, store, cache)
+	bounce func(host string) bool, mem *restartMemory) bool {
+	moved, readErrs := restartGenPass(ctx, routes, store, mem.gen)
+	// The narrowed requests are read on the same move and reported the same
+	// way. Both, always: an app-wide request and a narrowed one can land in
+	// one poll window, and a leg that stopped at the first would leave the
+	// other for the hourly floor.
+	scoped, scopeErrs := restartScopePass(ctx, routes, store, mem.scope)
+	readErrs = append(readErrs, scopeErrs...)
 	if len(readErrs) > 0 {
 		// ONE line per pass, never one per app: the count carries the scale,
 		// the first error the cause — they are the same cause in practice.
 		log.Printf("agent: restart check: %d apps unreadable: %v", len(readErrs), readErrs[0])
 	}
-	if len(moved) == 0 {
+	if len(moved) == 0 && len(scoped) == 0 {
 		return false
 	}
 	bounceExecRoutes(routes, moved, bounce)
+	bounceScopedRoutes(routes, scoped, bounce)
 	if err := requestRootRestart(dd); err != nil {
 		log.Printf("agent: request root restart pass: %v", err)
 		return false
 	}
-	log.Printf("agent: restart requested for %d app(s) on this box, asked for a root restart pass", len(moved))
+	log.Printf("agent: restart requested for %d app(s) and narrowed for %d on this box, asked for a root restart pass",
+		len(moved), len(scoped))
 	return true
 }
 
@@ -633,18 +685,20 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 // sight — safe) and blocks the marks seed entirely, for the reason
 // seedRestartMarks and restartPass both give: a baseline with holes in it is
 // the thing that manufactures restarts.
-func restartSeed(ctx context.Context, reg *registry.Registry, store release.Store, dd string, cache map[[2]string]string) {
+func restartSeed(ctx context.Context, reg *registry.Registry, store release.Store, dd string, mem *restartMemory) {
 	routes, err := reg.List()
 	if err != nil {
 		log.Printf("agent: restart baseline: list routes: %v (the first request may need a second try)", err)
 		return
 	}
-	_, readErrs := restartGenPass(ctx, routes, store, cache)
+	_, readErrs := restartGenPass(ctx, routes, store, mem.gen)
+	_, scopeErrs := restartScopePass(ctx, routes, store, mem.scope)
+	readErrs = append(readErrs, scopeErrs...)
 	if len(readErrs) > 0 {
 		log.Printf("agent: restart baseline: %d apps unreadable: %v", len(readErrs), readErrs[0])
 		return
 	}
-	if err := seedRestartMarks(restartMarksPath(dd), cache); err != nil {
+	if err := seedRestartMarks(restartMarksPath(dd), mem); err != nil {
 		log.Printf("agent: seed restart marks: %v", err)
 	}
 }

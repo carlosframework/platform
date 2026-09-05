@@ -234,7 +234,7 @@ percentage of production traffic on the app's own hostname.
 
 ### carlos restart
 
-Cycles an app's processes with no new version and no config change. This is
+Cycles running processes with no new version and no config change. This is
 the answer to a wedged instance.
 
 ```sh
@@ -247,6 +247,52 @@ seconds. Long-running tenants come back within seconds. Exec-backed instances
 stop within seconds and respawn on their next request, which for an idle app
 may be a while. Nothing is stuck: the instance comes back with the next
 request that needs it. Hibernating instances are left asleep.
+
+#### Restarting less than the whole app
+
+An app is not always a small thing. One app can own a relay, a router, a
+tunnel and every customer instance — so "restart the app" can mean cycling all
+of production to pick up one credential that reached one route. Two flags
+narrow it:
+
+```sh
+carlos restart --app titogo --host bill.example.com
+carlos restart --app titogo --environment relay
+```
+
+`--host` cycles exactly that route. `--environment` cycles every route reading
+that named config bundle, which is the one to reach for after a
+[carlos secrets set](/docs/cli#carlos-secrets) or
+[carlos env set](/docs/cli#carlos-env) on the same `--environment`: a bundle is
+delivered to an environment, so "restart what reads this" is the request that
+follows it.
+
+Both narrowed forms print the routes they addressed — host, environment, the
+unit that owns the process where there is one, and which of them were asleep
+and so left alone. `--app` on its own still prints the single line it always
+has; `--dry-run` is how you see its set.
+
+```sh
+carlos restart --app titogo --environment relay --dry-run
+```
+
+A dry run resolves the selector, names every route it would cycle, and stops
+there. Nothing is written and nothing restarts.
+
+Precedence, when you give both: `--host` wins, but only after the console
+checks that the host really does read that environment. If it does not, the
+command refuses rather than picking one — one of the two flags is a typo, and
+this is not a verb to guess on. A selector that matches nothing is refused the
+same way, and the refusal lists the hosts or environments the app actually
+has. Nothing is ever widened back to the whole app.
+
+Two limits worth knowing. The console resolves and lists routes from its own
+box's registry, so on a multi-box fleet the printed set is what that box can
+see — the request itself reaches every box, and each applies the same selector
+to its own routes. And a console or a box that predates these flags does not
+understand a narrowed request: the console answers that it has no such door,
+and a box that has not been rolled yet simply does nothing. Neither one turns
+it into a restart of everything.
 
 ### carlos schedule
 
