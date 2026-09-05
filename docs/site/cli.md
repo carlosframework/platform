@@ -452,9 +452,12 @@ point them at the steering hostname the app's Settings page names.
 ### carlos routes
 
 The app's routes on this deployment: where each one sends traffic, which
-channel it follows, and which config environment it is bound to. That last
-column is the one worth knowing about, because it decides which sealed
-secrets the route's process is delivered.
+channel it follows, which config environment it is bound to, and how often
+its database is replicated off the box. The environment column is the one
+worth knowing about, because it decides which sealed secrets the route's
+process is delivered. The replication column reads `default` until somebody
+sets a rung with `carlos route --replication`; the default syncs on every
+change.
 
 ```sh
 carlos routes --app hello
@@ -759,6 +762,36 @@ carlos route --host hello.example.com --channel edge
 `--grant` and `--revoke` change a capability. `--hibernate` lets the route sleep
 when idle. `--backing` and `--unit` are two answers to one question — who owns
 this route's process — so the command will not let you write both.
+
+`--replication` picks how often the route's database is copied off the box:
+`stream` syncs on every change, about once a second; `batched` at most every
+five minutes; `daily` at wake and then once a day. The rung you pick is a
+trade, and it is the loss window you are trading. `daily` on a box that dies
+loses up to a day of writes. What it buys is real money on a large database
+that is written rarely — a 600 MB file compacted a few times a day costs the
+same in traffic whether or not anything changed, and that traffic was 97% of
+one day's replica writes across a whole fleet before anyone could turn it
+down.
+
+```sh
+carlos route --host hello.example.com --replication batched
+```
+
+`--replication -` puts the route back on the default, which behaves exactly
+like `stream`. It only applies to routes that hibernate and whose row names a
+database: those are the ones the activator replicates, and everything else on
+the box is covered by the box's own replicator at its own interval. The
+command refuses both cases rather than writing a setting nothing would read —
+a route that does not hibernate, and one that hibernates with no `--db` path
+on it, which the box replicator cannot tell apart from any other file and so
+sweeps up anyway. A change takes effect the next time the instance wakes.
+
+The rung lives only as long as the sleeping does. Stopping a route from
+hibernating clears it — with `carlos route --hibernate=false`, and equally
+when an instance record turns hibernation off and the box converges — because
+from that moment the box replicator owns the database and the rung would name
+an interval nothing honours. The command says so when it clears one. Turning
+hibernation back on starts from the default again.
 
 Repointing the channel is the half to be careful with. Adoption converges a
 route onto whatever its channel currently points at, so moving the channel

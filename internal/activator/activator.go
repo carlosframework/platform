@@ -208,10 +208,15 @@ type Proc interface {
 // Replication classes — the registry's routes.replication vocabulary
 // ("" | stream | batched | daily), mapped to litestream sync intervals by
 // replicationSyncInterval.
+//
+// Aliases, not copies: internal/registry owns the vocabulary now that
+// `carlos route --replication` writes the column against it (discussion
+// #10), and two independent spellings of the same three strings is exactly
+// how a setter and a reader drift into disagreeing about what `daily` means.
 const (
-	replicationStream  = "stream"  // change-driven ~1s sync — loss window seconds
-	replicationBatched = "batched" // sync at most every 5m — loss window minutes
-	replicationDaily   = "daily"   // sync at wake + every 24h — loss window up to a day
+	replicationStream  = registry.ReplicationStream  // change-driven ~1s sync — loss window seconds
+	replicationBatched = registry.ReplicationBatched // sync at most every 5m — loss window minutes
+	replicationDaily   = registry.ReplicationDaily   // sync at wake + every 24h — loss window up to a day
 )
 
 // replicationSyncInterval maps a class to the litestream replica sync

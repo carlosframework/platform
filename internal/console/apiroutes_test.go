@@ -38,8 +38,13 @@ func routesFixture(t *testing.T, code string) (*consoleFixture, string) {
 		// exactly why `carlos instances list` could not answer for it.
 		{Host: "connect.go.tito.io", Kind: "instance", Status: "ready", App: "titogo",
 			Account: "bab", Addr: "127.0.0.1:9001", Channel: "canary/relay", Environment: "relay"},
+		// Hibernating, with a database path and a rung on it: the two halves
+		// `carlos route --replication` requires, so this row is shaped the
+		// way a real tuned tenant is.
 		{Host: "router-a.go.tito.io", Kind: "instance", Status: "ready", App: "titogo",
-			Account: "bab", Addr: "127.0.0.1:9002", Channel: "stable"},
+			Account: "bab", Addr: "127.0.0.1:9002", Channel: "stable",
+			Hibernate: true, DBPath: "/data/router-a.go.tito.io.db",
+			Replication: registry.ReplicationDaily},
 		{Host: "neighbour.example.com", Kind: "instance", Status: "ready", App: "kass",
 			Account: "bab", Addr: "127.0.0.1:9003"},
 		{Host: "foreign.example.com", Kind: "instance", Status: "ready", App: "titogo",
@@ -134,6 +139,36 @@ func TestAPIRoutesReportsTheEnvironmentBinding(t *testing.T) {
 	}
 	if got := str(t, unbound, "environment"); got != "" {
 		t.Fatalf("unbound route environment = %q, want empty", got)
+	}
+}
+
+// TestAPIRoutesReportsTheReplicationRung: the rung is set on the box, by an
+// operator, with `carlos route --replication` — and the member reading
+// `carlos routes` is the only one who can tell whether the tenant they are
+// paying for is on the rung somebody intended. The field is `omitempty` on
+// the wire and nothing else in this repo reads it back out of JSON, so an
+// untested hop is one where the struct field could be deleted and every
+// route would print "default" with a green suite.
+func TestAPIRoutesReportsTheReplicationRung(t *testing.T) {
+	fx, token := routesFixture(t, "code-routes-repl")
+	status, out := getJSON(t, routesURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %v", status, out)
+	}
+	byHost := hostsOf(t, out)
+	tuned, ok := byHost["router-a.go.tito.io"]
+	if !ok {
+		t.Fatalf("routes = %v, want the tuned route listed", out["routes"])
+	}
+	if got := str(t, tuned, "replication"); got != registry.ReplicationDaily {
+		t.Fatalf("replication = %q, want %q — the rung an operator set is unreadable to the member whose bill it is", got, registry.ReplicationDaily)
+	}
+	// A route on the pre-ladder default reports nothing rather than a rung it
+	// is not on: the field is omitempty, and "" is what every route carried
+	// before the column had a door. The CLI gives that absence its name
+	// ("default", routes_cli.go's replicationCell) — the wire does not.
+	if v, present := byHost["connect.go.tito.io"]["replication"]; present {
+		t.Fatalf("an unset rung was sent as %v, want the field omitted", v)
 	}
 }
 

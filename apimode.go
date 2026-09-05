@@ -2517,6 +2517,7 @@ type apiRouteRow struct {
 	Unit        string `json:"unit"`
 	Backing     string `json:"backing"`
 	Provisioned bool   `json:"provisioned"`
+	Replication string `json:"replication"`
 }
 
 // apiRoutePathRow is one path route of the same answer: a leading URL
