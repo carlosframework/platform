@@ -88,13 +88,15 @@ func TestArchJoinsDNSThroughIPToBox(t *testing.T) {
 // three read the whole page, so those tests keep asking exactly what they
 // always asked. Which half is which is archestate_test.go's subject.
 //
-// Nodes are deduped by id because one legitimately appears in both pictures:
-// a DNS zone that answers for both halves of the account.
+// Nodes are deduped by id because one legitimately appears in more than one
+// picture: the deployment bucket is drawn in the band of every region that
+// writes to it, and before zones stopped being drawn a shared zone appeared
+// in both banks.
 func archNodes(v ArchView) []Node {
 	seen := map[string]bool{}
 	var out []Node
 	for _, e := range []ArchEstate{v.CARLOS, v.Rest} {
-		for _, n := range e.Nodes {
+		for _, n := range e.Nodes() {
 			if !seen[n.ID] {
 				seen[n.ID] = true
 				out = append(out, n)
@@ -104,11 +106,21 @@ func archNodes(v ArchView) []Node {
 	return out
 }
 
-// Edges are NOT deduped: no edge may span the two banks (archestate_test.go
-// pins that), so every edge belongs to exactly one of them and the
-// concatenation is the whole edge set with nothing counted twice.
+// Edges are NOT deduped by id — they have none — but they ARE deduped as
+// values, because a node drawn in two bands brings its edges into both (the
+// deployment bucket, which every region writes to). No edge spans two banks
+// or two bands, so after that the concatenation is the whole edge set with
+// nothing counted twice.
 func archEdges(v ArchView) []Edge {
-	return append(append([]Edge(nil), v.CARLOS.Edges...), v.Rest.Edges...)
+	seen := map[Edge]bool{}
+	var out []Edge
+	for _, e := range append(v.CARLOS.Edges(), v.Rest.Edges()...) {
+		if !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // archGroups merges the two banks' tables back into one table per title, so
@@ -191,8 +203,16 @@ func TestArchClaimedMachineIsNotDrawnTwice(t *testing.T) {
 	if !hasNode(v, "box:pi-dublin") {
 		t.Error("a BYO box must still be drawn")
 	}
-	if !hasNode(v, "apps:carlos-eu-west-1") || !hasEdge(v, "box:carlos-eu-west-1", "apps:carlos-eu-west-1") {
-		t.Error("every box must reach its apps node")
+	// The apps a box runs are ON the box, not a node beside it. They used to
+	// be a column; a picture that fits the page cannot spare one for a fact
+	// that is a property of something already drawn.
+	if hasNode(v, "apps:carlos-eu-west-1") {
+		t.Error("apps are a line on the box card, not a node of their own")
+	}
+	if n := nodeByID(v, "box:carlos-eu-west-1"); n == nil {
+		t.Fatal("no box node")
+	} else if len(n.Extra) != 2 {
+		t.Errorf("box card Extra = %q, want the apps line and the counts line", n.Extra)
 	}
 }
 
@@ -211,8 +231,11 @@ func TestArchDrawsRecordLeavingTheEstate(t *testing.T) {
 	if !hasEdge(v, "record:r2", "external:203.0.113.9") {
 		t.Errorf("the record must still point somewhere: %+v", archEdges(v))
 	}
-	if !hasEdge(v, "zone:Z1", "record:r2") {
-		t.Error("a record must hang off its zone")
+	// The zone is NOT drawn — it is global, and a global node cannot sit in a
+	// region band without being either nowhere or everywhere (archregion.go).
+	// It is still listed in full in the DNS table.
+	if hasNode(v, "zone:Z1") {
+		t.Error("a zone is table-only; it belongs to no region and must not be drawn")
 	}
 }
 
@@ -425,13 +448,15 @@ func TestArchDrawsNoEdgeToAnUndrawnNode(t *testing.T) {
 			Attrs: map[string]string{"target": "i-gone"}},
 	)
 	v := BuildArch(in)
-	// Per PICTURE, not across the two: an edge is only not-dangling if both
-	// its ends are drawn in the same diagram it is drawn in.
-	for _, est := range []ArchEstate{v.CARLOS, v.Rest} {
+	// Per PICTURE, not across the page: an edge is only not-dangling if both
+	// its ends are drawn in the same diagram it is drawn in, and a picture
+	// is now one region band rather than one estate.
+	for name, est := range eachBand(v) {
 		drawn := map[string]bool{}
 		for _, n := range est.Nodes {
 			drawn[n.ID] = true
 		}
+		_ = name
 		for _, e := range est.Edges {
 			if !drawn[e.From] || !drawn[e.To] {
 				t.Errorf("edge %+v points at a node this picture does not draw", e)
@@ -455,7 +480,7 @@ func TestEveryEdgeReachesThePage(t *testing.T) {
 		Attrs: map[string]string{"target": "i-123", "state": "OK", "metric": "StatusCheckFailed"},
 	})
 	v := BuildArch(in)
-	out := string(RenderArchSVG(v.CARLOS)) + string(RenderArchSVG(v.Rest))
+	out := renderBoth(v)
 	if got := strings.Count(out, `<path class="archedge"`); got != len(archEdges(v)) {
 		t.Errorf("page draws %d edges, view carries %d", got, len(archEdges(v)))
 	}
@@ -562,10 +587,10 @@ func TestArchCountsAreUnknownWhenTheFleetNeverDescribedTheBox(t *testing.T) {
 	if got := countsSubtitle(undescribed); got != "counts unknown" {
 		t.Errorf("countsSubtitle = %q, want %q — a read that never happened is not a zero", got, "counts unknown")
 	}
-	if n := nodeByID(v, "apps:extra-box"); n == nil {
-		t.Fatal("no apps node for the host-only box")
-	} else if strings.Contains(n.Subtitle, "static") {
-		t.Errorf("the diagram states counts for a box the fleet never described: %q", n.Subtitle)
+	if n := nodeByID(v, "box:extra-box"); n == nil {
+		t.Fatal("no box node for the host-only box")
+	} else if strings.Contains(strings.Join(n.Extra, " "), "static") {
+		t.Errorf("the diagram states counts for a box the fleet never described: %q", n.Extra)
 	}
 }
 

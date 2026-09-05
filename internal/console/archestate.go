@@ -192,13 +192,17 @@ func arnTail(arn string) string {
 
 // splitNodes deals the drawn nodes into the two banks.
 //
-// Most nodes answer directly: a box, its apps node and the deployment bucket
-// are CARLOS by definition; an IP, a record or an unclaimed machine is
-// whatever the closure said its resource is. Two kinds straddle, and both do
-// so legitimately — a DNS zone that answers for both halves, and an external
+// Most nodes answer directly: a box and the deployment bucket are CARLOS by
+// definition; an IP, a record or an unclaimed machine is whatever the
+// closure said its resource is. Two kinds straddle, and both do so
+// legitimately — a DNS zone that answers for both halves, and an external
 // address named by records in both — so a node with no direct answer takes
-// the union of its neighbours' banks. That is what puts tito.io in both
-// pictures without either picture claiming to own it.
+// the union of its neighbours' banks. That is what keeps an address named
+// from both halves in both, without either picture claiming to own it.
+//
+// A zone is banked here and then not drawn (dropSatellites): it is global,
+// so it belongs to no region band. Its bank still decides which side lists
+// it in the DNS table, which is the one place it reaches the page.
 //
 // A node that answers neither directly nor through a neighbour goes in BOTH
 // rather than neither: on this page an unplaceable thing is drawn twice, never
@@ -212,7 +216,7 @@ func splitNodes(nodes []Node, edges []Edge, in map[string]bool) map[string]int {
 			continue
 		}
 		switch kind {
-		case "box", "apps", "bucket":
+		case "box", "bucket":
 			bank[n.ID], direct[n.ID] = estateCARLOS, true
 		case "ip", "record", "machine":
 			if in[ref] {

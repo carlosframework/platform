@@ -19,7 +19,7 @@ import (
 func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
 	// Per picture: a node in the other diagram cannot obscure this one's
 	// lines, and coordinates only mean anything inside one picture.
-	for name, est := range eachEstate(BuildArch(archFixture())) {
+	for name, est := range eachBand(BuildArch(archFixture())) {
 		pos := map[string]Node{}
 		for _, n := range est.Nodes {
 			pos[n.ID] = n
@@ -112,12 +112,24 @@ func TestSVGTextIsFittedToItsBox(t *testing.T) {
 	in := archFixture()
 	v := BuildArch(in)
 	long := "console, kass, keymail, platform-site, woodstar, status, carloku-site"
-	// apps nodes are CARLOS by definition — a box's apps belong to the box.
-	for i := range v.CARLOS.Nodes {
-		if v.CARLOS.Nodes[i].Kind == "apps" {
-			v.CARLOS.Nodes[i].Title = long
-			v.CARLOS.Nodes[i].Subtitle = "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3"
+	// A box's apps line is the longest string on the page and the one most
+	// likely to bleed. Written into the BAND's own node slice — Nodes() is a
+	// fresh copy per call, so mutating what it returns would change nothing
+	// and this test would pass by drawing the untouched fixture.
+	touched := false
+	for bi := range v.CARLOS.Bands {
+		for i := range v.CARLOS.Bands[bi].Nodes {
+			if v.CARLOS.Bands[bi].Nodes[i].Kind != "box" {
+				continue
+			}
+			v.CARLOS.Bands[bi].Nodes[i].Extra = []string{
+				long, "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3",
+			}
+			touched = true
 		}
+	}
+	if !touched {
+		t.Fatal("no box node to widen — the fixture stopped exercising this")
 	}
 	out := renderBoth(v)
 	if strings.Contains(out, ">"+long+"<") {

@@ -413,7 +413,16 @@
      with no second palette to keep in sync, and the SVG scrolls inside its
      own wrapper rather than making the page scroll sideways — the drawing
      has a minimum readable width the viewport may not have. */
-  .archwrap { overflow-x: auto; margin: 1rem 0 2rem; }
+  .archwrap { overflow-x: auto; margin: 0.2rem 0 1.6rem; }
+  /* The band heading. A region code is a machine string an operator reads
+     dozens of times a day, so it is set in the mono face and quietly — the
+     picture under it is the content, and a loud heading every 400px down a
+     six-region page reads as six separate documents. */
+  h4.archband {
+    border-top: 1px solid var(--rule); color: var(--muted);
+    font: 600 0.8rem var(--mono); letter-spacing: 0.02em;
+    margin: 1.5rem 0 0; padding-top: 0.5rem;
+  }
   /* No width rule: the SVG carries its own width/height (RenderArchSVG), so
      it renders 1:1 and .archwrap scrolls when the viewport is narrower.
      Sizing it to the container instead would scale a 1918-unit-wide drawing
