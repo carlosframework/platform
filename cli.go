@@ -1643,14 +1643,29 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 // string-coupled to this function's internal flag name the way
 // fs.Lookup("account") would be.
 func accountFlags(fs *flag.FlagSet) (raw, rawID *string, resolve func() string) {
+	raw, rawID, _, resolve = accountFlagsWithRegistry(fs)
+	return raw, rawID, resolve
+}
+
+// accountFlagsWithRegistry is accountFlags for the handful of verbs that
+// need the registry PATH as well as the account it resolves — not the flag's
+// default, but whatever --registry actually says.
+//
+// It exists so that those verbs cannot end up reading a different database
+// than the one their own --account was resolved against. A verb that called
+// defaultRegistry() directly would do exactly that the moment anyone passed
+// --registry, and would do it silently, which for `env set`'s restart notice
+// (appconfig_cli.go) would mean answering "which routes did this reach" from
+// the wrong box's registry.
+func accountFlagsWithRegistry(fs *flag.FlagSet) (raw, rawID, regPath *string, resolve func() string) {
 	// Empty default, two meanings by mode: API mode resolves it to the
 	// caller's own account (resolvedAccount, apimode.go); direct mode's
 	// resolveAccount reads "" as ops exactly as it always has, so box and
 	// script behavior is unchanged.
 	acct := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one; ops in direct mode)")
 	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account; this is the flag an ambiguity error tells you to use")
-	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves --account)")
-	return acct, acctID, func() string { return resolveAccount(*regPath, *acct, *acctID) }
+	reg := fs.String("registry", defaultRegistry(), "registry database (resolves --account)")
+	return acct, acctID, reg, func() string { return resolveAccount(*reg, *acct, *acctID) }
 }
 
 func openStore() release.Store {

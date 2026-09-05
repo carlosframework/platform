@@ -343,6 +343,12 @@ seconds and refuses such a row by name. `carlos instances create` takes
 `--environment` too, which is how a route is born on the right bundle rather
 than moved onto it.
 
+Some routes are ones carlos proxies to without owning the process behind them.
+Setting config for one of those writes the file and stops there. The program
+carries on with the old values until its own supervisor restarts it. `set` and
+`unset` say so, naming the routes it applies to, and say when they could not
+work it out rather than staying quiet about it.
+
 ### carlos secrets
 
 The same shape as `carlos env`, sealed. `list` prints key names and never
@@ -355,6 +361,11 @@ carlos secrets set --app hello STRIPE_KEY=sk_live_example
 Sealing uses a public key; the private half lives on the box that decrypts
 them and never leaves it, in either mode. `carlos secrets genkey` mints the
 pair, and it is always local to your terminal.
+
+An empty value is refused rather than stored. A command substitution that
+produced nothing looks exactly like a real value at the point you type it, and
+a stored empty secret usually surfaces much later as a feature quietly not
+working. Use `carlos env set` for a value that is meant to be empty.
 
 ### carlos instances
 
