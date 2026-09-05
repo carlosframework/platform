@@ -1348,6 +1348,19 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 		}
 	}
 	fmt.Printf("%s%s: hibernate %v -> %v\n", prefix, rt.Host, rt.Hibernate, on)
+	// Said at the moment of typing, because the write does two things and
+	// only one of them was asked for. registry.SetHibernate clears the
+	// replication class when hibernation goes off — a rung is only read on
+	// the activator's wake path, and a non-hibernating database is covered
+	// by box-wide /etc/litestream.yml at its own interval, so keeping the
+	// column would leave `carlos routes` printing a rung nothing honours.
+	// An operator who turns hibernation back on has to name the rung again,
+	// and being told that here is the difference between a decision and a
+	// discovery.
+	if !on && rt.Replication != "" {
+		fmt.Printf("  replication %s cleared — the rung is read only on the activator's wake path, and this route no longer sleeps.\n", replicationWord(rt.Replication))
+		fmt.Printf("  its database is now covered by box-wide /etc/litestream.yml at that unit's own interval; re-`--hibernate` then set the rung again if you want it back\n")
+	}
 }
 
 // runRouteBacking stamps who owns a route's process — the door design §5b
@@ -1543,12 +1556,20 @@ func unitWord(unit string) string {
 // or whether it belongs to a plan tier, is a design question #10 filed
 // rather than answered. Nothing here forecloses either answer.
 //
-// One rail, structural: a route that does not hibernate is refused. The
-// class is read in exactly one place — the activator's wake path — and
-// /etc/litestream.yml deliberately EXCLUDES hibernating databases and covers
-// everything else at its own interval (internal/ops/litestream.go). So on a
-// non-hibernating route the column would be written, reported as set, and
-// read by nothing, which is the same silent no-op the missing door was.
+// Two rails, both structural, and they are one premise read whole. The class
+// is read in exactly one place — the activator's wake path — and
+// /etc/litestream.yml covers everything box-wide litestream is NOT told to
+// leave alone, at its own interval. What it is told to leave alone is
+// `r.Hibernate && r.DBPath != ""` (internal/ops/litestream.go), so BOTH
+// halves are required: a non-hibernating route, and a hibernating route
+// whose row names no database, are each swept into the box-wide config and
+// each would have the column written, reported as set, and read by nothing —
+// the same silent no-op the missing door was.
+//
+// The column also cannot outlive the first half. registry.SetHibernate
+// clears the rung when hibernation goes off, and Upsert refuses to carry one
+// onto a non-hibernating row, so `carlos routes` cannot come to print a rung
+// this rail would no longer let anyone set.
 //
 // The value's shape is checked at the flag, before the registry is opened.
 func runRouteReplication(r *registry.Registry, rt registry.Route, class string, dryRun bool) {
@@ -1576,13 +1597,32 @@ func runRouteReplication(r *registry.Registry, rt registry.Route, class string, 
 	fmt.Printf("  takes effect on this instance's next wake — the sync interval is handed to litestream at wake, so an instance awake now keeps the old one until it sleeps\n")
 }
 
-// replicationRail is runRouteReplication's one refusal, split out as a pure
-// function for the reason unitRail and backingRail are: a rail nobody can
-// exercise without running the process is a rail nobody tests.
+// replicationRail is runRouteReplication's pair of refusals, split out as a
+// pure function for the reason unitRail and backingRail are: a rail nobody
+// can exercise without running the process is a rail nobody tests.
 func replicationRail(rt registry.Route) error {
 	if !rt.Hibernate {
 		return fmt.Errorf("route does not hibernate — the replication class is read only where the activator replicates, on wake, and /etc/litestream.yml (which covers every NON-hibernating database on this box) has its own interval. "+
 			"Setting a rung here would write a column nothing reads. Use `carlos route --host %s --hibernate` first if this route should be activator-managed", rt.Host)
+	}
+	// Hibernation alone was never the premise — the exclusion it stands on
+	// is `r.Hibernate && r.DBPath != ""` (ops.FleetDBsWithSkipped), and
+	// provision.routeFor's comment already records this trap from the other
+	// side. A hibernating route whose row names no database is NOT excluded
+	// from box-wide litestream: the dataDir glob claims its file anyway and
+	// replicates it at that unit's interval, so a rung set here would be
+	// written, reported by `carlos routes`, and honoured by nothing — the
+	// same silent no-op the missing door was, reached through the door.
+	//
+	// Empty db_path on a hibernating row is not hypothetical: `carlos add`
+	// defaults the path only for a single-upstream `instance` that is not
+	// unit-backed, so a static or service route, or an instance record
+	// carrying an upstream SET (provision.Record.DerivesPaths is false
+	// there), hibernates with the column empty.
+	if rt.DBPath == "" {
+		return fmt.Errorf("route hibernates but its row names no database (db_path is empty) — box-wide litestream excludes a hibernating route only when it knows WHERE its database is (`r.Hibernate && r.DBPath != \"\"`, ops.FleetDBs), "+
+			"so this route's file is still being replicated at /etc/litestream.yml's own interval and a rung set here would be honoured by nothing. "+
+			"Give the row its path first (`carlos add --host %s --db <absolute path>`, which rewrites the existing route), then set the rung", rt.Host)
 	}
 	return nil
 }

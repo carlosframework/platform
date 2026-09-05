@@ -760,7 +760,7 @@ func (r *Registry) Delete(host string) error {
 // `seed`, `unit`, `fleet_box` and `replication` all keep the existing row's
 // value when the incoming Route carries the zero one.
 //
-// The reason is the same for all seven, and it is structural: a full-row
+// The reason is the same for all eight, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
 // provision pass's mint) builds its Route from what IT knows, and none of
 // them knows about the columns another feature owns. `environment` was the
@@ -785,13 +785,32 @@ func (r *Registry) Delete(host string) error {
 // the next promote would stamp X-Carlos-Version onto a console still serving
 // the old build, which is issue #110 returning silently.
 //
-// `replication` joined them when the ladder got a door (discussion #10). It
-// is the same shape as `environment` and the reason is the same sentence:
-// the provisioning reconciler mints routes from instance records, records
-// carry no replication class, and a plain excluded.replication would return
-// an operator's `daily` route to the every-second default within seconds of
-// the next serial bump — silently, and at roughly 100x the S3 traffic the
-// setting was chosen to avoid.
+// `replication` joined them when the ladder got a door (discussion #10) —
+// the same CASE as `environment`, but NOT, as an earlier draft of this
+// paragraph claimed, because the provisioning reconciler re-Upserts owned
+// rows. It does not: its only reg.Upsert is the mint branch (reconcile.go,
+// `case !ok`), and the owned branch converges through narrow setters
+// (convergeOwned, SetHibernate, SetSeed), exactly as the addrs/health
+// paragraph below already says. The domains reconciler's two Upserts are
+// mint-only too, guarded by byHost/hasApex. A reader who checks the old
+// claim finds it false and reasonably concludes the protection is
+// unnecessary, so it is worth stating what is actually true.
+//
+// The caller that really does Upsert over an EXISTING row is `carlos add`
+// (cli.go's runAdd — it prints "updated <host> (existing route)" when it
+// does). It builds its Route literal from flags alone, and it has no
+// replication flag: without this CASE, a re-add to restamp a unit or
+// repoint an addr would return an operator's `daily` route to the
+// every-second default, silently, at roughly 100x the S3 traffic the
+// setting was chosen to avoid. That is the same gap `environment` was
+// caught in and the same gap Addrs/Health/Steering are closed against at
+// the CLI's own door below.
+//
+// Against the two mint-only reconcilers the CASE is defensive rather than
+// load-bearing, and it stays that way deliberately: the rule for this
+// column is then identical to the seven beside it, so the NEXT full-row
+// Upsert caller — which will know nothing about replication either — is
+// covered before it is written rather than after it is diagnosed.
 //
 // An explicit non-zero value still wins in every case; clearing keeps
 // exactly one door per column, none of which goes through Upsert:
@@ -799,6 +818,13 @@ func (r *Registry) Delete(host string) error {
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
 // -unit -`), SetReplication (`carlos route -replication -`), SetSeed,
 // SetFleetBox, and for `provisioned` the row's own deletion.
+//
+// `replication` is the one column with a SECOND clearing door, and it is not
+// an operator's: SetHibernate clears it when a route stops hibernating,
+// because a rung is read only on the activator's wake path and describes
+// nothing on a route that no longer sleeps. This statement's own
+// `excluded.hibernate = 0` arm is that same rule reaching the full-row
+// callers. See SetHibernate for the whole of it.
 //
 // `addrs` and `health` (multi-upstream routing, issue #152) are, by
 // contrast, PLAIN overwrites — see their ON CONFLICT clause below — same as
@@ -843,6 +869,16 @@ func (r *Registry) Upsert(t Route) error {
 	if t.Kind == "" {
 		t.Kind = "instance"
 	}
+	// The replication invariant, INSERT half (the ON CONFLICT half is the
+	// `excluded.hibernate = 0` arm below): a non-empty class on a row that
+	// does not hibernate is a column that lies. Nothing reads it there —
+	// the activator's wake path is its only reader, and box-wide
+	// /etc/litestream.yml covers every non-hibernating database at its own
+	// interval — so a stored `daily` would be reported by `carlos routes`
+	// while the database was streamed every second. See SetHibernate.
+	if !t.Hibernate {
+		t.Replication = ""
+	}
 	b2i := func(b bool) int {
 		if b {
 			return 1
@@ -865,7 +901,7 @@ ON CONFLICT(host) DO UPDATE SET
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
   environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END,
-  replication=CASE WHEN excluded.replication = '' THEN routes.replication ELSE excluded.replication END,
+  replication=CASE WHEN excluded.hibernate = 0 THEN '' WHEN excluded.replication = '' THEN routes.replication ELSE excluded.replication END,
   caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END,
   tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
@@ -1471,12 +1507,36 @@ func (r *Registry) SetVersions(host, ver, prev string) error {
 }
 
 // SetHibernate flips the per-host hibernation opt-in as a narrow UPDATE.
+// Turning hibernation OFF also clears `replication`, and that is the point
+// of doing it here rather than in each caller. The replication class is read
+// in exactly one place — the activator's wake path — and box-wide
+// /etc/litestream.yml deliberately covers every NON-hibernating database at
+// its own interval (internal/ops/litestream.go, ops.FleetDBsWithSkipped).
+// So the moment a route stops hibernating, a stored `daily` describes
+// nothing that happens: `carlos routes` would keep printing it while
+// litestream streamed the database every second, which is the lying column
+// the `carlos route --replication` rail (cli.go's replicationRail) exists to
+// prevent, merely relocated to a later moment.
+//
+// Both doors that turn hibernation off come through here — `carlos route
+// --hibernate=false` (cli.go's runRouteHibernate) and the provisioning
+// converge, which flips the column from the instance record on every pass —
+// and any door added later will too. The third writer, a full-row Upsert
+// carrying hibernate=0 (`carlos add` with no --hibernate), is covered by the
+// matching arm of that statement's ON CONFLICT clause. Between them the
+// invariant is total: a non-empty `replication` implies a hibernating row.
+//
+// Clearing rather than preserving-for-later is deliberate. A preserved class
+// is invisible state that changes behaviour weeks after it was typed, and
+// the operator turning hibernation back on is already at a prompt where
+// naming the rung again costs one command; runRouteHibernate prints what was
+// dropped so it is a fact they are told, not one they discover.
 func (r *Registry) SetHibernate(host string, on bool) error {
-	v := 0
-	if on {
-		v = 1
+	if !on {
+		_, err := r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ?`, host)
+		return err
 	}
-	_, err := r.sql.Exec(`UPDATE routes SET hibernate = ? WHERE host = ?`, v, host)
+	_, err := r.sql.Exec(`UPDATE routes SET hibernate = 1 WHERE host = ?`, host)
 	return err
 }
 

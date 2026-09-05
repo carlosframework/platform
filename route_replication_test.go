@@ -14,17 +14,17 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// TestReplicationRailRefusesNonHibernatingRoutes pins the one refusal this
-// verb has, as a pure function for the reason unitRail and backingRail are:
-// the class is read in exactly one place — the activator's wake path — and
-// /etc/litestream.yml deliberately EXCLUDES hibernating databases and covers
-// everything else at its own interval. On a route that does not hibernate the
-// column would be written, reported as set, and read by nothing, which is the
-// same silent no-op the missing door was.
+// TestReplicationRailRefusesNonHibernatingRoutes pins the first of this
+// verb's two refusals, as a pure function for the reason unitRail and
+// backingRail are: the class is read in exactly one place — the activator's
+// wake path — and /etc/litestream.yml covers everything the box-wide
+// replicator is not told to leave alone, at its own interval. On a route that
+// does not hibernate the column would be written, reported as set, and read
+// by nothing, which is the same silent no-op the missing door was.
 func TestReplicationRailRefusesNonHibernatingRoutes(t *testing.T) {
 	awake := registry.Route{
 		Host: "console.carloku.com", Kind: "instance", App: "console",
-		Addr: "127.0.0.1:8090",
+		Addr: "127.0.0.1:8090", DBPath: "/data/console.carloku.com.db",
 	}
 	err := replicationRail(awake)
 	if err == nil {
@@ -40,6 +40,36 @@ func TestReplicationRailRefusesNonHibernatingRoutes(t *testing.T) {
 	hibernating.Hibernate = true
 	if err := replicationRail(hibernating); err != nil {
 		t.Fatalf("replicationRail(hibernating route) = %v, want accepted", err)
+	}
+}
+
+// TestReplicationRailRefusesAHibernatingRouteWithNoDatabase pins the second
+// half of the same premise, which the first version of this rail missed.
+// Box-wide litestream excludes a route on `r.Hibernate && r.DBPath != ""`
+// (ops.FleetDBsWithSkipped) — hibernation ALONE excludes nothing. A
+// hibernating route whose row names no database is claimed by the dataDir
+// glob like any other file and replicated at /etc/litestream.yml's interval,
+// so a rung set on it would be written, reported by `carlos routes`, and
+// honoured by nobody: the exact failure the rail exists to refuse, reached
+// through the rail.
+//
+// Not hypothetical: `carlos add` defaults db_path only for a single-upstream
+// non-unit `instance`, so a static or service route, or an instance record
+// carrying an upstream set (provision.Record.DerivesPaths is false there),
+// hibernates with the column empty.
+func TestReplicationRailRefusesAHibernatingRouteWithNoDatabase(t *testing.T) {
+	pathless := registry.Route{
+		Host: "static.example.com", Kind: "static", App: "site",
+		Hibernate: true,
+	}
+	err := replicationRail(pathless)
+	if err == nil {
+		t.Fatal("replicationRail(hibernating route with no db_path) accepted; want a refusal")
+	}
+	for _, want := range []string{"db_path", "--db"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not mention %q — the operator has to be told what is missing and which door supplies it", err, want)
+		}
 	}
 }
 
@@ -220,5 +250,84 @@ func TestRouteReplicationRefusesCombinationWithOtherAxes(t *testing.T) {
 	}
 	if out, err := run("route", "-registry", regPath, "-app", "a", "-replication", "daily"); err == nil {
 		t.Errorf("route --app --replication: want a refusal, got 0\n%s", out)
+	}
+}
+
+// TestRouteHibernateOffClearsTheRung: the rail is point-in-time, and until
+// this landed nothing held it afterwards. A route set to `daily` could stop
+// hibernating — by this verb, by `carlos add` with no --hibernate, or by a
+// converge pass reading an instance record — and `carlos routes` went on
+// printing `daily` while box-wide /etc/litestream.yml replicated the database
+// at its own interval. A column that lies is the failure the door was built
+// to end, so it must not survive the flip that makes it false.
+//
+// The clearing itself lives in registry.SetHibernate, where every door that
+// turns hibernation off passes; what is pinned here is the operator-facing
+// half — the flip works through the real binary, and it SAYS what it spent,
+// because the rung is the one operator-typed value this command drops
+// without being asked to.
+func TestRouteHibernateOffClearsTheRung(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	rowOf := func(host string) (string, bool) {
+		t.Helper()
+		reg, err := registry.Open(regPath)
+		if err != nil {
+			t.Fatalf("open registry: %v", err)
+		}
+		defer reg.Close()
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			t.Fatalf("get %s: %+v, %v", host, rt, err)
+		}
+		return rt.Replication, rt.Hibernate
+	}
+
+	host := "seapointish.example.com"
+	if out, err := run("add", "-registry", regPath, "-app", "seapointish",
+		"-socket", filepath.Join(tmp, "s.sock"), "-hibernate", host); err != nil {
+		t.Fatalf("add route: %v\n%s", err, out)
+	}
+	if out, err := run("route", "-registry", regPath, "-host", host, "-replication", "daily"); err != nil {
+		t.Fatalf("route --replication daily: %v\n%s", err, out)
+	}
+	if class, _ := rowOf(host); class != registry.ReplicationDaily {
+		t.Fatalf("setup: replication = %q, want %q", class, registry.ReplicationDaily)
+	}
+
+	out, err := run("route", "-registry", regPath, "-host", host, "-hibernate=false")
+	if err != nil {
+		t.Fatalf("route --hibernate=false: %v\n%s", err, out)
+	}
+	class, hib := rowOf(host)
+	if hib {
+		t.Fatalf("setup: the route still hibernates\n%s", out)
+	}
+	if class != "" {
+		t.Fatalf("replication = %q on a route that no longer hibernates — `carlos routes` would print a rung the box replicator does not honour", class)
+	}
+	// Told, not discovered.
+	for _, want := range []string{"replication", "cleared"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("--hibernate=false output does not mention %q:\n%s", want, out)
+		}
+	}
+
+	// And the door is shut behind it: the rung cannot be re-set while the
+	// route is awake, which is what makes the clear an honest state rather
+	// than a gap between two commands.
+	if out, err := run("route", "-registry", regPath, "-host", host, "-replication", "daily"); err == nil {
+		t.Errorf("route --replication on a woken route: want a refusal, got 0\n%s", out)
 	}
 }

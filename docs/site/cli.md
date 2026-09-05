@@ -757,11 +757,20 @@ carlos route --host hello.example.com --replication batched
 ```
 
 `--replication -` puts the route back on the default, which behaves exactly
-like `stream`. It only applies to routes that hibernate: those are the ones
-the activator replicates, and everything else on the box is covered by the
-box's own replicator at its own interval. The command refuses a route that
-does not hibernate rather than writing a setting nothing would read. A change
-takes effect the next time the instance wakes.
+like `stream`. It only applies to routes that hibernate and whose row names a
+database: those are the ones the activator replicates, and everything else on
+the box is covered by the box's own replicator at its own interval. The
+command refuses both cases rather than writing a setting nothing would read —
+a route that does not hibernate, and one that hibernates with no `--db` path
+on it, which the box replicator cannot tell apart from any other file and so
+sweeps up anyway. A change takes effect the next time the instance wakes.
+
+The rung lives only as long as the sleeping does. Stopping a route from
+hibernating clears it — with `carlos route --hibernate=false`, and equally
+when an instance record turns hibernation off and the box converges — because
+from that moment the box replicator owns the database and the rung would name
+an interval nothing honours. The command says so when it clears one. Turning
+hibernation back on starts from the default again.
 
 Repointing the channel is the half to be careful with. Adoption converges a
 route onto whatever its channel currently points at, so moving the channel
