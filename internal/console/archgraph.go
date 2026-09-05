@@ -123,17 +123,34 @@ type ResourceGroup struct {
 // ResourceRow is one resource in one of those tables.
 type ResourceRow struct{ Name, NativeType, Region, Detail string }
 
-// ArchView is the whole page.
-type ArchView struct {
+// ArchEstate is one half of the page: its own picture and its own tables.
+// Nothing else in this type knows which half it is — layout and
+// RenderArchSVG take one of these and have no opinion about the other,
+// which is what makes running them twice free and each picture
+// independently deterministic.
+type ArchEstate struct {
 	Nodes         []Node
 	Edges         []Edge
 	Width, Height int
-	Boxes         []BoxCard
 	Groups        []ResourceGroup
-	TakenAt       time.Time
-	Account       string
-	Partial       []string
-	Missing       string // "" | "never" | "ungranted" | "unreadable"
+}
+
+// ArchView is the whole page: two estates drawn one above the other, and
+// the facts that belong to neither.
+//
+// Rest is deliberately NOT called "legacy" anywhere a person can read it.
+// This console serves every CARLOS deployment, and what shares Tito's
+// account is a Kubernetes estate while what shares somebody else's will be
+// something else entirely. The page says "also in this account", which is
+// the only thing that is true in all of them.
+type ArchView struct {
+	CARLOS  ArchEstate
+	Rest    ArchEstate
+	Boxes   []BoxCard
+	TakenAt time.Time
+	Account string
+	Partial []string
+	Missing string // "" | "never" | "ungranted" | "unreadable"
 	// Firing names every alarm currently in ALARM, with the node it watches,
 	// so the page can say so above the fold.
 	//
@@ -143,6 +160,9 @@ type ArchView struct {
 	// window, and the Alarms table is thousands of pixels down (discussion
 	// #9). A page that knows something is on fire has to say so where the
 	// reader already is.
+	//
+	// It spans BOTH estates: the reader wants to know something is firing,
+	// not which half of the page to look in.
 	Firing []string
 }
 
@@ -191,22 +211,52 @@ func BuildArch(in ArchInput) ArchView {
 		}
 	}
 
-	addDNSNodes(&v, in.Inv, claimed)
-	addBoxNodes(&v, in)
-	addMachineNodes(&v, in.Inv, claimed)
-	addAlarmBadges(&v, in.Inv, claimed)
-	v.Groups = resourceGroups(in.Inv)
+	// The whole graph is built once, exactly as it always was, and only then
+	// dealt into two banks. Building it whole is what keeps the joins in one
+	// place: a record still finds its IP, and an alarm still finds its box,
+	// without either pass having to know which half of the account it is
+	// looking at.
+	var whole ArchEstate
+	addDNSNodes(&whole, in.Inv, claimed)
+	addBoxNodes(&whole, v.Boxes, in)
+	addMachineNodes(&whole, in.Inv, claimed)
+	addAlarmBadges(&whole, in.Inv, claimed)
+
+	carlos := carlosResources(in.Inv, claimed, in.Bucket)
+	bank := splitNodes(whole.Nodes, whole.Edges, carlos)
+	for _, n := range whole.Nodes {
+		if bank[n.ID]&estateCARLOS != 0 {
+			v.CARLOS.Nodes = append(v.CARLOS.Nodes, n)
+		}
+		if bank[n.ID]&estateRest != 0 {
+			v.Rest.Nodes = append(v.Rest.Nodes, n)
+		}
+	}
+	// Both banks get every edge and each then prunes what it does not draw.
+	// An edge whose ends are in different banks therefore survives in
+	// neither — which is why archestate_test.go asserts no such edge exists,
+	// rather than this loop quietly deciding it does not matter.
+	v.CARLOS.Edges = append([]Edge(nil), whole.Edges...)
+	v.Rest.Edges = append([]Edge(nil), whole.Edges...)
+
+	v.CARLOS.Groups, v.Rest.Groups = splitResourceGroups(in.Inv, carlos)
+
 	// AFTER layout, not before: layout is what makes the node set final (it
 	// drops the satellite kinds the diagram lists in tables instead), so an
 	// edge is only knowably dangling once layout has run. Pruning earlier
 	// left the shipped ArchView carrying edges to nodes it does not draw.
-	layout(&v)
-	pruneDanglingEdges(&v)
+	for _, e := range []*ArchEstate{&v.CARLOS, &v.Rest} {
+		layout(e)
+		pruneDanglingEdges(e)
+	}
+
 	// After layout, for the same reason the pruning is: layout is what makes
-	// the node set final, and a summary that named an alarm on a node the
-	// diagram does not draw would send a reader looking for a mark that is
-	// not there.
-	v.Firing = firingAlarms(v.Nodes)
+	// the node set final, and a summary naming an alarm on a node the diagram
+	// does not draw would send a reader looking for a mark that is not there.
+	//
+	// Both estates, CARLOS first, so the order is the order the page draws
+	// them in — a firing alarm should be findable by reading downwards.
+	v.Firing = append(firingAlarms(v.CARLOS.Nodes), firingAlarms(v.Rest.Nodes)...)
 	return v
 }
 
@@ -219,7 +269,7 @@ func BuildArch(in ArchInput) ArchView {
 // terminated, would otherwise leave an arrow pointing at nothing — and an
 // arrow pointing at nothing is exactly the kind of claim this page exists
 // to avoid making.
-func pruneDanglingEdges(v *ArchView) {
+func pruneDanglingEdges(v *ArchEstate) {
 	drawn := make(map[string]bool, len(v.Nodes))
 	for _, n := range v.Nodes {
 		drawn[n.ID] = true
@@ -456,7 +506,7 @@ func buildBoxCards(in ArchInput) []BoxCard {
 // does not own gets an external node — an arrow leaving the diagram, per
 // spec §6.3 — rather than being dropped, because "this name points somewhere
 // we do not run" is exactly the thing an operator opens this page to see.
-func addDNSNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]string) {
+func addDNSNodes(v *ArchEstate, inv *infraview.Inventory, claimed map[string]string) {
 	if inv == nil {
 		return
 	}
@@ -502,7 +552,7 @@ type recordGroup struct {
 // destination) and draws one node per group, sorted by each group's lowest
 // record id — never by map iteration, which Go randomises on every run and
 // this diagram must not.
-func addRecordNodes(v *ArchView, inv *infraview.Inventory, zones []infraview.Resource, claimed map[string]string) {
+func addRecordNodes(v *ArchEstate, inv *infraview.Inventory, zones []infraview.Resource, claimed map[string]string) {
 	groups := map[string]*recordGroup{}
 	for _, rec := range inv.ByKind(infraview.KindDNSRecord) {
 		zoneName := rec.Attr("zone")
@@ -604,8 +654,8 @@ func recordNodeText(g *recordGroup) (title, subtitle string) {
 //
 // One apps node per box, never one per instance: a fleet of a hundred
 // tenants must still produce a diagram a person can read (spec §6.4).
-func addBoxNodes(v *ArchView, in ArchInput) {
-	for _, b := range v.Boxes {
+func addBoxNodes(v *ArchEstate, boxes []BoxCard, in ArchInput) {
+	for _, b := range boxes {
 		boxID := "box:" + b.Label
 		v.Nodes = append(v.Nodes, Node{
 			ID: boxID, Kind: "box", Title: b.Label, Subtitle: boxSubtitle(b),
@@ -642,7 +692,7 @@ func addBoxNodes(v *ArchView, in ArchInput) {
 // dark, is drift — and drift is only visible if it is drawn. A machine a box
 // does report is already on the page as that box, and drawing it twice would
 // say the estate holds two things where it holds one.
-func addMachineNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]string) {
+func addMachineNodes(v *ArchEstate, inv *infraview.Inventory, claimed map[string]string) {
 	if inv == nil {
 		return
 	}
@@ -666,7 +716,7 @@ func addMachineNodes(v *ArchView, inv *infraview.Inventory, claimed map[string]s
 // nothing this page draws is still listed in the resource groups, and one
 // naming something the page DOES draw becomes a mark on that node rather
 // than a node in the flow (see Node.Alarms for why).
-func addAlarmBadges(v *ArchView, inv *infraview.Inventory, claimed map[string]string) {
+func addAlarmBadges(v *ArchEstate, inv *infraview.Inventory, claimed map[string]string) {
 	if inv == nil {
 		return
 	}
@@ -715,15 +765,31 @@ var archGroupOf = map[string]string{
 	infraview.KindOther:       "Other",
 }
 
-// resourceGroups turns the whole inventory into the tables below the
+// splitResourceGroups deals the inventory's tables into the two banks. The
+// exactly-once promise below is now a promise across BOTH banks together:
+// every resource is in one of them, never in neither and never in both, and
+// archestate_test.go counts it.
+func splitResourceGroups(inv *infraview.Inventory, carlos map[string]bool) (inEstate, rest []ResourceGroup) {
+	if inv == nil {
+		return nil, nil
+	}
+	var mine, theirs []infraview.Resource
+	for _, r := range inv.Resources {
+		if carlos[r.ID] {
+			mine = append(mine, r)
+		} else {
+			theirs = append(theirs, r)
+		}
+	}
+	return resourceGroups(mine), resourceGroups(theirs)
+}
+
+// resourceGroups turns a set of resources into the tables below one
 // diagram. EVERY resource appears exactly once, in inventory order, and an
 // empty group is omitted rather than rendered as a confident "none".
-func resourceGroups(inv *infraview.Inventory) []ResourceGroup {
-	if inv == nil {
-		return nil
-	}
+func resourceGroups(resources []infraview.Resource) []ResourceGroup {
 	rows := map[string][]ResourceRow{}
-	for _, r := range inv.Resources {
+	for _, r := range resources {
 		g, ok := archGroupOf[r.Kind]
 		if !ok {
 			g = "Other"

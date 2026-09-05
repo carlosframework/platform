@@ -224,6 +224,37 @@ func TestArchitectureDrawsConfiguredBucket(t *testing.T) {
 	}
 }
 
+// The page is two estates, both headed and both drawn — including on a
+// deployment where the second one is empty, which is what most accounts
+// are. A page that dropped the second heading when it had nothing under it
+// would be the page quietly deciding the account holds nothing else, which
+// is a claim rather than a read.
+func TestArchitectureDrawsBothEstates(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	st, _, body := get(t, c, fx.ts.URL+"/fleet/architecture")
+	if st != 200 {
+		t.Fatalf("= %d, want 200", st)
+	}
+	if !strings.Contains(body, "<h2>CARLOS</h2>") {
+		t.Errorf("the CARLOS estate is not headed:\n%s", body)
+	}
+	if !strings.Contains(body, "<h2>Also in this account</h2>") {
+		t.Errorf("the second estate is not headed:\n%s", body)
+	}
+	// Estate-neutral wording: this console serves carloku, keymail and
+	// woodstar too, and "legacy" describes only Tito's own account.
+	if strings.Contains(body, "legacy") || strings.Contains(body, "Legacy") {
+		t.Errorf("the second bank must not be named for one deployment's history:\n%s", body)
+	}
+	if n := strings.Count(body, `class="archsvg"`); n != 2 {
+		t.Errorf("page draws %d diagrams, want 2 — one per estate", n)
+	}
+}
+
 // A read that failed is SAID on the page. An empty Boxes section with
 // nothing beside it would read as "this deployment has no boxes" — the one
 // claim a page whose registry read just failed must not make.
