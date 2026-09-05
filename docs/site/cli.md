@@ -84,6 +84,19 @@ the route row and which therefore reports the new build before the process has
 actually restarted. Both are checked against what the console echoes back, so a
 write that silently failed is an error rather than a quiet lie.
 
+`carlos apps build-probe` sets that same probe on an app that already exists,
+which is the common case: most apps were claimed before anyone thought about
+it.
+
+```sh
+carlos apps build-probe --app docs /api/version
+```
+
+Pass `-` instead of a path to clear it and go back to watching the header. It
+is worth setting on anything you deploy often. Without it, a green deploy tells
+you the release was adopted, not that the process running the old one ever
+restarted — and those look identical from outside.
+
 ### carlos ship
 
 Publishes a release. The artifact is hashed, stored under its content
@@ -133,10 +146,18 @@ and the console refuses it by name, so the flag never quietly does nothing.
 ### carlos deploy
 
 Ship, promote, and then wait until the app's URL actually serves the new
-build. It watches the `X-Carlos-Version` header on the live host and does not
-report success until that header names what you shipped, over a 2xx. Reach
-for this one by default; ship and promote separately when you want the gap
-between them.
+build. Reach for this one by default; ship and promote separately when you
+want the gap between them.
+
+What it watches is worth knowing, because the two answers differ. If the app
+declares a build probe, deploy asks the app's own process which build it is
+running, and `live` means the process cycled. If it does not, deploy watches
+the `X-Carlos-Version` header — and the edge stamps that from the route row
+the moment adoption moves the symlink, whether or not anything restarted. So
+a probe-less deploy can print `live` over a process still running the old
+binary, and it says so while it waits. Set one with
+[carlos apps build-probe](/docs/cli#carlos-apps); it is a single command per
+app.
 
 ```sh
 carlos deploy --app hello ./hello
