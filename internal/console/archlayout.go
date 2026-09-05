@@ -42,7 +42,7 @@ const (
 	satelliteKinds = "identity firewall network disk certificate other"
 )
 
-func layout(v *ArchView) {
+func layout(v *ArchEstate) {
 	// Identities, firewalls, networks, disks and certificates are listed in
 	// the tables below the diagram rather than drawn: a graph that draws
 	// every IAM role is a hairball, and the resource groups already carry
@@ -259,7 +259,7 @@ func nodeTitleText(n Node) string {
 	return out
 }
 
-func RenderArchSVG(v ArchView) template.HTML {
+func RenderArchSVG(v ArchEstate) template.HTML {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg class="archsvg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="Deployment architecture">`,
 		v.Width, v.Height, v.Width, v.Height)

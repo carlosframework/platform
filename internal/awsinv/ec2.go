@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -65,6 +66,24 @@ func ec2Resources(ctx context.Context, api EC2API, region string) (out []infravi
 				}
 				set(&r, "public_ip", aws.ToString(in.PublicIpAddress))
 				set(&r, "private_ip", aws.ToString(in.PrivateIpAddress))
+				// Which security groups and which instance role. Both come
+				// back on this same DescribeInstances call — no extra API
+				// call and no extra IAM action — and both are how
+				// /fleet/architecture tells a CARLOS security group and a
+				// CARLOS instance role from the account's other ones
+				// (console/archestate.go). GROUP IDS, not names: the
+				// firewall resource is keyed on the id, so the join is
+				// exact rather than a name match.
+				var groups []string
+				for _, g := range in.SecurityGroups {
+					if id := aws.ToString(g.GroupId); id != "" {
+						groups = append(groups, id)
+					}
+				}
+				set(&r, "security_groups", strings.Join(groups, ","))
+				if in.IamInstanceProfile != nil {
+					set(&r, "iam_profile", aws.ToString(in.IamInstanceProfile.Arn))
+				}
 				if in.LaunchTime != nil {
 					set(&r, "launched", in.LaunchTime.UTC().Format("2006-01-02"))
 				}
