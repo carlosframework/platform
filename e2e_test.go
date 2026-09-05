@@ -419,13 +419,18 @@ func TestEndToEndSmoke(t *testing.T) {
 	// echoapp was shipped under ops above, so ops is where it mints; the
 	// two-account case is TestMultiAccountEndToEnd.
 	acctSqid := release.OpsAccount
-	if err := domains.Reconcile(ctx, store, reg, domains.Config{
+	dcfg := domains.Config{
 		AppsDomain: "oncarlos.test",
-		EdgeIPs:    []string{"203.0.113.7"},
+		EdgeIPs:    func() []string { return []string{"203.0.113.7"} },
 		Resolve:    func(host string) ([]string, error) { return []string{"203.0.113.7"}, nil },
 		Now:        time.Now,
-	}); err != nil {
+	}
+	if err := domains.Reconcile(ctx, store, reg, dcfg); err != nil {
 		t.Fatalf("domains.Reconcile: %v", err)
+	}
+	// The per-box health pass follows the reconcile, as domainsLoop runs it (#303).
+	if err := domains.StampHealth(ctx, reg, dcfg, nil); err != nil {
+		t.Fatalf("domains.StampHealth: %v", err)
 	}
 	platformHost := "echoapp." + acctSqid + ".oncarlos.test"
 	prt, err := reg.Get(platformHost)
@@ -513,17 +518,17 @@ func TestStatusCLI(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("carlos status -dry-run %s: %v\n%s", dryRunDir, err, out)
+		t.Fatalf("carlos status --dry-run %s: %v\n%s", dryRunDir, err, out)
 	}
 	if !strings.Contains(string(out), "dry-run: no leaks") {
-		t.Errorf("carlos status -dry-run output = %q, want it to contain %q", out, "dry-run: no leaks")
+		t.Errorf("carlos status --dry-run output = %q, want it to contain %q", out, "dry-run: no leaks")
 	}
 
 	cmd = exec.Command(carlosBin, "status")
 	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
 	cmd.Dir = tmp
 	if err := cmd.Run(); err == nil {
-		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
+		t.Error("carlos status with no --dry-run flag: want a non-zero exit, got 0")
 	}
 }
 
@@ -771,7 +776,7 @@ func TestAccountsCLI(t *testing.T) {
 	failed.Dir = tmp
 	refusal, err := failed.CombinedOutput()
 	if err == nil {
-		t.Fatalf("accounts create with no -owner succeeded — that is the ownerless account bug:\n%s", refusal)
+		t.Fatalf("accounts create with no --owner succeeded — that is the ownerless account bug:\n%s", refusal)
 	}
 	if !strings.Contains(string(refusal), "-owner") {
 		t.Errorf("refusal does not name the flag to pass:\n%s", refusal)
@@ -840,7 +845,7 @@ func TestAccountsCLI(t *testing.T) {
 	// The move is not finished until the console's own app→account row moves,
 	// and this binary deliberately will not reach into the console's DB to do
 	// it — so it must tell the operator the exact command that does.
-	wantFollowUp := "console migrate-app -app demo -to " + sqid
+	wantFollowUp := "console migrate-app --app demo --to " + sqid
 	if !strings.Contains(out, wantFollowUp) {
 		t.Fatalf("dry run does not name the console follow-up %q:\n%s", wantFollowUp, out)
 	}
@@ -1304,10 +1309,10 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("add -backing unit -hibernate with no -db: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("add --backing unit --hibernate with no --db: want non-zero exit, got 0\n%s", out)
 	}
 	if !strings.Contains(string(out), "-db") {
-		t.Errorf("add refusal output = %q, want it to mention -db", out)
+		t.Errorf("add refusal output = %q, want it to mention --db", out)
 	}
 
 	// With -db: succeeds, and the route's DBPath is exactly what was given
@@ -1319,7 +1324,7 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	cmd.Dir = tmp
 	out, err = cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("add -backing unit -hibernate -db %s: %v\n%s", dbPath, err, out)
+		t.Fatalf("add --backing unit --hibernate --db %s: %v\n%s", dbPath, err, out)
 	}
 
 	reg, err := registry.Open(regPath)
@@ -1389,7 +1394,7 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 		"-kind", "instance", "-db", "vito.db", "-hibernate",
 		"-channel", "canary/vitogo", "vito.example.com")
 	if err == nil {
-		t.Fatalf("add with relative -db on an exec route: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("add with relative --db on an exec route: want non-zero exit, got 0\n%s", out)
 	}
 	// The refusal must carry the diagnosis and the way out — not just "no".
 	if !strings.Contains(out, "STATE_DIRECTORY") || !strings.Contains(out, "absolute") {
@@ -1416,7 +1421,7 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 		"-kind", "instance", "-backing", "unit", "-db", "vito.db",
 		"unit.example.com")
 	if err != nil {
-		t.Fatalf("add -backing unit with relative -db: %v\n%s", err, out)
+		t.Fatalf("add --backing unit with relative --db: %v\n%s", err, out)
 	}
 
 	// An absolute -db on an exec route is untouched by the guard.
@@ -1424,7 +1429,7 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 		"-kind", "instance", "-db", "/data/vito.example.com.db",
 		"vito.example.com")
 	if err != nil {
-		t.Fatalf("add with absolute -db: %v\n%s", err, out)
+		t.Fatalf("add with absolute --db: %v\n%s", err, out)
 	}
 }
 
@@ -1458,12 +1463,12 @@ func TestAddAccountIDRefusesAName(t *testing.T) {
 	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
 		"-account-id", "ops", "phantom.example.com").CombinedOutput()
 	if err == nil {
-		t.Fatalf("add -account-id ops: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("add --account-id ops: want non-zero exit, got 0\n%s", out)
 	}
 	// The message must send them to the right flag AND name the sqid they
 	// actually wanted — "that's not a sqid" alone leaves them guessing.
-	if !strings.Contains(string(out), "-account ops") || !strings.Contains(string(out), "bab") {
-		t.Errorf("refusal = %q, want it to name -account ops and the real sqid bab", out)
+	if !strings.Contains(string(out), "--account ops") || !strings.Contains(string(out), "bab") {
+		t.Errorf("refusal = %q, want it to name --account ops and the real sqid bab", out)
 	}
 
 	// A name that is merely sqid-SHAPED is refused the same way when it
@@ -1471,10 +1476,10 @@ func TestAddAccountIDRefusesAName(t *testing.T) {
 	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
 		"-account-id", "oil", "phantom2.example.com").CombinedOutput()
 	if err == nil {
-		t.Fatalf("add -account-id oil: want non-zero exit, got 0\n%s", out)
+		t.Fatalf("add --account-id oil: want non-zero exit, got 0\n%s", out)
 	}
 	if !strings.Contains(string(out), "-account") {
-		t.Errorf("refusal = %q, want it to point at -account", out)
+		t.Errorf("refusal = %q, want it to point at --account", out)
 	}
 
 	// A real sqid is accepted and stamped verbatim — never resolved against
@@ -1483,7 +1488,7 @@ func TestAddAccountIDRefusesAName(t *testing.T) {
 	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
 		"-account-id", "bah", "real.example.com").CombinedOutput()
 	if err != nil {
-		t.Fatalf("add -account-id bah: %v\n%s", err, out)
+		t.Fatalf("add --account-id bah: %v\n%s", err, out)
 	}
 
 	reg, err := registry.Open(regPath)
@@ -1503,7 +1508,7 @@ func TestAddAccountIDRefusesAName(t *testing.T) {
 		case "real.example.com":
 			seen++
 			if rt.Account != "bah" {
-				t.Errorf("route account = %q, want the -account-id sqid %q", rt.Account, "bah")
+				t.Errorf("route account = %q, want the --account-id sqid %q", rt.Account, "bah")
 			}
 		}
 	}
@@ -1659,7 +1664,7 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 	// pre-accounts binary — the reason this verb has to keep working forever.
 	if _, err := release.Channel(ctx, store, pub, release.OpsAccount, "oldapp", "stable"); err == nil {
 		t.Fatal("a legacy-only app resolved — the read-fallback is supposed to be retired")
-	} else if !strings.Contains(err.Error(), "carlos accounts migrate -app oldapp -from legacy -to bab") {
+	} else if !strings.Contains(err.Error(), "carlos accounts migrate --app oldapp --from legacy --to bab") {
 		t.Errorf("the miss does not name the fix:\n%v", err)
 	}
 
@@ -1669,7 +1674,7 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 	if err == nil {
 		t.Fatalf("a bare move into ops was accepted:\n%s", out)
 	}
-	if !strings.Contains(out, "-from legacy") {
+	if !strings.Contains(out, "--from legacy") {
 		t.Errorf("the refusal does not name the fix:\n%s", out)
 	}
 
@@ -1887,10 +1892,10 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "demo", "LOG_LEVEL=trace")
 	out := run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
 	if !strings.Contains(out, "demo") {
-		t.Fatalf("env list -environment demo = %q, want the bundle name in the header", out)
+		t.Fatalf("env list --environment demo = %q, want the bundle name in the header", out)
 	}
 	if !regexp.MustCompile(`(?m)^LOG_LEVEL\s+trace$`).MatchString(out) {
-		t.Fatalf("env list -environment demo = %q, want LOG_LEVEL=trace", out)
+		t.Fatalf("env list --environment demo = %q, want LOG_LEVEL=trace", out)
 	}
 	// The count is of REMOVALS, not of arguments (review MINOR 9): a key that
 	// was never set must not read as a successful removal.
@@ -1900,7 +1905,7 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 	}
 	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
 	if strings.Contains(out, "LOG_LEVEL") {
-		t.Fatalf("env list -environment demo = %q, LOG_LEVEL survived unset", out)
+		t.Fatalf("env list --environment demo = %q, LOG_LEVEL survived unset", out)
 	}
 
 	// Review CRITICAL 2: unsetting from a bundle that does not exist is a
@@ -1928,17 +1933,17 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "staging", "STRIPE_MODE=staging-sandbox")
 	out = run("env", "list", "-account", "bab", "-app", "keymail")
 	if !strings.Contains(out, "default") {
-		t.Fatalf("env list (no -environment) = %q, want the bundle header to say default", out)
+		t.Fatalf("env list (no --environment) = %q, want the bundle header to say default", out)
 	}
 	if strings.Contains(out, "STRIPE_MODE") {
-		t.Fatalf("env list (no -environment) = %q, a named-bundle write leaked into the default bundle", out)
+		t.Fatalf("env list (no --environment) = %q, a named-bundle write leaked into the default bundle", out)
 	}
 	// And the reverse: write the default bundle, and it does not appear
 	// under the named ones.
 	run("env", "set", "-account", "bab", "-app", "keymail", "BASE_ONLY=1")
 	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
 	if strings.Contains(out, "BASE_ONLY") {
-		t.Fatalf("env list -environment demo = %q, a default-bundle write leaked into a named bundle", out)
+		t.Fatalf("env list --environment demo = %q, a default-bundle write leaked into a named bundle", out)
 	}
 
 	// `carlos env environments -app <a>` lists the bundle names created
@@ -1961,22 +1966,22 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 	// "invalid name". An invalid-charset name is refused too.
 	msg = runFails("env", "set", "-account", "bab", "-app", "keymail", "-environment", "default", "X=1")
 	if !strings.Contains(msg, "default") || !strings.Contains(strings.ToLower(msg), "base bundle") {
-		t.Fatalf("env set -environment default = %q, want a refusal naming default as the base bundle", msg)
+		t.Fatalf("env set --environment default = %q, want a refusal naming default as the base bundle", msg)
 	}
 	msg = runFails("secrets", "set", "-account", "bab", "-app", "keymail", "-environment", "default", "X=1")
 	if !strings.Contains(msg, "default") {
-		t.Fatalf("secrets set -environment default = %q, want a refusal", msg)
+		t.Fatalf("secrets set --environment default = %q, want a refusal", msg)
 	}
 	msg = runFails("env", "set", "-account", "bab", "-app", "keymail", "-environment", "Not_Valid!", "X=1")
 	if !strings.Contains(msg, "Not_Valid!") {
-		t.Fatalf("env set -environment Not_Valid! = %q, want a refusal naming the bad value", msg)
+		t.Fatalf("env set --environment Not_Valid! = %q, want a refusal naming the bad value", msg)
 	}
 	// "-environment \"\"" is indistinguishable from omitting the flag — the
 	// CLI's sentinel for "the default bundle", never a name to refuse. Not a
 	// refusal case: it must succeed, against the default bundle.
 	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "")
 	if !strings.Contains(out, "default") {
-		t.Fatalf(`env list -environment "" = %q, want it treated as the default bundle`, out)
+		t.Fatalf(`env list --environment "" = %q, want it treated as the default bundle`, out)
 	}
 
 	// The named bundle lands at the sibling bucket key the design specifies.
@@ -2084,11 +2089,11 @@ func TestExecDeliveryCLI(t *testing.T) {
 	// opting the app in.
 	out = run("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "file")
 	if !strings.Contains(out, "demo") || !strings.Contains(out, "file") {
-		t.Fatalf("env exec-delivery -environment demo file = %q, want a confirmation naming the bundle and the value", out)
+		t.Fatalf("env exec-delivery --environment demo file = %q, want a confirmation naming the bundle and the value", out)
 	}
 	out = run("env", "list", "-account", "bab", "-app", "titogo", "-environment", "demo")
 	if !regexp.MustCompile(`(?m)^exec-delivery:\s*file$`).MatchString(out) {
-		t.Fatalf("env list -environment demo = %q, want an exec-delivery: file line", out)
+		t.Fatalf("env list --environment demo = %q, want an exec-delivery: file line", out)
 	}
 	out = run("env", "list", "-account", "bab", "-app", "titogo")
 	if strings.Contains(out, "exec-delivery") {
@@ -2100,7 +2105,7 @@ func TestExecDeliveryCLI(t *testing.T) {
 	// delivering" while doing the opposite.
 	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "off")
 	if !strings.Contains(msg, "inherit") {
-		t.Fatalf("env exec-delivery -environment demo off = %q, want a refusal naming \"inherit\"", msg)
+		t.Fatalf("env exec-delivery --environment demo off = %q, want a refusal naming \"inherit\"", msg)
 	}
 	out = run("env", "list", "-account", "bab", "-app", "titogo", "-environment", "demo")
 	if !strings.Contains(out, "exec-delivery") {
@@ -2110,11 +2115,11 @@ func TestExecDeliveryCLI(t *testing.T) {
 	// "inherit" clears it.
 	out = run("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "inherit")
 	if !strings.Contains(out, "inherit") {
-		t.Fatalf("env exec-delivery -environment demo inherit = %q, want a confirmation", out)
+		t.Fatalf("env exec-delivery --environment demo inherit = %q, want a confirmation", out)
 	}
 	out = run("env", "list", "-account", "bab", "-app", "titogo", "-environment", "demo")
 	if strings.Contains(out, "exec-delivery") {
-		t.Fatalf("env list -environment demo after inherit = %q, must no longer mention exec-delivery", out)
+		t.Fatalf("env list --environment demo after inherit = %q, must no longer mention exec-delivery", out)
 	}
 
 	// And "inherit" is refused at APP scope, for the mirror-image reason:
@@ -2300,27 +2305,27 @@ func TestRouteCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("neither -host nor -app is a usage error", func(t *testing.T) {
+	t.Run("neither --host nor --app is a usage error", func(t *testing.T) {
 		out, err := run("route", "-registry", regPath, "-channel", "stable")
 		if err == nil {
-			t.Fatalf("neither -host nor -app was accepted:\n%s", out)
+			t.Fatalf("neither --host nor --app was accepted:\n%s", out)
 		}
 		if !strings.Contains(out, "usage") {
 			t.Errorf("refusal is not a usage message:\n%s", out)
 		}
 	})
 
-	t.Run("-host and -app together is an error", func(t *testing.T) {
+	t.Run("--host and --app together is an error", func(t *testing.T) {
 		out, err := run("route", "-registry", regPath, "-host", "keymail.dev", "-app", "keymail", "-channel", "stable")
 		if err == nil {
-			t.Fatalf("both -host and -app was accepted:\n%s", out)
+			t.Fatalf("both --host and --app was accepted:\n%s", out)
 		}
 	})
 
-	t.Run("empty -channel explains the difference from route creation", func(t *testing.T) {
+	t.Run("empty --channel explains the difference from route creation", func(t *testing.T) {
 		out, err := run("route", "-registry", regPath, "-host", "keymail.dev", "-channel", "")
 		if err == nil {
-			t.Fatalf("empty -channel was accepted:\n%s", out)
+			t.Fatalf("empty --channel was accepted:\n%s", out)
 		}
 		if !strings.Contains(out, "stable-by-default") {
 			t.Errorf("refusal does not explain \"\" at route creation vs. this verb:\n%s", out)
@@ -2375,11 +2380,11 @@ func TestRouteCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("-allow-version-change overrides", func(t *testing.T) {
+	t.Run("--allow-version-change overrides", func(t *testing.T) {
 		out, err := run("route", "-registry", regPath, "-host", "widget.example.com",
 			"-channel", "stable", "-allow-version-change")
 		if err != nil {
-			t.Fatalf("route -allow-version-change: %v\n%s", err, out)
+			t.Fatalf("route --allow-version-change: %v\n%s", err, out)
 		}
 		if !strings.Contains(out, "canary/widget -> stable") || !strings.Contains(out, "v1") || !strings.Contains(out, "v2") {
 			t.Errorf("success line does not show the version change:\n%s", out)
@@ -2395,7 +2400,7 @@ func TestRouteCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("-app form moves every matching route", func(t *testing.T) {
+	t.Run("--app form moves every matching route", func(t *testing.T) {
 		ship(store, release.OpsAccount, "fleet", "f1")
 		promote(release.OpsAccount, "fleet", "canary/platform-adoption", "f1")
 		promote(release.OpsAccount, "fleet", "stable", "f1")
@@ -2415,7 +2420,7 @@ func TestRouteCLI(t *testing.T) {
 
 		out, err := run("route", "-registry", regPath, "-app", "fleet", "-channel", "stable")
 		if err != nil {
-			t.Fatalf("route -app: %v\n%s", err, out)
+			t.Fatalf("route --app: %v\n%s", err, out)
 		}
 		for _, host := range []string{"fleet-a.example.com", "fleet-b.example.com"} {
 			if !strings.Contains(out, host) {
@@ -2435,7 +2440,7 @@ func TestRouteCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("-app form with zero matching routes errors, naming the app", func(t *testing.T) {
+	t.Run("--app form with zero matching routes errors, naming the app", func(t *testing.T) {
 		out, err := run("route", "-registry", regPath, "-app", "nosuchapp", "-channel", "stable")
 		if err == nil {
 			t.Fatalf("zero matching routes was accepted:\n%s", out)
@@ -2445,7 +2450,7 @@ func TestRouteCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("-app form optionally filtered by -account", func(t *testing.T) {
+	t.Run("--app form optionally filtered by --account", func(t *testing.T) {
 		accOut, err := run("accounts", "create", "-registry", regPath, "-name", "second", "-owner", "second@keymail.dev")
 		if err != nil {
 			t.Fatalf("accounts create: %v\n%s", err, accOut)
@@ -2479,13 +2484,13 @@ func TestRouteCLI(t *testing.T) {
 
 		out, err := run("route", "-registry", regPath, "-app", "acctapp", "-channel", "stable", "-account", sqid)
 		if err != nil {
-			t.Fatalf("route -app -account: %v\n%s", err, out)
+			t.Fatalf("route --app --account: %v\n%s", err, out)
 		}
 		if strings.Contains(out, "ops-acctapp.example.com") {
-			t.Errorf("-account filter still touched the ops route:\n%s", out)
+			t.Errorf("--account filter still touched the ops route:\n%s", out)
 		}
 		if !strings.Contains(out, "second-acctapp.example.com") {
-			t.Errorf("-account filter missed the target route:\n%s", out)
+			t.Errorf("--account filter missed the target route:\n%s", out)
 		}
 
 		r2, err := registry.Open(regPath)
@@ -2660,7 +2665,7 @@ func TestRouteRefusesWithoutPubkey(t *testing.T) {
 	out, err := f.run(env, "route", "-registry", f.regPath, "-host", "demo.example.com",
 		"-channel", "stable", "-allow-version-change")
 	if err == nil {
-		t.Fatalf("route with no CARLOS_RELEASE_PUBKEY was accepted even with -allow-version-change:\n%s", out)
+		t.Fatalf("route with no CARLOS_RELEASE_PUBKEY was accepted even with --allow-version-change:\n%s", out)
 	}
 	if !strings.Contains(out, "CARLOS_RELEASE_PUBKEY") {
 		t.Errorf("refusal does not name the missing var:\n%s", out)
@@ -2717,7 +2722,7 @@ func TestRouteRefusesOnBadSignature(t *testing.T) {
 	out, err := f.run(env, "route", "-registry", f.regPath, "-host", "demo.example.com",
 		"-channel", "stable", "-allow-version-change")
 	if err == nil {
-		t.Fatalf("route with a wrong-key pubkey was accepted even with -allow-version-change:\n%s", out)
+		t.Fatalf("route with a wrong-key pubkey was accepted even with --allow-version-change:\n%s", out)
 	}
 	if !strings.Contains(out, "signature") {
 		t.Errorf("refusal does not mention signature verification:\n%s", out)
@@ -2743,7 +2748,7 @@ func TestRouteAllowVersionChangeNeverOverridesUnresolvableTarget(t *testing.T) {
 	out, err := f.run(env, "route", "-registry", f.regPath, "-host", "demo.example.com",
 		"-channel", "stable", "-allow-version-change")
 	if err == nil {
-		t.Fatalf("an unresolvable target was accepted even with -allow-version-change:\n%s", out)
+		t.Fatalf("an unresolvable target was accepted even with --allow-version-change:\n%s", out)
 	}
 	if !strings.Contains(out, "does not resolve") {
 		t.Errorf("refusal does not say the target is unresolvable:\n%s", out)
@@ -2805,7 +2810,7 @@ func TestRouteAppBulkExcludesPlatformRoutesButHostAllowsExplicit(t *testing.T) {
 	env := f.fullEnv()
 	out, err := f.run(env, "route", "-registry", f.regPath, "-app", "site", "-channel", "stable")
 	if err != nil {
-		t.Fatalf("route -app: %v\n%s", err, out)
+		t.Fatalf("route --app: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "site.bab.apps.example.com") || !strings.Contains(out, "skip") {
 		t.Errorf("output does not say the platform route was skipped:\n%s", out)
@@ -2814,16 +2819,16 @@ func TestRouteAppBulkExcludesPlatformRoutesButHostAllowsExplicit(t *testing.T) {
 		t.Fatalf("the non-platform route did not move: %q", got)
 	}
 	if got := f.channelOf("site.bab.apps.example.com"); got != "canary/x" {
-		t.Fatalf("the -app bulk form touched a platform route: %q", got)
+		t.Fatalf("the --app bulk form touched a platform route: %q", got)
 	}
 
 	// -host, naming it explicitly, is allowed.
 	out, err = f.run(env, "route", "-registry", f.regPath, "-host", "site.bab.apps.example.com", "-channel", "stable")
 	if err != nil {
-		t.Fatalf("route -host on a platform route: %v\n%s", err, out)
+		t.Fatalf("route --host on a platform route: %v\n%s", err, out)
 	}
 	if got := f.channelOf("site.bab.apps.example.com"); got != "stable" {
-		t.Fatalf("explicit -host did not move the platform route: %q", got)
+		t.Fatalf("explicit --host did not move the platform route: %q", got)
 	}
 }
 
@@ -2878,7 +2883,7 @@ func TestRouteChannelRefusedOnProvisionedRoute(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "acme.go.tito.io", "-channel", "stable", "-allow-version-change")
 	if err == nil {
-		t.Fatalf("route -channel on a Provisioned route was accepted:\n%s", out)
+		t.Fatalf("route --channel on a Provisioned route was accepted:\n%s", out)
 	}
 	if !strings.Contains(out, "record") {
 		t.Errorf("refusal does not name the instance record as the door:\n%s", out)
@@ -2899,7 +2904,7 @@ func TestRouteEnvironmentRefusedOnProvisionedRoute(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "acme.go.tito.io", "-environment", "demo")
 	if err == nil {
-		t.Fatalf("route -environment on a Provisioned route was accepted:\n%s", out)
+		t.Fatalf("route --environment on a Provisioned route was accepted:\n%s", out)
 	}
 	if got := f.environmentOf("acme.go.tito.io"); got != "" {
 		t.Fatalf("environment = %q, want it unwritten after the refusal", got)
@@ -2981,7 +2986,7 @@ func TestRouteBoxScopedAxesStillWorkOnProvisionedRoute(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "acme.go.tito.io", "-unit", "console.service")
 	if err != nil {
-		t.Fatalf("route -unit on a Provisioned route was refused:\n%s", out)
+		t.Fatalf("route --unit on a Provisioned route was refused:\n%s", out)
 	}
 	if got := f.routeOf("acme.go.tito.io").Unit; got != "console.service" {
 		t.Errorf("unit = %q, want console.service", got)
@@ -2996,7 +3001,7 @@ func TestRouteBoxScopedAxesStillWorkOnProvisionedRoute(t *testing.T) {
 	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "acme.go.tito.io", "-tunnel", "relay1")
 	if err != nil {
-		t.Fatalf("route -tunnel on a Provisioned route was refused:\n%s", out)
+		t.Fatalf("route --tunnel on a Provisioned route was refused:\n%s", out)
 	}
 	if got := f.routeOf("acme.go.tito.io").Tunnel; got != "relay1" {
 		t.Errorf("tunnel = %q, want relay1", got)
@@ -3058,22 +3063,22 @@ func TestRouteAccountDefaultsToOpsAndAllOptsIn(t *testing.T) {
 	// Bare -app: only the ops-account route moves.
 	out, err := f.run(env, "route", "-registry", f.regPath, "-app", "acctapp", "-channel", "stable")
 	if err != nil {
-		t.Fatalf("route -app (default account): %v\n%s", err, out)
+		t.Fatalf("route --app (default account): %v\n%s", err, out)
 	}
 	if got := f.channelOf("ops-acctapp.example.com"); got != "stable" {
 		t.Fatalf("the ops-account route did not move under the default: %q", got)
 	}
 	if got := f.channelOf("second-acctapp.example.com"); got != "canary/x" {
-		t.Fatalf("the default -app crossed into another account's route: %q", got)
+		t.Fatalf("the default --app crossed into another account's route: %q", got)
 	}
 
 	// -account all: the other account's route moves too.
 	out, err = f.run(env, "route", "-registry", f.regPath, "-app", "acctapp", "-channel", "stable", "-account", "all")
 	if err != nil {
-		t.Fatalf("route -app -account all: %v\n%s", err, out)
+		t.Fatalf("route --app --account all: %v\n%s", err, out)
 	}
 	if got := f.channelOf("second-acctapp.example.com"); got != "stable" {
-		t.Fatalf("-account all did not move the other account's route: %q, out:\n%s", got, out)
+		t.Fatalf("--account all did not move the other account's route: %q, out:\n%s", got, out)
 	}
 }
 
@@ -3110,7 +3115,7 @@ func TestRouteStaticRouteWithEmptyVersionComparesChannelPointers(t *testing.T) {
 		Channel: "canary/y", Status: "ready"})
 	out, err = f.run(env, "route", "-registry", f.regPath, "-host", "site2.example.com", "-channel", "stable")
 	if err == nil {
-		t.Fatalf("a static route whose current/target channels disagree was accepted without -allow-version-change:\n%s", out)
+		t.Fatalf("a static route whose current/target channels disagree was accepted without --allow-version-change:\n%s", out)
 	}
 	if got := f.channelOf("site2.example.com"); got != "canary/y" {
 		t.Fatalf("channel changed despite the refusal: %q", got)
@@ -3132,7 +3137,7 @@ func TestRouteDryRunWritesNothing(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "demo.example.com", "-channel", "stable", "-dry-run")
 	if err != nil {
-		t.Fatalf("route -dry-run: %v\n%s", err, out)
+		t.Fatalf("route --dry-run: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "dry run") {
 		t.Errorf("output does not say this was a dry run:\n%s", out)
@@ -3159,7 +3164,7 @@ func TestRouteEnvironmentBindClearRoundTrip(t *testing.T) {
 	out, err := f.run(env, "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "demo")
 	if err != nil {
-		t.Fatalf("route -environment demo: %v\n%s", err, out)
+		t.Fatalf("route --environment demo: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "default -> demo") {
 		t.Errorf("output does not show the bind:\n%s", out)
@@ -3171,7 +3176,7 @@ func TestRouteEnvironmentBindClearRoundTrip(t *testing.T) {
 	out, err = f.run(env, "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "-")
 	if err != nil {
-		t.Fatalf("route -environment -: %v\n%s", err, out)
+		t.Fatalf("route --environment -: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "demo -> default") {
 		t.Errorf("output does not show the clear:\n%s", out)
@@ -3227,7 +3232,7 @@ func TestRouteEnvironmentInvalidNameRefused(t *testing.T) {
 	out, err := f.run(carlosTestEnv(f.t), "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "default")
 	if err == nil {
-		t.Fatalf("-environment default was accepted:\n%s", out)
+		t.Fatalf("--environment default was accepted:\n%s", out)
 	}
 	if !strings.Contains(out, "base bundle") {
 		t.Errorf("refusal of \"default\" does not explain that it already names the base bundle:\n%s", out)
@@ -3246,7 +3251,7 @@ func TestRouteEnvironmentAloneNeedsNoPubkey(t *testing.T) {
 	out, err := f.run(env, "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "demo")
 	if err != nil {
-		t.Fatalf("route -environment with no CARLOS_RELEASE_PUBKEY: %v\n%s", err, out)
+		t.Fatalf("route --environment with no CARLOS_RELEASE_PUBKEY: %v\n%s", err, out)
 	}
 	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
 		t.Fatalf("environment = %q, want demo", got)
@@ -3268,13 +3273,13 @@ func TestRouteChannelAloneNeverTouchesEnvironment(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-channel", "stable")
 	if err != nil {
-		t.Fatalf("route -channel: %v\n%s", err, out)
+		t.Fatalf("route --channel: %v\n%s", err, out)
 	}
 	if got := f.channelOf("demo.tito.example.com"); got != "stable" {
 		t.Fatalf("channel = %q, want stable", got)
 	}
 	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
-		t.Fatalf("environment = %q after a -channel-only run, want untouched demo", got)
+		t.Fatalf("environment = %q after a --channel-only run, want untouched demo", got)
 	}
 }
 
@@ -3330,7 +3335,7 @@ func TestRouteCombinedChannelAndEnvironmentBothWrite(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-channel", "stable", "-environment", "demo")
 	if err != nil {
-		t.Fatalf("route -channel -environment: %v\n%s", err, out)
+		t.Fatalf("route --channel --environment: %v\n%s", err, out)
 	}
 	if got := f.channelOf("demo.tito.example.com"); got != "stable" {
 		t.Fatalf("channel = %q, want stable", got)
@@ -3358,7 +3363,7 @@ func TestRouteCombinedAtomicityChannelRefusalBlocksEnvironmentToo(t *testing.T) 
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "widget.example.com", "-channel", "stable", "-environment", "demo")
 	if err == nil {
-		t.Fatalf("a combined write with a genuine version change was accepted without -allow-version-change:\n%s", out)
+		t.Fatalf("a combined write with a genuine version change was accepted without --allow-version-change:\n%s", out)
 	}
 	if got := f.channelOf("widget.example.com"); got != "canary/widget" {
 		t.Fatalf("channel changed despite the refusal: %q", got)
@@ -3391,7 +3396,7 @@ func TestRouteEnvironmentRefusedOnPlatformCanaryRoute(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "preview.site.bab.apps.example.com", "-environment", "demo")
 	if err == nil {
-		t.Fatalf("route -environment on a Platform+Canary route was accepted:\n%s", out)
+		t.Fatalf("route --environment on a Platform+Canary route was accepted:\n%s", out)
 	}
 	if !strings.Contains(out, "reconciler") {
 		t.Errorf("refusal does not say who owns the row:\n%s", out)
@@ -3431,7 +3436,7 @@ func TestAddOnABoundHostPreservesItsEnvironment(t *testing.T) {
 	f.saveEnvironment(release.OpsAccount, "tito", "demo")
 	if out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "demo"); err != nil {
-		t.Fatalf("route -environment demo: %v\n%s", err, out)
+		t.Fatalf("route --environment demo: %v\n%s", err, out)
 	}
 
 	if out, err := f.run(f.fullEnv(), "add", "-registry", f.regPath,
@@ -3485,7 +3490,7 @@ func TestRouteEnvironmentDryRunWritesNothing(t *testing.T) {
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "demo", "-dry-run")
 	if err != nil {
-		t.Fatalf("route -environment -dry-run: %v\n%s", err, out)
+		t.Fatalf("route --environment --dry-run: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "dry run") {
 		t.Errorf("output does not say this was a dry run:\n%s", out)
@@ -3503,7 +3508,7 @@ func TestRouteNeitherChannelNorEnvironmentIsUsageError(t *testing.T) {
 
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "demo.tito.example.com")
 	if err == nil {
-		t.Fatalf("neither -channel nor -environment was accepted:\n%s", out)
+		t.Fatalf("neither --channel nor --environment was accepted:\n%s", out)
 	}
 	if !strings.Contains(out, "stable-by-default") {
 		t.Errorf("refusal does not explain \"\" at route creation vs. this verb:\n%s", out)
@@ -3657,7 +3662,7 @@ func TestRouteBackingRefusesAnUnknownValue(t *testing.T) {
 
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "keymail.dev", "-backing", "unti")
 	if err == nil {
-		t.Fatalf("a misspelled -backing value was accepted:\n%s", out)
+		t.Fatalf("a misspelled --backing value was accepted:\n%s", out)
 	}
 	for _, want := range []string{"unti", "unit", `""`} {
 		if !strings.Contains(out, want) {
@@ -3693,31 +3698,31 @@ func TestRouteBackingIsExclusiveWithTheOtherAxes(t *testing.T) {
 		{
 			// The repoint would never have happened: the axis branch returns
 			// before the channel machinery is reached.
-			name: "-backing with -channel",
+			name: "--backing with --channel",
 			args: []string{"-host", "keymail.dev", "-backing", "unit", "-channel", "canary/x"},
 			want: "-channel",
 		},
 		{
-			name: "-backing with -environment",
+			name: "--backing with --environment",
 			args: []string{"-host", "keymail.dev", "-backing", "unit", "-environment", "eu"},
 			want: "-environment",
 		},
 		{
 			// The dangerous ordering: -hibernate is evaluated FIRST, so this
 			// used to write the hibernate column and drop the backing stamp.
-			name: "-hibernate=false with -backing",
+			name: "--hibernate=false with --backing",
 			args: []string{"-host", "keymail.dev", "-hibernate=false", "-backing", "unit"},
 			want: "mutually exclusive",
 		},
 		{
-			name: "-grant with -backing",
+			name: "--grant with --backing",
 			args: []string{"-host", "keymail.dev", "-grant", "port:25", "-backing", "unit"},
 			want: "mutually exclusive",
 		},
 		{
-			name: "-app with -backing gets the require-host message",
+			name: "--app with --backing gets the require-host message",
 			args: []string{"-app", "keymail", "-backing", "unit"},
-			want: "require -host",
+			want: "require --host",
 		},
 	}
 	for _, c := range cases {
@@ -3753,7 +3758,7 @@ func TestRouteBackingStampsAndSaysWhatHappensNext(t *testing.T) {
 
 	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "keymail.dev", "-backing", "unit")
 	if err != nil {
-		t.Fatalf("route -backing unit: %v\n%s", err, out)
+		t.Fatalf("route --backing unit: %v\n%s", err, out)
 	}
 	if got := f.routeOf("keymail.dev").Backing; got != registry.BackingUnit {
 		t.Fatalf("backing column = %q, want %q", got, registry.BackingUnit)
@@ -3764,7 +3769,7 @@ func TestRouteBackingStampsAndSaysWhatHappensNext(t *testing.T) {
 	// And back again — the migration's reversibility depends on it.
 	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "keymail.dev", "-backing", "")
 	if err != nil {
-		t.Fatalf(`route -backing "": %v\n%s`, err, out)
+		t.Fatalf(`route --backing "": %v\n%s`, err, out)
 	}
 	if got := f.routeOf("keymail.dev").Backing; got != "" {
 		t.Fatalf("backing column = %q after clearing, want empty", got)

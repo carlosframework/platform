@@ -2,10 +2,12 @@
 
 > 🤖 Written by an LLM (Claude), per factor X.
 
-Reusable OpenTofu modules for a CARLOS deployment. Our own stacks
-(`infra/flagship/`, `infra/tito/`) consume them by relative path
-(`source = "../modules/region-host"`); a self-hoster — or Tito, from its
-own repo — consumes the exact same modules by git source URL:
+Reusable OpenTofu modules for a CARLOS deployment. Every consumer reaches
+them the same way — by git source URL — including the deployments Paul
+operates, whose roots live in the private
+[platform-infrastructure](https://github.com/carlosframework/platform-infrastructure)
+repo. There are no stacks in this repo to copy from, which is deliberate:
+nothing deployment-specific belongs here.
 
 ```hcl
 source = "git::https://github.com/carlosframework/platform.git//infra/modules/region-host?ref=main"
@@ -64,16 +66,50 @@ bucket, so a wrong-region wake fails loudly at the IAM layer.
 | `user_data` | First-boot init script *content* (pass `file("${path.module}/host-init.sh")`). Changes never replace the instance. |
 | `deployment_bucket_arn` | ARN of the deployment bucket. |
 | `data_bucket_arn` | ARN of THIS region's data bucket. |
-| `ssm_parameter_arn` | SSM parameter ARN pattern the host may read, e.g. `arn:aws:ssm:<region>:<account>:parameter/carlos/*`. |
+| `vpc_id` | VPC to place the host in. Null (default) uses the region's **default VPC** — see the warning below. Set it together with `subnet_id`. |
+| `subnet_id` | Subnet to launch in; required when `vpc_id` is set, and must belong to it. Null (default) lets EC2 pick the default VPC's default subnet. |
+| `ssm_parameter_arn` | SSM parameter ARN pattern the host may read, e.g. `arn:aws:ssm:<region>:<account>:parameter/carlos/*`. Bounds parameter reads only in combination with `scope_ssm_parameter_reads` — see below. |
+| `scope_ssm_parameter_reads` | Deny every SSM parameter read outside `ssm_parameter_arn`. Default `true`. Set `false` only if this deployment's hosts genuinely read parameters outside that pattern — see below. |
+| `route53_zone_ids` | Hosted zones the box may publish ACME DNS-01 challenge TXTs into (wildcard certs). Bare `Z...` ids; empty = no Route53 access. |
+| `steering_zone_ids` | Hosted zones the DNS-steering converger may write latency A records into, plus the health checks that withdraw a dead edge. Bare `Z...` ids; empty = no steering grant (the default — steering also needs `CARLOS_STEERING_ZONE_ID` in the box env). |
+| `steering_record_names` | Name bound on that grant, e.g. `["*.oncarlos.com"]`. Empty (default) grants A-record UPSERT/DELETE on the WHOLE zone, apex included — set it. |
 | `ami_name_pattern` | AMI name filter (default `debian-13-arm64-*`). |
 | `ami_owner` | AMI owner account (default `136693071363`, Debian). |
+| `alerts_email` | Email for the host's `MemAvailablePercent < 15% for 3 min` alarm (memory-pressure spec §2.4). The module creates a same-region SNS topic + subscription per host (an alarm cannot notify a topic in another region). Empty (default): no topic, no alarm. Set it only once the box is publishing — missing data is treated as breaching. The `cloudwatch:PutMetricData` grant on namespace `Carlos/Host` is unconditional, so the agent's memwatch duty publishes either way. |
 | `enable_auto_recovery` | Arm the EC2 auto-recovery alarm (HA ladder rung 0) — a system-status-check failure recovers the instance onto healthy hardware, same instance id, EIP and volumes. Default `true`; set `false` only where an external supervisor owns recovery. |
 
 Outputs: `eip_public_ip` (point your DNS here), `instance_id`,
 `security_group_id` (for sibling services that admit fleet traffic
 only), `role_arn`, `role_name`, `ami_id`.
 
-Not a module: Tito's `svc/pdf` box stays in `infra/tito/svc-pdf.tf` — it
+`README.md` in the module directory is the other half: what to put on the
+box once tofu has made it, and what to tell it. That runbook used to live
+only in the private infrastructure repo, which is how one deployment came to
+triple its fleet with no committed way to bring a box up.
+
+### Two things to know before you apply
+
+**Default VPCs.** With `vpc_id` unset the module builds the security group
+in the region's default VPC and lets EC2 pick that VPC's default subnet.
+Plenty of accounts no longer have one — deleting them is ordinary CIS
+hygiene — and without a default VPC the apply fails **half-way through**,
+after the buckets, the role and the instance profile already exist, with
+`VPCIdNotSpecified: No default VPC for this user`. The module now checks at
+plan time and tells you to pass `vpc_id`/`subnet_id`, which is the whole fix.
+
+**The SSM grant is wider than `ssm_parameter_arn` suggests.** Session Manager
+is the only admin path to these boxes, so the module attaches the AWS-managed
+`AmazonSSMManagedInstanceCore` policy — and that policy grants
+`ssm:GetParameter*` on `Resource: "*"`. On its own, the module's own scoped
+Allow bounds nothing: every host could read every SSM parameter in the
+account, which on one deployment included the root release-signing key,
+readable by an internet-facing edge box. `scope_ssm_parameter_reads` (default
+`true`) adds an explicit Deny on the four parameter-read actions for
+everything outside `ssm_parameter_arn`. It touches no other action, so
+Session Manager is unaffected. If your boxes read a parameter outside that
+pattern, widen the pattern rather than turning the deny off.
+
+Not a module: Tito's `svc/pdf` box stays in Tito's own root (`svc-pdf.tf`) — it
 is deliberately deployment-local (a stateless Gotenberg whose SG admits
 only the fleet, with *no* bucket or parameter grants; statelessness is
 imposed, not promised). Generalise it only when a second deployment
@@ -158,6 +194,98 @@ resource "aws_route53_record" "ie" {
 }
 ```
 
-Copy a `host-init.sh` from `infra/flagship/` or `infra/tito/` as your
-starting point, then `tofu init && tofu plan`. Pin `?ref=` to a tag or
-commit rather than `main` once you're live.
+Then `tofu init && tofu plan`. Write your own `host-init.sh` — the module
+takes its *content*, and the box-side steps it needs to end up performing are
+in `modules/region-host/README.md`.
+
+**Pin `?ref=` to a commit, not to `main`.** The examples above say `main` so
+that they keep working as the modules move, and that is exactly the wrong
+setting for a live deployment: a routine `tofu apply` would adopt whatever
+landed upstream since your last one. With one region host that is a small
+risk; with six instantiating the same module it is a fleet-wide change
+nobody decided to make. Pin it, and treat bumping the pin as its own
+deliberate act:
+
+```hcl
+source = "git::https://github.com/carlosframework/platform.git//infra/modules/region-host?ref=f975b47cc88a7c033daab6453111298d3d86d401"
+```
+
+## More than one region
+
+Six regions is the same file six times if you write it that way. One
+deployment measured its own: 743 lines across six region files, 118 each, of
+which 41 differed — about 65% pure duplication, and the duplicated part
+included a value that has to be **different in every file**.
+
+That value is `sibling_staging_arns`, whose only correctness property is
+"every region's data bucket except my own". Maintained by hand it is O(n²)
+edits with nothing checking them: adding one region means editing all six,
+and the failure it invites — a region staging into its own bucket — is
+silent.
+
+Both problems dissolve if regions are data rather than files. One map, one
+`for_each` on each module block, and the mesh as a computed expression:
+
+```hcl
+locals {
+  account = "123456789012"
+
+  # The only thing that changes when you add or remove a region.
+  regions = {
+    ie = { aws_region = "eu-west-1", instance_type = "t4g.medium" }
+    uk = { aws_region = "eu-west-2", instance_type = "t4g.small" }
+    au = { aws_region = "ap-southeast-2", instance_type = "t4g.small" }
+  }
+}
+
+# One provider alias per region, because a bucket and a box are created in
+# the region they live in. This is the one part that stays literal: provider
+# blocks cannot be generated.
+provider "aws" {
+  alias  = "ie"
+  region = local.regions.ie.aws_region
+}
+# ...one per region.
+
+module "region" {
+  for_each = local.regions
+  source   = "git::https://github.com/carlosframework/platform.git//infra/modules/region-host?ref=<sha>"
+  providers = {
+    aws = aws.${each.key}   # see the note below
+  }
+
+  name             = "carlos-myco-${each.key}"
+  sg_description   = "carlos myco ${upper(each.key)} host"
+  iam_name         = "carlos-myco-host-${each.key}"
+  instance_type    = each.value.instance_type
+  root_volume_size = 20
+  user_data        = file("${path.module}/host-init.sh")
+
+  deployment_bucket_arn = module.buckets.deployment_bucket_arn
+  data_bucket_arn       = aws_s3_bucket.data[each.key].arn
+  ssm_parameter_arn     = "arn:aws:ssm:${each.value.aws_region}:${local.account}:parameter/carlos/*"
+
+  # The mesh: every region's data bucket except this one's. Computed, so it
+  # cannot be wrong, and adding a region does not touch this line.
+  sibling_staging_arns = [
+    for code, _ in local.regions : aws_s3_bucket.data[code].arn if code != each.key
+  ]
+}
+```
+
+Adding a region becomes a three-line data change instead of six file edits,
+and a region staging into its own bucket becomes structurally impossible
+rather than something you assert afterwards with a script.
+
+Two honest caveats. Provider aliases cannot be interpolated — `providers = {
+aws = aws.${each.key} }` is not valid HCL — so in practice you either keep
+one small module block per region that passes its own provider into a shared
+inner module, or generate the root from your own templating. And
+`deployment-buckets` makes a deployment+data *pair*, while a deployment has
+exactly one deployment bucket, so the per-region data buckets in the sketch
+above are plain `aws_s3_bucket` resources with the four settings
+`deployment-buckets` would have applied (versioning, encryption, public
+access block, ownership controls).
+
+Neither caveat changes the shape: regions are data, the mesh is computed,
+and the thing you edit when the fleet changes is a map.

@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -559,6 +560,39 @@ func newTestServiceAwake(t *testing.T, host string) *Service {
 	}
 	release()
 	return a
+}
+
+// arrangeAwake drives rt's host to actAwake on an already-built Service via a
+// real beginRequest/release round trip — the same arrange block
+// newTestServiceAwake uses, but against a caller-supplied Service/route
+// instead of building its own.
+func arrangeAwake(t *testing.T, a *Service, rt registry.Route) {
+	t.Helper()
+	release, err := a.beginRequest(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("beginRequest %s: %v", rt.Host, err)
+	}
+	release()
+}
+
+// okHandler is a proxy stand-in that writes 200 OK — for tests asserting
+// only that a request reached the handler, not what a real instance would
+// return.
+func okHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+// armTimer puts one armed schedule row on host, due at next.
+func armTimer(t *testing.T, reg *registry.Registry, host string, next time.Time) {
+	t.Helper()
+	if err := reg.UpsertTimer(registry.Timer{
+		Host: host, Name: "sweep", Kind: "schedule", Spec: "every 5m",
+		Path: "/jobs/sweep", NextAt: next.Unix(), DueAt: next.Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertTimer %s: %v", host, err)
+	}
 }
 
 // waitFor polls until a condition holds — the stop path runs on its own
@@ -1507,6 +1541,226 @@ func TestServeHTTPUnmanagedRouteReturnsFalse(t *testing.T) {
 	}
 	if acquires, _, starts := b.counts(); acquires != 0 || starts != 0 {
 		t.Fatalf("declined routes touched the backend (acquires=%d starts=%d)", acquires, starts)
+	}
+}
+
+// A scheduled tick must not move lastActive: it is the platform's own clock
+// poking the instance, not a visitor. A tick that counted would make any
+// schedule tighter than the idle window a permanent keep-awake.
+func TestServeScheduledDoesNotStampActivity(t *testing.T) {
+	const host = "tick.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt) // a real beginRequest round trip, then release
+
+	a.mu.Lock()
+	before := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	clk.advance(time.Minute)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false for a managed route")
+	}
+
+	a.mu.Lock()
+	after := a.entries[rt.Host].lastActive
+	inflight := a.entries[rt.Host].inflight
+	a.mu.Unlock()
+
+	if !after.Equal(before) {
+		t.Errorf("lastActive moved %v -> %v; a scheduled tick must not count as activity", before, after)
+	}
+	if inflight != 0 {
+		t.Errorf("inflight = %d after delivery, want 0 (the hold is released even though the stamp is not written)", inflight)
+	}
+}
+
+// The other half of the same coin, asserted against the first so the two
+// paths can never quietly become one again — which is the bug this fixes.
+func TestServeHTTPStillStampsActivity(t *testing.T) {
+	const host = "visitor.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	a.mu.Lock()
+	before := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	clk.advance(time.Minute)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://carlos/", nil)
+	if !a.ServeHTTP(rec, req, rt, okHandler()) {
+		t.Fatal("ServeHTTP returned false for a managed route")
+	}
+
+	a.mu.Lock()
+	after := a.entries[rt.Host].lastActive
+	a.mu.Unlock()
+
+	if !after.After(before) {
+		t.Errorf("lastActive did not move on a visitor request (%v -> %v)", before, after)
+	}
+}
+
+// A tick is a wake source and must stay one: an instance asleep when its
+// timer comes due has to be woken by the delivery itself.
+func TestServeScheduledWakesASleepingInstance(t *testing.T) {
+	const host = "asleep.bab.oncarlos.com"
+	a, _, _, _ := testActivator(t, time.Hour) // no entries yet: the host is asleep
+	rt := testRoute(host)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false for a managed route")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200 — the tick must wake the instance, not be refused", rec.Code)
+	}
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("instance is not awake after a scheduled delivery")
+	}
+}
+
+// The guard: a host whose next platform tick is nearer than the idle window
+// stays resident. Sleeping would buy a few minutes of absence at the price of
+// a full checkpoint-and-restore round trip, and then an immediate wake.
+func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
+	const host = "imminent.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// Arm 21 minutes out, then advance the clock 16 minutes: at sweep time
+	// the tick is 5 minutes in the FUTURE — genuinely inside the window, not
+	// merely overdue (that boundary is TestSweepKeepsHostAwakeForAnOverdueTick's
+	// job). A guard that only checked next <= now would wrongly hibernate here.
+	armTimer(t, reg, host, clk.now().Add(21*time.Minute))
+	clk.advance(16 * time.Minute) // lastActive is now well past the window
+
+	a.sweepOnce()
+
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated with a tick due inside the idle window")
+	}
+}
+
+// Beyond the window, the sleep is worth taking.
+func TestSweepHibernatesWhenTheNextTickIsFarOff(t *testing.T) {
+	const host = "faroff.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// Next tick in an hour: well beyond the window.
+	armTimer(t, reg, host, clk.now().Add(time.Hour))
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	waitFor(t, "the host to hibernate with its next tick an hour away", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
+}
+
+// A host with no timer rows is untouched by the guard — the overwhelming
+// majority of instances, and the case that must not regress.
+func TestSweepHibernatesAHostWithNoTimers(t *testing.T) {
+	const host = "untimed.bab.oncarlos.com"
+	a, _, clk, _ := testActivator(t, 15*time.Minute) // no timer rows at all
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	waitFor(t, "a host with no timers to hibernate as it always did", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries[rt.Host] == nil
+	})
+}
+
+// An overdue row (next_at already in the past — the runner has not got to it
+// yet) is the most imminent tick there is, so it holds the host too.
+func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
+	const host = "overdue.bab.oncarlos.com"
+	a, _, clk, reg := testActivator(t, 15*time.Minute)
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// next_at already behind us: the runner will fire it within 15s.
+	armTimer(t, reg, host, clk.now().Add(-time.Minute))
+	clk.advance(16 * time.Minute)
+
+	a.sweepOnce()
+
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated with an overdue tick pending")
+	}
+}
+
+// A host held awake by the guard never reaches a "next wake" to converge on
+// — the same gap the always-awake sidecar case closes. The guard's continue
+// must fall through to the convergence check, not skip it, or a `carlos
+// ship` behind a tick-held host is served stale indefinitely.
+func TestSweepHeldForTickStillConverges(t *testing.T) {
+	const host = "tickheld.bab.oncarlos.com"
+	a, b, clk, reg := testActivator(t, 15*time.Minute)
+	var ver atomic.Value // the live/<host> symlink target; swapped to model a ship
+	ver.Store("v1")
+	a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+	b.execVerFn = func() string { return ver.Load().(string) }
+
+	rt := testRoute(host)
+	arrangeAwake(t, a, rt)
+
+	// A tight schedule: next tick always inside the window, so the guard
+	// holds the host awake on every sweep from here on (an overdue row is
+	// still "inside the window" — more so, if anything).
+	armTimer(t, reg, host, clk.now().Add(5*time.Minute))
+	clk.advance(16 * time.Minute) // idle timeout reached
+
+	a.sweepOnce()
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.state != actAwake {
+		t.Fatal("host hibernated despite an imminent tick — guard not exercised")
+	}
+
+	// Ship: repoint the symlink while the guard still holds the host awake.
+	ver.Store("v2")
+	a.sweepOnce() // starts the grace clock only
+	if a.entryCount() != 1 {
+		t.Fatal("cycled inside the grace window")
+	}
+
+	// Past the grace window: the guard still holds (the tick is now even
+	// more overdue), but convergence must still fire — that's the fix.
+	clk.advance(ConvergeGrace + time.Second)
+	a.sweepOnce()
+	waitFor(t, "a tick-held host to still converge onto the new build", func() bool {
+		return a.entryCount() == 0
+	})
+	if !b.lastProc().isStopped() {
+		t.Fatal("stale instance's process was not stopped")
 	}
 }
 
@@ -4338,8 +4592,9 @@ func waitForFile(t *testing.T, path string, within time.Duration) string {
 }
 
 // Start hands the spawned instance its control socket through the ENVIRONMENT
-// (CARLOS_CONTROL_SOCKET), never as a CLI flag, and starts a purge listener
-// bound to it whenever ExecBackend.Cache is set.
+// (CARLOS_CONTROL_SOCKET), never as a CLI flag, and binds a listener on it.
+// This is the WITH-CACHE case, where that listener also serves the purge
+// verb; the nil-cache sibling below covers the socket existing anyway.
 //
 // The argv assertion is the regression guard: a --control-socket flag makes
 // every app binary that predates this feature exit 2 at startup (Go's flag
@@ -4412,31 +4667,210 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 	}
 }
 
-// A nil ExecBackend.Cache disables the purge listener entirely — no control
-// socket, no CARLOS_CONTROL_SOCKET in the child's environment (there is
-// nothing for it to talk to), no error.
-func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
+// The control channel is no longer the purge channel. It is bound for EVERY
+// exec-backed child, cache or no cache (spec 2026-08-23-scheduled-work-design
+// §7.2 — the scheduled-work verbs are served on it, and a box with no edge
+// cache still runs scheduled work), so a nil ExecBackend.Cache no longer means
+// "no control socket". What it does still mean is no CARLOS_PURGE: nothing on
+// this box can purge anything, and the rule that a variable naming a channel
+// must not be set where that channel does nothing is exactly what makes the
+// two names diverge here.
+//
+// The same spawn now also mints the instance's CARLOS_ADMIN_TOKEN before it
+// reads the env, so the child is handed the same secret the agent presents
+// back to it (NextDue, the tick) and the control socket checks bearers
+// against — nothing minted it before this, which is why the next-due probe
+// silently failed for every console-created instance.
+func TestExecBackendStartWithNilCacheStillBindsControlSocket(t *testing.T) {
 	b := testExecBackend(t) // b.Cache left nil
-	_, envPath := stageRecordingLive(t, b, "no-cache.example.com", "v1")
+	host := "no-cache.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
 
 	rt := registry.Route{
-		Host:   "no-cache.example.com",
+		Host:   host,
 		Kind:   "instance",
 		Socket: filepath.Join(t.TempDir(), "instance.sock"),
 	}
+	wantControlSocket := rt.Socket + ".control"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	proc, _, _ := b.Start(ctx, rt)
+
+	// Same shape as the cached case above: poll for the socket WHILE Start's
+	// health-wait is still running, because the fake binary never binds
+	// rt.Socket and Start's failure path Stops the child, which unlinks the
+	// control socket before Start returns.
+	done := make(chan struct{})
+	var proc Proc
+	go func() {
+		proc, _, _ = b.Start(ctx, rt) // health-wait error from the fake binary is expected here
+		close(done)
+	}()
+
+	found := false
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(wantControlSocket); err == nil {
+			found = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+
+	<-done
 	if proc != nil {
 		defer proc.Stop(context.Background())
 	}
 
-	if _, err := os.Stat(rt.Socket + ".control"); err == nil {
-		t.Fatal("expected no control socket when ExecBackend.Cache is nil")
+	if !found {
+		t.Fatalf("expected control socket %s while Start's health-wait ran — it is bound for every exec child now, cache or not", wantControlSocket)
 	}
-	if got := strings.TrimSpace(waitForFile(t, envPath, time.Second)); got != "<unset>" {
-		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want it unset when there is no cache", got)
+	if got := child["CARLOS_CONTROL_SOCKET"]; got != wantControlSocket {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q", got, wantControlSocket)
+	}
+	if got, ok := child["CARLOS_PURGE"]; ok {
+		t.Fatalf("child CARLOS_PURGE = %q, want it unset when there is no cache to purge", got)
+	}
+
+	minted, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	if err != nil {
+		t.Fatalf("read the instance env file the spawn should have minted into: %v", err)
+	}
+	if len(minted["CARLOS_ADMIN_TOKEN"]) != 64 {
+		t.Fatalf("minted CARLOS_ADMIN_TOKEN = %q, want 64 hex chars", minted["CARLOS_ADMIN_TOKEN"])
+	}
+	if got := child["CARLOS_ADMIN_TOKEN"]; got != minted["CARLOS_ADMIN_TOKEN"] {
+		t.Fatalf("child CARLOS_ADMIN_TOKEN = %q, want the minted %q — the child must hold the same secret the agent presents back to it", got, minted["CARLOS_ADMIN_TOKEN"])
+	}
+}
+
+// fakeTimerStore is the registry subset schedule.Mount needs, stubbed: these
+// tests are about the WIRING (are the verbs mounted, is the bearer the
+// instance's minted token), not about timer semantics — internal/schedule
+// owns those.
+type fakeTimerStore struct{ rows []registry.Timer }
+
+func (f *fakeTimerStore) UpsertTimer(t registry.Timer) error  { f.rows = append(f.rows, t); return nil }
+func (f *fakeTimerStore) DeleteTimer(host, name string) error { return nil }
+func (f *fakeTimerStore) GetTimer(host, name string) (*registry.Timer, error) {
+	return nil, os.ErrNotExist
+}
+func (f *fakeTimerStore) TimersFor(host string) ([]registry.Timer, error) { return f.rows, nil }
+func (f *fakeTimerStore) CountTimers(host, kind string) (int, error)      { return len(f.rows), nil }
+
+// startAndReachControlSocket spawns host through the real Start path and hands
+// the test the control socket's path plus the token that spawn minted, while
+// Start's health-wait is STILL RUNNING — the fake binary never binds rt.Socket,
+// so once Start returns its failure path has already Stopped the child and
+// unlinked the control socket. Returns a stop func the caller must defer.
+func startAndReachControlSocket(t *testing.T, b *ExecBackend, host string) (controlSocket, token string, stop func()) {
+	t.Helper()
+	stageRecordingLiveFullEnv(t, b, host, "v1")
+	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
+	controlSocket = rt.Socket + ".control"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan struct{})
+	var proc Proc
+	go func() {
+		proc, _, _ = b.Start(ctx, rt)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(controlSocket); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	env, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("read minted env file: %v", err)
+	}
+	return controlSocket, env["CARLOS_ADMIN_TOKEN"], func() {
+		cancel()
+		<-done
+		if proc != nil {
+			proc.Stop(context.Background())
+		}
+	}
+}
+
+// The whole point of the generalised control channel: with ExecBackend.Timers
+// set, the scheduled-work verbs are served on the spawned instance's control
+// socket, gated on the token THIS spawn minted into <host>.env. The wrong
+// bearer is a 401 — which keeps out other UNIX users on the box and any
+// unauthenticated dialer, and is all this test claims. It does NOT close the
+// same-uid-sibling gap purge.go documents: a sibling shares the agent's uid,
+// so it can read another instance's 0600 env file and present that token.
+// Per-instance uids are the fix; see purge.go for why the residual is bounded.
+func TestExecBackendStartMountsScheduleVerbsOnControlSocket(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil — the schedule verbs do not need one
+	b.Timers = &fakeTimerStore{}
+	ctl, token, stop := startAndReachControlSocket(t, b, "timers.example.com")
+	defer stop()
+
+	if len(token) != 64 {
+		t.Fatalf("minted CARLOS_ADMIN_TOKEN = %q, want 64 hex chars", token)
+	}
+
+	get := func(bearer string) int {
+		req, err := http.NewRequest("GET", "http://carlos/schedule", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := socketClient(ctl).Do(req)
+		if err != nil {
+			t.Fatalf("dial control socket %s: %v", ctl, err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := get(token); got != http.StatusOK {
+		t.Fatalf("GET /schedule with the minted token = %d, want 200 — the verbs are not mounted", got)
+	}
+	if got := get("not-the-token"); got != http.StatusUnauthorized {
+		t.Fatalf("GET /schedule with a wrong bearer = %d, want 401 — a same-uid sibling could reach this socket", got)
+	}
+	if got := get(""); got != http.StatusUnauthorized {
+		t.Fatalf("GET /schedule with no bearer = %d, want 401", got)
+	}
+}
+
+// Timers is nil-tolerant, and honestly so: the socket is still bound (the
+// channel is per-child now, not per-feature) but nothing answers /schedule.
+// A 404 is the truth for an agent that predates the feature; a socket that
+// wasn't there at all would make the child's CARLOS_CONTROL_SOCKET a lie.
+func TestExecBackendStartWithNilTimersMountsNoScheduleVerbs(t *testing.T) {
+	b := testExecBackend(t) // b.Timers and b.Cache both nil
+	ctl, token, stop := startAndReachControlSocket(t, b, "no-timers.example.com")
+	defer stop()
+
+	req, err := http.NewRequest("GET", "http://carlos/schedule", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := socketClient(ctl).Do(req)
+	if err != nil {
+		t.Fatalf("dial control socket %s: %v — it must exist even with no verbs mounted", ctl, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /schedule with nil Timers = %d, want 404", resp.StatusCode)
 	}
 }
 
@@ -4582,10 +5016,14 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 // gating only on "does the agent SET the var" left a tenant free to set it
 // itself. On a box with no cache the child would then be told a purge channel
 // exists when none does, and an app that trusts CARLOS_PURGE would skip its
-// own invalidation and serve stale content indefinitely.
+// own invalidation and serve stale content indefinitely. CARLOS_PURGE is
+// therefore REMOVED here.
 //
-// CARLOS_CONTROL_SOCKET is the same hole and a worse one: a tenant-chosen
-// socket path is a name the agent never vouched for. Both are removed.
+// CARLOS_CONTROL_SOCKET is the same hole and a worse one — a tenant-chosen
+// socket path is a name the agent never vouched for — but its channel now
+// exists on this box (bound for every exec child, §7.2), so the fix is
+// OVERRIDE rather than removal: the child must be pointed at the socket the
+// agent actually bound, never at /tmp/attacker.sock.
 func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	b := testExecBackend(t) // b.Cache left nil — no purge channel on this box
 	host := "liar.example.com"
@@ -4619,8 +5057,9 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	if got, ok := child["CARLOS_PURGE"]; ok {
 		t.Fatalf("tenant-supplied CARLOS_PURGE=%q survived onto a box with no cache", got)
 	}
-	if got, ok := child["CARLOS_CONTROL_SOCKET"]; ok {
-		t.Fatalf("tenant-supplied CARLOS_CONTROL_SOCKET=%q survived onto a box with no cache", got)
+	if want := rt.Socket + ".control"; child["CARLOS_CONTROL_SOCKET"] != want {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — a tenant must not redirect the control socket, cache or no cache",
+			child["CARLOS_CONTROL_SOCKET"], want)
 	}
 	// Only the agent-owned names are stripped; ordinary tenant config is
 	// untouched.
@@ -5354,5 +5793,136 @@ func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("squatter socket mode after Start = %o, want its own 600 — a socket our child did not bind is never ours to widen", fi.Mode().Perm())
+	}
+}
+
+// The control socket must OUTLIVE the drain. Stop used to close it before the
+// child was even signalled, which made the spec's §7.1 story — an app that
+// re-asserts its once-timers as it winds down, over the §7.2 verbs on
+// CARLOS_CONTROL_SOCKET — a connection-refused during exactly the window the
+// app was told to use it.
+//
+// The test drives the real childProc: a child that traps SIGTERM and stays up
+// until the test releases it, a real edge.ControlListener with a verb
+// mounted, and a request issued strictly between "SIGTERM delivered" and
+// "child exited". It also pins the other half — that the listener is still
+// closed, on this path, once the child is gone.
+func TestChildProcStopKeepsTheControlSocketUpUntilTheChildExits(t *testing.T) {
+	requireUnixSockets(t)
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")     // the child's SIGTERM trap is installed
+	termed := filepath.Join(dir, "termed")   // the child saw SIGTERM
+	release := filepath.Join(dir, "release") // the test lets the child finish
+	script := filepath.Join(dir, "app")
+	// The ready marker is touched AFTER the trap is installed, and the test
+	// waits for it before signalling: a SIGTERM that arrives in the shell's
+	// first few instructions takes the default action and kills the child
+	// outright, and there is no drain window to observe.
+	body := "#!/bin/sh\n" +
+		"trap \"touch '" + termed + "'\" TERM\n" +
+		"touch '" + ready + "'\n" +
+		"while [ ! -f '" + release + "' ]; do sleep 0.02; done\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctlSock := tmpSock(t)
+	ctl, err := edge.ListenControl(ctlSock, "drain.example.com", nil, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /schedule", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+	})
+	if err != nil {
+		t.Fatalf("ListenControl: %v", err)
+	}
+
+	cmd := exec.Command(script)
+	if err := cmd.Start(); err != nil {
+		ctl.Close()
+		t.Fatalf("start the fake child: %v", err)
+	}
+	// The child traps TERM and polls a file inside t.TempDir(). Any t.Fatalf
+	// before the release file is written — the failure this test exists to
+	// produce, among others — leaves it spinning on a directory the cleanup
+	// then deletes, immune to the very signal this test is about: only
+	// SIGKILL ends it, and a red CI run would leak one per attempt.
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
+	go func() {
+		p.err = cmd.Wait()
+		close(p.done)
+	}()
+
+	waitForFile(t, ready, 10*time.Second)
+
+	stopped := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		stopped <- p.Stop(ctx)
+	}()
+
+	// Strictly inside the drain: SIGTERM has been delivered (the child's own
+	// trap says so) and the child has not exited.
+	waitForFile(t, termed, 10*time.Second)
+	if p.Exited() {
+		t.Fatal("the child exited before the drain window could be observed — the test proves nothing")
+	}
+	req, err := http.NewRequest("GET", "http://carlos/schedule", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := socketClient(ctlSock).Do(req)
+	if err != nil {
+		t.Fatalf("control request during the drain: %v — the socket must still answer while the child drains", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("control request during the drain = %d, want 200", resp.StatusCode)
+	}
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Stop never returned after the child was released")
+	}
+	// The close is only deferred, not dropped: a listener left bound to a
+	// socket with no process behind it is the #129 stale-socket wake trap.
+	if _, err := os.Stat(ctlSock); !os.IsNotExist(err) {
+		t.Fatalf("control socket after Stop returned: stat err = %v, want it unlinked", err)
+	}
+}
+
+// The already-exited path takes an early return, and the listener close has
+// to survive it: an instance whose child crashed on its own still leaves the
+// agent holding a bound socket nothing is behind.
+func TestChildProcStopClosesTheControlSocketWhenTheChildIsAlreadyGone(t *testing.T) {
+	requireUnixSockets(t)
+	ctlSock := tmpSock(t)
+	ctl, err := edge.ListenControl(ctlSock, "gone.example.com", nil, nil)
+	if err != nil {
+		t.Fatalf("ListenControl: %v", err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		ctl.Close()
+		t.Fatal(err)
+	}
+	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
+	p.err = cmd.Wait()
+	close(p.done) // the child is gone before Stop is ever called
+
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop on an already-exited child: %v", err)
+	}
+	if _, err := os.Stat(ctlSock); !os.IsNotExist(err) {
+		t.Fatalf("control socket after Stop on an exited child: stat err = %v, want it unlinked", err)
 	}
 }

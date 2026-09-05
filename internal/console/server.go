@@ -21,21 +21,29 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/usage"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 //go:embed templates/*.html
@@ -109,6 +117,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// healthSlug: the Running tab's health-filter links and the hidden
 	// carried-filter field both need a health word's URL form (listquery.go).
 	"healthSlug": healthSlug,
+	// logLines: the Logs tab's window folded into the terminal pane's lines
+	// (logsview.go). The padding is computed across the whole window, so it
+	// has to be one call over all the records, not one per row.
+	"logLines": logLines,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -241,6 +253,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	},
 	"sub": func(a, b float64) float64 { return a - b },
 	"mul": func(a, b float64) float64 { return a * b },
+	"div": func(a, b float64) float64 {
+		if b == 0 {
+			return 0
+		}
+		return a / b
+	},
 	// project is economics.Project (compute.go), exposed so the headline
 	// tiles' month-to-date figures can carry a "projected for the month"
 	// second line — the spec's "month-to-date with projection" promise. Only
@@ -426,8 +444,25 @@ type Config struct {
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry
 	// (view.go) — the same cached handle every reader here already uses.
-	Registry   string
-	Releases   release.Store     // the deployment bucket
+	Registry string
+	Releases release.Store // the deployment bucket
+	// Bucket is that same deployment bucket's NAME — CARLOS_DEPLOYMENT_BUCKET,
+	// the one bucket relationship this console can state as fact.
+	// /fleet/architecture draws the box -> bucket edge from it (archgraph.go's
+	// ArchInput.Bucket). It rides on Config rather than being read from the
+	// environment in the handler because it is a deployment fact, and a
+	// handler reaching for os.Getenv would hide it from every reader of this
+	// struct. "" is legal — a local CARLOS_DEPLOYMENT_DIR deployment has no
+	// bucket name to draw — and simply draws no bucket node.
+	Bucket string
+	// HomeRegion NAMES the deployment's home placement (CONSOLE_HOME_REGION,
+	// e.g. "ie") for consumer pickers (issue #346). It is a NAME, not a
+	// scope: records for the home keep region "" (the unconstrained value
+	// reconcile has always matched) and the create door normalizes this
+	// code to "" on the way in — so the fleet's boxes never see the code
+	// and nothing about placement changes when it is set. "" is legal: the
+	// regions endpoint then reports no home row and an empty default.
+	HomeRegion string
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
 	// nil is a legal deployment: the console runs read-only, the promotion
@@ -515,17 +550,65 @@ type Config struct {
 	// guessing. Normalized (lowercase, trimmed) into Server.delegationZone at
 	// construction, same as RedirectHosts is normalized into `redirects`.
 	DelegationZone string
+	// SteeringHost is the deployment's DNS-steering hostname — the
+	// edge.<apps-domain> name the steering converger keeps one latency A
+	// record per armed edge on (multi-region ingress spec, Part 4). Set only
+	// where the deployment actually steers: cmd/console derives it from
+	// CARLOS_STEERING_ZONE_ID (the same variable the converger reads, so the
+	// console cannot advertise a hostname no pass maintains) plus
+	// PLATFORM_APPS_DOMAIN. "" — every deployment today — leaves custom-domain
+	// guidance byte-for-byte what it has always been. Normalized (lowercase,
+	// trimmed, no trailing dot) into Server.steeringHost at construction.
+	SteeringHost string
+	// MailProvisioner is the backend the email doors provision against. nil
+	// disables every email door — a deployment with no SES estate is a valid
+	// deployment, and the doors must 404 rather than panic.
+	MailProvisioner mail.Provisioner
+	// DNSWriter publishes durable records for platform sending domains. nil
+	// means platform domains behave like custom ones: records are emitted for
+	// the member instead of published.
+	DNSWriter dnsrec.Writer
+	// MailDeployment carries the region, the platform suffix, the DMARC rua
+	// and the SNS topic.
+	MailDeployment mail.Deployment
+	// MailOperators are the addresses allowed to drive the email pause/cap
+	// door (CARLOS_MAIL_OPERATORS, apimail.go): pausing or resuming a
+	// tenant's sending, and raising its daily cap above what its tier
+	// grants automatically. Its own list rather than StoreOperators' or
+	// console ownership, for the same reason StoreOperators is its own
+	// list (that field's doc comment): the authority here is specific to
+	// this deployment's shared SENDING REPUTATION, not to spending its
+	// cloud bill, and the two should be grantable to different people.
+	// Empty is fail-closed — nobody may pause, resume or raise a cap
+	// through this door. Automatic abuse enforcement (mailcounts.go) is
+	// unaffected either way: it calls mail.SetPaused directly, never
+	// through this door.
+	MailOperators []string
 }
 
 // Server is the console's http.Handler.
 type Server struct {
-	cfg       Config
-	store     *Store
+	cfg   Config
+	store *Store
+	// claims folds the deployment's domain claims for the read paths — the
+	// Settings render and the domains list door — reading only the claims
+	// whose bucket stamp moved since the last fold (#173). Process-lifetime
+	// and safe for concurrent handlers; see domains.ClaimCache.
+	claims    domains.ClaimCache
 	km        *Keymail
 	mux       *http.ServeMux
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// cliRoles is pattern -> allowed roles, recorded by cliRoute as it
+	// registers each /api/cli/ door (authcli.go). Written once, during
+	// registerCLIRoutes, before the server serves anything, and only read
+	// afterwards. It exists for two readers: the coverage tests, which
+	// assert that every door names its roles and that the closed ones stay
+	// closed, and the services API, which hands an operator the door list
+	// for the role they just granted so they can see what they gave away
+	// without reading a spec.
+	cliRoles map[string]svcrole.Set
 	// redirects is cfg.RedirectHosts, normalized (lowercase, no port) into a
 	// lookup set — ServeHTTP checks it before the mux sees the request.
 	redirects map[string]bool
@@ -566,6 +649,24 @@ type Server struct {
 	ceClient     *costexplorer.Client
 	ceWarnOnce   sync.Once
 	ceDisabled   bool
+	// The infrastructure inventory seam (infrapass.go), built exactly like
+	// the Cost Explorer seam above it: tests set inventory to a fake, the
+	// real path lazily constructs an awsinv.Provider once. infraDisabled
+	// latches an auth-shaped failure off for the process — a deployment
+	// with no inventory IAM grant answers "ungranted" once, not hourly.
+	// Unlike ceDisabled above, this one IS reached from more than the
+	// single-goroutine hourly ticker: loadInventory reads it to serve an
+	// HTTP handler, and the refresh door (a later task) calls infraPass
+	// directly from another — so it is atomic.Bool, not a plain bool.
+	inventory     func(ctx context.Context) (infraview.Inventory, error)
+	infraOnce     sync.Once
+	infraProvider infraview.Provider
+	infraDisabled atomic.Bool
+	// infraRefreshing single-flights concurrent refresh-door callers
+	// against EACH OTHER only — it says nothing about the ticker, which is
+	// why infraDisabled above needs its own atomicity and this field
+	// cannot stand in for that fix.
+	infraRefreshing atomic.Bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing
@@ -592,6 +693,155 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// steeringHost is cfg.SteeringHost, normalized once here — see
+	// dnsTargets, the one reader.
+	steeringHost string
+	// snsVerify is the SES ingest door's test seam (sesevents.go) — nil
+	// means "do the real signature verification", which fetches the signing
+	// certificate over the network. The seam covers signature verification
+	// ONLY: it never substitutes for the TopicArn or SigningCertURL checks,
+	// which every caller — production and test alike — runs for real.
+	snsVerify func(snsEnvelope) error
+	// snsCerts caches a verified signing certificate's RSA public key by URL
+	// (sesevents.go) — otherwise every request bearing the deployment's
+	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch
+	// and full chain verification. Zero value is ready to use.
+	snsCerts snsCertCache
+	// refusedTopics bounds the SES ingest door's refusal log (sesevents.go's
+	// logRefusedTopic): the door is unauthenticated and internet-reachable,
+	// so the diagnostic has to be rate-limited rather than omitted. Zero
+	// value is ready to use.
+	refusedTopicsMu sync.Mutex
+	refusedTopics   map[string]time.Time
+	// edgeFold caches the deployment's folded live edge addresses — every
+	// box's control/edges/<box>.json joined against its status snapshot —
+	// so the guidance strings can name every armed edge rather than only
+	// the ones this console's own PLATFORM_EDGE_IPS lists. Cached because
+	// dnsTargets is on the request path and is called once PER CLAIM inside
+	// the domains-list loop: an uncached fold would put a LoadBoxes sweep
+	// plus one Get per edges file behind every row of every listing. Zero
+	// value is ready to use.
+	edgeFold edgeFoldCache
+	// foldEdgeIPs is edgeFoldCache's test seam: nil means the real fold
+	// over cfg.Releases (s.realFoldEdgeIPs). Tests inject a counter so the
+	// TTL can be proven without a bucket, the same way storeSizer and
+	// ceCosts stand in for AWS above.
+	foldEdgeIPs func(ctx context.Context) []string
+}
+
+// edgeFoldTTL is how long one fold of the deployment's edges files stands
+// for. Edges arm and retire on the scale of a deployment, not a request, and
+// every box republishes its own file on a 5min+jitter loop — so a minute is
+// far below the rate at which the answer can actually change while still
+// keeping the domains-list door off the bucket for all but one request a
+// minute.
+const edgeFoldTTL = time.Minute
+
+// edgeFoldTimeout bounds one fold, mirroring the agent's own closure.
+// dnsTargets takes no context of its own (it is called from deep inside view
+// assembly), so without this a hung store would stall the domains-list door
+// indefinitely rather than degrading to the configured list.
+const edgeFoldTimeout = 30 * time.Second
+
+// edgeFoldCache is the folded set plus the instant it was folded. The mutex
+// is held ACROSS the refresh deliberately: it is what makes concurrent
+// callers share one fold instead of stampeding the bucket, and the fold is
+// bounded by edgeFoldTimeout so the worst case is a bounded wait, not a
+// wedge.
+type edgeFoldCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	ips []string
+}
+
+// dnsTargets is what every custom-domain guidance string in this console is
+// built from (view.go's domainGuidance): the deployment's edge addresses and
+// its steering hostname, read from ONE place so the app page, the Settings
+// page and the /domains API can never disagree about where a member should
+// point DNS.
+func (s *Server) dnsTargets() DNSTargets {
+	return DNSTargets{EdgeIPs: s.edgeIPs(), SteeringHost: s.steeringHost}
+}
+
+// edgeIPs is the deployment's edge addresses as this console will tell a
+// member to point at: the operator's configured list UNIONED with the live
+// fold, configured addresses first.
+//
+// Union, not replacement, in both directions. A console whose bucket read
+// fails still offers PLATFORM_EDGE_IPS rather than none — an empty guidance
+// string is worse than a partial one. And a multi-region deployment's other
+// edges appear even though this console's env var predates them, which is
+// the whole point: the same set the domains reconcile pass now judges
+// "pointing" against, so guidance and verdict cannot disagree.
+func (s *Server) edgeIPs() []string {
+	out := append([]string(nil), s.cfg.EdgeIPs...)
+	for _, ip := range s.foldedEdgeIPs() {
+		if ip != "" && !slices.Contains(out, ip) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// foldedEdgeIPs answers the cached fold, refreshing it when it has aged past
+// edgeFoldTTL.
+//
+// A refresh that comes back with NOTHING leaves the previous answer standing:
+// an empty fold is a bucket that could not be read this minute far more often
+// than it is a deployment that lost every edge, and emptying the set would
+// silently narrow the guidance every member is shown. The timestamp still
+// moves, so a persistent outage costs one bounded attempt per TTL rather than
+// one per request.
+func (s *Server) foldedEdgeIPs() []string {
+	c := &s.edgeFold
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < edgeFoldTTL {
+		return c.ips
+	}
+	fold := s.foldEdgeIPs
+	if fold == nil {
+		fold = s.realFoldEdgeIPs
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), edgeFoldTimeout)
+	defer cancel()
+	ips := fold(ctx)
+	c.at = time.Now()
+	if len(ips) > 0 {
+		c.ips = ips
+	}
+	return c.ips
+}
+
+// realFoldEdgeIPs folds the deployment bucket's edges files. env is nil here,
+// not cfg.EdgeIPs: edgeIPs above does the union, so the configured list is
+// added exactly once and the cache holds only what was actually read from the
+// bucket — which is what lets an empty fold be recognised as a failed read.
+// Sorted so a listing's guidance sentence does not reshuffle between calls on
+// the store's arbitrary iteration order.
+func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
+	if s.cfg.Releases == nil {
+		return nil
+	}
+	ips := edgesfile.EdgeIPs(ctx, s.cfg.Releases, nil, time.Now())
+	slices.Sort(ips)
+	return ips
+}
+
+// normalizeSteeringHost lowercases, trims and shape-validates the steering
+// hostname (Config.SteeringHost). Same posture as normalizeDelegationZone
+// below and for the same reason: a value that is not a legal hostname
+// degrades to "" — guidance keeps the A-record form, which always works —
+// rather than being pasted verbatim into a sentence every member of this
+// deployment is shown. Loud, because a deployment that armed steering and
+// typo'd the variable would otherwise mislead silently.
+func normalizeSteeringHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), ".")))
+	if h != "" && !provision.ValidHostShape(h) {
+		log.Printf("console: steering hostname %q is not a valid domain — custom-domain guidance keeps the A-record form", raw)
+		return ""
+	}
+	return h
 }
 
 // normalizeDelegationZone lowercases, trims, and shape-validates raw (from
@@ -665,6 +915,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// goroutines and buffers without bound.
 		shipSem:        make(chan struct{}, 2),
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
+		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
 	}
 	if s.km != nil {
@@ -684,6 +935,14 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
+	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
+	// registered WITHOUT a method prefix, for the reason spelled out below
+	// the economics doors: a "GET /path" pattern answers a POST with 405 +
+	// Allow, which distinguishes this route from an unrouted one to anyone
+	// who merely guessed the URL — the exact probe the gate exists to
+	// prevent. Each handler checks r.Method itself, first thing.
+	s.mux.HandleFunc("/fleet/architecture", s.handleArchitecture)
+	s.mux.HandleFunc("/fleet/architecture/refresh", s.handleArchitectureRefresh)
 	// Per-account table (Task 14): same gate, its own search/filter/cursor
 	// controls (econlistquery.go) over the same LoadEconomics rows.
 	s.mux.HandleFunc("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
@@ -699,12 +958,17 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
 	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
 	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
+	s.mux.HandleFunc("/api/economics/backhaul", s.handleAPIEconomicsBackhaul)
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
 	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
+	// The email API's nine doors (apimail.go, tenant-email task 17) —
+	// registered separately from registerCLIRoutes because this task's file
+	// scope is server.go and apimail.go only.
+	s.registerEmailRoutes()
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
@@ -723,10 +987,21 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
+	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
+	// GET renders the current (or default) channel list as an editable
+	// form; POST goes through the same guarded path the API PUT does.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettings)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettingsSave)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
+	// The pending-change doors (pendinghandlers.go, release pipelines v2 §4):
+	// confirm is member-gated with the passkey step-up LAST, reject is the
+	// proposer's or an owner's and deliberately carries no step-up — refusing
+	// authority is not exercising it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pending/{id}/confirm", s.handlePendingConfirm)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pending/{id}/reject", s.handlePendingReject)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
@@ -735,6 +1010,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// The control-plane flag's two directions, both browser-only and both
+	// owner-only. Clearing is passkey-gated, setting is not — the asymmetry
+	// is spec §6's, and there is deliberately no API sibling for either
+	// (controlplane.go).
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
@@ -760,6 +1041,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/members/remove", s.handleRemoveMember)
 	s.mux.HandleFunc("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
 	s.mux.HandleFunc("POST /a/{sqid}/delete", s.handleDeleteAccount)
+	// The service-credential pane's writes (svcpage.go, issue #220):
+	// owner-only, and create/rotate behind passkey step-up besides. Revoke
+	// deliberately is NOT — it is the emergency control, and it must not sit
+	// behind a round trip that fails closed. See svcpage.go's doc comment.
+	s.mux.HandleFunc("POST /a/{sqid}/services/new", s.handleServiceCreatePage)
+	s.mux.HandleFunc("POST /a/{sqid}/services/rotate", s.handleServiceRotatePage)
+	s.mux.HandleFunc("POST /a/{sqid}/services/revoke", s.handleServiceRevokePage)
 	s.mux.HandleFunc("GET /a/{sqid}/trash", s.handleTrash)
 	s.mux.HandleFunc("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
 	s.mux.HandleFunc("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
@@ -770,9 +1058,25 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// still land somewhere sensible rather than 404ing.
 	s.mux.HandleFunc("GET /apps", s.handleLegacyApps)
 	s.mux.HandleFunc("GET /apps/{app}", s.handleLegacyApp)
+	// "ok <build>" — the build comes from THIS PROCESS (ldflags, at link
+	// time), which is the whole point: X-Carlos-Version is stamped by the
+	// edge from the route row, so it reports the version adoption INTENDED
+	// from the moment the symlink moves, whether or not anything restarted.
+	// `carlos deploy` polls this instead for any app declaring a build probe.
+	//
+	// "ok" stays the first token: internal/vet and the edge health probe read
+	// this endpoint and check status, not body, but keeping the prefix means
+	// a human or a script eyeballing it sees what it always saw.
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
+		fmt.Fprintln(w, "ok", version.Build)
 	})
+	// SES event ingest (sesevents.go, tenant-email spec §9): UNAUTHENTICATED,
+	// like healthz above — SNS is not a signed-in member, so there is no
+	// session, no CSRF and no owner check ahead of it. Its whole security
+	// model lives inside handleSESEvents: a TopicArn allowlist, a
+	// label-aware SigningCertURL host check, and a verified signature,
+	// all run before any field of the message is trusted.
+	s.mux.HandleFunc("POST /api/ses/events", s.handleSESEvents)
 	// Catch up on accounts minted outside this database — `carlos accounts
 	// create` writes the bucket manifest and the registry row and never opens
 	// console state. Startup is the natural place: the account switcher, the
@@ -883,6 +1187,22 @@ type page struct {
 	Events          []Event         // app page: recent console actions, newest first
 	CanPromote      bool            // a signing key is configured on this host
 
+	// Pending is the app page's pending-changes card (release pipelines v2
+	// §4, pendinghandlers.go): every unexpired, unexecuted change this app
+	// has, oldest first — a proposed promote, policy edit or fast-track,
+	// with its quorum progress and the confirm/reject buttons that post to
+	// Task 8's routes.
+	Pending []PendingChangeView
+
+	// The pipeline settings page (pipelinepage.go), GET/POST
+	// /a/{sqid}/apps/{app}/pipeline: PipelineRows is the current (or
+	// mid-edit draft) channel list as editable form rows, indexed ch.<i>.*;
+	// PipelineIsDefault is whether it's still the untouched one-channel
+	// default a fresh app is created with, which is when the two starter
+	// templates (Edge → Production, Full ladder) are worth offering.
+	PipelineRows      []PipelineFormRow
+	PipelineIsDefault bool
+
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
 	// server-side (attachCommands) because the host shape comes from the
@@ -927,6 +1247,25 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
+	// only on paths this handler never takes; the two SVGs are pre-rendered
+	// in Go rather than assembled in the template because the layout has to
+	// be deterministic and testable as a whole.
+	//
+	// Two of them because the page is two pictures: ArchSVG is the CARLOS
+	// deployment, ArchRestSVG is whatever else the account is carrying
+	// (archestate.go). Neither is ever the other's summary — both are drawn
+	// in full.
+	//
+	// ArchBoxesUnread is why the box list is empty: an empty Boxes with a
+	// failed fleet/host read behind it must say "could not be read", never
+	// "no box has reported". The distinction cannot be made from Boxes
+	// alone — both cases are len 0 — so the handler carries it here.
+	Arch            *ArchView
+	ArchSVG         template.HTML
+	ArchRestSVG     template.HTML
+	ArchBoxesUnread bool
 
 	// /fleet/economics: the operator unit-economics dashboard (Task 13),
 	// from LoadEconomics (economicsview.go). nil only on a rendering path
@@ -1025,6 +1364,27 @@ type page struct {
 	// never re-derivable from a later view of this same page.
 	RotatedLabel string
 	RotatedToken string
+
+	// The service-credential pane on /a/{sqid}/settings (svcpage.go, issue
+	// #220). Filled ONLY for an owner, which is why the pane needs no new
+	// template condition — it sits inside the {{if .IsOwner}} block that
+	// already exists. A member therefore sees the page WITHOUT the section
+	// rather than with an empty one: an empty section reads as "this account
+	// has no service credentials", a different and possibly false statement.
+	//
+	// Services carries no secret and never can: only a credential's sha256 is
+	// stored, so there is nothing in a listed row to leak. ServicesUnknown
+	// says the listing READ FAILED, so the pane can say so instead of
+	// rendering an empty table as "none" — nil is otherwise both answers at
+	// once.
+	Services        []CLIToken
+	ServicesUnknown bool
+	ServiceRoles    []string // the mint form's role choices, from svcrole.All
+	ServiceApps     []string // the mint form's scope choices: this account's apps
+	// ServiceSecret is the once-only block, set ONLY on the response to the
+	// create or rotate POST that produced it — never redirected to, never
+	// flashed (a flash is a cookie, and a credential does not belong in one).
+	ServiceSecret *ServiceSecretView
 }
 
 // IsOwner is the template's one permission question.
@@ -1706,27 +2066,43 @@ func (s *Server) handleSignout(w http.ResponseWriter, r *http.Request) {
 
 // ---- fleet (operator-only) ---------------------------------------------------
 
-// handleFleet serves the private fleet view: everything status/fleet.json
-// carries, server-rendered, for signed-in operators only. Every non-operator
-// path — signed out, signed in but not an operator, or a store error reading
-// the operator bit — gets exactly http.NotFound, the identical response an
-// unregistered URL gets from this mux. Role existence is not probeable: a
-// styled "not found" page (like ownedApp's) would itself reveal that /fleet
-// is a real, gated route, so this deliberately skips renderMessage.
-func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+// operatorOnly is the gate every /fleet page and door shares: signed in,
+// and an operator. Every failure path — signed out, signed in but not an
+// operator, or a store error reading the operator bit — gets exactly
+// http.NotFound, the identical response an unregistered URL gets from this
+// mux. Role existence is not probeable: a styled "not found" page (like
+// ownedApp's) would itself reveal that /fleet is a real, gated route, so
+// this deliberately skips renderMessage.
+//
+// One copy rather than one per handler, because the promise being kept is
+// byte-identity with a missing route — a promise that only survives being
+// written once. ok=false means the response is already written and the
+// caller must return immediately.
+func (s *Server) operatorOnly(w http.ResponseWriter, r *http.Request) (address, rawToken string, ok bool) {
 	addr, raw, ok := s.session(r)
 	if !ok {
 		http.NotFound(w, r)
-		return
+		return "", "", false
 	}
 	isOp, err := s.store.IsOperator(addr)
 	if err != nil {
 		log.Printf("console: IsOperator %s: %v", addr, err)
 		http.NotFound(w, r)
-		return
+		return "", "", false
 	}
 	if !isOp {
 		http.NotFound(w, r)
+		return "", "", false
+	}
+	return addr, raw, true
+}
+
+// handleFleet serves the private fleet view: everything status/fleet.json
+// carries, server-rendered, for signed-in operators only — behind
+// operatorOnly's 404-to-everyone gate above.
+func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.operatorOnly(w, r)
+	if !ok {
 		return
 	}
 	f, err := FleetView(r.Context(), s.cfg.Releases)
@@ -1752,19 +2128,8 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 // same gate as handleFleet, same reasoning: every non-operator path is a
 // plain http.NotFound so the route's existence is not probeable.
 func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	isOp, err := s.store.IsOperator(addr)
-	if err != nil {
-		log.Printf("console: fleet metrics: is-operator: %v", err)
-		http.NotFound(w, r)
-		return
-	}
-	if !isOp {
-		http.NotFound(w, r)
 		return
 	}
 	boxes, alerts, err := s.LoadMetrics(r.Context())
@@ -1785,19 +2150,8 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 // (economicspass.go's handleEconomicsScenarioSave/handleEconomicsBillSave)
 // redirect back to.
 func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	isOp, err := s.store.IsOperator(addr)
-	if err != nil {
-		log.Printf("console: economics: is-operator: %v", err)
-		http.NotFound(w, r)
-		return
-	}
-	if !isOp {
-		http.NotFound(w, r)
 		return
 	}
 	view, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
@@ -1880,7 +2234,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.cfg.EdgeIPs)
+		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.dnsTargets())
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -1941,6 +2295,12 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.HasApps = n > 0
+	// The service-credential pane (svcpage.go), owners only — see page's
+	// Services field for why a member gets no section rather than an empty
+	// one.
+	if role == RoleOwner {
+		s.servicePane(&p, acct)
+	}
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -2009,7 +2369,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
 	// another chance. Best-effort — a page view never fails on it.
 	s.ensureAccountManifest(r.Context(), acct)
-	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.cfg.EdgeIPs)
+	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.dnsTargets())
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -2021,7 +2381,50 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	s.applyPipelineView(r.Context(), p.Detail, acct)
 	return p, acct, true
+}
+
+// applyPipelineView is the one place a single app's view becomes
+// pipeline-aware (release pipelines v2 §2, §5) — deliberately not inside
+// Assemble (AppView.Pipeline's own doc comment: the account home page calls
+// Assemble for a whole app list and never reads Ladder or Pipeline, so a
+// pipeline GET per app there would be a bucket read nobody looks at; appPage
+// is the one place every app-scoped handler funnels through).
+//
+// It corrects each ChannelView's BakedUntil from the pipeline's OWN window
+// (holdWindow) in place of the legacy per-app table Assemble already
+// computed — the fix for the Task 9 review's disagreement between the
+// Channels table and the pipeline card, both of which read Channels — and
+// then rebuilds Ladder from those corrected channels, so the two can never
+// disagree again by construction. Best-effort and view-only, like every
+// other read in this family: an unreadable pipeline degrades the render to
+// the legacy ladder rather than failing the page.
+func (s *Server) applyPipelineView(ctx context.Context, view *AppView, acct *Account) {
+	ctx, cancel := context.WithTimeout(ctx, pipelineStoreTimeout)
+	defer cancel()
+	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, view.App)
+	if err != nil {
+		log.Printf("console: app page %s/%s: read pipeline: %v", acct.Sqid, view.App, err)
+		return
+	}
+	if pipe == nil {
+		return
+	}
+	view.Pipeline = pipe
+	now := time.Now()
+	for i := range view.Channels {
+		view.Channels[i].BakedUntil = time.Time{}
+		if view.Channels[i].Err != "" || view.Channels[i].FastTrack {
+			continue
+		}
+		if d := holdWindow(pipe, view.Channels[i].Name); d > 0 {
+			if until := view.Channels[i].PromotedAt.Add(d); now.Before(until) {
+				view.Channels[i].BakedUntil = until
+			}
+		}
+	}
+	view.Ladder = assembleLadder(view.Channels, view.Routes, pipe, now)
 }
 
 // appResourceMetrics sweeps the app's own instances only. The allowlist is
@@ -2096,6 +2499,13 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Events = events
 	}
+	if pcs, err := s.store.PendingChangesFor(acct.ID, app, time.Now()); err != nil {
+		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
+	} else if len(pcs) > 0 {
+		// One pipeline read for the whole card: the rows show the quorum
+		// EXECUTION will require, not the one they were proposed under.
+		p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, app))
+	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }
 
@@ -2111,7 +2521,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
-	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels)
+	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)
@@ -2346,6 +2756,49 @@ func normalizeAppName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
+// validBuildProbe bounds the deploy watch's probe path to what it actually
+// dials: an absolute path, no query, no fragment, no protocol-relative
+// "//host/..." escape, and printable ASCII only (no control characters, no
+// bytes a Go net/http client would refuse or mangle). The watch appends its
+// own cache-busting query parameter (deploy.go), so a probe carrying one
+// would produce a URL with two — and a probe starting "//" (or a full URL)
+// would silently point the watch at another host entirely, which is the one
+// mistake here that could report a DIFFERENT deployment's build as this
+// one's. The client mirror (validBuildProbe, apps.go) must stay
+// byte-identical to this rule — a typo the server refuses must cost nothing
+// against the create verb's own scarce per-day budget, and a typo the
+// server ACCEPTS but the client refuses would just be a confusing false
+// refusal.
+//
+// This is no longer only a create-time gate: the SAME rule is what keeps the
+// deploy watch on-host. runDeploy re-checks the echoed probe with the client
+// mirror before dialing it (deploy.go), so loosening this "just for creates"
+// silently loosens the watch too — and the shape that matters there is a
+// value not starting with "/": "https://" + host + "@evil.example/x" parses
+// host as USERINFO and evil.example as the HOST, which is this comment's
+// "a DIFFERENT deployment's build" failure arriving by a second route.
+func validBuildProbe(p string) bool {
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "?#") {
+		return false
+	}
+	if len(p) > 256 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x21 || p[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// ownerExempt reports whether the #79 owner exemption covers prefix, given
+// the account's own app prefix. It is an allowlist of exactly one prefix: a
+// prefix it has never been told about is NOT exempt, so a third prefix added
+// to claimApp's list is refused for an owner until someone deliberately names
+// it here. See the call site for why that default matters.
+func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
+
 // claimApp claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
@@ -2375,7 +2828,22 @@ func normalizeAppName(name string) string {
 // OBSERVABLE instead of silently trusting the request — a caller that never
 // checks the echo cannot tell "placed" from "claim succeeded, placement
 // silently didn't".
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) (outcome claimOutcome, placed string) {
+//
+// ownerClaim exempts the ACCOUNT-QUALIFIED prefix check below, and nothing
+// else. The guard exists so a stranger cannot inherit objects somebody else
+// shipped — but apps/<sqid>/<app>/ is namespaced BY ACCOUNT, so objects under
+// a given sqid can only be that account's. An OWNER of that account claiming
+// a name under its own prefix is adopting their own release history, which is
+// the whole of issue #79: an app first shipped direct-to-bucket (direct mode
+// skips the claim) could otherwise never be given a row, and so stayed
+// invisible to the console forever with no recovery but deleting its history.
+//
+// It is OWNER, not member: adopting existing release history is an ownership
+// act. It is FALSE for every service principal — a service has no role at
+// all, and an account-scoped one legitimately reaches this function, so
+// without an explicit pin the exemption would hand every CI credential the
+// same power.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string) {
 	if !release.ValidApp(name) {
 		return claimInvalid, ""
 	}
@@ -2410,7 +2878,8 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// of the `accounts migrate -from legacy` that is still owed to those
 	// objects. For a non-ops account the legacy prefix belongs to somebody
 	// else's app and must NOT block the name.
-	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
+	ownPrefix := release.AppPrefix(acct.Sqid, name)
+	prefixes := []string{ownPrefix}
 	if acct.ID == OpsAccountID {
 		prefixes = append(prefixes, release.LegacyAppPrefix(name))
 	}
@@ -2424,9 +2893,26 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if err != nil {
 			return claimStoreFailed, ""
 		}
-		if len(keys) > 0 {
-			return claimTaken, ""
+		if len(keys) == 0 {
+			continue
 		}
+		// The owner exemption is an ALLOWLIST: it NAMES the one prefix it
+		// covers — the account's own, apps/<sqid>/<app>/ — rather than
+		// excluding the one it doesn't. The two forms are identical over
+		// today's two prefixes; they differ in what happens to a THIRD one
+		// added later. Written as an exclusion, any prefix appended to the
+		// slice above would be exempted for an owner by default, fail-open
+		// in a guard whose whole job is refusing. Written this way a new
+		// prefix is refused until someone deliberately adds it here.
+		//
+		// The legacy unqualified prefix (ops only) is therefore outside the
+		// exemption and still refuses whoever is asking: those objects are
+		// owed an `accounts migrate -from legacy`, and a name handed out
+		// over them puts an app in that migration's way.
+		if ownerClaim && ownerExempt(prefix, ownPrefix) {
+			continue
+		}
+		return claimTaken, ""
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
@@ -2451,6 +2937,16 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// account's own manifest is what the agent materializes, and minting
 	// already wrote it.
 	s.ensureAccountManifest(ctx, acct)
+	// Default pipeline (release pipelines v2 spec §2): every fresh claim
+	// gets the one-channel edge default up front, through the ONE place
+	// both doors funnel through — so neither can end up creating an app
+	// that skips it. Best-effort, like the placement write above and for
+	// the same reason: an app that ends up pipeline-less is not broken, it
+	// is the pre-pipelines world (spec §2, "absence means the legacy
+	// ladder") — exactly as safe as every app created before this existed.
+	if _, err := release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, name, release.DefaultPipelineChannels(), addr); err != nil {
+		log.Printf("console: claim %s/%s: set default pipeline: %v", acct.Sqid, name, err)
+	}
 	return claimOK, placed
 }
 
@@ -2468,12 +2964,17 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNewApp is the browser door onto claimApp: the account page's New app
-// form. Any member may claim — creation grants nothing promotion doesn't
-// already gate — and unlike the CLI door it carries no rate limit: a session
-// behind CSRF is not the stolen-credential shape the API budget exists for,
-// and this form is the escape hatch when that budget is honestly spent.
+// form. Any member may claim a FREE name — creation grants nothing promotion
+// doesn't already gate — and unlike the CLI door it carries no rate limit: a
+// session behind CSRF is not the stolen-credential shape the API budget
+// exists for, and this form is the escape hatch when that budget is honestly
+// spent.
+//
+// An OWNER may additionally claim a name whose objects already exist under
+// this account's own prefix (#79, claimApp's ownerClaim). A plain member
+// cannot: adopting existing release history is an ownership act.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, ok := s.account(w, r)
+	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
 		return
 	}
@@ -2491,7 +2992,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
-	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "")
+	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
@@ -2576,26 +3077,79 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
+	// Which gate this promotion meets is the pipeline's answer (release
+	// pipelines v2 §5), so the pipeline is read before any of them. An
+	// unreadable one refuses: "not safely nil" must never fall back to the
+	// legacy ladder under the app that opted out of it.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: promote %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
 	// The stable rung's owner gate fires BEFORE the confirm card: a member
 	// probing an owner-only promote must meet the byte-identical 404, never a
 	// card that concedes the action would otherwise proceed. promoteGate
 	// re-checks this for owners on the confirmed POST; the duplication is the
 	// point — the confirm step must sit strictly between owner 404 and
 	// requireFreshAuth without weakening either.
-	if rung, _ := release.Rung(channel); rung == release.RungStable && role != RoleOwner {
+	//
+	// Legacy path only. A PIPELINED app's channel named "stable" is an
+	// app-defined channel that happens to share a rung's name, and its gates
+	// are the ones its pipeline declares (spec §7: the unconditional
+	// stable-passkey becomes legacy-path-only) — reading the rung table for
+	// it would impose an owner rule the account never asked for and cannot
+	// remove.
+	if rung, _ := release.Rung(channel); pipe == nil && rung == release.RungStable && role != RoleOwner {
 		http.NotFound(w, r)
 		return
 	}
 	if !confirmed(r) {
-		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version)
+		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version, pipe)
 		return
 	}
-	// The rung's own gate, LAST — after membership, after the app check, after
-	// CSRF, and after every refusal that costs nothing. Order is load-bearing:
-	// a non-member must meet the byte-identical 404 before step-up is ever
-	// mentioned, or the redirect into Keymail would confirm what the 404 is
-	// there to hide.
-	if !s.promoteGate(w, r, addr, raw, role, channel) {
+	// The channel's own gate, LAST — after membership, after the app check,
+	// after CSRF, and after every refusal that costs nothing. Order is
+	// load-bearing: a non-member must meet the byte-identical 404 before
+	// step-up is ever mentioned, or the redirect into Keymail would confirm
+	// what the 404 is there to hide.
+	if !s.promoteGate(w, r, addr, raw, role, channel, pipe) {
+		return
+	}
+	// An approvals rule turns the promotion into a proposal — but only now,
+	// with the proposer's presence just proved by promoteGate's step-up,
+	// which is what earns their own confirmation its place in the quorum
+	// (spec §4). Order is checked first, so a proposal that could never
+	// execute never goes out for signatures.
+	//
+	// `pipe != nil` is already implied by a nonzero rule — channelRules
+	// answers the zero ChannelRules for a nil pipeline — and is written out
+	// anyway, because VersionStage below DEREFERENCES the pipeline it is
+	// handed and would panic on nil.
+	if rules := channelRules(pipe, channel); pipe != nil && rules.PromoteApprovals >= 1 {
+		stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version, pipe)
+		if serr != nil {
+			log.Printf("console: promote %s/%s: stage: %v", acct.Sqid, app, serr)
+			back("err", "Could not work out where "+version+" sits in the pipeline. Nothing has been changed.")
+			return
+		}
+		if aerr := release.PipelinePromotionAllowed(pipe, stage, channel); aerr != nil {
+			back("err", "Promote refused: "+aerr.Error())
+			return
+		}
+		// Pin the target channel's head at propose time (spec §4: a head
+		// that moved underneath a proposal invalidates it); "" when the
+		// channel has no pointer yet. An unreadable head refuses — a pin
+		// that cannot be read cannot be recorded.
+		head, herr := s.channelHead(ctx, acct, app, channel)
+		if herr != nil {
+			log.Printf("console: promote %s/%s: read channel %s: %v", acct.Sqid, app, channel, herr)
+			back("err", "Could not read channel "+channel+". Nothing has been changed.")
+			return
+		}
+		kind, msg := s.proposeThenExecute(ctx, acct, app, kindPromote,
+			promotePayload{Version: version, Channel: channel, ObservedHead: head}, rules.PromoteApprovals, addr)
+		back(kind, msg)
 		return
 	}
 	// PromoteOnLadder, not Promote: the ladder is enforced here, not merely
@@ -2662,24 +3216,50 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// of this handler's box-consumed writes — the pointer and, when the
 	// checkbox was ticked, the production flag — in a single bump.
 	s.bumpSerial(ctx)
-	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
+	// Whether the boxes will actually hold this, said the same way the CLI
+	// door's `held` field says it (channelHeld, apicli.go): the window comes
+	// from the pipeline when there is one, and a PIPELINED app never consults
+	// the production flag at all — its bake policy is the pipeline's alone
+	// (spec §3), which is exactly what adopt.go does.
+	if holdWindow(pipe, channel) > 0 && (pipe != nil || baking) {
 		msg += " It goes live everywhere after the safety delay — rollbacks skip it."
 	}
 	back("ok", msg)
 }
 
-// promoteGate applies the gate the TARGET RUNG carries (pipelines spec §3's
-// gate table). Below stable, membership — which the caller has already
-// proved — is the gate, and this waves the promotion through.
+// promoteGate applies the gate the TARGET CHANNEL carries. Which table it
+// reads is the pipeline's answer, and the two are deliberately exclusive:
 //
-// Stable is different in kind: it puts a build in front of every user of the
-// app, so it takes an account OWNER, and a live session is not sufficient
-// proof that the owner is the one asking. A member probing it gets the same
-// 404 a stranger gets, and only then, last of all, is the passkey demanded.
+//	pipe == nil — the legacy ladder (pipelines spec §3's gate table). Below
+//	  stable, membership — which the caller has already proved — is the gate,
+//	  and this waves the promotion through. Stable is different in kind: it
+//	  puts a build in front of every user of the app, so it takes an account
+//	  OWNER, and a live session is not sufficient proof that the owner is the
+//	  one asking.
+//	pipe != nil — the channel's own declared rules (release pipelines v2 §2).
+//	  A passkey rule, or an approvals rule (whose every confirmation is
+//	  passkey-backed, the proposer's included), demands the step-up; a channel
+//	  with neither — and every channel outside the pipeline, canary/* included
+//	  — is waved through on membership. There is no owner rule on this path:
+//	  the pipeline says what a channel costs, and ownership is not one of the
+//	  things it can say (spec §2). That places the weight on WHO MAY WRITE A
+//	  PIPELINE — any member of the account, or an admin-role service
+//	  credential (handleAPIPipelinePut) — so an account that wants a channel
+//	  only its owner can promote onto expresses that as a passkey plus
+//	  approvals, not by naming the channel after a rung.
 //
-// It returns false when it has already written the response — either the 404
-// or the step-up redirect — and the caller must simply return.
-func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, role, channel string) bool {
+// The ORDER is the same on both paths and is the load-bearing part: the
+// byte-identical 404 first, requireFreshAuth strictly last. It returns false
+// when it has already written the response — either the 404 or the step-up
+// redirect — and the caller must simply return.
+func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, role, channel string, pipe *release.Pipeline) bool {
+	if pipe != nil {
+		rules := channelRules(pipe, channel)
+		if !rules.Passkey && rules.PromoteApprovals < 1 {
+			return true
+		}
+		return s.requireFreshAuth(w, r, addr, raw)
+	}
 	if rung, _ := release.Rung(channel); rung != release.RungStable {
 		return true
 	}
@@ -2690,7 +3270,10 @@ func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, 
 	return s.requireFreshAuth(w, r, addr, raw)
 }
 
-// handleRollback swaps a channel back to its previous version.
+// handleRollback swaps a channel back to its previous version. On a pipelined
+// channel it meets that channel's own rules first (see the gate below the
+// confirm card): the same passkey and the same quorum a promotion onto it
+// would meet, because it is the same pointer and the same blast radius.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
@@ -2720,6 +3303,26 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	// Which gate this rollback meets is the pipeline's answer, so it is read
+	// before the confirm card — the same reasoning, and the same order, as
+	// handlePromote.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
+	// The stable rung's owner gate fires BEFORE the confirm card (Task 9
+	// review, IMPORTANT 1 — mirroring handlePromote's own comment on this
+	// exact point): a non-owner member probing a legacy stable rollback must
+	// meet the byte-identical 404, never a card that concedes the action
+	// would otherwise proceed. Legacy path only — a PIPELINED app's channel
+	// named "stable" is governed by its own declared rules below, not this
+	// rung table (pre-existing gap fix, Task 8/9 review).
+	if rung, _ := release.Rung(channel); pipe == nil && rung == release.RungStable && role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
 	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
 	if err != nil {
 		back("err", "Could not read channel "+channel+".")
@@ -2741,6 +3344,50 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	if pinned := strings.TrimSpace(r.FormValue("target")); pinned != "" && pinned != target {
 		back("err", "Channel "+channel+" changed while you were confirming — review the rollback again.")
 		return
+	}
+	// A pipelined channel's own rules gate a rollback exactly as they gate a
+	// promotion (release pipelines v2 §2): a rollback is a pointer write, and
+	// the build it puts in front of every user of the app is one the
+	// channel's rules exist to govern. requireFreshAuth stays LAST, after the
+	// confirm card and the pin — and a channel with no rules, or an app with
+	// no pipeline, behaves exactly as it did.
+	if rules := channelRules(pipe, channel); rules.Passkey || rules.PromoteApprovals >= 1 {
+		if !s.requireFreshAuth(w, r, addr, raw) {
+			return
+		}
+		if rules.PromoteApprovals >= 1 {
+			// Pinned to the version this rollback lands on, and flagged
+			// hotfix: a rollback is out-of-order by nature, so the order
+			// re-check at execution is the one check it must not meet. The
+			// pointer ends up serving the pinned build either way; what
+			// differs from release.Rollback is the shape of the trail it
+			// leaves — a promotion of the older build, confirmed by a
+			// quorum, rather than a history pop.
+			kind, msg := s.proposeThenExecute(ctx, acct, app, kindPromote,
+				promotePayload{Version: target, Channel: channel, Hotfix: true, Rollback: true,
+					ObservedHead: cur.Version},
+				rules.PromoteApprovals, addr)
+			back(kind, msg)
+			return
+		}
+	} else if pipe == nil {
+		// Pre-existing gap (Task 8 review): the legacy ladder's stable rung
+		// carried NO gate at all on this door, while promoteGate takes
+		// owner+passkey for a PROMOTION onto it and the API door 403s a
+		// rollback of it outright — a rollback lands the same pointer write
+		// in front of the same users. Mirror promoteGate's legacy-path shape
+		// exactly: byte-identical 404 for a non-owner (already refused
+		// above, before the confirm card), requireFreshAuth last here — the
+		// re-check below is deliberate duplication of the owner condition
+		// (handlePromote's own comment: the confirm step must sit strictly
+		// between owner 404 and requireFreshAuth without weakening either),
+		// not a second gate. Every other legacy rung is unchanged —
+		// membership alone, as before.
+		if rung, _ := release.Rung(channel); rung == release.RungStable {
+			if !s.requireFreshAuth(w, r, addr, raw) {
+				return
+			}
+		}
 	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
@@ -2868,32 +3515,56 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	// never bakes as "fast-tracked past the bake window", forever.
 	//
 	// Placed HERE, after both owner gates, and not with the cheap refusals
-	// above: HoldFor is pure vocabulary and leaks nothing on its own, but a
+	// above: the window is pure vocabulary and leaks nothing on its own, but a
 	// refusal that fires before the owner check would make this endpoint's
-	// response vary with the channel name for a NON-OWNER, who must see the
-	// byte-identical 404 and nothing else. The mandated order (session → CSRF
-	// → owner 404 → requireFreshAuth LAST) then leaves only this spot. The
-	// cost is a passkey tap spent on a refusal; the alternative is an oracle.
-	if release.HoldFor(release.DefaultHolds, channel) == 0 {
+	// response vary with the channel name — and now with the app's PIPELINE —
+	// for a NON-OWNER, who must see the byte-identical 404 and nothing else.
+	// The mandated order (session → CSRF → owner 404 → requireFreshAuth LAST)
+	// then leaves only this spot. The cost is a passkey tap spent on a
+	// refusal; the alternative is an oracle.
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	// holdWindow, not HoldFor: a pipelined channel's window is its own, for a
+	// name the legacy table may never have heard of — and an app that
+	// declared a 0s bake on a channel has nothing to waive there either.
+	// An unreadable pipeline refuses rather than falling back to the legacy
+	// table, which could offer a waiver on a channel the pipeline gives no
+	// window at all.
+	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	if perr != nil {
+		log.Printf("console: fast-track %s/%s: read pipeline: %v", acct.Sqid, app, perr)
+		back("err", "Could not read the pipeline for "+app+". Nothing has been changed.")
+		return
+	}
+	if holdWindow(pipe, channel) == 0 {
 		back("err", "Channel "+channel+" has no safety delay running — there is nothing to skip.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+	// The head is read here rather than only when a pin is present, because a
+	// proposal has to PIN the build it waives: what gets confirmed must be a
+	// specific version, not "whatever this channel carries whenever somebody
+	// gets round to it".
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+	if err != nil {
+		back("err", "Could not read channel "+channel+".")
+		return
+	}
 	// The card pinned the version whose window it offered to waive; if the
 	// channel has moved since, the waiver must not land on the newcomer.
 	// Pin-present-only, like the rollback pin: a pinless POST waives the
 	// current head, which is FastTrack's own contract.
-	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" {
-		cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
-		if err != nil {
-			back("err", "Could not read channel "+channel+".")
-			return
-		}
-		if cur.Version != pinned {
-			back("err", "Channel "+channel+" changed while you were confirming — review skipping the delay again.")
-			return
-		}
+	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" && cur.Version != pinned {
+		back("err", "Channel "+channel+" changed while you were confirming — review skipping the delay again.")
+		return
+	}
+	// change_approvals covers overriding a channel's bake as well as editing
+	// its entry (spec §2: "one field covers both changing and overriding").
+	// The step-up above already ran, so this proposal counts its proposer.
+	if rules := channelRules(pipe, channel); rules.ChangeApprovals >= 1 {
+		kind, msg := s.proposeThenExecute(ctx, acct, app, kindFastTrack,
+			fastTrackPayload{Channel: channel, Version: cur.Version}, rules.ChangeApprovals, addr)
+		back(kind, msg)
+		return
 	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {
@@ -3073,9 +3744,9 @@ func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) 
 		// host will have to live once they run it.
 		host = "<name>." + sqid + "." + appsDomain
 	}
-	create = "carlos instances create -app " + app + " -host " + host + " -channel " + channel
+	create = "carlos instances create --app " + app + " --host " + host + " --channel " + channel
 	if absent {
-		enable = "carlos instances enable -app " + app
+		enable = "carlos instances enable --app " + app
 	}
 	return create, enable
 }
@@ -3147,20 +3818,38 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
-// promoteChannelOptions is the per-row promote select's option list: the
-// ladder rungs first (so a fresh app with zero channels — nothing in
-// existing — still has somewhere to promote its first release), then any of
-// the app's existing channels not already a rung (canary/* and the like),
-// in their existing order. Ladder rungs are included whether or not the app
-// has them yet — promoting onto a rung that doesn't exist is exactly how it
-// comes to exist.
-func promoteChannelOptions(existing []ChannelView) []string {
-	rungs := []string{release.RungEdge, release.RungBeta, release.RungStable}
-	seen := make(map[string]bool, len(rungs))
-	options := make([]string, 0, len(rungs)+len(existing))
-	for _, r := range rungs {
-		options = append(options, r)
-		seen[r] = true
+// promoteChannelOptions is the per-row promote select's option list.
+//
+// For a pipelined app (pipe != nil), it's the pipeline's own declared
+// channels, IN PIPELINE ORDER — the app's promotion order comes from the
+// pipeline now (spec §5), not the frozen rungs, and offering a rung name a
+// pipelined app never declared would let a member promote somewhere the
+// pipeline itself refuses. Any existing channel outside the pipeline
+// (canary/*, a -hotfix target) is still offered after them, in existing
+// order, for the same reason the legacy path offers canary/*: it is a real,
+// already-published channel, whatever governs promoting onto it.
+//
+// For a legacy app (pipe == nil), it's the ladder rungs first (so a fresh
+// app with zero channels — nothing in existing — still has somewhere to
+// promote its first release), then any of the app's existing channels not
+// already a rung (canary/* and the like), in their existing order. Ladder
+// rungs are included whether or not the app has them yet — promoting onto a
+// rung that doesn't exist is exactly how it comes to exist.
+func promoteChannelOptions(existing []ChannelView, pipe *release.Pipeline) []string {
+	var first []string
+	if pipe != nil {
+		first = make([]string, len(pipe.Channels))
+		for i, c := range pipe.Channels {
+			first[i] = c.Name
+		}
+	} else {
+		first = []string{release.RungEdge, release.RungBeta, release.RungStable}
+	}
+	seen := make(map[string]bool, len(first))
+	options := make([]string, 0, len(first)+len(existing))
+	for _, name := range first {
+		options = append(options, name)
+		seen[name] = true
 	}
 	for _, ch := range existing {
 		if seen[ch.Name] {

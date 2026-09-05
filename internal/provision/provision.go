@@ -42,6 +42,12 @@ type Record struct {
 	CreatedAt time.Time `json:"created_at"`
 	CreatedBy string    `json:"created_by,omitempty"`
 
+	// Move is an in-flight residence move (issue #331, instance-move spec):
+	// present only between move-prepare and the cut's terminal flip, absent
+	// on every record at rest. Additive + omitempty — pre-move records parse
+	// unchanged. Written ONLY through SetRecordMove's guarded transitions.
+	Move *MoveState `json:"move,omitempty"`
+
 	// --- shape fields (2026-08-10 route-records design §3) --------------
 	// Every one is omitempty with a zero value that reproduces the mint
 	// reconcile hardcoded before they existed: a record written by an older
@@ -96,6 +102,25 @@ type Record struct {
 	// instanceListRecord.Health) that a deployed CLI parses — that surface
 	// is shipped and keeps the name, this field is new and yields it.
 	Health *Health `json:"probe,omitempty"`
+
+	// --- steering fields (2026-08-23, multi-region ingress design Part 4) --
+
+	// Steering is this route's DNS steering opt-in: "" (default — today's
+	// static per-host answer, and what every record written before this
+	// field existed reads as) or "latency" (a Route53 latency record per
+	// armed edge, converged by the steering housekeeper duty — Tasks 4-6 of
+	// the multi-region-steering plan). A STRING, deliberately, not a bool:
+	// Part 4 names other steering policies as future work, and a string
+	// leaves room for a new value to land without another wire-shape break.
+	// ValidSteering is the door.
+	//
+	// SINGLE-BOX INERT as of this field's introduction (plan Task 2):
+	// nothing reads it yet. It reaches the registry row (routeFor,
+	// convergeOwned) and nothing further — the console door (Task 3) is
+	// what lets a member set it, and the desired-state builder and Route53
+	// converger (Tasks 4-6) are what give a non-empty value any effect, and
+	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
+	Steering string `json:"steering,omitempty"`
 }
 
 // Health is the per-route probe config (HA spec Part II). Zero value =
@@ -323,6 +348,21 @@ func ValidKind(kind string) bool {
 	return false
 }
 
+// ValidSteering pins the record's DNS-steering vocabulary (multi-region
+// ingress design Part 4): "" (no opinion — a route's host resolves exactly
+// as it does today) or "latency" (opt into a Route53 latency record per
+// armed edge). Case-sensitive and closed, the same discipline ValidKind
+// applies to its own vocabulary — "Latency" or "geo" are refused at this
+// door rather than discovered as a steering record the Route53 converger
+// (Tasks 4-6) silently ignores.
+func ValidSteering(s string) bool {
+	switch s {
+	case "", "latency":
+		return true
+	}
+	return false
+}
+
 // MaxUpstreams caps the Addrs set one record may name. The prober probes a
 // host's upstreams SEQUENTIALLY once per interval (internal/edge/prober.go),
 // and every scale figure the multi-upstream design rests on — probe traffic,
@@ -340,6 +380,9 @@ const MaxUpstreams = 16
 func ValidateShape(rec Record) error {
 	if !ValidKind(rec.Kind) {
 		return fmt.Errorf("kind %q: want instance, service or static (empty means instance)", rec.Kind)
+	}
+	if !ValidSteering(rec.Steering) {
+		return fmt.Errorf("steering %q: want \"\" or \"latency\"", rec.Steering)
 	}
 	if rec.Addr != "" {
 		if err := validAddr(rec.Addr); err != nil {
@@ -608,30 +651,192 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 // the record is gone, not a manufactured success for a write that touched
 // nothing.
 func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, region string) error {
+	_, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
+		rec.Region = region
+		return nil
+	})
+	return err
+}
+
+// updateRecord is the one read-CAS-put-one-retry scaffold under both
+// in-place record writers (SetRecordRegion, SetRecordMove): re-reading and
+// re-applying a narrow mutation on a lost race changes nothing about what
+// it meant. Returns the record as written.
+func updateRecord(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error) (*Record, error) {
 	key := RecordKey(acct, app, host)
-	update := func() error {
+	update := func() (*Record, error) {
 		raw, etag, err := s.Get(ctx, key)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var rec Record
 		if err := json.Unmarshal(raw, &rec); err != nil {
-			return fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+			return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 		}
-		rec.Region = region
+		if err := mut(&rec); err != nil {
+			return nil, err
+		}
 		body, err := json.Marshal(rec)
 		if err != nil {
+			return nil, err
+		}
+		if _, err := s.Put(ctx, key, body, etag); err != nil {
+			return nil, err
+		}
+		return &rec, nil
+	}
+	rec, err := update()
+	if errors.Is(err, release.ErrCASConflict) {
+		return update() // one retry on a lost race; a second loss surfaces
+	}
+	return rec, err
+}
+
+// MoveState is the record's in-flight move (issue #331). State is one of
+// the Move* constants; To is the target placement code. ReadyAt is stamped
+// by the source box's preparing→ready promotion, so the tenant can see how
+// stale its freeze-window budget is.
+type MoveState struct {
+	To          string     `json:"to"`
+	State       string     `json:"state"`
+	RequestedAt time.Time  `json:"requested_at"`
+	ReadyAt     *time.Time `json:"ready_at,omitempty"`
+	// UpdatedAt is when the state last changed — stamped by SetRecordMove
+	// itself on every transition that leaves a move in place, so the
+	// console's flat move view can carry one freshness stamp without each
+	// transition re-implementing it.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// The move states, in order. There is no "done" state: the terminal
+// transition flips Region and CLEARS Move in one write — a record at rest
+// never says anything about moves.
+const (
+	MovePreparing = "preparing"
+	MoveReady     = "ready"
+	MoveCutting   = "cutting"
+	// MoveAborting is abort's in-flight half (review round 1): the console
+	// marks it, the SOURCE box deletes the staged copy from the target
+	// bucket and then clears Move — because a staged replica left behind by
+	// a bare clear would win a LATER landing on that box (staging-wins,
+	// backend_exec.go's promoteStagedReplica) with data from an abandoned
+	// move.
+	MoveAborting = "aborting"
+)
+
+// ErrMoveConflict is a transition refused because the record's current move
+// state does not admit it — a second prepare while one is in flight, a cut
+// before ready, an abort after the point of no return. The console maps it
+// to 409; the box treats it as "someone else already advanced this" and
+// re-reads.
+var ErrMoveConflict = errors.New("provision: move state conflict")
+
+// SetRecordMove applies one guarded move transition: the same narrow
+// read-CAS-write with one retry that SetRecordRegion uses (and for the same
+// reason — re-reading and re-applying a transition on a lost race changes
+// nothing about what it meant; an ILLEGAL transition after the re-read is
+// ErrMoveConflict, which is the answer, not a race). mut sees the freshly
+// read record and either mutates it or returns the error that names why it
+// can't.
+func SetRecordMove(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error) (*Record, error) {
+	return updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
+		if err := mut(rec); err != nil {
 			return err
 		}
-		_, err = s.Put(ctx, key, body, etag)
-		return err
+		if rec.Move != nil {
+			rec.Move.UpdatedAt = time.Now().UTC()
+		}
+		return nil
+	})
+}
+
+// The five transitions, each a mut for SetRecordMove. They are the ONLY
+// writers of Record.Move.
+
+// MoveRequest starts a move to region `to`. Refused when one is already in
+// flight — the caller aborts first or waits.
+func MoveRequest(to string, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move != nil {
+			return fmt.Errorf("%w: a move to %s is already %s", ErrMoveConflict, rec.Move.To, rec.Move.State)
+		}
+		if rec.Region == to {
+			return fmt.Errorf("%w: the instance is already in %s", ErrMoveConflict, to)
+		}
+		rec.Move = &MoveState{To: to, State: MovePreparing, RequestedAt: now.UTC()}
+		return nil
 	}
-	if err := update(); errors.Is(err, release.ErrCASConflict) {
-		return update() // one retry on a lost race; a second loss surfaces
-	} else if err != nil {
-		return err
+}
+
+// MovePromoteReady is the source box's preparing→ready promotion.
+func MovePromoteReady(now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move == nil || rec.Move.State != MovePreparing {
+			return fmt.Errorf("%w: ready is only reached from preparing", ErrMoveConflict)
+		}
+		t := now.UTC()
+		rec.Move.State = MoveReady
+		rec.Move.ReadyAt = &t
+		return nil
 	}
-	return nil
+}
+
+// MoveMarkCutting is the console's cut verb: legal only from ready — the
+// tenant freezes writes first, and a cut from preparing would cut over a
+// replica that was never caught up.
+func MoveMarkCutting() func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move == nil || rec.Move.State != MoveReady {
+			return fmt.Errorf("%w: cut is only legal from ready", ErrMoveConflict)
+		}
+		rec.Move.State = MoveCutting
+		return nil
+	}
+}
+
+// MoveAbort marks a move for abort — legal before the point of no return.
+// The clear itself is the source box's (MoveAbortComplete), after it has
+// deleted the staged copy.
+func MoveAbort() func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move == nil {
+			return fmt.Errorf("%w: no move in flight", ErrMoveConflict)
+		}
+		switch rec.Move.State {
+		case MoveCutting:
+			return fmt.Errorf("%w: past the point of no return — the cut completes forward", ErrMoveConflict)
+		case MoveAborting:
+			return fmt.Errorf("%w: already aborting", ErrMoveConflict)
+		}
+		rec.Move.State = MoveAborting
+		return nil
+	}
+}
+
+// MoveAbortComplete is the source box's half of an abort: staging is gone,
+// the move field clears.
+func MoveAbortComplete() func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move == nil || rec.Move.State != MoveAborting {
+			return fmt.Errorf("%w: abort-complete is only legal from aborting", ErrMoveConflict)
+		}
+		rec.Move = nil
+		return nil
+	}
+}
+
+// MoveComplete is the source's terminal act: Region flips to the target and
+// Move clears, in ONE write — every reader that knows nothing about moves
+// sees the old region right up until it sees the new one.
+func MoveComplete() func(*Record) error {
+	return func(rec *Record) error {
+		if rec.Move == nil || rec.Move.State != MoveCutting {
+			return fmt.Errorf("%w: complete is only legal from cutting", ErrMoveConflict)
+		}
+		rec.Region = rec.Move.To
+		rec.Move = nil
+		return nil
+	}
 }
 
 // DeleteRecord retires an instance's route authorization. Object deletion

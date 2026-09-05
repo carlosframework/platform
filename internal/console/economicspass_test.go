@@ -317,7 +317,7 @@ func TestStatementsPassGolden(t *testing.T) {
 	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", "2026-08-10"), usage.EdgeDay{
 		V: 1, Box: "box1", Date: "2026-08-10",
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
-			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9, HopRequests: 1000, HopBytesOut: 5e8},
 		}},
 	})
 
@@ -344,6 +344,10 @@ func TestStatementsPassGolden(t *testing.T) {
 	approxF("instance_hours", st.Meters[usage.MeterInstanceHours], 1.0)
 	approxF("egress", st.Meters[usage.MeterEgressGB], 2.0)
 	approxF("requests", st.Meters[usage.MeterRequests1k], 4.0)
+	// The hop subset rides along as its own meters (#288) — inside egress
+	// (the 2.0 GB above already includes the 0.5 GB), never on top of it.
+	approxF("backhaul", st.Meters[usage.MeterBackhaulGB], 0.5)
+	approxF("backhaul requests", st.Meters[usage.MeterBackhaulRequests1k], 1.0)
 	if st.DaysInMonth != 31 || st.CoveredDays < 1 {
 		t.Fatalf("coverage = %d/%d", st.CoveredDays, st.DaysInMonth)
 	}

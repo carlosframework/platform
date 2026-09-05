@@ -24,6 +24,33 @@ func writeConfig(t *testing.T, dir, body string) string {
 	return path
 }
 
+// useIsolatedConfig isolates an in-process test the way carlosTestEnv
+// isolates a subprocess (e2e_test.go): CARLOS_CONFIG is pointed at a path
+// inside a fresh t.TempDir() where no config exists, which makes walkConfig
+// and configDefault skip discovery entirely — no cwd walk, no global
+// fallback — so a developer's real ~/.carlos/config can never answer for a
+// test. HOME is also set to a separate scratch dir (some paths, like
+// credentialsPath's fallback, still derive from it), and CARLOS_CONSOLE and
+// CARLOS_CREDENTIALS are cleared so neither leaks in from the environment
+// running the test binary.
+//
+// This is deliberately an env override rather than a chdir: t.Chdir forbids
+// t.Parallel(), and CARLOS_CONFIG makes the cwd walk irrelevant for any test
+// that isn't exercising discovery itself. TestConfigDefaultWalk is the one
+// test that genuinely needs the walk, so it builds its own tree with
+// t.Chdir instead of calling this helper.
+//
+// Duplicated wherever package main_test needs the same isolation: this file
+// is package main, e2e_test.go is an external test package, and the two
+// cannot share an unexported helper across the package boundary.
+func useIsolatedConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CARLOS_CONFIG", filepath.Join(t.TempDir(), "config"))
+	t.Setenv("CARLOS_CONSOLE", "")
+	t.Setenv("CARLOS_CREDENTIALS", "")
+}
+
 func TestLoadConfigFile(t *testing.T) {
 	useTempCredentials(t)
 	dir := t.TempDir()
@@ -60,9 +87,23 @@ func TestLoadConfigFile(t *testing.T) {
 	}
 }
 
+// TestConfigDefaultWalk exercises discovery itself — the cwd walk AND the
+// global fallback — so it cannot use useIsolatedConfig's CARLOS_CONFIG
+// override, which disables discovery entirely. Instead it owns one temp
+// tree for the whole test: HOME lives at the tree's root, and the working
+// directory is a descendant of that same root, so both the cwd walk and
+// the global fallback resolve inside the tree this test controls rather
+// than a developer's real ~/.carlos/config.
 func TestConfigDefaultWalk(t *testing.T) {
-	useTempCredentials(t)
-	home := os.Getenv("HOME")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CARLOS_CONSOLE", "")
+	t.Setenv("CARLOS_CREDENTIALS", filepath.Join(home, "credentials"))
+	root := filepath.Join(home, "project")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
 
 	// Nothing anywhere: no default, no error.
 	if c, src, err := configDefault(); err != nil || c != "" || src != "" {
@@ -78,7 +119,6 @@ func TestConfigDefaultWalk(t *testing.T) {
 
 	// A project config anywhere up the cwd walk beats the global, and the
 	// NEAREST project config beats a farther one.
-	root := t.TempDir()
 	writeConfig(t, root, `{"console": "https://outer.example"}`)
 	nested := filepath.Join(root, "cmd", "deep")
 	if err := os.MkdirAll(nested, 0o755); err != nil {
@@ -304,7 +344,7 @@ func TestAuthDefaultVerb(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(cwd, ".carlos", "config")); err != nil {
-		t.Fatalf("-project did not write ./.carlos/config: %v", err)
+		t.Fatalf("--project did not write ./.carlos/config: %v", err)
 	}
 	out.Reset()
 	if err := authDefault(&out, nil); err != nil {
@@ -320,7 +360,7 @@ func TestAuthDefaultVerb(t *testing.T) {
 		t.Fatal("setting an invalid console must fail")
 	}
 	if err := authDefault(&out, []string{"-project"}); err == nil {
-		t.Fatal("-project with no URL must be a usage error")
+		t.Fatal("--project with no URL must be a usage error")
 	}
 	if err := authDefault(&out, []string{"a", "b"}); err == nil {
 		t.Fatal("two positional args must be a usage error")

@@ -1,0 +1,902 @@
+package console
+
+// The structural role gate (spec §3b). Every /api/cli/ door names the roles
+// that may reach it AT REGISTRATION, and a service principal that lacks the
+// role is refused before the handler runs.
+//
+// The order is: bearer -> principal (401) -> role (403) -> scope (404) ->
+// budget (429) -> handler. Role BEFORE scope is deliberate. A role refusal
+// reads neither the account segment nor the database, so it is a constant
+// function of the door and the caller's own role — identical whether the
+// named account exists, belongs to someone else, or belongs to the caller.
+// There is nothing in it to leak. Checking scope first would instead make the
+// pair of answers a membership oracle: 404 for an account you do not hold,
+// 403 for one you do.
+
+import (
+	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"os"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/svcrole"
+)
+
+// mintDoors, fleetDoors and policyDoors are the three families no role may
+// ever reach. Listed as substrings of the registered pattern, because that is
+// the shape the table is keyed on. /api/cli/services/ was a standing guard
+// before those doors existed; it is a live assertion now that they do, and it
+// covers all four of them (create, list, rotate, revoke) with one entry.
+//
+// These lists are the INTENT-level pin, and they exist because closedDoors
+// below is only bookkeeping. closedDoors says "these twelve are registered
+// with the zero Set"; a commit that reopened a door and edited that list in
+// the same breath would stay green. These say WHICH DOORS MAY NEVER OPEN,
+// whatever the registration currently says, so reopening one takes an edit
+// that has to argue with the words next to it.
+//
+// policyDoors is instances-manifest: enabling writes the manifest that bounds
+// which domain, pool, regions and channel an app may ever be brought up on.
+// A credential the app itself holds must not rewrite the bounds it runs
+// inside, which is a fact about the door's subject and not about any role.
+//
+// The email family adds one entry to each list, and both are facts about the
+// door's subject rather than about any role:
+//
+// /email/credentials (create and revoke, one substring) is a MINT door. It
+// is the only door in the whole API that hands a plaintext sending secret
+// back to its caller — store's equivalent seals its secret into config and
+// the console keeps no key to open it. That reply is a standing authority to
+// send as the account's verified domain, it outlives the request, and no
+// on-platform app needs it (enable delivers credentials as env instead). So
+// it belongs beside instance-token and the services family: the caller it
+// exists for is a person.
+//
+// /email/pause is a POLICY door. It is the abuse brake, and the same request
+// raises the tenant's daily cap — the bound the tenant sends inside. A
+// credential must no more raise its own sending cap than rewrite the
+// manifest it runs under.
+var (
+	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
+	fleetDoors  = []string{"/api/cli/fleets/"}
+	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
+)
+
+// closedDoors is the exact set of /api/cli/ patterns registered with the zero
+// Set — the Set that permits nothing, including admin.
+//
+// The list is spelled out rather than derived, and asserted as an EQUALITY,
+// because the two ways of getting this wrong pull in opposite directions. A
+// door that forgot to name its roles must fail (it would be an accidental
+// zero Set, unreachable by every credential, and silently so). A door that
+// must be shut but is not must fail too (it would be an escalation path).
+// Only an equality catches both; "no empty Sets" catches neither, and "these
+// are empty" catches only the first.
+var closedDoors = []string{
+	// A credential may never mint a credential, including itself. This is
+	// the escalation cut of spec §3.
+	"POST /api/cli/apps/{account}/{app}/instance-token",
+	// Enabling instances writes the MANIFEST — standing policy about which
+	// domain, pool, regions and channel the app may ever be brought up on.
+	// A credential the app itself holds must not rewrite the bounds it runs
+	// inside, and none ever has: handleAPIInstanceEnable gates on
+	// apiAccountApp, which could not see a non-person at all. Closing it at
+	// the registration says so where the role table can be read.
+	"GET /api/cli/apps/{account}/{app}/routes",
+	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
+	// The fleet-wide live tenancy read (discussion #11). Shut to every
+	// credential for a reason that is about the door's SUBJECT rather than
+	// any role: the answer names every account's instances on every box.
+	// There is no app-scoped reading of it — narrowing it to the caller's
+	// own account would be a different door answering a different question —
+	// so no service role can be the right holder, whatever roles exist
+	// later. The operator check itself is in the handler, because cliRoute's
+	// Set only narrows service principals and a person always passes it.
+	"GET /api/cli/status/instances",
+	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
+	// human act with a machine's credentials as its output. Same cut.
+	"POST /api/cli/fleets/{account}/new",
+	"GET /api/cli/fleets/{account}",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags",
+	// Minting, rotating and revoking a SERVICE credential is the same cut
+	// seen from the other side: these are the doors that hand out authority,
+	// so a credential must never reach them — not even the admin one, and
+	// not even to rotate itself. Owner-gated inside, for a person.
+	"POST /api/cli/services/{account}",
+	"GET /api/cli/services/{account}",
+	"POST /api/cli/services/{account}/{name}/rotate",
+	"POST /api/cli/services/{account}/{name}/revoke",
+	// Minting a STANDALONE SMTP credential is the same cut again, and the
+	// sharpest case of it: this door's 200 body carries the password in
+	// plaintext, because a standalone credential is displayed once and
+	// nothing else ever will (spec §6b). A service credential that could
+	// call it would convert "may deploy this app" into "may send as this
+	// account's domain" — with no delivery step, no config seal, and no
+	// expiry. Revoke is closed with it for the services family's symmetry:
+	// nothing a service could have minted here exists for it to clean up.
+	"POST /api/cli/apps/{account}/{app}/email/credentials",
+	"DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}",
+	// The email abuse brake. It already resolves an ADDRESS against
+	// CARLOS_MAIL_OPERATORS, which no service principal can hold, so any
+	// role named here would be a registration that lies about who gets in.
+	// It also raises the daily cap in the same request, which is an
+	// authority grant rather than a runtime toggle.
+	"POST /api/cli/apps/{account}/{app}/email/pause",
+	// Moving a route between channels decides what that route SERVES, which
+	// is release authority wearing a config-shaped hat: a credential the app
+	// itself holds must not be able to walk its own route onto a channel
+	// whose rules it never met. Shut for the same reason the manifest door
+	// is — an app may not rewrite the bounds it runs inside.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
+	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
+	// X-Carlos-Version header — the header being the thing that reports a
+	// release before any process has restarted. A credential that could
+	// repoint the probe could therefore make its own deploys report success
+	// over a process that never cycled, which is the precise failure the
+	// probe exists to prevent. Setting it is a person's one-time act.
+	"POST /api/cli/apps/{account}/{app}/build-probe",
+	// The sidecar manifest, shut for the instances manifest's reason and one
+	// of its own. It is standing policy — which domain, pool, regions and
+	// channel a sidecar may ever come up on — and it also carries `args`,
+	// the argv the platform execs after the release binary. A credential the
+	// app itself holds must not be able to rewrite what its own boxes will
+	// exec on its behalf. The five sidecar doors beside it stay open to the
+	// instance role, which is the point of the family: an app process mints
+	// a bot per member, inside bounds a person set.
+	"PUT /api/cli/apps/{account}/{app}/sidecars-manifest",
+}
+
+// TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
+// /api/cli/ half. A door registered with plain mux.HandleFunc would not
+// appear in cliRoles at all; a door registered with an accidental empty Set
+// is unreachable by every service principal. Both are failures worth catching
+// at build time rather than in production.
+func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
+	s := newConsoleFixture(t).srv
+
+	var empty []string
+	for pattern, set := range s.cliRoles {
+		if set.Empty() {
+			empty = append(empty, pattern)
+		}
+	}
+	sort.Strings(empty)
+	wantClosed := append([]string(nil), closedDoors...)
+	sort.Strings(wantClosed)
+	if !reflect.DeepEqual(empty, wantClosed) {
+		t.Errorf("doors registered with an empty role set:\n got %q\nwant %q\n"+
+			"An unexpected empty Set is a door nobody can reach; a missing one is a door that should be shut and is not.",
+			empty, wantClosed)
+	}
+
+	// scanCLISource fails on its own for a door registered outside
+	// cliRoute; this pairs what it DID find against what the running server
+	// recorded. The equality is what makes a walker that silently found
+	// nothing fail too — no magic minimum needed.
+	registered := scanCLISource(t).gated
+	for _, pattern := range registered {
+		if _, ok := s.cliRoles[pattern]; !ok {
+			t.Errorf("%s: the source registers it, the server did not record it", pattern)
+		}
+	}
+	if len(s.cliRoles) != len(registered) {
+		t.Errorf("cliRoles holds %d doors, the source registers %d — the two must be the same set",
+			len(s.cliRoles), len(registered))
+	}
+}
+
+// TestNoRoleReachesAMintFleetOrPolicyDoor is the escalation cut: a credential
+// must never be able to mint or rotate a credential — including itself —
+// must never enrol a box, and must never rewrite the policy that bounds what
+// its own app may be brought up as.
+func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
+	s := newConsoleFixture(t).srv
+	var families []string
+	families = append(families, mintDoors...)
+	families = append(families, fleetDoors...)
+	families = append(families, policyDoors...)
+	for pattern, set := range s.cliRoles {
+		for _, closed := range families {
+			if !strings.Contains(pattern, closed) {
+				continue
+			}
+			for _, r := range svcrole.All() {
+				if set.Permits(r) {
+					t.Errorf("%s is reachable by role %q; mint, fleet and policy doors must be closed to every role", pattern, r)
+				}
+			}
+		}
+	}
+}
+
+// exemptFromLegacyPin names doors that permit `instance` DELIBERATELY as new
+// access rather than as legacy reach, and so must not be pinned by
+// TestInstanceRoleMatchesTodaysAppTokenReach.
+//
+// GET /api/cli/apps is the only one. It is scope-scoped rather than
+// role-gated (spec §3a-i): its answer is the caller's OWN binding, nothing
+// else, so every role may ask it. Listing it in `want` below would make that
+// map lie about what LEGACY reach is — an app token could not reach this
+// door before service principals existed, so it is new access granted
+// deliberately, not compatibility being preserved.
+//
+// GET .../domains/{host} is the second, and for the same reason. It is the
+// per-host read (#299 §2e) and it did not exist before service principals,
+// so no app token has ever reached it and listing it in `want` would make
+// that map lie about what LEGACY reach is. The instance role reaches it
+// DELIBERATELY: an app's router refreshes one hostname's managed state with
+// its CARLOS_INSTANCE_TOKEN, which is the entire reason the door was added.
+// It discloses strictly less than the list door beside it — one hostname the
+// caller already owns — so it cannot need a role that list does not have.
+//
+// GET .../features is the third (#347), on the same footing: it did not
+// exist before service principals, and the instance role reaches it
+// DELIBERATELY because the app IS the consumer — its router reads its own
+// switches with its CARLOS_INSTANCE_TOKEN. The same map already rides on
+// the domains list answer that role has always reached, so this discloses
+// nothing the list does not. The WRITE beside it is admin-only, and
+// TestAPIFeaturesRoles pins that an instance credential never reaches it.
+// The three move doors (#331) are the fourth, fifth and sixth, together:
+// they did not exist before service principals, so listing them in `want`
+// would make the legacy map lie. The instance role reaches them
+// DELIBERATELY — the tenant's ROUTER drives a move with the app-held
+// CARLOS_INSTANCE_TOKEN (the residence design's stated caller), and a
+// credential that may already CREATE and DELETE instances (both in `want`)
+// is not gaining authority by relocating one. TestAPIInstanceMoveVerbs
+// pins what the doors themselves refuse.
+//
+// PUT .../domains/{host}/paths is the seventh, and on the same footing: path
+// routing did not exist before service principals, so listing it in `want`
+// would make the legacy map lie. The instance role reaches it DELIBERATELY,
+// to match the READ of the same state (GET .../domains/{host}, exempted
+// above) — an app's router that may read its own published prefix map with
+// its CARLOS_INSTANCE_TOKEN is the writer this door was built for, and a
+// credential that may already attach and detach that hostname is not gaining
+// authority by saying how its traffic splits. The door is owner-gated on
+// account and app and refuses a control-plane app outright, so an instance
+// token can only ever publish its OWN app's map.
+// TestAPIDomainPathsReachesPublishAndInstance pins the contract itself.
+//
+// The five sidecar doors are the eighth through twelfth, on exactly that
+// footing: sidecar members did not exist before service principals, so
+// listing them in `want` would make the legacy map lie. The instance role
+// reaches them DELIBERATELY, and this is the requirement the design was
+// written for — Eleven's app process creates a bot per enrolled member
+// holding no AWS credentials and no box access, with the
+// CARLOS_INSTANCE_TOKEN it already has. A credential that may already
+// CREATE and DELETE instances (both in `want`) is not gaining authority by
+// creating a member that nothing can dial; if anything it is narrower, since
+// a sidecar has no route, no hostname and no inbound path at all. The
+// MANIFEST door is the one held back (svcrole.Set{}, see closedDoors): it
+// carries the argv the platform execs, which is not a thing an app's own
+// credential may rewrite.
+var exemptFromLegacyPin = map[string]bool{
+	"GET /api/cli/apps": true,
+	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
+	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":       true,
+	"GET /api/cli/apps/{account}/{app}/features":                   true,
+	"GET /api/cli/apps/{account}/{app}/regions":                    true,
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/move":      true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
+	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,
+	"GET /api/cli/apps/{account}/{app}/sidecars":                   true,
+	"POST /api/cli/apps/{account}/{app}/sidecars":                  true,
+	"GET /api/cli/apps/{account}/{app}/sidecars/{name}":            true,
+	"DELETE /api/cli/apps/{account}/{app}/sidecars/{name}":         true,
+	"POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake":      true,
+}
+
+// TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
+// §5. kind='app' tokens today reach the instance verbs AND domains AND logs —
+// titogo's router re-attaches every hostname on every reload pass with its
+// CARLOS_INSTANCE_TOKEN. A tidy `instance` role meaning "the instance verbs"
+// would 403 that router on the next console deploy.
+//
+// PUT .../instances-manifest IS ABSENT ON PURPOSE, and its absence is a
+// correction rather than an oversight. The first draft of this list was built
+// from the route registrations filed under "instances" instead of from each
+// handler's actual gate, and it wrongly included the enable door.
+// handleAPIInstanceEnable has always gated on apiAccountApp, which refused a
+// non-person at cliUser with a 401 — no app token has ever reached it. So it
+// is not legacy reach, it is a door that is closed (svcrole.Set{}, see
+// closedDoors) and always was. Do not add it back without first making an app
+// token reach it on a pre-service-principals build.
+//
+// If this test fails because a door moved, that is the point: decide
+// deliberately, then update BOTH this list and the role table.
+func TestInstanceRoleMatchesTodaysAppTokenReach(t *testing.T) {
+	want := map[string]bool{
+		"GET /api/cli/apps/{account}/{app}/instances":           true,
+		"POST /api/cli/apps/{account}/{app}/instances":          true,
+		"GET /api/cli/apps/{account}/{app}/instances/{host}":    true,
+		"PATCH /api/cli/apps/{account}/{app}/instances/{host}":  true,
+		"DELETE /api/cli/apps/{account}/{app}/instances/{host}": true,
+		"GET /api/cli/apps/{account}/{app}/domains":             true,
+		"POST /api/cli/apps/{account}/{app}/domains":            true,
+		"DELETE /api/cli/apps/{account}/{app}/domains/{host}":   true,
+		"GET /api/cli/apps/{account}/{app}/logs":                true,
+	}
+	s := newConsoleFixture(t).srv
+	got := map[string]bool{}
+	for pattern, set := range s.cliRoles {
+		if set.Permits(svcrole.Instance) && !exemptFromLegacyPin[pattern] {
+			got[pattern] = true
+		}
+	}
+	for p := range want {
+		if !got[p] {
+			t.Errorf("%s: role instance does not reach it, but an app token does today", p)
+		}
+	}
+	for p := range got {
+		if !want[p] {
+			t.Errorf("%s: role instance reaches it, but an app token does not today — widening the legacy role", p)
+		}
+	}
+}
+
+// ---- reading the package's own source ---------------------------------------
+//
+// http.ServeMux cannot be enumerated: there is no way to ask a live server
+// which patterns it holds, so a test that wants to prove EVERY door is gated
+// has to read the source that registers them. That is an unusual shape for a
+// test and it earns its place — it is the only thing that catches a door
+// added tomorrow with plain mux.HandleFunc, which is the exact way
+// default-deny would be lost.
+//
+// It is one go/ast pass over every non-test file in the package, not a scan
+// of one file's lines. Both parts of that matter. Package-wide, because the
+// services API arrives in a file of its own with a registration function of
+// its own, and those are the doors that MINT credentials: a scanner that read
+// only authcli.go would report 47 gated doors out of 47 and be silent about
+// them. And AST rather than strings, because a registration split across two
+// lines escapes a substring match, and because a line scanner keying on
+// "s.mux.HandleFunc(" fails the build for any COMMENT that happens to quote
+// it — a standing tax on the wording of the most heavily commented function
+// in the file.
+
+// muxDoor is one pattern registered straight onto the mux, with the handler
+// expression it was given.
+type muxDoor struct {
+	pattern string
+	handler ast.Expr
+}
+
+// cliSource is what that single pass yields.
+type cliSource struct {
+	fset  *token.FileSet
+	funcs map[string]*ast.FuncDecl // by bare name
+	gated []string                 // patterns registered through cliRoute
+	plain []muxDoor                // patterns registered outside /api/cli/
+}
+
+// scanCLISource parses the package and classifies every route registration in
+// it. Anything it cannot classify is an error rather than a silent skip: a
+// registration this test cannot read is a registration it cannot vouch for.
+func scanCLISource(t *testing.T) *cliSource {
+	t.Helper()
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatalf("parse package: %v", err)
+	}
+	pkg, ok := pkgs["console"]
+	if !ok {
+		t.Fatal("package console not found by the parser")
+	}
+	src := &cliSource{fset: fset, funcs: map[string]*ast.FuncDecl{}}
+	for _, f := range pkg.Files {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name != nil && fd.Body != nil {
+				src.funcs[fd.Name.Name] = fd
+			}
+		}
+	}
+	for _, f := range pkg.Files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			// cliRoute is the gate itself. Its own mux.HandleFunc call is
+			// the one registration in the package whose pattern is a
+			// variable rather than a literal, and it is the mechanism these
+			// tests are asserting ABOUT — reading it as a door would be
+			// reading the lock as a way in. It is the only exemption.
+			if fd.Name != nil && fd.Name.Name == "cliRoute" {
+				continue
+			}
+			src.inspect(t, fd.Body)
+		}
+	}
+	return src
+}
+
+func (src *cliSource) inspect(t *testing.T, body *ast.BlockStmt) {
+	t.Helper()
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "cliRoute":
+			if len(call.Args) != 3 {
+				t.Errorf("cliRoute at %s takes %d arguments; this test expects (pattern, allow, handler)",
+					src.fset.Position(call.Pos()), len(call.Args))
+				return true
+			}
+			pattern, ok := stringLit(call.Args[0])
+			if !ok {
+				t.Errorf("cliRoute at %s: pattern is not a string literal, so this test cannot classify it",
+					src.fset.Position(call.Pos()))
+				return true
+			}
+			src.gated = append(src.gated, pattern)
+			if !strings.Contains(pattern, "/api/cli/") {
+				t.Errorf("%s: registered through cliRoute but is not under /api/cli/", pattern)
+			}
+		case "Handle", "HandleFunc":
+			pattern, isLit := stringLit(call.Args[0])
+			// The bypass guard, and the reason this pass is package-wide: an
+			// /api/cli/ door registered anywhere but cliRoute names no roles
+			// and is therefore gated by nothing at all.
+			if isLit && strings.Contains(pattern, "/api/cli/") {
+				t.Errorf("%s at %s: registered with %s, bypassing the role gate",
+					pattern, src.fset.Position(call.Pos()), sel.Sel.Name)
+				return true
+			}
+			if !isMuxRegistration(sel) {
+				return true
+			}
+			if !isLit {
+				t.Errorf("mux.%s at %s: pattern is not a string literal, so this test cannot classify it",
+					sel.Sel.Name, src.fset.Position(call.Pos()))
+				return true
+			}
+			if len(call.Args) == 2 {
+				src.plain = append(src.plain, muxDoor{pattern: pattern, handler: call.Args[1]})
+			}
+		}
+		return true
+	})
+}
+
+// isMuxRegistration reports whether a selector is a call on something's `mux`
+// field — s.mux.HandleFunc and friends — as opposed to any other method that
+// happens to share the name.
+func isMuxRegistration(sel *ast.SelectorExpr) bool {
+	recv, ok := sel.X.(*ast.SelectorExpr)
+	return ok && recv.Sel.Name == "mux"
+}
+
+// stringLit unwraps an argument that is a plain quoted string.
+func stringLit(e ast.Expr) (string, bool) {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// TestAuthCLIFamilyResolvesOnlyPersons is the OTHER half of default-deny.
+// The /auth/cli/ handlers — whoami, revoke, tokens/revoke, accounts (which
+// creates an ACCOUNT) — sit outside cliRoute and need no role bindings,
+// because every one of them that reads a bearer at all gates on cliUser,
+// which answers only for a person's token. That is currently true by
+// construction; this makes it true by test, so the day someone reaches for
+// CLIPrincipal over there the build says so.
+//
+// It asserts over EVERY door the package registers outside /api/cli/, not
+// just the CLI family, because the property is the same one everywhere: a
+// handler the role gate does not stand in front of must not be resolving a
+// service credential. A browser page passes it trivially, which is the
+// correct answer for a browser page.
+func TestAuthCLIFamilyResolvesOnlyPersons(t *testing.T) {
+	src := scanCLISource(t)
+	for _, d := range src.plain {
+		switch h := d.handler.(type) {
+		case *ast.SelectorExpr:
+			assertResolvesOnlyPersons(t, src, d.pattern, src.funcs[h.Sel.Name])
+		case *ast.Ident:
+			assertResolvesOnlyPersons(t, src, d.pattern, src.funcs[h.Name])
+		case *ast.FuncLit:
+			assertBodyResolvesOnlyPersons(t, src, d.pattern, h.Body)
+		default:
+			t.Errorf("%s: handler is neither a named function nor a literal; this test cannot see inside it", d.pattern)
+		}
+	}
+
+	// A concrete presence check rather than a count: the CLI identity family
+	// is the part of this surface the assertion exists for, so name it. If
+	// the walker breaks, or one of these moves under cliRoute without the
+	// move being intended, this says so — where a minimum-length guard would
+	// have gone on passing.
+	seen := map[string]bool{}
+	for _, d := range src.plain {
+		seen[d.pattern] = true
+	}
+	for _, pattern := range []string{
+		"POST /auth/cli/start",
+		"POST /auth/cli/poll",
+		"GET /auth/cli",
+		"POST /auth/cli/approve",
+		"GET /settings",
+		"GET /auth/cli/tokens",
+		"POST /auth/cli/tokens/revoke",
+		"GET /auth/cli/whoami",
+		"POST /auth/cli/revoke",
+		"POST /auth/cli/accounts",
+	} {
+		if !seen[pattern] {
+			t.Errorf("%s: not found as a plain mux registration; either it moved or the walker is broken", pattern)
+		}
+	}
+
+	// The positive half: the three doors of the family that DO read a
+	// bearer must read it through cliUser. Without this the test above
+	// would still pass if a handler stopped authenticating altogether.
+	for _, name := range []string{"handleCLIWhoami", "handleCLIRevoke", "handleCLINewAccount"} {
+		fd, ok := src.funcs[name]
+		if !ok {
+			t.Errorf("%s: not found in the package", name)
+			continue
+		}
+		if !callsSelector(fd.Body, "cliUser") {
+			t.Errorf("%s: does not go through cliUser; a bearer-reading /auth/cli/ door must", name)
+		}
+	}
+}
+
+// assertResolvesOnlyPersons is assertBodyResolvesOnlyPersons with the lookup
+// of a named handler folded in.
+func assertResolvesOnlyPersons(t *testing.T, src *cliSource, what string, fd *ast.FuncDecl) {
+	t.Helper()
+	if fd == nil {
+		t.Errorf("%s: handler function not found in the package", what)
+		return
+	}
+	assertBodyResolvesOnlyPersons(t, src, what, fd.Body)
+}
+
+// assertBodyResolvesOnlyPersons fails if a handler outside /api/cli/ resolves
+// a bearer by any route other than cliUser. CLIPrincipal answers for a
+// SERVICE credential and CLITokenAddress is the raw resolver cliUser wraps;
+// a handler over here calling either one has stopped being person-only, and
+// that is precisely the drift this catches.
+func assertBodyResolvesOnlyPersons(t *testing.T, src *cliSource, what string, body *ast.BlockStmt) {
+	t.Helper()
+	if body == nil {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "CLIPrincipal", "CLITokenAddress", "principalFrom":
+			t.Errorf("%s: resolves a bearer through %s at %s — the /auth/cli/ family must go through cliUser, which answers only for a person",
+				what, sel.Sel.Name, src.fset.Position(sel.Pos()))
+		}
+		return true
+	})
+}
+
+// callsSelector reports whether body calls something named name.
+func callsSelector(body *ast.BlockStmt, name string) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if fn.Sel.Name == name {
+				found = true
+			}
+		case *ast.Ident:
+			if fn.Name == name {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// TestRoleRefusalIsConstantAcrossAccounts is the reason role is checked
+// before scope. The same credential at the same door gets the SAME BYTES
+// whether the account segment names its own account, an account that belongs
+// to someone else, or an account that does not exist at all. Were scope
+// checked first, the 404/403 pair would answer "are you a member of this?"
+// for any account an attacker cared to name.
+func TestRoleRefusalIsConstantAcrossAccounts(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if err := fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	// A publish credential at an OPERATE door.
+	tok := serviceToken(t, fx.st, OpsAccountID, "shipper", "kass", svcrole.Publish)
+
+	var bodies []string
+	for _, acct := range []string{fx.sqid, "cdef", "zzzz"} {
+		status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/"+acct+"/kass/config", tok)
+		if status != http.StatusForbidden {
+			t.Fatalf("publish credential on the config door of %q = %d %s, want 403", acct, status, body)
+		}
+		bodies = append(bodies, body)
+	}
+	for i := 1; i < len(bodies); i++ {
+		if bodies[i] != bodies[0] {
+			t.Errorf("role refusal differs by account:\n own: %s\nother: %s", bodies[0], bodies[i])
+		}
+	}
+	if !strings.Contains(bodies[0], "publish") || !strings.Contains(bodies[0], "operate") {
+		t.Errorf("403 body = %s; it should name the role held and the role the door needs", bodies[0])
+	}
+}
+
+// TestServiceRoleReachesTheDoorItNames: a credential whose role is on the
+// door gets the ANSWER, not merely a non-403. Both halves of the gate have
+// to work for that — the role gate here, and the scope resolution that finds
+// the credential's own account and app without a membership in sight — so
+// this is the one test that says the two compose into a working caller
+// rather than into two refusals that happen to agree.
+func TestServiceRoleReachesTheDoorItNames(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tok := serviceToken(t, fx.st, OpsAccountID, "runner", "kass", svcrole.Operate)
+	status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/kass/config", tok)
+	if status != http.StatusOK {
+		t.Fatalf("operate credential on the config door = %d %s, want 200", status, body)
+	}
+	if !strings.Contains(body, `"bundle"`) {
+		t.Errorf("config body = %s, want the door's own answer", body)
+	}
+}
+
+// TestEveryClosedDoorRefusesAServiceCredential walks the closedDoors list
+// itself and dials every pattern on it with a real service credential over
+// HTTP. Driven off the list rather than off a hand-written set of URLs, so a
+// ninth closed door added later is covered the moment it is registered — and
+// so the list cannot become a claim nobody checks.
+//
+// This is what turns closedDoors from bookkeeping into a property. On its own
+// the list only says "these are registered with the zero Set"; a door that
+// was reopened while the list was edited to match would still be green
+// against it. Here the answer comes from the running server.
+//
+// The credential holds ADMIN, the role most likely to slip through, and it is
+// account-scoped so no app binding can be doing the refusing instead of the
+// role gate. Every answer must be the closed-door 403, whose body is the same
+// bytes at every door (TestClosedDoorRefusalIsItsOwnMessage).
+func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tok := serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin)
+	seen := 0
+	for _, pattern := range closedDoors {
+		method, path, found := strings.Cut(pattern, " ")
+		if !found {
+			t.Fatalf("closedDoors entry %q is not \"METHOD /path\"", pattern)
+		}
+		// Fill the wildcards with things that EXIST where they can, so a 403
+		// is the role gate refusing and not a 404 arriving first. Order is
+		// role before scope, so this is belt and braces.
+		u := strings.NewReplacer(
+			"{account}", fx.sqid,
+			"{app}", "kass",
+			"{fleet}", "edge",
+			"{label}", "box1",
+			"{name}", "hub",
+			"{host}", "web.go.tito.io",
+		).Replace(path)
+		if strings.Contains(u, "{") {
+			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
+		}
+		body := ""
+		if method == http.MethodPost || method == http.MethodPut {
+			body = `{}`
+		}
+		status, _, out := rawReq(t, method, fx.ts.URL+u, tok, body)
+		if status != http.StatusForbidden {
+			t.Errorf("%s = %d %s, want the closed-door 403", pattern, status, out)
+		}
+		if !strings.Contains(out, "closed to service credentials") {
+			t.Errorf("%s body = %s, want the closed-door refusal", pattern, out)
+		}
+		seen++
+	}
+	if seen != len(closedDoors) || seen != 20 {
+		t.Errorf("walked %d closed doors, want all %d (and 20 today: instance-token, the routes door, instances-manifest, sidecars-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read)",
+			seen, len(closedDoors))
+	}
+}
+
+// TestAdminIsRefusedAtAClosedDoor proves the escalation cut end to end, not
+// just in the table. Admin is the union of every role, so it is the one
+// credential most likely to slip through a door that named no roles — and
+// the zero Set has to refuse it too, or "forgot to name a role" would read
+// as "admin-only" rather than as the closure it is.
+func TestAdminIsRefusedAtAClosedDoor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tok := serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin)
+	if status, body := postRaw(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/kass/instance-token",
+		map[string]string{}, tok); status != http.StatusForbidden {
+		t.Fatalf("admin credential minting a token = %d %s, want 403", status, body)
+	}
+	if status, body := postRaw(t, fx.ts.URL+"/api/cli/fleets/"+fx.sqid+"/new",
+		map[string]string{"name": "edge"}, tok); status != http.StatusForbidden {
+		t.Fatalf("admin credential enrolling a fleet = %d %s, want 403", status, body)
+	}
+}
+
+// TestClosedDoorRefusalIsItsOwnMessage: a door no role reaches must not say
+// "this door needs one of []". That renders from the general refusal when
+// Roles() is empty, and it misleads — it implies some role exists that would
+// work, and sends whoever reads it looking for the role that opens the mint
+// door. The closed-door answer is its own sentence, and it is CONSTANT: the
+// same bytes for every role and every account segment, so it discloses
+// neither what the caller holds nor whether the account it named is real.
+func TestClosedDoorRefusalIsItsOwnMessage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if err := fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	admin := serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin)
+	shipper := serviceToken(t, fx.st, OpsAccountID, "shipper", "kass", svcrole.Publish)
+
+	var bodies []string
+	for _, c := range []struct{ tok, acct string }{
+		{admin, fx.sqid}, {shipper, fx.sqid}, {admin, "cdef"}, {shipper, "zzzz"},
+	} {
+		status, body := postRaw(t, fx.ts.URL+"/api/cli/apps/"+c.acct+"/kass/instance-token",
+			map[string]string{}, c.tok)
+		if status != http.StatusForbidden {
+			t.Fatalf("closed door = %d %s, want 403", status, body)
+		}
+		bodies = append(bodies, body)
+	}
+	for i := 1; i < len(bodies); i++ {
+		if bodies[i] != bodies[0] {
+			t.Errorf("closed-door refusal varies with the caller or the account:\n %s\n %s", bodies[0], bodies[i])
+		}
+	}
+	if strings.Contains(bodies[0], "[]") || strings.Contains(bodies[0], "needs one of") {
+		t.Errorf("closed-door refusal = %s; it must not offer a role list, there is no role that works", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "closed to service credentials") {
+		t.Errorf("closed-door refusal = %s; it should say the door is closed to service credentials", bodies[0])
+	}
+}
+
+// TestPersonNeverMeetsTheRoleGate: a person's authority is their membership
+// set, evaluated per request by the handler. The role gate is for service
+// principals only and must be invisible to a human at a terminal — including
+// at the doors only `admin` reaches.
+func TestPersonNeverMeetsTheRoleGate(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tok := cliToken(t, fx, "paul@keymail.dev", "code-role-gate-person")
+	for _, u := range []string{
+		fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/kass/ledgers",
+		fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/kass/config",
+		fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/kass/store",
+		// The zero-Set doors are the ones that matter here. They refuse
+		// EVERY role, so a gate that mistook a person for a service
+		// principal would lock every human out of `carlos instances token`
+		// and `carlos fleets` — the loudest possible regression, and the
+		// one a test named for the person's exemption should be the place
+		// to find covered.
+		fx.ts.URL + "/api/cli/fleets/" + fx.sqid,
+	} {
+		if status, body := getRaw(t, u, tok); status == http.StatusForbidden {
+			t.Errorf("person at %s = 403 %s; the role gate must not see a person at all", u, body)
+		}
+	}
+	for _, u := range []string{
+		fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/kass/instance-token",
+		fx.ts.URL + "/api/cli/fleets/" + fx.sqid + "/new",
+	} {
+		if status, body := postRaw(t, u, map[string]string{"name": "edge"}, tok); status == http.StatusForbidden {
+			t.Errorf("person at %s = 403 %s; a closed door is closed to SERVICE credentials, not to people", u, body)
+		}
+	}
+}
+
+// TestCLIRouteUnauthorizedMatchesCLIUser: the gate's 401 and cliUser's 401
+// are the SAME BYTES. If they differed, "this bearer is a service credential
+// at a person's door" would be distinguishable from "this bearer does not
+// exist" — which is exactly the property the service-principal model exists
+// to hold.
+func TestCLIRouteUnauthorizedMatchesCLIUser(t *testing.T) {
+	fx := newConsoleFixture(t)
+	// /auth/cli/whoami is cliUser's own door; /api/cli/apps is cliRoute's.
+	userStatus, userBody := getRaw(t, fx.ts.URL+"/auth/cli/whoami", "not-a-token")
+	routeStatus, routeBody := getRaw(t, fx.ts.URL+"/api/cli/apps", "not-a-token")
+	if userStatus != http.StatusUnauthorized || routeStatus != http.StatusUnauthorized {
+		t.Fatalf("whoami = %d, apps = %d; want 401 from both", userStatus, routeStatus)
+	}
+	if userBody != routeBody {
+		t.Errorf("401 bodies differ:\ncliUser:  %s\ncliRoute: %s", userBody, routeBody)
+	}
+	// A revoked service credential is the same answer as a fabricated one.
+	tok := serviceToken(t, fx.st, OpsAccountID, "gone", "kass", svcrole.Publish)
+	if err := fx.st.RevokeServicePrincipal(OpsAccountID, "gone", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps", tok); status != http.StatusUnauthorized || body != routeBody {
+		t.Errorf("revoked service credential = %d %s, want the fabricated-token 401 %s", status, body, routeBody)
+	}
+}
+
+// TestPrincipalReachesTheHandler: cliRoute resolves the bearer once and hands
+// the result down the request context, so the handler's own resolution (Task
+// 4's collapse of apiInstancePrincipal) needs no second database read. The
+// probe door is registered on this fixture's own server, which is why it does
+// not disturb the coverage tests above.
+func TestPrincipalReachesTheHandler(t *testing.T) {
+	fx := newConsoleFixture(t)
+	got := make(chan Principal, 1)
+	fx.srv.cliRoute("GET /api/cli/probe", svcrole.Allow(svcrole.Publish),
+		func(w http.ResponseWriter, r *http.Request) {
+			p, ok := principalFrom(r.Context())
+			if !ok {
+				t.Error("principalFrom: no principal on a cliRoute request")
+			}
+			got <- p
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+	tok := serviceToken(t, fx.st, OpsAccountID, "shipper", "kass", svcrole.Publish)
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/probe", tok); status != http.StatusNoContent {
+		t.Fatalf("probe = %d %s, want 204", status, body)
+	}
+	p := <-got
+	if p.Kind != PrincipalService || p.Role != svcrole.Publish || p.Name != "shipper" ||
+		p.App != "kass" || p.AccountID != OpsAccountID {
+		t.Errorf("principal = %+v, want the shipper service principal", p)
+	}
+
+	person := cliToken(t, fx, "paul@keymail.dev", "code-role-gate-probe")
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/probe", person); status != http.StatusNoContent {
+		t.Fatalf("probe as a person = %d %s, want 204", status, body)
+	}
+	p = <-got
+	if p.Kind != PrincipalUser || p.Address != "paul@keymail.dev" {
+		t.Errorf("principal = %+v, want paul as a person", p)
+	}
+}
+
+// TestPrincipalFromEmptyContextIsNotAPrincipal: nothing outside this package
+// can forge a principal onto a request, and a request that never went through
+// cliRoute reports no principal rather than a zero-valued one that would read
+// as a user principal with no address.
+func TestPrincipalFromEmptyContextIsNotAPrincipal(t *testing.T) {
+	if p, ok := principalFrom(context.Background()); ok {
+		t.Errorf("principalFrom(background) = %+v, true; want ok=false", p)
+	}
+}

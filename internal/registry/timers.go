@@ -1,0 +1,243 @@
+// The timers table: scheduled work materialized per (host, name) — spec
+// docs/superpowers/specs/2026-08-23-scheduled-work-design.md §5. Rows come
+// from two writers with disjoint columns: converge (schedule.Converge) and
+// the control socket own spec/path/kind; the runner owns next_at after the
+// first fire, last_*, attempts. UpsertTimer encodes that split so neither
+// writer can clobber the other. Deliberately NOT in Fingerprint(): a timer
+// changes nothing about routing.
+package registry
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"strings"
+)
+
+type Timer struct {
+	Host, Name, Kind, Spec, Path string
+	NextAt, LastAt               int64
+	LastStatus                   string
+	LastMs                       int64
+	Attempts                     int
+	CreatedAt                    int64
+	// DueAt is the natural occurrence the row is (or was last) delivering —
+	// the value X-Carlos-Schedule-At carries, and the key an app dedupes
+	// on. It is NOT next_at: after a retry next_at is the retry instant and
+	// after `run` it is "now", while the occurrence stays put. Moves only
+	// when the row advances to a new occurrence (MarkTimerFired with a new
+	// due, FireTimerNow, or an upsert that moves next_at). Zero on rows
+	// written before the column existed; readers fall back to NextAt.
+	DueAt int64
+}
+
+var ErrTimerKind = errors.New("registry: timer exists with a different kind")
+
+const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at`
+
+func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
+	var t Timer
+	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt, &t.DueAt)
+	return t, err
+}
+
+// UpsertTimer inserts t, or updates an existing row's spec/path — moving
+// next_at (and due_at with it) only when spec or path changed or t.NextAt
+// is non-zero — and never touches the runner's columns on update.
+func (r *Registry) UpsertTimer(t Timer) error {
+	existing, err := r.GetTimer(t.Host, t.Name)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		_, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt)
+		return err
+	case err != nil:
+		return err
+	}
+	if existing.Kind != t.Kind {
+		return ErrTimerKind
+	}
+	next, due := existing.NextAt, existing.DueAt
+	if existing.Spec != t.Spec || existing.Path != t.Path || t.NextAt != 0 {
+		next, due = t.NextAt, t.DueAt
+	}
+	_, err = r.sql.Exec(`UPDATE timers SET spec=?, path=?, next_at=?, due_at=? WHERE host=? AND name=?`, t.Spec, t.Path, next, due, t.Host, t.Name)
+	return err
+}
+
+func (r *Registry) GetTimer(host, name string) (*Timer, error) {
+	t, err := scanTimer(r.sql.QueryRow(`SELECT `+timerCols+` FROM timers WHERE host=? AND name=?`, host, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (r *Registry) DeleteTimer(host, name string) error {
+	_, err := r.sql.Exec(`DELETE FROM timers WHERE host=? AND name=?`, host, name)
+	return err
+}
+
+func (r *Registry) queryTimers(q string, args ...any) ([]Timer, error) {
+	rows, err := r.sql.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Timer
+	for rows.Next() {
+		t, err := scanTimer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (r *Registry) TimersFor(host string) ([]Timer, error) {
+	return r.queryTimers(`SELECT `+timerCols+` FROM timers WHERE host=? ORDER BY name`, host)
+}
+
+// DueTimers is the runner's batch: rows due at or before now, earliest
+// first, at most limit of them.
+//
+// excludeHosts is what keeps the batch FAIR. The runner delivers one timer
+// at a time per host and skips a host whose delivery is still running, so a
+// host with more due rows than the batch holds — or one parked in a
+// 30-minute handler — would otherwise fill every slot of every batch with
+// rows the runner is about to skip, and another host's due timer would never
+// be seen at all. Passing the busy set here moves the filter into the query,
+// where the LIMIT is applied, instead of after it. An empty (or nil) slice
+// is no filter, which is the ordinary case: nothing in flight.
+func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
+	q := `SELECT ` + timerCols + ` FROM timers WHERE next_at > 0 AND next_at <= ?`
+	args := []any{now}
+	if len(excludeHosts) > 0 {
+		q += ` AND host NOT IN (?` + strings.Repeat(",?", len(excludeHosts)-1) + `)`
+		for _, h := range excludeHosts {
+			args = append(args, h)
+		}
+	}
+	q += ` ORDER BY next_at, host, name LIMIT ?`
+	return r.queryTimers(q, append(args, limit)...)
+}
+
+// FireTimerNow makes the row due at now, and now IS the occurrence being
+// delivered (a `carlos schedule run` is its own occurrence, not an early
+// delivery of the next natural one).
+func (r *Registry) FireTimerNow(host, name string, now int64) error {
+	_, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=? WHERE host=? AND name=?`, now, now, host, name)
+	return err
+}
+
+// MarkTimerFired records one delivery. next is when the row is due again;
+// due is the occurrence THAT next delivery is for: the same value as next
+// when the row advances, and the row's current DueAt when next is a retry
+// of the occurrence just attempted — the runner decides which.
+func (r *Registry) MarkTimerFired(host, name string, at int64, status string, ms int64, attempts int, next, due int64) error {
+	_, err := r.sql.Exec(`UPDATE timers SET last_at=?, last_status=?, last_ms=?, attempts=?, next_at=?, due_at=? WHERE host=? AND name=?`,
+		at, status, ms, attempts, next, due, host, name)
+	return err
+}
+
+// SetTimerStatus writes last_status alone — converge's one word on a row
+// it parked (schedule.StatusNeverFires); last_at stays as it was, so the
+// status reads as a condition, not a fire.
+func (r *Registry) SetTimerStatus(host, name, status string) error {
+	_, err := r.sql.Exec(`UPDATE timers SET last_status=? WHERE host=? AND name=?`, status, host, name)
+	return err
+}
+
+func (r *Registry) CountTimers(host, kind string) (int, error) {
+	var n int
+	err := r.sql.QueryRow(`SELECT COUNT(*) FROM timers WHERE host=? AND kind=?`, host, kind).Scan(&n)
+	return n, err
+}
+
+// PruneTimers: rows for hosts no longer routed here, and finished once-rows
+// older than doneBefore.
+//
+// An empty alive set deletes EVERY row. That is the right answer for a
+// genuinely empty registry — routes and timers live in the same file, so
+// every row really is orphaned — but it is a wipe, and there are two callers
+// now: schedule.Converger.Pass (every pass, on a box with a deploy store) and
+// schedule.Runner.prune (daily, on every box). Both build alive from the
+// registry's own route list; the runner declines the sweep outright when that
+// list is empty rather than hand the wipe over. A third caller should do the
+// same, or say in its own comment why the wipe is what it wants.
+func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, error) {
+	hosts := make([]any, 0, len(alive))
+	for h := range alive {
+		hosts = append(hosts, h)
+	}
+	q := `DELETE FROM timers WHERE (kind='once' AND next_at=0 AND last_at < ?)`
+	args := []any{doneBefore}
+	if len(hosts) == 0 {
+		q += ` OR 1=1`
+	} else {
+		q += ` OR host NOT IN (?` + strings.Repeat(",?", len(hosts)-1) + `)`
+		args = append(args, hosts...)
+	}
+	res, err := r.sql.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (int, error) {
+	names := make([]any, 0, len(keep))
+	for n := range keep {
+		names = append(names, n)
+	}
+	q := `DELETE FROM timers WHERE host=? AND kind=?`
+	args := []any{host, kind}
+	if len(names) > 0 {
+		q += ` AND name NOT IN (?` + strings.Repeat(",?", len(names)-1) + `)`
+		args = append(args, names...)
+	}
+	res, err := r.sql.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// EarliestTimers is the hibernation guard's batch: for every host with at
+// least one armed row, the soonest next_at among them. One query, because
+// the activator's sweep reads it BEFORE taking its mutex (activator.go's
+// "nothing under a.mu should wait on SQLite") and a per-entry query inside
+// the sweep loop would put SQLite exactly where that comment forbids it.
+//
+// next_at = 0 is "not armed" — a parked cron, or a row converge wrote and
+// the runner has not yet dated — and is excluded here rather than by the
+// caller, matching DueTimers' own `next_at > 0` gate.
+func (r *Registry) EarliestTimers() (map[string]int64, error) {
+	rows, err := r.sql.Query(`SELECT host, MIN(next_at) FROM timers WHERE next_at > 0 GROUP BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var host string
+		var next int64
+		if err := rows.Scan(&host, &next); err != nil {
+			return nil, err
+		}
+		out[host] = next
+	}
+	return out, rows.Err()
+}

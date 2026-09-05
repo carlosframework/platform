@@ -180,6 +180,23 @@ func (s *Store) migrate() error {
   firing  INTEGER NOT NULL,
   PRIMARY KEY (box, rule, address)
 );`,
+		// Per-tenant SES send/bounce/complaint/reject counts, one row per
+		// (account, app, day) — the abuse signal and the only source of a
+		// per-tenant send count (tenant-email spec §9, Task 16). Keyed by
+		// account (the sqid, matching mail.Record's own acct string), not
+		// account_id: this table is written from handleSESEvents, which
+		// resolves straight off mail.ListDomains and never looks up a
+		// console account row to get one.
+		`CREATE TABLE IF NOT EXISTS mail_counts (
+  account    TEXT NOT NULL,
+  app        TEXT NOT NULL,
+  day        TEXT NOT NULL,   -- UTC YYYY-MM-DD
+  sends      INTEGER NOT NULL DEFAULT 0,
+  bounces    INTEGER NOT NULL DEFAULT 0,
+  complaints INTEGER NOT NULL DEFAULT 0,
+  rejects    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, app, day)
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -189,6 +206,15 @@ func (s *Store) migrate() error {
 	// re-running is always safe.
 	for _, stmt := range []string{
 		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
+		// deliveries (tenant-email, ruling 2a): SES already publishes
+		// Delivery to the event destination and the ingest already
+		// verifies and parses it — this stops throwing the answer away.
+		// Display-only: the cap and the bounce/complaint thresholds are
+		// deliberately NOT rebased on it, because SES's own account-review
+		// math is bounces over SENDS, and a limiter that measures something
+		// else from what SES reviews on is a limiter that trips at the
+		// wrong time.
+		`ALTER TABLE mail_counts ADD COLUMN deliveries INTEGER NOT NULL DEFAULT 0;`,
 		// Where a returning user lands: the account they were last in.
 		`ALTER TABLE users ADD COLUMN last_account INTEGER NOT NULL DEFAULT 0;`,
 		// Apps belong to an account. The column lands with default 1 (ops), so
@@ -223,6 +249,22 @@ func (s *Store) migrate() error {
 		// identical to "unassigned" under the old tier-less reading. See
 		// SetAccountTier for the fixed set of non-empty values.
 		`ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL DEFAULT '';`,
+		// Control-plane apps (console-as-an-app spec §6): the flag REFUSES
+		// destruction — trash, purge, rename, transfer — and refuses a
+		// service principal's promote. It deliberately does NOT gate a
+		// person's promote: `stable`'s fresh-auth 403 has no API-side
+		// step-up and `carlos deploy` log.Fatalfs on a failed promote AFTER
+		// the ship has landed (deploy.go:206-208), so gating promotion would
+		// break `carlos deploy -app console` — the command the flag exists to
+		// make safe. Deploying the console should be easy; destroying it
+		// should be hard.
+		`ALTER TABLE apps ADD COLUMN control_plane INTEGER NOT NULL DEFAULT 0;`,
+		// The path `carlos deploy` polls for the build the app's own PROCESS
+		// reports, instead of X-Carlos-Version — which the edge stamps from
+		// the route row (edge.go:1336) and which therefore lies from the
+		// moment adoption swaps the symlink until something restarts the
+		// process. "" keeps today's header behaviour byte for byte.
+		`ALTER TABLE apps ADD COLUMN build_probe TEXT NOT NULL DEFAULT '';`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -237,7 +279,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
-	return s.migrateStepUp()
+	if err := s.migrateStepUp(); err != nil {
+		return err
+	}
+	// Pending-change quorum's own tables (pending.go), for the same reason.
+	return s.migratePendingChanges()
 }
 
 // migrateAppsKey moves the apps table from PRIMARY KEY(app) — a GLOBAL name
@@ -269,21 +315,24 @@ func (s *Store) migrateAppsKey() error {
 	defer tx.Rollback()
 	for _, stmt := range []string{
 		`CREATE TABLE apps_new (
-  app        TEXT NOT NULL,
-  account_id INTEGER NOT NULL DEFAULT 1,
-  created_by TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  deleted_at INTEGER NOT NULL DEFAULT 0,
-  placement  TEXT NOT NULL DEFAULT '',
+  app           TEXT NOT NULL,
+  account_id    INTEGER NOT NULL DEFAULT 1,
+  created_by    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  deleted_at    INTEGER NOT NULL DEFAULT 0,
+  placement     TEXT NOT NULL DEFAULT '',
+  control_plane INTEGER NOT NULL DEFAULT 0,
+  build_probe   TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account_id, app)
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
-		// deleted_at and placement already exist on the old table by the time
-		// this rebuild copies them — a row already trashed, or already
-		// placed, when the rebuild runs must not have that state silently
-		// dropped.
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement)
-   SELECT app, account_id, created_by, created_at, deleted_at, placement FROM apps;`,
+		// deleted_at, placement, control_plane and build_probe already exist
+		// on the old table by the time this rebuild copies them — a row
+		// already trashed, already placed, already the control plane, or
+		// already carrying a build probe, when the rebuild runs must not
+		// have that state silently dropped.
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -512,8 +561,8 @@ func grantHolderAdvice(holders []GrantHolder) string {
 	// flagship — and the surest way to stop a step being skipped is to not need
 	// it. The -owner flag is REQUIRED, so it has to appear here or the copied
 	// command fails.
-	b.WriteString(". Give each one their own with: carlos accounts create -name <name> -owner <address> " +
-		"&& console migrate-app -app <app> -to <sqid>")
+	b.WriteString(". Give each one their own with: carlos accounts create --name <name> --owner <address> " +
+		"&& console migrate-app --app <app> --to <sqid>")
 	return b.String()
 }
 
@@ -1173,6 +1222,43 @@ func (s *Store) SetAppPlacement(accountID int64, app, target string) error {
 	return err
 }
 
+// AppFlags reads the two per-app deployment facts the control-plane work
+// added: whether this app IS the control plane, and the path `carlos deploy`
+// should poll for a build the app's own process reports.
+//
+// One query for both because both doors that read them read them together
+// (the ship gate and the deploy watch), and a second round trip to the same
+// row buys nothing.
+func (s *Store) AppFlags(accountID int64, app string) (controlPlane bool, buildProbe string, err error) {
+	err = s.db.QueryRow(`SELECT control_plane, build_probe FROM apps WHERE account_id = ? AND app = ?`,
+		accountID, app).Scan(&controlPlane, &buildProbe)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No row is not an error here: every caller has already been through
+		// apiAccountApp's byte-identical 404, so reaching this with no row
+		// means a race with a purge, and "not the control plane, no probe" is
+		// the right reading of an app that no longer exists.
+		return false, "", nil
+	}
+	return controlPlane, buildProbe, err
+}
+
+// SetAppControlPlane marks (or unmarks) an app as the control plane. The row
+// is guaranteed to exist: both callers reach this straight after a successful
+// CreateAppIn or behind apiAccountApp's gate.
+func (s *Store) SetAppControlPlane(accountID int64, app string, on bool) error {
+	_, err := s.db.Exec(`UPDATE apps SET control_plane = ? WHERE account_id = ? AND app = ?`,
+		on, accountID, app)
+	return err
+}
+
+// SetAppBuildProbe stamps the deploy watch's probe path. "" clears it back to
+// header-watching.
+func (s *Store) SetAppBuildProbe(accountID int64, app, path string) error {
+	_, err := s.db.Exec(`UPDATE apps SET build_probe = ? WHERE account_id = ? AND app = ?`,
+		path, accountID, app)
+	return err
+}
+
 // AppPlacement reads an app's stored placement fact: "" for unplaced (or a
 // row this column predates — the ALTER above defaults every existing row to
 // "", indistinguishable from "never placed", which is exactly right: the
@@ -1354,26 +1440,58 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 	if atSrc == 0 {
 		return fmt.Errorf("console: account %d does not claim %q", from, app)
 	}
-	// App-kind CLI tokens are bound (account, name), so they must follow the
-	// app or the running deployment's credential 404s while retaining
-	// authority over the name in the SOURCE account. Tokens already at the
-	// destination under this name are a purged predecessor's leftovers —
-	// re-homing onto them would hand this app a credential nobody minted for
-	// it, so that refuses, exactly as RenameAppIn refuses.
+	// App-scoped CLI tokens — legacy kind='app' AND kind='service' — are
+	// bound (account, name), so they must follow the app or the running
+	// deployment's credential 404s while retaining authority over the name
+	// in the SOURCE account. Tokens already at the destination under this
+	// name are a purged predecessor's leftovers — re-homing onto them would
+	// hand this app a credential nobody minted for it, so that refuses,
+	// exactly as RenameAppIn refuses. Both kinds must be counted here: a
+	// service principal the guard cannot see is an orphaned credential a
+	// LATER app of the same name inherits unminted (see
+	// TestRenameAppMovesServicePrincipalToo for the RenameAppIn twin of this
+	// hazard).
 	var staleTokens int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND app = ?`,
-		cliKindApp, to, app).Scan(&staleTokens); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		cliKindApp, cliKindService, to, app).Scan(&staleTokens); err != nil {
 		return err
 	}
 	if staleTokens > 0 {
 		return fmt.Errorf("console: the destination account still has app credentials for %q from a previous app — revoke them first", app)
 	}
+	// A second, narrower collision the guard above cannot see:
+	// cli_tokens_service_name only requires a live kind='service' row's NAME
+	// to be unique ACCOUNT-WIDE — it does not care whether the row is bound
+	// to this app or to none at all (NewServicePrincipal's own uniqueness
+	// check is the same shape). So a service principal travelling with `app`
+	// can collide with an ACCOUNT-SCOPED credential already sitting at the
+	// destination under the same name, and the guard above cannot catch that
+	// — it only counts rows still bound to `app` there, and the colliding
+	// row is not one of them. Left uncaught, the UPDATE below would trip the
+	// unique index inside this transaction — safe (it rolls back) but with
+	// SQLite's raw constraint-violation text rather than a sentence in this
+	// guard's own voice — and a generic name like "hub" or "ci" makes it
+	// reachable in practice.
+	var collidingName string
+	err = tx.QueryRow(`SELECT dst.name FROM cli_tokens dst
+WHERE dst.kind = ? AND dst.account_id = ? AND dst.revoked_at = 0
+AND dst.name IN (
+	SELECT src.name FROM cli_tokens src
+	WHERE src.kind = ? AND src.account_id = ? AND src.app = ? AND src.revoked_at = 0
+)
+LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil {
+		return fmt.Errorf("console: the destination account already holds a live service credential named %q — rename or revoke it first", collidingName)
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind = ? AND account_id = ? AND app = ?`,
-		to, cliKindApp, from, app); err != nil {
+	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		to, cliKindApp, cliKindService, from, app); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1391,16 +1509,17 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 //     keyed by bare name across ALL accounts, so rewriting them could hand
 //     one account's grant to another, and renaming ONTO one would let the new
 //     name inherit a grant nobody issued it. Claim-proof stays claim-proof.
-//   - The new name must carry no app-kind CLI tokens. A purged app's tokens
-//     outlive its row, and a credential that suddenly binds to a NEW app is
-//     authority nobody minted.
+//   - The new name must carry no app-scoped CLI tokens — legacy kind='app'
+//     OR kind='service'. A purged app's tokens outlive its row, and a
+//     credential that suddenly binds to a NEW app is authority nobody
+//     minted.
 //
 // What follows the app: its audit rows — but only those written since THIS
 // app's row was created, because a purged predecessor of the same name left
-// its rows behind and its history is not this app's; and its app-kind CLI
-// tokens, which are bound (account, name) and would otherwise 404 the
-// running app while retaining authority over the freed name. The rename
-// itself is the caller's audit line.
+// its rows behind and its history is not this app's; and its app-scoped CLI
+// tokens (both kinds), which are bound (account, name) and would otherwise
+// 404 the running app while retaining authority over the freed name. The
+// rename itself is the caller's audit line.
 func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1430,8 +1549,8 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 		return fmt.Errorf("console: this account already has an app (or a trashed app) named %q", to)
 	}
 	var staleTokens int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND app = ?`,
-		cliKindApp, accountID, to).Scan(&staleTokens); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		cliKindApp, cliKindService, accountID, to).Scan(&staleTokens); err != nil {
 		return err
 	}
 	if staleTokens > 0 {
@@ -1445,8 +1564,8 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 		to, accountID, from, createdAt); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind = ? AND account_id = ? AND app = ?`,
-		to, cliKindApp, accountID, from); err != nil {
+	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		to, cliKindApp, cliKindService, accountID, from); err != nil {
 		return err
 	}
 	return tx.Commit()

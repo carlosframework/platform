@@ -153,11 +153,19 @@ func needsAttention(health string) bool {
 	return false
 }
 
-// flowLine is the release path, in the order versions travel it, with the
-// label each box carries. "live" rather than "stable" is deliberate and
-// matches the Versions tab's strip: stable is the channel's name, live is
-// what it means.
-var flowLine = []struct{ name, channel string }{
+// flowLineEntry is one box's name/channel pair on the release line — the
+// legacy frozen three (flowLine below), or a pipelined app's own declared
+// channels, each named for itself (assembleFlow builds that list from
+// view.Pipeline.Channels).
+type flowLineEntry struct{ name, channel string }
+
+// flowLine is the LEGACY release path, in the order versions travel it,
+// with the label each box carries. "live" rather than "stable" is
+// deliberate and matches the Versions tab's strip: stable is the channel's
+// name, live is what it means. Used only when view.Pipeline is nil —
+// legacy-path-only, exactly as the ladder card and the CLI's promote gate
+// already are (spec §7).
+var flowLine = []flowLineEntry{
 	{"edge", "edge"},
 	{"beta", "beta"},
 	{"live", release.RungStable},
@@ -167,7 +175,18 @@ var flowLine = []struct{ name, channel string }{
 // into the diagram. latest/latestAt are the newest shipped version and its
 // build time ("" when nothing has been shipped). instancesPath is the app's
 // Running tab URL, used as MoreURL on any stage that rolls up.
+//
+// Pipeline-aware (Task 9 review, the CRITICAL finding): a one-channel
+// pipeline hides this diagram entirely, same as the ladder card and the
+// promote form (spec §5 — "the app page shows a Releases list and a live
+// marker", not a picture of a ladder that does not exist); a multi-channel
+// pipeline draws its OWN declared channels, in order, rather than the
+// frozen edge/beta/live boxes a pipelined app may not even have. Legacy
+// (view.Pipeline == nil) is byte-identical to before this awareness existed.
 func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instancesPath string) FlowView {
+	if view.OneChannelPipeline() {
+		return FlowView{}
+	}
 	f := FlowView{Shipped: latest}
 	if t, err := time.Parse(time.RFC3339, latestAt); err == nil {
 		f.ShippedAt = t
@@ -189,10 +208,39 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instances
 	for _, c := range view.Channels {
 		chans[c.Name] = c
 	}
-	// An unreadable production flag counts as ON, because that is what the
-	// boxes do with it (they keep baking) — the diagram must not tell an
-	// owner their delay is off while every box is still holding.
-	held := view.Production.On || view.Production.Err != ""
+
+	// line is the release path this app actually has, and holdFor is how
+	// each box on it resolves its general "waits ~24h here" line — the two
+	// things that differ between a legacy app and a pipelined one. Neither
+	// duplicates the ladder card's own logic: line is read straight off
+	// view.Pipeline.Channels (the same order assemblePipelineLadder reads),
+	// and holdFor calls the SAME holdWindow resolver the ladder card and the
+	// promote/fast-track gates already share — this is the one new call
+	// site, not a second implementation.
+	var line []flowLineEntry
+	var holdFor func(channel string) time.Duration
+	if view.Pipeline != nil {
+		line = make([]flowLineEntry, len(view.Pipeline.Channels))
+		for i, c := range view.Pipeline.Channels {
+			line[i] = flowLineEntry{c.Name, c.Name}
+		}
+		holdFor = func(channel string) time.Duration { return holdWindow(view.Pipeline, channel) }
+	} else {
+		line = flowLine
+		// An unreadable production flag counts as ON, because that is what
+		// the boxes do with it (they keep baking) — the diagram must not
+		// tell an owner their delay is off while every box is still
+		// holding. Legacy-path-only: a pipelined app's bake policy comes
+		// solely from its own pipeline and never consults this flag at all
+		// (spec §3) — holdFor above already reflects that.
+		held := view.Production.On || view.Production.Err != ""
+		holdFor = func(channel string) time.Duration {
+			if !held {
+				return 0
+			}
+			return release.HoldFor(release.DefaultHolds, channel)
+		}
+	}
 
 	stage := func(name, channel string) FlowStage {
 		c := chans[channel]
@@ -202,10 +250,8 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instances
 			BakedUntil: c.BakedUntil, FastTrack: c.FastTrack,
 			Addresses: byChannel[channel],
 		}
-		if held {
-			if d := release.HoldFor(release.DefaultHolds, channel); d > 0 {
-				s.Hold = holdText(d)
-			}
+		if d := holdFor(channel); d > 0 {
+			s.Hold = holdText(d)
 		}
 		// A channel with addresses but nothing ever published to it is the
 		// silent failure the ladder was built to surface: hosts serving
@@ -238,7 +284,7 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instances
 	// share a version string ("") without any version having travelled
 	// between them, and drawing that as a solid arrow would be the diagram's
 	// one chance to lie outright.
-	for _, ls := range flowLine {
+	for _, ls := range line {
 		f.Line = append(f.Line, stage(ls.name, ls.channel))
 	}
 	prev := latest
@@ -250,7 +296,7 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instances
 	// Canaries from their pointers first, then any canary channel an address
 	// follows that has no pointer at all.
 	drawn := map[string]bool{}
-	for _, ls := range flowLine {
+	for _, ls := range line {
 		drawn[ls.channel] = true
 	}
 	for _, c := range view.Channels {

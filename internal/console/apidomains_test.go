@@ -25,11 +25,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 func domainsURL(fx *consoleFixture, acct, app string) string {
@@ -279,7 +282,7 @@ func TestAPIDomainAttachRouteDefault(t *testing.T) {
 		t.Fatalf("ambiguous attach = %d %s, want 400", code, out)
 	}
 	if !strings.Contains(out, "-route") {
-		t.Fatalf("ambiguous attach body = %s, want it to name the -route flag", out)
+		t.Fatalf("ambiguous attach body = %s, want it to name the --route flag", out)
 	}
 	claimAbsent(t, fx, "other.example.com")
 }
@@ -411,6 +414,56 @@ func TestAPIDomainList(t *testing.T) {
 	}
 	if s := byHost["stale.example.com"]; s.Status != "pending" || s.DNSStatus != "" {
 		t.Fatalf("hostname only a stale box reports = %+v, want pending", s)
+	}
+}
+
+// TestAPIDomainListSuppressesGuidanceForUnresolvedDNS pins the honesty rule
+// this task adds: "unresolved" means the DNS LOOKUP FAILED (our resolver),
+// not that the member's record is missing or wrong. The door must not print
+// "point your DNS here" guidance for it — that would blame the member for
+// our outage. "elsewhere" (a real, wrong answer) still earns guidance, so
+// the suppression is specific to "unresolved" and not a blanket regression.
+func TestAPIDomainListSuppressesGuidanceForUnresolvedDNS(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-unresolved")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "broken.example.com", "go.tito.io")
+	attachDomain(t, fx, member, "wrong.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"broken.example.com": {Route: "go.tito.io", DNSStatus: "unresolved"},
+			"wrong.example.com":  {Route: "go.tito.io", DNSStatus: "elsewhere"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s, want 200", code, out)
+	}
+	var got struct {
+		Domains []struct {
+			Host      string `json:"host"`
+			DNSStatus string `json:"dns_status"`
+			Guidance  string `json:"guidance"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	byHost := map[string]string{}
+	for _, d := range got.Domains {
+		if d.DNSStatus != map[string]string{"broken.example.com": "unresolved", "wrong.example.com": "elsewhere"}[d.Host] {
+			t.Fatalf("%s dns_status = %q, unexpected", d.Host, d.DNSStatus)
+		}
+		byHost[d.Host] = d.Guidance
+	}
+	if g := byHost["broken.example.com"]; g != "" {
+		t.Fatalf("unresolved host got guidance %q, want none — our lookup failure is not the member's problem to fix", g)
+	}
+	if g := byHost["wrong.example.com"]; g == "" {
+		t.Fatal("a real wrong-answer (elsewhere) host must still get point-your-DNS guidance")
 	}
 }
 
@@ -1087,5 +1140,683 @@ func TestDelegationZoneInvalidAtConstruction(t *testing.T) {
 	}
 	if !strings.Contains(out, "no delegation zone") {
 		t.Fatalf("422 body = %s, want it to mention no delegation zone", out)
+	}
+}
+
+// ---- wildcard exemption from the write/instance budgets (Task 5, spec §4a)
+
+// TestWildcardEnableIsNotRateLimited: a Pages hub with wildcard DNS makes no
+// per-repo hostname call at all — one claim on the hub host with both flags,
+// every repo's subdomain serves off the catchall. So the domains doors are
+// EXEMPT from the write/instance WORKLOAD budgets rather than uplifted.
+//
+// attempts is deliberately ABOVE both cliInstanceBurst (the instance workload
+// budget this door must be exempt from) and svcWriteBurst (the write budget
+// it must equally be exempt from) and BELOW domainsCeilingBurst (the
+// convergence-rate ceiling that still applies, see
+// TestDomainsCeilingBoundsConvergenceRate below): a pass here means BOTH
+// workload budgets are genuinely gone, not that the loop merely stayed under
+// one of them. domainsCeilingBurst is kept deliberately clear of
+// svcWriteBurst (see its comment, authcli.go) so that a volume satisfying
+// this inequality can exist at all — when the two constants were equal, no
+// attempts count could sit strictly between them, and a regression that put
+// the write budget back onto this door would have refused at the same
+// threshold this ceiling does, so this test would have kept passing anyway.
+// Derived from all three constants, not a literal, so the claim cannot
+// quietly stop being true if any of them moves — the assertion just below
+// catches that instead of the test silently starting to prove nothing
+// (Task 5 review, round 3; sharpened in the fix wave).
+func TestWildcardEnableIsNotRateLimited(t *testing.T) {
+	const zone = "acme.example"
+	const floor = max(cliInstanceBurst, svcWriteBurst)
+	const attempts = (floor + domainsCeilingBurst) / 2
+	if !(cliInstanceBurst < attempts && svcWriteBurst < attempts && attempts < domainsCeilingBurst) {
+		t.Fatalf("attempts (%d) must sit strictly above cliInstanceBurst (%d) and svcWriteBurst (%d) and strictly below domainsCeilingBurst (%d) — as written, this test would no longer prove the exemption it is named for",
+			attempts, cliInstanceBurst, svcWriteBurst, domainsCeilingBurst)
+	}
+	fx, _ := instanceFixture(t, "code-wc-exempt")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone, nil
+	}
+	for i := 0; i < attempts; i++ {
+		host := fmt.Sprintf("r%d.pages.example", i)
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+		if code == http.StatusTooManyRequests {
+			t.Fatalf("attach %d = 429: %s", i, out)
+		}
+		if code != http.StatusOK {
+			t.Fatalf("attach %d = %d: %s", i, code, out)
+		}
+	}
+}
+
+// TestDomainsCeilingBoundsConvergenceRate is C34's correction: the
+// exemption above establishes that the legitimate wildcard workload does
+// not NEED a budget, not that no budget is safe. Every effective attach
+// audits and bumps control/serial, which every box polls at 2s and reacts
+// to with a full pass, so domainsGate keeps a convergence-rate ceiling
+// (domainsCeilingBurst, keyed on the principal) even though it dropped the
+// write/instance budgets. Plain, non-wildcard attaches are enough to show
+// it — the ceiling applies to the door, not to the wildcard flags.
+func TestDomainsCeilingBoundsConvergenceRate(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-wc-ceiling")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	var saw429 bool
+	for i := 0; i < domainsCeilingBurst+5; i++ {
+		host := fmt.Sprintf("c%d.pages.example", i)
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example"}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusOK {
+			t.Fatalf("attach %d = %d: %s", i, code, out)
+		}
+	}
+	if !saw429 {
+		t.Error("unbounded attaches from one credential; want a 429 after domainsCeilingBurst")
+	}
+}
+
+// TestFailedWildcardEnableIsBounded is the hazard the exemption has to
+// survive: the CNAME check is a live, sequential DNS round trip on the
+// request path, and a caller whose CNAME is not there yet can retry
+// forever. A SUCCEEDING enable is once-per-domain and exempt (the test
+// above); a FAILING one is bounded at wildFailBurst per principal per
+// minute.
+func TestFailedWildcardEnableIsBounded(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-bounded")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Publish)
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("not found") // no _acme-challenge CNAME anywhere
+	}
+	var saw429 bool
+	for i := 0; i < wildFailBurst+5; i++ {
+		code, _, _ := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"retry.pages.example","route":"hub.pages.example","wildcard":true}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("failing attach %d = %d, want 422 (until the bound trips)", i, code)
+		}
+	}
+	if !saw429 {
+		t.Error("unbounded failing wildcard enables; want a 429 after wildFailBurst")
+	}
+}
+
+// TestIdempotentReattachTouchesNeitherBudget: titogo's router re-attaches
+// every hostname with its capability flags on every reload pass. `enabling`
+// is a false->true transition, so a re-send of wildcard:true on an
+// already-wildcard claim skips the DNS lookup entirely — it must skip the
+// failure bound with it, even once the resolver goes dark.
+func TestIdempotentReattachTouchesNeitherBudget(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-idempotent")
+	svc := serviceToken(t, fx.st, OpsAccountID, "hub", "titogo", svcrole.Instance)
+	fx.srv.delegationZone = zone
+	const host = "one.pages.example"
+	fx.srv.lookupCNAME = func(_ context.Context, name string) (string, error) {
+		return name + "." + zone, nil
+	}
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+		`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("first attach = %d: %s", code, out)
+	}
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("resolver is dark") // a re-attach must not care
+	}
+	for i := 0; i < wildFailBurst*2; i++ {
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), svc,
+			`{"host":"`+host+`","route":"hub.pages.example","wildcard":true,"catchall":true}`)
+		if code != http.StatusOK {
+			t.Fatalf("re-attach %d = %d: %s", i, code, out)
+		}
+	}
+}
+
+// TestLegacyAppTokensHaveSeparateWildFailBudgets is C32's fix, made
+// concrete: titogo's routers each hold their OWN app token (kind='app',
+// Name==""), often bound to different apps in the same account. Before the
+// fix, principalKey collapsed every one of them onto "service:<id>/" —
+// whichever app it was bound to — so one router's mistyped CNAME could 429
+// every other router's wildcard enable in the account. auditActor already
+// keys this exact row on App for the same reason; principalKey must agree.
+func TestLegacyAppTokensHaveSeparateWildFailBudgets(t *testing.T) {
+	const zone = "acme.example"
+	fx, _ := instanceFixture(t, "code-wc-legacy-sep")
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "widgets", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	tokTitogo, err := fx.st.NewAppToken(OpsAccountID, "titogo", "paul@keymail.dev", "router-titogo", now)
+	if err != nil {
+		t.Fatalf("NewAppToken(titogo): %v", err)
+	}
+	tokWidgets, err := fx.st.NewAppToken(OpsAccountID, "widgets", "paul@keymail.dev", "router-widgets", now)
+	if err != nil {
+		t.Fatalf("NewAppToken(widgets): %v", err)
+	}
+	fx.srv.delegationZone = zone
+	fx.srv.lookupCNAME = func(context.Context, string) (string, error) {
+		return "", errors.New("not found") // no _acme-challenge CNAME anywhere
+	}
+	// Exhaust titogo's app token's wildFail budget.
+	var saw429 bool
+	for i := 0; i < wildFailBurst+5; i++ {
+		code, _, _ := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), tokTitogo,
+			`{"host":"retry.pages.example","route":"hub.pages.example","wildcard":true}`)
+		if code == http.StatusTooManyRequests {
+			saw429 = true
+			break
+		}
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("titogo failing attach %d = %d, want 422 (until the bound trips)", i, code)
+		}
+	}
+	if !saw429 {
+		t.Fatal("titogo's app token never tripped wildFail — the setup is broken, not the fix")
+	}
+	// widgets' app token — a DIFFERENT app, same account — must be
+	// untouched: a single failure answers 422, never 429.
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "widgets"), tokWidgets,
+		`{"host":"retry2.pages.example","route":"hub.pages.example","wildcard":true}`)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("widgets' app token after titogo's exhausted its budget = %d: %s, want 422 (separate budget)", code, out)
+	}
+}
+
+// TestAPIDomainAttachRefusesADeploymentRouteNeutrally: defence in depth for
+// the fleet-wide route collision. An operator-minted route carries no
+// instance record, so this door has never been able to see it and
+// deliberately does not verify that a route exists — which left a hostname
+// another box already SERVES free for anyone to claim. Now that aliases
+// publish fleet-wide, such a claim captures that traffic on every remote
+// edge, so the door refuses it.
+//
+// The refusal must be indistinguishable from the "someone else holds it"
+// 409 in TWO ways, and this test asserts both:
+//
+//  1. SAME BYTES. Status and body are compared against the pre-existing
+//     refusal itself, not against a literal, so the two cannot drift apart.
+//
+//  2. SAME REACHABILITY. Byte-identical bodies are worthless if the new
+//     check runs EARLIER than the old one, because a prober can then
+//     deliberately fail a later gate and read the two apart by which
+//     refusal comes back first (Task 5 review). So the probes below use a
+//     BAD route and an ABSENT route — request shapes that must be refused
+//     by resolveAliasRoute before the hostname is ever considered — and
+//     assert a deployment-route host and a never-heard-of host answer
+//     IDENTICALLY. With the guard ordered above resolveAliasRoute these
+//     read 409 vs 400 and the deployment's whole non-alias route set can be
+//     enumerated one host at a time, side-effect-free, inside the ceiling.
+//
+// A test that only probes with a VALID route (as the first version of this
+// one did) cannot see failure mode 2 at all.
+func TestAPIDomainAttachRefusesADeploymentRouteNeutrally(t *testing.T) {
+	ctx := context.Background()
+	fx, member := instanceFixture(t, "code-dom-deproute")
+
+	// go.tito.io is a real, NON-ALIAS route published by a live box called
+	// "annie". Both halves are required: DeploymentRoutes drops any edges
+	// file whose box has no fresh status snapshot.
+	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
+		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"go.tito.io":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// A hostname held by a different account: the pre-existing refusal, and
+	// the yardstick the new one is measured against.
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "claimed-by-someone-else.com", Account: "cdef", App: "widgets",
+		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	attach := func(body string) (int, string) {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
+		return code, strings.TrimSpace(out)
+	}
+
+	// (1) Same bytes: with a perfectly valid route, both refused hostnames
+	// answer the identical neutral 409.
+	takenCode, takenBody := attach(attachBody("go.tito.io", "two.go.tito.io"))
+	heldCode, heldBody := attach(attachBody("claimed-by-someone-else.com", "two.go.tito.io"))
+	if takenCode != http.StatusConflict {
+		t.Fatalf("attach of another box's route = %d %s, want 409", takenCode, takenBody)
+	}
+	if takenCode != heldCode || takenBody != heldBody {
+		t.Fatalf("refusal %d %q differs from the existing unavailable %d %q — that is an existence oracle",
+			takenCode, takenBody, heldCode, heldBody)
+	}
+	claimAbsent(t, fx, "go.tito.io")
+
+	// (2) Same reachability. "never-heard-of.example" is not a deployment
+	// route, is claimed by nobody, and is not denied — the ONLY thing that
+	// differs between the two probes in each pair is whether a live box
+	// serves the hostname. That difference must not be observable.
+	for _, probe := range []struct {
+		what string
+		body func(host string) string
+	}{
+		// A malformed route: resolveAliasRoute's 400 must come first.
+		{"a malformed route", func(host string) string { return attachBody(host, "!!") }},
+		// No route at all, from an app with zero instance records: the
+		// "specify -route" 400 must come first. Needs no malformed input at
+		// all, which is what makes it the cheap version of this probe.
+		{"an absent route", func(host string) string { return attachBody(host, "") }},
+		// The kind=static branch, which takes no route and so has none of
+		// the gates above — its later gate is attachChannel, inside the
+		// shared attachDomain core. Round 1 left the guard at the top of
+		// this branch on the reasoning that there was nothing earlier to
+		// order against; there was nothing earlier, but there was something
+		// LATER, and that is just as readable. Round 2 moved the guard down
+		// into the core, immediately before each AttachClaim.
+		{"a malformed channel on the static branch", func(host string) string {
+			b, err := json.Marshal(map[string]string{"host": host, "kind": "static", "channel": "!!"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}},
+	} {
+		routeCode, routeBody := attach(probe.body("go.tito.io"))
+		unknownCode, unknownBody := attach(probe.body("never-heard-of.example"))
+		if routeCode != unknownCode || routeBody != unknownBody {
+			t.Errorf("with %s, a deployment-route host answered %d %q but an unknown host answered %d %q — "+
+				"the deployment-route check is ordered ABOVE the gate that should refuse first, "+
+				"so this door enumerates every non-alias route in the fleet",
+				probe.what, routeCode, routeBody, unknownCode, unknownBody)
+		}
+		if routeCode == http.StatusConflict {
+			t.Errorf("with %s, the request was refused as a conflict (%d %q) — a request that "+
+				"cannot name a route must never get as far as deciding whether the hostname is free",
+				probe.what, routeCode, routeBody)
+		}
+	}
+
+	// (3) The kind=static branch actually REFUSES, not merely refuses in the
+	// right order. The ordering probes above cannot see this: with a
+	// malformed channel, attachChannel refuses BOTH hosts identically and
+	// the pair agrees whether or not the guard behind it exists at all. So
+	// probe once more with a VALID channel, where nothing stands between the
+	// guard and the claim write, and compare against the held hostname on
+	// the same branch.
+	staticBody := func(host string) string {
+		b, err := json.Marshal(map[string]string{"host": host, "kind": "static", "channel": "stable"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	staticRouteCode, staticRouteBody := attach(staticBody("go.tito.io"))
+	staticHeldCode, staticHeldBody := attach(staticBody("claimed-by-someone-else.com"))
+	if staticRouteCode != http.StatusConflict {
+		t.Errorf("kind=static attach of another box's route = %d %q, want 409 — the first-route "+
+			"branch reaches AttachClaim with no deployment-route guard in front of it",
+			staticRouteCode, staticRouteBody)
+	}
+	if staticRouteCode != staticHeldCode || staticRouteBody != staticHeldBody {
+		t.Errorf("kind=static refusal %d %q differs from the held-hostname refusal %d %q — that is an existence oracle",
+			staticRouteCode, staticRouteBody, staticHeldCode, staticHeldBody)
+	}
+
+	// Nothing was written by any probe.
+	claimAbsent(t, fx, "go.tito.io")
+	claimAbsent(t, fx, "never-heard-of.example")
+}
+
+// A hostname this very app ALREADY holds the claim on stays attachable. This
+// is not a softening of the rule above, it is what makes it survive a
+// first-route attach: such an attach materializes the host as a REAL route
+// on the claimant's own box, so from the second call onward the fold reports
+// the caller's own route back at them. titogo's router re-attaches every
+// hostname on each reload pass, so without this the steady state would be a
+// permanent 409 on hostnames this deployment itself granted.
+func TestAPIDomainAttachStillConvergesTheCallersOwnDeploymentRoute(t *testing.T) {
+	ctx := context.Background()
+	fx, member := instanceFixture(t, "code-dom-ownroute")
+	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
+		[]byte(`{"v":1,"box":"annie","eip":"198.51.100.9","hosts":{"mine.example.com":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{Label: "annie", GeneratedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "mine.example.com", Account: "bab", App: "titogo",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := attachDomain(t, fx, member, "mine.example.com", "go.tito.io"); got.Created {
+		t.Fatalf("re-attach of the caller's own hostname = %+v, want 200 created=false", got)
+	}
+}
+
+// readingsTestStore is a bare release store for aliasReadings tests that
+// don't need a full consoleFixture — same DirStore-over-TempDir pattern
+// status_test.go's teststore uses.
+func readingsTestStore(t *testing.T) release.Store {
+	t.Helper()
+	return release.NewDirStore(t.TempDir())
+}
+
+// writeBoxWithAlias publishes one box whose Metrics.Aliases carries a single
+// reading, all under the fixed hostname "shop.customer.com" — the tests
+// using this helper are about the FOLD across boxes (freshest stamp wins),
+// not about hostname routing, so every box in a given test contends for the
+// same key on purpose.
+func writeBoxWithAlias(t *testing.T, s release.Store, label string, now time.Time, reading status.AliasReading) {
+	t.Helper()
+	if err := status.WriteBox(context.Background(), s, status.Box{
+		Label: label, GeneratedAt: now,
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"shop.customer.com": reading,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two boxes can both carry an alias (an everywhere-class primary). The fold
+// must take the FRESHEST stamp, not whichever box the map happened to yield
+// last — otherwise a frozen reading deterministically overwrites a live one.
+//
+// DirStore.List returns keys sorted, and WriteBox keys off the box label, so
+// LoadBoxes iterates boxes in label order regardless of write order. A test
+// with only one label ordering can't tell a genuine freshness comparison
+// apart from a last-write-wins bug that happens to agree with it for that
+// ordering — so this asserts BOTH directions: the fresher box sorting
+// alphabetically first (where a last-write-wins fold would wrongly keep the
+// stale, later-sorted box's reading) and sorting last (where naive
+// last-write-wins would coincidentally get it right too). Only a real
+// DNSCheckedAt comparison passes both.
+func TestAliasReadingsPrefersTheFreshestStamp(t *testing.T) {
+	t.Run("fresher box sorts first", func(t *testing.T) {
+		s := readingsTestStore(t)
+		now := time.Unix(1756300060, 0)
+		writeBoxWithAlias(t, s, "annie", now, status.AliasReading{
+			Route: "app.example.com", DNSStatus: "pointing", DNSCheckedAt: 1756300000})
+		writeBoxWithAlias(t, s, "betty", now, status.AliasReading{
+			Route: "app.example.com", DNSStatus: "elsewhere", DNSCheckedAt: 1756200000})
+
+		got := aliasReadings(context.Background(), s, now)
+		if got["shop.customer.com"].DNSStatus != "pointing" {
+			t.Fatalf("reading = %+v, want the freshest box's stamp (annie, which sorts first)", got["shop.customer.com"])
+		}
+	})
+
+	t.Run("fresher box sorts last", func(t *testing.T) {
+		s := readingsTestStore(t)
+		now := time.Unix(1756300060, 0)
+		writeBoxWithAlias(t, s, "annie", now, status.AliasReading{
+			Route: "app.example.com", DNSStatus: "elsewhere", DNSCheckedAt: 1756200000})
+		writeBoxWithAlias(t, s, "betty", now, status.AliasReading{
+			Route: "app.example.com", DNSStatus: "pointing", DNSCheckedAt: 1756300000})
+
+		got := aliasReadings(context.Background(), s, now)
+		if got["shop.customer.com"].DNSStatus != "pointing" {
+			t.Fatalf("reading = %+v, want the freshest box's stamp (betty, which sorts last)", got["shop.customer.com"])
+		}
+	})
+}
+
+// domainGetURL is the per-host read's URL (#299 §2e).
+func domainGetURL(fx *consoleFixture, acct, app, host string) string {
+	return domainsURL(fx, acct, app) + "/" + host
+}
+
+// The per-host door answers the SAME verdict as the list door for the same
+// hostname. It exists to be cheap, not to be different — a consumer that
+// refreshes one host and compares it against a listed row must not see a
+// mirrored status flap for reasons that have nothing to do with the domain.
+func TestAPIDomainGetAgreesWithTheListRow(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "live.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"live.example.com": {Route: "go.tito.io", DNSStatus: "pointing",
+				CertExpiresAt: now.Add(24 * time.Hour).Unix(), DNSCheckedAt: 1786000123},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, out := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "live.example.com"), member, "")
+	if code != http.StatusOK {
+		t.Fatalf("get = %d %s, want 200", code, out)
+	}
+	var got struct {
+		Domain struct {
+			Host      string `json:"host"`
+			State     string `json:"state"`
+			Reason    string `json:"reason"`
+			CheckedAt int64  `json:"checked_at"`
+		} `json:"domain"`
+		Deployment struct {
+			ManagedDomains bool `json:"managed_domains"`
+		} `json:"deployment"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("get body %s: %v", out, err)
+	}
+	if got.Domain.Host != "live.example.com" || got.Domain.State != StateLive {
+		t.Fatalf("domain = %+v, want live.example.com in state %q", got.Domain, StateLive)
+	}
+	// checked_at is what makes a mirrored state ageable. Without it a
+	// consumer cannot tell a verdict confirmed a minute ago from one
+	// confirmed before an outage began, and "live" is not monotonic.
+	if got.Domain.CheckedAt != 1786000123 {
+		t.Errorf("checked_at = %d, want the box's own stamp", got.Domain.CheckedAt)
+	}
+	// The capability block rides on this answer too, so a client refreshing
+	// one host never has to call the list door just to learn the deployment
+	// still manages domains.
+	if !got.Deployment.ManagedDomains {
+		t.Error("the per-host answer carries no capability block")
+	}
+
+	// And the same host, listed, agrees.
+	_, _, listOut := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	var list struct {
+		Domains []struct {
+			Host      string `json:"host"`
+			State     string `json:"state"`
+			CheckedAt int64  `json:"checked_at"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(listOut), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Domains) != 1 {
+		t.Fatalf("list = %+v", list.Domains)
+	}
+	if list.Domains[0].State != got.Domain.State || list.Domains[0].CheckedAt != got.Domain.CheckedAt {
+		t.Fatalf("list row %+v disagrees with the per-host answer %+v", list.Domains[0], got.Domain)
+	}
+}
+
+// THE tenant-isolation property. The claims keyspace is GLOBAL — the key is
+// the cross-account uniqueness gate — so a host another account holds must be
+// indistinguishable from a host nobody has claimed. Otherwise this door
+// becomes an existence oracle over every hostname in the deployment, leaking
+// exactly what AttachClaim's neutral refusal protects.
+func TestAPIDomainGetCannotDistinguishAnotherOwnerFromUnclaimed(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get-iso")
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "taken.example.com", Account: "bab", App: "other",
+		Route: "other.go.tito.io", CreatedAt: now.UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	takenCode, _, takenBody := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "taken.example.com"), member, "")
+	freeCode, _, freeBody := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "nobody.example.com"), member, "")
+
+	if takenCode != http.StatusNotFound || freeCode != http.StatusNotFound {
+		t.Fatalf("taken = %d, unclaimed = %d; both must be 404", takenCode, freeCode)
+	}
+	if takenBody != freeBody {
+		t.Fatalf("a host another account holds answers %q but an unclaimed one answers %q — that difference IS the oracle", takenBody, freeBody)
+	}
+}
+
+// A {host} segment arrives percent-decoded, so a traversal attempt reaches
+// the handler as a path with separators in it. It must be refused on SHAPE,
+// before anything builds a bucket key from it.
+func TestAPIDomainGetRefusesATraversalHost(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-get-trav")
+	for _, bad := range []string{"..%2f..%2finstances.json", "not a host", "%2e%2e%2fclaims"} {
+		code, _, _ := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo")+"/"+bad, member, "")
+		if code == http.StatusOK {
+			t.Errorf("%q answered 200", bad)
+		}
+	}
+}
+
+// The whole of §3e, end to end and through both doors: an issuer's outcome
+// record in the bucket is what turns a hostname that has been trying for
+// hours from "issuing-cert" into "failed". Both doors must reach the same
+// verdict — one reads the record by key, the other folds the prefix, and a
+// consumer refreshing a single host and comparing it against a listed row
+// must never see them disagree.
+func TestAPIDomainFailedStateComesFromTheWarmRecord(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-warm")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "broken.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			// DNS is right. No certificate. Without a record this is
+			// "issuing-cert" and stays that way forever.
+			"broken.example.com": {Route: "go.tito.io", DNSStatus: "pointing", DNSCheckedAt: now.Unix()},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	state := func(t *testing.T) (get, list string) {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodGet, domainGetURL(fx, "bab", "titogo", "broken.example.com"), member, "")
+		if code != http.StatusOK {
+			t.Fatalf("get = %d %s", code, out)
+		}
+		var one struct {
+			Domain struct{ State string } `json:"domain"`
+		}
+		if err := json.Unmarshal([]byte(out), &one); err != nil {
+			t.Fatal(err)
+		}
+		_, _, listOut := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+		var many struct {
+			Domains []struct{ State string } `json:"domains"`
+		}
+		if err := json.Unmarshal([]byte(listOut), &many); err != nil {
+			t.Fatal(err)
+		}
+		if len(many.Domains) != 1 {
+			t.Fatalf("list = %+v", many.Domains)
+		}
+		return one.Domain.State, many.Domains[0].State
+	}
+
+	if get, list := state(t); get != StateIssuingCert || list != StateIssuingCert {
+		t.Fatalf("with no record: get=%q list=%q, want both %q", get, list, StateIssuingCert)
+	}
+
+	writeWarm := func(t *testing.T, rec certwarm.Record) {
+		t.Helper()
+		body, err := rec.Encode(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, etag, err := fx.rel.Get(ctx, certwarm.Key(rec.Host))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if _, err := fx.rel.Put(ctx, certwarm.Key(rec.Host), body, etag); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// One failed attempt is ordinary and must not change the story.
+	writeWarm(t, certwarm.Record{Host: "broken.example.com", Attempts: 1,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()})
+	if get, list := state(t); get != StateIssuingCert || list != StateIssuingCert {
+		t.Fatalf("after one failure: get=%q list=%q, want both %q", get, list, StateIssuingCert)
+	}
+
+	// At the threshold both doors say so.
+	writeWarm(t, certwarm.Record{Host: "broken.example.com", Attempts: domainFailedAttempts,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()})
+	if get, list := state(t); get != StateFailed || list != StateFailed {
+		t.Fatalf("at the threshold: get=%q list=%q, want both %q", get, list, StateFailed)
+	}
+}
+
+// A record for somebody ELSE's hostname must not reach this app's answer.
+// The cert-warm prefix is deployment-global (there is one issuer, and it
+// writes for every domain it warms), so the join has to be by exact host or
+// one tenant's certificate trouble shows up on another tenant's domain.
+func TestAPIDomainWarmRecordsJoinByExactHost(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-warm-iso")
+	ctx := context.Background()
+	now := time.Now()
+	attachDomain(t, fx, member, "mine.example.com", "go.tito.io")
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"mine.example.com": {Route: "go.tito.io", DNSStatus: "pointing", DNSCheckedAt: now.Unix()},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := certwarm.Record{Host: "theirs.example.com", Attempts: 99,
+		Class: certwarm.ClassOther, NextAttemptAt: now.Add(time.Hour).Unix()}.Encode(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, certwarm.Key("theirs.example.com"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _, out := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	var list struct {
+		Domains []struct {
+			Host  string `json:"host"`
+			State string `json:"state"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Domains) != 1 || list.Domains[0].Host != "mine.example.com" {
+		t.Fatalf("list = %+v", list.Domains)
+	}
+	if list.Domains[0].State != StateIssuingCert {
+		t.Errorf("state = %q, want %q — another hostname's failure record was joined to this one",
+			list.Domains[0].State, StateIssuingCert)
 	}
 }

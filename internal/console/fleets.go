@@ -157,13 +157,16 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p, _ := principalFrom(r.Context())
 	// The fleets namespace is flat and global with no delete door (see this
 	// file's package doc comment) — the same "a claimed name is a permanent
 	// row, not a pointer the next call overwrites" shape apps' create budget
 	// exists for, so this spends the SAME scarce per-day budget
 	// (handleAPICreateApp), not the ordinary per-minute write budget every
-	// other fleet door here uses.
-	if !s.cli.create.allow(addr, time.Now()) {
+	// other fleet door here uses. Every fleets door is registered with the
+	// zero role Set, so only a person ever reaches here — allowCreate is
+	// used anyway to keep one idiom.
+	if !s.allowCreate(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests,
 			"fleet creation limit reached for today — try again tomorrow")
 		return
@@ -258,7 +261,8 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -318,7 +322,8 @@ func (s *Server) handleAPIFleetRotateBox(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -373,7 +378,8 @@ func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -418,7 +424,8 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -658,7 +665,8 @@ func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}

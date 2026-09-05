@@ -578,7 +578,7 @@ func TestFastTickCallsWakeLegOnSerialChange(t *testing.T) {
 	d := &fastDeps{
 		reg: env.reg, store: env.store, pub: env.pub, optDir: env.optDir,
 		restart:  restart,
-		passOpts: fastPassOpts(env.dataDir, func(string, string, error) {}, restart),
+		passOpts: fastPassOpts(env.dataDir, func(string, string, error) {}, restart, func(string) error { return nil }),
 		fullPass: func(context.Context) {},
 		wakeLeg:  func(context.Context) { calls++ },
 	}

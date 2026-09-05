@@ -22,7 +22,7 @@ func TestFlagWasSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !flagWasSet(fs, "kind") || flagWasSet(fs, "target") {
-		t.Fatal("parsed -kind must report set; untyped -target must not")
+		t.Fatal("parsed --kind must report set; untyped --target must not")
 	}
 }
 
@@ -151,21 +151,21 @@ func TestDeployTargetsAmbiguityIsTyped(t *testing.T) {
 	// No instances at all: a hard refusal that merely MENTIONS -channel —
 	// the chooser must never answer it (it once converted this refusal
 	// into a ship+promote).
-	_, _, _, err := deployTargets(nil, "binary", "", "", func() ([]apiChannel, error) { return nil, nil })
+	_, _, _, err := deployTargets(nil, "binary", "", "", func() (apiChannelsResult, error) { return apiChannelsResult{}, nil })
 	if err == nil || errors.Is(err, errAmbiguousChannel) {
 		t.Fatalf("no-instances = %v, want a NON-ambiguity refusal", err)
 	}
 
 	// Instances split across channels: genuine ambiguity, typed.
 	recs := []apiInstanceRecord{{Host: "a.x", Channel: "canary/a"}, {Host: "b.x", Channel: "canary/b"}}
-	_, _, _, err = deployTargets(recs, "binary", "", "", func() ([]apiChannel, error) { return nil, nil })
+	_, _, _, err = deployTargets(recs, "binary", "", "", func() (apiChannelsResult, error) { return apiChannelsResult{}, nil })
 	if !errors.Is(err, errAmbiguousChannel) {
 		t.Fatalf("split channels = %v, want errAmbiguousChannel", err)
 	}
 
 	// Static app, no instances, several channels: ambiguity, typed.
-	chans := []apiChannel{{Channel: "canary/site"}, {Channel: "stable"}}
-	_, _, _, err = deployTargets(nil, "static", "", "h.example", func() ([]apiChannel, error) { return chans, nil })
+	chans := apiChannelsResult{Channels: []apiChannel{{Channel: "canary/site"}, {Channel: "stable"}}}
+	_, _, _, err = deployTargets(nil, "static", "", "h.example", func() (apiChannelsResult, error) { return chans, nil })
 	if !errors.Is(err, errAmbiguousChannel) {
 		t.Fatalf("static several channels = %v, want errAmbiguousChannel", err)
 	}
@@ -202,10 +202,10 @@ func TestResolvedAppExplicitFlagBypassesTheFetch(t *testing.T) {
 	captureStdout(t)
 	s, hits := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
 	if got := resolvedApp(s, apiAcct{Seg: "bdk", Exact: true}, "shop", "usage"); got != "shop" {
-		t.Fatalf("explicit -app = %q", got)
+		t.Fatalf("explicit --app = %q", got)
 	}
 	if *hits != 0 {
-		t.Fatalf("explicit -app must never consult the endpoint; hits = %d", *hits)
+		t.Fatalf("explicit --app must never consult the endpoint; hits = %d", *hits)
 	}
 }
 

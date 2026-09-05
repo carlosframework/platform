@@ -225,19 +225,30 @@ func TestAPIInstanceAppTokenContainment(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Promote: an app token is unknown to CLITokenAddress, so it meets the
-	// same 401 a fabricated token does — never a 403 or a 404 that would
-	// tell it the door exists for someone.
+	// Promote: the containment is unchanged, the ANSWER moved from 401 to
+	// 403 when the role gate landed (service-principals spec §3b, §8). An
+	// app token is a service principal holding role `instance`, and promote
+	// names `publish` — so cliRoute refuses it out at the wrapper, before
+	// the handler and before the account segment is read. 403 discloses
+	// nothing the holder does not already know: its own role, and the roles
+	// this door wants. It is the same constant answer for every account
+	// segment, which is what keeps it from being a membership oracle
+	// (TestRoleRefusalIsConstantAcrossAccounts).
 	if status, _, out := rawReq(t, http.MethodPost,
 		fx.ts.URL+"/api/cli/apps/bab/titogo/promote", appTok,
-		`{"version":"1.0.0","channel":"canary/a"}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token on promote = %d %s, want 401", status, out)
+		`{"version":"1.0.0","channel":"canary/a"}`); status != http.StatusForbidden {
+		t.Fatalf("app token on promote = %d %s, want 403", status, out)
 	}
-	// Minting is a human act: the mint door is apiAccountApp's, and
-	// apiAccountApp can never see an app token at all.
+	// Minting is a human act: the mint door is registered with the zero
+	// Set, so no role reaches it and admin is no escape hatch either
+	// (TestNoRoleReachesAMintFleetOrPolicyDoor). Behind it, apiPerson still
+	// refuses a non-person outright — the gate is the outer of two walls,
+	// not a replacement for the inner one. (apiAccountApp used to be that
+	// inner wall by accident, because it resolved through cliUser; since it
+	// became principal-aware the refusal is stated rather than inherited.)
 	if status, _, out := rawReq(t, http.MethodPost,
-		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token minting a token = %d %s, want 401", status, out)
+		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusForbidden {
+		t.Fatalf("app token minting a token = %d %s, want 403", status, out)
 	}
 	// Its own app's verbs work.
 	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), appTok,
@@ -527,9 +538,12 @@ func TestAPIInstanceCreateEmptyRegionAllowList(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &rec); err != nil {
 		t.Fatal(err)
 	}
-	// No manifest channel either: stable is the documented default.
-	if rec.Channel != "stable" {
-		t.Fatalf("channel = %q, want the stable default", rec.Channel)
+	// No manifest channel either, and this app has no pipeline, so the
+	// record follows the entry channel every app's releases land on.
+	// apiinstanceschannel_test.go is where that resolution is pinned; here
+	// it is only asserted so an open allow-list cannot quietly change it.
+	if rec.Channel != "edge" {
+		t.Fatalf("channel = %q, want the entry-channel default", rec.Channel)
 	}
 	if status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"beta.go.tito.io"}`); status != http.StatusCreated {
 		t.Fatalf("create with no region = %d %s, want 201", status, out)
@@ -1311,6 +1325,290 @@ func TestAPIInstanceUpdateLostRace(t *testing.T) {
 	}
 }
 
+// sharedPoolManifest is titoManifest with Pool cleared — the shared-pool
+// shape steering requires (v1's pool guardrail), so a test needing a record
+// that MAY steer starts here rather than mutating titoManifest in place.
+func sharedPoolManifest() provision.Manifest {
+	m := titoManifest()
+	m.Pool = ""
+	return m
+}
+
+// TestAPIInstanceUpdateSteeringRoundTrip: the PATCH door's third PATCHable
+// field (Task 3) — a shared-pool record may opt into "latency" and back out
+// to "", each write bumping the serial exactly once, and neither write
+// disturbs the addrs/probe fields this same door already owns.
+func TestAPIInstanceUpdateSteeringRoundTrip(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-round")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"steer.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	afterCreate := serial(t, fx)
+
+	pu := updateURL(fx, "bab", "titogo", "steer.go.tito.io")
+	status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch steering on = %d %s, want 200", status, out)
+	}
+	var echoed provision.Record
+	if err := json.Unmarshal([]byte(out), &echoed); err != nil {
+		t.Fatalf("patch body %s: %v", out, err)
+	}
+	if echoed.Steering != "latency" {
+		t.Fatalf("echoed steering = %q, want latency", echoed.Steering)
+	}
+	if !slices.Equal(echoed.Addrs, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("steering-only patch moved addrs: %v", echoed.Addrs)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "steer.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "latency" {
+		t.Fatalf("stored steering = %q, want latency", stored.Steering)
+	}
+	if got := serial(t, fx); got != afterCreate+1 {
+		t.Fatalf("serial after patch on = %d, want exactly one bump past %d", got, afterCreate)
+	}
+	afterOn := serial(t, fx)
+
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{"steering":""}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch steering off = %d %s, want 200", status, out)
+	}
+	stored, err = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "steer.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored steering after clearing = %q, want empty", stored.Steering)
+	}
+	if !slices.Equal(stored.Addrs, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("steering-only patch moved addrs: %v", stored.Addrs)
+	}
+	if got := serial(t, fx); got != afterOn+1 {
+		t.Fatalf("serial after patch off = %d, want exactly one bump past %d", got, afterOn)
+	}
+
+	// A body naming neither addrs, probe nor steering is still refused — the
+	// third field joins the existing "nothing to update" rail rather than
+	// making it optional.
+	before := serial(t, fx)
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("patch with neither field = %d %s, want 400", status, out)
+	}
+	if !strings.Contains(out, "steering") {
+		t.Errorf("empty-body refusal = %s, want it to name steering among the patchable fields", out)
+	}
+	if got := serial(t, fx); got != before {
+		t.Errorf("serial after a refused empty patch = %d, want it unmoved from %d", got, before)
+	}
+}
+
+// lastEventDetail returns the most recent instance-update audit row's
+// Detail — the field this test cares about — or fails the test if none
+// exists. Events is newest-first (the activity tab's own assumption, and
+// every other audit test in this file's).
+func lastEventDetail(t *testing.T, fx *consoleFixture, app string) string {
+	t.Helper()
+	events, err := fx.st.Events(OpsAccountID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Action == "instance-update" {
+			return e.Detail
+		}
+	}
+	t.Fatalf("events = %v, want an instance-update row", events)
+	return ""
+}
+
+// TestAPIInstanceUpdateAuditNamesChangedFields: review finding (Task 3
+// follow-up) — a field-agnostic "updated instance <host> (cli)" audit line
+// collapses three distinct member-facing changes (addrs/probe/steering)
+// into one indistinguishable string on a security surface: "did anyone turn
+// on steering for this host last week?" must stay answerable from the audit
+// log alone. The detail names exactly the fields THIS request carried, built
+// from the same req.* nil checks the mutation itself uses, so it can never
+// claim a change the request didn't make (or omit one it did).
+func TestAPIInstanceUpdateAuditNamesChangedFields(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-audit-fields")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"audit.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	pu := updateURL(fx, "bab", "titogo", "audit.go.tito.io")
+
+	// Single-field case: a steering-only patch names ONLY steering — not
+	// "upstreams", not addrs, not probe.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`); status != http.StatusOK {
+		t.Fatalf("patch steering = %d %s, want 200", status, out)
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (steering) (cli)" {
+		t.Fatalf("audit detail = %q, want it to name exactly steering", detail)
+	}
+
+	// Multi-field case: a patch touching addrs AND steering together names
+	// both, in the order the request struct declares them (addrs, probe,
+	// steering) — not just one of the two, and not a generic "updated".
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token,
+		`{"addrs":["127.0.0.1:7002"],"steering":""}`); status != http.StatusOK {
+		t.Fatalf("patch addrs+steering = %d %s, want 200", status, out)
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (addrs, steering) (cli)" {
+		t.Fatalf("audit detail = %q, want it to name both addrs and steering", detail)
+	}
+}
+
+// TestAPIInstanceUpdateSteeringInvalidValue: the door's own vocabulary rail
+// (provision.ValidateShape -> ValidSteering), surfaced as a 400 with the
+// door's own sentence — a caller sending anything but "" or "latency" is
+// told exactly that, and nothing is written or announced.
+func TestAPIInstanceUpdateSteeringInvalidValue(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-invalid")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"badsteer.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	before := serial(t, fx)
+
+	status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "badsteer.go.tito.io"),
+		token, `{"steering":"geo"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("patch with invalid steering = %d %s, want 400", status, out)
+	}
+	var errBody struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &errBody); err != nil {
+		t.Fatalf("refusal body %s: %v", out, err)
+	}
+	if want := `steering "geo": want "" or "latency"`; errBody.Error != want {
+		t.Errorf("refusal = %q, want ValidateShape's own sentence %q", errBody.Error, want)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "badsteer.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("a refused patch reached the record: steering = %q", stored.Steering)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a refused patch = %d, want it unmoved from %d", got, before)
+	}
+}
+
+// TestAPIInstanceUpdateSteeringPoolConflict: v1's pool guardrail (plan-2
+// ledger) — a route whose Pool != "" cannot opt into latency steering,
+// because the latency records would point at edges that structurally
+// cannot serve a pool-scoped route. The refusal is a 409 naming the v1
+// constraint verbatim, not a 400: the request is well-formed, the record
+// merely cannot honour it TODAY.
+//
+// The self-review point this test is built to settle: the rail reads the
+// STORED RECORD's Pool — the field the door itself stamped at create and
+// the only copy this handler ever reads — not the app's manifest, which a
+// later `instances enable` may have since repointed to a different pool.
+// The second half of this test proves that: the record keeps the pool it
+// was created with even after the manifest changes underneath it, and the
+// 409 keeps firing on that account.
+func TestAPIInstanceUpdateSteeringPoolConflict(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-pool")
+	enableInstances(t, fx, "titogo", titoManifest()) // Pool: "tito"
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"pooled.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	created, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "pooled.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Pool != "tito" {
+		t.Fatalf("created record pool = %q, want tito (test setup)", created.Pool)
+	}
+	before := serial(t, fx)
+
+	pu := updateURL(fx, "bab", "titogo", "pooled.go.tito.io")
+	status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch steering on a pooled route = %d %s, want 409", status, out)
+	}
+	const wantMsg = "steering requires the shared pool — pool-scoped steering is a recorded future"
+	if out != `{"error":"`+wantMsg+`"}`+"\n" && !strings.Contains(out, wantMsg) {
+		t.Errorf("refusal = %s, want the v1 constraint named verbatim: %q", out, wantMsg)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "pooled.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("a refused patch reached the record: steering = %q", stored.Steering)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a refused patch = %d, want it unmoved from %d", got, before)
+	}
+
+	// Clearing steering (turning it off) is never blocked by the pool rail —
+	// only an attempt to TURN latency ON is.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"steering":""}`); status != http.StatusOK {
+		t.Fatalf("patch steering off on a pooled route = %d %s, want 200", status, out)
+	}
+
+	// The manifest changes to the shared pool AFTER the record was created —
+	// the record itself is immutable on this axis (Pool is stamped at
+	// create and this door never touches it), so the rail must keep reading
+	// the record it fetched, not re-derive the pool from the manifest that
+	// happens to be live right now.
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{"steering":"latency"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch steering after the MANIFEST moved to the shared pool = %d %s, want 409 still "+
+			"(the RECORD's own pool, stamped at create, is what the rail reads)", status, out)
+	}
+}
+
+// TestAPIInstanceUpdateSteeringLostRace: the steering field goes through
+// the exact same CAS write-back as addrs/probe — a concurrent writer means
+// the decision to steer was made about bytes that no longer exist, and the
+// honest answer is 409, not a silent clobber.
+func TestAPIInstanceUpdateSteeringLostRace(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-steer-race")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token,
+		`{"host":"steerrace.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	before := serial(t, fx)
+
+	fx.srv.cfg.Releases = staleETagStore{fx.rel}
+	status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "steerrace.go.tito.io"),
+		token, `{"steering":"latency"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch steering losing the race = %d %s, want 409", status, out)
+	}
+	fx.srv.cfg.Releases = fx.rel
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "steerrace.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Steering != "" {
+		t.Fatalf("the lost race still overwrote the record: steering = %q", rec.Steering)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a failed write = %d, want it unmoved from %d", got, before)
+	}
+}
+
 // TestAPIInstanceListJoinsUpstreams: the list's third join (beside
 // staged_version and health) — per-upstream probe state, read from the box
 // snapshots the same way and with the same staleness rule, so `carlos
@@ -1681,5 +1979,433 @@ func TestAPIInstanceStoreFailure(t *testing.T) {
 	}
 	if strings.Contains(out, "carlos-prod-secret-bucket") {
 		t.Fatalf("delete refusal leaks the store's error text: %s", out)
+	}
+}
+
+// TestAPIInstanceCreateStaticAtOwnApex pins the shape `carlos deploy -kind
+// static` mints for an app with no route: a kind:static record at the app's
+// OWN platform apex, carrying an explicit channel.
+//
+// The channel is the half worth a test of its own. An omitted channel is
+// defaulted to the manifest's, then to "stable" — and a fresh app's pipeline
+// entry is "edge", so a mint that let the default stand would write a route
+// that follows a channel nothing ever promotes to, with no door able to
+// change it afterwards (the hello.bdn incident, 2026-08-22).
+func TestAPIInstanceCreateStaticAtOwnApex(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-apex")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("static apex create = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Kind != "static" {
+		t.Fatalf("echoed Kind = %q, want static", rec.Kind)
+	}
+	if rec.Channel != "edge" {
+		t.Fatalf("echoed Channel = %q, want the requested edge — an omitted channel falls to stable", rec.Channel)
+	}
+
+	// The bucket copy is what the reconcile pass mints the route from, so it
+	// is the one that has to carry both.
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Kind != "static" || stored.Channel != "edge" {
+		t.Fatalf("stored record = %+v, want kind static on channel edge", stored)
+	}
+	// A static record with no upstream and no unit is the shape ValidateShape
+	// requires; anything the door let through that carried one would wedge
+	// the host.
+	if len(stored.Addrs) != 0 || stored.Unit != "" {
+		t.Fatalf("stored record = %+v, want no upstream and no unit", stored)
+	}
+}
+
+// TestAPIInstanceListServedBy (issue #337): each instance carries where it
+// is OBSERVED to be served — every box whose control/edges/<box>.json names
+// the host, with that box's AWS region — as an additive `served_by` list on
+// both the list and the get. The record's own `region` (the REQUESTED
+// placement code) is untouched. A host no edges file names carries no key
+// at all; a garbage or unversioned object under the prefix is skipped, never
+// fatal; an everywhere-class host named by two boxes lists both, box-sorted.
+func TestAPIInstanceListServedBy(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-served")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io", "gamma.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	type served struct {
+		Box    string `json:"box"`
+		Region string `json:"region"`
+	}
+	type row struct {
+		Host     string          `json:"host"`
+		Region   string          `json:"region"`
+		ServedBy json.RawMessage `json:"served_by"`
+	}
+	decodeList := func(out string) map[string]row {
+		var list struct {
+			Instances []row `json:"instances"`
+		}
+		if err := json.Unmarshal([]byte(out), &list); err != nil {
+			t.Fatalf("list body %s: %v", out, err)
+		}
+		got := map[string]row{}
+		for _, r := range list.Instances {
+			got[r.Host] = r
+		}
+		return got
+	}
+
+	// No edges file at all: the list serves, no record carries the key.
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list with no edges files = %d %s, want 200", code, out)
+	}
+	for h, r := range decodeList(out) {
+		if r.ServedBy != nil {
+			t.Errorf("%s served_by = %s before any edges file, want the key absent", h, r.ServedBy)
+		}
+	}
+
+	put := func(key, body string) {
+		t.Helper()
+		if _, err := fx.rel.Put(context.Background(), key, []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("control/edges/zed-box.json", `{"v":1,"box":"zed-box","eip":"1.2.3.4","region":"eu-west-2","generation":"g","hosts":{"acme.go.tito.io":{"role":"home"}}}`)
+	put("control/edges/annie.json", `{"v":1,"box":"annie","eip":"5.6.7.8","region":"eu-west-1","generation":"g","hosts":{"acme.go.tito.io":{"role":"home"},"gamma.go.tito.io":{"role":"home"}}}`)
+	put("control/edges/broken.json", `{not json`)
+	put("control/edges/old.json", `{"box":"old","hosts":{"beta.go.tito.io":{"role":"home"}}}`)
+	put("control/edges/nested/x.json", `{"v":1,"box":"nested","hosts":{"beta.go.tito.io":{"role":"home"}}}`)
+
+	code, _, out = rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list with seeded edges files = %d %s, want 200", code, out)
+	}
+	got := decodeList(out)
+	want := map[string][]served{
+		"acme.go.tito.io":  {{"annie", "eu-west-1"}, {"zed-box", "eu-west-2"}},
+		"gamma.go.tito.io": {{"annie", "eu-west-1"}},
+	}
+	for h, w := range want {
+		var s []served
+		if err := json.Unmarshal(got[h].ServedBy, &s); err != nil {
+			t.Fatalf("%s served_by %s: %v", h, got[h].ServedBy, err)
+		}
+		if fmt.Sprint(s) != fmt.Sprint(w) {
+			t.Errorf("%s served_by = %v, want %v", h, s, w)
+		}
+		if got[h].Region != "ie" {
+			t.Errorf("%s region = %q, want the requested placement code ie untouched", h, got[h].Region)
+		}
+	}
+	if got["beta.go.tito.io"].ServedBy != nil {
+		t.Errorf("beta served_by = %s, want absent — only an unversioned and a mis-keyed file name it", got["beta.go.tito.io"].ServedBy)
+	}
+
+	// The single-record get carries the same join.
+	code, _, out = rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, "")
+	if code != http.StatusOK {
+		t.Fatalf("get = %d %s", code, out)
+	}
+	var one row
+	if err := json.Unmarshal([]byte(out), &one); err != nil {
+		t.Fatalf("get body %s: %v", out, err)
+	}
+	var s []served
+	if err := json.Unmarshal(one.ServedBy, &s); err != nil || fmt.Sprint(s) != fmt.Sprint(want["acme.go.tito.io"]) {
+		t.Errorf("get served_by = %s (%v), want %v", one.ServedBy, err, want["acme.go.tito.io"])
+	}
+	code, _, out = rawReq(t, http.MethodGet, u+"/beta.go.tito.io", token, "")
+	if code != http.StatusOK || strings.Contains(out, "served_by") {
+		t.Errorf("get beta = %d %s, want 200 with no served_by key", code, out)
+	}
+}
+
+// TestAPIInstanceCreateArmedPlacementGate (issue #329): once any box
+// publishes a placement code in its edges file, a create naming a region no
+// armed box serves is refused with the real choices — a record nothing will
+// ever mint is a dark instance, worse than a 400. Dormant before that
+// (legacy fleet: behaviour unchanged); a placement without an EIP is not a
+// landing target; the unconstrained "" region always passes.
+func TestAPIInstanceCreateArmedPlacementGate(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-armed")
+	m := titoManifest()
+	m.Regions = nil // the manifest allow-list is a separate rail; keep it out
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	put := func(key, body string) {
+		t.Helper()
+		if _, err := fx.rel.Put(context.Background(), key, []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// DORMANT: no edges file carries a placement — any shape-valid region
+	// is accepted, exactly as before the gate existed.
+	put("control/edges/legacy.json", `{"v":1,"box":"legacy","eip":"9.9.9.9","hosts":{}}`)
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"zz-typo"}`); code != http.StatusCreated {
+		t.Fatalf("dormant create = %d %s, want 201", code, out)
+	}
+
+	// ARMED: uk has an EIP, se does not, legacy still publishes none.
+	put("control/edges/uk-box.json", `{"v":1,"box":"uk-box","eip":"1.2.3.4","region":"eu-west-2","placement":"uk","hosts":{}}`)
+	put("control/edges/se-box.json", `{"v":1,"box":"se-box","eip":"","region":"eu-north-1","placement":"se","hosts":{}}`)
+
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"beta.go.tito.io","region":"uk"}`); code != http.StatusCreated {
+		t.Fatalf("create region uk (armed) = %d %s, want 201", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"gamma.go.tito.io"}`); code != http.StatusCreated {
+		t.Fatalf("create with unconstrained region = %d %s, want 201", code, out)
+	}
+	code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"delta.go.tito.io","region":"zz-typo"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("create region zz-typo (armed) = %d %s, want 400", code, out)
+	}
+	if !strings.Contains(out, "armed: uk") {
+		t.Fatalf("refusal %q does not name the armed set", out)
+	}
+	// se published a placement but no EIP: not a landing target.
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"eps.go.tito.io","region":"se"}`); code != http.StatusBadRequest {
+		t.Fatalf("create region se (no EIP) = %d %s, want 400", code, out)
+	}
+}
+
+// A static site is HA by default. Static is the one serving class every
+// platform box materializes unconditionally (provision.everywhereClass):
+// no unit, no process, content read from the bucket channel pointer, so a
+// far edge serves it with no home box and no backhaul. The content half of
+// that was already true and measured — every flagship edge served every
+// static host with a valid cert. What was missing was DNS: without an
+// opt-in the host resolves to one edge, so four healthy boxes held the site
+// and every visitor went to one of them.
+//
+// The opt-in is inert until a deployment sets CARLOS_STEERING_ZONE_ID, so a
+// single-box deployment states the intent harmlessly and becomes HA the day
+// it arms a second edge. `carlos steering --app x --host y off` is the
+// escape hatch, and nothing here ever converges an existing record.
+// shipStaticRelease ships a STATIC release: a "site" artifact and no build
+// for any box's platform. That absence is the whole bug — a box stages
+// nothing, writes no live symlink, and every wake of an instance route on
+// this channel fails forever (skills#29).
+func shipStaticRelease(t *testing.T, fx *consoleFixture, app, version string) {
+	t.Helper()
+	m := release.Manifest{
+		Schema: 1, App: app, Version: version, Kind: "static",
+		BuiltAt:   "2026-09-01T23:16:21Z",
+		Artifacts: map[string]release.Artifact{"site": {File: "site.tar"}},
+	}
+	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, m,
+		map[string][]byte{"site": []byte("<h1>" + version + "</h1>")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// skills#29, at the door that could have prevented it. A member shipped a
+// static site, promoted it, and then declared an INSTANCE for it — the kind
+// this door defaults to. The record was created happily and the route it
+// provisioned could never wake, because a static release carries no binary to
+// run. What they saw was "nothing is promoted for this instance's channel"
+// against a `carlos channels` showing the promote plainly there.
+//
+// The refusal has to do more than refuse: an agent that reads it must be able
+// to act on it without another round of discovery, so it names both ways out.
+func TestAPIInstanceCreateRefusesAnInstanceOnAStaticHead(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-head")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	shipStaticRelease(t, fx, "titogo", "0.1.0")
+	seedChannel(t, fx, "titogo", "edge", "0.1.0")
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	// No "kind" at all — the CLI's default, and exactly the request that was
+	// made in the reported session.
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("create = %d %s, want 422 — an instance on a static head can never wake", status, out)
+	}
+	for _, want := range []string{"static release", "0.1.0", "--kind static", "carlos deploy"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("refusal %q does not name %q — the member is refused without being told the way out", out, want)
+		}
+	}
+	if _, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host); err == nil {
+		t.Error("the refused create wrote a record anyway")
+	}
+
+	// The way out the refusal names actually works, in the same fixture.
+	status, _, out = rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge","kind":"static"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("static create = %d %s, want 201 — the refusal named a door that is shut", status, out)
+	}
+}
+
+// The guard is about the SHAPE mismatch, not about static apps: an app whose
+// channel head is an ordinary binary release still gets an ordinary instance
+// with no kind named, which is most creates on the platform.
+func TestAPIInstanceCreateAllowsAnInstanceOnABinaryHead(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-binary-head")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	shipVersion(t, fx, "titogo", "v1")
+	seedChannel(t, fx, "titogo", "edge", "v1")
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201", status, out)
+	}
+}
+
+// A brand-new app with nothing promoted anywhere is the FIRST-instance case,
+// and it must stay exactly as it was: nothing to read, nothing to refuse.
+func TestAPIInstanceCreateUnaffectedWithNothingPromoted(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-no-head")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201 — the first instance of an app that has shipped nothing", status, out)
+	}
+}
+
+func TestAPIInstanceCreateStaticSteersByDefault(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-steer")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("static apex create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "latency" {
+		t.Fatalf("stored Steering = %q, want latency — a static platform host is HA by default", stored.Steering)
+	}
+	// Whatever the door writes has to survive ValidateShape, or the record
+	// it just stored is one no box will ever materialize.
+	if err := provision.ValidateShape(*stored); err != nil {
+		t.Fatalf("the defaulted record does not validate: %v", err)
+	}
+}
+
+// The default is scoped to the platform namespace, and deliberately so. The
+// steering converger only ever writes latency records for hosts under the
+// apps domain (internal/steering's steeredHosts), so defaulting a custom
+// domain's record to "latency" would write an opt-in that does nothing —
+// a claim in the record that no pass will honour, which is #306's shape.
+// A custom domain reaches the edges by its owner's own DNS, and the console
+// already tells them to CNAME the steering hostname.
+func TestAPIInstanceCreateStaticCustomDomainDoesNotSteer(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-custom")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	// The operator-written manifest, pinned to the app's OWN domain rather
+	// than the account's platform subdomain — the custom-domain shape.
+	enableInstances(t, fx, "titogo", titoManifest())
+	host := "site.go.tito.io"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","region":"ie","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("custom-domain static create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored Steering = %q, want empty — the converger never steers a host outside the apps domain", stored.Steering)
+	}
+}
+
+// Only static. A home-boxed instance route reaches a far edge by backhaul,
+// which is a different trade with a different cost, and widening this
+// default to every kind would make that trade silently for every app on the
+// deployment. `carlos steering` remains the door for those, per host.
+func TestAPIInstanceCreateNonStaticDoesNotSteer(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-nonstatic-steer")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","channel":"edge"}`) // no kind: the instance default
+	if status != http.StatusCreated {
+		t.Fatalf("instance create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored Steering = %q, want empty — only static is steered by default", stored.Steering)
+	}
+}
+
+// v1's pool rail applies to the default exactly as it applies to the PATCH
+// door, which answers 409 for the same request. A default that wrote what
+// the update door refuses would put an opt-in in the record that nobody
+// could have asked for through the front door — and that the converger
+// skips regardless, since a pool's own edges are not the deployment's.
+func TestAPIInstanceCreateStaticInAPoolDoesNotSteer(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-static-pooled")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	// An operator-written manifest can pin BOTH the account's platform
+	// subdomain and a pool; the member-facing enable door cannot.
+	enableInstances(t, fx, "titogo", provision.Manifest{
+		Schema: 1, App: "titogo", Domain: fx.sqid + ".oncarlos.test",
+		Pool: "tito", Channel: "stable", Seed: []string{"seed"},
+	})
+	host := "titogo." + fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"`+host+`","kind":"static","channel":"edge"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("pooled static create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Steering != "" {
+		t.Fatalf("stored Steering = %q, want empty — steering requires the shared pool", stored.Steering)
 	}
 }

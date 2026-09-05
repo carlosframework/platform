@@ -27,20 +27,21 @@
 
 {{if .LogRows}}
 {{if .LogTruncated}}<p class="small">Showing the newest {{len .LogRows}} lines of this window — narrow the window, or use <code>carlos logs</code> for more.</p>{{end}}
-<div class="tablewrap">
-<table class="logs">
-  <tr><th scope="col">When</th><th scope="col">Stream</th><th scope="col">Instance</th><th scope="col">Message</th></tr>
-  {{range .LogRows}}
-  <tr>
-    <td class="small">{{fmtTime .TS}}</td>
-    <td><code>{{.Stream}}</code></td>
-    <td class="small">{{.Host}}</td>
-    <td>{{if eq .Level "error"}}<strong>{{.Msg}}</strong>{{else}}{{.Msg}}{{end}}</td>
-  </tr>
-  {{end}}
-</table>
+<div class="term" id="logterm" role="log" aria-label="Log output" tabindex="0">
+{{- range logLines .LogRows -}}
+<div class="tl{{if .Tone}} tl-{{.Tone}}{{end}}"><span class="tl-t">{{.Time}}</span> <span class="tl-s">{{.Stream}}</span>{{if .Host}} <span class="tl-h">{{.Host}}</span>{{end}}  <span class="tl-m">{{.Msg}}</span>{{if .Fields}}<span class="tl-f">{{.Fields}}</span>{{end}}</div>
+{{- end -}}
 </div>
-<p class="small">Times are UTC. Follow live with <code>carlos logs -app {{.AppName}} -f</code>.</p>
+<p class="small">Times are UTC. Follow live with <code>carlos logs --app {{.AppName}} -f</code>.</p>
+<script>
+// Enhancement only: the pane is a scrolled region of plain lines, oldest
+// first. A terminal opens at its foot, so this puts the newest line in view
+// on load. With JS off the pane simply opens at the top.
+(function () {
+  var t = document.getElementById("logterm");
+  if (t) t.scrollTop = t.scrollHeight;
+})();
+</script>
 {{else if not .LogsErr}}
 <p>No log lines in this window.</p>
 <p class="small">An app's output appears here shortly after it runs; platform events

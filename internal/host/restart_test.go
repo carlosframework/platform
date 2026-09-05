@@ -261,11 +261,11 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 	}
 	var bounced []string
 	bounce := func(h string) bool { bounced = append(bounced, h); return true }
-	cache := map[[2]string]string{}
+	mem := newRestartMemory()
 
 	// Baseline (what restartSeed does at arming): silent, no marker.
 	askRestart(t, ctx, s, "bab", "eleven")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, cache); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("the baselining leg asked for a root pass — first sight must be silent")
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -273,7 +273,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 	}
 
 	askRestart(t, ctx, s, "bab", "eleven")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, cache); !asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); !asked {
 		t.Fatal("a moved restart generation must ask for a root pass")
 	}
 	if !slices.Equal(bounced, []string{"exec.example.com"}) {
@@ -285,7 +285,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 
 	// And a leg with nothing moved neither bounces nor re-asks.
 	bounced = nil
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, cache); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("an unmoved generation asked for a root pass")
 	}
 	if len(bounced) != 0 {
@@ -640,22 +640,40 @@ func TestRestartPassUnreadableMarksReBaseline(t *testing.T) {
 // sentinel is what makes an app's first ever request movement.
 func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restart-marks.json")
-	cache := map[[2]string]string{
+	mem := newRestartMemory()
+	mem.gen = map[[2]string]string{
 		{"bab", "eleven"}: "etag-1",
 		{"bab", "titogo"}: genAbsent, // seen, and it has no object
 	}
-	if err := seedRestartMarks(path, cache); err != nil {
+	mem.scope = map[[2]string]string{
+		{"bab", "eleven"}: release.RestartScopeNone,
+	}
+	need, err := seedRestartMarks(path, mem)
+	if err != nil {
 		t.Fatalf("seed: %v", err)
+	}
+	if need {
+		// The file this seed just wrote carries both memories, so there is
+		// nothing for a root pass to fill in.
+		t.Fatal("a seed that wrote the whole baseline still asked for a root pass")
 	}
 	m := marksOf(t, path)
 	if m.Apps[restartMarkKey("bab", "eleven")] != "etag-1" ||
 		m.Apps[restartMarkKey("bab", "titogo")] != restartAbsent {
 		t.Fatalf("seeded marks = %v, want the etag and the recorded absence", m.Apps)
 	}
+	// The narrowed memory is seeded by the same sweep and in the same file:
+	// a baseline that recorded one signal and not the other would leave the
+	// root pass reading the second one as a first sight for a second time.
+	if m.Scopes[restartMarkKey("bab", "eleven")] != release.RestartScopeNone {
+		t.Fatalf("seeded scope marks = %v, want the recorded empty log", m.Scopes)
+	}
 
-	cache[[2]string{"bab", "eleven"}] = "etag-2"
-	if err := seedRestartMarks(path, cache); err != nil {
+	mem.gen[[2]string{"bab", "eleven"}] = "etag-2"
+	if need, err := seedRestartMarks(path, mem); err != nil {
 		t.Fatalf("second seed: %v", err)
+	} else if need {
+		t.Fatal("a complete baseline on disk still asked for a root pass — every agent start would ask")
 	}
 	if got := marksOf(t, path).Apps[restartMarkKey("bab", "eleven")]; got != "etag-1" {
 		t.Fatalf("mark = %q after a second seed, want the original %q — seeding must never overwrite", got, "etag-1")
@@ -668,8 +686,10 @@ func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 // the box later gains as movement.
 func TestSeedRestartMarksRefusesAnEmptyBaseline(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restart-marks.json")
-	if err := seedRestartMarks(path, map[[2]string]string{}); err != nil {
+	if need, err := seedRestartMarks(path, newRestartMemory()); err != nil {
 		t.Fatalf("seed: %v", err)
+	} else if need {
+		t.Fatal("a sweep that saw nothing asked for a root pass; it may claim nothing at all")
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("an empty sweep wrote %s (err %v), want no file at all", path, err)
@@ -688,14 +708,15 @@ func TestSeededBaselineIsWhatTheRootPassTrusts(t *testing.T) {
 	askRestart(t, ctx, s, "bab", "eleven") // an older request, already served
 
 	// The agent's first tick: baseline in memory, baseline on disk.
-	cache := map[[2]string]string{}
-	restartGenPass(ctx, routes, s, cache)
-	if err := seedRestartMarks(restartMarksPath(dd), cache); err != nil {
+	mem := newRestartMemory()
+	restartGenPass(ctx, routes, s, mem.gen)
+	restartScopePass(ctx, routes, s, mem.scope)
+	if _, err := seedRestartMarks(restartMarksPath(dd), mem); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
 	askRestart(t, ctx, s, "bab", "eleven") // the member types `carlos restart`
-	moved, _ := restartGenPass(ctx, routes, s, cache)
+	moved, _ := restartGenPass(ctx, routes, s, mem.gen)
 	if len(moved) != 1 {
 		t.Fatalf("the agent missed the request: moved = %v", moved)
 	}

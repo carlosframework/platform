@@ -13,9 +13,9 @@ import (
 func TestUsageMeterRecordAndDrain(t *testing.T) {
 	m := NewUsageMeter()
 	rt := registry.Route{Host: "a.example.com", App: "hello", Account: "bab"}
-	m.Record(rt, 1, 100)
-	m.Record(rt, 1, 50)
-	m.Record(registry.Route{Host: "b.example.com", App: "site"}, 1, 10) // Account "" -> release.OpsAccount
+	m.Record(rt, 1, 100, false)
+	m.Record(rt, 1, 50, false)
+	m.Record(registry.Route{Host: "b.example.com", App: "site"}, 1, 10, false) // Account "" -> release.OpsAccount
 
 	got := m.Drain()
 	a := got["a.example.com"]
@@ -30,6 +30,32 @@ func TestUsageMeterRecordAndDrain(t *testing.T) {
 	}
 }
 
+// A hopped exchange is recorded ONCE — into the totals, as any exchange is —
+// and additionally annotated into the hop counters, which are therefore a
+// subset of the totals and never an addition to them. A consumer that sums
+// BytesOut has already counted every backhauled byte; one that added
+// HopBytesOut on top would bill the tenant twice for the same wire bytes.
+func TestRecordHopAnnotatesSubset(t *testing.T) {
+	m := NewUsageMeter()
+	rt := registry.Route{Host: "a.example.com", App: "hello", Account: "bab"}
+	m.Record(rt, 1, 100, true)
+	m.Record(rt, 1, 50, false)
+
+	row := m.Drain()["a.example.com"]
+	if row.Requests != 2 || row.BytesOut != 150 {
+		t.Fatalf("row = %+v, want both exchanges counted once in the totals", row)
+	}
+	if row.HopRequests != 1 || row.HopBytesOut != 100 {
+		t.Fatalf("row = %+v, want only the hopped exchange annotated", row)
+	}
+	if row.HopRequests > row.Requests || row.HopBytesOut > row.BytesOut {
+		t.Fatalf("row = %+v — the hop counters must stay inside the totals", row)
+	}
+	if row.Account != "bab" || row.App != "hello" {
+		t.Fatalf("row = %+v, want the hop attributed to the route's own account and app", row)
+	}
+}
+
 func TestUsageMeterConcurrent(t *testing.T) {
 	m := NewUsageMeter()
 	rt := registry.Route{Host: "a.example.com", App: "hello", Account: "bab"}
@@ -39,7 +65,7 @@ func TestUsageMeterConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				m.Record(rt, 1, 10)
+				m.Record(rt, 1, 10, false)
 			}
 		}()
 	}

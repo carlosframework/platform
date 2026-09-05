@@ -179,3 +179,79 @@ func TestMaterializeHostNothingPromoted(t *testing.T) {
 		t.Fatalf("live = %q, want absent", v)
 	}
 }
+
+// shipStatic ships a STATIC release: one "site" artifact and no build for any
+// box's platform, which is the whole shape of the bug below.
+func shipStatic(t *testing.T, s Store, acct, app, version string, body []byte) {
+	t.Helper()
+	m := Manifest{
+		App: app, Version: version, Kind: "static",
+		Artifacts: map[string]Artifact{"site": {}},
+	}
+	if err := Ship(context.Background(), s, acct, m, map[string][]byte{"site": body}); err != nil {
+		t.Fatalf("Ship static %s/%s: %v", app, version, err)
+	}
+}
+
+// TestMaterializeHostNamesAStaticHeadUnderAnInstance is skills#29, as it
+// happened: a static site shipped and promoted, and an instance record
+// created for it (the CLI's --kind default). The wake can never succeed —
+// there is no binary in a static release to exec — but before this the member
+// was told "nothing is promoted for this instance's channel" while `carlos
+// channels` showed the promote plainly there. Two true-sounding statements
+// that contradict each other, and no route from either to the real problem.
+//
+// So the assertion is on the DIAGNOSIS, not merely on the failure: the error
+// must name the static head, and must not repeat the "nothing promoted" claim
+// that sent a real session hunting a bake window that did not exist.
+func TestMaterializeHostNamesAStaticHeadUnderAnInstance(t *testing.T) {
+	env := newMatFixture(t)
+	ctx := context.Background()
+
+	shipStatic(t, env.store, "bab", "matapp", "0.1.0", []byte("<h1>a site</h1>"))
+	if err := Promote(ctx, env.store, env.priv, "bab", "matapp", "canary/dev", "0.1.0"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, env.reg, "mat.test", "matapp", "canary/dev", false)
+
+	err := MaterializeHost(ctx, env.reg, env.store, env.pub, env.optDir, env.dataDir, "mat.test")
+	if err == nil {
+		t.Fatal("an instance route on a static head must fail the wake, not report success")
+	}
+	if !strings.Contains(err.Error(), StaticHeadUnderInstance) {
+		t.Errorf("error %q does not name the static head — the member is left with the\n"+
+			"contradiction between the wake and `carlos channels` that this diagnosis exists to end", err)
+	}
+	if strings.Contains(err.Error(), "nothing promoted for its channel") {
+		t.Errorf("error %q still claims nothing is promoted — 0.1.0 IS promoted on this channel", err)
+	}
+	// The way out has to be IN the message: a member reading this in
+	// `carlos logs` has no other source for it.
+	for _, want := range []string{"0.1.0", "carlos deploy", "--kind static"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}
+
+// The generic reason must survive for every cause it is still right about: a
+// BINARY head that is simply not promoted stays "nothing promoted", and must
+// never be mislabelled as a static-shape problem.
+func TestMaterializeHostKeepsTheGenericReasonForABinaryApp(t *testing.T) {
+	env := newMatFixture(t)
+	ctx := context.Background()
+
+	shipRelease(t, env.store, "bab", "matapp", "abc1234", adoptPlatform, []byte("never promoted"))
+	addRoute(t, env.reg, "mat.test", "matapp", "canary/dev", false)
+
+	err := MaterializeHost(ctx, env.reg, env.store, env.pub, env.optDir, env.dataDir, "mat.test")
+	if err == nil {
+		t.Fatal("a channel with nothing promoted must error")
+	}
+	if !strings.Contains(err.Error(), noAdoptableHead) {
+		t.Errorf("error %q lost the generic reason", err)
+	}
+	if strings.Contains(err.Error(), StaticHeadUnderInstance) {
+		t.Errorf("error %q blames a static head on an app that has only ever shipped binaries", err)
+	}
+}

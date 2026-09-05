@@ -229,8 +229,11 @@ func TestE2EDomainsAttachThroughDeploy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("domains list: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, host) || !strings.Contains(out, "pending") {
-		t.Fatalf("domains list missing %s as pending:\n%s", host, out)
+	// "checking" is the #299 state for a claim no edge has reported on yet —
+	// the ordinary first few minutes after an attach, and what this
+	// just-attached host must read as.
+	if !strings.Contains(out, host) || !strings.Contains(out, "checking") {
+		t.Fatalf("domains list missing %s as checking:\n%s", host, out)
 	}
 
 	// --- 4. detach releases it, and the record goes with it --------------

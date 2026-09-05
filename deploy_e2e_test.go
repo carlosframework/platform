@@ -212,6 +212,13 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 	if strings.Contains(out, "watching "+host) {
 		t.Fatalf("static note still repeats the host the deploying line just printed:\n%s", out)
 	}
+	// A static route has no process and no /api/version, so the no-probe
+	// advisory (deploy.go, gated on !staticDeploy) must not tell the
+	// operator to set one — following that advice on a static site sets a
+	// probe that 404s and fails every later `carlos deploy` for it.
+	if strings.Contains(out, "build-probe") {
+		t.Fatalf("static deploy suggested a build probe, which a static route can never serve:\n%s", out)
+	}
 	ptr, err := release.Channel(context.Background(), relStore, pub, release.OpsAccount, app, channel)
 	if err != nil {
 		t.Fatalf("channel after deploy: %v", err)
@@ -266,6 +273,7 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 		app     = "titogo"
 		channel = "canary/e2e"
 		version = "abc1234"
+		label   = "e2e rollout"
 	)
 
 	tmp := t.TempDir()
@@ -377,16 +385,22 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 
 	// --- the verb ------------------------------------------------------
 	buf.Reset()
-	runDeploy([]string{"-app", app, "-account", "ops", "-version", version, "-timeout", "30s", artifact})
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", version, "-label", label, "-timeout", "30s", artifact})
 	out := buf.String()
 
-	// Ship happened, against the bucket, signed.
+	// Ship happened, against the bucket, signed — and --label, wired
+	// straight through to runShipAPI (deploy.go), landed in the manifest
+	// rather than the silently-passed "" this branch exists to fix
+	// (discussion #13).
 	m, err := release.GetManifest(context.Background(), relStore, release.OpsAccount, app, version)
 	if err != nil {
 		t.Fatalf("manifest after deploy: %v", err)
 	}
 	if m.Version != version || m.Kind != "binary" {
 		t.Fatalf("manifest = %+v, want %s binary", m, version)
+	}
+	if m.Label != label {
+		t.Fatalf("manifest label = %q, want %q — carlos deploy --label is not reaching the release", m.Label, label)
 	}
 	// Promote happened, onto the channel the RECORD named — never typed.
 	ptr, err := release.Channel(context.Background(), relStore, pub, release.OpsAccount, app, channel)
@@ -443,5 +457,172 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 	}
 
 	// Nothing here may have opened a local registry: this is API mode.
+	checkNoRegistry()
+}
+
+// TestE2EStaticDeployMintsPlatformHost is #186's static half, end to end: an
+// app with no route and no -host gets one. The console, the edge and the
+// bucket are all real, so what this proves is not "the CLI sent a request"
+// but that the record the mint writes is the record the edge serves from.
+//
+// The member never names a hostname. That is the whole feature: DNS under
+// the apps domain already resolves to the edge and the edge already derives
+// its own wildcard cert, so a record was the only missing piece.
+func TestE2EStaticDeployMintsPlatformHost(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	const (
+		addr    = "paul@keymail.dev"
+		app     = "freshly"
+		channel = "canary/site"
+		// What the mint must derive on its own: the app's label under the
+		// account's platform subdomain, ops being "bab".
+		wantHost = app + ".bab.oncarlos.test"
+	)
+
+	tmp := t.TempDir()
+	relStore := release.NewDirStore(filepath.Join(tmp, "store"))
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cst, err := console.Open(filepath.Join(tmp, "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cst.Close() })
+
+	var srv *console.Server
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	srv, err = console.NewServer(console.Config{
+		Origin:     ts.URL,
+		Keymail:    "http://keymail.invalid",
+		Registry:   filepath.Join(tmp, "registry.db"),
+		Releases:   relStore,
+		ReleasePub: pub,
+		Key:        priv,
+		AppScheme:  "http",
+		AppsDomain: "oncarlos.test",
+	}, cst)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cst.AddMember(console.OpsAccountID, addr, console.RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cst.CreateAppIn(console.OpsAccountID, app, addr, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token, expiresAt := e2eDeviceLogin(t, ts.URL, cst, addr, "e2e@laptop")
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: ts.URL, Address: addr, Token: token, ExpiresAt: expiresAt})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	edgeReg, err := registry.Open(filepath.Join(tmp, "edge-registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { edgeReg.Close() })
+	ed, err := edge.New(edgeReg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed.EnableStatic(relStore, pub, filepath.Join(tmp, "edge-cache"))
+	ed.SetStaticRecheck(0)
+	edgeSrv := httptest.NewServer(ed)
+	t.Cleanup(edgeSrv.Close)
+	// Standing in for the reconcile pass that materializes the record on a
+	// box: the same route, on the loopback host the watch dials.
+	if err := edgeReg.Upsert(registry.Route{
+		Host: "127.0.0.1", Kind: "static", App: app, Channel: channel, Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string {
+		if h != wantHost {
+			t.Errorf("watch dialled %q, want the MINTED host %q", h, wantHost)
+		}
+		return edgeSrv.URL
+	}
+	t.Cleanup(func() { watchOrigin = origOrigin })
+
+	siteDir := filepath.Join(tmp, "site")
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0001",
+		"-channel", channel, "-timeout", "30s", siteDir})
+	out := buf.String()
+	for _, wantLine := range []string{
+		"minted " + wantHost,
+		"deploying https://" + wantHost,
+		"promoted " + app + " sha0001 -> " + channel,
+		"live https://" + wantHost,
+	} {
+		if !strings.Contains(out, wantLine) {
+			t.Fatalf("mint deploy stdout missing %q:\n%s", wantLine, out)
+		}
+	}
+
+	// The record is the deliverable: a box's reconcile pass mints the route
+	// from THIS, so the kind and the channel are what decide whether the URL
+	// ever serves anything.
+	rec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, app, wantHost)
+	if err != nil {
+		t.Fatalf("record after mint: %v", err)
+	}
+	if rec.Kind != "static" {
+		t.Fatalf("record Kind = %q, want static", rec.Kind)
+	}
+	if rec.Channel != channel {
+		t.Fatalf("record Channel = %q, want %q — an omitted channel would have written stable", rec.Channel, channel)
+	}
+	assertServes(t, edgeSrv.URL, "hello", "sha0001")
+
+	// A REDEPLOY must not mint again: the record is now in the instance
+	// list, so the host resolves from it.
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("hello2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0002",
+		"-timeout", "30s", siteDir})
+	out = buf.String()
+	if strings.Contains(out, "minted") {
+		t.Fatalf("redeploy minted a second time:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+wantHost) {
+		t.Fatalf("redeploy did not resolve the host from the record:\n%s", out)
+	}
+	assertServes(t, edgeSrv.URL, "hello2", "sha0002")
+
 	checkNoRegistry()
 }

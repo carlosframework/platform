@@ -3,7 +3,6 @@
 package activator
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/schedule"
 )
 
 // spawnHealthTimeout bounds how long a spawned instance may take to bind its
@@ -60,20 +60,51 @@ type ExecBackend struct {
 	// but a carlos app is a separate binary from the release store — there is
 	// nothing sensible to invent here, and the adopt pass owns the symlinks.
 	Materialize func(ctx context.Context, host string) error
-	// Cache, when non-nil, gets a purge listener started for each spawned
-	// instance so it can invalidate its own cached responses right after a
-	// write. Nil disables this — no purge listener, no error.
+	// Mirror, when non-nil, arms Restore's staging fallback (issue #331):
+	// a host with no replica under the ordinary instances/ prefix may have
+	// one under moves/<host>/ — a residence move's staged copy, pushed by
+	// the SOURCE box. Restore then copies it into place (own bucket, own
+	// IAM), restores as normal, and deletes the staging copy once CheckDB
+	// vouches for what it restored. Nil = the fallback does not exist,
+	// byte-identical to the pre-move behaviour.
+	Mirror lease.MirrorStore
+	// Region is the box's CARLOS placement code (CARLOS_REGION), handed to
+	// every exec child as its own CARLOS_REGION (issue #329, titogo's
+	// residence design: the app reads where it lives — e.g. to clear a move
+	// freeze after landing). Agent-owned in BOTH directions, exactly like
+	// the control-channel vars below: set from what the agent knows, and
+	// STRIPPED when the agent knows nothing — a tenant's config env must not
+	// be able to tell an app it runs somewhere it does not.
+	Region string
+	// Cache, when non-nil, adds the purge verb to each spawned instance's
+	// control socket so it can invalidate its own cached responses right
+	// after a write. Nil disables that ONE verb, not the socket: the control
+	// channel is bound for every exec child either way (§7.2), because the
+	// scheduled-work verbs need it on boxes with no edge cache too.
 	Cache *edge.Cache
 	// Cgroups, when non-nil, places every spawned child — instance, sidecar,
 	// seed — in a per-host cgroup under the agent's delegated subtree so the
 	// metrics sampler can account it (exec-child accounting spec). Nil — no
 	// delegation: old unit file, tests, darwin — spawns exactly as before.
 	Cgroups *cgroup.Manager
+	// Tier, when non-nil, picks the memory cap for a route's carlos-exec@
+	// cgroup (memory-pressure spec §2.3). The box wiring reads the staged
+	// manifest of the live version; tests leave it nil and get the default
+	// tier. Instance, seed and sidecar share the cgroup, so they share the
+	// tier — a seed's first-boot cost is that instance's work.
+	Tier func(registry.Route) cgroup.Limit
 	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
 	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
 	// byte it got before. Nil (tests, a box without the shipping loop)
 	// spawns exactly as before: fd passthrough, no pipes.
 	Logs EventSink
+	// Timers, when non-nil, mounts the scheduled-work verbs on each spawned
+	// instance's control socket so an app can set and clear its own one-shot
+	// timers (spec 2026-08-23-scheduled-work-design.md §7.2). The box wiring
+	// passes the registry. Nil — tests, and any box whose agent predates the
+	// feature — binds the control socket without those verbs, so an app that
+	// asks gets 404 rather than a socket that isn't there.
+	Timers schedule.TimerStore
 }
 
 // execLogLineMax caps one teed log line (spec §5): longer is truncated with
@@ -106,6 +137,23 @@ func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 }
 
 var _ Backend = (*ExecBackend)(nil)
+
+// tier is Tier with the nil default applied.
+func (b *ExecBackend) tier(rt registry.Route) cgroup.Limit {
+	if b.Tier == nil {
+		return cgroup.TierDefault
+	}
+	return b.Tier(rt)
+}
+
+// spawnInCgroup is the ONE seam all three child shapes — seed, instance,
+// sidecar — start through: the route's cgroup, the route's tier. A spawn
+// site that bypassed it would compile and silently ship uncapped children;
+// keeping the tier plumbing here makes that a diff a reviewer can see and
+// TestSpawnInCgroupAppliesTheTier can pin.
+func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (*exec.Cmd, error) {
+	return b.Cgroups.Start(rt.Host, b.tier(rt), build)
+}
 
 func (b *ExecBackend) liveDir() string             { return filepath.Join(b.OptDir, "live") }
 func (b *ExecBackend) liveLink(host string) string { return filepath.Join(b.liveDir(), host) }
@@ -186,11 +234,27 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 	// its MetaDirSuffix — spelled out because this package never imports
 	// litestream) as any box-wide backup replicator would use, and the lease
 	// package's activator-scoped ".activator-<db>-litestream".
-	for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
-		_ = os.Remove(p)
+	PurgeLocalDBArtifacts(dbPath, false)
+
+	// The staging fallback (issue #331): when the ordinary prefix is empty
+	// and a move staged a replica here, promote it — server-side, own
+	// bucket — and restore from the promoted copy. Precedence is the
+	// ordinary prefix ALWAYS: a host that re-lands here after moving away
+	// and back must restore its own lineage, never regress to an old
+	// staged copy (the source's cut deleted the own prefix it left behind,
+	// so a non-empty own prefix is by construction the newer story).
+	var promoted map[string]string
+	if b.Mirror != nil {
+		var err error
+		if promoted, err = b.promoteStagedReplica(ctx, host); err != nil {
+			// HARD failure, same rule as restoreReplica's own error paths
+			// (review round 1): "continuing without it" here would fall
+			// through to a FRESH boot + seed, and once that empty database
+			// replicates, the staged data is shadowed forever. A failed
+			// wake retries; a seeded ghost does not.
+			return false, fmt.Errorf("staging fallback for %s: %w", host, err)
+		}
 	}
-	_ = os.RemoveAll(dbPath + "-litestream")
-	_ = os.RemoveAll(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 
 	restored, err := restoreReplica(ctx, dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
 	if err != nil {
@@ -230,6 +294,14 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 			return false, fmt.Errorf("restored replica for %s is corrupt: %w", host, err)
 		}
 		log.Printf("activator: restored %s from s3://%s/%s", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
+		// A clean restore of a copy promoted THIS call is the moment the
+		// staging has served its purpose; a corrupt one (above)
+		// deliberately LEFT it in place as evidence, and staging that was
+		// never consulted (an abort's leftovers under a live own lineage)
+		// is not this restore's to touch.
+		if len(promoted) > 0 {
+			b.dropStagedReplica(ctx, promoted)
+		}
 	} else {
 		// Never replicated: a brand-new instance boots fresh and creates its
 		// own DB — the register-only create path (provisioning as a metadata
@@ -271,6 +343,13 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	if err := b.ensureLiveLink(ctx, host); err != nil {
 		return err
 	}
+	// Mint before the env is read, exactly as Start does — a seed is the FIRST
+	// thing a fresh instance runs, so this is usually where the token comes
+	// into existence, and instanceEnv's contract is that a seed sees the same
+	// environment the instance will.
+	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+		return fmt.Errorf("admin token for %s: %w", host, err)
+	}
 	fileEnv, err := b.instanceEnv(host)
 	if err != nil {
 		return err
@@ -295,15 +374,17 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	// cost is that instance's work. No CleanupHost here — the instance spawn
 	// reuses the dir moments later, and its exit path (or the next agent
 	// start's sweep) removes it.
-	cmd, err := b.Cgroups.Start(host, func() *exec.Cmd {
+	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
-		// The purge-channel vars are agent-owned in BOTH directions here too
-		// (Start's discipline, see withoutVars): fileEnv is tenant-supplied, so
-		// without this a tenant's own env file could hand its seed a
-		// CARLOS_CONTROL_SOCKET the agent never opened and a CARLOS_PURGE for a
-		// channel that does not exist — and the seed has no serving cache to
-		// purge in any case. This is what makes the contract above true rather
-		// than merely intended.
+		// The control-channel vars are agent-owned in BOTH directions here too
+		// (Start's discipline, see withoutVars), and here they are always
+		// STRIPPED: the seed gets no control listener of its own, so fileEnv is
+		// tenant-supplied and without this a tenant's own env file could hand
+		// its seed a CARLOS_CONTROL_SOCKET the agent never opened and a
+		// CARLOS_PURGE for a channel that does not exist — and the seed has no
+		// serving cache to purge, nor any business setting timers, in any case.
+		// This is what makes the contract above true rather than merely
+		// intended.
 		cmd.Env = childEnv(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"))
 		// Like the instance child, the seed logs through the agent's own streams
 		// (journald under systemd) — and its stderr is ALSO teed into a bounded
@@ -488,6 +569,17 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", err
 	}
 
+	// Mint the instance's admin token BEFORE the env is read for the spawn, so
+	// the child is handed the same secret the agent will present back to it
+	// (NextDue, the scheduled-work tick) and the same one its control socket
+	// checks bearers against. A failure here fails the wake on purpose: an
+	// instance with no token can neither answer /api/next-due nor accept a
+	// tick, and a wake that quietly skipped it would report a healthy instance
+	// that silently never runs its scheduled work — the #110 kind of lie.
+	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
+	}
+
 	fileEnv, err := b.instanceEnv(host)
 	if err != nil {
 		return nil, "", err
@@ -499,14 +591,46 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// passing --control-socket would refuse to start every app that hasn't
 	// also shipped support for it, a fleet-wide outage on agent upgrade. An
 	// environment variable a binary doesn't know about is simply ignored.
-	// Only set when there's actually a purge listener to talk to, so the
-	// child's environment stays honest about what exists.
 	controlSocket := rt.Socket + ".control"
-	// Both purge-channel vars are AGENT-OWNED in BOTH directions: set when the
+	// Bind the control channel BEFORE the spawn, so CARLOS_CONTROL_SOCKET can
+	// follow the OUTCOME rather than the intention. It used to be set from
+	// "b.Cache != nil" and the listener started afterwards; now that the
+	// channel exists for every exec child, the only thing that can make the
+	// variable a lie is a bind that failed (windows has no secureUnixListen at
+	// all, and a stale path can refuse), and binding first is what lets the
+	// else-branch below strip the name in exactly that case.
+	//
+	// A bind failure is still NOT fatal to the wake — same reasoning as before,
+	// the instance serves requests either way; it just goes without its control
+	// verbs until the next restart, a stuck-stale cache self-heals via the
+	// safety-net TTL, and a missed tick is retried by the runner.
+	envPath := filepath.Join(b.DataDir, host+".env")
+	// Read on EVERY call, never captured: the env file can be rewritten under a
+	// running instance (`carlos env`, a re-mint on a later spawn), and a token
+	// cached at bind time would keep authorising the old secret.
+	tokenReader := func() (string, error) {
+		env, err := readEnvFile(envPath)
+		if err != nil {
+			return "", err
+		}
+		return env["CARLOS_ADMIN_TOKEN"], nil
+	}
+	var mount func(*http.ServeMux)
+	if b.Timers != nil {
+		mount = func(mux *http.ServeMux) {
+			schedule.Mount(mux, rt.Host, b.Timers, tokenReader, time.Now)
+		}
+	}
+	ctl, err := edge.ListenControl(controlSocket, rt.Host, b.Cache, mount)
+	if err != nil {
+		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
+		ctl = nil
+	}
+	// Both control-channel vars are AGENT-OWNED in BOTH directions: set when the
 	// channel exists, and REMOVED when it does not. The removal half is not
 	// decoration. fileEnv is tenant-supplied — <host>.config.env comes from the
 	// bucket via `carlos env`, <host>.env is the instance's own file — so
-	// without the else branch a tenant could put CARLOS_PURGE=header (or worse,
+	// without the else branches a tenant could put CARLOS_PURGE=header (or worse,
 	// CARLOS_CONTROL_SOCKET=/some/path) in its own config and have it survive
 	// into the child on a box with NO cache. The app would then be told a purge
 	// channel exists when none does: an app that trusts the var skips its own
@@ -514,7 +638,14 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// chose is a name the agent never vouched for.
 	//
 	// "A variable naming a channel must not be set where that channel does
-	// nothing" only holds if the agent is the sole author of those names.
+	// nothing" still holds — the two names just answer to different channels
+	// now. CARLOS_CONTROL_SOCKET names the SOCKET, which exists for every exec
+	// child once the bind above succeeded (the purge verb is only one of the
+	// things served on it; the scheduled-work verbs are served there on a box
+	// with no cache at all). CARLOS_PURGE names the PURGE channel, which still
+	// exists only where there is a cache to purge. Both are set from what was
+	// actually created, and stripped otherwise; neither is set from a tenant's
+	// say-so.
 	//
 	// CARLOS_PURGE is ADVISORY: it tells the app that this box's edge reads the
 	// Carlos-Purge response header (internal/edge/purge_header.go), so the app
@@ -525,11 +656,20 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// both are live for exec-backed instances, and converging them is deferred
 	// (spec §10.3).
 	childVars := fileEnv
-	if b.Cache != nil {
+	if ctl != nil {
 		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", controlSocket)
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET")
+	}
+	if b.Cache != nil {
 		childVars = withVar(childVars, "CARLOS_PURGE", "header")
 	} else {
-		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE")
+		childVars = withoutVars(childVars, "CARLOS_PURGE")
+	}
+	if b.Region != "" {
+		childVars = withVar(childVars, "CARLOS_REGION", b.Region)
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_REGION")
 	}
 	// Record the build we're about to exec — read the symlink immediately before
 	// the start so it names the version the kernel will resolve. Reading it here,
@@ -547,7 +687,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
-	cmd, err := b.Cgroups.Start(host, func() *exec.Cmd {
+	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
@@ -559,10 +699,16 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return cmd
 	})
 	if err != nil {
+		// The listener was bound before the spawn; nothing will ever answer on
+		// it now, so unbind it rather than leaving a live socket for a process
+		// that does not exist.
+		if ctl != nil {
+			ctl.Close()
+		}
 		return nil, "", err
 	}
 
-	p := &childProc{cmd: cmd, done: make(chan struct{})}
+	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
 	if b.Cache != nil {
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect: a deploy/redeploy means new code and
@@ -572,15 +718,6 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
 			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)
 		}
-		pl, err := edge.ListenPurge(controlSocket, rt.Host, b.Cache)
-		if err != nil {
-			// Not fatal to the wake — the instance still serves requests, it
-			// just can't purge its own cache until the next restart. A
-			// stuck-stale cache self-heals via the safety-net TTL anyway.
-			log.Printf("activator: purge listener for %s: %v (continuing without it)", rt.Host, err)
-		} else {
-			p.purge = pl
-		}
 	}
 	go func() {
 		p.err = cmd.Wait()
@@ -588,7 +725,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		// line with no "stopping" line before it — that pairing, not the
 		// exit code alone, is what tells a member crash from lifecycle.
 		if p.err != nil {
-			emitEvent(b.Logs, rt, "warn", "instance exited: "+redactPaths(p.err.Error()))
+			emitEvent(b.Logs, rt, "warn", "instance exited: "+RedactPaths(p.err.Error()))
 		} else {
 			emitEvent(b.Logs, rt, "info", "instance exited (exit 0)")
 		}
@@ -641,8 +778,10 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // see mergeEnv. Shared by Start and Seed precisely so a seed sees the SAME
 // environment the instance will: a seed that read different credentials, or a
 // different database URL, than the process it initializes would be a trap.
-// (Start layers its agent-owned purge vars on top of this; those belong to a
-// serving process, not to a one-shot init.)
+// (Start layers its agent-owned control-channel vars on top of this; those
+// belong to a serving process, not to a one-shot init. Both callers mint the
+// instance's CARLOS_ADMIN_TOKEN into <host>.env first, so "the same
+// environment" includes the same secret.)
 func (b *ExecBackend) instanceEnv(host string) (map[string]string, error) {
 	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
 	if err != nil && !os.IsNotExist(err) {
@@ -692,7 +831,7 @@ func withVar(env map[string]string, key, value string) map[string]string {
 // default. Same copy discipline as withVar: the caller's map is never mutated.
 //
 // This package keeps its own agent-owned list inline (the two names above,
-// at the b.Cache != nil branch) rather than sharing one with
+// at Start's control-channel branches) rather than sharing one with
 // internal/appconfig's agentOwned (agentvars.go), which the unit-tenant sync
 // path uses for the same purpose — the two lists must not drift apart.
 func withoutVars(env map[string]string, keys ...string) map[string]string {
@@ -764,7 +903,7 @@ func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, 
 	// Same host cgroup as the instance: a sidecar's load is that instance's
 	// work, and attributing it elsewhere would be a lie in the other
 	// direction.
-	cmd, err := b.Cgroups.Start(rt.Host, func() *exec.Cmd {
+	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams
@@ -814,7 +953,12 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 		fileEnv = withVar(fileEnv, k, v)
 	}
 
-	cmd, err := b.Cgroups.Start(rt.Host, func() *exec.Cmd {
+	// Through spawnInCgroup, not Cgroups.Start directly: that seam is what
+	// applies the route's resource tier, and a worker is a long-lived child
+	// of a tenant's app like any other. Bypassing it compiles and silently
+	// ships an uncapped process — the exact failure spawnInCgroup's own
+	// comment names.
+	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), argv...)
 		cmd.Env = childEnv(fileEnv)
 		b.teeStd(cmd, rt)
@@ -835,7 +979,7 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 		// crash-looping worker cannot make this any noisier than the
 		// restart log line it already earns internally.
 		if p.err != nil {
-			emitEvent(b.Logs, rt, "warn", "worker exited: "+redactPaths(p.err.Error()))
+			emitEvent(b.Logs, rt, "warn", "worker exited: "+RedactPaths(p.err.Error()))
 		} else {
 			emitEvent(b.Logs, rt, "info", "worker exited (exit 0)")
 		}
@@ -898,32 +1042,20 @@ func waitHealthyCtx(ctx context.Context, socket string, timeout time.Duration) e
 // readEnvFile parses a KEY=value EnvironmentFile (blank lines and #comments
 // ignored).
 func readEnvFile(path string) (map[string]string, error) {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	m := map[string]string{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return m, sc.Err()
+	return parseEnvBytes(raw), nil
 }
 
 // childProc is a spawned child: SIGTERM starts the instance's own graceful
 // drain; SIGKILL only if it overstays.
 type childProc struct {
-	cmd   *exec.Cmd
-	done  chan struct{}
-	err   error
-	purge *edge.PurgeListener // nil if b.Cache was nil or ListenPurge failed
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error
+	ctl  *edge.ControlListener // nil only if the pre-spawn bind failed
 }
 
 func (p *childProc) Exited() bool {
@@ -951,9 +1083,28 @@ func (p *childProc) Crashed() bool {
 }
 
 func (p *childProc) Stop(ctx context.Context) error {
-	if p.purge != nil {
-		p.purge.Close()
-	}
+	// The control listener OUTLIVES the drain, and the ordering is the whole
+	// point. Closing it first — which is what this did — unbound and unlinked
+	// the socket before the child had even seen SIGTERM, so an app that
+	// registers or re-asserts its once-timers on the way down (spec §7.2's
+	// lifetime decision — the socket brackets the PROCESS, bound before the
+	// spawn and closed after the exit — serving §7.1's re-assert story) got
+	// connection-refused on the channel the platform had just told it about,
+	// during precisely the window it was told to use. Signal first, close
+	// after the process is gone.
+	//
+	// Deferred, so it is unconditional on every path out of here — the
+	// already-exited return, the lost-race return, the kill-timeout return,
+	// and even a Signal error we hand back to the caller. A listener left
+	// bound to a socket no process is behind is the stale-socket wake trap
+	// (#129) waiting to happen, and this is the only close a childProc ever
+	// gets — Start's own is on the path where the spawn failed and no
+	// childProc was ever built.
+	defer func() {
+		if p.ctl != nil {
+			p.ctl.Close()
+		}
+	}()
 	if p.Exited() {
 		return nil
 	}
@@ -971,5 +1122,69 @@ func (p *childProc) Stop(ctx context.Context) error {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 		return fmt.Errorf("instance did not exit on SIGTERM; killed")
+	}
+}
+
+// movesPrefix is where a residence move stages a replica in the TARGET's
+// data bucket (instance-move spec): moves/<host>/ beside the ordinary
+// instances/ prefix. A free function so the host's move worker and this
+// package spell it identically.
+func MovesPrefix(host string) string { return "moves/" + host + "/" }
+
+// PurgeLocalDBArtifacts removes the local litestream footprint next to a
+// DB — WAL, SHM and both meta dirs — and, when full is true, the DB file
+// itself. Restore's pre-restore cleanup uses the partial form (the DB's
+// absence is what got us here); a residence move's cut uses the full form:
+// the activator's warm-cache trust is exactly right for crashes and exactly
+// wrong after a cut, where a stale local file would resurrect a moved-away
+// instance's history.
+func PurgeLocalDBArtifacts(dbPath string, full bool) {
+	for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		_ = os.Remove(p)
+	}
+	_ = os.RemoveAll(dbPath + "-litestream")
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
+	if full {
+		_ = os.Remove(dbPath)
+	}
+}
+
+// promoteStagedReplica copies moves/<host>/ over instances/<host>/ in this
+// box's OWN bucket when — and only when — the ordinary prefix is empty. A
+// no-op (nil error) when there is nothing staged.
+func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (map[string]string, error) {
+	// STAGING WINS when present (review round 1). A staged replica exists
+	// only while an inbound move is landing or has just landed: it was
+	// mirrored from the then-live data at cut, so it is by construction
+	// newer than any lineage this box kept from a PREVIOUS residence — the
+	// boomerang case (ie→uk→ie) that "own lineage never loses" restored
+	// months-stale data from. An abandoned move's staging can't linger to
+	// poison this: abort is two-phase, and the source deletes staging
+	// before the move clears (MoveAborting).
+	//
+	// The trailing slash on the guard listing matters: hibernatePrefix has
+	// none (path.Join), and a slashless List would let app.example.com's
+	// keys answer for app.example.co.
+	staged, err := b.Mirror.List(ctx, b.Cfg.Bucket, MovesPrefix(host))
+	if err != nil {
+		return nil, err
+	}
+	if len(staged) == 0 {
+		return nil, nil
+	}
+	log.Printf("activator: %s: promoting %d staged object(s) from %s (residence move landing)", host, len(staged), MovesPrefix(host))
+	if _, err := lease.MirrorPrefix(ctx, b.Mirror, b.Cfg.Bucket, MovesPrefix(host), b.Cfg.Bucket, b.Cfg.hibernatePrefix(host)); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+// dropStagedReplica deletes the staged keys promote just returned — no
+// third listing of a prefix this restore has already walked twice.
+// Best-effort: a leftover staging copy is storage, not a correctness
+// problem.
+func (b *ExecBackend) dropStagedReplica(ctx context.Context, staged map[string]string) {
+	for k := range staged {
+		_ = b.Mirror.Delete(ctx, b.Cfg.Bucket, k)
 	}
 }

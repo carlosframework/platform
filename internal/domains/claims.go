@@ -55,6 +55,22 @@ type Claim struct {
 	// the same change that first writes it.
 	Wildcard bool `json:"wildcard,omitempty"`
 	Catchall bool `json:"catchall,omitempty"`
+	// Paths splits this hostname's traffic by leading URL segment: a bare
+	// first segment ("paulca", never "/paulca") mapped to the HOSTNAME of the
+	// route that serves it. Absent or empty means this host routes by
+	// hostname alone — the behaviour of every host today, and the reason this
+	// field is additive in the strongest sense: no row, no map, no change.
+	//
+	// This is a THIRD claim capability alongside Wildcard/Catchall, and it is
+	// declared here for the reason stated above them — converge preserves only
+	// DECLARED fields, so an undeclared field would be stripped by any binary
+	// that rewrote the claim.
+	//
+	// The writer is the tenant's own platform, publishing the whole map
+	// regenerated from its own database. Deltas were rejected deliberately: a
+	// lost delta desyncs the two systems silently, whereas a wholesale
+	// republish is always a full repair.
+	Paths map[string]string `json:"paths,omitempty"`
 }
 
 // ErrHostUnavailable is returned by AttachClaim when host is already claimed
@@ -179,23 +195,44 @@ func ListClaims(ctx context.Context, s release.Store) ([]Claim, error) {
 	}
 	var claims []Claim
 	for _, key := range keys {
-		raw, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("domains: claim %s: %v", key, err)
-			continue
+		if c, ok, _ := readClaim(ctx, s, key); ok {
+			claims = append(claims, c)
 		}
-		var c Claim
-		if err := json.Unmarshal(raw, &c); err != nil {
-			log.Printf("domains: claim %s: unparseable: %v", key, err)
-			continue
-		}
-		if c.Schema > 1 {
-			log.Printf("domains: claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
-			continue
-		}
-		claims = append(claims, c)
 	}
 	return claims, nil
+}
+
+// readClaim reads and decodes one claim object. Every refusal is a skip and
+// never an error to the caller: one unparseable or too-new object under the
+// prefix must not take down the whole fold.
+//
+// The two failure kinds are told apart, and the distinction is load-bearing
+// for ClaimCache. A DECODE refusal (unparseable, or a schema this binary
+// does not understand) is deterministic — the same bytes will refuse the
+// same way next pass — so it is safe to remember. A READ failure is a
+// network blip and is not: remembering it would hide a perfectly good claim
+// until something unrelated moved its bucket stamp, which for a claim that
+// nobody edits is indistinguishable from forever. So a read failure reports
+// firm=false and the cache declines to keep it.
+//
+// Shared with ClaimCache so the two folds cannot drift into different ideas
+// of what counts as a claim — which would show up as a hostname that appears
+// on a cached read and vanishes on an uncached one.
+func readClaim(ctx context.Context, s release.Store, key string) (c Claim, ok, firm bool) {
+	raw, _, err := s.Get(ctx, key)
+	if err != nil {
+		log.Printf("domains: claim %s: %v", key, err)
+		return Claim{}, false, false
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		log.Printf("domains: claim %s: unparseable: %v", key, err)
+		return Claim{}, false, true
+	}
+	if c.Schema > 1 {
+		log.Printf("domains: claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
+		return Claim{}, false, true
+	}
+	return c, true, true
 }
 
 // hostLabelRe mirrors provision.labelRe (which itself mirrors
@@ -294,4 +331,133 @@ func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, a
 			return false, err
 		}
 	}
+}
+
+// MaxPathsPerClaim bounds a claim's prefix map. Unlike maxWildcardDomains
+// this defends no external budget — there is no ACME equivalent for a path
+// row — it bounds the claim object's size and the per-box fold that reads it
+// every fast-converge tick. At roughly 40 bytes an entry this is a ~400KB
+// object refolded every couple of seconds, which is comfortable; sharding a
+// host's map across objects is deliberately not built until a real host
+// approaches this number.
+const MaxPathsPerClaim = 10000
+
+// ErrTooManyPaths is returned by SetClaimPaths for a map above
+// MaxPathsPerClaim. Refused whole: a silently truncated map would route a
+// subset of accounts and look successful.
+var ErrTooManyPaths = errors.New("too many path prefixes")
+
+// ErrBadPathPrefix is returned by SetClaimPaths for a key that is not a bare
+// single path segment.
+var ErrBadPathPrefix = errors.New("path prefix must be a single bare segment")
+
+// ErrBadPathTarget is returned by SetClaimPaths for a VALUE that is not a
+// normalised hostname. A sentinel rather than a bare fmt.Errorf so the API
+// door above can answer it as the caller's error (422, naming the entry) —
+// without it, the only way to tell a malformed target from a store failure
+// would be to match on the message text.
+var ErrBadPathTarget = errors.New("path target is not a normalised hostname")
+
+// validPathPrefix reports whether p is a bare first path segment: non-empty,
+// no slashes, and nothing that would not survive a URL path intact. The edge
+// matches the request's first segment by EQUALITY, so anything that cannot be
+// a first segment could never match and must not be stored.
+func validPathPrefix(p string) bool {
+	if p == "" || len(p) > 255 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-' || c == '_' || c == '.' || c == '~':
+		default:
+			return false
+		}
+	}
+	// "." and ".." would be normalised away by any path cleaner between the
+	// browser and here, so a row keyed on either is unreachable by
+	// construction.
+	return p != "." && p != ".."
+}
+
+// SetClaimPaths is the ONLY writer of a claim's Paths field, the same
+// single-writer discipline SetClaimCapabilities holds over Wildcard/Catchall
+// and for the same reason: AttachClaim's converge repoints Route and nothing
+// else, so it can preserve this map but must never invent or strip it.
+//
+// The write is WHOLESALE — paths replaces the stored map rather than merging
+// into it. That is the contract the caller's platform relies on: it
+// regenerates the map from its own database and publishes the result, so an
+// entry it no longer lists must disappear. Merging would make rollback
+// impossible to express.
+//
+// Owner-gated exactly as SetClaimCapabilities is: a caller who does not hold
+// the claim gets the neutral ErrHostUnavailable, and a missing claim answers
+// identically, so this door is not an existence oracle.
+func SetClaimPaths(ctx context.Context, s release.Store, host, account, app string, paths map[string]string) (changed bool, err error) {
+	if len(paths) > MaxPathsPerClaim {
+		return false, ErrTooManyPaths
+	}
+	for prefix, target := range paths {
+		if !validPathPrefix(prefix) {
+			return false, ErrBadPathPrefix
+		}
+		// The target must be a plausible hostname. Whether it is a route this
+		// account owns is decided by the reconcile pass, which — unlike this
+		// door — can see the registry.
+		if n, ok := NormalizeAliasHost(target); !ok || n != target {
+			return false, fmt.Errorf("domains: path prefix %q: target %q: %w", prefix, target, ErrBadPathTarget)
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		cur, etag, err := getClaimETag(ctx, s, host)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, ErrHostUnavailable
+		} else if err != nil {
+			return false, err
+		}
+		if cur.Account != account || cur.App != app {
+			return false, ErrHostUnavailable
+		}
+		if samePaths(cur.Paths, paths) {
+			return false, nil
+		}
+		next := *cur
+		if len(paths) == 0 {
+			next.Paths = nil // omitempty: an empty map and no map are one state
+		} else {
+			next.Paths = make(map[string]string, len(paths))
+			for k, v := range paths {
+				next.Paths[k] = v
+			}
+		}
+		body, err := json.Marshal(next)
+		if err != nil {
+			return false, err
+		}
+		if _, err := s.Put(ctx, ClaimKey(host), body, etag); err == nil {
+			return true, nil
+		} else if errors.Is(err, release.ErrCASConflict) && attempt < 3 {
+			continue
+		} else {
+			return false, err
+		}
+	}
+}
+
+// samePaths reports whether two prefix maps are equal, treating nil and empty
+// as the same state. Republishing an unchanged map is the COMMON case — the
+// caller republishes wholesale as a repair — so this is what keeps a repair
+// from costing a bucket write and a fleet-wide edge reload.
+func samePaths(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }

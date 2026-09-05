@@ -261,6 +261,108 @@ func TestAPIChannelsErrorRow(t *testing.T) {
 	}
 }
 
+// TestAPIChannelsPipelineEnvelope pins the additive "pipeline_entry"/
+// "pipeline_channels" envelope keys (release pipelines v2, Task 11, review
+// fix round 1): a pipelined app's channels response carries the REDUCED view
+// as two flat top-level keys — "pipeline_entry" and "pipeline_channels":
+// [names in order] — sharing release.GetPipeline's read with
+// handleAPIPipelineGet (Task 6) so the two doors can never disagree. They
+// are deliberately NOT nested under a "pipeline" key: that JSON path already
+// names the full release.Pipeline object on the `/pipeline` door, and
+// reusing it here for a differently-shaped value would mean the same key
+// meaning two incompatible things depending on which door answered.
+//
+// A legacy app (no pipeline.json) gets BOTH keys OMITTED, never present as
+// null — this door does not attempt to distinguish "no pipeline" from "the
+// console could not read one" (see TestAPIChannelsPipelineUnreadableOmitsKey);
+// that distinction belongs to the dedicated `/pipeline` door alone. Old CLIs
+// decode "channels" and ignore the rest either way, so both shapes are
+// additive.
+func TestAPIChannelsPipelineEnvelope(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline")
+
+	// Pipelined app: created through the API door, which seeds the
+	// one-channel edge default (TestAPIPipelineRoundTripAndDefaults), then
+	// widened to two channels so entry != the app's only channel.
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "piped"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	status, out = putJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/pipeline",
+		map[string]any{"channels": []map[string]any{{"name": "edge"}, {"name": "production"}}}, token)
+	if status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+
+	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (pipelined) = %d %v", status, out)
+	}
+	if str(t, out, "pipeline_entry") != "edge" {
+		t.Fatalf("pipeline_entry = %v, want edge", out["pipeline_entry"])
+	}
+	names, _ := out["pipeline_channels"].([]any)
+	if len(names) != 2 || names[0] != "edge" || names[1] != "production" {
+		t.Fatalf("pipeline_channels = %v, want [edge production]", names)
+	}
+	// The channel-rows key is untouched: a fresh app with no promotions has
+	// none yet.
+	chans, _ := out["channels"].([]any)
+	if len(chans) != 0 {
+		t.Fatalf("channels (pipelined, unpromoted) = %v, want none yet", chans)
+	}
+
+	// Legacy app: created directly, bypassing the API create door's
+	// default-pipeline write — no pipeline.json exists at all, so BOTH keys
+	// must be absent, together, exactly as the unreadable case below.
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "legacyapp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	status, out = getJSON(t, fx.ts.URL+"/api/cli/apps/bab/legacyapp/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (legacy) = %d %v", status, out)
+	}
+	if _, present := out["pipeline_entry"]; present {
+		t.Fatalf("channels (legacy) pipeline_entry = %v, want the key OMITTED", out["pipeline_entry"])
+	}
+	if _, present := out["pipeline_channels"]; present {
+		t.Fatalf("channels (legacy) pipeline_channels = %v, want the key OMITTED", out["pipeline_channels"])
+	}
+}
+
+// TestAPIChannelsPipelineUnreadableOmitsKey: an app whose pipeline.json
+// exists but fails verification gets the SAME wire shape as a legacy app —
+// both pipeline_entry/pipeline_channels OMITTED. Unlike the dedicated
+// `/pipeline` door (which answers a genuinely-missing pipeline with 200/null
+// and an unreadable one with 502, Task 6), this door does not attempt that
+// distinction at all (review fix round 1) — it is a convenience summary for
+// deploy resolution, and an absent entry channel is the correct conservative
+// answer whether the pipeline is missing or merely unreadable. The channels
+// listing itself is unharmed: it is read-only info this door must not fail
+// over a pipeline it doesn't strictly need.
+func TestAPIChannelsPipelineUnreadableOmitsKey(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "widget", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), release.PipelineKey("bab", "widget"), []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline-unreadable")
+
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/channels", token)
+	if status != http.StatusOK {
+		t.Fatalf("channels (unreadable pipeline) = %d %v, want 200 — the listing itself is fine", status, out)
+	}
+	if _, present := out["pipeline_entry"]; present {
+		t.Fatalf("channels (unreadable pipeline) pipeline_entry = %v, want the key OMITTED, not present (even as null)", out)
+	}
+	if _, present := out["pipeline_channels"]; present {
+		t.Fatalf("channels (unreadable pipeline) pipeline_channels = %v, want the key OMITTED, not present (even as null)", out)
+	}
+}
+
 // TestAPIChannelsRefusalMatrix: an unknown account, and an account you belong
 // to but an app it hasn't claimed, are the SAME 404 — byte-identical to
 // http.NotFound's own output, so a token holder learns nothing by probing.
@@ -330,7 +432,7 @@ func TestAPIAccountSqidNameCollisionRefused(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, "bab") || !strings.Contains(msg, "bac") || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("collision error = %q, want both candidates and -account-id named", msg)
+		t.Fatalf("collision error = %q, want both candidates and --account-id named", msg)
 	}
 
 	// -account-id settles it: as a sqid, "bab" is the ops account alone.
@@ -365,7 +467,7 @@ func TestAPIAccountAmbiguousNameRefused(t *testing.T) {
 		t.Fatalf("ambiguous-name error = %q, want both %q and %q named", msg, sqidA, sqidB)
 	}
 	if !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous-name error = %q, want it to name the -account-id flag", msg)
+		t.Fatalf("ambiguous-name error = %q, want it to name the --account-id flag", msg)
 	}
 }
 
@@ -396,7 +498,7 @@ func TestAPIAccountExactSqid(t *testing.T) {
 	}
 	msg := str(t, out, "error")
 	if !strings.Contains(msg, sqidA) || !strings.Contains(msg, sqidB) || !strings.Contains(msg, "-account-id") {
-		t.Fatalf("ambiguous error = %q, want both sqids and -account-id named", msg)
+		t.Fatalf("ambiguous error = %q, want both sqids and --account-id named", msg)
 	}
 
 	// The sqid, exactly, resolves to the account that holds the app.
@@ -492,6 +594,42 @@ func TestAPIPromoteHappy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("events = %v, want a promote row whose detail names the CLI", events)
+	}
+}
+
+// TestAPIPromotePipelinedChannelNamesItselfInTo: the promote door's "to"
+// field is PromoteResult.To, which was the target channel's RUNG — and an
+// app-defined channel is not a rung, so a pipelined promotion answered with
+// "to": "". The CLI does not print it (it prints what it asked for), but the
+// field is the API's own record of where the build went, and "" is a worse
+// answer than the channel's name for every other client. Wire-additive: a
+// fuller string where an empty one used to sit.
+func TestAPIPromotePipelinedChannelNamesItselfInTo(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-pipelined")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
+		map[string]string{"name": "piped"}, token); status != http.StatusOK {
+		t.Fatalf("create app = %d %v", status, out)
+	}
+	if status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/pipeline",
+		map[string]any{"channels": []map[string]any{{"name": "edge"}, {"name": "production"}}}, token); status != http.StatusOK {
+		t.Fatalf("pipeline put = %d %v", status, out)
+	}
+	shipVersion(t, fx, "piped", "abc1234")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/promote",
+		map[string]string{"version": "abc1234", "channel": "edge"}, token); status != http.StatusOK {
+		t.Fatalf("promote to edge = %d %v", status, out)
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/piped/promote",
+		map[string]string{"version": "abc1234", "channel": "production"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("promote to production = %d %v", status, out)
+	}
+	if got := str(t, out, "to"); got != "production" {
+		t.Errorf("promote body to = %q, want %q: %v", got, "production", out)
+	}
+	if got := str(t, out, "from"); got != "edge" {
+		t.Errorf("promote body from = %q, want %q: %v", got, "edge", out)
 	}
 }
 
@@ -616,34 +754,65 @@ func TestAPIPromoteUnshippedVersion(t *testing.T) {
 	}
 }
 
-// TestAPIPromoteNoHotfix: the request struct has no hotfix field at all —
-// encoding/json silently ignores the unknown key, and the ladder gate still
-// refuses a skip exactly as it would with no such key present. There is no
-// way, from this door, to bypass the ladder.
-func TestAPIPromoteNoHotfix(t *testing.T) {
+// TestAPIPromoteHotfixIsOrderOnly: `hotfix` became a real field on this door
+// with release pipelines v2 (§5, and the CLI's own client-side refusal of
+// -hotfix in API mode goes with it). It bypasses ORDER, and that is the whole
+// of what it does — the stable rule a pipeline-less app carries still refuses
+// it, byte for byte.
+//
+// It replaces TestAPIPromoteNoHotfix, which pinned the previous shape (the
+// request struct had no such field, so the key was silently ignored). The
+// change is deliberate: the flag is the sanctioned, recorded bypass of the
+// ladder's ORDER, and it was never the thing standing between a token and
+// stable — the rung gate is.
+func TestAPIPromoteHotfixIsOrderOnly(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
 	shipVersion(t, fx, "titogo", "abc1234")
-	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-nohotfix")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-hotfix")
+	promoteURL := fx.ts.URL + "/api/cli/apps/bab/titogo/promote"
 
 	// abc1234 is on no rung yet (nothing has promoted it there), so promoting
 	// straight to "beta" is the ladder-ORDERING refusal (beta is entered from
 	// edge only) — not the "not a rung" arm a nested non-canary segment like
-	// "beta/x" would hit instead. hotfix:true rides along and must be inert.
-	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
-		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
+	// "beta/x" would hit instead.
+	status, out := postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "beta"}, token)
 	if status != http.StatusConflict {
-		t.Fatalf("ladder-skip promote with hotfix:true = %d %v, want 409 (hotfix must be inert)", status, out)
+		t.Fatalf("ladder-skip promote = %d %v, want 409", status, out)
 	}
 	if !strings.Contains(str(t, out, "error"), "beta is entered from edge only") {
 		t.Fatalf("ladder-skip error = %q, want the ladder-ordering refusal text", str(t, out, "error"))
 	}
-	// And the pointer must not exist — the promotion truly never happened.
 	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "beta"); err == nil {
 		t.Fatalf("beta channel exists after a refused promotion, want it absent")
+	}
+
+	// The same request with the flag lands, and the pointer records it.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
+	if status != http.StatusOK || str(t, out, "result") != "promoted" {
+		t.Fatalf("hotfixed ladder-skip = %d %v, want 200 promoted", status, out)
+	}
+	p := fx.channelVersion(t, "titogo", "beta")
+	if p.Version != "abc1234" {
+		t.Fatalf("beta serves %q, want abc1234", p.Version)
+	}
+	if len(p.Audit) == 0 || !p.Audit[0].Hotfix {
+		t.Fatalf("beta's audit trail = %+v, want the bypass recorded on the pointer", p.Audit)
+	}
+
+	// And it buys nothing at stable, which is a RULE, not an order.
+	status, out = postJSON(t, promoteURL,
+		map[string]any{"version": "abc1234", "channel": "stable", "hotfix": true}, token)
+	if status != http.StatusForbidden {
+		t.Fatalf("hotfixed stable promote = %d %v, want the 403 passkey refusal", status, out)
+	}
+	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "stable"); err == nil {
+		t.Fatalf("stable channel exists after a refused promotion, want it absent")
 	}
 }
 
@@ -793,12 +962,41 @@ func randomBytes(t *testing.T, n int) []byte {
 	return b
 }
 
+// liftShipBudget takes the ship rate limiter out of a test's way.
+//
+// cliShipBurst is 2 a minute (authcli.go) — deliberately small, because the
+// caller it bounds is a release upload. A test that ships three or more
+// times is almost always testing something else entirely (immutability,
+// minting, the capability vocabulary, the concurrency semaphore) and would
+// otherwise be refused 429 partway through by a gate it is not about. Worse
+// for the semaphore test: the rate limiter sits IN FRONT of the semaphore,
+// so without this the 429 it asserts on would be the wrong 429 and the test
+// would prove nothing.
+//
+// The budget itself is pinned elsewhere and stays pinned:
+// TestPersonShipBudgetStaysKeyedByToken and
+// TestServiceShipBudgetIsOwnAndKeyedByName (authcli_test.go) run against the
+// real constants and must never call this.
+func liftShipBudget(fx *consoleFixture) {
+	fx.srv.cli.ship = newRateLimiter(1<<20, time.Minute)
+	fx.srv.cli.svcShip = newRateLimiter(1<<20, time.Minute)
+}
+
 // postShip POSTs a multipart/form-data ship request built from parts, in
 // the order given, and decodes whatever JSON comes back (a refusal that
 // never reaches the handler's own JSON responses — e.g. a body cut short by
 // MaxBytesReader — decodes to an empty map, which the caller only inspects
 // via the status code).
 func postShip(t *testing.T, u, bearer string, parts []shipPart) (int, map[string]any) {
+	t.Helper()
+	status, _, out := postShipRaw(t, u, bearer, parts)
+	return status, out
+}
+
+// postShipRaw is postShip with the response HEADERS kept — the refusal that
+// needs them is the 429, whose Retry-After is the whole point of the answer
+// for a non-human caller and is invisible in the JSON body.
+func postShipRaw(t *testing.T, u, bearer string, parts []shipPart) (int, http.Header, map[string]any) {
 	t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -833,7 +1031,7 @@ func postShip(t *testing.T, u, bearer string, parts []shipPart) (int, map[string
 	}
 	out := map[string]any{}
 	_ = json.Unmarshal(raw, &out)
-	return res.StatusCode, out
+	return res.StatusCode, res.Header, out
 }
 
 // TestAPIShipHappy: a fresh binary release ships through the multipart
@@ -941,6 +1139,7 @@ func TestAPIShipRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-refusals")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 128)
 
 	cases := []struct {
@@ -1075,6 +1274,7 @@ func TestAPIShipTraversalRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-traversal")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 64)
 
 	cases := []struct {
@@ -1118,6 +1318,7 @@ func TestAPIShipImmutableConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-immutable")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 256)
 
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
@@ -1159,6 +1360,7 @@ func TestAPIShipConcurrencyLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-concurrency")
+	liftShipBudget(fx)
 
 	// A hook (same shape as cliNotified): signalled once a request has
 	// actually acquired shipSem, so this test waits on a real fact instead
@@ -1329,11 +1531,13 @@ func TestAPIShipRefusesABadCapabilityBlock(t *testing.T) {
 		{"db name with a separator", "cap10009", `{"v":1,"data":{"replicate":"platform","dbs":["a/b.db"]}}`, "a/b.db"},
 		{"explicit null", "cap10010", `null`, "null"},
 	}
-	// One token, and the table is kept at or under cliShipBurst (10 ships per
-	// token per hour) on purpose — an eleventh case would be answered 429 and
-	// would pin nothing. The non-object shapes live in their own test below,
-	// with their own token, for exactly that reason.
+	// One token, with the ship budget lifted: this table is about the
+	// capability vocabulary, and every case has to reach the decoder to pin
+	// anything. It used to be capped at cliShipBurst cases instead, which
+	// silently made the table's length a function of a rate limit that has
+	// since moved.
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-badcaps")
+	liftShipBudget(fx)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
@@ -1372,6 +1576,7 @@ func TestAPIShipRefusesANonObjectCapabilityBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-nonobject")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 128)
 
 	for _, c := range []struct{ name, version, block string }{
@@ -1417,6 +1622,7 @@ func TestAPIShipRefusesARecapabilitiedReship(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-recaps")
+	liftShipBudget(fx)
 	payload := randomBytes(t, 256)
 	u := fx.ts.URL + "/api/cli/apps/bab/keymail/releases"
 
@@ -1605,6 +1811,7 @@ func TestAPIShipMintsFromTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-mint")
+	liftShipBudget(fx)
 
 	// 1. No target set: an empty version is refused, naming the fix.
 	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token,
@@ -1662,6 +1869,7 @@ func TestAPIShipLabelLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-labellimits")
+	liftShipBudget(fx)
 
 	cases := []struct {
 		name    string
@@ -2293,7 +2501,7 @@ func TestClaimAppPlacementWriteFailureDoesNotUndoClaim(t *testing.T) {
 	}
 
 	acct := &Account{ID: OpsAccountID, Sqid: fx.sqid}
-	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi")
+	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi", false)
 	if outcome != claimOK {
 		t.Fatalf("claimApp outcome = %v, want claimOK — the claim itself must still succeed", outcome)
 	}
@@ -2472,5 +2680,109 @@ func TestAPICreateAppRateLimit(t *testing.T) {
 		url.Values{"name": {"via-browser"}, "csrf": {sessionToken(t, fx, browser)}})
 	if has, err := fx.st.HasAppIn(OpsAccountID, "via-browser"); err != nil || !has {
 		t.Fatalf("browser claim after CLI budget spent = %v %v, want true", has, err)
+	}
+}
+
+// TestAPIShipEchoesTheBuildProbe: `carlos deploy` learns the app's build
+// probe from the ship it was already making — no second door, no second
+// round trip — so the watch can poll the app's own build report instead of
+// the edge's route-row header. It has to ride BOTH ship answers: a repeated
+// deploy of bytes already shipped short-circuits to 200, and that deploy
+// still has a watch to run.
+func TestAPIShipEchoesTheBuildProbe(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-probe")
+	payload := randomBytes(t, 256)
+	parts := []shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}}
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token, parts)
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if out["build_probe"] != "/healthz" {
+		t.Fatalf("ship body build_probe = %v, want /healthz — the deploy watch has no other way to learn it", out["build_probe"])
+	}
+
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusOK {
+		t.Fatalf("re-ship of identical bytes = %d %v, want 200", status, out)
+	}
+	if out["build_probe"] != "/healthz" {
+		t.Fatalf("no-op ship body build_probe = %v, want /healthz (that deploy still watches)", out["build_probe"])
+	}
+}
+
+// TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared: every ship the fleet does
+// today answers byte for byte as it did — the key is absent, and a CLI
+// decoding it gets "" and keeps the header watch.
+func TestAPIShipOmitsTheBuildProbeWhenNoneIsDeclared(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-noprobe")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 256)}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if _, present := out["build_probe"]; present {
+		t.Fatalf("ship body carries build_probe for an app that declares none: %v", out)
+	}
+}
+
+// TestAPIShipRefusesAnUnreadableAppRow pins the ruling the ship door's ONE
+// app-row read follows: it fails CLOSED.
+//
+// This test used to assert the opposite (TestAPIShipSurvivesAnUnreadableBuildProbe,
+// task 6): the build-probe echo read the row AFTER release.Ship had stored the
+// bytes, and there the only honest answer was to degrade — refusing a
+// successful upload over a metadata read would have been a lie about what
+// happened. That premise is gone. The control-plane checks need the same row
+// BEFORE a byte is written, so the read moved up and the two columns are read
+// once, together; and an unreadable row is now a question the guard cannot
+// answer, on the one app where the wrong answer ships an amd64 binary to a
+// Graviton box. Refusing costs the caller a retry and leaves nothing
+// half-done.
+//
+// The column is dropped rather than the database closed: closing it would
+// fail the token lookup and the app 404 long before the ship handler reached
+// this read. Dropping ONE column leaves every earlier gate working and fails
+// exactly AppFlags.
+func TestAPIShipRefusesAnUnreadableAppRow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "console", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppBuildProbe(OpsAccountID, "console", "/healthz"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-probe-blip")
+	if _, err := fx.st.db.Exec(`ALTER TABLE apps DROP COLUMN build_probe`); err != nil {
+		t.Fatalf("drop the probe column: %v", err)
+	}
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/console/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 256)}})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("ship with an unreadable app row = %d %v, want 503 — the flag check cannot fall through", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "nothing was shipped") {
+		t.Fatalf("refusal %q does not tell the caller the upload did not land", msg)
+	}
+	// And it really did not land: a refusal that stores the release anyway is
+	// the worst of both answers.
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "abc1234"); err == nil {
+		t.Fatal("the release was stored despite the 503")
 	}
 }

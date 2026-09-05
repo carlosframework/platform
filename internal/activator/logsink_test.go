@@ -20,20 +20,36 @@ func TestMemberSafeWakeReason(t *testing.T) {
 	}{
 		{
 			"stale socket (#129)",
-			errors.New(`start lpay.bde.oncarlos.com: listen unix /data/exec/lpay.bde.oncarlos.com/inst.sock: bind: address already in use`),
+			errors.New(`start ledgerpay.bde.oncarlos.com: listen unix /data/exec/ledgerpay.bde.oncarlos.com/inst.sock: bind: address already in use`),
 			[]string{"socket already in use", "previous run"},
 			[]string{"/data", "bind:"},
 		},
 		{
 			"nothing promoted (#130)",
-			errors.New(`materialize lpay.bde.oncarlos.com: no adoptable head (nothing promoted for its channel, or the head is bake-held)`),
+			errors.New(`materialize ledgerpay.bde.oncarlos.com: no adoptable head (nothing promoted for its channel, or the head is bake-held)`),
 			[]string{"nothing is promoted", "carlos channels"},
 			nil,
 		},
 		{
+			// skills#29: a static head under an instance route. This one is
+			// ordered BEFORE the "no adoptable head" case in the renderer,
+			// and the ordering is the whole point — materialize's sentence
+			// contains both markers, and matching the generic one first
+			// would throw away the only diagnosis that names the real
+			// problem and print the reassuring falsehood instead.
+			"a static release under an instance route",
+			errors.New(`materialize techarena.bak.platform.tito.io: the head is a static release: techarena 0.1.0 ` +
+				`is promoted on edge, but a static site is served straight off the channel pointer and has no ` +
+				`binary to run, so this route can never wake into it. A static site needs a static route: ` +
+				"`carlos instances delete --app techarena --host techarena.bak.platform.tito.io`, then " +
+				"`carlos deploy --app techarena --kind static --host techarena.bak.platform.tito.io <site-dir>`"),
+			[]string{"static release", "--kind static", "0.1.0", "carlos deploy"},
+			[]string{"nothing is promoted"}, // the contradiction that cost a real session its afternoon
+		},
+		{
 			"unknown errors keep meaning, lose layout",
-			errors.New(`seed h: fork/exec /opt/carlos/versions/lpay/1.2.3/lpay: permission denied`),
-			[]string{"wake failed", "permission denied", "lpay"},
+			errors.New(`seed h: fork/exec /opt/carlos/versions/ledgerpay/1.2.3/ledgerpay: permission denied`),
+			[]string{"wake failed", "permission denied", "ledgerpay"},
 			[]string{"/opt/carlos"},
 		},
 	}
@@ -78,8 +94,8 @@ func TestWakeOutcomesReachTheSink(t *testing.T) {
 	sink := &fakeSink{}
 	a.Logs = sink
 	b.startErr = errors.New("listen unix /data/exec/h/inst.sock: bind: address already in use")
-	rt := testRoute("lpay.bde.oncarlos.com")
-	rt.App = "lpay"
+	rt := testRoute("ledgerpay.bde.oncarlos.com")
+	rt.App = "ledgerpay"
 	rt.Slug = ""
 	if _, err := a.beginRequest(context.Background(), rt); err == nil {
 		t.Fatal("wake should have failed")
@@ -94,7 +110,7 @@ func TestWakeOutcomesReachTheSink(t *testing.T) {
 		t.Fatalf("wake-failure events: %d (%v)", len(wakeFails), sink.events)
 	}
 	ev := wakeFails[0]
-	if ev.level != "error" || ev.host != "lpay.bde.oncarlos.com" || ev.app != "lpay" {
+	if ev.level != "error" || ev.host != "ledgerpay.bde.oncarlos.com" || ev.app != "ledgerpay" {
 		t.Fatalf("event mis-tagged: %+v", ev)
 	}
 	if strings.Contains(ev.msg, "/data") || !strings.Contains(ev.msg, "socket already in use") {

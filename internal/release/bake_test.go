@@ -607,3 +607,421 @@ func TestCorruptClockFailsTowardBakingNotAwayFromIt(t *testing.T) {
 		t.Fatal("an unreadable (directory-at-path) clock file did not fail toward baking")
 	}
 }
+
+func TestHoldMemoryRatchet(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	pipe := func(bake string, setAt time.Time) *Pipeline {
+		return &Pipeline{Schema: 1, Channels: []PipelineChannel{
+			{Name: "edge"}, {Name: "production", Bake: bake}}, SetAt: setAt}
+	}
+	// First sighting: production baselines at the fail-closed 72h, NOT its declared 24h.
+	f.ObservePipeline("bae", "web", pipe("24h", now), now)
+	holds := f.HoldsForApp("bae", "web", pipe("24h", now))
+	if holds["production"] != 72*time.Hour {
+		t.Fatalf("first-sighting window = %v; want fail-closed 72h baseline", holds["production"])
+	}
+	if holds["edge"] != 0 {
+		t.Fatalf("edge window = %v; want 0 (legacy baseline)", holds["edge"])
+	}
+	// After the old window elapses on the box's own clock, the pending 24h lands.
+	later := now.Add(72*time.Hour + time.Second)
+	f.ObservePipeline("bae", "web", pipe("24h", now), later)
+	if h := f.HoldsForApp("bae", "web", pipe("24h", now)); h["production"] != 24*time.Hour {
+		t.Fatalf("post-ratchet window = %v; want 24h", h["production"])
+	}
+	// Tightening is immediate.
+	f.ObservePipeline("bae", "web", pipe("96h", now.Add(80*time.Hour)), later.Add(time.Minute))
+	if h := f.HoldsForApp("bae", "web", nil); h != nil {
+		t.Fatalf("HoldsForApp(nil pipeline) = %v; want nil", h)
+	}
+	if h := f.HoldsForApp("bae", "web", pipe("96h", now)); h["production"] != 96*time.Hour {
+		t.Fatalf("tighten = %v; want 96h immediately", h["production"])
+	}
+}
+
+func TestHoldMemoryReplayFloorAndReReadKeepsClock(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	p1 := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "1h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p1, now)
+	// Re-reading the same object an hour later must NOT restart the pending clock…
+	f.ObservePipeline("bae", "web", p1, now.Add(time.Hour))
+	// …so the loosening lands 72h after the FIRST sighting, not the second.
+	f.ObservePipeline("bae", "web", p1, now.Add(72*time.Hour+time.Second))
+	if h := f.HoldsForApp("bae", "web", p1); h["stable"] != time.Hour {
+		t.Fatalf("window = %v; want 1h landed 72h after first sighting", h["stable"])
+	}
+	// A replayed OLDER SetAt can never loosen further.
+	old := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "0s"}}, SetAt: now.Add(-time.Hour)}
+	f.ObservePipeline("bae", "web", old, now.Add(73*time.Hour))
+	if h := f.HoldsForApp("bae", "web", p1); h["stable"] != time.Hour {
+		t.Fatalf("replayed old object loosened the window to %v", h["stable"])
+	}
+}
+
+func TestHoldMemorySurvivesSaveLoadAndOldBinaryDrop(t *testing.T) {
+	// Additive-field discipline: marshal a FirstSeen with Holds, unmarshal,
+	// memory intact; unmarshal a PRE-CHANGE JSON (no holds key) into the new
+	// struct — no error, nil map, and ObservePipeline re-latches from scratch
+	// (the closed direction: a restarted clock only ever delays loosening).
+	f := &FirstSeen{Jitter: 0, Holds: map[string]*holdMemory{
+		channelClockKey("bae", "web", "production"): {Window: 24 * time.Hour, SetAt: time.Now().UTC()}}}
+	b, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back FirstSeen
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Holds[channelClockKey("bae", "web", "production")].Window != 24*time.Hour {
+		t.Fatal("holds memory lost across marshal round trip")
+	}
+	var legacy FirstSeen
+	if err := json.Unmarshal([]byte(`{"jitter":0,"channels":{}}`), &legacy); err != nil || legacy.Holds != nil {
+		t.Fatalf("legacy clock parse = %v, holds %v", err, legacy.Holds)
+	}
+}
+
+// TestHoldMemoryZeroBakeRatchetsIn is the review fix for the critical bug:
+// Pending's zero value is indistinguishable from "nothing pending", and a
+// declared bake of exactly ZERO is a legal value — without PendingAt as
+// its own sentinel, a brand-new channel with no bake declared would latch
+// its 72h fail-closed baseline and NEVER ratchet down, because
+// mem.Pending (freshly zeroed) already equals w=0 on the very first call.
+func TestHoldMemoryZeroBakeRatchetsIn(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	pipe := func(setAt time.Time) *Pipeline {
+		return &Pipeline{Schema: 1, Channels: []PipelineChannel{
+			{Name: "dev"}, {Name: "live"}}, SetAt: setAt}
+	}
+	f.ObservePipeline("bae", "web", pipe(now), now)
+	if h := f.HoldsForApp("bae", "web", pipe(now)); h["dev"] != 72*time.Hour || h["live"] != 72*time.Hour {
+		t.Fatalf("first-sighting windows = %v; want fail-closed 72h baseline on both channels", h)
+	}
+	later := now.Add(72*time.Hour + time.Second)
+	if !f.ObservePipeline("bae", "web", pipe(now), later) {
+		t.Fatal("re-observe past the elapsed baseline did not report changed")
+	}
+	h := f.HoldsForApp("bae", "web", pipe(now))
+	if h["dev"] != 0 || h["live"] != 0 {
+		t.Fatalf("post-ratchet windows = %v; want 0 (declared zero bake) on both channels", h)
+	}
+}
+
+// TestHoldsForAppBeforeObserveReturnsBaselines is the review fix for
+// HoldsForApp's fallback-agreement claim: before any ObservePipeline call,
+// every declared channel must still report the exact baseline
+// ObservePipeline would have latched on first sighting — including a rung
+// name like "edge" whose baseline is 0, which HoldFor's own unknown-channel
+// fallback (72h) would silently get wrong if left out of the map.
+func TestHoldsForAppBeforeObserveReturnsBaselines(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{
+		{Name: "edge"}, {Name: "custom"}}, SetAt: time.Now()}
+	h := f.HoldsForApp("bae", "web", p)
+	if h["edge"] != 0 {
+		t.Fatalf("edge baseline = %v; want 0 (rung default) before any observation", h["edge"])
+	}
+	if h["custom"] != 72*time.Hour {
+		t.Fatalf("custom baseline = %v; want 72h fail-closed before any observation", h["custom"])
+	}
+}
+
+// TestObservePipelineChangedContract pins the `changed` return value —
+// PassFilter's sole trigger for a changed-gated Save — across the cases
+// that matter: a genuine first sighting, a replay that changes nothing, a
+// pending promotion actually landing, and p == nil with nothing to
+// promote.
+func TestObservePipelineChangedContract(t *testing.T) {
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("first sighting reports changed", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "96h"}}, SetAt: now}
+		if !f.ObservePipeline("bae", "web", p, now) {
+			t.Fatal("first sighting did not report changed")
+		}
+	})
+
+	t.Run("replay of the same object with nothing pending reports no change", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		// 96h >= the 72h baseline: tightens immediately, no pending created.
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "96h"}}, SetAt: now}
+		f.ObservePipeline("bae", "web", p, now)
+		if f.ObservePipeline("bae", "web", p, now.Add(time.Hour)) {
+			t.Fatal("replay of the identical object (nothing pending) reported changed")
+		}
+	})
+
+	t.Run("pending promotion firing reports changed", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		// 1h < the 72h baseline: goes pending at the first sighting.
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "1h"}}, SetAt: now}
+		f.ObservePipeline("bae", "web", p, now)
+		if !f.ObservePipeline("bae", "web", p, now.Add(72*time.Hour+time.Second)) {
+			t.Fatal("pending promotion elapsing did not report changed")
+		}
+	})
+
+	t.Run("p == nil stamps the deletion once, then reports no change", func(t *testing.T) {
+		f := &FirstSeen{Jitter: 0}
+		// 72h == stable's legacy default: tightens to exactly the baseline,
+		// nothing pending — so absence has no WINDOW to ratchet down. The
+		// FIRST absence is still a change: it stamps DeletedAt, which is the
+		// box's own record that this app was pipelined until just now, and
+		// which the adopt pass's bake verdict rides on for one cycle (PR #258
+		// review, C1 — for an app-defined channel name the legacy default is
+		// LONGER than the enforced window, so deletion lands instantly and
+		// this stamp is the only evidence left). A stamp that is not
+		// persisted is no evidence at all, so it must report changed.
+		p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "stable", Bake: "72h"}}, SetAt: now}
+		f.ObservePipeline("bae", "web", p, now)
+		if !f.ObservePipeline("bae", "web", nil, now.Add(time.Hour)) {
+			t.Fatal("the first p == nil did not report changed — the deletion stamp would never be saved")
+		}
+		// Every pass after it is the steady state a fleet actually sits in,
+		// and must not force a Save: re-observed absence changes nothing.
+		if f.ObservePipeline("bae", "web", nil, now.Add(2*time.Hour)) {
+			t.Fatal("re-observed absence reported changed — the stamp must not be restamped")
+		}
+	})
+
+	t.Run("p == nil with no memory at all reports no change", func(t *testing.T) {
+		// Every legacy app on every pass lands here — the byte-identical
+		// no-behaviour-change case the deletion ratchet must not disturb.
+		f := &FirstSeen{Jitter: 0}
+		if f.ObservePipeline("bae", "web", nil, now) {
+			t.Fatal("p == nil with no memory reported changed")
+		}
+		if len(f.Holds) != 0 {
+			t.Fatalf("p == nil minted memory out of nothing: %v", f.Holds)
+		}
+	})
+}
+
+// TestHoldMemoryDeletionRatchetsDownToLegacy: deleting pipeline.json is a
+// bucket write, no signing key required — so absence must be treated as a
+// POLICY DECLARATION of the legacy defaults, ratcheted like any other: a
+// channel whose legacy default is narrower than what's enforced goes pending
+// for one old-window cycle; deletion never collapses a window instantly, and
+// never sticks forever. Re-observed absence must not restart the clock, and
+// absence carries no SetAt, so the remembered replay floor stays untouched.
+func TestHoldMemoryDeletionRatchetsDownToLegacy(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "edge", Bake: "24h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p, now)
+	key := channelClockKey("bae", "web", "edge")
+	if f.Holds[key].Window != 24*time.Hour {
+		t.Fatalf("window = %v, want 24h tightened immediately", f.Holds[key].Window)
+	}
+	setAt := f.Holds[key].SetAt
+
+	// The deletion: edge's legacy default (0) is narrower than the enforced
+	// 24h, so it goes PENDING — the 24h stays enforced for one full cycle.
+	del := now.Add(time.Hour)
+	if !f.ObservePipeline("bae", "web", nil, del) {
+		t.Fatal("first observation of absence did not report changed — the pending clock would never persist")
+	}
+	mem := f.Holds[key]
+	if mem.Window != 24*time.Hour {
+		t.Fatalf("window = %v the pass after deletion, want the ratcheted 24h still enforced", mem.Window)
+	}
+	if mem.Pending != 0 || !mem.PendingAt.Equal(del) {
+		t.Fatalf("pending = %v at %v, want the legacy 0 pending from the deletion sighting %v", mem.Pending, mem.PendingAt, del)
+	}
+	if !mem.SetAt.Equal(setAt) {
+		t.Fatalf("SetAt = %v after absence, want %v untouched — absence carries no SetAt", mem.SetAt, setAt)
+	}
+
+	// Re-observation of absence must NOT restart the clock — same rule as a
+	// re-read of the same object.
+	if f.ObservePipeline("bae", "web", nil, del.Add(time.Hour)) {
+		t.Fatal("re-observation of absence reported changed")
+	}
+	if !f.Holds[key].PendingAt.Equal(del) {
+		t.Fatalf("re-observation restarted the pending clock: %v, want %v", f.Holds[key].PendingAt, del)
+	}
+
+	// After the OLD window elapses on the box's own clock, legacy lands.
+	if !f.ObservePipeline("bae", "web", nil, del.Add(24*time.Hour+time.Second)) {
+		t.Fatal("the pending legacy window elapsing did not report changed")
+	}
+	if f.Holds[key].Window != 0 {
+		t.Fatalf("window = %v after the old window elapsed, want edge's legacy 0", f.Holds[key].Window)
+	}
+	// Quiescent thereafter — nothing left to change, so the changed-gated
+	// Save is not forced every pass forever.
+	if f.ObservePipeline("bae", "web", nil, del.Add(48*time.Hour)) {
+		t.Fatal("absence at the legacy windows reported changed")
+	}
+
+	// And a later replayed pipeline OLDER than the remembered SetAt still
+	// cannot tick the memory — deletion did not soften the replay floor.
+	old := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "edge", Bake: "1h"}}, SetAt: setAt.Add(-time.Hour)}
+	f.ObservePipeline("bae", "web", old, del.Add(49*time.Hour))
+	if f.Holds[key].Window != 0 || !f.Holds[key].PendingAt.IsZero() {
+		t.Fatalf("replayed older pipeline ticked the memory after deletion: %+v", f.Holds[key])
+	}
+}
+
+// TestHoldMemoryDeletionTightensBelowLegacyImmediately: a channel whose
+// enforced window sits BELOW its legacy default (a fully ratcheted-in short
+// bake) tightens back to the legacy default the moment the pipeline is
+// deleted — widening is always immediate, exactly as for a declared window.
+func TestHoldMemoryDeletionTightensBelowLegacyImmediately(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	key := channelClockKey("bae", "web", "stable")
+	f.Holds = map[string]*holdMemory{key: {Window: time.Hour, SetAt: now}}
+	if !f.ObservePipeline("bae", "web", nil, now.Add(time.Minute)) {
+		t.Fatal("deletion tightening did not report changed")
+	}
+	mem := f.Holds[key]
+	if mem.Window != 72*time.Hour {
+		t.Fatalf("window = %v after deletion, want stable's fail-closed 72h immediately", mem.Window)
+	}
+	if mem.Pending != 0 || !mem.PendingAt.IsZero() {
+		t.Fatalf("pending = %v at %v after a tighten, want cleared", mem.Pending, mem.PendingAt)
+	}
+}
+
+// TestLiveRatchetIsWiderThanARaisedWindow pins the distinction PR #258's
+// review turned on (C1): "is this box still running a pipeline ratchet for
+// this channel" is NOT "does the memory raise the window above legacy". An
+// app-defined name resolves to HoldFor's 72h fallback, so an ordinary
+// production channel enforcing 24h raises nothing while being fully
+// pipelined — and after a deletion its window lands on that same 72h
+// instantly, leaving a memory that looks exactly like a legacy app's. The
+// DeletedAt stamp is what carries the verdict across that gap, and it runs
+// out.
+func TestLiveRatchetIsWiderThanARaisedWindow(t *testing.T) {
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	legacyProduction := 72 * time.Hour // HoldFor's unknown-name fallback
+
+	// Ratcheted DOWN below legacy: raises nothing, still live.
+	mem := &holdMemory{Window: 24 * time.Hour, SetAt: now}
+	if !mem.liveRatchet("production", 0, now) {
+		t.Error("a window ratcheted BELOW legacy did not read as a live ratchet — this is the C1 collapse")
+	}
+	// Raised above legacy: live, the case that always worked.
+	if !(&holdMemory{Window: 24 * time.Hour}).liveRatchet("edge", 0, now) {
+		t.Error("a window raised above legacy did not read as a live ratchet")
+	}
+	// Exactly legacy with a pending loosening: live.
+	if !(&holdMemory{Window: legacyProduction, Pending: time.Hour, PendingAt: now}).liveRatchet("production", 0, now) {
+		t.Error("a pending loosening did not read as a live ratchet")
+	}
+	// Exactly legacy, nothing pending, never deleted: a legacy app's memory.
+	if (&holdMemory{Window: legacyProduction, SetAt: now}).liveRatchet("production", 0, now) {
+		t.Error("a memory sitting at legacy with nothing in flight read as a live ratchet")
+	}
+	// Deleted, cycle still running / run out.
+	deleted := &holdMemory{Window: legacyProduction, SetAt: now, DeletedAt: now}
+	if !deleted.liveRatchet("production", 0, now.Add(71*time.Hour)) {
+		t.Error("a deletion inside its own cycle did not read as a live ratchet")
+	}
+	if deleted.liveRatchet("production", 0, now.Add(73*time.Hour)) {
+		t.Error("a deletion whose cycle has run out still read as live — the app must return to legacy")
+	}
+	// nil is never live (the {"holds":{"x":null}} shape).
+	if (*holdMemory)(nil).liveRatchet("production", 0, now) {
+		t.Error("a nil memory read as a live ratchet")
+	}
+}
+
+// TestHoldMemoryDeletionStampClearedByAVerifiedPipeline: the stamp says "this
+// app was pipelined until just now". A verified pipeline naming the channel
+// says it IS pipelined, on the object's own word, so the stamp has no job
+// left — and must not go on ticking a cycle that would later expire under a
+// live pipeline.
+func TestHoldMemoryDeletionStampClearedByAVerifiedPipeline(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	key := channelClockKey("bae", "web", "production")
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "production", Bake: "24h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p, now)
+	f.ObservePipeline("bae", "web", nil, now.Add(time.Hour))
+	if f.Holds[key].DeletedAt.IsZero() {
+		t.Fatal("absence did not stamp DeletedAt")
+	}
+	stamp := f.Holds[key].DeletedAt
+	// Re-observed absence must not restamp it.
+	f.ObservePipeline("bae", "web", nil, now.Add(2*time.Hour))
+	if !f.Holds[key].DeletedAt.Equal(stamp) {
+		t.Fatalf("re-observed absence restamped DeletedAt: %v, want %v", f.Holds[key].DeletedAt, stamp)
+	}
+	// The object comes back — same SetAt, the byte-identical restore.
+	if !f.ObservePipeline("bae", "web", p, now.Add(3*time.Hour)) {
+		t.Fatal("a restored pipeline that clears the deletion stamp did not report changed")
+	}
+	if !f.Holds[key].DeletedAt.IsZero() {
+		t.Fatalf("DeletedAt = %v after the pipeline was restored, want cleared", f.Holds[key].DeletedAt)
+	}
+}
+
+// TestHoldMemoryRestoredPipelineCancelsAbsencePending: the re-review probe.
+// Delete the pipeline (absence stamps the legacy default pending), then
+// restore the object BYTE-IDENTICALLY — same SetAt: a bucket-versioning
+// restore, an undo, a replay. The replay floor rightly skips the policy
+// block, but the absence-stamped pending must not survive a live verified
+// pipeline declaring more: unlanded it is cancelled, and one old-window
+// cycle later the enforced window is still the declared 24h, never the
+// legacy 0 the deletion briefly put in flight.
+func TestHoldMemoryRestoredPipelineCancelsAbsencePending(t *testing.T) {
+	f := &FirstSeen{Jitter: 0}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "edge", Bake: "24h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p, now)
+	key := channelClockKey("bae", "web", "edge")
+
+	// The deletion: legacy 0 goes pending under the enforced 24h.
+	del := now.Add(time.Hour)
+	f.ObservePipeline("bae", "web", nil, del)
+	if mem := f.Holds[key]; mem.Pending != 0 || !mem.PendingAt.Equal(del) {
+		t.Fatalf("absence did not stamp the legacy pending: %+v", mem)
+	}
+
+	// The restore, byte-identical (same SetAt). The pending is no longer
+	// the live policy — it must be cancelled, and that is a change.
+	if !f.ObservePipeline("bae", "web", p, del.Add(time.Hour)) {
+		t.Fatal("cancelling the absence pending did not report changed — it would never persist")
+	}
+	if mem := f.Holds[key]; mem.Window != 24*time.Hour || mem.Pending != 0 || !mem.PendingAt.IsZero() {
+		t.Fatalf("memory after the restore = %+v, want 24h enforced with nothing pending", mem)
+	}
+
+	// Past the old window, still observing the restored pipeline: the
+	// declared 24h holds — the legacy 0 never lands.
+	if f.ObservePipeline("bae", "web", p, del.Add(25*time.Hour)) {
+		t.Fatal("a quiescent restored pipeline reported changed")
+	}
+	if mem := f.Holds[key]; mem.Window != 24*time.Hour || !mem.PendingAt.IsZero() {
+		t.Fatalf("memory past the old window = %+v, want the declared 24h still enforced", mem)
+	}
+}
+
+// TestObservePipelineNullHoldsEntryDoesNotPanic: {"holds":{"x":null}} parses
+// cleanly into a nil *holdMemory. Every loop over Holds must skip it, never
+// dereference it — a panic here takes down the adopt pass fleet-wide.
+func TestObservePipelineNullHoldsEntryDoesNotPanic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	blob := `{"jitter":0,"channels":{},"holds":{"` + channelClockKey("bae", "web", "edge") + `":null}}`
+	if err := os.WriteFile(path, []byte(blob), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := LoadFirstSeen(path)
+	if f.tainted {
+		t.Fatal("a null holds entry is legal JSON, not a tainted clock")
+	}
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	f.ObservePipeline("bae", "web", nil, now) // must not panic
+	p := &Pipeline{Schema: 1, Channels: []PipelineChannel{{Name: "edge", Bake: "24h"}}, SetAt: now}
+	f.ObservePipeline("bae", "web", p, now) // must not panic; re-latches over the null
+	if f.Holds[channelClockKey("bae", "web", "edge")].Window != 24*time.Hour {
+		t.Fatal("observation over a null entry did not re-latch the memory")
+	}
+}

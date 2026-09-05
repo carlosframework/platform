@@ -191,8 +191,13 @@ func TestAPISidecarEnableRefusalMatrix(t *testing.T) {
 		status, h, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, c.acct, c.app), c.token, `{}`)
 		assertNotFound(t, "sidecars enable: "+c.what, want, status, h, out)
 	}
-	if status, _, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, "bab", "titogo"), appTok, `{}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token enabling sidecars = %d %s, want 401", status, out)
+	// 403, not 401: the enable door carries the ZERO role Set (the escalation
+	// cut — see closedDoors), so the role gate refuses a service credential
+	// at the registration, before the handler's own apiAccountApp ever runs.
+	// The refusal is the same one this door always made; only the answer a
+	// credential gets for it moved.
+	if status, _, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, "bab", "titogo"), appTok, `{}`); status != http.StatusForbidden {
+		t.Fatalf("app token enabling sidecars = %d %s, want 403", status, out)
 	}
 	if _, _, err := fx.rel.Get(context.Background(),
 		provision.SidecarManifestKey("bab", "titogo")); err == nil {
@@ -237,16 +242,16 @@ func TestAPISidecarAppTokenContainment(t *testing.T) {
 	// The human-only doors.
 	if status, _, out := rawReq(t, http.MethodPost,
 		fx.ts.URL+"/api/cli/apps/bab/titogo/promote", appTok,
-		`{"version":"1.0.0","channel":"canary/a"}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token on promote = %d %s, want 401", status, out)
+		`{"version":"1.0.0","channel":"canary/a"}`); status != http.StatusForbidden {
+		t.Fatalf("app token on promote = %d %s, want 403", status, out)
 	}
 	if status, _, out := rawReq(t, http.MethodPost,
-		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token minting a token = %d %s, want 401", status, out)
+		fx.ts.URL+"/api/cli/apps/bab/titogo/instance-token", appTok, `{}`); status != http.StatusForbidden {
+		t.Fatalf("app token minting a token = %d %s, want 403", status, out)
 	}
 	if status, _, out := rawReq(t, http.MethodPut,
-		sidecarEnableURL(fx, "bab", "titogo"), appTok, `{"channel":"beta"}`); status != http.StatusUnauthorized {
-		t.Fatalf("app token enabling sidecars = %d %s, want 401", status, out)
+		sidecarEnableURL(fx, "bab", "titogo"), appTok, `{"channel":"beta"}`); status != http.StatusForbidden {
+		t.Fatalf("app token enabling sidecars = %d %s, want 403", status, out)
 	}
 
 	// Its own app's verbs work, all five.

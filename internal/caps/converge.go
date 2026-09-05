@@ -220,7 +220,7 @@ func Converge(o Ops, p Plan) (Result, error) {
 	// a contradiction, and hibernation for these apps means an MX that sleeps.
 	if p.Set.Daemon && p.Hibernate {
 		err := fmt.Errorf("capability daemon and hibernation contradict")
-		o.logf("  %s: %v — nothing written and no unit state changed; fix it with: carlos route -host %s -hibernate=false", p.Host, err, p.Host)
+		o.logf("  %s: %v — nothing written and no unit state changed; fix it with: carlos route --host %s --hibernate=false", p.Host, err, p.Host)
 		return res, err
 	}
 
@@ -884,7 +884,7 @@ func CheckClaims(plans []Plan) map[string]error {
 				continue
 			}
 			if other, taken := ports[decl.Port]; taken {
-				refused[p.Host] = fmt.Errorf("port %d is already claimed on this box by %s — :%d can be held by exactly one process on one machine; revoke it from one of the two (carlos route -host %s -revoke %s)",
+				refused[p.Host] = fmt.Errorf("port %d is already claimed on this box by %s — :%d can be held by exactly one process on one machine; revoke it from one of the two (carlos route --host %s --revoke %s)",
 					decl.Port, other, decl.Port, p.Host, PortToken(decl.Port))
 				break
 			}

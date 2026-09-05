@@ -34,13 +34,81 @@ variable "deployment_bucket_arn" {
 }
 
 variable "data_bucket_arn" {
-  description = "ARN of THIS region's data bucket — the only data bucket the host role may reach."
+  description = <<-EOT
+    ARN of THIS region's data bucket — the only data bucket the host role may
+    reach.
+
+    Granting it is half the job. The box must also be TOLD the bucket, as
+    CARLOS_HIBERNATE_BUCKET (plus CARLOS_HIBERNATE_REGION) in
+    /etc/carlos/host.env, or its activator never arms and the box is an edge
+    that cannot host: it will accept an instance, mint the route, stage the
+    binary — and then serve 502 forever, because only an armed activator ever
+    creates the socket the edge is dialling. Five of tito's six regions sat in
+    exactly that state (discussion #110). The console now reads the box's
+    published data_bucket as its hosting signal, so a region that has not been
+    told is reported unarmed and refused at create rather than accepted and
+    stranded.
+  EOT
   type        = string
 }
 
 variable "ssm_parameter_arn" {
   description = "SSM parameter ARN pattern the host may read (e.g. \"arn:aws:ssm:eu-west-1:<account>:parameter/carlos/*\")."
   type        = string
+}
+
+variable "vpc_id" {
+  description = <<-EOT
+    VPC to place this host in. Null (the default) keeps the module's original
+    behaviour: the security group is built in the region's DEFAULT VPC and the
+    instance lands in that VPC's default subnet.
+
+    That default is not safe to rely on. A default VPC is created per region
+    per account, and deleting them is ordinary CIS hygiene — an account that
+    has done so has none, and the failure arrives MID-APPLY as
+    `VPCIdNotSpecified: No default VPC for this user`, after the buckets, the
+    IAM role and the instance profile have already been created (discussion
+    #7: two of six regions, standing up a fleet in a day). The module now
+    fails at PLAN time with a message naming this variable instead.
+
+    Set it together with subnet_id; naming one without the other is refused,
+    because a security group in your VPC and an instance in the default one
+    is an apply that fails at the EC2 layer with a much worse message.
+  EOT
+  type        = string
+  default     = null
+}
+
+variable "subnet_id" {
+  description = "Subnet to launch the host in. Required when vpc_id is set, and must belong to it. Null (the default) lets EC2 pick the default subnet of the default VPC, which is the module's original behaviour."
+  type        = string
+  default     = null
+}
+
+variable "scope_ssm_parameter_reads" {
+  description = <<-EOT
+    Deny this role every SSM parameter read outside ssm_parameter_arn.
+
+    The module attaches the AWS-managed AmazonSSMManagedInstanceCore policy,
+    because Session Manager is the only admin path to these boxes. That policy
+    grants `ssm:GetParameter*` on `Resource: "*"` — so without this deny,
+    every host can read EVERY SSM parameter in the account, whatever
+    ssm_parameter_arn says. On one deployment that included the root
+    release-signing key, readable by an internet-facing edge box (discussion
+    #7, verified with simulate-principal-policy).
+
+    On (the default) adds an explicit Deny on the four parameter-read actions
+    for everything the Allow above does not name. It does not touch any other
+    action, so Session Manager keeps working exactly as before — the deny is
+    scoped to parameter reads and nothing else.
+
+    Set it to false only if this deployment's hosts genuinely read parameters
+    outside ssm_parameter_arn's pattern. The better fix in that case is to
+    widen the pattern, because a role that may read every parameter in the
+    account is not the role this module's variables describe.
+  EOT
+  type        = bool
+  default     = true
 }
 
 variable "extra_ingress" {
@@ -77,6 +145,26 @@ variable "route53_zone_ids" {
   }
 }
 
+variable "steering_zone_ids" {
+  description = "Hosted-zone IDs the DNS-steering converger (internal/steering, a housekeeper duty) may write latency A records into, and whose health checks it may manage. Empty = no steering grant, which is every deployment that leaves CARLOS_STEERING_ZONE_ID unset. Normally ONE id: the zone holding the apps domain and any steered custom domains."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for z in var.steering_zone_ids : can(regex("^Z[A-Z0-9]+$", z))])
+    error_message = "steering_zone_ids entries must be bare hosted-zone ids (Z...), not /hostedzone/-prefixed paths or wildcards."
+  }
+}
+
+variable "steering_record_names" {
+  description = "Optional NAME bound on the steering grant: DNS name patterns (IAM StringLike, matched against route53:ChangeResourceRecordSetsNormalizedRecordNames — lowercase, no trailing dot) this role may write. Normally exactly one entry, \"*.<apps-domain>\", which covers the steering hostname edge.<apps-domain> and every steered platform host under it; steered CUSTOM domains resolve through a CNAME in the CUSTOMER's own zone, which this role has no grant on at all. Empty (the default) means NO name bound: the role may then UPSERT or DELETE any A record in the named zones, the APEX A included — often the marketing site — with only the converger's own managed-set rules standing in the way. Set it."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for n in var.steering_record_names : can(regex("^[*a-z0-9][a-z0-9.*_-]*\\.[a-z]{2,}$", n))])
+    error_message = "steering_record_names entries must be lowercase DNS name patterns with a dot (e.g. \"*.oncarlos.com\") — a bare \"*\" is not a bound and is refused."
+  }
+}
+
 variable "enable_auto_recovery" {
   description = "Arm an EC2 auto-recovery alarm on the host (HA ladder rung 0)."
   type        = bool
@@ -87,4 +175,16 @@ variable "enable_cost_explorer" {
   description = "Grant ce:GetCostAndUsage so a console on this box can pull the monthly bill for the economics dashboard"
   type        = bool
   default     = false
+}
+
+variable "alerts_email" {
+  description = "Email that receives this host's memory alarm (memory-pressure spec §2.4). A CloudWatch alarm can only notify an SNS topic in its own region, so the module creates a regional topic + subscription per host rather than taking a topic ARN. Empty: no topic, no alarm; the PutMetricData grant is unconditional so the agent's memwatch duty can publish either way."
+  type        = string
+  default     = ""
+}
+
+variable "sibling_staging_arns" {
+  description = "Sibling regions' data-bucket ARNs this host may STAGE residence-moves into (instance-move spec, issue #331). The grant is moves/*-scoped push-only: Put/Delete on the staging objects and a prefix-conditioned ListBucket — never instances/*, never GetObject, so residency-at-rest holds while a move's delta rounds run. Empty (the default): no cross-bucket statement at all."
+  type        = list(string)
+  default     = []
 }

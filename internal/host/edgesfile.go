@@ -1,0 +1,436 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+
+	"github.com/carlosframework/platform/internal/domains"
+)
+
+// The multi-region ingress spec (2026-08-20, Part 3, closes the design half
+// of #238): every platform box publishes what it homes so any edge can fold
+// the fleet's per-box files into a deployment-wide host→home map. v1 writes
+// only `role: "home"` — the anticipated read-local role values are Task 3's
+// concern, not this file's.
+//
+// edgesFilePrefix is the flat prefix those files live under. It is named
+// rather than spelled twice because there is now a READER on this side too —
+// steering_loop.go lists it to fold the fleet's files (internal/edge's
+// homeMap has its own copy, on the far side of an import boundary this
+// package does not cross).
+const edgesFilePrefix = "control/edges/"
+
+func edgesFileKey(box string) string { return edgesFilePrefix + box + ".json" }
+
+// edgeHost is the per-host entry in edgesFile.Hosts. An object, not a bare
+// string, is deliberately load-bearing: it is read-local anticipation —
+// Task 3's mirror and later roles (e.g. a "read" role) need somewhere to
+// grow into without a wire-shape break.
+type edgeHost struct {
+	Role string `json:"role"`
+	// Platform marks a row the platform minted (registry Platform or
+	// Provisioned) — the class edge.currentHosts admits to wildcard-parent
+	// derivation. Additive; always emitted (never omitempty), so a file with
+	// no "platform" key at all is definitely a pre-mark publisher, not a box
+	// homing nothing platform-class. A reader seeing no flag treats the host
+	// as unclassed and derives no parent from it (#300).
+	Platform bool `json:"platform"`
+	// Alias marks an attached custom domain (route_aliases, #287) as opposed
+	// to a registry route. Additive (omitempty). The reader's fold lets a
+	// route beat an alias on a name collision across boxes: a tenant
+	// attaching an operator's hostname must never capture it fleet-wide.
+	Alias bool `json:"alias,omitempty"`
+	// Wildcard marks a delegated customer wildcard parent (wildcard_domains,
+	// #305): the key is "*.<parent>" and every edge should load the parent's
+	// mirrored wildcard PEM. With role "home" the box also serves the
+	// catch-all (dial target); with role "wildcard" it is the cert half
+	// alone. Additive (omitempty); never platform.
+	Wildcard bool `json:"wildcard,omitempty"`
+}
+
+// edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
+//
+//	{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","generation":"2026-08-22T09:00:00Z","hosts":{"app.example.com":{"role":"home"}}}
+//
+// Region is additive (Part 3, Task 4's steering converger needs it for
+// latency records): omitempty, absent entirely when it could not be
+// resolved (see edgesFileRegion) — a pre-region body written by an older
+// build still parses, and this build's own body for an unresolved-region
+// box is byte-identical to what it always published.
+//
+// The value is the AWS region (e.g. "eu-west-1"), NOT CARLOS_REGION — that
+// env var is the CARLOS placement code ("ie", "fleet/<name>"), a DIFFERENT
+// vocabulary that Task 5's ChangeResourceRecordSets calls would reject
+// batch-wide if it ever reached here (plan review catch, 2026-08-23).
+// edgesFileRegion resolves the real thing.
+type edgesFile struct {
+	V      int    `json:"v"`
+	Box    string `json:"box"`
+	EIP    string `json:"eip"`
+	Region string `json:"region,omitempty"`
+	// Placement is this box's CARLOS placement code — CARLOS_REGION verbatim
+	// ("ie", "uk"), the OTHER region vocabulary (see Region above, issue
+	// #329). Additive and omitempty like Region: a pre-placement body parses
+	// unchanged, and a box with no CARLOS_REGION set (single-box
+	// deployments, the legal unset state) publishes no key at all. The
+	// console's create door folds every file's Placement into the armed set
+	// a requested instance region is validated against — dormant until at
+	// least one box publishes the field, so roll order does not matter.
+	Placement string `json:"placement,omitempty"`
+	// DataBucket/DataBucketRegion are this box's hibernate/data bucket
+	// coordinates (CARLOS_HIBERNATE_BUCKET/_REGION verbatim) — published so
+	// a move SOURCE can aim its staging mirror at the target box's bucket
+	// from the same file set everything else reads (instance-move spec).
+	// Additive + omitempty like Placement; a box with no hibernate bucket
+	// (activator disabled) publishes neither key.
+	DataBucket       string              `json:"data_bucket,omitempty"`
+	DataBucketRegion string              `json:"data_bucket_region,omitempty"`
+	Generation       string              `json:"generation"`
+	Hosts            map[string]edgeHost `json:"hosts"`
+}
+
+// edgesFilePass builds this box's edges file from the routes currently in
+// reg (every SERVED row on this box, ALL kinds — the serving-class split
+// belongs to the reader, Task 3, not to this writer) and publishes it at
+// edgesFileKey(box) when it changed.
+//
+// The change gate is the marshaled body WITH Generation cleared: Generation
+// is a fresh RFC3339 stamp every pass, so comparing the full body would
+// write on every tick even when the box's homed hosts and EIP are
+// identical — a timestamp-only refresh is not a change worth a bucket
+// write. *last holds the previous pass's gate body (also Generation-
+// cleared) and is updated only after a successful write, mirroring
+// registrySnapshotPass's *lastFP contract.
+//
+// eip may be "" (readPublicIP's "unknown" case, e.g. not on EC2, IMDS
+// disabled, or a transient metadata-endpoint failure). A blank reading is
+// NOT taken at face value: this box's public IP does not change tick to
+// tick, so "" almost always means the probe hiccuped, not that the address
+// vanished — publishing it verbatim would blank a known-good EIP for
+// every remote edge's dial address for up to one loop cadence. When eip is
+// "" and *last already holds a published file, this pass reuses that
+// file's EIP instead. "" only ever reaches the wire for a box that has
+// NEVER had a discoverable IP — the DR runbook's hosts list still gets
+// published in that case, just without a dial address.
+//
+// region is the AWS region resolved once at loop arm by edgesFileRegion
+// (the domains loop's read-once precedent — see edgesFileLoop) and is part
+// of the change gate like every other field except Generation: a region
+// relabel is a real change and must write, not be swallowed as a
+// timestamp-only refresh would be.
+// withheldAliasSaid throttles the not-published line in edgesFilePass to
+// once per alias per process (cleared when the alias publishes).
+var withheldAliasSaid sync.Map
+
+// edgesFilePass publishes one file. ident is this box's IDENTITY half of
+// the file — Box, Region, Placement, DataBucket, DataBucketRegion — built
+// once by the loop; eip is passed per pass because it is re-probed every
+// tick and held across blanks (below). Hosts are derived here.
+func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte) error {
+	box := ident.Box
+	routes, err := reg.List()
+	if err != nil {
+		return fmt.Errorf("edges: list: %w", err)
+	}
+	hosts := make(map[string]edgeHost, len(routes))
+	for _, r := range routes {
+		// edge.Reload (internal/edge/edge.go) is the deployment's own
+		// definition of "serves": it skips any row whose Status != "ready"
+		// because a pending/creating/failed row has no working backend and
+		// is never dialed by any edge, home or remote. Mirroring that gate
+		// here means this file never claims role:"home" for a host nothing
+		// actually serves. Hibernating routes stay Status "ready" (that is
+		// what makes wake-on-request possible), so nothing reachable is
+		// excluded by this filter.
+		if r.Status != "ready" {
+			continue
+		}
+		// Keys are registry row Host values verbatim, INCLUDING *.parent
+		// catch-all wildcard rows (Task 3's reconcile pass derives these
+		// from a claim's catch-all row, same as edge.go's upstream map) —
+		// this writer performs no expansion. A reader that needs exact-host
+		// answers must apply edge.go's lookupUpstream one-label wildcard
+		// rule itself: an exact match wins, and on a miss "*.<parent>"
+		// (the leading dot of the first label only) is tried next.
+		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned}
+	}
+	// Attached custom domains (#151) live in route_aliases, not routes, and
+	// were absent from this file (#287): a non-home edge neither backhauled
+	// them (Home missed) nor answered their validations or let the issuer
+	// order for them (KnownHost missed). Publish each alias whose primary is
+	// a served row above, under the alias's own name — the reader wants
+	// exact names, and every reader already does the right thing with one:
+	// Home dials the home box with the alias as SNI, and the home box's own
+	// upstream map serves it. Bounds, each doing work:
+	//
+	//   - only an alias whose DNS the sweep has stamped "pointing" (at one of
+	//     PLATFORM_EDGE_IPS). Attach needs no DNS proof, so the alias set is
+	//     tenant-chosen and unbounded; publishing every one would hand a
+	//     tenant an unbounded set of names the shared issuer will order for
+	//     (#277's amplification envelope covers routes, which the platform
+	//     provisions). A name that actually resolves to this deployment is
+	//     the name whose validations must be answerable everywhere;
+	//   - never platform-class: a customer's name derives no wildcard parent;
+	//   - marked alias: the reader lets a real route on another box beat it;
+	//   - no "*.parent" catch-all alias: a remote edge could dial it but has
+	//     no cert for it (delegated wildcard parents are box-local), so it
+	//     stays exactly as before — served on its home box only;
+	//   - an alias shadowed by a real route here is the route's, as
+	//     edge.Reload rules.
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		return fmt.Errorf("edges: list aliases: %w", err)
+	}
+	for _, a := range aliases {
+		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") {
+			continue
+		}
+		if _, served := hosts[a.Host]; !served {
+			continue
+		}
+		if a.DNSStatus != "pointing" {
+			// Withheld, and said so ONCE per name per process: an alias
+			// whose DNS resolves to an address outside PLATFORM_EDGE_IPS
+			// (a region EIP missing from that list is the usual cause) is
+			// otherwise served on its home box only, silently.
+			if _, said := withheldAliasSaid.LoadOrStore(a.Alias, true); !said {
+				log.Printf("edges: alias %s not published — dns_status %q, want \"pointing\" (does PLATFORM_EDGE_IPS list every armed edge?)", a.Alias, a.DNSStatus)
+			}
+			continue
+		}
+		withheldAliasSaid.Delete(a.Alias)
+		if _, taken := hosts[a.Alias]; taken {
+			continue
+		}
+		hosts[a.Alias] = edgeHost{Role: "home", Alias: true}
+	}
+
+	// Delegated customer wildcards (#305): the wildcard_domains rows are the
+	// parents this box obtains "*.<parent>" for (a claim with the Wildcard
+	// capability, primary homed here). Published as the catch-all key with
+	// its own class so a remote edge both dials one-label hosts under it
+	// (Home's rule) and loads the parent's mirrored wildcard PEM — the two
+	// halves #302 could not deliver from an alias row alone. Never platform.
+	wds, err := reg.ListWildcardDomains()
+	if err != nil {
+		return fmt.Errorf("edges: list wildcard domains: %w", err)
+	}
+	// Two halves, published separately: the CERT half (every edge loads the
+	// parent's PEM) always; the DIAL half (role home — remote edges backhaul
+	// one-label hosts under the parent) only when this box actually serves
+	// the catch-all, i.e. the claim has Catchall and its "*.<parent>" alias
+	// row points at a served primary. A Wildcard claim without Catchall
+	// serves only its exact aliases (published above, each on its own
+	// terms); advertising a dial target for it would have region edges
+	// terminate and backhaul any invented name under the parent to a box
+	// that answers 503.
+	catchallServed := map[string]bool{}
+	for _, a := range aliases {
+		if parent, ok := strings.CutPrefix(a.Alias, "*."); ok {
+			if _, served := hosts[a.Host]; served {
+				catchallServed[parent] = true
+			}
+		}
+	}
+	for _, wd := range wds {
+		if wd.Host == "" || strings.HasPrefix(wd.Host, "*.") {
+			continue
+		}
+		key := "*." + wd.Host
+		if prev, taken := hosts[key]; taken {
+			// A real route owns the key (its catch-all row, published above):
+			// the route keeps its role and class, and the parent's class is
+			// ADDED — the reader's fold merges classes the same way, and a
+			// parent whose PEM must load everywhere is a fact about the name,
+			// not about which row got there first.
+			prev.Wildcard = true
+			hosts[key] = prev
+			continue
+		}
+		// Marked alias whenever the DIAL half is on, and the mark is
+		// load-bearing rather than cosmetic. The catch-all key never reaches
+		// the alias loop above (it skips "*." rows on purpose), so this is
+		// the only place its class can be set — and edgesfile.DeploymentRoutes
+		// reads exactly `Role == RoleHome && !Alias` as "some live box serves
+		// this hostname as a real route". Published unmarked, a served
+		// catch-all is therefore evidence against itself: the next
+		// domains.ReconcileAliases pass reads our own file back, refuses the
+		// claim that produced the row, and drops the alias — which turns the
+		// dial half off, unmarks nothing, and lets the pass after that
+		// recreate it. That loop is not theoretical; it ran on *.woodstar.app
+		// every 5-6 minutes, taking the name down about half of every hour.
+		// A catch-all we serve IS a materialized claim, which is what the
+		// mark means, so say so.
+		role, alias := "wildcard", false
+		if catchallServed[wd.Host] {
+			role, alias = "home", true
+		}
+		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias}
+	}
+
+	if eip == "" && *last != nil {
+		var prior edgesFile
+		if err := json.Unmarshal(*last, &prior); err == nil {
+			eip = prior.EIP
+		}
+	}
+
+	f := ident
+	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
+	gate, err := json.Marshal(f)
+	if err != nil {
+		return fmt.Errorf("edges: marshal: %w", err)
+	}
+	if bytes.Equal(gate, *last) {
+		return nil
+	}
+
+	f.Generation = time.Now().UTC().Format(time.RFC3339)
+	body, err := json.Marshal(f)
+	if err != nil {
+		return fmt.Errorf("edges: marshal: %w", err)
+	}
+	if err := putReplacing(ctx, s, edgesFileKey(box), body); err != nil {
+		return err
+	}
+	*last = gate
+	return nil
+}
+
+// seedEdgesFileGate reads this box's last-published edges file at loop arm
+// and returns the change-gate body (Generation cleared) to prime *last,
+// mirroring seedSnapshotFingerprint's contract exactly (snapshot_loop.go):
+// without this, a freshly started (or crash-looping) process's in-memory
+// *last starts empty, so edgesFilePass's own change gate — bytes.Equal(gate,
+// *last) — can never match on the first tick and the process republishes an
+// UNCHANGED file on every restart, burning an ETag/ifMatch round trip for
+// nothing (plan-2 final review, Important 1, first half).
+//
+// The same read also recovers the EIP hold for free: edgesFilePass's blank-
+// probe fallback reads *last's EIP when this tick's probe is "", and the
+// seeded gate still carries the prior file's EIP (only Generation is
+// cleared). Without this seed, a box that restarts and hits a transient
+// IMDS blip on its very first tick has a nil *last, the hold's `*last !=
+// nil` guard never fires, and the box would publish "" — blanking a known-
+// good EIP for every remote edge's dial address until the next successful
+// probe (the same review's Important 1, second half; the restart-blip
+// case). One seed read closes both.
+//
+// Any read or parse failure — no prior file yet, a corrupt object, a store
+// that is down — returns nil: the loop then behaves exactly as it always
+// has on a box's first-ever tick. This must never fail the loop.
+func seedEdgesFileGate(ctx context.Context, s release.Store, box string) []byte {
+	body, _, err := s.Get(ctx, edgesFileKey(box))
+	if err != nil {
+		return nil
+	}
+	var prior edgesFile
+	if err := json.Unmarshal(body, &prior); err != nil {
+		return nil
+	}
+	prior.Generation = ""
+	gate, err := json.Marshal(prior)
+	if err != nil {
+		return nil
+	}
+	return gate
+}
+
+// edgesFileRegion resolves this box's AWS region, pure and getenv/probe-
+// injectable — domainsTickConfig's own shape (agent.go): the network probe
+// (readPlacementRegion, an IMDS call) is read ONCE by the caller and handed
+// in as probedRegion, so this function itself never touches the network and
+// its override/unset/trim contract is unit-pinned without a live IMDS
+// server in the test.
+//
+// CARLOS_AWS_REGION, when set, wins outright — the escape hatch for testing
+// and for any box this build ever runs on OFF EC2. Otherwise the IMDS
+// probe's answer stands, trimmed. Neither set means "" — a box that is
+// off EC2 with no override is correctly UNARMED for steering (Task 4's
+// converger gates on this field parsing as an AWS region, never just
+// non-empty), not an error: DNS health checks target EIPs, which never
+// depended on this.
+func edgesFileRegion(getenv func(string) string, probedRegion string) string {
+	if override := strings.TrimSpace(getenv("CARLOS_AWS_REGION")); override != "" {
+		return override
+	}
+	return strings.TrimSpace(probedRegion)
+}
+
+// edgesFileLoop publishes this box's edges file every 5 minutes + jitter —
+// the same cadence and arming site as registrySnapshotLoop. Home moves ARE
+// placement events, not per-request events, but the comment this replaces
+// overstated how fast that heals: there is no 2s serial-converge path for
+// this file (edges never bump control/serial — homemap.go's staleHopRefusal
+// doc makes the identical correction on the reader's side), so what
+// actually heals a stale home map is this loop's own 5min+jitter cycle
+// followed by each remote edge's 30s mirror poll (internal/edge's
+// homeMap) — minutes during a home move, not seconds. Platform-box job,
+// retentionLoop's rules: skipped on fleet boxes, disabled with a log line
+// when there is no deployment bucket. Single-box deployments: the file is
+// published and nothing reads it yet — inert until Task 3's mirror ships.
+func edgesFileLoop(reg *registry.Registry) {
+	ctx := context.Background()
+	if shouldSkipPublisherElection(os.Getenv) {
+		log.Printf("agent: edges file loop is a platform-box job — skipped on a fleet box")
+		return
+	}
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: edges file loop disabled: %v", err)
+		return
+	}
+	box := metricsBoxLabel(os.Getenv, readMachineID())
+	// Region resolved once here at arm — the domains loop's read-once
+	// precedent (domainsLoop reads its env once before the loop and threads
+	// the result through every tick via cfg, never re-reading or re-probing
+	// per pass). readPlacementRegion is the one IMDS call; edgesFileRegion
+	// applies the CARLOS_AWS_REGION override on top, pure.
+	region := edgesFileRegion(os.Getenv, readPlacementRegion())
+	// The placement code alongside it: CARLOS_REGION, the same env the
+	// reconcile pass scopes by — the two vocabularies travel in one file so
+	// a reader can join them without a second source.
+	ident := edgesFile{
+		Box:              box,
+		Region:           region,
+		Placement:        strings.TrimSpace(os.Getenv("CARLOS_REGION")),
+		DataBucket:       strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")),
+		DataBucketRegion: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION")),
+	}
+	log.Printf("agent: edges file loop armed (5min + jitter, %s)", edgesFileKey(box))
+	last := seedEdgesFileGate(ctx, store, box)
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = 5*time.Minute + rand.N(time.Minute)
+		eip := readPublicIP()
+		if err := edgesFilePass(ctx, store, reg, ident, eip, &last); err != nil {
+			log.Printf("agent: edges file pass: %v", err)
+		}
+	}
+}
+
+// aliasClaimCache is the claim fold both alias legs share (the fast-converge
+// leg in fullPass and the five-minute instances pass). Process-lifetime and
+// package-level for the same reason withheldAliasSaid above is: there is one
+// agent per process, and both legs are asking about the same deployment's
+// claims, so two caches would double the cold reads and halve the hit rate
+// for nothing.
+//
+// The fast leg is why this exists at all. It runs on every serial bump — a
+// seconds cadence — and ListClaims is one List plus a GET per claim in the
+// WHOLE deployment. At the hundreds of custom domains titogo is heading for,
+// that is a steady drip of bucket reads on every box, sitting ahead of the
+// adopt leg inside a two-second convergence promise. See domains.ClaimCache.
+var aliasClaimCache domains.ClaimCache

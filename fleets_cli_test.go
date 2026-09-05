@@ -649,7 +649,7 @@ func TestRunAppsPlaceHitsRightPathAndClears(t *testing.T) {
 // a log.Fatal/os.Exit refusal without killing the test binary. Every case
 // here must exit nonzero without ever reaching the network: carlosTestEnv
 // masks CARLOS_CREDENTIALS/HOME/CARLOS_CONSOLE and cmd.Dir is a scratch dir
-// (CLAUDE.md's rule — a subprocess that inherited a real login has minted
+// (AGENTS.md's rule — a subprocess that inherited a real login has minted
 // real accounts on the flagship before), so a case that DID try to dial out
 // would fail on "not logged in", not silently succeed.
 func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {
@@ -688,7 +688,7 @@ func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {
 		// omitted -tags must NEVER be read as "clear" — that would silently
 		// destroy a box's tags on a forgotten flag. fleet/label ARE present
 		// here (only -tags is missing) so this fails on the flag, not the args.
-		{"fleets tag-box omitted -tags", []string{"fleets", "tag-box", "acme", "pi-1"}, "usage: carlos fleets tag-box"},
+		{"fleets tag-box omitted --tags", []string{"fleets", "tag-box", "acme", "pi-1"}, "usage: carlos fleets tag-box"},
 		{"fleets detach-box no args", []string{"fleets", "detach-box"}, "usage: carlos fleets detach-box"},
 		{"apps place missing app", []string{"apps", "place", "-target", "fleet/pi"}, "usage: carlos apps place"},
 		{"apps place bad target shape", []string{"apps", "place", "-app", "titogo", "-target", "eu"}, "not a usable placement target"},
@@ -762,7 +762,7 @@ func TestRunAppsCreatePlacementVerification(t *testing.T) {
 		if !strings.Contains(out, "did NOT stick") {
 			t.Fatalf("output missing the did-NOT-stick warning:\n%s", out)
 		}
-		if !strings.Contains(out, "carlos apps place -app titogo -target fleet/pi") {
+		if !strings.Contains(out, "carlos apps place --app titogo --target fleet/pi") {
 			t.Fatalf("output missing the exact remedy command:\n%s", out)
 		}
 	})
@@ -773,7 +773,7 @@ func TestRunAppsCreatePlacementVerification(t *testing.T) {
 		if err == nil {
 			t.Fatalf("exited 0, want nonzero (no placement key at all — an old console's response shape):\n%s", out)
 		}
-		if !strings.Contains(out, "did NOT stick") || !strings.Contains(out, "carlos apps place -app titogo -target fleet/pi") {
+		if !strings.Contains(out, "did NOT stick") || !strings.Contains(out, "carlos apps place --app titogo --target fleet/pi") {
 			t.Fatalf("output missing the warning/remedy:\n%s", out)
 		}
 	})

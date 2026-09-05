@@ -220,6 +220,9 @@ type DueStore interface {
 	// which runs once, at arming, and never again.
 	AlwaysOnWorkers() ([]registry.Route, error)
 	SetVersions(host, ver, prev string) error
+	// EarliestTimers is the hibernation guard's input: host -> soonest armed
+	// timer. Read with DueInstances, before the sweep takes a.mu.
+	EarliestTimers() (map[string]int64, error)
 }
 
 // Lease is a held-but-not-yet-replicating lease (wake in progress; Eleven's
@@ -279,10 +282,15 @@ func procCrashed(p Proc) bool {
 // Replication classes — the registry's routes.replication vocabulary
 // ("" | stream | batched | daily), mapped to litestream sync intervals by
 // replicationSyncInterval.
+//
+// Aliases, not copies: internal/registry owns the vocabulary now that
+// `carlos route --replication` writes the column against it (discussion
+// #10), and two independent spellings of the same three strings is exactly
+// how a setter and a reader drift into disagreeing about what `daily` means.
 const (
-	replicationStream  = "stream"  // change-driven ~1s sync — loss window seconds
-	replicationBatched = "batched" // sync at most every 5m — loss window minutes
-	replicationDaily   = "daily"   // sync at wake + every 24h — loss window up to a day
+	replicationStream  = registry.ReplicationStream  // change-driven ~1s sync — loss window seconds
+	replicationBatched = registry.ReplicationBatched // sync at most every 5m — loss window minutes
+	replicationDaily   = registry.ReplicationDaily   // sync at wake + every 24h — loss window up to a day
 )
 
 // replicationSyncInterval maps a class to the litestream replica sync
@@ -601,10 +609,15 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 	return a
 }
 
-// beginRequest ensures the host's instance is awake and registers one in-flight
-// request against it. The returned release must be called when the request
-// finishes (it stamps last-activity, which starts the idle clock).
-func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release func(), err error) {
+// begin registers a request against rt's instance, waking it if asleep.
+//
+// stamp is what separates a visitor from the platform's own clock. Both take
+// the in-flight count — a delivery in progress must never be cut off by a
+// concurrent sweep — but only a visitor's release moves lastActive. A
+// scheduled tick that stamped would reset the idle window on every fire, so
+// any schedule tighter than that window would pin its instance awake forever
+// for however little work the handler does.
+func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (release func(), err error) {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	for {
@@ -646,7 +659,7 @@ func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release 
 			}
 			e.inflight++
 			a.mu.Unlock()
-			return a.releaseFunc(e), nil
+			return a.releaseFunc(e, stamp), nil
 
 		case actWaking:
 			ready := e.ready
@@ -679,6 +692,11 @@ func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release 
 			}
 		}
 	}
+}
+
+// beginRequest is begin for member traffic: activity counts.
+func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release func(), err error) {
+	return a.begin(ctx, rt, true)
 }
 
 // errSidecarAsleep: a sidecar-marked request arrived for a host with no awake
@@ -756,13 +774,15 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 // proxying it away would only trade a short wait for a loud lease race) —
 // and awakeCount() for the fleet status page.
 
-func (a *Service) releaseFunc(e *actEntry) func() {
+func (a *Service) releaseFunc(e *actEntry, stamp bool) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			a.mu.Lock()
 			e.inflight--
-			e.lastActive = a.now()
+			if stamp {
+				e.lastActive = a.now()
+			}
 			a.mu.Unlock()
 		})
 	}
@@ -797,7 +817,11 @@ func (a *Service) consumeDueTime(e *actEntry) {
 func (a *Service) wake(e *actEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	wakeStart := a.now()
 	w, err := a.doWake(ctx, e)
+	if w != nil {
+		w.wakeTook = a.now().Sub(wakeStart)
+	}
 
 	// A due-fired wake CONSUMES the schedule it acted on — here, on success,
 	// and never at stop. The distinction is the whole fix: a worker that goes
@@ -818,14 +842,7 @@ func (a *Service) wake(e *actEntry) {
 	if err != nil {
 		emitEvent(a.Logs, e.route, "error", memberSafeWakeReason(err))
 	} else {
-		msg := "instance woke"
-		if e.worker {
-			msg = "sidecar started"
-		}
-		if w.spawnVersion != "" {
-			msg += " (version " + w.spawnVersion + ")"
-		}
-		emitEvent(a.Logs, e.route, "info", msg)
+		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w, e.worker))
 	}
 
 	a.mu.Lock()
@@ -865,6 +882,51 @@ func (a *Service) wake(e *actEntry) {
 	close(e.ready)
 }
 
+// wakeEventMessage is the member-facing wake line, split out so the one thing
+// an app can actually scrape has a test of its own.
+//
+// It carries the wake's timing because an instance cannot time its own wake:
+// the activator execs the binary, the process starts, opens SQLite, runs its
+// migrations and parses its templates, and only THEN can the app's own code
+// observe anything. So a cold-start budget's most important number is the one
+// the app structurally cannot produce, and every app on the platform meets
+// the same wall (discussion #6).
+//
+// Two figures, because one would not settle the question the budget is
+// really asking. `spawn` is Backend.Start alone — exec to the socket
+// accepting, which is the app's OWN boot and none of the platform's work.
+// The total around it is the lease, the restore, the seed and replication.
+// An app reading "woke in 1.4s (spawn 1.2s)" knows its boot is the problem;
+// reading "woke in 1.4s (spawn 200ms)" knows it is not, which is the
+// distinction #6 says cannot be made at all today.
+//
+// Rounded to a millisecond: this is a log line a person reads and a script
+// greps, and microseconds of a multi-hundred-millisecond wake are noise that
+// makes both harder.
+func wakeEventMessage(w *wokenInstance, worker bool) string {
+	// A worker is not "woken" in the member's vocabulary — nothing dialed it,
+	// and there was no request waiting on the other end of this. The timings
+	// below still mean exactly what they mean for an instance, which is why
+	// only the noun changes.
+	msg := "instance woke"
+	if worker {
+		msg = "sidecar started"
+	}
+	if w == nil {
+		return msg
+	}
+	if w.wakeTook > 0 {
+		msg += " in " + w.wakeTook.Round(time.Millisecond).String()
+		if w.spawnTook > 0 {
+			msg += " (spawn " + w.spawnTook.Round(time.Millisecond).String() + ")"
+		}
+	}
+	if w.spawnVersion != "" {
+		msg += " (version " + w.spawnVersion + ")"
+	}
+	return msg
+}
+
 // wokenInstance is a successful wake's yield. sidecar is nil when the host has
 // none staged — or when the spawn failed, which is deliberately not an error:
 // members > bots, so a host whose sidecar won't start still serves (the
@@ -875,6 +937,18 @@ type wokenInstance struct {
 	sidecar       Proc
 	sidecarWanted bool
 	spawnVersion  string // live/<host> target read at exec — for build convergence
+	// spawnTook is how long Backend.Start took: exec to the socket accepting,
+	// which is the instance's OWN boot and nothing of the platform's. wakeTook
+	// is the whole wake around it, filled in by wake() rather than here
+	// because the caller owns the clock that bounds it.
+	//
+	// They exist because an instance cannot time its own wake — almost all of
+	// it happens before the app's code can observe anything — so the figure
+	// an app most wants for a cold-start budget is the one it structurally
+	// cannot produce (discussion #6). Reported on the wake event, where
+	// `carlos logs` already carries the line.
+	spawnTook time.Duration
+	wakeTook  time.Duration
 }
 
 // doWake runs the side effects of one wake. It takes the ENTRY, not the bare
@@ -931,6 +1005,16 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// litestream to open. Writes that land in the gap are picked up by the
 	// replica's first sync.
 	//
+	// Both doors are TIMED, because this is the half an app CANNOT see.
+	// Backend.Start execs the binary and waits until its socket accepts, so it
+	// contains the whole of the instance's own boot — opening SQLite, running
+	// migrations, parsing templates — and none of the platform's lease,
+	// restore or replication work. An app measuring its own TTFB starts the
+	// clock after all of it (discussion #6). For a worker the figure means
+	// less (StartWorker returns at exec, not at readiness — see below), but
+	// it is recorded on the same terms rather than left absent, so the two
+	// paths report through one field.
+	//
 	// A worker takes the other door: it binds nothing, so Start's health
 	// probe has no socket to dial and would spend its whole timeout failing
 	// the wake. StartWorker spawns and returns — readiness is the child's own
@@ -941,6 +1025,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		spawnVer string
 		token    string
 	)
+	spawnStart := a.now()
 	if e.worker {
 		// Mint this wake's token here — under the lease, after the restore,
 		// immediately before the spawn (design §7.2's order). A mint failure
@@ -978,6 +1063,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	} else {
 		proc, spawnVer, err = a.backend.Start(ctx, rt)
 	}
+	spawnTook := a.now().Sub(spawnStart)
 	if err != nil {
 		_ = lease.Release(ctx)
 		return nil, fmt.Errorf("start %s: %w", host, err)
@@ -1017,7 +1103,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// marked requests pass through the edge while we're awake). A spawn
 	// failure is loud but never fails the wake: members come before bots, and
 	// the sweeper retries with backoff.
-	w := &wokenInstance{rep: rep, proc: proc, spawnVersion: spawnVer}
+	w := &wokenInstance{rep: rep, proc: proc, spawnVersion: spawnVer, spawnTook: spawnTook}
 	// A worker is nobody's parent: it IS a sidecar, so it never co-spawns one.
 	// Skipped outright rather than left to HasSidecar's answer — the staging
 	// file is keyed by host, and a host that happened to have one staged must
@@ -1065,6 +1151,11 @@ func (a *Service) Owns(host string) bool {
 	defer a.mu.Unlock()
 	return a.entries[host] != nil
 }
+
+// IdleWindow is cfg.Idle, for the box-side reporters that must tell a member
+// whether their schedule is tight enough to hold the instance resident. Read
+// only; the window is fixed at construction from CARLOS_HIBERNATE_IDLE.
+func (a *Service) IdleWindow() time.Duration { return a.cfg.Idle }
 
 // Bounce initiates a graceful stop of host's RUNNING instance so that
 // its next wake — the next request, or its schedule — respawns it with
@@ -1796,6 +1887,21 @@ func (a *Service) sweepOnce() {
 	if err != nil {
 		log.Printf("activator: always-on sidecar sweep: %v", err)
 	}
+	// The guard's input, read here for the same reason the due query is:
+	// nothing under a.mu may wait on SQLite. A failure does NOT degrade to
+	// today's behaviour: earliest ends up nil, so no host is held, and a
+	// host with a schedule tighter than the idle window flips from one
+	// resident process into a wake/sleep pair every tick — a 5m schedule
+	// becomes ~288 checkpoint-and-restore traversals a day, precisely the
+	// trade the guard exists to refuse. Fail open anyway: refusing to
+	// hibernate anything until the query recovers would hold every
+	// instance on the box awake, which is worse than losing the guard for
+	// the instances that have one.
+	earliest, err := a.due.EarliestTimers()
+	if err != nil {
+		log.Printf("activator: earliest-timer sweep: %v — hibernating without the schedule guard", err)
+		earliest = nil
+	}
 	a.mu.Lock()
 	cycled := 0 // build-convergence cycles started this tick (rate-limited)
 	for _, e := range a.entries {
@@ -1879,9 +1985,26 @@ func (a *Service) sweepOnce() {
 			idleWindow = e.workerIdle
 		}
 		if hibernates && e.inflight == 0 && now.Sub(e.lastActive) >= idleWindow {
-			log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
-			a.beginStopLocked(e)
-			continue
+			// Don't sleep into an imminent tick. A wake/sleep pair is a full
+			// checkpoint-and-restore round trip; spending one to be absent
+			// for less time than we would have idled anyway is a straight
+			// loss. The threshold is THIS entry's idle window rather than a
+			// constant of its own: it is already the stated opinion about how
+			// long residency is worth holding — the deployment's for an
+			// instance, and the app's own manifest value for a worker, which
+			// is exactly the figure a worker's schedule should be weighed
+			// against.
+			next, ok := earliest[e.host]
+			heldForTick := ok && time.Unix(next, 0).Sub(now) <= idleWindow
+			if !heldForTick {
+				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
+				a.beginStopLocked(e)
+				continue
+			}
+			// Fall through to the convergence check below: a host held awake
+			// for its schedule never reaches a "next wake" to converge on, so
+			// it is now one of the always-awake hosts that arm was written
+			// for — the same class as a sidecar host that never sleeps.
 		}
 		// A worker that never reports idle still has a ceiling: a wedged
 		// reconnect loop must not hold a lease and a box forever. Zero means
@@ -2128,6 +2251,18 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 	}
 }
 
+// Quiesced answers whether a host currently has NO live activator entry —
+// no child running, none waking, none mid-stop. The residence-move cut
+// (internal/host's move worker) gates its final mirror round on this: the
+// route's Status change retires the entry through RetireExcept, and only a
+// quiet host's replica prefix is byte-final.
+func (a *Service) Quiesced(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, live := a.entries[host]
+	return !live
+}
+
 // Shutdown checkpoints and stops every child — the agent going down takes its
 // instances with it (they're its children; leaving them orphaned would strand
 // the leases until TTL expiry and leave the sockets bound against the next
@@ -2196,6 +2331,23 @@ func (a *Service) Shutdown(ctx context.Context) {
 // it); false means "not activator-managed — proxy straight", so the edge can
 // call it unconditionally.
 func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	return a.serve(w, r, rt, proxy, true)
+}
+
+// ServeScheduled is ServeHTTP for a platform-delivered scheduled tick: same
+// wake, same in-flight hold, same error mapping — no activity credit.
+//
+// A dedicated method rather than a wire marker like SidecarHeader, and the
+// difference is the delivery path, not taste. The sidecar dials its
+// instance's public URL, so its traffic arrives through the edge and the
+// request is the only place a signal could ride. A tick never leaves the
+// process (schedule_wiring.go: "the tick never leaves the box"), so the call
+// site IS the signal, and there is no header for an outsider to send.
+func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	return a.serve(w, r, rt, proxy, false)
+}
+
+func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {
 	// Per-host gating: only a hibernate-flagged instance is activator-managed;
 	// unflagged instances and sibling services are the edge's to proxy
 	// straight — the deploy-safety property that lets the bucket env ship
@@ -2238,7 +2390,7 @@ func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.
 	// entry stayed local — placement converges at the next sleep boundary,
 	// since its state is already in S3. Single-box v1 always wakes locally.
 
-	release, err := a.beginRequest(r.Context(), rt)
+	release, err := a.begin(r.Context(), rt, stamp)
 	if err != nil {
 		var held *errLeaseHeld
 		switch {

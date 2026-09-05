@@ -5,15 +5,22 @@
 // reconcile pass (internal/provision) is what turns it into a route, on its
 // own box only.
 //
-// This is the ONE console family a non-human principal may speak to, which
-// is what makes the gate below the security boundary of the feature. Two
-// shapes of bearer reach it: a person's token, resolved through exactly the
-// same membership-proving lookup every other CLI verb uses (apiAccountApp),
-// or an APP token, which is bound to one account and one app at mint time
-// and must match the path it is used on EXACTLY. Every refusal before that
-// proof is the family's byte-identical 404 — an unknown account, someone
-// else's account, an unclaimed app and an app token probing a foreign path
-// are all one answer, so probing teaches nothing.
+// This was the FIRST console family a non-human principal could speak to,
+// and for a while it carried its own resolver (apiInstancePrincipal) to do
+// it. That resolver is gone: service principals are a platform-wide idea now
+// (svcprincipal.go, spec 2026-08-18), and its rules — the sqid-only match,
+// the exact app binding, the `app:<sqid>/<app>` audit actor — live in the
+// shared path (apiAccountApp) where every family gets them. What is left
+// here is the same gate with the instance BUDGET bound to it.
+//
+// Two shapes of bearer reach it: a person's token, resolved through exactly
+// the same membership-proving lookup every other CLI verb uses, or a service
+// credential bound to one account and — for the legacy app tokens this
+// family minted — one app, which must match the path it is used on EXACTLY.
+// Every refusal before that proof is the family's byte-identical 404 — an
+// unknown account, someone else's account, an unclaimed app and a service
+// credential probing a foreign path are all one answer, so probing teaches
+// nothing.
 //
 // Spec: docs/superpowers/specs/2026-08-04-instance-provisioning-design.md
 // §7 (the verbs), §8 (the credential), §10 (the DNS seam), §11 (security).
@@ -48,59 +55,18 @@ const instanceStoreTimeout = 15 * time.Second
 // serving a prefix.
 const instanceListMax = 500
 
-// apiInstancePrincipal authorizes one instance-verb request and returns the
-// principal to audit it under.
-//
-// The app token is tried FIRST, and deliberately: it is one indexed lookup,
-// a user token comes back !ok from it (CLIAppToken answers only kind='app'),
-// and trying it first means an app token never touches apiAccountApp's
-// membership machinery — which it has no memberships to satisfy anyway.
-//
-// An app token's path check is SQID-ONLY. apiAccountApp resolves the
-// account segment as a sqid or a name against the caller's own memberships;
-// an app token holds no memberships, so there is no set to resolve a name
-// within, and inventing one (resolve globally, then compare) would be a
-// name-collision oracle for a credential that never needed names. The
-// binding is exact or it is a 404.
-//
-// The returned principal is the audit actor: the user's address, or
-// "app:<sqid>/<app>" — deliberately not a bare address, so a row written by
-// an app is never read as a row written by the human who minted its token.
-func (s *Server) apiInstancePrincipal(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
-	if acctID, boundApp, ok := s.store.CLIAppToken(bearer(r), time.Now()); ok {
-		acct, err := s.store.AccountByID(acctID)
-		if err != nil {
-			log.Printf("console: api instances account %d: %v", acctID, err)
-		}
-		// Every one of these is the same 404. A binding whose account has
-		// since been deleted (acct nil), a binding with no app in it, and a
-		// path that simply names something else all refuse identically —
-		// and nothing here treats an absent account id or an empty app as
-		// a wildcard, which is the failure mode a "bound to nothing means
-		// bound to everything" bug would take.
-		if err != nil || acct == nil || boundApp == "" ||
-			r.PathValue("account") != acct.Sqid || r.PathValue("app") != boundApp {
-			http.NotFound(w, r)
-			return "", nil, "", false
-		}
-		return "app:" + acct.Sqid + "/" + boundApp, acct, boundApp, true
-	}
-	// Not an app token: the ordinary CLI gate, which 401s an unknown bearer
-	// and 404s an account or app this identity cannot see — including an
-	// app token presented here, since CLITokenAddress refuses those too.
-	addr, acct, app, ok := s.apiAccountApp(w, r)
-	if !ok {
-		return "", nil, "", false
-	}
-	return addr, acct, app, true
-}
-
 // instanceGate is the preamble every instance verb shares, in the order the
 // family fixed (handleAPIPromote): principal FIRST, budget second, then the
 // deployment's own readiness. The order is load-bearing — a rate limit
 // answered before the principal is proven would be a 429 where a 404
 // belongs, and "this path is rate limited" is itself the answer that an app
 // exists here.
+//
+// The principal proof is apiAccountApp's, which is to say the general one:
+// this family no longer resolves its own callers. The string it returns is
+// the audit actor either way — an address for a person, app:<sqid>/<app> for
+// a legacy app token exactly as before, service:<sqid>/<name> for a named
+// service credential.
 func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	return s.instanceGateFor(w, r, "instance")
 }
@@ -112,7 +78,7 @@ func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *
 // requests" when they hit it. Only the sentence varies; nothing about the
 // order, the key or the limiter does.
 func (s *Server) instanceGateFor(w http.ResponseWriter, r *http.Request, noun string) (string, *Account, string, bool) {
-	principal, acct, app, ok := s.apiInstancePrincipal(w, r)
+	principal, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
@@ -204,6 +170,14 @@ type instanceListRecord struct {
 	// record whose health could not be computed still lists, reading
 	// "Setting up" rather than failing the call.
 	Health string `json:"health"`
+	// ServedBy is where this host is OBSERVED to be served (issue #337):
+	// every box whose control/edges/<box>.json names it, with that box's AWS
+	// region — the same files the edges backhaul on, so this is what the
+	// platform itself routes by, not a guess. A list, not a scalar: an
+	// everywhere-class route is genuinely served on every box. Distinct from
+	// Record.Region, which is the REQUESTED placement code ("" =
+	// unconstrained, "fleet/<name>"), and absent for a host no file names.
+	ServedBy []servedBy `json:"served_by,omitempty"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -418,6 +392,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
+	served := loadEdgesJoin(ctx, s.cfg.Releases)
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
 	// The default stays the whole cap, so a client that sends no limit gets
@@ -443,7 +418,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		matched = append(matched, instanceListRecord{Record: rec,
-			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host]})
+			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
+			ServedBy: served[rec.Host]})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -502,7 +478,18 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return
 	}
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec,
+		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host]})
+}
+
+// instanceGetRecord is the single-record answer: the stored record plus the
+// same observed-placement join the list carries (issue #337). Only that —
+// the get has never carried staged_version/health, and growing it to the
+// list's full row is a separate decision from telling a consumer where one
+// instance lives.
+type instanceGetRecord struct {
+	provision.Record
+	ServedBy []servedBy `json:"served_by,omitempty"`
 }
 
 // handleAPIInstanceCreate is the point of the feature: one create-only
@@ -513,6 +500,23 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
+		return
+	}
+	// A PERSON must be able to write the control plane's own instance
+	// record — that is the act that makes `carlos deploy -app console`
+	// resolve a host at all, and refusing it here would close the door this
+	// family exists to open. A SERVICE credential must not: the record it
+	// would write is the thing the reconciler then owns, and ownership of
+	// the console's route is not a CI token's to acquire (controlplane.go).
+	//
+	// Straight after instanceGate, which is to say after the family's
+	// byte-identical 404 and before the manifest read: a non-member must
+	// never learn from this door that an app here carries the flag.
+	// principalFrom's ok is discarded for the reason handleAPIPromote's
+	// comment gives — cliRoute stashed the principal before the handler
+	// started, so it is already present.
+	p, _ := principalFrom(r.Context())
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "create its instance records") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
@@ -531,14 +535,35 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// below — the same door the reconcile pass re-checks them at, because
 		// neither side trusts the other about what is in the bucket.
 		//
-		// What is deliberately NOT here: pool (manifest policy), hibernate,
-		// unit and environment (operator columns with their own verbs), and
-		// anything that could widen which HOST this app may claim — the
-		// suffix check below is unchanged, so a "kind":"static" body cannot
-		// reach for a hostname outside the app's own domain.
-		Kind   string            `json:"kind"`
-		Addrs  []string          `json:"addrs"`
-		Health *provision.Health `json:"probe"`
+		// What is deliberately NOT here: pool (manifest policy), hibernate
+		// and unit (operator columns with their own verbs), and anything
+		// that could widen which HOST this app may claim — the suffix check
+		// below is unchanged, so a "kind":"static" body cannot reach for a
+		// hostname outside the app's own domain.
+		//
+		// Environment WAS on that list until 2026-09-04, and the omission
+		// had a cost worth recording. Config in CARLOS is per-app, so a
+		// second instance standing alongside a live one inherits the
+		// default bundle — including whatever single origin the app's
+		// framework compares the request's Origin header against. That
+		// makes every POST to the new host fail closed: sign-in, magic
+		// links, WebAuthn RP ID, the cookie Secure flag, all keyed off a
+		// scalar that names the OTHER host. `carlos canary` mints exactly
+		// such a route, so without this field the verb hands you a live
+		// hostname that cannot accept a form submission for any app that
+		// carries config, which is most of them.
+		//
+		// It is not an operator column in the way pool and unit are. Those
+		// govern host resources the member has no standing over; a config
+		// bundle is the app's own, written by the app's own `carlos env
+		// --environment`, and binding one of an app's routes to one of its
+		// own bundles is squarely inside what a member already controls.
+		// ValidateShape (provision.go) checks the name, and the same
+		// control-plane guard the PATCH door applies is applied above.
+		Kind        string            `json:"kind"`
+		Environment string            `json:"environment"`
+		Addrs       []string          `json:"addrs"`
+		Health      *provision.Health `json:"probe"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -564,7 +589,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// membership: a label naming another claimed app in the account belongs
 	// to that app. Custom-domain manifests never enter apex space (ValidHost
 	// pinned the suffix above), so this check cannot touch them.
-	if s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain {
+	//
+	// The same question answers a second one further down (the steering
+	// default), so it is asked once, here, and named: is this manifest
+	// pinned to the account's platform subdomain, or to a domain of the
+	// app's own?
+	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
+	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
 			claimed, err := s.store.HasAppIn(acct.ID, label)
 			if err != nil {
@@ -599,7 +630,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
 		return
 	}
-	region := strings.TrimSpace(req.Region)
+	// The home region's NAME normalizes to the record's "" before any
+	// validation (issue #346): pickers speak the code, records keep the
+	// unconstrained value reconcile has always scoped by.
+	region := s.homeRegionIn(strings.TrimSpace(req.Region))
 	if placed != "" {
 		region = placed
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
@@ -610,17 +644,36 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, msg)
 		return
 	}
+	// The armed-placement gate (issue #329): a non-empty region that names
+	// no armed box is an instance NOTHING will ever mint — the record would
+	// sit dark forever, which is worse than a refusal that lists the real
+	// choices. Placed apps skipped (their value is a fleet, validated by its
+	// own rail above); the unconstrained "" region skipped (it means "the
+	// deployment's home", which always exists); and the whole gate is
+	// dormant until some box publishes a placement code, so a console rolled
+	// ahead of its fleet changes nothing.
+	if placed == "" && region != "" {
+		if set, published := armedPlacements(ctx, s.cfg.Releases); published && !set[region] {
+			jsonError(w, http.StatusBadRequest,
+				"region "+region+" is not armed in this deployment — armed: "+armedCodes(set))
+			return
+		}
+	}
 	channel := strings.TrimSpace(req.Channel)
 	if channel == "" {
-		// The manifest's channel, then the documented default (§3.1). An
-		// instance always names a channel: a record with an empty one would
-		// materialize a route pinned to nothing.
-		if channel = m.Channel; channel == "" {
-			channel = "stable"
+		resolved, ref := s.instanceChannel(ctx, acct.Sqid, app, m)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
 		}
+		channel = resolved
 	}
 	if !release.ValidChannel(channel) {
 		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	if ref := s.staticHeadRefusal(ctx, acct.Sqid, app, channel, strings.TrimSpace(req.Kind), host); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	rec := provision.Record{
@@ -634,11 +687,49 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Channel: channel,
 		// UTC, like every other timestamp written to the bucket: these
 		// records are read on boxes in other regions.
-		CreatedAt: time.Now().UTC(),
-		CreatedBy: principal,
-		Kind:      strings.TrimSpace(req.Kind),
-		Addrs:     req.Addrs,
-		Health:    req.Health,
+		CreatedAt:   time.Now().UTC(),
+		CreatedBy:   principal,
+		Kind:        strings.TrimSpace(req.Kind),
+		Environment: strings.TrimSpace(req.Environment),
+		Addrs:       req.Addrs,
+		Health:      req.Health,
+	}
+	// A static platform host is HA by default. Static is the one serving
+	// class every platform box materializes unconditionally
+	// (provision.everywhereClass): no unit, no process, content read from
+	// the bucket channel pointer, so a far edge serves it with no home box
+	// and no backhaul. The content half of that is already true — every
+	// armed edge holds the site and its account wildcard cert. What was
+	// missing is DNS: with no opt-in the host resolves to one edge, so
+	// several healthy boxes hold the site and every visitor is sent to one
+	// of them.
+	//
+	// Scoped to the platform namespace deliberately. internal/steering's
+	// steeredHosts only ever builds latency records for hosts under the
+	// apps domain, so defaulting a custom domain's record to "latency"
+	// would write an opt-in no pass will ever honour (#306's shape); a
+	// custom domain reaches the edges by its owner's own DNS, and the
+	// console's attach guidance already tells them to CNAME the steering
+	// hostname.
+	//
+	// Scoped to static deliberately too: a home-boxed route reaches a far
+	// edge by backhaul, a different trade with a different cost, not one to
+	// make silently for every app on the deployment.
+	//
+	// And it honours v1's pool rail, the same one the PATCH door enforces
+	// with a 409 (steering needs the shared pool, because a pool's own
+	// edges are not the deployment's). A default that quietly wrote what
+	// the update door refuses would be the worse kind of inconsistency: the
+	// record would carry an opt-in nobody could have asked for through the
+	// front door, and the converger would skip it anyway.
+	//
+	// This is a value at MINT, never a converge: `carlos steering --app x
+	// --host y off` is the escape hatch, and nothing re-stamps a record
+	// that already exists. The opt-in is inert on a deployment that has not
+	// set CARLOS_STEERING_ZONE_ID, so a single-box deployment states the
+	// intent harmlessly and becomes HA the day it arms a second edge.
+	if rec.Kind == "static" && platformNamespace && rec.Pool == "" {
+		rec.Steering = "latency"
 	}
 	// The shape rails, at the door — kind vocabulary, one upstream shape per
 	// record, addr syntax, and the combinations that would wedge a host (a
@@ -676,24 +767,160 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, rec)
 }
 
-// handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET and probe
-// config — the two fields of a record that are meant to change while the
-// instance keeps serving (HA design, issue #152). Everything else about a
-// record stays where it is: identity (host/app/account) is checked at create
-// and never touched again, policy (pool, domain) is the manifest's, and
-// region has its own writer in placement.
+// instanceChannel answers "which channel is this record born on" for a
+// create that named none — amadan carlos/platform#5, where a brand-new app's
+// first instance landed on "stable" and the first deploy then met stable's
+// passkey, as did the obvious repair of moving it to edge.
 //
-// It is a PATCH, and the body's two fields are independently optional, because
+// The rungs, in order, and why each one is above the next:
+//
+//	manifest channel  app policy, written at `carlos instances enable
+//	                  -channel`. An app that declared one is not re-decided
+//	                  here, in either direction — this is what keeps tito's
+//	                  per-customer creates landing where every sibling is.
+//	sibling records   the channel this app's OTHER instances follow, when
+//	                  they agree. A record per customer is the flagship's
+//	                  shape, and a new one quietly landing on the pipeline
+//	                  entry would serve that customer the edge build.
+//	                  canary/* siblings do not vote: a canary instance is
+//	                  made to verify a build and deleted after, so the
+//	                  throwaway must not set policy for the real one.
+//	pipeline entry    where this app's releases actually land
+//	                  (release.Pipeline.Entry), which is what `carlos
+//	                  deploy` resolves its own channel from. An app with no
+//	                  pipeline.json falls to the starter pipeline's entry,
+//	                  which is also the legacy ladder's: nothing is promoted
+//	                  ONTO edge — merging is what puts a build there.
+//
+// Two cases refuse rather than guess, because a record's channel is chosen
+// once and this door cannot take it back:
+//
+//	an unreadable pipeline is NOT an absent one (apipipeline.go's rule) — a
+//	bucket hiccup must not mint a production route by falling through, and
+//	instances that disagree have no default worth inventing (attachChannel's
+//	refusal, same words, same reason).
+//
+// A caller who named a channel never reaches here: an explicit channel is
+// the caller's decision, is shape-checked only, and costs no bucket reads.
+func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provision.Manifest) (string, *doorRefusal) {
+	if m.Channel != "" {
+		return m.Channel, nil
+	}
+	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, sqid, app, instanceListMax)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: list siblings: %v", sqid, app, err)
+		return "", &doorRefusal{http.StatusBadGateway,
+			"could not read this app's instances — try again, or pass -channel"}
+	}
+	var found []string
+	for _, rec := range recs {
+		if rung, ok := release.Rung(rec.Channel); rec.Channel == "" || (ok && rung == release.RungCanary) {
+			continue
+		}
+		if !slices.Contains(found, rec.Channel) {
+			found = append(found, rec.Channel)
+		}
+	}
+	slices.Sort(found)
+	if len(found) > 1 {
+		return "", &doorRefusal{http.StatusUnprocessableEntity,
+			"this app's instances follow several channels (" + strings.Join(found, ", ") +
+				") — pass -channel to say which one this instance follows"}
+	}
+	if len(found) == 1 {
+		return found[0], nil
+	}
+	p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: pipeline read: %v", sqid, app, err)
+		return "", &doorRefusal{http.StatusBadGateway,
+			"could not read this app's pipeline — try again, or pass -channel"}
+	}
+	if p != nil {
+		return p.Entry(), nil
+	}
+	return release.DefaultPipelineChannels()[0].Name, nil
+}
+
+// staticHeadRefusal refuses the one instance record that can never work: a
+// process-backed route on a channel whose head is a STATIC release.
+//
+// The record would be created happily, provisioned into a real route, and
+// then fail every wake forever — a static release's manifest carries a "site"
+// tar and no build for any box's platform, so nothing is ever staged and no
+// live symlink is ever written. What the member saw before this door existed
+// was "nothing is promoted for this instance's channel" against a `carlos
+// channels` that showed the promote plainly there, with no path from either
+// to the real problem (skills#29). internal/release's noHeadReason now names
+// that state honestly when a box is already in it; this is the door that
+// stops it being reachable.
+//
+// Only the exec shapes are gated. A "service" record proxies to declared
+// upstreams and a "static" record reads the channel pointer directly —
+// neither stages a binary, so neither has anything to mismatch. An empty kind
+// is the default, which IS "instance": that is precisely the request the
+// reporter made.
+//
+// The check spends two bucket reads on a create, and only a create. Every
+// failure to read degrades to nil — this is a guard against a shape mistake,
+// not a rail against a hostile caller, and a bucket hiccup must not stop an
+// ordinary member declaring an ordinary instance. A brand-new app with
+// nothing promoted yet reads as nil too, which is the common first-instance
+// case and stays exactly as fast as it was.
+func (s *Server) staticHeadRefusal(ctx context.Context, sqid, app, channel, kind, host string) *doorRefusal {
+	if kind != "" && kind != "instance" {
+		return nil
+	}
+	ptr, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, channel)
+	if err != nil || ptr == nil || ptr.Version == "" {
+		return nil
+	}
+	m, err := release.GetManifest(ctx, s.cfg.Releases, sqid, app, ptr.Version)
+	if err != nil || m == nil || m.Kind != "static" {
+		return nil
+	}
+	return &doorRefusal{http.StatusUnprocessableEntity,
+		"channel " + channel + " serves a static release (" + ptr.Version + "), and an instance runs a process — " +
+			"a static site is served straight off the channel pointer, so it needs no instance at all. " +
+			"Pass --kind static, or let one command do the whole thing: carlos deploy --app " + app +
+			" --kind static --host " + host + " <site-dir>"}
+}
+
+// handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET, probe
+// config and (Task 3, multi-region-steering plan) DNS STEERING opt-in — the
+// fields of a record that are meant to change while the instance keeps
+// serving (HA design, issue #152; steering, 2026-08-20 multi-region ingress
+// design Part 4). Everything else about a record stays where it is: identity
+// (host/app/account) is checked at create and never touched again, policy
+// (pool, domain) is the manifest's, and region has its own writer in
+// placement.
+//
+// It is a PATCH, and the body's fields are independently optional, because
 // "leave the probe alone while I add an upstream" is the ordinary request. A
-// body carrying NEITHER is refused rather than treated as a no-op write: it
-// would cost a bucket round trip and a fleet-wide serial bump to change
+// body carrying NONE of them is refused rather than treated as a no-op write:
+// it would cost a bucket round trip and a fleet-wide serial bump to change
 // nothing.
 //
 // The write is guarded by the etag the record was READ under
-// (provision.UpdateRecord): the caller decided this upstream set given the
-// record they were shown, so a concurrent writer means the decision was made
-// about bytes that no longer exist, and the honest answer is 409 — the same
-// answer the enable door gives for the same reason.
+// (provision.UpdateRecord): the caller decided this upstream set (or this
+// steering opt-in) given the record they were shown, so a concurrent writer
+// means the decision was made about bytes that no longer exist, and the
+// honest answer is 409 — the same answer the enable door gives for the same
+// reason.
+//
+// Steering carries its own two rails, beyond the CAS guard every field here
+// shares: an invalid value is ValidateShape's own 400 (ValidSteering is
+// already one of its checks, so a bad vocabulary word needs no extra code
+// here), and asking to turn latency ON for a record whose Pool != "" is a
+// 409 naming the v1 constraint verbatim (plan-2 ledger: a steered
+// pool-scoped route would get latency records pointing at edges that
+// structurally cannot serve it — the per-pool-record-scoping alternative is
+// a recorded future, not v1). The rail reads the FETCHED RECORD's Pool —
+// stamped once at create and never touched by this door — not the app's
+// manifest, which may have moved to a different pool since; the record is
+// the source of truth this door edits, and the manifest's current value is
+// not it. Turning steering OFF is never blocked by this rail: only the
+// latency-on request needs the shared pool.
 //
 // Every refusal before the principal is proven is the family's byte-identical
 // 404 (instanceGate), including a host that names no record: a record's
@@ -701,6 +928,17 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
+		return
+	}
+	// Same split as create, for a sharper reason: the provisioning
+	// reconciler converges a route's Channel and Environment FROM this
+	// record on every pass (AGENTS.md), so a PATCH here repoints the
+	// control plane. An operator doing that deliberately is legitimate; a CI
+	// credential doing it is the console being moved by something with no
+	// standing to move it. Placed before the host shape check so that no
+	// branch of this handler reaches a write without passing it.
+	p, _ := principalFrom(r.Context())
+	if s.refuseServiceControlPlane(w, p, acct.ID, app, "change its instance records") {
 		return
 	}
 	host := r.PathValue("host")
@@ -728,16 +966,30 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// and therefore means "leave the upstream set alone". Clearing the set is
 	// spelled `"addrs":[]`, which is also the only spelling that says what it
 	// means.
+	//
+	// Steering is a *string, plainer than either: it is one scalar fact, not
+	// a set or a block, so there is no empty-vs-null distinction to carry.
+	// Absent (nil) leaves the record's steering alone; `"steering":""` turns
+	// it off; `"steering":"latency"` turns it on (subject to the pool rail
+	// below).
+	// Environment is a *string for the same reason Steering is: one scalar
+	// fact, so absent (nil) leaves the record's binding alone and
+	// `"environment":""` returns the route to the app's default bundle.
+	// Rebinding is exactly what the handler doc above describes as
+	// legitimate-when-deliberate — this door repoints the control plane, and
+	// refuseServiceControlPlane has already decided whether this caller may.
 	var req struct {
-		Addrs *[]string       `json:"addrs"`
-		Probe json.RawMessage `json:"probe"`
+		Addrs       *[]string       `json:"addrs"`
+		Probe       json.RawMessage `json:"probe"`
+		Steering    *string         `json:"steering"`
+		Environment *string         `json:"environment"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.Addrs == nil && req.Probe == nil {
+	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil {
 		jsonError(w, http.StatusBadRequest,
-			"nothing to update — send addrs, probe, or both")
+			"nothing to update — send addrs, probe, steering, environment, or a combination")
 		return
 	}
 	var probe *provision.Health
@@ -778,12 +1030,42 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if req.Probe != nil {
 		rec.Health = probe
 	}
+	if req.Steering != nil {
+		rec.Steering = *req.Steering
+	}
+	if req.Environment != nil {
+		rec.Environment = strings.TrimSpace(*req.Environment)
+	}
 	// The same door the create path and the box's reconcile pass check
 	// against, so a shape that could not have been created cannot be patched
 	// into existence either — and the caller gets ValidateShape's own
-	// sentence, which names the offending upstream.
+	// sentence, which names the offending upstream. It is also this
+	// door's own invalid-value 400 for steering: ValidSteering is already
+	// one of ValidateShape's checks, so "geo" or "Latency" is refused here
+	// with no code of this handler's own.
 	if err := provision.ValidateShape(*rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// v1's pool guardrail (multi-region-steering plan, plan-2 ledger):
+	// latency steering needs the SHARED pool, because a pool's own edges are
+	// the only ones that can serve a pool-scoped route — a steered
+	// non-shared-pool route would advertise latency records pointing at
+	// edges that structurally cannot answer for it. The per-pool-record
+	// alternative is a recorded future, not v1.
+	//
+	// rec.Pool is read straight off the bytes GetRecordETag fetched moments
+	// ago — this door never writes Pool and never re-derives it from the
+	// app's manifest, which may have moved to a different pool since the
+	// record was created. The record is the source of truth this door
+	// edits; the manifest's CURRENT value is not it, and using it here would
+	// let an operator's later `instances enable` silently flip what an
+	// already-provisioned route is allowed to do. Turning steering OFF is
+	// never blocked: only a request that leaves this record at "latency"
+	// needs the shared pool.
+	if rec.Steering == "latency" && rec.Pool != "" {
+		jsonError(w, http.StatusConflict,
+			"steering requires the shared pool — pool-scoped steering is a recorded future")
 		return
 	}
 	// The rail this door needs beyond ValidateShape: a patch may repoint a
@@ -819,7 +1101,26 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not update the instance — try again")
 		return
 	}
-	s.audit(acct, app, principal, "instance-update", "updated instance "+host+" upstreams (cli)")
+	// "upstreams" no longer names the whole of what this door can change
+	// (steering joined it in Task 3), so the audit line names exactly the
+	// fields THIS request carried rather than either overclaiming ("upstreams"
+	// on a steering-only patch) or going field-agnostic ("updated instance
+	// <host> (cli)" alone) — this is a security surface, and "did anyone turn
+	// on steering for this host last week?" has to stay answerable from the
+	// audit log. Built from the same req.* nil checks the mutation above
+	// already made, so it can never drift from what was actually applied.
+	var changed []string
+	if req.Addrs != nil {
+		changed = append(changed, "addrs")
+	}
+	if req.Probe != nil {
+		changed = append(changed, "probe")
+	}
+	if req.Steering != nil {
+		changed = append(changed, "steering")
+	}
+	s.audit(acct, app, principal, "instance-update",
+		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")
 	// Strictly after the write landed, and exactly once: the record is what a
 	// box's reconcile leg converges upstreams from (provision.convergeOwned),
 	// so this announcement is what makes the new set live in seconds instead
@@ -836,6 +1137,20 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
+		return
+	}
+	// The eighth destructive door, and the one with the shortest fuse:
+	// deleting a control-plane app's record is how the provisioning
+	// reconciler's removal phase is TOLD to retire the console's route, so a
+	// single call here takes the control plane off the air. That is the same
+	// class of act as trash, purge and store-destroy, and it wears their
+	// refusal — outright, for anyone, service or person alike, until the
+	// flag is cleared (controlplane.go).
+	//
+	// FIRST, ahead of the shape check and the store: the app is already
+	// past instanceGate's byte-identical 404, and nothing below this line
+	// may run for a flagged app.
+	if s.refuseControlPlane(w, acct, app, "deleted") {
 		return
 	}
 	host := r.PathValue("host")
@@ -877,17 +1192,29 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 }
 
 // handleAPIInstanceToken mints the app-held credential (spec §8). Gated by
-// apiAccountApp DIRECTLY, not by the instance gate: minting is a human act,
-// and an app token cannot mint another — it meets cliUser's 401 here, the
-// same one a fabricated token meets, because CLITokenAddress does not
-// answer for app tokens at all. Budgeted on the address-keyed write
-// limiter for the same reason: the principal a mint belongs to is a person.
+// apiPerson and then apiAccountApp DIRECTLY, not by the instance gate:
+// minting is a human act, and a credential may never mint a credential —
+// including itself. A service principal meets the 401 a fabricated token
+// meets, the same one it met when this door's only resolver was cliUser.
+// Budgeted on the address-keyed write limiter for the same reason: the
+// principal a mint belongs to is a person.
+//
+// That 401 is the INNER of two walls, and it is the one nothing can reach:
+// the outer is cliRoute, where this door's zero Set refuses every role,
+// admin included (TestNoRoleReachesAMintFleetOrPolicyDoor,
+// TestAdminIsRefusedAtAClosedDoor). Both are kept, because the inner one
+// used to be a side effect of resolving through cliUser and would otherwise
+// have vanished the day that resolution became principal-aware.
 func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) {
+	if !s.apiPerson(w, r) {
+		return
+	}
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -914,7 +1241,7 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 	// Shown exactly once: only the hash is stored, so there is no second
 	// copy to hand out and no way to recover this one. Delivery to the app
 	// is the config-env layer, like any other app secret —
-	// `carlos env set -app <app> -secret CARLOS_INSTANCE_TOKEN=...`.
+	// `carlos secrets set -app <app> CARLOS_INSTANCE_TOKEN=...`.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token": raw, "account": acct.Sqid, "app": app,
 	})
@@ -941,16 +1268,32 @@ const (
 // under any other domain is refused with a 409, never overwritten: this door
 // can hand an account keys only to hostnames that were already hers.
 //
-// Gated by apiAccountApp DIRECTLY, not the instance gate: enabling is
-// policy, a human act — an app token meets cliUser's 401 here, exactly as it
-// does at the token mint. Budgeted on the address-keyed write limiter for
-// the same reason.
+// Gated by apiPerson and then apiAccountApp DIRECTLY, not the instance gate:
+// enabling is policy, a human act — a service credential meets the 401 here
+// that it meets at the token mint, and for the same reason. The manifest
+// this door writes is standing policy about what may ever be BROUGHT INTO
+// existence for the app; a credential the app itself holds must not be able
+// to rewrite the bounds it runs inside. Budgeted on the address-keyed write
+// limiter for the same reason.
+//
+// The door is registered with the zero Set (authcli.go), so no role reaches
+// it and a service credential is refused out at cliRoute with the same 403
+// the mint door gives. That registration is the load-bearing wall; apiPerson
+// is the second one, stated here because the person-only rule is a fact
+// about the SUBJECT of this door rather than about any caller's role, and
+// because it used to hold only as a side effect of resolving through
+// cliUser. Pinned by TestAPIInstanceEnableRefusals, TestEnableStaysAHumanAct
+// and TestApiPersonIsTheInnerWall.
 func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request) {
+	if !s.apiPerson(w, r) {
+		return
+	}
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}

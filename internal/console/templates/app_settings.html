@@ -10,8 +10,14 @@
   <tr><td><code>{{.Detail.App}}</code></td><td>{{.Account.Name}} <code>{{.Account.Sqid}}</code></td></tr>
 </table>
 </div>
+<p class="small"><a href="{{.Base}}/apps/{{.Detail.App}}/pipeline">Release pipeline</a> — the channels a
+release moves through, and what each one takes to promote onto.</p>
 {{if .IsOwner}}
-{{if .Settings.CanRename}}
+{{if .Settings.ControlPlane}}
+<p class="small">This app is marked as the <strong>control plane</strong> — it
+is this deployment&rsquo;s own platform. Renaming, moving and deleting it are
+refused while the flag is set, and a service credential cannot promote it.</p>
+{{else if .Settings.CanRename}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/rename" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label class="visually-hidden" for="rename-to">New name</label>
@@ -31,16 +37,16 @@ bucket keys and stays.</p>
 {{if .Settings.Domains}}
 <div class="tablewrap">
 <table>
-  <tr><th>Domain</th><th>Type</th><th>DNS</th><th>TLS</th></tr>
+  <tr><th>Domain</th><th>Type</th><th>Status</th><th>Certificate</th></tr>
   {{range $i, $d := .Settings.Domains}}
   <tr>
     <td><code>{{$d.Domain}}</code></td>
     <td>{{$d.Type}}</td>
-    <td>{{if $d.DNS}}{{$d.DNS}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
+    <td>{{with $d.Status}}{{.}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
     <td>{{if $d.TLS}}{{$d.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
   </tr>
-  {{if $d.Guidance}}
-  <tr><td colspan="4" class="small">{{$d.Guidance}}</td></tr>
+  {{with $d.Explain}}
+  <tr><td colspan="4" class="small">{{.}}</td></tr>
   {{end}}
   {{if and $.IsOwner $d.Claimed}}
   <tr><td colspan="4" class="small">
@@ -72,8 +78,10 @@ at its platform domain; attaching adds addresses, it never removes one.</p>{{end
   {{end}}
   <button type="submit" class="btn-sm">Attach domain</button>
 </form>
-<p class="small">Point the domain's A record at this deployment's edge;
-the certificate is minted on the first request and renews on its own.</p>
+<p class="small">Point the domain's DNS at this deployment — once it is
+attached, the row above says exactly what to create. The platform obtains the
+certificate itself and renews it, so nothing has to visit the domain
+first.</p>
 {{end}}
 
 {{if and .Settings .Settings.MismatchTarget}}
@@ -91,7 +99,7 @@ the certificate is minted on the first request and renews on its own.</p>
 <p class="small">{{if not .IsOwner}}Moving the record is the account owner's
 to do{{else if not .Settings.TargetKnown}}The routes name an account this
 console does not know{{else}}You are not a member of that account{{end}} —
-the operator path is <code>console migrate-app -app {{.Detail.App}} -to
+the operator path is <code>console migrate-app --app {{.Detail.App}} --to
 {{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
 {{else}}{{if .IsOwner}}
@@ -128,7 +136,7 @@ bucket was claimed but no credentials are recorded yet. Running the grant again
 repairs it — an operator of this deployment does that.</p>{{end}}
 {{if .PendingFinish}}<p class="small">A rotation is half-finished — two keys open
 this bucket until you retire the old one:</p>
-<pre><code>carlos store rotate -finish -app {{$.Detail.App}}</code></pre>{{end}}
+<pre><code>carlos store rotate --finish --app {{$.Detail.App}}</code></pre>{{end}}
 {{if $.IsOwner}}
 <h3 class="danger-head">Destroy this store</h3>
 {{if .CanDestroy}}
@@ -152,11 +160,126 @@ credentials — an operator of this deployment has to tear it down.</p>
 {{end}}
 {{end}}
 {{else}}
-<p class="small">No object store. Ask for one with <code>carlos store create -app
+<p class="small">No object store. Ask for one with <code>carlos store create --app
 {{$.Detail.App}}</code>; an operator of this deployment then creates the bucket
 and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
+{{if .Settings}}{{with .Settings.Features}}
+<h2>Feature flags</h2>
+{{if .Flags}}
+<div class="tablewrap">
+<table>
+  <tr><th>Key</th><th>Value</th></tr>
+  {{range .Flags}}<tr><td><code>{{.Key}}</code></td><td><code>{{.Value}}</code></td></tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Last changed {{.SetAt}}{{if .SetBy}} by {{.SetBy}}{{end}}. The platform
+stores and serves these; what each one means is this app's own business. It
+reads them off the deployment block its instance token fetches, so a change
+lands on its next poll — no restart.</p>
+{{else}}
+<p class="small">No feature flags set.</p>
+{{end}}
+<p class="small">Set or clear one with
+<code>carlos features set --app {{$.Detail.App}} key=value</code>
+(<code>key=</code> clears); every change is audited under Activity.</p>
+{{end}}{{end}}
+{{if .Settings}}{{with .Settings.Mail}}
+<h2>Email</h2>
+{{if or .Declared .Granted .Provisioned .Standalone}}
+<div class="tablewrap">
+<table>
+  <tr><th>Env prefix</th><th>From address</th><th>Sending domains</th><th>Daily cap</th><th>SMTP username</th><th>Key age</th></tr>
+  <tr>
+    <td>{{if .EnvPrefix}}<code>{{.EnvPrefix}}_*</code>{{else}}<span title="no declaration on the record">—</span>{{end}}</td>
+    <td>{{if .From}}{{.From}}{{else}}<span title="no declaration on the record">—</span>{{end}}</td>
+    <td>{{if .Domains}}{{range $i, $d := .Domains}}{{if $i}}, {{end}}<code>{{$d}}</code>{{end}}{{else}}<span title="not granted yet">—</span>{{end}}</td>
+    <td>{{if .Granted}}{{.DailyCap}}{{else}}<span title="not granted yet">—</span>{{end}}</td>
+    <td>{{if .KeyID}}<code>{{.KeyID}}</code>{{else}}<span title="no credentials delivered yet">—</span>{{end}}</td>
+    <td>{{if .KeyAge}}{{.KeyAge}}{{else}}<span title="unknown">—</span>{{end}}</td>
+  </tr>
+</table>
+</div>
+{{if .Provisioned}}<p class="small">Key age is the last credential change — a
+rotation moves it. The SMTP username above IS this credential's access key id;
+there is no separate password to show here.</p>{{end}}
+{{if .Paused}}
+<p class="small banner error">Sending is paused for this app — no email goes
+out right now.
+{{if eq .PauseKind "cap"}}The daily send cap was hit; this clears itself on
+the next UTC day roll.{{else if eq .PauseKind "rate"}}SES's bounce/complaint
+rate tripped a safety pause; it does not clear itself — an operator has to
+resume it.{{else}}An operator paused this deliberately; only an operator can
+resume it.{{end}}</p>
+{{end}}
+{{if .PendingFinish}}<p class="small">A rotation is half-finished — two keys
+open this credential until you retire the old one:</p>
+<pre><code>carlos email rotate --finish --app {{$.Detail.App}}</code></pre>{{end}}
+{{if and .Declared (not .Granted) (not .Provisioned)}}<p class="small">Declared
+and waiting on a verified sending domain — add one with
+<code>carlos email domains add --app {{$.Detail.App}} &lt;domain&gt;</code>,
+then <code>carlos email enable --app {{$.Detail.App}}</code>.</p>{{end}}
+{{if and .Granted (not .Provisioned)}}<p class="small">Authorised to send but
+not provisioned yet — run
+<code>carlos email enable --app {{$.Detail.App}}</code> to finish it.</p>{{end}}
+{{if .Standalone}}
+<h3>Standalone credentials</h3>
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>SMTP username</th><th>Key age</th></tr>
+  {{range .Standalone}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td><code>{{.KeyID}}</code></td>
+    <td>{{if .Age}}{{.Age}}{{else}}<span title="unknown">—</span>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">No password is shown here — standalone credentials have
+none on the record; it was handed over once, at creation.</p>
+{{end}}
+{{else}}
+{{if .Available}}
+<p class="small">No email for this app yet — get it with
+<code>carlos email enable --app {{$.Detail.App}}</code>.</p>
+{{else}}
+<p class="small">Email is not available on this deployment.</p>
+{{end}}
+{{end}}
+{{end}}{{end}}
+{{if and .Settings .IsOwner}}
+
+<h2 class="danger-head">Control plane</h2>
+{{if .Settings.ControlPlane}}
+<p class="small">{{.Detail.App}} is marked as the control plane: it is what
+serves this deployment, so its release history is what the fleet is running.
+Clearing the flag removes that protection — trash, permanent deletion, rename
+and the account move all become available, and a service credential can promote
+it again.</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/control-plane/clear" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" class="btn-sm btn-danger">Clear the control-plane flag</button>
+</form>
+<p class="small">Confirms with your passkey — clearing is the dangerous
+direction, so it is the one that asks. Marking an app again does not.</p>
+{{else}}
+<p class="small">{{.Detail.App}} is an ordinary app. Marking it as the control
+plane says it IS this deployment&rsquo;s platform: trashing, permanent
+deletion, renaming and the account move are then refused, the account holding
+it cannot be retired, and a service credential can neither promote it nor
+shorten its release history. A person with ops membership still deploys it
+exactly as before.</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/control-plane/set" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" class="btn-sm">Mark as control plane</button>
+</form>
+<p class="small">No passkey: marking only adds refusals, and it is undone from
+this same card.</p>
+{{end}}
+{{end}}
 {{if .IsOwner}}
 
 <h2 class="danger-head">Delete this app</h2>

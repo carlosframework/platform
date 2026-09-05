@@ -37,7 +37,7 @@ func emitEvent(sink EventSink, rt registry.Route, level, msg string) {
 
 // absPathToken matches an absolute-path token: box filesystem layout,
 // which a member-safe message must not carry (#131). Replacement keeps the
-// base name — "…/lpay.bde.oncarlos.com.sock" still tells the member WHICH
+// base name — "…/ledgerpay.bde.oncarlos.com.sock" still tells the member WHICH
 // socket without telling them where the box keeps it.
 var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 
@@ -53,14 +53,25 @@ func memberSafeWakeReason(err error) string {
 		// The stale-socket wake trap (#129): every later wake fails until
 		// the leftover socket goes away. Say that, not the bind syscall.
 		return "wake failed: instance socket already in use — a previous run's socket was left behind (this wake will keep failing until the platform clears it)"
+	case strings.Contains(s, release.StaticHeadUnderInstance):
+		// The one wake failure `carlos channels` appears to CONTRADICT: the
+		// channel does have a head, it is just a static one under a route
+		// that execs a binary (skills#29). materialize's sentence already
+		// names the app, the version, the channel and both commands out of
+		// it — it is composed for a member, so it is passed through whole
+		// rather than summarised into something less actionable.
+		return "wake failed: " + RedactPaths(s)
 	case strings.Contains(s, "no adoptable head"):
 		return "wake failed: nothing is promoted for this instance's channel (or the head is still bake-held) — promote a build, or check `carlos channels`"
 	}
-	return "wake failed: " + redactPaths(s)
+	return "wake failed: " + RedactPaths(s)
 }
 
-// redactPaths reduces absolute-path tokens to their base names.
-func redactPaths(s string) string {
+// RedactPaths reduces absolute-path tokens to their base names. Exported
+// for the host package's schedule wiring, whose token and delivery errors
+// reach the bucket status object and `carlos schedule ls` (#131's rule:
+// no box filesystem layout in a member-facing string).
+func RedactPaths(s string) string {
 	return absPathToken.ReplaceAllStringFunc(s, func(m string) string {
 		i := strings.Index(m, "/")
 		prefix, path := m[:i], m[i:]

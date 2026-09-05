@@ -105,7 +105,7 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // it is here because without it `status` cannot answer the question a waiting
 // member actually has: is my declaration queued behind an operator, or does
 // this deployment have no object storage at all and never will? The
-// no-infra-access rule (CLAUDE.md) says the command alone must complete the
+// no-infra-access rule (AGENTS.md) says the command alone must complete the
 // job, and "declared, nothing happening" with no way to tell those apart
 // fails it. Disclosure-wise it is the same class as secrets_pubkey and the
 // apps domain: a deployment-wide fact about the platform, carrying nothing
@@ -182,7 +182,8 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -365,9 +366,9 @@ const storeTeardownTimeout = 60 * time.Second
 // the highest-authority gate in the API: it applies Unicode simple folding, in
 // which U+017F (ſ, long s) folds to "s" — and ſ is already lowercase, so it
 // survives every ToLower on the way in. ValidAddress permits it (anything
-// without whitespace and with an @). With a fold, paul@rſlw.com would match an
-// allowlist entry of paul@rslw.com and be handed the authority to spend the
-// deployment's money.
+// without whitespace and with an @). With a fold, owner@example.teſt would
+// match an allowlist entry of owner@example.test and be handed the authority
+// to spend the deployment's money.
 //
 // Empty list is fail-closed — the loop simply never matches — which is the
 // right direction for a gate on spending.
@@ -389,8 +390,8 @@ func (s *Server) storeOperator(addr string) bool {
 // this request: the member's declaration still stands and the sentence names
 // the variable that would wire it up, which is the only thing the person
 // reading it can do about it.
-func (s *Server) storeWalkGates(w http.ResponseWriter, addr string) bool {
-	if !s.cli.write.allow(addr, time.Now()) {
+func (s *Server) storeWalkGates(w http.ResponseWriter, p Principal) bool {
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return false
 	}
@@ -511,7 +512,8 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 			"store grants need a deployment operator (CARLOS_STORE_OPERATORS)")
 		return
 	}
-	if !s.storeWalkGates(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
 		return
 	}
 	pub, ok := s.storeSealKey(w)
@@ -583,7 +585,8 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.storeWalkGates(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
 		return
 	}
 	pub, ok := s.storeSealKey(w)
@@ -652,7 +655,8 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if !s.storeWalkGates(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)

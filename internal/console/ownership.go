@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -84,6 +85,11 @@ func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request)
 // destroy and undoing that is not a thing anyone can do. The useful case — a
 // mistyped or abandoned account — is fully served, and the dangerous case is
 // left to a deliberate migration.
+//
+// A control-plane app is refused by NAME on top of that, before the passkey:
+// the flag's whole job is to stop the platform deleting itself, and a guard on
+// the app's doors that an account deletion walks around would read as
+// protection without being it (controlplane.go).
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, ok := s.owner(w, r)
 	if !ok {
@@ -91,6 +97,16 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// An account holding a control-plane app is not retirable: deleting the
+	// account is the same destruction the app's own doors refuse, reached one
+	// level up (controlplane.go). Refused here — after the owner gate, before
+	// the typed name and before requireFreshAuth — because no gesture answers
+	// the flag, and the refusal must not cost a passkey touch.
+	if msg := s.controlPlaneAccountRefusal(acct.ID); msg != "" {
+		s.setFlash(w, "err", msg)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	// Typing the name is not a security control — it is a "did you mean this
@@ -274,6 +290,10 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 //	                    answer.
 //	CSRF              — constant-time, before any pending action can be
 //	                    parked by a cross-site post.
+//	control plane     — refused outright, before the typed name and before
+//	                    step-up: an app flagged as the control plane holds the
+//	                    release history the fleet is running, and clearing the
+//	                    flag is the separate act that unlocks this door.
 //	type the APP name — not a security control, a "did you mean this app?"
 //	                    control, and checked BEFORE step-up so a slip does not
 //	                    cost a passkey touch.
@@ -308,6 +328,14 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail("Choose an app to delete permanently.")
 		return
 	}
+	// The control plane is the one app this door must never destroy: its
+	// prefix holds the release history the fleet is RUNNING. Refused before
+	// the typed name and before the passkey — neither gesture can answer the
+	// flag, and asking for one would only spend it (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct, app, "deleted"); msg != "" {
+		fail(msg)
+		return
+	}
 	if strings.TrimSpace(r.FormValue("confirm")) != app {
 		fail("Type “" + app + "” exactly to delete it permanently. Nothing was deleted.")
 		return
@@ -337,6 +365,36 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	if err := release.PurgeReady(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app); err != nil {
 		log.Printf("console: purge preflight %s/%s: %v", acct.Sqid, app, err)
 		fail(purgeAdvice(err, app))
+		return
+	}
+	// R5 (review follow-up): this refusal — "there is an email estate but
+	// no MailProvisioner to tear it down with" — is read and checked BEFORE
+	// the store teardown below, not after. It used to sit next to the
+	// mail.Teardown call further down, which is AFTER objstore.Teardown
+	// already destroys the object store — so a purge that was always going
+	// to be refused destroyed the store first. Hoisted here, matching how
+	// appsettings.go's store-destroy door already orders its own
+	// backend-missing checks before either destructive call. mrec and
+	// mailEstate are reused below, at the actual mail.Teardown call, so the
+	// two can never disagree about what estate exists.
+	mrec, _, mrerr := mail.Get(r.Context(), s.cfg.Releases, acct.Sqid, app)
+	if mrerr != nil {
+		log.Printf("console: purge mail read %s/%s: %v", acct.Sqid, app, mrerr)
+		fail("Could not read “" + app + "”'s email record — nothing was deleted; try again.")
+		return
+	}
+	mailEstate := mrec != nil && (mrec.Provisioned != nil || len(mrec.Standalone) > 0)
+	if !mailEstate {
+		// A domain claim can exist with no delivered credential at all —
+		// `carlos email domains add` alone, never followed by `enable` —
+		// and mail.Teardown releases that claim too. The audit trail
+		// below should say so.
+		if doms, derr := s.mailAppDomains(r.Context(), acct, app); derr == nil && len(doms) > 0 {
+			mailEstate = true
+		}
+	}
+	if mailEstate && s.cfg.MailProvisioner == nil {
+		fail("“" + app + "” has a provisioned email credential, and this console has no SES backend configured — it cannot be deleted here until email is torn down.")
 		return
 	}
 	// A provisioned store is torn down BEFORE the prefix sweep — this door
@@ -375,6 +433,37 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: purge store read %s/%s: %v", acct.Sqid, app, rerr)
 		fail("Could not read “" + app + "”'s object-store record — nothing was deleted; try again.")
 		return
+	}
+	// An email estate is torn down BEFORE the prefix sweep too, for the
+	// identical reason the store is above (I2, review follow-up):
+	// mail.Teardown is the ONLY place that releases this app's domain
+	// claims — the create-only global gate at
+	// email/domain-claims/<domain>.json (spec §4a) — and release.PurgeApp
+	// below deletes email.json out from under it. Without this, a purged
+	// app leaves a live IAM user with an active key, its SES identity, its
+	// published DNS, and — worst — a domain claim that DomainRecord.Apps
+	// can never again name this (now-deleted) app to release: the domain
+	// is denied to every CARLOS account, including its rightful owner,
+	// permanently.
+	//
+	// mail.Teardown is nil-record-safe (it sweeps this account's domain
+	// records and this app's ORPHANED claims even when the app never
+	// declared email at all — its own doc comment), so it runs whenever a
+	// MailProvisioner is configured, not only when a Provisioned/Standalone
+	// estate is already known to exist. mrec and mailEstate were already
+	// computed and refused on above (R5), before the store teardown ran.
+	if s.cfg.MailProvisioner != nil {
+		mctx, mcancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
+		defer mcancel()
+		mdep, mwriter := s.mailDeploymentFor()
+		if terr := mail.Teardown(mctx, s.cfg.Releases, s.cfg.MailProvisioner, mwriter, mdep, acct.Sqid, app); terr != nil {
+			log.Printf("console: purge mail teardown %s/%s: %v", acct.Sqid, app, terr)
+			fail("Could not tear down “" + app + "”'s email estate — nothing was deleted; try again.")
+			return
+		}
+		if mailEstate {
+			s.audit(acct, app, addr, "email-teardown", "tore down the email estate (credentials, IAM principal, domain claims) during permanent deletion")
+		}
 	}
 	if err := release.PurgeApp(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now()); err != nil {
 		log.Printf("console: purge %s/%s: %v", acct.Sqid, app, err)

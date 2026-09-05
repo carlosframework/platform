@@ -230,7 +230,15 @@ func mintUserToken(t *testing.T, s *Store, address string, now time.Time) string
 }
 
 // The containment property, both directions: an app token is invisible to
-// every user-token door, and a user token is invisible to the app-token gate.
+// every user-token door, and a user token never resolves as a service.
+//
+// The app-token side is asserted through CLIPrincipal, which is the resolver
+// that exists — CLIAppToken was deleted once apiInstancePrincipal collapsed
+// into the shared principal path (service-principals ruling C27). Every
+// property it used to prove is proved here against its successor: the
+// binding it reads back, the kind check that stands alone from expiry, a
+// real expiry still honoured, and the four no-answers (a user token, a
+// made-up one, an empty one, a revoked one).
 func TestAppTokenContainment(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()
@@ -242,9 +250,9 @@ func TestAppTokenContainment(t *testing.T) {
 	if app == "" || len(app) < 40 {
 		t.Fatalf("app token %q: want a high-entropy secret", app)
 	}
-	accountID, appName, ok := s.CLIAppToken(app, now)
-	if !ok || accountID != 7 || appName != "tito" {
-		t.Fatalf("CLIAppToken = %d %q %v, want 7 tito true", accountID, appName, ok)
+	p, ok := s.CLIPrincipal(app, now)
+	if !ok || p.Kind != PrincipalService || p.AccountID != 7 || p.App != "tito" {
+		t.Fatalf("CLIPrincipal = %+v %v, want the service principal bound to 7/tito", p, ok)
 	}
 	// The whole point: presented at a user door it must look like nothing.
 	if addr, ok := s.CLITokenAddress(app, now); ok {
@@ -266,10 +274,10 @@ VALUES (?, 'paul@keymail.dev', 'dated', '', ?, ?, 'app', 9, 'tito')`,
 	if addr, ok := s.CLITokenAddress(dated, now); ok {
 		t.Fatalf("an unexpired app token authenticated at a user door as %q", addr)
 	}
-	if id, name, ok := s.CLIAppToken(dated, now); !ok || id != 9 || name != "tito" {
-		t.Fatalf("CLIAppToken(dated) = %d %q %v, want 9 tito true", id, name, ok)
+	if p, ok := s.CLIPrincipal(dated, now); !ok || p.Kind != PrincipalService || p.AccountID != 9 || p.App != "tito" {
+		t.Fatalf("CLIPrincipal(dated) = %+v %v, want the service principal bound to 9/tito", p, ok)
 	}
-	if _, _, ok := s.CLIAppToken(dated, now.Add(CLITokenTTL+time.Second)); ok {
+	if _, ok := s.CLIPrincipal(dated, now.Add(CLITokenTTL+time.Second)); ok {
 		t.Fatal("an app token with a real expiry outlived it")
 	}
 
@@ -277,16 +285,20 @@ VALUES (?, 'paul@keymail.dev', 'dated', '', ?, ?, 'app', 9, 'tito')`,
 	if addr, ok := s.CLITokenAddress(user, now); !ok || addr != "paul@keymail.dev" {
 		t.Fatalf("CLITokenAddress = %q %v, want the approver", addr, ok)
 	}
-	if id, name, ok := s.CLIAppToken(user, now); ok {
-		t.Fatalf("a user token passed the app gate as %d %q", id, name)
+	// The other direction. CLIPrincipal answers for a user token — it is the
+	// one resolver for every kind now — so the containment it holds is that
+	// a person never reads back as a SERVICE, which is the property the app
+	// gate used to hold by refusing them outright.
+	if p, ok := s.CLIPrincipal(user, now); !ok || p.Kind != PrincipalUser || p.Address != "paul@keymail.dev" {
+		t.Fatalf("CLIPrincipal(user) = %+v %v, want paul as a person", p, ok)
 	}
 
 	// Unknown and empty tokens answer no at both doors.
-	if _, _, ok := s.CLIAppToken("not-a-token", now); ok {
-		t.Fatal("a made-up token passed the app gate")
+	if _, ok := s.CLIPrincipal("not-a-token", now); ok {
+		t.Fatal("a made-up token resolved to a principal")
 	}
-	if _, _, ok := s.CLIAppToken("", now); ok {
-		t.Fatal("an empty token passed the app gate")
+	if _, ok := s.CLIPrincipal("", now); ok {
+		t.Fatal("an empty token resolved to a principal")
 	}
 }
 
@@ -302,7 +314,7 @@ func TestAppTokenNeverExpires(t *testing.T) {
 	user := mintUserToken(t, s, "paul@keymail.dev", now)
 
 	decade := now.Add(10 * 365 * 24 * time.Hour)
-	if _, _, ok := s.CLIAppToken(app, decade); !ok {
+	if _, ok := s.CLIPrincipal(app, decade); !ok {
 		t.Fatal("an app token expired")
 	}
 	if _, ok := s.CLITokenAddress(user, now.Add(CLITokenTTL+time.Second)); ok {
@@ -314,7 +326,7 @@ func TestAppTokenNeverExpires(t *testing.T) {
 	lastCLIPurge.Store(0)
 	defer lastCLIPurge.Store(0)
 	s.PurgeCLIAuth(decade)
-	if _, _, ok := s.CLIAppToken(app, decade); !ok {
+	if _, ok := s.CLIPrincipal(app, decade); !ok {
 		t.Fatal("the purge swept an app token that never expires")
 	}
 }
@@ -344,7 +356,7 @@ func TestAppTokenRevocation(t *testing.T) {
 	if err := s.RevokeCLIToken("paul@keymail.dev", toks[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := s.CLIAppToken(app, now); ok {
+	if _, ok := s.CLIPrincipal(app, now); ok {
 		t.Fatal("a revoked app token still authenticates")
 	}
 }
@@ -377,8 +389,8 @@ func TestCLITokenMigrationReopens(t *testing.T) {
 	if addr, ok := second.CLITokenAddress(user, now); !ok || addr != "paul@keymail.dev" {
 		t.Fatalf("after reopen CLITokenAddress = %q %v, want the approver", addr, ok)
 	}
-	if id, name, ok := second.CLIAppToken(app, now); !ok || id != 7 || name != "tito" {
-		t.Fatalf("after reopen CLIAppToken = %d %q %v, want 7 tito true", id, name, ok)
+	if p, ok := second.CLIPrincipal(app, now); !ok || p.Kind != PrincipalService || p.AccountID != 7 || p.App != "tito" {
+		t.Fatalf("after reopen CLIPrincipal = %+v %v, want the service principal bound to 7/tito", p, ok)
 	}
 	if _, ok := second.CLITokenAddress(app, now); ok {
 		t.Fatal("after reopen an app token authenticated at a user door")

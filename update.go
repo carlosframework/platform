@@ -42,9 +42,14 @@ var (
 	// known-vulnerable release without a signature error).
 	updateDownloadBase = "https://github.com/carlosframework/releases/releases/download"
 
+	// updateGOOS is runtime.GOOS behind a var for the same reason the URLs
+	// above are: the Windows branch is otherwise unreachable from a test on
+	// any machine we build on. Production never changes it.
+	updateGOOS = runtime.GOOS
+
 	// cliUpdatePubKey verifies SHA256SUMS.txt.sig on self-replace: the
-	// public half of the dedicated CLI-update keypair (private half at SSM
-	// /carlos/cli-update-key — NOT the release key; different blast
+	// public half of the dedicated CLI-update keypair (private half lives in the deployment's
+	// secret store — NOT the release key; different blast
 	// radius, different rotation story).
 	cliUpdatePubKey = "R+EO3qQ47VsuKl9Qq/pkDXBucPYvzp5lU2ut4zpnJPc="
 )
@@ -71,7 +76,7 @@ func newerVersion(latest, current string) bool {
 var noHintVerbs = map[string]bool{
 	"edge": true, "agent": true, "adopt": true, "bootstrap": true,
 	"add": true, "remove": true, "route": true, "ops": true,
-	"status": true, "canary": true, "vet": true, "release-keygen": true,
+	"status": true, "vet": true, "release-keygen": true,
 	"version": true, "help": true, "-h": true, "--help": true,
 	"update": true,
 }
@@ -183,6 +188,14 @@ func configUpdateCheckOff() (bool, error) {
 // `carlos update` hands package-managed installs to their manager instead
 // of fighting it.
 func installMethod(exe string) string {
+	// Windows first, before any path matching: there is no apt and no brew
+	// in the Windows story, and no self-replace either (os.Rename cannot
+	// overwrite a running .exe), so the zip that carried this binary here
+	// is also how it leaves. A Windows path that happens to contain
+	// /Cellar/ is a coincidence, not a formula.
+	if updateGOOS == "windows" {
+		return "zip"
+	}
 	// Both brews keep formula binaries under a Cellar (/opt/homebrew/Cellar,
 	// ~/.linuxbrew/Cellar) — matching looser substrings ("/homebrew/") would
 	// also match unrelated paths that merely contain the word.
@@ -201,6 +214,7 @@ func installMethod(exe string) string {
 func runUpdate(args []string) {
 	fs := flag.NewFlagSet("update", flag.ExitOnError)
 	yes := fs.Bool("y", false, "replace without asking (plain-binary installs only)")
+	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != "" || os.Getenv("CARLOS_DEPLOYMENT_DIR") != "" {
 		log.Fatal("carlos update is for workstation installs — a box's binary is rolled by update-platform-binary.sh and adoption")
@@ -235,6 +249,16 @@ func runUpdate(args []string) {
 		fmt.Fprintf(stdout, "carlos %s is available (you have %s)\n", latest, version.Build)
 		fmt.Fprintln(stdout, "this install is apt's — update with: sudo apt update && sudo apt install carlos")
 		return
+	case "zip":
+		// The one install method whose update is manual. Windows cannot
+		// rename a new binary over the running .exe, so rather than ship a
+		// self-replace nobody on this project can test, the command tells
+		// the truth and hands over the exact URL — the staleness check
+		// above has already done the part that needed the network.
+		fmt.Fprintf(stdout, "carlos %s is available (you have %s)\n", latest, version.Build)
+		fmt.Fprintf(stdout, "Windows installs update by hand — download and unzip over %s:\n\n    %s\n\n",
+			exe, updateDownloadBase+"/"+latest+"/"+windowsAsset())
+		return
 	}
 	fmt.Fprintf(stdout, "carlos %s is available (you have %s); this binary: %s\n", latest, version.Build, exe)
 	// Non-TTY never self-replaces, -y or not (spec): provisioning belongs
@@ -253,6 +277,13 @@ func runUpdate(args []string) {
 		log.Fatalf("update: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s carlos %s -> %s (%s)\n", colorFor(stdout).ok("updated:"), version.Build, latest, exe)
+}
+
+// windowsAsset names the zip published for this machine's architecture.
+// It shares the "carlos-<goos>-<goarch>" stem with the raw binaries in
+// SHA256SUMS.txt below, so the checksum list has one naming rule, not two.
+func windowsAsset() string {
+	return fmt.Sprintf("carlos-%s-%s.zip", updateGOOS, runtime.GOARCH)
 }
 
 // selfReplace downloads the matching artifact for this OS/arch — from the

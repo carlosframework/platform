@@ -382,7 +382,7 @@ func TestPrintStoreRotate(t *testing.T) {
 		Provisioned: &apiStoreProvisioned{KeyID: "AKIANEW"},
 	}, false)
 	out := buf.String()
-	for _, want := range []string{"keymail", "AKIANEW", "old key stays active", "carlos store rotate -finish -app keymail"} {
+	for _, want := range []string{"keymail", "AKIANEW", "old key stays active", "carlos store rotate --finish --app keymail"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("printStoreRotate missing %q:\n%s", want, out)
 		}
@@ -418,7 +418,7 @@ func TestPrintStoreStatusPendingFinishNag(t *testing.T) {
 	if !strings.Contains(out, "pending finish") {
 		t.Fatalf("status output missing the pending-finish nag:\n%s", out)
 	}
-	if !strings.Contains(out, "carlos store rotate -finish -app keymail") {
+	if !strings.Contains(out, "carlos store rotate --finish --app keymail") {
 		t.Fatalf("status output does not name the exact finish command:\n%s", out)
 	}
 	if !strings.Contains(out, "last credential change") {
@@ -448,7 +448,7 @@ func TestPrintStoreStatusMissingVarsWarnsDriftAndRepair(t *testing.T) {
 	if !strings.Contains(out, "CARLOS_STORE_SECRET_KEY") {
 		t.Fatalf("status output missing the drifted variable's name:\n%s", out)
 	}
-	if !strings.Contains(out, "carlos store grant -app keymail") {
+	if !strings.Contains(out, "carlos store grant --app keymail") {
 		t.Fatalf("status output does not name the repair command:\n%s", out)
 	}
 	if !strings.Contains(out, "rotates the credential") {
@@ -473,7 +473,7 @@ func TestPrintStoreStatusNotDeclared(t *testing.T) {
 	var buf bytes.Buffer
 	printStoreStatus(&buf, apiStoreReply{App: "keymail", Backend: "aws"})
 	out := buf.String()
-	if !strings.Contains(out, "not declared") || !strings.Contains(out, "carlos store create -app keymail") {
+	if !strings.Contains(out, "not declared") || !strings.Contains(out, "carlos store create --app keymail") {
 		t.Fatalf("status output for an undeclared store = %q, want the create pointer", out)
 	}
 }
@@ -491,7 +491,7 @@ func TestPrintStoreStatusDeclaredNotProvisioned(t *testing.T) {
 	if !strings.Contains(out, "waiting on a deployment operator") {
 		t.Fatalf("status output for a declared-not-granted store missing the waiting line:\n%s", out)
 	}
-	if !strings.Contains(out, "carlos store grant -app keymail") {
+	if !strings.Contains(out, "carlos store grant --app keymail") {
 		t.Fatalf("status output missing the grant pointer:\n%s", out)
 	}
 }
@@ -499,7 +499,7 @@ func TestPrintStoreStatusDeclaredNotProvisioned(t *testing.T) {
 // ---- runStore dispatch / refusals (real binary) -----------------------------
 
 // TestStoreVerbDispatchAndRefusals drives the real binary through
-// carlosTestEnv with a scratch cmd.Dir — the repo rule (CLAUDE.md) — so a
+// carlosTestEnv with a scratch cmd.Dir — the repo rule (AGENTS.md) — so a
 // logged-in laptop's real credential and console can never be what this test
 // exercises: unknown sub-verb, missing -app on each sub-verb, and direct
 // bucket mode refused with store's own sentence.
@@ -532,10 +532,10 @@ func TestStoreVerbDispatchAndRefusals(t *testing.T) {
 	for _, sub := range []string{"create", "status", "grant", "rotate"} {
 		out, err := run(nil, "store", sub)
 		if err == nil {
-			t.Fatalf("carlos store %s with no -app exited 0:\n%s", sub, out)
+			t.Fatalf("carlos store %s with no --app exited 0:\n%s", sub, out)
 		}
 		if !strings.Contains(out, "no deployment target configured") {
-			t.Fatalf("carlos store %s with no -app = %q, want the no-target refusal", sub, out)
+			t.Fatalf("carlos store %s with no --app = %q, want the no-target refusal", sub, out)
 		}
 	}
 

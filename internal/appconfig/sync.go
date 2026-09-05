@@ -382,12 +382,12 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 			// whole job is to be wrong in the safe direction.
 			fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
 				"refusing to replace %s, which this pass cannot parse as KEY=value and so cannot prove is safe to overwrite; "+
-				"import its config (`carlos env set -app %s KEY=value ...`) or remove the file\n",
+				"import its config (`carlos env set --app %s KEY=value ...`) or remove the file\n",
 				rt.Host, rt.Environment, rt.App, path, rt.App)
 			return
 		case len(lost) > 0:
 			fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
-				"refusing to drop %d var(s) already in %s (%s); import them (`carlos env set -app %s KEY=value ...`) "+
+				"refusing to drop %d var(s) already in %s (%s); import them (`carlos env set --app %s KEY=value ...`) "+
 				"and this route converges on the next pass, or remove the file if it is dead\n",
 				rt.Host, rt.Environment, rt.App, len(lost), path, strings.Join(lost, ", "), rt.App)
 			return

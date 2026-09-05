@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -208,15 +209,28 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 // own unit, system units — attributes to release.OpsAccount, app "": platform
 // overhead.
 func unitOwner(routes []registry.Route, unit string) (acct, app string, ok bool) {
+	rt, ok := routeForUnit(routes, unit)
+	if !ok {
+		return release.OpsAccount, "", false
+	}
+	return release.RouteAccount(rt), rt.App, true
+}
+
+// routeForUnit is the matching rule itself, split out of unitOwner so that a
+// second reader of the same sampled units — `carlos status --instances`,
+// which needs the route's HOST and not only its owner — cannot end up with a
+// private second notion of which route a cgroup belongs to. The comment above
+// unitOwner is the rationale for the rule; this is the rule.
+func routeForUnit(routes []registry.Route, unit string) (registry.Route, bool) {
 	for _, rt := range routes {
 		if rt.Unit != "" && rt.Unit == unit {
-			return release.RouteAccount(rt), rt.App, true
+			return rt, true
 		}
 		if rt.Host != "" && (unit == activator.UnitName(rt.Host) || unit == activator.ExecName(rt.Host)) {
-			return release.RouteAccount(rt), rt.App, true
+			return rt, true
 		}
 	}
-	return release.OpsAccount, "", false
+	return registry.Route{}, false
 }
 
 // usageSweep is sweepUsage's result: the box- and account-shaped meters
@@ -391,6 +405,15 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 					mm := touch(acct)
 					mm[usage.MeterEgressGB] += float64(row.BytesOut) / 1e9
 					mm[usage.MeterRequests1k] += float64(row.Requests) / 1000
+					// The hop SUBSET (usage.EdgeRow): traffic served through a
+					// region edge and backhauled from the home box, so the
+					// platform paid for its egress twice. Never added to the
+					// totals above (it is inside them); priced nowhere — the
+					// #284 ruling is "absorb, keep the data" — and surfaced as
+					// its own meter so the economics pages and `carlos
+					// economics backhaul` can show what that costs us (#288).
+					mm[usage.MeterBackhaulGB] += float64(row.HopBytesOut) / 1e9
+					mm[usage.MeterBackhaulRequests1k] += float64(row.HopRequests) / 1000
 				}
 			}
 		}
@@ -1379,4 +1402,98 @@ func (s *Server) handleAPIEconomicsBill(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, bill)
+}
+
+// backhaulReport is GET /api/economics/backhaul: what serving through region
+// edges costs the platform this period (#288). The backhaul meters are the
+// hop SUBSET of egress (usage.EdgeRow): bytes the HOME box sent to a region
+// edge, which the edge then sent on to the client. The home box's metered
+// bytes are already priced as egress; the extra leg is the inter-region
+// transfer, priced here at RateCard.InterRegionGBUSD and stated as
+// absorbed: a platform cost, in no account's cost or revenue (#284's
+// ruling). Accounts with no backhaul are omitted. Operator only, the bill
+// door's bare-404 posture for a token without the bit; the route itself is
+// discoverable (an unauthenticated GET gets cliUser's 401), which is the
+// same as every other /api door.
+type backhaulReport struct {
+	Period           string            `json:"period"`
+	CoveredDays      int               `json:"covered_days"`
+	PeriodDays       int               `json:"period_days"`
+	EgressGB         float64           `json:"egress_gb"`
+	BackhaulGB       float64           `json:"backhaul_gb"`
+	BackhaulReq1k    float64           `json:"backhaul_requests_1k"`
+	ShareOfEgress    float64           `json:"share_of_egress"`     // 0..1; 0 when no egress
+	InterRegionGBUSD float64           `json:"inter_region_gb_usd"` // the rate the extra leg is priced at
+	AbsorbedUSD      float64           `json:"absorbed_usd"`
+	Accounts         []backhaulAccount `json:"accounts"` // backhaul desc, account asc on ties
+}
+
+type backhaulAccount struct {
+	Account       string  `json:"account"`
+	Name          string  `json:"name,omitempty"`
+	EgressGB      float64 `json:"egress_gb"`
+	BackhaulGB    float64 `json:"backhaul_gb"`
+	BackhaulReq1k float64 `json:"backhaul_requests_1k"`
+	ShareOfEgress float64 `json:"share_of_egress"`
+	AbsorbedUSD   float64 `json:"absorbed_usd"`
+}
+
+func buildBackhaulReport(v *EconomicsView) backhaulReport {
+	rep := backhaulReport{Period: v.Period, CoveredDays: v.CoveredDays, PeriodDays: v.PeriodDays,
+		InterRegionGBUSD: v.Scenario.RateCard.InterRegionGBUSD, Accounts: []backhaulAccount{}}
+	for acct, meters := range v.Meters {
+		a := backhaulAccount{Account: acct, Name: v.Names[acct],
+			EgressGB: meters[usage.MeterEgressGB], BackhaulGB: meters[usage.MeterBackhaulGB],
+			BackhaulReq1k: meters[usage.MeterBackhaulRequests1k]}
+		if a.EgressGB > 0 {
+			a.ShareOfEgress = a.BackhaulGB / a.EgressGB
+		}
+		a.AbsorbedUSD = a.BackhaulGB * rep.InterRegionGBUSD
+		rep.EgressGB += a.EgressGB
+		rep.BackhaulGB += a.BackhaulGB
+		rep.BackhaulReq1k += a.BackhaulReq1k
+		if a.BackhaulGB == 0 && a.BackhaulReq1k == 0 {
+			continue // egress counted, row omitted: no backhaul, nothing to say
+		}
+		rep.Accounts = append(rep.Accounts, a)
+	}
+	if rep.EgressGB > 0 {
+		rep.ShareOfEgress = rep.BackhaulGB / rep.EgressGB
+	}
+	rep.AbsorbedUSD = rep.BackhaulGB * rep.InterRegionGBUSD
+	sort.Slice(rep.Accounts, func(i, j int) bool {
+		if rep.Accounts[i].BackhaulGB != rep.Accounts[j].BackhaulGB {
+			return rep.Accounts[i].BackhaulGB > rep.Accounts[j].BackhaulGB
+		}
+		return rep.Accounts[i].Account < rep.Accounts[j].Account
+	})
+	return rep
+}
+
+func (s *Server) handleAPIEconomicsBackhaul(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	addr, ok := s.cliUser(w, r)
+	if !ok {
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: api economics backhaul: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	v, err := s.LoadEconomics(r.Context(), r.URL.Query().Get("period"))
+	if err != nil {
+		log.Printf("console: api economics backhaul: %v", err)
+		jsonError(w, http.StatusServiceUnavailable, "economics unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, buildBackhaulReport(v))
 }

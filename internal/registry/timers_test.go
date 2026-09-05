@@ -1,0 +1,290 @@
+package registry
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func openTimersReg(t *testing.T) *Registry {
+	t.Helper()
+	r, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return r
+}
+
+func TestTimersUpsertPreservesRunnerFields(t *testing.T) {
+	r := openTimersReg(t)
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "sync", Kind: "schedule", Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: 100, CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.MarkTimerFired("h", "sync", 100, "204", 300, 0, 21700, 21700); err != nil {
+		t.Fatal(err)
+	}
+	// Converge sees the same declaration again: spec/path unchanged, next_at
+	// passed along as "whatever it is now" (0 here means "don't touch").
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "sync", Kind: "schedule", Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: 0, CreatedAt: 99}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.GetTimer("h", "sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastAt != 100 || got.LastStatus != "204" || got.LastMs != 300 || got.NextAt != 21700 || got.CreatedAt != 1 {
+		t.Fatalf("runner fields clobbered: %+v", got)
+	}
+	// A changed spec DOES move next_at.
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "sync", Kind: "schedule", Spec: "every 12h0m0s", Path: "/jobs/sync", NextAt: 43200}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r.GetTimer("h", "sync")
+	if got.NextAt != 43200 || got.Spec != "every 12h0m0s" || got.LastStatus != "204" {
+		t.Fatalf("after spec change: %+v", got)
+	}
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "sync", Kind: "once", Spec: "at 5", Path: "/p", NextAt: 5}); !errors.Is(err, ErrTimerKind) {
+		t.Fatalf("kind change = %v, want ErrTimerKind", err)
+	}
+}
+
+func TestTimersDueOrderingAndFireNow(t *testing.T) {
+	r := openTimersReg(t)
+	for _, tm := range []Timer{
+		{Host: "b", Name: "late", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 500},
+		{Host: "a", Name: "soon", Kind: "once", Spec: "at 10", Path: "/p", NextAt: 10},
+		{Host: "a", Name: "done", Kind: "once", Spec: "at 1", Path: "/p", NextAt: 0},
+		{Host: "c", Name: "future", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 9999},
+	} {
+		if err := r.UpsertTimer(tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due, err := r.DueTimers(600, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 2 || due[0].Name != "soon" || due[1].Name != "late" {
+		t.Fatalf("due = %+v", due)
+	}
+	if due, _ := r.DueTimers(600, 1, nil); len(due) != 1 {
+		t.Fatal("limit ignored")
+	}
+	if err := r.FireTimerNow("c", "future", 600); err != nil {
+		t.Fatal(err)
+	}
+	if due, _ := r.DueTimers(600, 10, []string{}); len(due) != 3 { // an empty exclude set is no filter
+		t.Fatalf("after FireTimerNow: %d due", len(due))
+	}
+	if err := r.FireTimerNow("nope", "x", 600); err != nil {
+		t.Fatalf("FireTimerNow on absent = %v, want nil", err)
+	}
+}
+
+func TestTimersPruneAndExcept(t *testing.T) {
+	r := openTimersReg(t)
+	for _, tm := range []Timer{
+		{Host: "alive", Name: "s1", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 1},
+		{Host: "alive", Name: "s2", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 1},
+		{Host: "alive", Name: "o1", Kind: "once", Spec: "at 1", Path: "/p", NextAt: 0, LastAt: 10},
+		{Host: "alive", Name: "o2", Kind: "once", Spec: "at 1", Path: "/p", NextAt: 0, LastAt: 500},
+		{Host: "gone", Name: "s1", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 1},
+	} {
+		if err := r.UpsertTimer(tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// o1 has last_at=10 via insert — MarkTimerFired is the real path but insert suffices to seed.
+	n, err := r.PruneTimers(map[string]bool{"alive": true}, 100)
+	if err != nil || n != 2 { // gone/s1 and alive/o1
+		t.Fatalf("prune = %d %v", n, err)
+	}
+	n, err = r.DeleteTimersExcept("alive", "schedule", map[string]bool{"s2": true})
+	if err != nil || n != 1 {
+		t.Fatalf("except = %d %v", n, err)
+	}
+	left, _ := r.TimersFor("alive")
+	if len(left) != 2 || left[0].Name != "o2" || left[1].Name != "s2" {
+		t.Fatalf("left = %+v", left)
+	}
+	if c, _ := r.CountTimers("alive", "once"); c != 1 {
+		t.Fatalf("count = %d", c)
+	}
+	if _, err := r.GetTimer("gone", "s1"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("gone = %v", err)
+	}
+	if err := r.DeleteTimer("alive", "s2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DeleteTimer("alive", "s2"); err != nil {
+		t.Fatal("delete not idempotent")
+	}
+}
+
+// due_at is the occurrence a row is delivering (X-Carlos-Schedule-At). It
+// rides next_at on an upsert that moves it, follows the runner's word on
+// MarkTimerFired, and IS "now" after FireTimerNow — and a registry written
+// before the column existed gains it on open, with 0 on the old rows.
+func TestTimersDueAtFollowsTheOccurrence(t *testing.T) {
+	r := openTimersReg(t)
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 3600, DueAt: 3600}); err != nil {
+		t.Fatal(err)
+	}
+	// A retry: next moves to the retry instant, due stays the occurrence.
+	if err := r.MarkTimerFired("h", "s", 3600, "503", 1, 1, 3660, 3600); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.GetTimer("h", "s")
+	if got.NextAt != 3660 || got.DueAt != 3600 {
+		t.Fatalf("after retry: %+v", got)
+	}
+	// An advance: both move together.
+	if err := r.MarkTimerFired("h", "s", 3660, "204", 1, 0, 7200, 7200); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 7200 || got.DueAt != 7200 {
+		t.Fatalf("after advance: %+v", got)
+	}
+	// An unchanged upsert (NextAt 0) leaves both alone; a spec change moves both.
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 7200 || got.DueAt != 7200 {
+		t.Fatalf("after unchanged upsert: %+v", got)
+	}
+	if err := r.UpsertTimer(Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 2h0m0s", Path: "/p", NextAt: 9000, DueAt: 9000}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 9000 || got.DueAt != 9000 {
+		t.Fatalf("after spec change: %+v", got)
+	}
+	// `run`: now is its own occurrence.
+	if err := r.FireTimerNow("h", "s", 8000); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.GetTimer("h", "s"); got.NextAt != 8000 || got.DueAt != 8000 {
+		t.Fatalf("after FireTimerNow: %+v", got)
+	}
+}
+
+func TestTimersPreDueAtRegistryGainsTheColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`ALTER TABLE timers DROP COLUMN due_at`); err != nil {
+		t.Fatalf("simulate a pre-due_at registry: %v", err)
+	}
+	if _, err := old.Exec(`INSERT INTO timers (host, name, kind, spec, path, next_at, created_at) VALUES ('h', 'legacy', 'schedule', 'every 1h0m0s', '/p', 3600, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Open twice: the ALTER must be idempotent, not a one-shot.
+	for i := 0; i < 2; i++ {
+		reg, err = Open(path)
+		if err != nil {
+			t.Fatalf("open %d of a pre-due_at registry: %v", i+1, err)
+		}
+		got, err := reg.GetTimer("h", "legacy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.NextAt != 3600 || got.DueAt != 0 {
+			t.Fatalf("migrated row = %+v, want next_at kept and due_at 0", got)
+		}
+		if err := reg.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The batch is capped, and the runner skips hosts whose delivery is still
+// running: without the exclude filter a busy host with a batch's worth of due
+// rows takes every slot of every batch and another host's due timer is never
+// SEEN, let alone fired. The filter belongs in the query, before the LIMIT.
+func TestDueTimersExcludesBusyHostsBeforeTheLimit(t *testing.T) {
+	r := openTimersReg(t)
+	for i := 0; i < 8; i++ {
+		if err := r.UpsertTimer(Timer{Host: "busy", Name: "j" + string(rune('a'+i)), Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Due LATER than every one of the busy host's rows, so ordering alone
+	// never rescues it.
+	if err := r.UpsertTimer(Timer{Host: "quiet", Name: "j", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	due, err := r.DueTimers(600, 4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tm := range due {
+		if tm.Host == "quiet" {
+			t.Fatalf("fixture: the quiet host must be crowded out without the filter, got %+v", due)
+		}
+	}
+	due, err = r.DueTimers(600, 4, []string{"busy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].Host != "quiet" {
+		t.Fatalf("excluding the busy host = %+v, want the quiet host's one row", due)
+	}
+	// Every host excluded is an empty batch, not a filter that silently
+	// stops applying.
+	if due, _ := r.DueTimers(600, 4, []string{"busy", "quiet"}); len(due) != 0 {
+		t.Fatalf("all hosts excluded = %+v, want none", due)
+	}
+}
+
+func TestEarliestTimersPerHost(t *testing.T) {
+	r := openTestRegistry(t)
+	rows := []Timer{
+		// Two rows for one host: the earliest wins.
+		{Host: "a.example", Name: "late", Kind: "schedule", Spec: "every 1h", Path: "/x", NextAt: 5000, DueAt: 5000},
+		{Host: "a.example", Name: "soon", Kind: "schedule", Spec: "every 5m", Path: "/y", NextAt: 1200, DueAt: 1200},
+		// A second host is reported independently.
+		{Host: "b.example", Name: "only", Kind: "schedule", Spec: "every 5m", Path: "/z", NextAt: 3000, DueAt: 3000},
+		// next_at == 0 means "not armed" and must never appear.
+		{Host: "c.example", Name: "parked", Kind: "schedule", Spec: "every 5m", Path: "/p", NextAt: 0, DueAt: 0},
+	}
+	for _, tm := range rows {
+		if err := r.UpsertTimer(tm); err != nil {
+			t.Fatalf("UpsertTimer %s/%s: %v", tm.Host, tm.Name, err)
+		}
+	}
+
+	got, err := r.EarliestTimers()
+	if err != nil {
+		t.Fatalf("EarliestTimers: %v", err)
+	}
+	want := map[string]int64{"a.example": 1200, "b.example": 3000}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("EarliestTimers = %v, want %v", got, want)
+	}
+}
+
+func TestEarliestTimersEmpty(t *testing.T) {
+	r := openTestRegistry(t)
+	got, err := r.EarliestTimers()
+	if err != nil {
+		t.Fatalf("EarliestTimers: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("EarliestTimers on an empty table = %v, want empty", got)
+	}
+}

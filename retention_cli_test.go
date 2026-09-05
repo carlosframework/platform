@@ -39,7 +39,7 @@ func TestReleasesRetentionRefusesBelowFloorClientSide(t *testing.T) {
 func TestReleasesRetentionRefusesOffPlusKeep(t *testing.T) {
 	out, err := runRetentionCLI(t, "releases", "retention", "-app", "kass", "-keep", "50", "-off")
 	if err == nil {
-		t.Fatalf("-off with -keep exited 0: %s", out)
+		t.Fatalf("--off with --keep exited 0: %s", out)
 	}
 	if !strings.Contains(out, "-off") {
 		t.Fatalf("refusal should name the conflict, got: %s", out)
@@ -52,7 +52,7 @@ func TestReleasesRetentionNeedsApp(t *testing.T) {
 	// blocker — not a usage line for a flag that is no longer required.
 	out, err := runRetentionCLI(t, "releases", "retention")
 	if err == nil {
-		t.Fatalf("no -app exited 0: %s", out)
+		t.Fatalf("no --app exited 0: %s", out)
 	}
 	if !strings.Contains(out, "no deployment target configured") {
 		t.Fatalf("want the no-target refusal, got: %s", out)

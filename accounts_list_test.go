@@ -31,7 +31,7 @@ func signedInConsole(t *testing.T, handler http.HandlerFunc) string {
 // accounts list, signed-in: no registry on this machine, a credential and a
 // console that answers — the no-infra path #157 was filed for.
 func TestAccountsListSignedIn(t *testing.T) {
-	useTempCredentials(t)
+	useIsolatedConfig(t)
 	signedInConsole(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/cli/apps" || r.Header.Get("Authorization") != "Bearer tok" {
 			http.NotFound(w, r)
@@ -58,7 +58,7 @@ func TestAccountsListSignedIn(t *testing.T) {
 // A console from before the listing endpoint gets a plain named refusal,
 // not the membership-404 riddle.
 func TestAccountsListOldConsole(t *testing.T) {
-	useTempCredentials(t)
+	useIsolatedConfig(t)
 	url := signedInConsole(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})

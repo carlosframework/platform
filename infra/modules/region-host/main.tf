@@ -24,9 +24,41 @@ data "aws_ami" "debian_arm64" {
   }
 }
 
+# Does this region have a default VPC at all? Asked with aws_vpcs (a LIST)
+# rather than aws_vpc (a lookup), on purpose: the lookup ERRORS when nothing
+# matches, and an error inside a data source cannot be turned into a useful
+# message. The list comes back empty instead, so the precondition below can
+# say what to do about it. Not evaluated at all when vpc_id is set.
+data "aws_vpcs" "default" {
+  count = var.vpc_id == null ? 1 : 0
+  filter {
+    name   = "is-default"
+    values = ["true"]
+  }
+}
+
 resource "aws_security_group" "host" {
   name        = var.name
   description = var.sg_description
+  # Null = the region's default VPC, which is what this module did before it
+  # took the input at all.
+  vpc_id = var.vpc_id
+
+  lifecycle {
+    # Both preconditions exist to move a failure from the middle of an apply
+    # to the start of a plan. The buckets and the IAM role are created before
+    # the instance, so a mid-apply failure here leaves a half-built region
+    # that the next run has to reconcile.
+    precondition {
+      condition     = var.vpc_id != null || length(try(data.aws_vpcs.default[0].ids, [])) > 0
+      error_message = "This region has no default VPC, so the host has nowhere to go. Pass vpc_id and subnet_id naming the VPC and subnet this box should live in. (A default VPC is created per region per account and deleting them is ordinary hygiene; without this check the apply fails half-way through with `VPCIdNotSpecified: No default VPC for this user`, after the buckets and IAM already exist.)"
+    }
+    precondition {
+      condition     = (var.vpc_id == null) == (var.subnet_id == null)
+      error_message = "vpc_id and subnet_id go together: name both, or neither. A security group in your VPC and an instance in the default one is an apply that fails at the EC2 layer with a much worse message than this one."
+    }
+  }
+
   ingress {
     from_port   = 80
     to_port     = 80
@@ -78,7 +110,12 @@ resource "aws_iam_role_policy" "host_buckets" {
   role = aws_iam_role.host.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    # The two sibling-staging statement groups (instance-move spec, issue
+    # #331) are appended only when sibling_staging_arns is non-empty:
+    # push-only into moves/* — a box can stage a residence move TOWARD a
+    # sibling region but can never read that region's data or touch its
+    # live instances/* replica lineage.
+    Statement = concat([
       {
         Effect = "Allow"
         Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
@@ -97,7 +134,53 @@ resource "aws_iam_role_policy" "host_buckets" {
         Action   = ["ssm:GetParameter"]
         Resource = var.ssm_parameter_arn
       },
-    ]
+      # Infrastructure inventory (2026-08-19-fleet-architecture-diagram-design.md
+      # §8): what the console's hourly infra pass needs to draw
+      # /fleet/architecture. Read-only in the strictest sense — every action
+      # here is a List/Describe/Get of a resource's SHAPE. No write action,
+      # no s3:GetObject, and deliberately no iam:GetPolicyVersion: the page
+      # shows that a role exists and how many policies are attached to it,
+      # never what those policies say.
+      {
+        Effect = "Allow"
+        Action = [
+          "ec2:DescribeInstances",
+          "ec2:DescribeVolumes",
+          "ec2:DescribeAddresses",
+          "ec2:DescribeSecurityGroups",
+          "ec2:DescribeVpcs",
+          "ec2:DescribeSubnets",
+          "ec2:DescribeRegions",
+          "tag:GetResources",
+          "s3:ListAllMyBuckets",
+          "s3:GetBucketLocation",
+          "s3:GetBucketVersioning",
+          "s3:GetEncryptionConfiguration",
+          "s3:GetBucketPublicAccessBlock",
+          "route53:ListHostedZones",
+          "route53:ListResourceRecordSets",
+          "iam:ListRoles",
+          "iam:ListUsers",
+          "iam:ListAttachedRolePolicies",
+          "cloudwatch:DescribeAlarms",
+          "acm:ListCertificates",
+          "sts:GetCallerIdentity",
+        ]
+        Resource = "*"
+      },
+      ],
+      [for arn in var.sibling_staging_arns : {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "${arn}/moves/*"
+      }],
+      [for arn in var.sibling_staging_arns : {
+        Effect    = "Allow"
+        Action    = ["s3:ListBucket"]
+        Resource  = arn
+        Condition = { StringLike = { "s3:prefix" = "moves/*" } }
+      }]
+    )
   })
 }
 
@@ -143,6 +226,97 @@ resource "aws_iam_role_policy" "host_route53" {
   })
 }
 
+# DNS steering (internal/steering/route53.go, run as a housekeeper duty on
+# whichever box holds the lease): latency A records per armed edge, each bound
+# to a Route53 health check on that edge's EIP. Every action here is one the
+# converger's route53API interface actually calls — nothing is granted "for
+# later", and nothing it calls is missing (a missing action is not a partial
+# feature: the whole pass aborts AccessDenied and no record ever converges).
+resource "aws_iam_role_policy" "host_steering" {
+  count = length(var.steering_zone_ids) > 0 ? 1 : 0
+  name  = "${var.iam_name}-steering"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # The write. Two bounds, and it is worth being exact about what each
+        # one does and does not buy:
+        #
+        #   - TYPE and ACTION are bounded always: the converger only ever
+        #     UPSERTs or DELETEs A records (desiredRecord is a latency A set;
+        #     converge builds no other type or action), so the zone's NS, SOA,
+        #     MX, TXT and CNAME records are out of this role's reach by IAM.
+        #   - NAME is bounded only if steering_record_names is set. WITHOUT it
+        #     this grant covers every A record in the zone — the APEX A
+        #     included, which on both our zones is a live site — and the only
+        #     thing standing in the way is the converger's own code
+        #     (isManaged, conflictedNames). That is a code bound, not an IAM
+        #     one. Set the variable to "*.<apps-domain>": it covers the
+        #     steering hostname and every steered platform host, and steered
+        #     CUSTOM domains need no grant here at all — they reach steering
+        #     through a CNAME in the customer's own zone.
+        Effect   = "Allow"
+        Action   = ["route53:ChangeResourceRecordSets"]
+        Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+        Condition = merge(
+          {
+            "ForAllValues:StringEquals" = {
+              "route53:ChangeResourceRecordSetsRecordTypes" = ["A"]
+              "route53:ChangeResourceRecordSetsActions"     = ["UPSERT", "DELETE"]
+            }
+          },
+          length(var.steering_record_names) > 0 ? {
+            "ForAllValues:StringLike" = {
+              "route53:ChangeResourceRecordSetsNormalizedRecordNames" = var.steering_record_names
+            }
+          } : {},
+        )
+      },
+      {
+        # The read, split out because ListResourceRecordSets supports none of
+        # the condition keys above — folded into one statement they would be
+        # decoration on this action, which is worse than saying so here.
+        Effect   = "Allow"
+        Action   = ["route53:ListResourceRecordSets"]
+        Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+      },
+      {
+        # Health checks are NOT zone-scoped and Route53 supports NO
+        # tag-based condition keys on them (the service authorization
+        # reference lists no condition keys for the healthcheck resource
+        # type, and CreateHealthCheck takes no tags at all — the converger
+        # tags in a second call, ChangeTagsForResource). Said plainly rather
+        # than dressed up: within this account, this role may create, tag,
+        # read the tags of, and delete ANY Route53 health check. The
+        # carlos-steering=<zone-id> tag is the converger's OWN ownership
+        # rule (ownedHealthChecks / gcHealthChecks refuse to delete anything
+        # else); it is a code bound, not an IAM one, and it cannot be made
+        # one here.
+        #
+        # ListHealthChecks and CreateHealthCheck have no resource ARN to name
+        # at all, hence "*" for the pair; the per-check operations are held to
+        # the healthcheck ARN space.
+        Effect   = "Allow"
+        Action   = ["route53:ListHealthChecks", "route53:CreateHealthCheck"]
+        Resource = "*"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "route53:DeleteHealthCheck",
+          "route53:ChangeTagsForResource",
+          # PLURAL — the batched form (ListTagsForResources) is what the
+          # converger calls, ten checks at a time. The singular
+          # ListTagsForResource grants it nothing.
+          "route53:ListTagsForResources",
+        ]
+        Resource = "arn:aws:route53:::healthcheck/*"
+      },
+    ]
+  })
+}
+
 # Cost Explorer read for the economics dashboard's daily bill pull
 # (internal/console/cepull.go). Off by default: only the box that runs the
 # console needs it, and ce:GetCostAndUsage has no resource-level scoping —
@@ -163,9 +337,75 @@ resource "aws_iam_role_policy" "host_costexplorer" {
   })
 }
 
+# The agent's memwatch duty (internal/host/memwatch.go) publishes
+# MemAvailablePercent and MemoryPressureSome60 once a minute. PutMetricData
+# has no resource ARN; the namespace condition is the whole bound — this
+# role can write Carlos/Host and nothing else.
+resource "aws_iam_role_policy" "host_metrics" {
+  name = "${var.iam_name}-metrics"
+  role = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["cloudwatch:PutMetricData"]
+        Resource = "*"
+        Condition = {
+          StringEquals = { "cloudwatch:namespace" = "Carlos/Host" }
+        }
+      },
+    ]
+  })
+}
+
+# Session Manager. This is the ONLY admin path to these boxes — there is no
+# SSH ingress at all — so the managed policy is attached rather than
+# hand-rolled: getting its action list wrong locks everyone out of a fleet
+# whose recovery path is the thing that just broke.
 resource "aws_iam_role_policy_attachment" "host_ssm" {
   role       = aws_iam_role.host.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# ...and the hole that comes with it, closed.
+#
+# AmazonSSMManagedInstanceCore grants `ssm:GetParameter*` on `Resource: "*"`.
+# So the Allow above — one parameter ARN pattern, the variable named
+# ssm_parameter_arn, whose whole description is about scoping — bounds
+# nothing at all on its own: every host can read every SSM parameter in the
+# account. On one deployment that included /carlos/release-key, the root
+# release-signing key, readable by an internet-facing edge box. Verified with
+# simulate-principal-policy; found standing up a fleet, not in review
+# (discussion #7).
+#
+# An explicit Deny is the fix that does not risk the admin path: IAM's
+# explicit deny wins over any Allow, including a managed policy's, and this
+# one names ONLY the four parameter-read actions. Session Manager's channel
+# actions, inventory, association and patch actions are untouched, so an
+# operator's `aws ssm start-session` behaves exactly as it did.
+#
+# NotResource, not Resource: the deny covers everything the Allow does not
+# name, which is the shape that stays correct when ssm_parameter_arn changes.
+resource "aws_iam_role_policy" "host_ssm_parameter_scope" {
+  count = var.scope_ssm_parameter_reads ? 1 : 0
+  name  = "${var.iam_name}-ssm-parameter-scope"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Deny"
+        Action = [
+          "ssm:GetParameter",
+          "ssm:GetParameters",
+          "ssm:GetParameterHistory",
+          "ssm:GetParametersByPath",
+        ]
+        NotResource = [var.ssm_parameter_arn]
+      },
+    ]
+  })
 }
 
 resource "aws_iam_instance_profile" "host" {
@@ -174,8 +414,12 @@ resource "aws_iam_instance_profile" "host" {
 }
 
 resource "aws_instance" "host" {
-  ami                         = data.aws_ami.debian_arm64.id
-  instance_type               = var.instance_type
+  ami           = data.aws_ami.debian_arm64.id
+  instance_type = var.instance_type
+  # Null = the default VPC's default subnet, EC2's own behaviour and this
+  # module's original one. The security group's precondition guarantees this
+  # is only null when a default VPC exists to hold it.
+  subnet_id                   = var.subnet_id
   vpc_security_group_ids      = [aws_security_group.host.id]
   iam_instance_profile        = aws_iam_instance_profile.host.name
   user_data                   = var.user_data
@@ -221,4 +465,48 @@ resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
     InstanceId = aws_instance.host.id
   }
   tags = { Name = "${var.name}-auto-recover" }
+}
+
+# Memory-pressure spec §2.4: the early warning the status checks can't give.
+# On 2026-08-28 the flagship thrashed for 15 minutes with EC2 status ok/ok;
+# MemAvailable would have crossed 15% minutes earlier. Missing data is
+# BREACHING: a box that stops reporting is a box in trouble (or an agent
+# rolled without CARLOS_HOST_METRICS — either way, look). Which is also
+# why the caller should set alerts_email only once the box is publishing
+# (spec §4): wiring it first buys days of ALARM mail about nothing.
+#
+# The topic lives here, in the host's region, because an alarm can only
+# notify a same-region topic — one account-wide topic passed to four
+# regional hosts would apply and then never deliver for three of them.
+resource "aws_sns_topic" "alerts" {
+  count = var.alerts_email != "" ? 1 : 0
+  name  = "${var.name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alerts_email" {
+  count     = var.alerts_email != "" ? 1 : 0
+  topic_arn = aws_sns_topic.alerts[0].arn
+  protocol  = "email"
+  endpoint  = var.alerts_email
+}
+
+resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
+  count               = var.alerts_email != "" ? 1 : 0
+  alarm_name          = "${var.name}-memory-low"
+  alarm_description   = "MemAvailable below 15% for 3 minutes on ${var.name} — a tenant is eating the box; see the memory-pressure spec §4 for what to look at."
+  namespace           = "Carlos/Host"
+  metric_name         = "MemAvailablePercent"
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 15
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+  ok_actions          = [aws_sns_topic.alerts[0].arn]
+  dimensions = {
+    InstanceId = aws_instance.host.id
+  }
+  tags = { Name = "${var.name}-memory-low" }
 }

@@ -74,7 +74,11 @@ resource "aws_iam_user_policy" "host" {
   user = aws_iam_user.host.name
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    # Sibling staging (instance-move spec, issue #331) — same push-only
+    # moves/* shape as region-host's host_buckets policy; keep the two in
+    # step (this module's README already carries that rule for the S3
+    # action list).
+    Statement = concat([
       {
         Sid      = "OwnRegionDataObjects"
         Effect   = "Allow"
@@ -87,7 +91,19 @@ resource "aws_iam_user_policy" "host" {
         Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
         Resource = [aws_s3_bucket.data.arn]
       },
-    ]
+      ],
+      [for arn in var.sibling_staging_arns : {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "${arn}/moves/*"
+      }],
+      [for arn in var.sibling_staging_arns : {
+        Effect    = "Allow"
+        Action    = ["s3:ListBucket"]
+        Resource  = arn
+        Condition = { StringLike = { "s3:prefix" = "moves/*" } }
+      }]
+    )
   })
 }
 

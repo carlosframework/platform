@@ -3,7 +3,9 @@
 // file), so the metrics sampler can report per-instance figures for routes
 // that run as exec children of the agent — today those live inside the
 // agent's own cgroup and can never show readings. Design:
-// docs/superpowers/specs/2026-08-07-exec-child-accounting-design.md.
+// docs/superpowers/specs/2026-08-07-exec-child-accounting-design.md. Since
+// the memory-pressure spec (2026-08-28) the same per-host cgroup also
+// carries the instance's memory cap (Limit, the tiers).
 //
 // The agent is NOT root: everything here works through ownership of the
 // delegated subtree, never privilege. When delegation is absent (old unit
@@ -38,6 +40,50 @@ func ExecName(host string) string { return execPrefix + host }
 // exec cgroups: the carlos-exec@ prefix with a non-empty host after it.
 func IsExecName(name string) bool {
 	return strings.HasPrefix(name, execPrefix) && len(name) > len(execPrefix)
+}
+
+// Limit is what Start writes into a host's cgroup before the child lands
+// in it. MemoryMax is bytes; zero means "write nothing" — the pre-spec
+// behaviour for a caller with no tier. memory.high is derived (90% of
+// max) rather than a second field: a tenant that is throttled before it is
+// killed is the whole point, and there is no honest reason for a caller to
+// pick a different band.
+type Limit struct {
+	MemoryMax int64
+}
+
+// The tiers are PLATFORM-chosen (memory-pressure spec §2.3), mirroring
+// what caps/render.go already writes for unit-backed apps: the carlos-app@
+// template's 512M, and the 1G a forking family gets when its manifest
+// declares `children`. No number comes from a manifest.
+var (
+	TierDefault  = Limit{MemoryMax: 512 << 20}
+	TierChildren = Limit{MemoryMax: 1 << 30}
+)
+
+// highOf is memory.high for a given memory.max: 90%, so reclaim and
+// throttling start well before the kill.
+func highOf(max int64) int64 { return max / 10 * 9 }
+
+// ExecOOMScoreAdj is written to every exec child's /proc/<pid>/oom_score_adj
+// right after it starts. The kernel's OOM killer — the memcg one that fires
+// when carlos-edge.service's own MemoryMax is hit included — scores per
+// PROCESS by RSS, and the agent (~110 MB) outweighs any single tenant
+// process on the flagship today, so without this the outer wall's victim
+// would be the agent, and Restart=always would then cycle every awake
+// instance: precisely what OOMPolicy=continue exists to prevent. +500 adds
+// half the box's RAM to a child's score; the agent stays at 0 and is never
+// the first pick. Raising one's own-uid process's score needs no privilege
+// (lowering does), which is why this is done here rather than by a unit
+// directive. Grandchildren inherit the value at fork; a family that forks
+// in the microseconds between exec and this write keeps 0 for those early
+// forks — the safe direction is still "a tenant process before the agent"
+// for everything forked after.
+const ExecOOMScoreAdj = "500"
+
+// oomScoreAdjPath is a seam so a test can point the write at a temp dir.
+var oomScoreAdjPath = func(pid int) string {
+	return filepath.Join("/proc", strconv.Itoa(pid), "oom_score_adj")
 }
 
 // ParseSelfCgroup extracts the cgroup v2 path from /proc/self/cgroup
@@ -172,7 +218,8 @@ var startCmd = func(cmd *exec.Cmd) error { return cmd.Start() }
 // a seed's first-boot cost and a sidecar's load ARE that instance's work.
 func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, ExecName(host)) }
 
-// Start runs build() and starts the result inside host's cgroup. Nil-safe:
+// Start runs build() and starts the result inside host's cgroup, with
+// limit applied to that cgroup first (memory-pressure spec §2.3). Nil-safe:
 // with no manager (or any accounting failure) the child starts exactly as
 // today — a spawn must never fail because accounting failed. build must
 // return a fully configured, unstarted Cmd; it may be called twice, because
@@ -192,7 +239,7 @@ func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, Exe
 // mis-accounting in the safe direction. Note the PID write migrates only
 // the child process itself — any grandchildren it has already forked by
 // then stay charged to the agent's cgroup, not the child's.
-func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
+func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
 	if m == nil {
 		cmd := build()
 		return cmd, startCmd(cmd)
@@ -203,6 +250,7 @@ func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) 
 		cmd := build()
 		return cmd, startCmd(cmd)
 	}
+	m.applyLimit(host, dir, limit)
 	if intoCgroupSupported && !m.fallback.Load() {
 		f, err := os.Open(dir)
 		if err != nil {
@@ -214,6 +262,7 @@ func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) 
 		err = startCmd(cmd)
 		f.Close()
 		if err == nil {
+			m.biasOOM(host, cmd)
 			return cmd, nil
 		}
 		firstErr := err
@@ -233,6 +282,47 @@ func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) 
 		return retried, nil
 	}
 	return m.startAndMove(host, build)
+}
+
+// applyLimit writes limit into dir. Best-effort in the package's usual
+// sense: a refused write (a kernel without the memory controller here, a
+// control file that isn't ours) is one logged line and an uncapped child.
+// Written BEFORE the child is in the cgroup, so the cap holds from its
+// first page. memory.max first: if that one fails, high is pointless.
+//
+// The cap bounds the cgroup's TOTAL charge — anonymous memory plus the page
+// cache its reads pull in — not RSS. A tenant whose cache alone exceeds
+// memory.high lives under constant reclaim: slow, and nothing in the
+// journal says why. Hence the log line: the tier a host landed on is the
+// first thing to read when an app "got slow after the roll".
+//
+// memory.oom.group=1 makes an OOM kill inside this cgroup take the whole
+// family: a hub whose children outlive it would otherwise leave orphans
+// holding the socket while the activator respawns a fresh hub beside them.
+func (m *Manager) applyLimit(host, dir string, limit Limit) {
+	if limit.MemoryMax <= 0 {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.FormatInt(limit.MemoryMax, 10)), 0o644); err != nil {
+		m.logf("cgroup: %s: memory.max: %v — child runs uncapped", host, err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(strconv.FormatInt(highOf(limit.MemoryMax), 10)), 0o644); err != nil {
+		m.logf("cgroup: %s: memory.high: %v — child is capped but not throttled first", host, err)
+	}
+	// Swap is bounded too, or the cap isn't one: with zram on the box a
+	// cgroup at memory.max simply pushes its anonymous pages into
+	// compressed swap and carries on — a 200 MB allocator under a 64M cap
+	// "survived" on the flagship, live, until this line. Same number as
+	// max: a tenant may spill up to its cap into swap (the slow-then-dead
+	// gradient), then the kill is real.
+	if err := os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte(strconv.FormatInt(limit.MemoryMax, 10)), 0o644); err != nil {
+		m.logf("cgroup: %s: memory.swap.max: %v — the cap can be exceeded into swap", host, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.oom.group"), []byte("1"), 0o644); err != nil {
+		m.logf("cgroup: %s: memory.oom.group: %v — an OOM kill here takes one process, not the family", host, err)
+	}
+	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, highOf(limit.MemoryMax)>>20)
 }
 
 // startAndMove is the fallback spawn: plain start, then write the child's
@@ -259,13 +349,52 @@ func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, 
 	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
 		m.logf("cgroup: %s: move pid %d: %v — child stays unaccounted", host, cmd.Process.Pid, err)
 	}
+	m.biasOOM(host, cmd)
 	return cmd, nil
+}
+
+// biasOOM writes ExecOOMScoreAdj for a just-started child. Best-effort: a
+// refused write is one line, and the child runs with the agent's score.
+func (m *Manager) biasOOM(host string, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := os.WriteFile(oomScoreAdjPath(cmd.Process.Pid), []byte(ExecOOMScoreAdj), 0o644); err != nil {
+		// A child that crashed in its first milliseconds is a zombie by the
+		// time this write lands, and a zombie's oom_score_adj refuses the
+		// write (seen live: birthday-alarm's crash loop logged one of these
+		// per wake). A dead child needs no bias — say nothing.
+		if procGone(cmd.Process.Pid) {
+			return
+		}
+		m.logf("cgroup: %s: oom_score_adj for pid %d: %v — the agent and this child score alike at an edge-tree OOM", host, cmd.Process.Pid, err)
+	}
+}
+
+// procGone reports whether pid is dead — absent from /proc, or a zombie
+// (state Z in /proc/<pid>/stat, third field after the parenthesised comm).
+func procGone(pid int) bool {
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return true
+	}
+	// comm may contain spaces and parens; the state letter follows the LAST ')'.
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 >= len(s) {
+		return false
+	}
+	return s[i+2] == 'Z'
 }
 
 // CleanupHost removes host's per-host cgroup dir after its children exit.
 // Nil-safe and rmdir-tolerant: while a sibling (instance vs sidecar) is
 // still alive the dir is non-empty and the remove fails — the LAST exiter's
 // call succeeds, and the next agent start's sweep catches anything missed.
+// (On real cgroupfs the control files applyLimit wrote don't count: rmdir
+// ignores interface files. In the temp-dir test fixture they are ordinary
+// files, so a test that caps a host and then expects CleanupHost to remove
+// the dir must delete them first — that failure has no production analogue.)
 func (m *Manager) CleanupHost(host string) {
 	if m == nil {
 		return

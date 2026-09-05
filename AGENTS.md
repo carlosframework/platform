@@ -1,0 +1,308 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repository. This is the
+canonical agent-instructions file — tool-specific files (`CLAUDE.md`)
+are pointers to it, so keep it current *here*.
+
+CARLOS platform — bucket-as-control-plane deployment platform. Design specs and plans
+(`docs/superpowers/{specs,plans}/`, referenced by path throughout the code
+comments) live in the private `platform-infrastructure` repo alongside the
+deployment roots; read the spec behind whatever you touch.
+
+## Delegation policy (Paul's rule, 2026-08-02)
+
+Delegate mechanical work to subagents on the cheapest model that fits, and
+have Opus review anything that grants authority or touches production paths:
+
+- **Haiku** — transcription-grade work: the plan contains the exact code,
+  single-file mechanical fixes, doc edits.
+- **Sonnet** — implementation from a precise brief: 1-3 files, clear
+  interfaces, established conventions to follow.
+- **Opus** — design judgment, multi-file integration, anything security- or
+  production-touching; and the **reviewer** for work in those areas.
+- **Fable** — where the tier changes the outcome, not the speed (Paul,
+  2026-08-03): implementation whose correctness rests on several interacting
+  invariants at once (converge-grade, root-side, fleet-wide blast radius),
+  whole-branch final reviews, and deep work that wants a fresh
+  full-capability context window. It burns usage budget fastest — never
+  spend it where a precise Sonnet brief or an Opus review already fits.
+
+Always name the model explicitly when dispatching; an omitted model silently
+inherits the session's (usually the most expensive). A precise brief beats a
+capable model — exact values, file paths and interfaces go in the brief.
+
+## Operate via API and CLI (Paul's rule, 2026-08-06)
+
+Day-to-day CARLOS administration goes through the console API and the
+`carlos` CLI — listing routes, inspecting apps, checking channels, all of it.
+Direct AWS access (SSM sessions, S3 console, aws CLI) is reserved for work on
+the platform itself: building CARLOS internals, provisioning infra, debugging
+below the API surface.
+
+If a day-to-day task has no API/CLI command, that is a product gap, not a
+license to drop to AWS: plan and build the command (or file the gap) instead
+of working around it. Box-local-only counts as a gap too. (2026-08-06:
+`carlos instances` lists routes but only by opening the registry DB on local
+disk, so an agent went to Systems Manager to run it — the missing API-backed
+remote form was the bug.)
+
+The design-side corollary (Paul, 2026-08-08): **every `carlos` command is
+designed for a user with no access to the underlying infra and no box
+commands.** The command alone must complete the job — no follow-up SSM
+session, AWS console visit, or on-box verb may be required for it to
+deliver or verify its result.
+
+## Every change lands through a PR (Paul's rule, 2026-08-10)
+
+**Nothing merges to `main` without a pull request.** No local merge to
+`main`, no direct commit to `main`, no fast-forward "it's only a docs
+change" — every change, however small, goes up as a branch and lands
+through a PR. That includes doc-only edits, one-line fixes, and revert
+commits.
+
+Agents: this rule is on you as much as on people. When work is complete,
+push the branch and open the PR — never a local merge, never a direct
+commit, however small the change.
+
+**Merging that PR is fine** (Paul, 2026-08-16, clarifying an earlier
+wording that read as a blanket ban and cost a session a round trip). The
+rule is about how work REACHES `main`, not about whose hand lands it: the
+PR has to exist, so that it can carry the context, the iterations and the
+several commits that a single squashed push to `main` would flatten. Once
+it exists and is green, `gh pr merge` is an ordinary step — followed by
+pushing `main` to `amadan`, which is what gates the merged result (see
+Build & test).
+
+Use the judgement the rest of this file asks for: a PR that is still
+collecting review, that is gated on something (`#62`), or whose diff you
+would want a second pair of eyes on, waits for a person.
+
+The reason is timing, not ceremony. A locally merged change does still
+meet the gate — but only **after** it is on `main`, where a red run is an
+incident to clean up rather than a merge that simply doesn't happen. The
+PR is the one place the branch's diff is read as a single piece rather
+than commit by commit, while the change can still be turned away.
+
+## Work is tracked on amadan, not GitHub (Paul's rule, 2026-09-05)
+
+**Do not open issues on github.com/carlosframework/platform.** Not for a
+bug you hit, not for a follow-up you noticed while doing something else,
+not for a "just so it's written down somewhere" note. That tracker is
+closed for new work.
+
+Everything goes on amadan instead, as a discussion on `carlos/platform`:
+
+    amadan discuss new carlos/platform -title "..." -body -
+    amadan discuss list carlos/platform          # what's already there
+    amadan discuss show carlos/platform <id>
+    amadan discuss reply carlos/platform <id> -body -
+
+Give it a type — `Issue`, `Feature Request` or `Idea` — with
+`amadan discuss type`, or leave it untyped and let a person label it.
+`amadan discuss types` lists what this repo uses.
+
+The reason is that a tracker nobody reads is worse than no tracker. CI
+moved here on 2026-08-24 and `main` lands here through `amadan branch
+merge`; GitHub issues were the last thing left pointing somewhere the
+daily loop had stopped looking. 110 open ones had accumulated by
+2026-09-05, and triaging every one against `main` found 20 already
+fixed — several of them by work that cited the issue number in its own
+comments and still never closed it — plus one duplicate. The remaining
+89 were migrated to discussions that day, each carrying its full
+original text, and all 110 were closed on GitHub with a comment saying
+where it went and why.
+
+That ratio is the argument. Roughly one issue in six was answered
+without anyone noticing, which is what a tracker looks like when it has
+stopped being part of the loop.
+
+Reading the old ones is still fine and often useful — code comments cite
+them by number constantly (`issue #195`, `(#152)`), and those citations
+are historical references, not an invitation to reopen anything. When a
+comment cites a GitHub issue that is still real outstanding work, it now
+has a discussion too; cite that alongside it rather than renumbering
+anything.
+
+## Build & test
+
+- `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean,
+  every package (21 as of 2026-08-08; the count grows), before any commit
+  lands.
+- `gofmt -l .` clean over the whole tree — `make test` checks it, and the
+  three pre-existing unformatted files that used to be exempted are gone.
+- **`.amadan/ci.d/` is the only CI this repo has.** The GitHub workflow
+  that used to run this gate was deleted on 2026-08-24, once the amadan
+  steps covered everything it did and more; `.amadan/README.md` records
+  what each step descends from, and `.amadan/ci.d/10-gate`'s header
+  records why the switch was safe. `10-gate` is `go build ./...` then
+  `make test`, so CI and what you run locally are one definition rather
+  than two that can drift.
+- **CI is triggered by a push to the `amadan` remote, not by GitHub.**
+  `origin` is still where PRs live and where `main` is source of truth,
+  but nothing on GitHub runs a build any more. A branch pushed only to
+  `origin` has been gated by exactly nothing — push it to `amadan` too,
+  and read the run, before calling it green.
+- **After a PR lands, push `main` to `amadan` too.** Merging happens on
+  `origin`, and nothing moves amadan's `main` by itself, so the mirror
+  falls behind silently: on 2026-08-31 it was 86 commits and three days
+  back, which meant the gate had not run on `main` once in that window.
+  A fast-forward is the whole job, and it is the last step of landing a
+  change, not a separate chore:
+
+      git fetch origin && git push amadan origin/main:refs/heads/main
+
+  What it buys is the one thing per-branch CI cannot tell you: each
+  branch was green against the base it was cut from, not against what
+  landed beside it. Read that run too — a red `main` is worth knowing
+  about the same day, which is the whole argument for the PR gate one
+  section up. (The intended end state is an auto-mirror the other way,
+  amadan to GitHub, so that `main` moves on the hub that gates it and
+  GitHub follows. Until that exists this push is the habit that stands
+  in for it.)
+- `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
+  per shard. **The gate is not Linux-only**: `internal/host` is linked
+  into the CLI, which people run on Macs, so a Linux-only type assumption
+  breaks `go build .` for them. Cross-compiling is enough to catch it —
+  no Mac required.
+- Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod
+  GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
+  system" from the toolchain is the tell).
+
+## Rules this repo has paid for
+
+- **When a storage shape changes, the consumer list is everything that PARSES
+  the shape** — not everything that calls the API. (Learned three times.)
+- **A new `carlos` command is not done until `docs/site/cli.md` names it.**
+  `internal/docsite` reads main.go's dispatch switch and fails the gate over a
+  command with no heading on the CLI page, over a fenced example running a verb
+  that no longer exists, and over a `/docs` link whose page or `#fragment` does
+  not resolve. The check is a heading and not a substring on purpose: `route` is
+  a prefix of `routes`, and a substring check let a deleted section pass. The
+  corpus is rendered by `carlosframework/website`, which vendors a copy — so a
+  change here reaches the site only after that repo re-syncs and ships.
+- **Wire-shape changes are additive**: live pointers/manifests exist in
+  production buckets; anything written before your change must still parse.
+- **Production channel names are pinned in tests**
+  (`internal/release/laddercheck_test.go`) — the fleet runs on `canary/*`
+  channels today; a ladder change that refuses them stops deploys.
+- **Adoption swaps a symlink; it does not restart processes.** Order is:
+  promote → adopt → restart. Long-running units (console, keymail relay) need
+  the restart; hibernating tenants pick it up on wake.
+- **A route's Channel and Environment belong to its instance record** once the
+  route is `Provisioned` (main, 2026-08-10). The provisioning reconciler
+  converges both from `apps/<sqid>/<app>/instances/<host>.json` on every pass,
+  so a `carlos route -channel` on the box lands and is reverted within seconds
+  of the next serial bump — `carlos route` refuses both axes on such a row and
+  names the record. Reconcile also ADOPTS an existing route whose shape matches
+  an appearing record, which is how the fleet gets backfilled with no box
+  commands. Adoption stamps `Provisioned`, and `Provisioned` is the one
+  condition that GRANTS the removal phase authority over a row (the loop also
+  gates on region/pool scope and on the record being gone) — so adoption is an
+  authority transfer,
+  and the shape match is what stands between a backfill and a retired
+  production route. It refuses any row carrying a column the record cannot
+  express (`Backing`, `Tunnel`, `Caps`) or owned by another pass (`Platform`,
+  `Canary`).
+- **A ResponseWriter wrapper that edits headers needs its own header map.**
+  Wrappers in `internal/edge` embed the writer below, so `Header()` is ONE
+  shared map from handler to connection — and `maybeStore` caches
+  `rec.Header().Clone()`. The gzip wrapper (`internal/edge/compress.go`) keeps
+  a private map and writes `Content-Encoding` only to the real writer's; on the
+  shared map it would have stored an identity body labelled gzip and served it
+  to every later visitor. Two corollaries it paid for: a header set AFTER
+  `WriteHeader` is a TRAILER, so the wrapper must sync late additions down or
+  it silently eats them; and canonical for `ETag` is `Etag`, so a raw map-key
+  comparison spelled `"ETag"` matches nothing. Ordering is load-bearing too:
+  recorder ABOVE the compressor (cache stores identity), usage counter BELOW it
+  (tenants are billed for wire bytes), wrap site AFTER the upgrade branch.
+- **Console security gates are ordered**: session → CSRF → owner (byte-identical
+  404) → `requireFreshAuth` LAST. A non-member must never get a redirect that
+  confirms an account exists.
+- **Verify against the thing you changed, with the binary you built.** Stale
+  DNS answers and stale `CARLOS_BIN` binaries have both produced false
+  "verified" reports in one day.
+- Icons are vendored Lucide (in-code SVG constants, never CDN); emoji is
+  content, icons are chrome.
+- **A test that shells out to the carlos binary must build its env through
+  `carlosTestEnv`** (masks `CARLOS_CREDENTIALS`, `HOME`, `CARLOS_CONSOLE`)
+  **and set `cmd.Dir` to a scratch dir** — the binary walks cwd ancestors for
+  `.carlos/config`. The fallback is the operator's real login and default
+  console; a logged-in laptop running `go test ./...` minted 40+ real accounts
+  on the production console before this was isolated.
+- **A sidecar is a member that nothing can dial.** `Kind == "sidecar"` rows
+  carry no socket and no addr, and are refused by the edge ON KIND — not
+  merely unmatched by it — before dispatch ever looks at shape. That refusal
+  has to be explicit: a fleet-placed sidecar row reaches the edge's fleet
+  arm on shape alone (a `Tunnel`/`Region` it never should have earned), so
+  `publishResidentFleetBindings` also skips it — a sidecar is never
+  advertised as served in a fleet binding. Separately, each reconcile pass's
+  removal authority is scoped to its OWN kind: without that scoping the
+  instance pass and the sidecar pass delete each other's rows on every
+  tick, forever, with no error anywhere. Use `registry.Route.IsSidecar()` in
+  any code that needs the check — never the bare `"sidecar"` literal.
+- **A known-failing test is a defect in its own right.** `log.Fatal` inside
+  an in-process test aborts the whole binary rather than failing the one
+  test, so everything after it silently never runs — and what gets read
+  afterward is the failure COUNT, not the names. A red root package sat
+  "known-failing" for a week while `TestStoreVerbDispatchAndRefusals` hid a
+  stale usage assertion behind it, and CI stayed red on every push with
+  nobody the wiser (discussion #17).
+- **Absence of `apps/<acct>/<app>/pipeline.json` = the legacy ladder**,
+  byte-for-byte; new apps get a one-channel `edge` pipeline at create;
+  per-channel rules are console-enforced, bake windows box-enforced through
+  the `FirstSeen.Holds` ratchet.
+
+## Deploy reality (2026-08-02; convergence rewritten 2026-08-08)
+
+- Deployment-specific facts (which apps live where, box names, accounts,
+  ship/promote scripts) live in the private `platform-infrastructure`
+  repo, not here. The signing key comes from the deployment's secret store
+  inside those scripts, never a terminal.
+- keymail.dev deploys via `carlos ship`/`promote`, NOT via its repo's legacy
+  `deploy/deploy.sh` — see that repo's CLAUDE.md.
+- **Since main 1fba18f (PR #108, live both boxes 2026-08-08): convergence is
+  seconds, not ticks.** Console-mediated writes bump `control/serial`; boxes
+  poll it at 2s and run the full pass set. Direct-bucket promotes (pinfra
+  scripts) don't bump but canary/* channels are name-scoped fast anyway.
+  Blocked stages relay to a root pass (`carlos-stage.path` — must be armed;
+  update-platform-binary.sh does it). `carlos deploy` is the member one-command
+  form: ship → promote → wait until `X-Carlos-Version` on the URL reports the
+  shipped build over 2xx. Verify deploys with that header (`curl -sI
+  --resolve`), never a cached answer. `-I` is fine for the VERSION header, but
+  it sends a HEAD — and HEAD is excluded from edge compression, so anything
+  about `Content-Encoding` needs a GET (`curl -s -D - -o /tmp/b`) instead.
+- **Console restarts: manual until the route is unit-stamped** (#110, fixed
+  in main 916cd6b, not yet rolled). Routes can now name the systemd unit that
+  owns their process (`carlos route -registry /data/registry.db -host
+  <console-host> -unit console.service`, run as carlos, not root); a stamped
+  route is cycled by adoption itself, and a failed named-unit restart rolls
+  the adoption back instead of stamping a lying header. Until a box runs
+  916cd6b+ AND its console row is stamped, the old rule stands: promote →
+  adopt → `systemctl restart console.service`, and the header overclaims
+  until the restart. Ordinary unit/exec tenants restart themselves either way.
+- **`carlos restart -app X`** (#113, merged 916cd6b, live after the same
+  roll): member-facing process cycle with no version or config change —
+  console door touches `apps/<acct>/<app>/restart-gen.json` + bumps the
+  serial; boxes act on the serial move (exec children bounced in-process,
+  unit-shaped routes via root `carlos adopt -restart-only` through
+  `carlos-restart.path`, which update-platform-binary.sh arms since pinfra
+  PR #10). Hibernating instances are never woken. Static routes carry
+  `X-Carlos-Version` from the same roll (#112), so `carlos deploy -kind
+  static -host <site>` verifies static sites too.
+- **`carlos restart --host` / `--environment` / `--dry-run`** (discussion
+  #16): the same verb narrowed to one route, or to everything reading one
+  config bundle — the shape that follows `carlos secrets set --environment
+  relay`, since a bundle is delivered to an ENVIRONMENT. `--host` wins over
+  `--environment`, and the console refuses the pair when that host does not
+  read that environment; a selector matching nothing is refused with what
+  the app actually has, never widened. The narrowed request is a SECOND
+  bucket object (`apps/<acct>/<app>/restart-scope.json`, an append log of
+  `{id, requested_at, scope}`) reached through a SECOND console path
+  (`POST .../restart/scope`), because both old readers act on the app-wide
+  object alone: an old box never reads the log and an old console answers
+  404, so neither can turn a narrowed request into a whole-app restart. A
+  box steps OVER a selector `kind` it does not know rather than falling
+  back to the app — never widen on ignorance. Boxes remember the last
+  request id they acted on (`scopes` in `restart-marks.json`, additive in
+  both directions); a mark that has rolled off the log re-baselines and
+  cycles nothing.

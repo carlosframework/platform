@@ -185,7 +185,7 @@ func buildPlans(routes []registry.Route, load func(rt registry.Route) (*release.
 
 		g, err := caps.ParseGrants(rt.Caps)
 		if err != nil {
-			advice = append(advice, fmt.Sprintf("adopt: %s: %v — refusing to converge this route rather than guess which grants were meant; fix the row with `carlos route -host %s -grant/-revoke` from a known-good state", rt.Host, err, rt.Host))
+			advice = append(advice, fmt.Sprintf("adopt: %s: %v — refusing to converge this route rather than guess which grants were meant; fix the row with `carlos route --host %s --grant/--revoke` from a known-good state", rt.Host, err, rt.Host))
 			continue
 		}
 
@@ -224,11 +224,11 @@ func ungrantedAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []string {
 		if g.Ports[decl.Port] {
 			continue
 		}
-		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — nothing is bound on :%d; grant it with: carlos route -host %s -grant %s",
+		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — nothing is bound on :%d; grant it with: carlos route --host %s --grant %s",
 			rt.Host, caps.PortToken(decl.Port), decl.Port, rt.Host, caps.PortToken(decl.Port)))
 	}
 	if s.HostRole && !g.HostRole {
-		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — the unit keeps DynamicUser and cannot use the box's instance role; grant it with: carlos route -host %s -grant %s",
+		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — the unit keeps DynamicUser and cannot use the box's instance role; grant it with: carlos route --host %s --grant %s",
 			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
 	}
 	return out
@@ -266,11 +266,11 @@ func undeclaredGrantAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []stri
 	sort.Ints(ports)
 	var out []string
 	for _, port := range ports {
-		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — nothing is materialized for it; revoke it with `carlos route -host %s -revoke %s`, or ship a release that declares it",
+		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — nothing is materialized for it; revoke it with `carlos route --host %s --revoke %s`, or ship a release that declares it",
 			rt.Host, caps.PortToken(port), rt.Host, caps.PortToken(port)))
 	}
 	if g.HostRole && !s.HostRole {
-		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — the unit keeps DynamicUser and reaches nothing of the box's instance role; revoke it with `carlos route -host %s -revoke %s`, or ship a release that declares it",
+		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — the unit keeps DynamicUser and reaches nothing of the box's instance role; revoke it with `carlos route --host %s --revoke %s`, or ship a release that declares it",
 			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
 	}
 	return out

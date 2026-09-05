@@ -59,6 +59,8 @@ func main() {
 		runRoutes(args)
 	case "domains":
 		runDomains(args)
+	case "features":
+		runFeatures(args)
 	case "ship":
 		runShip(args)
 	case "promote":
@@ -67,14 +69,24 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "steering":
+		runSteering(args)
+	case "schedule":
+		runSchedule(args)
 	case "economics":
 		runEconomics(args)
 	case "store":
 		runStore(args)
+	case "email":
+		runEmail(args)
 	case "logs":
 		runLogs(args)
 	case "channels":
 		runChannels(args)
+	case "pipeline":
+		runPipeline(args)
+	case "skills":
+		runSkills(args)
 	case "releases":
 		// One sub-verb, `retention` — the `carlos version target` judgment
 		// call: flags-only verbs stay flat until a word genuinely names a
@@ -96,6 +108,8 @@ func main() {
 		RunApps(args)
 	case "fleets":
 		RunFleets(args)
+	case "services":
+		RunServices(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -117,7 +131,7 @@ func main() {
 	case "update":
 		runUpdate(args)
 	case "canary":
-		log.Fatalf("not implemented: %s", cmd)
+		runCanary(args)
 	default:
 		usage(os.Stderr)
 		os.Exit(2)
@@ -138,36 +152,50 @@ func main() {
 func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: carlos <command> [flags]
 
-One binary, three roles. "carlos <command> -h" prints a command's own flags.
+One binary, three roles. "carlos <command> -h" prints a command's own
+flags; --app, the flag on nearly every app verb, shortens to -a.
 
 Your apps — ship and run software on a CARLOS deployment
   auth            log in, see who this terminal is, log out
-  apps            create | place | delete | restore an app name — -place
+  apps            create | place | delete | restore an app name — --place
                    fleet/<f> claims and places in one step, and "apps place"
                    repoints an app's routes and instances onto a customer
                    fleet or back to ""
-  ship            publish a release of an app — -label and -notes name it,
-                   and -version is optional once a version target is set
-  promote         move a version up the ladder: canary → edge → beta → stable
-                   (reaching stable cuts the release's semver tag)
+  ship            publish a release of an app — --label and --notes name it,
+                   and --version is optional once a version target is set
+  promote         move a shipped version onto one of the app's own channels —
+                   the channel is optional when the app has only one
+                   ("carlos channels" lists them; "carlos pipeline" orders them)
   deploy          ship + promote + wait until the URL serves the new version
-  restart         cycle an app's instances — no new version, no config change
+  canary          the same, onto a host and channel of this branch's own, so
+                   nothing the app already serves changes: deploy | ls | rm
+  restart         cycle an app's instances — no new version, no config change;
+                   --host or --environment narrows it, --dry-run names the set
+  schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
+  email           tenant email sending: enable | domains add | status | test |
+                   credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
+  pipeline        show or shape an app's release channels
   releases        every version shipped, newest first, with labels and tags
   version target  the semver ship counts iterations under: print it, or set
-                   it — "carlos version target -app <a> 0.5.0"
+                   it — "carlos version target --app <a> 0.5.0"
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
-                   set-upstreams
+                   set-upstreams | set-channel — set-channel is the only
+                   door onto which channel a route follows
   sidecars        a process nothing dials, one per enrolled member: enable |
                    create | ls | wake | rm | logs
+  steering        opt an instance into DNS latency steering, or back off —
+                   --app <a> --host <h> latency|off (shared pool only, v1)
   routes          an app's routes and what each is bound to: upstream,
                    channel, config environment, status
   domains         a customer's own hostname attached to an app's route:
                    attach | detach | list
+  features        an app's own feature flags, stored and served by the
+                   platform, never interpreted: set | list
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
   ledger          open ledgers: append | head | list | publish | blob | verify
@@ -175,6 +203,8 @@ Your apps — ship and run software on a CARLOS deployment
   update          update this carlos binary to the latest release (or name
                    the brew/apt command when a package manager owns it);
                    -y skips the prompt, terminal still required
+  skills          the platform's published agent skills: list them, or print one —
+                   "carlos skills getting-started" pipes the recipe to an agent
 
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
@@ -184,14 +214,19 @@ Your deployment — stand up and administer boxes, routes and accounts
                    detach-box | ls — box tokens print exactly once, at mint
                    or rotate, and a compromised box needs detach-box, not
                    rotate-token
+  services        credentials a SERVER holds, not a person: create | ls |
+                   rotate | revoke, owner-only and closed to service
+                   credentials themselves — secrets print exactly once, and
+                   a compromised one needs revoke, not rotate
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or
                    revoke a capability, hibernate it, change its backing
   instances       with no sub-verb: list THIS box's registry routes
   release-keygen  mint the root signing key, or a scoped signing key
-  economics       record the month's AWS bill for the economics dashboard
-  status          -live: what every box last reported; -dry-run: leak check
+  economics       bill: record the month's AWS bill; backhaul: what region
+                   edges cost us this period
+  status          --live: what every box last reported; --dry-run: leak check
 
 On the host — what systemd runs; rarely typed by hand
   edge            the mesh front door (router)

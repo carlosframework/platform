@@ -25,45 +25,81 @@ import (
 	"strings"
 )
 
-const routesUsage = `usage: carlos routes -app <a> [-account <sqid|name>] [-match <substr>] [-console <origin>]
+const routesUsage = `usage: carlos routes --app <a> [--account <sqid|name>] [--match <substr>] [--console <origin>]
 
 Lists this app's routes on the console's deployment: where each one sends
 traffic, which release channel it follows, and which named config
 environment it is bound to — the binding that decides which secrets the
 route's process is delivered (see carlos env, carlos secrets).
 
+A hostname whose traffic is split by leading path segment lists those
+prefixes indented beneath it, naming the route each one is served by.
+Read-only: prefix maps are published wholesale by the platform that owns
+them, so there is no carlos verb that writes one.
+
 Signed-in only (carlos auth login). On a box, the local listing is
 "carlos instances".`
 
 func runRoutes(args []string) {
 	fs := flag.NewFlagSet("routes", flag.ExitOnError)
-	app := fs.String("app", "", "app whose routes to list")
+	app := appFlag(fs, "app whose routes to list")
 	match := fs.String("match", "", "only hosts containing this substring")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
-	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, routesUsage)
 	fs.Parse(args)
 	sess := requireAPISession("routes", *consoleFlag)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, routesUsage)
-	rows, err := sess.routeList(context.Background(), acct, app2)
+	rows, paths, err := sess.routeList(context.Background(), acct, app2)
 	if err != nil {
 		log.Fatalf("routes: %v", err)
 	}
 	shown := 0
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tSTATUS\tHEALTH")
+	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tREPLICATION\tSTATUS\tHEALTH")
 	for _, r := range rows {
 		if *match != "" && !strings.Contains(r.Host, *match) {
 			continue
 		}
 		shown++
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.Host, dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
 			// An empty ENVIRONMENT is a real answer — the route takes the
 			// app's default bundle — so it prints as a dash rather than a
 			// blank cell a reader would take for missing data.
-			dashIfEmpty(r.Environment), dashIfEmpty(r.Status), dashIfEmpty(r.Health))
+			dashIfEmpty(r.Environment),
+			// REPLICATION reads the same way: empty is the pre-ladder
+			// default (change-driven ~1s sync), which is what every route
+			// carried until `carlos route --replication` gave the column a
+			// door (discussion #10). It prints "default" rather than a
+			// dash, because unlike ENVIRONMENT the empty value has a name
+			// and a behaviour worth saying out loud — this is the column
+			// where "no answer" cost one tenant 97% of a day's replica
+			// traffic.
+			replicationCell(r.Replication),
+			dashIfEmpty(r.Status), dashIfEmpty(r.Health))
+		// Path routes indented under the hostname whose traffic they split.
+		// A flipped prefix set has to be visible from the command operators
+		// already use, or a migration is invisible until something breaks.
+		//
+		// KIND says "path" and UPSTREAM names the TARGET ROUTE rather than
+		// an address, because that is all a path row is: a pointer, whose
+		// channel, environment, replication and health are the target's own
+		// row's, listed wherever that route appears. Dashes rather than
+		// blanks in the remaining columns, for the reason ENVIRONMENT prints
+		// one above — a blank cell reads as data this client failed to fetch.
+		//
+		// Read-only, here and everywhere in the CLI: the tenant's own
+		// platform publishes these wholesale and is their source of truth,
+		// and a second writer would drift from it the first time it was used.
+		for _, p := range paths {
+			if p.Host != r.Host {
+				continue
+			}
+			fmt.Fprintf(w, "  /%s\tpath\t%s\t—\t—\t—\t—\t—\n", p.Prefix, dashIfEmpty(p.Target))
+		}
 	}
 	w.Flush()
 	if shown == 0 {
@@ -73,6 +109,18 @@ func runRoutes(args []string) {
 	// its OWN box's registry, so on a multi-box fleet a short answer is not
 	// a complete one and must not be read as one (internal/fleetapi, #145).
 	mutedf(stdout, "(routes on this deployment's own box; other boxes in a fleet are not listed)")
+}
+
+// replicationCell renders the replication rung. The empty column is named
+// rather than dashed: it is the default every route was on before the ladder
+// had a door, it behaves exactly like "stream", and a reader deciding
+// whether a large low-write database is costing more than it should needs to
+// see that stated, not inferred from a blank.
+func replicationCell(class string) string {
+	if class == "" {
+		return "default"
+	}
+	return class
 }
 
 // dashIfEmpty renders an empty cell as an em dash, so a column that is

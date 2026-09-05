@@ -10,6 +10,8 @@
 package host
 
 import (
+	"github.com/carlosframework/platform/internal/cliflag"
+
 	"embed"
 	"flag"
 	"fmt"
@@ -116,6 +118,7 @@ func RunBootstrap(args []string) {
 	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
 	var consumers repeatableFlag
 	fs.Var(&consumers, "socket-consumer", "host-app user to enroll in the "+socketsGroup+" group (repeatable); members may dial every instance socket on the box")
+	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	if *offcloud {
 		if err := bootstrapOffcloud(*root, consumers); err != nil {
@@ -184,7 +187,7 @@ func bootstrap(root string, consumers []string) error {
 		// but timers never armed.
 		for _, u := range consumers {
 			if _, err := user.Lookup(u); err != nil {
-				return fmt.Errorf("-socket-consumer %s: no such user (create the host app's user first): %w", u, err)
+				return fmt.Errorf("--socket-consumer %s: no such user (create the host app's user first): %w", u, err)
 			}
 		}
 	}
@@ -229,6 +232,45 @@ func bootstrap(root string, consumers []string) error {
 		if err := os.Chmod(d.path, d.mode); err != nil {
 			return fmt.Errorf("chmod %s: %v", d.path, err)
 		}
+	}
+
+	// The registry file, created here and by nothing else on a fresh box.
+	//
+	// It has to exist BEFORE the units below are armed, because four of them
+	// (carlos-adopt, -stage, -restart, -config-sync) run `carlos adopt` as
+	// root and open this same file — and on a fresh box adopt's .path and
+	// .timer can fire before the edge has ever started. Whoever creates the
+	// file owns it, and an edge running as serviceUser cannot write a
+	// root-owned registry: that is discussion #8, three region boxes left
+	// unstartable on 2026-08-31. Creating it here puts it inside the
+	// `chown -R /data` that privilegedPlan already runs, so it is
+	// serviceUser's before anything can race for it.
+	//
+	// An empty file is a valid empty SQLite database — the first opener
+	// (edge or adopt) runs the migrations into it. Deliberately NOT opened
+	// as a registry here: on a re-run over a live box this must not touch
+	// the schema of a database the running edge holds open, and "the file
+	// exists, owned by the right user" is the whole job.
+	//
+	// One constraint this puts on the deploy side: a STAGING run takes this
+	// branch too. `carlos bootstrap -root <dir>` is how a live box refreshes
+	// its unit files (pinfra's update-platform-binary.sh stages into
+	// /tmp/carlos-unitstage), so a staging tree now contains a 0-byte
+	// data/registry.db. Harmless while that script copies only etc/ out of
+	// the tree — and destructive the day anything rsyncs the whole tree over
+	// /, because a 0-byte file would land on top of the live registry and
+	// empty it. The script lives in the private platform-infrastructure repo;
+	// whoever widens what it copies has to exclude data/.
+	regPath := filepath.Join(dataDir, "registry.db")
+	if _, err := os.Stat(regPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(regPath, os.O_CREATE|os.O_WRONLY, 0o640)
+		if err != nil {
+			return fmt.Errorf("create %s: %v", regPath, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("create %s: %v", regPath, err)
+		}
+		fmt.Printf("  created %s\n", regPath)
 	}
 
 	names, err := unitNames()
@@ -283,7 +325,7 @@ func bootstrap(root string, consumers []string) error {
 	fmt.Printf("  wrote %s\n", tmpfilesPath)
 
 	if !live {
-		fmt.Printf("bootstrap: staged under %s — on a real box (-root /) it would also:\n", root)
+		fmt.Printf("bootstrap: staged under %s — on a real box (--root /) it would also:\n", root)
 		// Printed, never run: a staging root is how a LIVE box refreshes its
 		// unit files (pinfra's update-platform-binary.sh stages into
 		// /tmp/carlos-unitstage), so arming anything from here would reach out

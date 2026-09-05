@@ -34,10 +34,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -48,6 +49,14 @@ type SettingsView struct {
 	// RenameBlocked carries the reason when it is false.
 	CanRename     bool
 	RenameBlocked string
+
+	// ControlPlane: this app IS the platform, so its destructive verbs are
+	// refused until the flag is cleared (controlplane.go). Read straight
+	// from the row rather than derived, and false when the row cannot be
+	// read — the PAGE showing no card is the right failure, since the
+	// handler re-decides everything anyway and the refusals do not depend
+	// on this being rendered.
+	ControlPlane bool
 
 	// The account-move repair: MismatchTarget is the account the app's
 	// routes say it belongs to ("" when console and routes agree),
@@ -64,6 +73,19 @@ type SettingsView struct {
 	// and a zero card when there is genuinely no store, which is what the
 	// "ask for one" line renders from.
 	Store *StoreCard
+
+	// Mail is the app's tenant email as this page sees it (issue #240) —
+	// object storage's sibling primitive, same declare -> provision ->
+	// deliver -> rotate shape, and the same error discipline as Store: nil
+	// on a read failure, a zero card when there is genuinely no record.
+	Mail *MailCard
+
+	// Features is the app's feature flags as the platform serves them
+	// (#347, apifeatures.go) — read-only here; the write is the audited,
+	// admin-gated CLI door. Same error discipline as Store: nil on a read
+	// failure (the page says nothing rather than "none set" about a record
+	// it could not parse), a zero card when there genuinely are none.
+	Features *FeaturesCard
 
 	// Domains is this page's OWN Domains & TLS rows (settingsDomains): a
 	// copy of AppView.Domains with a placeholder row appended for any of
@@ -118,6 +140,62 @@ type StoreCard struct {
 	CanDestroy    bool
 }
 
+// MailCard is the Settings tab's view of apps/<acct>/<app>/email.json (issue
+// #240, mail.Record): tenant email's Settings card, mirroring StoreCard verb
+// for verb — same declare -> provision -> deliver -> rotate shape, same
+// read-only presentation, same error discipline (mailCard's doc comment).
+//
+// Available is NOT about this app's record at all — it answers whether this
+// DEPLOYMENT has email configured (s.cfg.MailProvisioner != nil), the same
+// class of question StoreCard.CanDestroy asks of s.cfg.StoreProvisioner.
+// Every email API door 404s when it is false (mailProvisionerGate,
+// apimail.go), so it decides which empty-state sentence the zero card gets:
+// "ask for one" only when the command being suggested could actually run.
+//
+// KeyAge carries StoreCard.KeyAge's exact rule: it is Provisioned.At's age,
+// labelled as the KEY's age everywhere, never as "provisioned" — a rotation
+// moves that timestamp forward without changing when email was first turned
+// on for this app.
+//
+// Domains is deliberately Grant.Domains, not a second read of
+// mail.ListDomains + VerifiedARNs. The email API's own enable door
+// (apimail.go's handleAPIEmailEnable) computes exactly this app's granted
+// domain set with mail.ApplyGrant BEFORE mail.Enable runs and stores it as
+// Grant.Domains — so Grant.Domains already IS "the verified domains granted
+// to this app", sitting on the record this function is reading anyway.
+// Re-deriving it from ListDomains would cost a second bucket listing and a
+// scan for Apps-contains-this-app to show a set no more true than the one
+// already on the record.
+type MailCard struct {
+	Available bool
+
+	Declared  bool
+	EnvPrefix string
+	From      string
+
+	Granted  bool
+	Domains  []string
+	DailyCap int
+
+	Provisioned   bool
+	KeyID         string
+	KeyAge        string
+	PendingFinish bool
+	Paused        bool
+	PauseKind     string
+
+	Standalone []MailStandaloneView
+}
+
+// MailStandaloneView is one displayed-credential row (mail.Standalone).
+// Never carries a password — there is none on the record, and the card must
+// not invent a place to show one.
+type MailStandaloneView struct {
+	Name  string
+	KeyID string
+	Age   string
+}
+
 // assembleSettings fills the Settings tab's view. Best-effort by design: a
 // bucket hiccup here blocks the rename form (fail closed — an unverifiable
 // emptiness claim must not enable an identity change) and never the page.
@@ -129,6 +207,11 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	// with no bucket configured (s.cfg.Releases == nil), which used to
 	// return before reaching them and show "No domains yet" under a live
 	// route.
+	if cp, _, err := s.store.AppFlags(acct.ID, p.AppName); err != nil {
+		log.Printf("console: settings control-plane flag %s/%s: %v", acct.Sqid, p.AppName, err)
+	} else {
+		sv.ControlPlane = cp
+	}
 	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
 	sv.OnlyPlatformDomain = len(sv.Domains) > 0
 	for _, d := range sv.Domains {
@@ -170,6 +253,8 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
+	sv.Mail = s.mailCard(ctx, acct, p.AppName)
+	sv.Features = s.featuresCard(ctx, acct, p.AppName)
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -180,6 +265,38 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		}
 	}
 	return sv
+}
+
+// FeaturesCard is the Settings page's read of the app's feature flags.
+type FeaturesCard struct {
+	Flags []FeatureFlag // key-sorted
+	SetBy string
+	SetAt string // "" when no record
+}
+
+type FeatureFlag struct{ Key, Value string }
+
+// featuresCard folds the features record into its Settings card, storeCard's
+// discipline: nil on a read failure, a zero card when there is no record.
+func (s *Server) featuresCard(ctx context.Context, acct *Account, app string) *FeaturesCard {
+	rec, err := release.GetFeatures(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings features read %s/%s: %v", acct.Sqid, app, err)
+		return nil
+	}
+	card := &FeaturesCard{}
+	if rec == nil {
+		return card
+	}
+	for k, v := range rec.Features {
+		card.Flags = append(card.Flags, FeatureFlag{k, v})
+	}
+	sort.Slice(card.Flags, func(i, j int) bool { return card.Flags[i].Key < card.Flags[j].Key })
+	card.SetBy = rec.SetBy
+	if !rec.SetAt.IsZero() {
+		card.SetAt = rec.SetAt.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return card
 }
 
 // storeCard folds the store record into the Settings card. Best-effort like
@@ -229,11 +346,82 @@ func (s *Server) storeCard(ctx context.Context, acct *Account, app string) *Stor
 	return card
 }
 
+// mailCard folds the tenant-email record into the Settings card. Wears
+// storeCard's exact error discipline: a read failure returns nil — the page
+// says nothing about email at all rather than guessing — and an absent
+// record is a zero card, the shape the empty-state line renders from.
+//
+// Available is set FIRST, unconditionally, because it must be correct
+// whether or not there turns out to be a record: it is what the template
+// uses to choose between the two empty-state sentences the brief calls for
+// (one names a command, the other says this deployment has no email at
+// all), and a bucket read failure must not be allowed to hide which one
+// applies — hence it is read straight off s.cfg.MailProvisioner before the
+// record read even starts, and is the one field a nil return also throws
+// away, same as every other field storeCard discards on its own read error.
+func (s *Server) mailCard(ctx context.Context, acct *Account, app string) *MailCard {
+	available := s.cfg.MailProvisioner != nil
+	rec, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings mail read %s/%s: %v", acct.Sqid, app, err)
+		return nil
+	}
+	if rec == nil {
+		return &MailCard{Available: available}
+	}
+	card := &MailCard{Available: available}
+	if d := rec.Declared; d != nil {
+		card.Declared = true
+		card.EnvPrefix = d.EnvPrefix
+		card.From = d.From
+	}
+	if g := rec.Grant; g != nil {
+		card.Granted = true
+		card.Domains = g.Domains
+		card.DailyCap = g.DailyCap
+	}
+	if pr := rec.Provisioned; pr != nil {
+		card.Provisioned = true
+		card.KeyID = pr.KeyID
+		if !pr.At.IsZero() {
+			card.KeyAge = humanAge(time.Since(pr.At)) + " ago"
+		}
+		card.PendingFinish = pr.PrevKeyID != ""
+		// Active is the SENDING state, not the record's completeness — a
+		// provisioned-but-paused app has a credential, just one that must
+		// send nothing right now, which is exactly the sentence the page
+		// has to make impossible to miss.
+		card.Paused = !pr.Active
+		card.PauseKind = pr.PauseKind
+	}
+	for _, sa := range rec.Standalone {
+		row := MailStandaloneView{Name: sa.Name, KeyID: sa.KeyID}
+		if !sa.At.IsZero() {
+			row.Age = humanAge(time.Since(sa.At)) + " ago"
+		}
+		card.Standalone = append(card.Standalone, row)
+	}
+	return card
+}
+
 // settingsDomains is the Settings page's own Domains & TLS rows: routed
-// (the AppView's own DomainView slice, untouched) plus a placeholder row
-// for any of this app's domain claims that routed has no entry for yet.
-// Best-effort like the rest of this file — a claim-list read failure is
-// logged and the page falls back to routed alone, never a hard error.
+// (the AppView's own DomainView slice) plus a placeholder row for any of
+// this app's domain claims that routed has no entry for yet — and, for every
+// claim-backed row, the derived lifecycle state.
+//
+// The state is the point. Until it was threaded here the Settings page was
+// the last first-party surface still telling the pre-#299 story: it read
+// THIS box's own registry copy of a route and printed a DNS word and a TLS
+// word, while `carlos domains list` — reading the fleet-wide sweep — could
+// be saying something else about the same hostname at the same moment. Both
+// now come from domainState(), over the same inputs.
+//
+// Best-effort like the rest of this file. A claim-list read failure is
+// logged and the page falls back to routed alone; a readings or warm-record
+// failure leaves the state empty and the row renders exactly as it did
+// before. Neither is ever a hard error — a settings page that 500s because a
+// telemetry prefix was briefly unreadable would be a worse answer than one
+// that shows a little less.
 func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string, routed []DomainView) []DomainView {
 	out := append([]DomainView(nil), routed...)
 	if s.cfg.Releases == nil {
@@ -243,10 +431,20 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 	for i, d := range out {
 		have[strings.ToLower(d.Domain)] = i
 	}
-	claims, err := domains.ListClaims(ctx, s.cfg.Releases)
+	claims, err := s.claims.List(ctx, s.cfg.Releases)
 	if err != nil {
 		log.Printf("console: settings claims %s/%s: %v", acct.Sqid, app, err)
 		return out
+	}
+	// Folded ONCE for the page, not once per row: readings is every live
+	// box's alias stamps, warm is one object per hostname currently failing
+	// to get a certificate (usually none at all).
+	now := time.Now()
+	readings := aliasReadings(ctx, s.cfg.Releases, now)
+	warm := warmRecords(ctx, s.cfg.Releases)
+	state := func(host string) (st, reason, detail string) {
+		reading, seen := readings[host]
+		return domainState(reading, seen, warm[host], now)
 	}
 	for _, c := range claims {
 		if c.Account != acct.Sqid || c.App != app {
@@ -254,9 +452,12 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 		}
 		if i, ok := have[strings.ToLower(c.Host)]; ok {
 			out[i].Claimed = true
+			out[i].State, out[i].Reason, out[i].Detail = state(out[i].Domain)
 			continue
 		}
-		out = append(out, claimDomainView(c.Host, s.cfg.EdgeIPs))
+		dv := claimDomainView(c.Host, s.dnsTargets())
+		dv.State, dv.Reason, dv.Detail = state(c.Host)
+		out = append(out, dv)
 	}
 	return out
 }
@@ -316,6 +517,14 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The control plane keeps its name (controlplane.go): the fleet's release
+	// keys, its channels and the units that exec them are all written in it.
+	// Refused here, straight after the owner gate and before the confirm card
+	// is ever rendered — a card that cannot be confirmed is worse than no card.
+	if msg, _ := s.controlPlaneRefusal(acct, app, "renamed"); msg != "" {
+		back("err", msg)
+		return
 	}
 	// Normalized exactly as the create doors normalize (normalizeAppName),
 	// and refused exactly where claimApp refuses: "new" is the create form's
@@ -447,6 +656,12 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
 	}
+	// Outright, before the typed name and long before the passkey: the flag
+	// is the guard, and no gesture answers it (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct, app, "trashed"); msg != "" {
+		back("err", msg)
+		return
+	}
 	// Typing the name is a "did you mean this app?" control, not a security
 	// one — checked before step-up so a slip does not cost a passkey touch.
 	if strings.TrimSpace(r.FormValue("confirm")) != app {
@@ -528,6 +743,9 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 //
 //	owner            — a member probing this gets a stranger's answer.
 //	CSRF             — constant-time, before any pending action can be parked.
+//	control plane    — refused outright, before the typed word and before the
+//	                   passkey: this ceremony is exactly the one spec §6 rules
+//	                   insufficient for the app that IS the platform.
 //	type the BUCKET  — not the app's name: the bucket is the thing that stops
 //	                   existing, and its objects are what cannot be brought
 //	                   back. A declared-only record has no bucket, so there the
@@ -561,6 +779,20 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The sixth destructive door, and the one whose ceremony is closest to
+	// enough without being it: owner, CSRF, the typed BUCKET name and a
+	// passkey — exactly the ceremony spec §6 rules insufficient for the
+	// control plane, over an estate whose own doc says there is no trash and
+	// no undo. A guard the neighbouring door walks around reads as protection
+	// without being it (controlplane.go).
+	//
+	// The refusal is on DESTROYING the store, not on having one: a
+	// control-plane app may hold an object store like any other app, and
+	// forbidding that would be an invented constraint the spec does not make.
+	if msg, _ := s.controlPlaneRefusal(acct, app, "destroyed"); msg != "" {
+		fail(msg)
+		return
 	}
 	if s.cfg.Releases == nil {
 		fail("No deployment bucket on this host, so this console cannot read the store record — nothing was destroyed.")
@@ -602,6 +834,14 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
+	// R3 (review follow-up): this door tears down ONLY the object store.
+	// It used to also tear down the app's email estate — the SES identity,
+	// the IAM principal, delivered credentials, published DNS and,
+	// irreversibly and globally, the domain claim — but consent for THAT
+	// was never obtained here: the confirm word is the bucket name, the
+	// button says "Destroy store", and the success flash below names only
+	// the object store. Email teardown belongs to ownership.go's
+	// handlePurgeApp, which destroys the whole app and says so.
 	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
 		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
 		if errors.Is(err, release.ErrCASConflict) {
@@ -667,6 +907,12 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	// The control plane does not change accounts: its releases are read from
+	// one account's prefix by every box in the fleet (controlplane.go).
+	if msg, _ := s.controlPlaneRefusal(acct, app, "moved to another account"); msg != "" {
+		back("err", msg)
+		return
 	}
 	target, agreed, err := s.routeAccountFor(app)
 	if err != nil {

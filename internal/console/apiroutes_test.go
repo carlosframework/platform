@@ -9,6 +9,7 @@ package console
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,8 +38,13 @@ func routesFixture(t *testing.T, code string) (*consoleFixture, string) {
 		// exactly why `carlos instances list` could not answer for it.
 		{Host: "connect.go.tito.io", Kind: "instance", Status: "ready", App: "titogo",
 			Account: "bab", Addr: "127.0.0.1:9001", Channel: "canary/relay", Environment: "relay"},
+		// Hibernating, with a database path and a rung on it: the two halves
+		// `carlos route --replication` requires, so this row is shaped the
+		// way a real tuned tenant is.
 		{Host: "router-a.go.tito.io", Kind: "instance", Status: "ready", App: "titogo",
-			Account: "bab", Addr: "127.0.0.1:9002", Channel: "stable"},
+			Account: "bab", Addr: "127.0.0.1:9002", Channel: "stable",
+			Hibernate: true, DBPath: "/data/router-a.go.tito.io.db",
+			Replication: registry.ReplicationDaily},
 		{Host: "neighbour.example.com", Kind: "instance", Status: "ready", App: "kass",
 			Account: "bab", Addr: "127.0.0.1:9003"},
 		{Host: "foreign.example.com", Kind: "instance", Status: "ready", App: "titogo",
@@ -136,6 +142,36 @@ func TestAPIRoutesReportsTheEnvironmentBinding(t *testing.T) {
 	}
 }
 
+// TestAPIRoutesReportsTheReplicationRung: the rung is set on the box, by an
+// operator, with `carlos route --replication` — and the member reading
+// `carlos routes` is the only one who can tell whether the tenant they are
+// paying for is on the rung somebody intended. The field is `omitempty` on
+// the wire and nothing else in this repo reads it back out of JSON, so an
+// untested hop is one where the struct field could be deleted and every
+// route would print "default" with a green suite.
+func TestAPIRoutesReportsTheReplicationRung(t *testing.T) {
+	fx, token := routesFixture(t, "code-routes-repl")
+	status, out := getJSON(t, routesURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %v", status, out)
+	}
+	byHost := hostsOf(t, out)
+	tuned, ok := byHost["router-a.go.tito.io"]
+	if !ok {
+		t.Fatalf("routes = %v, want the tuned route listed", out["routes"])
+	}
+	if got := str(t, tuned, "replication"); got != registry.ReplicationDaily {
+		t.Fatalf("replication = %q, want %q — the rung an operator set is unreadable to the member whose bill it is", got, registry.ReplicationDaily)
+	}
+	// A route on the pre-ladder default reports nothing rather than a rung it
+	// is not on: the field is omitempty, and "" is what every route carried
+	// before the column had a door. The CLI gives that absence its name
+	// ("default", routes_cli.go's replicationCell) — the wire does not.
+	if v, present := byHost["connect.go.tito.io"]["replication"]; present {
+		t.Fatalf("an unset rung was sent as %v, want the field omitted", v)
+	}
+}
+
 // TestAPIRoutesListsOnlyThisAppsRoutes: the registry holds every tenant's
 // rows, and the tenant boundary is the only thing standing between a
 // caller and a neighbour's upstream addresses and unit names.
@@ -205,5 +241,81 @@ func TestAPIRoutesAppTokenIsRefused(t *testing.T) {
 	status, _ := getRaw(t, routesURL(fx, "titogo"), appTok)
 	if status == http.StatusOK {
 		t.Fatal("an app token reached the routes door — it must not")
+	}
+}
+
+// TestAPIRoutesPathsIsAnEmptyArrayNotNull: no path rows must serialise as [],
+// the way `routes` beside it always does. A key that is sometimes null and
+// sometimes an array is a key a client eventually handles wrong, and every
+// deployment on the platform hits this branch until someone publishes a map.
+func TestAPIRoutesPathsIsAnEmptyArrayNotNull(t *testing.T) {
+	fx, token := routesFixture(t, "code-routes-nopaths")
+	status, body := getRaw(t, routesURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %s", status, body)
+	}
+	if !strings.Contains(body, `"paths":[]`) {
+		t.Fatalf("routes body = %s, want an empty paths ARRAY, not null", body)
+	}
+}
+
+// TestAPIRoutesListsPathRoutes: a hostname whose traffic is split by leading
+// path segment reports those prefixes, so an operator can read a migration's
+// flipped set from the command they already use. Same tenant boundary as the
+// routes beside them — a path row stamped to another account or another app
+// is another tenant's routing table.
+func TestAPIRoutesListsPathRoutes(t *testing.T) {
+	fx, token := routesFixture(t, "code-routes-paths")
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []registry.RoutePath{
+		{Host: "connect.go.tito.io", Prefix: "paulca", Target: "router-a.go.tito.io", Account: "bab", App: "titogo"},
+		{Host: "connect.go.tito.io", Prefix: "bigcorp", Target: "router-a.go.tito.io", Account: "bab", App: "titogo"},
+		// A neighbouring app's row, and another account's: the answer must
+		// carry neither, exactly as it carries neither of their routes.
+		{Host: "neighbour.example.com", Prefix: "paulca", Target: "connect.go.tito.io", Account: "bab", App: "kass"},
+		{Host: "foreign.example.com", Prefix: "paulca", Target: "foreign.example.com", Account: "zzzz", App: "titogo"},
+		// The rows that actually exercise the TENANCY compare. The two above
+		// sit on hostnames that are not in routeFor at all, so the host
+		// filter excludes them whatever their stamps say — delete the
+		// account/app compare and the test still passes. These two sit on
+		// connect.go.tito.io, which IS in the answer, and are stamped to
+		// another app and another account: only the tenancy compare keeps
+		// them out.
+		{Host: "connect.go.tito.io", Prefix: "otherapp", Target: "router-a.go.tito.io", Account: "bab", App: "kass"},
+		{Host: "connect.go.tito.io", Prefix: "otheracct", Target: "router-a.go.tito.io", Account: "zzzz", App: "titogo"},
+	} {
+		if err := reg.UpsertPath(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, out := getJSON(t, routesURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %v", status, out)
+	}
+	rows, ok := out["paths"].([]any)
+	if !ok {
+		t.Fatalf("response has no paths array: %v", out)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("paths = %v, want exactly titogo's two rows in this account", out["paths"])
+	}
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		if p := str(t, m, "prefix"); p == "otherapp" || p == "otheracct" {
+			t.Fatalf("paths carries %q — a row on a hostname in the answer but stamped to another app or account is another tenant's routing table", p)
+		}
+	}
+	// ListPaths orders by host then prefix, and the CLI prints them in the
+	// order they arrive — so the order is part of the answer.
+	first, _ := rows[0].(map[string]any)
+	second, _ := rows[1].(map[string]any)
+	if str(t, first, "prefix") != "bigcorp" || str(t, second, "prefix") != "paulca" {
+		t.Fatalf("paths = %v, want them ordered by host then prefix", out["paths"])
+	}
+	if str(t, first, "host") != "connect.go.tito.io" || str(t, first, "target") != "router-a.go.tito.io" {
+		t.Fatalf("path row = %v, want the host it splits and the route it points at", first)
 	}
 }

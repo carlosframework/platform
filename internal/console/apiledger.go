@@ -44,13 +44,14 @@ import (
 // cancels immediately — this only adds a ceiling.
 const ledgerStoreTimeout = 15 * time.Second
 
-// ledgerWriteAllowed is the write budget every ledger WRITE door passes, in
-// the same shape and with the same key as promote/rollback/new-account: the
-// principal a write budget belongs to is the PERSON, not the terminal they
-// happen to be typing on. The two GET doors below are unlimited, matching
-// their read-only siblings (channels, apps).
-func (s *Server) ledgerWriteAllowed(w http.ResponseWriter, addr string) bool {
-	if !s.cli.write.allow(addr, time.Now()) {
+// ledgerWriteAllowed is the write budget every ledger WRITE door passes, via
+// allowWrite (svcprincipal.go): a person is keyed on the ADDRESS, the same
+// principal a write budget has always belonged to, not the terminal they
+// happen to be typing on; a service is keyed on its NAME, its own budget
+// separate from the operator who minted it. The two GET doors below are
+// unlimited, matching their read-only siblings (channels, apps).
+func (s *Server) ledgerWriteAllowed(w http.ResponseWriter, p Principal) bool {
+	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return false
 	}
@@ -78,7 +79,8 @@ func (s *Server) handleAPILedgerAppend(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.ledgerWriteAllowed(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.ledgerWriteAllowed(w, p) {
 		return
 	}
 	name := r.PathValue("ledger")
@@ -161,11 +163,12 @@ func (s *Server) handleAPILedgerHead(w http.ResponseWriter, r *http.Request) {
 // and sharing that two-slot semaphore would let blob traffic starve the
 // deploy path.
 func (s *Server) handleAPILedgerBlob(w http.ResponseWriter, r *http.Request) {
-	addr, acct, app, ok := s.apiAccountApp(w, r)
+	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return
 	}
-	if !s.ledgerWriteAllowed(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.ledgerWriteAllowed(w, p) {
 		return
 	}
 	name := r.PathValue("ledger")
@@ -291,7 +294,8 @@ func (s *Server) handleAPILedgerPublish(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !s.ledgerWriteAllowed(w, addr) {
+	p, _ := principalFrom(r.Context())
+	if !s.ledgerWriteAllowed(w, p) {
 		return
 	}
 	var in ledger.Manifest

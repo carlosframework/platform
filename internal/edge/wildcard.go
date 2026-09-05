@@ -44,6 +44,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -68,7 +69,7 @@ type wildcardManager struct {
 
 	staticDomains []string
 	appsDomain    string
-	hosts         func() []string // live route hosts (Edge.currentHosts)
+	hosts         func() []string // the deployment's live hosts (Edge.deploymentHosts)
 
 	// delegated lists customer domains approved for delegated-challenge
 	// wildcard issuance (spec §4: claim-derived; nil = none). Their
@@ -83,9 +84,11 @@ type wildcardManager struct {
 	// challengeFQDN under mu (issuance runs on run()'s goroutine).
 	delegatedSet map[string]bool
 
-	mu      sync.Mutex
-	parents []string // last computed parent set (sorted)
-	certs   map[string]*tls.Certificate
+	// refreshMu serializes refresh() (see there); mu guards the fields.
+	refreshMu sync.Mutex
+	mu        sync.Mutex
+	parents   []string // last computed parent set (sorted)
+	certs     map[string]*tls.Certificate
 
 	// nextAttempt holds a per-parent backoff floor: run() skips a parent
 	// until this time has passed. Set on obtain failure, cleared on success —
@@ -97,6 +100,18 @@ type wildcardManager struct {
 	// with no usable cert (a new account's first route). Capacity 1: a wake
 	// is a level, not a count.
 	wake chan struct{}
+
+	// issuer gates ORDERING (certsync.go): in a multi-edge deployment only
+	// the housekeeper talks to the CA, and its context ends the moment the
+	// holding does, so a stand-down mid-order is observable inside the order.
+	// nil = ungated, which is every single-box deployment and `carlos edge`
+	// without the agent. Loading and serving a cert some other box obtained
+	// is never gated — that is the whole point of the shared cache.
+	issuer IssuerGate
+
+	// lastNotIssuerLog rate-limits the one line a non-issuer prints when it
+	// stands down from a pass. Read/written under mu.
+	lastNotIssuerLog time.Time
 }
 
 func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, delegated func() []string, delegationZone string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
@@ -115,6 +130,58 @@ func newWildcardManager(staticDomains []string, appsDomain string, hosts func() 
 		wake:           make(chan struct{}, 1),
 	}
 }
+
+// maxDelegatedParents bounds the delegated set this box will carry —
+// local rows plus every parent other boxes publish (#305). The per-box
+// cap on wildcard_domains (internal/domains, 32) exists because every
+// delegated parent shares one ACME account's new-order budget; a fleet's
+// union must not multiply that by the box count, or one broken delegation
+// zone would have the issuer retrying 32×N orders an hour. Local rows come
+// first; the overflow is logged, once per pass, never silently dropped.
+const maxDelegatedParents = 32
+
+// unionDelegated is the delegated source's merge: local rows, then remote
+// parents, capped. A remote parent on a box with NO delegation zone is a
+// rollout mistake worth a line — this box could win the issuer lease and
+// would then fail every order for it against the customer's own zone.
+func unionDelegated(local, remote []string, zone string) []string {
+	seen := make(map[string]bool, len(local)+len(remote))
+	out := make([]string, 0, len(local)+len(remote))
+	add := func(d string) {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	for _, d := range local {
+		add(d)
+	}
+	nLocal := len(out)
+	for _, d := range remote {
+		add(d)
+	}
+	if len(out) > nLocal && zone == "" {
+		delegationZoneUnsetOnce.Do(func() {
+			log.Printf("edge: %d delegated wildcard parent(s) published by other boxes but CARLOS_ACME_DELEGATION_ZONE is unset here — set it fleet-wide, or this box cannot issue for them if it becomes the issuer", len(out)-nLocal)
+		})
+	}
+	if len(out) > maxDelegatedParents {
+		if n := int32(len(out)); delegatedCapLogged.Swap(n) != n {
+			log.Printf("edge: delegated wildcard parents capped at %d (%d distinct: %d local, %d remote) — the overflow gets no wildcard", maxDelegatedParents, len(out), nLocal, len(out)-nLocal)
+		}
+		out = out[:maxDelegatedParents]
+	}
+	return out
+}
+
+// Standing conditions are said once: an unset zone stays unset, and the cap
+// line repeats only when the count it reports changes.
+var (
+	delegationZoneUnsetOnce sync.Once
+	delegatedCapLogged      atomic.Int32
+)
 
 // parentsFor computes the wildcard parent set: staticAndDelegated (the
 // static CARLOS_WILDCARD_DOMAINS plus any delegated parents refresh() has
@@ -165,6 +232,13 @@ func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) 
 // parent's backoff: run() still skips any parent whose nextAttempt hasn't
 // passed, so a wake only advances parents that aren't already backing off.
 func (w *wildcardManager) refresh() {
+	// One derivation at a time: hosts() and delegated() are read outside
+	// w.mu, and three callers (the reload hook, the cert mirror's wake, the
+	// home map's wake — two of them 30s pollers) could otherwise interleave
+	// so that an older read lands last and drops a parent until the next
+	// wake. Serialized, the last writer is the last reader.
+	w.refreshMu.Lock()
+	defer w.refreshMu.Unlock()
 	var delegated []string
 	if w.delegated != nil {
 		static := make(map[string]bool, len(w.staticDomains))
@@ -213,6 +287,14 @@ func (w *wildcardManager) refresh() {
 		default:
 		}
 	}
+}
+
+// currentParents is the last computed parent set — the mirror's bound on
+// which wildcard PEMs the issuer's backfill may publish (certsync.go).
+func (w *wildcardManager) currentParents() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.parents...)
 }
 
 // certFor returns the wildcard cert for serverName, or nil when the name
@@ -386,48 +468,113 @@ func parseWildcardPEM(raw []byte) (*tls.Certificate, error) {
 // with no usable cert (a new account).
 func (w *wildcardManager) run() {
 	for {
-		delay := 12 * time.Hour
-		w.mu.Lock()
-		parents := append([]string(nil), w.parents...)
-		w.mu.Unlock()
-		for _, p := range parents {
-			if !w.needsObtain(p, time.Now()) {
-				continue
-			}
-			if w.backingOff(p, time.Now()) {
-				// A wake (fired because some OTHER parent needs a cert) does
-				// not shorten this parent's own hourly retry.
-				continue
-			}
-			// Another process (or pool sibling) may have obtained it already.
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			w.loadCached(ctx, p)
-			cancel()
-			if !w.needsObtain(p, time.Now()) {
-				continue
-			}
-			ctx, cancel = context.WithTimeout(context.Background(), 10*time.Minute)
-			err := w.obtain(ctx, p)
-			cancel()
-			if err != nil {
-				log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in 1h", p, err)
-				delay = time.Hour
-				w.mu.Lock()
-				w.nextAttempt[p] = time.Now().Add(time.Hour)
-				w.mu.Unlock()
-				continue
-			}
-			w.mu.Lock()
-			delete(w.nextAttempt, p)
-			cert := w.certs[p]
-			w.mu.Unlock()
-			log.Printf("edge: wildcard *.%s obtained (valid until %s)", p, cert.Leaf.NotAfter.Format(time.RFC3339))
-		}
+		delay := w.pass()
 		select {
 		case <-time.After(delay):
 		case <-w.wake:
 		}
 	}
+}
+
+// pass is one sweep over the current parent set — load what the cache
+// already has, order what is still missing — and returns how long run()
+// should wait before the next one. Split out of run() so the gating and
+// backoff decisions are testable without spinning the loop.
+func (w *wildcardManager) pass() time.Duration {
+	delay := 12 * time.Hour
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	standDowns := 0
+	for _, p := range parents {
+		if !w.needsObtain(p, time.Now()) {
+			continue
+		}
+		if w.backingOff(p, time.Now()) {
+			// A wake (fired because some OTHER parent needs a cert) does
+			// not shorten this parent's own hourly retry.
+			continue
+		}
+		// Another process (or pool sibling) may have obtained it already.
+		// Ungated on purpose: reading a cert someone else issued — including
+		// one this box's mirror of control/certs/ has just landed — is
+		// SERVING, and every edge serves.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		w.loadCached(ctx, p)
+		cancel()
+		if !w.needsObtain(p, time.Now()) {
+			continue
+		}
+		// The order gate (certsync.go): one elected issuer talks to the CA.
+		// A non-issuer stands down HERE, after the cache load and before the
+		// CA — so it still picks up the issuer's wildcard, and never arms the
+		// per-parent backoff (standing down is not a failure; the moment this
+		// box wins the lease it must be able to order immediately).
+		held, ok := w.issuerGate()
+		if !ok {
+			standDowns++
+			continue
+		}
+		// The order runs under the HOLDING's context, not a bare background
+		// one: an ACME order takes seconds to minutes, and work started as
+		// the issuer must not outlive the authority it started under.
+		ctx, cancel = context.WithTimeout(held, 10*time.Minute)
+		err := w.obtain(ctx, p)
+		cancel()
+		if err != nil {
+			log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in 1h", p, err)
+			delay = time.Hour
+			w.mu.Lock()
+			w.nextAttempt[p] = time.Now().Add(time.Hour)
+			w.mu.Unlock()
+			continue
+		}
+		w.mu.Lock()
+		delete(w.nextAttempt, p)
+		cert := w.certs[p]
+		w.mu.Unlock()
+		log.Printf("edge: wildcard *.%s obtained (valid until %s)", p, cert.Leaf.NotAfter.Format(time.RFC3339))
+	}
+	if standDowns > 0 {
+		w.logStandDown(standDowns)
+		// Come back in an hour, not twelve. A non-issuer's next pass is what
+		// LOADS the wildcard the issuer has meanwhile minted into this box's
+		// cache — certFor serves from the in-memory map loadCached fills — and
+		// refresh() only wakes the loop on a route swap, which a quiet box may
+		// not see for a day. No ACME traffic is involved in the retry.
+		if delay > time.Hour {
+			delay = time.Hour
+		}
+	}
+	return delay
+}
+
+// issuerGate is this manager's read of the deployment's issuer gate, with
+// the ungated default applied (see IssuerGate, certsync.go).
+func (w *wildcardManager) issuerGate() (context.Context, bool) {
+	if w.issuer == nil {
+		return context.Background(), true
+	}
+	return w.issuer()
+}
+
+// logStandDown says once an hour, at most, that this box wanted wildcards it
+// is not allowed to order. Not silent — a box with no wildcard and no reason
+// in the journal is the hard kind of production puzzle — and not per-pass
+// either: refresh() can wake a pass on every route swap, and on a
+// non-issuer every one of those would repeat the same line.
+func (w *wildcardManager) logStandDown(parents int) {
+	now := time.Now()
+	w.mu.Lock()
+	quiet := now.Sub(w.lastNotIssuerLog) < time.Hour
+	if !quiet {
+		w.lastNotIssuerLog = now
+	}
+	w.mu.Unlock()
+	if quiet {
+		return
+	}
+	log.Printf("edge: wildcard: %d parent(s) need issuance but this box is not the deployment's certificate issuer — serving what the issuer publishes", parents)
 }
 
 // obtain runs one full ACME DNS-01 issuance for *.parent and swaps the
@@ -606,6 +753,70 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	if len(static) == 0 && appsDomain == "" {
 		return nil
 	}
+	// Steering (spec Part 4, steeringprobe.go): the deployment's Route53
+	// health checks handshake with SNI edge.<apps-domain>, which is one label
+	// under the apps domain — one label SHALLOWER than the per-account
+	// parents this manager derives, so nothing here covered it and every
+	// check failed at the handshake, withdrawing every record it was meant to
+	// protect. Adding the apps domain itself as a parent is the whole fix,
+	// and it is exactly what a static parent IS (CARLOS_WILDCARD_DOMAINS
+	// carries go.tito.io for the same reason: a domain whose one-label-deep
+	// hosts need certs).
+	//
+	// DNS-01 through this manager, rather than a narrow per-host exception
+	// for the one name, for three reasons — and NOT because a per-host order
+	// could not complete (an earlier draft of this comment claimed that and
+	// was wrong: autocert orders under context.Background() with a 5-minute
+	// budget, autocert.go:274, so a health checker hanging up on the
+	// handshake does not cancel the order it triggered):
+	//
+	//  1. the exception would have to breach the Allowed rule (PR #180) in
+	//     TWO places, not one: issuerHostPolicy's registry check, and the
+	//     mirror's m.allowed bound on the live HTTP-01 read-through
+	//     (certsync.go's challengeResponse). Allowed is deliberately
+	//     exact-registry-only, and it is what keeps an attacker-chosen name
+	//     from turning into an order or a bucket read;
+	//  2. once a deployment steers, the name resolves to EVERY armed edge, so
+	//     the CA reaches an arbitrary one and per-host issuance would hang on
+	//     the cross-box challenge mirror for a name that is deployment
+	//     infrastructure rather than a member's route;
+	//  3. every order attempt is paid for in live failed health checks (the
+	//     probe fails until the cert exists, and the records it gates are
+	//     withdrawn meanwhile) and in the shared ACME account's
+	//     failed-validation budget. The wildcard path spends neither: it
+	//     answers in our own zone, on its own schedule, and needs no A record
+	//     to exist first — which matters, because the record only appears
+	//     once the converger runs.
+	//
+	// Gated on the steering zone, not on the apps domain: both production
+	// deployments set an apps domain today and neither steers, and minting an
+	// unasked-for *.<apps-domain> on them (a real ACME order, a real CT log
+	// entry, and a change to which cert their existing one-label hosts are
+	// served from) is not something a dormant feature gets to do.
+	//
+	// One posture change to state outright, because it is what this parent
+	// COSTS: a stranger's one-label unknown host under the apps domain
+	// (anything.<apps-domain>) now COMPLETES the TLS handshake — certFor
+	// serves the wildcard before HostPolicy is ever consulted — and reaches
+	// the ordinary unknown-host answer, a 404 or a -fallback 302. Before this
+	// parent existed it failed at the handshake instead, because autocert's
+	// policy refuses a name that is not a registry route. Nothing is
+	// disclosed that a routed host does not already disclose, and every
+	// per-ACCOUNT parent has had exactly this property since wildcards
+	// landed — but it is a real change on a steering deployment and belongs
+	// here beside the CT-log entry, not only in a review thread.
+	//
+	// The parent is derived from e.steeringHost, NOT from this function's own
+	// appsDomain read: New() normalized the environment once (edge.go,
+	// steeringProbeHostFromEnv — which trims a trailing dot, and the Getenv
+	// above does not). Two reads meant PLATFORM_APPS_DOMAIN "oncarlos.com."
+	// answered probes on edge.oncarlos.com while arming a parent
+	// "oncarlos.com." that certFor's CutSuffix could never match: no cert,
+	// every health check failing, on the one name the box promises to serve.
+	// One value, one normalization, both halves.
+	if e.steeringHost != "" {
+		static = append(static, strings.TrimPrefix(e.steeringHost, "edge."))
+	}
 	dns, reason := dnsProviderFromEnv()
 	if dns == nil {
 		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
@@ -625,9 +836,10 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	}
 	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
 	// writes wildcard_domains; refresh() reads it fresh on every call, same
-	// as e.currentHosts above. A read error returns the LAST successful
-	// list, not nil/empty: refresh() only runs on startup and on OnReload
-	// (run()'s 12h ticker never re-invokes the delegated source itself), so
+	// as e.deploymentHosts above. A read error returns the LAST successful
+	// list, not nil/empty: refresh() runs on startup, on OnReload, and on the
+	// cert mirror's and home map's wakes (run()'s 12h ticker never
+	// re-invokes the delegated source itself), so
 	// on a quiet box a transient error would otherwise empty the delegated
 	// set until some unrelated registry write next moves the fingerprint —
 	// unbounded, and it would also stop parentsFor from including a parent
@@ -645,7 +857,7 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 			out := append([]string(nil), lastGood...)
 			mu.Unlock()
 			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
-			return out
+			return unionDelegated(out, e.homes.Load().WildcardParents(), zone)
 		}
 		out := make([]string, 0, len(wds))
 		for _, w := range wds {
@@ -654,9 +866,23 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		mu.Lock()
 		lastGood = out
 		mu.Unlock()
-		return out
+		// Plus every delegated parent another box publishes (#305): the
+		// issuer minted its wildcard, the mirror put the PEM on this disk,
+		// and refresh's static/apps-domain precedence applies to these
+		// exactly as to local rows. Read-through, never folded into
+		// lastGood: the home map is its own last-good.
+		return unionDelegated(out, e.homes.Load().WildcardParents(), zone)
 	}
-	return newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)
+	// Hosts are the DEPLOYMENT's (this box's routes plus every name another
+	// box homes, #300), so a region edge derives the account parents of apps
+	// it only ever backhauls to — and loads their mirrored wildcards.
+	w := newWildcardManager(static, appsDomain, e.deploymentHosts, delegated, zone, cache, dns)
+	// DNS-01 orders are gated on the same election per-host HTTP-01 orders
+	// are (certsync.go): one issuer per deployment, whichever protocol the
+	// name needs. The cache handle is already the publishing one, so the
+	// wildcard PEM and its ACME account key distribute with everything else.
+	w.issuer = e.issuerGate
+	return w
 }
 
 // wrapGetCertificate serves the wildcard for covered names and hands

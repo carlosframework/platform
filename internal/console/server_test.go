@@ -23,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // consoleFixture is a whole console: fixture platform (registry + bucket
@@ -302,6 +303,29 @@ func TestConsoleE2E(t *testing.T) {
 	}
 }
 
+// TestHealthzCarriesTheBuild: the console's own build, from the PROCESS.
+//
+// This is the deploy watch's exit criterion, and it exists because both cheap
+// answers lie. X-Carlos-Version is stamped by the EDGE from the route row
+// (edge.go:1336), so adoption sets it while the old process keeps serving;
+// `systemctl is-active` says "active" for a process started from the previous
+// version just as happily (tito, 2026-08-09, seconds after adopt and restart
+// both reported success). Only the running process can answer this.
+func TestHealthzCarriesTheBuild(t *testing.T) {
+	fx := newConsoleFixture(t)
+	status, _, body := get(t, &http.Client{}, fx.ts.URL+"/healthz")
+	if status != 200 {
+		t.Fatalf("/healthz = %d, want 200", status)
+	}
+	if !strings.Contains(body, "ok") {
+		t.Fatalf("/healthz body = %q, want it to still start with ok (vet and the edge probe read this)", body)
+	}
+	fields := strings.Fields(body)
+	if len(fields) != 2 || fields[1] != version.Build {
+		t.Fatalf("/healthz body = %q, want exactly \"ok %s\" — the watch matches a whitespace-delimited token", body, version.Build)
+	}
+}
+
 var confirmLinkRe = regexp.MustCompile(`https?://[^\s"]+/auth/confirm\?token=[A-Za-z0-9_%.~-]+`)
 
 func TestReturningSignInViaConfirmationLink(t *testing.T) {
@@ -455,8 +479,8 @@ func TestCreateApp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Nothing shipped yet",
-		"carlos ship -app zephyr -version $(git rev-parse --short HEAD) -target linux-arm64",
-		"carlos ship -app zephyr -kind static -version v1",
+		"carlos ship --app zephyr --version $(git rev-parse --short HEAD) --target linux-arm64",
+		"carlos ship --app zephyr --kind static --version v1",
 		"promoted to channels from this page",
 	} {
 		if !strings.Contains(rbody, want) {
@@ -468,10 +492,14 @@ func TestCreateApp(t *testing.T) {
 		t.Fatalf("AppsIn = %v %v, want zephyr claimed in the account", apps, err)
 	}
 
-	// Taken is taken WITHIN THE ACCOUNT: the name just claimed, a name the
-	// pre-accounts grants hold, and a name whose releases already sit in the
-	// bucket — all the same "taken". (Another ACCOUNT claiming the same name
-	// is not a conflict; that's TestSameAppNameInTwoAccounts.)
+	// Taken is taken WITHIN THE ACCOUNT: the name just claimed and a name the
+	// pre-accounts grants hold are both "taken". (Another ACCOUNT claiming the
+	// same name is not a conflict; that's TestSameAppNameInTwoAccounts.)
+	//
+	// "orphan" — releases already in the bucket under THIS account's own
+	// prefix and no row — is no longer among them: since #79 an OWNER may
+	// claim such a name, because those objects are the account's own release
+	// history rather than a stranger's (apps_claim_test.go).
 	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, release.Manifest{
 		Schema: 1, App: "orphan", Version: "v1", Kind: "binary",
 		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "orphan"}},
@@ -481,13 +509,20 @@ func TestCreateApp(t *testing.T) {
 	if err := fx.st.Grant("cli@keymail.dev", "cligranted"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"zephyr", "kass", "orphan", "cligranted"} {
+	for _, name := range []string{"zephyr", "kass", "cligranted"} {
 		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/apps/new") {
 			t.Fatalf("claim %s = %d -> %q, want 303 -> the create form", name, status, loc)
 		}
 		if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
 			t.Fatalf("claim %s: no taken flash", name)
 		}
+	}
+
+	// The #79 exemption, through the browser door: paul owns this account, so
+	// the orphaned bucket objects under apps/bab/orphan/ are his to adopt and
+	// the claim lands on the app page like any other.
+	if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"orphan"}}); status != http.StatusSeeOther || loc != fx.path("/apps/orphan") {
+		t.Fatalf("owner claim of orphan = %d -> %q, want 303 -> /apps/orphan (#79)", status, loc)
 	}
 
 	// Invalid names refused; CSRF enforced.
@@ -646,8 +681,8 @@ func TestInstancesEmptyStateHintsStable(t *testing.T) {
 	}
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/routeless/instances"))
-	if !strings.Contains(body, "-channel stable") {
-		t.Fatalf("routeless app's Running empty state missing -channel stable:\n%s", body)
+	if !strings.Contains(body, "--channel stable") {
+		t.Fatalf("routeless app's Running empty state missing --channel stable:\n%s", body)
 	}
 	if strings.Contains(body, "canary/") {
 		t.Fatalf("routeless app's Running empty state still points at a canary channel:\n%s", body)
@@ -938,7 +973,10 @@ func TestRollbackFlow(t *testing.T) {
 	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); !strings.Contains(body, `name="channel" value="stable"`) {
 		t.Fatal("no rollback button after stable gained history")
 	}
-	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
+	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
+	// — Task 8/9 review), so this walks the passkey round trip like every
+	// other stable-rung action.
+	status, loc, _ := postGated(t, fx, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("rollback = %d -> %q", status, loc)
@@ -954,10 +992,98 @@ func TestRollbackFlow(t *testing.T) {
 	// Same happy path, but posted from the releases tab (back=releases): the
 	// redirect must land back on the tab, not the app page. stable is v1 with
 	// v2 in history after the rollback above, so a second rollback is valid.
-	status, loc, _ = postForm(t, c, fx.u("/apps/kass/rollback"),
+	status, loc, _ = postGated(t, fx, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/releases") {
 		t.Fatalf("rollback with back=releases = %d -> %q, want %q", status, loc, fx.path("/apps/kass/releases"))
+	}
+}
+
+// TestLegacyStableRollbackGatedByOwnerAndStepUp pins the Task 8/9 review's
+// pre-existing-gap fix: a legacy (pipeline-less) app's stable rollback used
+// to carry NO gate at all on this door — while the API door 403s it outright
+// and a PROMOTION onto stable takes owner + passkey (promoteGate). It now
+// mirrors promoteGate's legacy-path shape exactly: byte-identical 404 for a
+// non-owner, requireFreshAuth last for an owner. A non-stable rung is
+// unchanged — membership alone, no owner or step-up gate.
+func TestLegacyStableRollbackGatedByOwnerAndStepUp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedChannel(t, fx, "kass", "stable", "v2") // history to roll back to
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// The owner, signed in FIRST — fx.setUser below points the fake OAuth
+	// provider at sam for the member checks, and signInPaul relies on the
+	// fixture's default (paul) at the moment it signs up.
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// A member: the byte-identical 404, same as a promotion onto stable —
+	// and never the confirm card first (IMPORTANT 1, Task 9 review): the
+	// owner gate must fire BEFORE confirmRollback, not after a card that
+	// already conceded the action would otherwise proceed.
+	fx.setUser("sam@keymail.dev")
+	cm := newBrowser(t)
+	signUp(t, fx, cm, "code-sam-rollback-stable")
+	csrfSam := sessionToken(t, fx, cm)
+	if status, _, body := postForm(t, cm, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrfSam}, "channel": {"stable"}}); status != http.StatusNotFound {
+		t.Fatalf("member stable rollback (unconfirmed) = %d, want 404", status)
+	} else if body != "404 page not found\n" {
+		t.Fatalf("member stable rollback body = %q, want the stdlib http.NotFound output — not a confirm card", body)
+	}
+	if status, _, _ := postForm(t, cm, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrfSam}, "channel": {"stable"}, "confirmed": {"1"}}); status != http.StatusNotFound {
+		t.Fatalf("member stable rollback (confirmed) = %d, want 404", status)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
+		t.Fatalf("stable moved to %s on a refused member rollback", p.Version)
+	}
+	// The button itself is hidden from a member on the releases page — not
+	// merely refused on click.
+	if _, _, mbody := get(t, cm, fx.u("/apps/kass/releases")); strings.Contains(mbody, `name="channel" value="stable"`) {
+		t.Fatalf("member sees a Roll back control for stable, want it hidden:\n%s", mbody)
+	}
+
+	// The owner: a plain POST with no step-up does not move the pointer — it
+	// is redirected into Keymail's re-authentication, same as a stable
+	// promotion (TestLadderPromoteToStableNeedsStepUp). The fake OAuth
+	// provider's identity is reset to paul first — the member check above
+	// left it pointed at sam, and completing the step-up exchanges a code
+	// against whatever address is currently configured there.
+	fx.setUser("paul@keymail.dev")
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up owner stable rollback = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
+		t.Fatalf("stable moved to %s with no passkey confirmation", p.Version)
+	}
+
+	// Completing the step-up carries the rollback out.
+	if status, _, body := completeStepUp(t, fx, c, loc); status != http.StatusSeeOther {
+		t.Fatalf("resumed rollback = %d:\n%s", status, body)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
+		t.Fatalf("stable = %s after a confirmed, stepped-up rollback, want v1", p.Version)
+	}
+
+	// A non-stable rung is unchanged: membership alone, no owner/step-up gate.
+	shipVersion(t, fx, "kass", "v8")
+	shipVersion(t, fx, "kass", "v9")
+	seedChannel(t, fx, "kass", "beta", "v8")
+	seedChannel(t, fx, "kass", "beta", "v9")
+	fx.setUser("sam@keymail.dev")
+	cm2 := newBrowser(t)
+	signUp(t, fx, cm2, "code-sam-rollback-beta")
+	status, loc, _ = postForm(t, cm2, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {sessionToken(t, fx, cm2)}, "channel": {"beta"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
+		t.Fatalf("member beta rollback = %d -> %q, want a plain 303 into the app page (no gate)", status, loc)
+	}
+	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v8" {
+		t.Fatalf("beta = %s after a member's ungated rollback, want v8", p.Version)
 	}
 }
 
@@ -1004,7 +1130,7 @@ func TestCanaryFlow(t *testing.T) {
 	// reader there — the whole point of the instances API path.
 	for _, want := range []string{
 		"Created canary rc", "no safety delay", "canary/rc",
-		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
+		"carlos instances enable --app kass", "carlos instances create --app kass", "--channel canary/rc",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("post-create page missing %q in:\n%s", want, body)
@@ -1203,7 +1329,9 @@ func TestRecentActivity(t *testing.T) {
 	seedChannel(t, fx, "kass", "stable", "v2")
 	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}, "confirmed": {"1"}})
-	postForm(t, c, fx.u("/apps/kass/rollback"),
+	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
+	// — Task 8/9 review), so the confirmed post walks the passkey round trip.
+	postGated(t, fx, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
@@ -1416,14 +1544,16 @@ func TestAppPageBackfillsAccountManifest(t *testing.T) {
 
 // TestDomainViewStates is the pure Domains-row builder over route fixtures:
 // type from the platform flag, unknown DNS as "" (rendered em-dash),
-// guidance ONLY for non-pointing custom domains, canary labeling preserved.
+// guidance ONLY for non-pointing custom domains — except "unresolved" (our
+// lookup failed; guidance would blame the member for our outage) — canary
+// labeling preserved.
 func TestDomainViewStates(t *testing.T) {
-	edge := []string{"203.0.113.7", "198.51.100.9"}
+	edge := DNSTargets{EdgeIPs: []string{"203.0.113.7", "198.51.100.9"}}
 	renew := time.Date(2026, 10, 12, 3, 0, 0, 0, time.UTC).Unix()
 	cases := []struct {
 		name string
 		rt   registry.Route
-		ips  []string
+		dns  DNSTargets
 		want DomainView
 	}{
 		{"platform pointing ready with cert",
@@ -1446,6 +1576,10 @@ func TestDomainViewStates(t *testing.T) {
 			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "pointing"},
 			edge,
 			DomainView{Domain: "kass.training", Type: "custom", DNS: "pointing", TLS: "ready"}},
+		{"custom unresolved: our lookup failed, no guidance — not the member's problem",
+			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "unresolved"},
+			edge,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "unresolved", TLS: "ready"}},
 		{"platform elsewhere: never guided (we made this domain; guidance is for THEIR dns)",
 			registry.Route{Host: "kass.bab.oncarlos.com", Platform: true, Status: "ready", DNSStatus: "elsewhere"},
 			edge,
@@ -1457,16 +1591,75 @@ func TestDomainViewStates(t *testing.T) {
 			DomainView{Domain: "rc.kass.bab.oncarlos.com", Type: "platform · canary/rc", DNS: "pointing", TLS: "ready"}},
 		{"no known edge IPs: guidance still helps, without inventing an address",
 			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "elsewhere"},
-			nil,
+			DNSTargets{},
 			DomainView{Domain: "kass.training", Type: "custom", DNS: "elsewhere", TLS: "ready",
 				Guidance: "Point an A record for kass.training at this deployment's edge IP. Checks run every few minutes."}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := domainView(c.rt, c.ips); got != c.want {
+			if got := domainView(c.rt, c.dns); got != c.want {
 				t.Errorf("domainView:\n got  %+v\n want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+// TestDomainGuidanceSteering pins the custom-domain attach guidance across
+// the steering axis (multi-region ingress spec, Part 4):
+//
+//   - no steering hostname (every deployment today): byte-for-byte the
+//     sentence this console has always shown — the whole inertness claim;
+//   - steering armed + a subdomain: the CNAME to edge.<apps-domain> is the
+//     recommended form, with the A record still offered;
+//   - steering armed + an APEX: no CNAME is offered at all (it is illegal
+//     there) and the round-robin-without-latency-bias truth is stated —
+//     the spec's honesty rule. Apex-ness comes from the public suffix list,
+//     so a three-label apex (example.co.uk) is an apex and a three-label
+//     subdomain (app.example.com) is not.
+func TestDomainGuidanceSteering(t *testing.T) {
+	ips := []string{"203.0.113.7", "198.51.100.9"}
+	steered := DNSTargets{EdgeIPs: ips, SteeringHost: "edge.oncarlos.com"}
+	cases := []struct {
+		name, host string
+		dns        DNSTargets
+		want       string
+	}{
+		{"unsteered deployment is untouched", "kass.training", DNSTargets{EdgeIPs: ips},
+			"Point an A record for kass.training at 203.0.113.7, 198.51.100.9. Checks run every few minutes."},
+		{"unsteered, no edge IPs", "kass.training", DNSTargets{},
+			"Point an A record for kass.training at this deployment's edge IP. Checks run every few minutes."},
+		{"steered subdomain is offered the CNAME", "www.kass.training", steered,
+			"Point a CNAME for www.kass.training at edge.oncarlos.com — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically. An A record at 203.0.113.7, 198.51.100.9 works too, but round-robins without latency bias. Checks run every few minutes."},
+		{"steered apex keeps A records, honestly", "kass.training", steered,
+			"Point an A record for kass.training at 203.0.113.7, 198.51.100.9. kass.training is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias. Checks run every few minutes."},
+		{"multi-label public suffix is still an apex", "kass.co.uk", steered,
+			"Point an A record for kass.co.uk at 203.0.113.7, 198.51.100.9. kass.co.uk is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias. Checks run every few minutes."},
+		{"three labels under a plain TLD is a subdomain", "app.kass.co.uk", steered,
+			"Point a CNAME for app.kass.co.uk at edge.oncarlos.com — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically. An A record at 203.0.113.7, 198.51.100.9 works too, but round-robins without latency bias. Checks run every few minutes."},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := domainGuidance(c.host, c.dns); got != c.want {
+				t.Errorf("domainGuidance(%q):\n got  %q\n want %q", c.host, got, c.want)
+			}
+		})
+	}
+}
+
+// TestSteeringHostNormalization: the console never pastes an unusable
+// steering hostname into member-facing guidance — a malformed value degrades
+// to the A-record form rather than into the sentence.
+func TestSteeringHostNormalization(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                     "",
+		"  Edge.OnCarlos.com ": "edge.oncarlos.com",
+		"edge.oncarlos.com.":   "edge.oncarlos.com",
+		"*.oncarlos.com":       "",
+		"not a host":           "",
+	} {
+		if got := normalizeSteeringHost(raw); got != want {
+			t.Errorf("normalizeSteeringHost(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 

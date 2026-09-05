@@ -6,7 +6,7 @@
 // full verb (flag parsing, printing) against the same kind of fake console,
 // credentials written straight to disk. Usage-error paths (log.Fatal, would
 // kill an in-process test binary) run as a real subprocess, carlosTestEnv +
-// scratch cmd.Dir per CLAUDE.md's rule.
+// scratch cmd.Dir per AGENTS.md's rule.
 package main
 
 import (
@@ -271,6 +271,12 @@ type fakeDomainsConsole struct {
 	attachCreated  bool
 	lastDetachPath string
 	detachRemoved  bool
+	// paths is what the per-host GET answers as the hostname's PUBLISHED
+	// prefix map, and lastPathsPath records the URL it was asked for. nil
+	// means the console sends no `paths` key at all — the shape a deployment
+	// predating path routing sends.
+	paths         map[string]string
+	lastPathsPath string
 }
 
 func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
@@ -299,6 +305,18 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 		case r.Method == http.MethodDelete:
 			fc.lastDetachPath = r.URL.Path
 			json.NewEncoder(w).Encode(map[string]any{"host": "x", "removed": fc.detachRemoved})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/domains/"):
+			// The per-host claim door, which carries the published prefix
+			// map. Matched BEFORE the catch-all list GET below, which would
+			// otherwise answer it with a list body and no `paths` key at all
+			// — making an assertion about the map impossible to distinguish
+			// from a client that never read it.
+			fc.lastPathsPath = r.URL.Path
+			body := map[string]any{"domain": map[string]any{"host": "tickets.example.com"}}
+			if fc.paths != nil {
+				body["paths"] = fc.paths
+			}
+			json.NewEncoder(w).Encode(body)
 		case r.Method == http.MethodGet:
 			json.NewEncoder(w).Encode(map[string]any{
 				"domains": []map[string]any{
@@ -316,6 +334,13 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 					{"host": "guide.example.com", "route": "default.go.tito.io", "status": "pending",
 						"dns_status": "elsewhere",
 						"guidance":   "Point an A record for guide.example.com at 203.0.113.5. Checks run every few minutes."},
+					// flaky.example.com's lookup FAILED on the box (our resolver,
+					// not the member's record) — the door sends "unresolved" with
+					// no guidance, and TestRunDomainsListRendersUnresolvedHonestly
+					// pins that the CLI prints it as such, never as "pending" (no
+					// answer yet) and never with a "Create:" instruction.
+					{"host": "flaky.example.com", "route": "default.go.tito.io", "status": "live",
+						"dns_status": "unresolved"},
 				},
 			})
 		default:
@@ -384,6 +409,26 @@ func TestRunDomainsAttachPrintsDNSGuidanceWhenNotPointing(t *testing.T) {
 	}
 }
 
+// TestRunDomainsAttachPrintsUnresolvedHonestly: an attach onto a host whose
+// DNS lookup FAILED (our resolver — flaky.example.com's fixed "unresolved"
+// row, no guidance) must complete with that literal status, never with a
+// "Create:" instruction telling the member to fix a record we never even
+// managed to check.
+func TestRunDomainsAttachPrintsUnresolvedHonestly(t *testing.T) {
+	domainsCLIFixture(t)
+	buf := captureStdout(t)
+
+	runDomains([]string{"attach", "-app", "tito", "-route", "default.go.tito.io", "flaky.example.com"})
+
+	out := buf.String()
+	if !strings.Contains(out, "DNS: unresolved") {
+		t.Fatalf("stdout = %q, want a plain \"DNS: unresolved\" line", out)
+	}
+	if strings.Contains(out, "Create:") {
+		t.Fatalf("stdout = %q, must not print guidance for a lookup WE failed", out)
+	}
+}
+
 func TestRunDomainsAttachPrintsAlreadyAttachedOnNoOp(t *testing.T) {
 	fc := domainsCLIFixture(t)
 	fc.attachCreated = false
@@ -436,7 +481,7 @@ func TestRunDomainsListPrintsTable(t *testing.T) {
 
 	out := buf.String()
 	for _, want := range []string{
-		"HOST", "ROUTE", "STATUS", "DNS", "CERT-EXPIRES", "WILDCARD", "CATCHALL", "DELEGATION", "GUIDANCE",
+		"HOST", "ROUTE", "STATE", "DNS", "CERT-EXPIRES", "WILDCARD", "CATCHALL", "DELEGATION", "GUIDANCE",
 		"tickets.example.com", "slug.go.tito.io", "live", "pointing", "2027-01-15",
 		"new.example.com", "pending",
 		"guide.example.com", "elsewhere",
@@ -482,6 +527,42 @@ func TestRunDomainsListPrintsTable(t *testing.T) {
 	}
 }
 
+// TestRunDomainsListRendersUnresolvedHonestly pins the CLI's half of the
+// consumer sweep: "unresolved" means the LOOKUP failed on the box (our
+// resolver), not that the member's record is missing — the DNS column must
+// print the literal status, never fall back to "pending" (which means "no
+// answer yet", a different and better state), and the GUIDANCE column must
+// stay "-" since the door sends none for it.
+func TestRunDomainsListRendersUnresolvedHonestly(t *testing.T) {
+	domainsCLIFixture(t)
+	buf := captureStdout(t)
+
+	runDomains([]string{"list", "-app", "tito"})
+
+	var flakyLine string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "flaky.example.com") {
+			flakyLine = l
+		}
+	}
+	if flakyLine == "" {
+		t.Fatal("no row for flaky.example.com")
+	}
+	fields := strings.Fields(flakyLine)
+	if len(fields) < 4 {
+		t.Fatalf("flaky row = %q, too few columns", flakyLine)
+	}
+	if dns := fields[3]; dns != "unresolved" {
+		t.Fatalf("flaky row DNS column = %q, want the literal \"unresolved\" status (not \"pending\")", dns)
+	}
+	if guidance := fields[len(fields)-1]; guidance != "-" {
+		t.Fatalf("flaky row GUIDANCE column = %q, want \"-\" — our lookup failure is not the member's problem to fix", guidance)
+	}
+	if strings.Contains(flakyLine, "Create:") || strings.Contains(flakyLine, "Point an A record") {
+		t.Fatalf("flaky row = %q, must not tell the member to (re)point DNS we failed to check", flakyLine)
+	}
+}
+
 // TestRunDomainsAttachWildcardFlagSentOnlyWhenNamed: -wildcard/-catchall are
 // tri-state on the wire, the way -target already is on `apps place` —
 // fs.Visit is what makes "not named" and "named false" distinguishable, and
@@ -523,13 +604,88 @@ func TestRunDomainsAttachWildcardFlagSentOnlyWhenNamed(t *testing.T) {
 	}
 }
 
+// TestRunDomainsPathsPrintsThePublishedMap: the read surface for path
+// routing. It prints the map as PUBLISHED, sorted by prefix, and says in
+// words that this is desired state — because the other surface (`carlos
+// routes`) prints the rows a box DERIVED, and the difference between the two
+// is the whole diagnostic: the reconcile pass drops an entry whose target is
+// not a same-account route on that box, so a prefix visible here and not
+// there is a flip the deployment refused.
+func TestRunDomainsPathsPrintsThePublishedMap(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	// Deliberately out of alphabetical order in the map, and with one target
+	// that is not a route of this deployment at all — the refused entry this
+	// surface exists to make visible.
+	fc.paths = map[string]string{
+		"paulca":  "go.tito.io",
+		"bigcorp": "not-deployed-here.example",
+		"acme":    "go.tito.io",
+	}
+	buf := captureStdout(t)
+
+	runDomains([]string{"paths", "-app", "tito", "ti.to"})
+
+	out := buf.String()
+	// It asked the per-host claim door for the hostname it was given.
+	if !strings.HasSuffix(fc.lastPathsPath, "/domains/ti.to") {
+		t.Fatalf("asked for %q, want the per-host claim door for ti.to", fc.lastPathsPath)
+	}
+	for _, want := range []string{
+		"PREFIX", "TARGET",
+		"/acme", "/bigcorp", "/paulca",
+		"go.tito.io", "not-deployed-here.example",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	// Sorted by prefix: a map has no order, and a listing that reshuffles
+	// between calls is one nobody can diff.
+	acme, bigcorp, paulca := strings.Index(out, "/acme"), strings.Index(out, "/bigcorp"), strings.Index(out, "/paulca")
+	if !(acme < bigcorp && bigcorp < paulca) {
+		t.Fatalf("rows are not prefix-sorted (acme=%d bigcorp=%d paulca=%d):\n%s", acme, bigcorp, paulca, out)
+	}
+	// And it says which KIND of state this is. Without that line a reader
+	// takes a published map for what is serving, which is the exact confusion
+	// that makes a refused flip look like a working one.
+	if !strings.Contains(out, "published desired state") || !strings.Contains(out, "carlos routes") {
+		t.Fatalf("stdout does not distinguish published state from what a box serves:\n%s", out)
+	}
+}
+
+// TestRunDomainsPathsSaysSoWhenThereAreNone: a hostname with no prefix map
+// prints a line, not a bare header. An older console sends no `paths` key at
+// all and must read the same way — "this hostname splits no traffic by path"
+// is the true answer for a deployment that has no path routing.
+func TestRunDomainsPathsSaysSoWhenThereAreNone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		paths map[string]string
+	}{
+		{"an empty published map", map[string]string{}},
+		{"a console that predates path routing", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := domainsCLIFixture(t)
+			fc.paths = tc.paths
+			buf := captureStdout(t)
+
+			runDomains([]string{"paths", "-app", "tito", "ti.to"})
+
+			if out := buf.String(); !strings.Contains(out, "splits no traffic by path") {
+				t.Fatalf("stdout = %q, want a line saying there are none", out)
+			}
+		})
+	}
+}
+
 // ---- subprocess: the usage-error / bad-argument paths ---------------------
 
 // TestDomainsCLIUsageErrors drives every domains verb with missing or
 // malshaped arguments as a real subprocess (buildCarlos) — the only way to
 // observe a log.Fatal/os.Exit refusal without killing the test binary.
 // carlosTestEnv masks CARLOS_CREDENTIALS/HOME/CARLOS_CONSOLE and cmd.Dir is
-// a scratch dir (CLAUDE.md's rule), so a case that DID try to dial out would
+// a scratch dir (AGENTS.md's rule), so a case that DID try to dial out would
 // fail on "not logged in", not silently succeed.
 func TestDomainsCLIUsageErrors(t *testing.T) {
 	bin := buildCarlos(t)
@@ -560,6 +716,8 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 		{"detach no app", []string{"domains", "detach", "tickets.example.com"}, "no deployment target configured"},
 		{"detach no positional host", []string{"domains", "detach", "-app", "tito"}, "usage: carlos domains detach"},
 		{"list no app", []string{"domains", "list"}, "no deployment target configured"},
+		{"paths no app", []string{"domains", "paths", "ti.to"}, "no deployment target configured"},
+		{"paths no positional host", []string{"domains", "paths", "-app", "tito"}, "usage: carlos domains paths"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := run(tc.args...)

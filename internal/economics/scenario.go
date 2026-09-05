@@ -31,7 +31,15 @@ type RateCard struct {
 	StorageGBMonthUSD float64            `json:"storage_gb_month_usd"`
 	RequestsPer1kUSD  float64            `json:"requests_per_1k_usd"`
 	EgressGBUSD       float64            `json:"egress_gb_usd"`
-	Overheads         []LineItem         `json:"overheads"`
+	// InterRegionGBUSD is what a byte costs to move between the platform's
+	// own regions — the backhaul leg (#288): a request served through a
+	// region edge leaves the home box for that edge (this rate) and then
+	// the edge for the client (EgressGBUSD, which is what the home box's
+	// metered bytes are priced at). Additive; a scenario saved before it
+	// existed reads as 0 and the model line shows $0 until the operator
+	// sets it — never a silent default price for a cost that is real.
+	InterRegionGBUSD float64    `json:"inter_region_gb_usd,omitempty"`
+	Overheads        []LineItem `json:"overheads"`
 }
 
 // Allocation says how a box's shared cost is split across its tenants.
@@ -136,6 +144,7 @@ func DefaultScenario() Scenario {
 			StorageGBMonthUSD: 0.023,
 			RequestsPer1kUSD:  0.005,
 			EgressGBUSD:       0.09,
+			InterRegionGBUSD:  0.02,
 			Overheads:         []LineItem{{Name: "domains + DNS", USDMonth: 5}},
 		},
 		Allocation: Allocation{Policy: "blend", CPUWeight: 0.5},

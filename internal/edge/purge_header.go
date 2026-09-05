@@ -389,14 +389,67 @@ func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, b
 	// everywhere else on this box. A raw comparison never lets a purge cross a
 	// real account boundary, but it does split one account in two and refuse a
 	// purge between two routes that demonstrably share one key space.
+	// The path-routing exception, and the ONLY place an override crosses an
+	// app boundary.
+	//
+	// When host splits its traffic by path (route_paths) and one of its
+	// prefixes selects THIS route, the edge is already sending some of host's
+	// requests here — and caching the responses under host, because the cache
+	// key is the hostname the browser asked for while this proxy was built
+	// from the target's route. Without this branch the serving app cannot
+	// purge pages it is itself producing: its own Carlos-Purge lands under
+	// rt.Host and hits nothing, and naming host explicitly is refused by the
+	// App check below, because path routing exists precisely to cross an app
+	// boundary (Tito classic and Tito Go are two apps).
+	//
+	// Nothing is granted that is not already true: the edge demonstrably
+	// routes host's traffic to this route, so this route serves pages under
+	// that hostname.
+	//
+	// ACCOUNT is still required, and is checked HERE rather than inherited
+	// from the reconcile pass that writes path rows. That pass does enforce
+	// same-account on a target, but a row written by an older binary, or by
+	// hand, must not be able to reach another tenant's cache — the same
+	// defence-in-depth reasoning the staleness re-read above applies to the
+	// serving side.
+	//
+	// Scoped to the route the prefix map actually names: "host path-routes
+	// somewhere" is not enough, or any app in the account could purge host by
+	// naming it.
+	if rt.App != "" && pathRoutesTo(up, rt.Host) &&
+		release.RouteAccount(up.route) == release.RouteAccount(rt) {
+		return host, true
+	}
+	// App AND Account, both, and App must be a real one: a route with no App
+	// has no releases and no provable tenancy, so ""=="" is not a match — two
+	// unrelated App-less routes on one box must not be able to purge each
+	// other.
 	if rt.App == "" || up.route.App != rt.App ||
 		release.RouteAccount(up.route) != release.RouteAccount(rt) {
 		e.logPurgeIssue("override-tenancy", rt.Host, fmt.Sprintf(
-			"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge never crosses an app or account boundary; the whole declaration is ignored",
-			rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account))
+			"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge crosses an app boundary only when %q path-routes to the serving route, and never crosses an account boundary; the whole declaration is ignored",
+			rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account, truncateForLog(host)))
 		return "", false
 	}
 	return host, true
+}
+
+// pathRoutesTo reports whether any prefix on up selects the route at target.
+//
+// A linear scan of the prefix map, deliberately, rather than a reverse index
+// folded at Reload. It runs only for a response that declares a cross-host
+// Carlos-Purge-Host — rare — and the map is capped at
+// domains.MaxPathsPerClaim, so the worst case is a few thousand string
+// compares on a path that already did a cache write. An index would cost a
+// field on every upstream and fold work on every reload to save that; revisit
+// if purge-declaring responses ever become the common case.
+func pathRoutesTo(up upstream, target string) bool {
+	for _, t := range up.paths {
+		if t == target {
+			return true
+		}
+	}
+	return false
 }
 
 // validPurgeOverrideHost reports whether h is shaped like a host key in the

@@ -48,6 +48,23 @@
 // member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
 //
+// Tenant email (task 17) reads CARLOS_MAIL_OPERATORS (comma-separated
+// addresses; narrows the fleet-operator bit further for the pause/cap
+// door only — see mailOperators' doc comment), CARLOS_MAIL_REGION,
+// CARLOS_MAIL_PLATFORM_SUFFIX, CARLOS_MAIL_DMARC_RUA and
+// CARLOS_MAIL_SNS_TOPIC_ARN. All five are read regardless of whether a mail
+// Provisioner is wired. CARLOS_MAIL_REGION set turns it on: mailBackends
+// constructs a real AWS SES/IAM Provisioner, and every email door stops
+// 404ing (mailProvisionerGate); unset leaves the Provisioner nil, same
+// "config costs nothing to hold ahead of the backend" reasoning as
+// CARLOS_STORE_OPERATORS above. CARLOS_MAIL_PLATFORM_SUFFIX set additionally
+// turns on a Route53 DNS Writer, so CARLOS publishes DNS for domains under
+// that suffix itself rather than handing the member records to publish by
+// hand. Unlike object storage, a construction failure for either (bad
+// region, no AWS credentials, an AWS outage) is logged and leaves the
+// field nil rather than stopping the console from booting — see
+// mailBackends' doc comment.
+//
 // grant/revoke/owners need only CONSOLE_DB.
 package main
 
@@ -57,16 +74,21 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/steering"
 )
 
 func main() {
@@ -236,16 +258,25 @@ func serve() {
 	}
 	st := openConsoleDB()
 	storeProvisioner, storeDeployment := storeBackend()
+	mailDep := mailDeployment()
+	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	srv, err := console.NewServer(console.Config{
-		Origin:           origin,
-		Keymail:          envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry:         envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases:         openStore(),
+		Origin:   origin,
+		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases: openStore(),
+		// The deployment bucket's NAME, from the same variable openStore()
+		// opens it with — /fleet/architecture draws the box -> bucket edge
+		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
+		// correctly draws no bucket node.
+		Bucket:           os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
+		HomeRegion:       strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
 		ReleasePub:       pub,
 		Key:              key,
 		EdgeIPs:          edgeIPs(),
 		SecretsPub:       secretsPub(),
 		AppsDomain:       appsDomain(),
+		SteeringHost:     steeringHost(),
 		RedirectHosts:    redirectHosts(),
 		DenyDomains:      denyDomains(),
 		StoreProvisioner: storeProvisioner,
@@ -257,6 +288,28 @@ func serve() {
 		// Deliberately independent of PLATFORM_APPS_DOMAIN (#167's blind
 		// spot), so it is read raw here rather than folded into appsDomain().
 		DelegationZone: os.Getenv("CARLOS_ACME_DELEGATION_ZONE"),
+		// MailDeployment/MailOperators/MailProvisioner/DNSWriter
+		// (tenant-email task 17): mailBackends above constructs the last
+		// two, and only when the corresponding coordinate is configured —
+		// CARLOS_MAIL_REGION for the SES/IAM Provisioner,
+		// CARLOS_MAIL_PLATFORM_SUFFIX for the Route53 Writer. An unset
+		// deployment (every deployment as of this change) gets both nil,
+		// exactly as before this wiring: no AWS call at boot, every email
+		// door still 404s (mailProvisionerGate). Once a region is set,
+		// mailProvisionerGate opens and the doors route through a real SES
+		// estate; a construction failure there (bad region, missing
+		// credentials, an AWS outage) is logged loudly and leaves the
+		// field nil rather than failing console boot — see mailBackends'
+		// own doc comment for why that direction, unlike storeBackend's,
+		// is deliberate. A nil DNSWriter with a platform suffix set is
+		// also a supported, non-degraded shape on its own: platform email
+		// domains emit records for the member to publish instead of
+		// CARLOS publishing them (mailDeploymentFor's doc comment in
+		// internal/console/apimail.go).
+		MailDeployment:  mailDep,
+		MailOperators:   mailOperators(),
+		MailProvisioner: mailProvisioner,
+		DNSWriter:       dnsWriter,
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -271,9 +324,48 @@ func serve() {
 	// Same placement rule as the alert watcher: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
 	go srv.StartEconomicsPass(context.Background())
+	// The infrastructure inventory pass writes infra/inventory.json for
+	// /fleet/architecture (internal/console/infrapass.go). Same placement
+	// rule as the economics pass: started here, never in NewServer.
+	go srv.StartInfraPass(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("console: listen %s: %v", addr, err)
+	}
 	log.Printf("console: %s listening on %s", origin, addr)
-	log.Fatal(http.ListenAndServe(addr, srv))
+	// ReadHeaderTimeout guards against Slowloris-style slow-header connection
+	// exhaustion — same value and reasoning as internal/edge's public
+	// listeners (edge.go). This console holds no long-lived proxied
+	// connections (no WebSockets), unlike the edge, so unlike the edge it
+	// also sets ReadTimeout: a body-size cap (sesEventMaxBody,
+	// apiShipMaxBytes, …) bounds BYTES, not TIME, and a connection trickling
+	// one byte at a time never trips it. Task 15 added the console's first
+	// unauthenticated body-reading route (sesevents.go) — the SES ingest
+	// endpoint has no login to slow an attacker down before they reach it —
+	// which is what makes a slow-body hold worth closing off here rather
+	// than leaving it as a theoretical gap. 5 minutes is generous enough for
+	// the largest `carlos ship` upload (apiShipMaxBytes, 256 MiB) over a
+	// genuinely slow connection, while still bounding a connection that
+	// would otherwise sit open forever.
+	//
+	// No Addr: the listener above is already open and Serve takes it
+	// directly, so Addr would be a field nothing reads.
+	httpSrv := &http.Server{
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+	}
+	// AFTER the listener is open and the store has migrated (openConsoleDB
+	// and NewServer both ran above), so readiness means what it says. With
+	// console.service declared Type=notify, a build that dies before this
+	// line fails its restart — and the adopt pass rolls the symlink back and
+	// starts the previous version, instead of stamping a build that never
+	// served (internal/release/adopt.go).
+	if err := NotifyReady(); err != nil {
+		log.Printf("console: notifying systemd of readiness: %v", err)
+	}
+	log.Fatal(httpSrv.Serve(ln))
 }
 
 func openConsoleDB() *console.Store {
@@ -346,6 +438,29 @@ func secretsPub() string {
 // DNS record would produce records the reconcile pass skips — and protects
 // — forever. Unset is a legal deployment: the door answers 503 naming the
 // store-mode operator act.
+// steeringHost derives this deployment's DNS-steering hostname —
+// edge.<apps-domain>, the name the steering converger keeps one latency A
+// record per armed edge on (multi-region ingress spec, Part 4) — for the
+// console's custom-domain guidance.
+//
+// The armed test is steering.SteeringZoneID(): the SAME read, with the same
+// validation, that the converger itself performs on the box
+// (internal/host/steering_loop.go). That is deliberate — it is what stops
+// this console advertising a CNAME target no pass maintains. Unset (every
+// deployment today) or malformed leaves this "" and every guidance string
+// stays byte-for-byte the A-record sentence it has always been.
+func steeringHost() string {
+	if steering.SteeringZoneID() == "" {
+		return ""
+	}
+	d := appsDomain()
+	if d == "" {
+		log.Print("console: CARLOS_STEERING_ZONE_ID is set but PLATFORM_APPS_DOMAIN is not — no steering hostname to advertise; custom-domain guidance keeps the A-record form")
+		return ""
+	}
+	return "edge." + d
+}
+
 func appsDomain() string {
 	d := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
 	if d == "" {
@@ -429,6 +544,131 @@ func storeOperators() []string {
 	return out
 }
 
+// mailOperators parses CARLOS_MAIL_OPERATORS (comma-separated addresses) —
+// who may drive the email pause/cap door (apimail.go's handleAPIEmailPause
+// and mailOperator's own doc comment explain why this is a SEPARATE list
+// from the fleet-operator bit console grant -operator sets, not a
+// replacement for it: pausing a tenant's shared sending reputation is a
+// narrower authority than "can see the fleet bill," and a deployment may
+// want to grant the two to different people).
+//
+// Same shape as storeOperators, for the same reason: unset is fail-closed,
+// not fail-open — no addresses means NO fleet operator may drive this
+// door, not "any fleet operator may." That is the right direction for a
+// list whose purpose is a per-tenant abuse brake, not merely a spending
+// gate.
+func mailOperators() []string {
+	var out []string
+	for _, a := range strings.Split(os.Getenv("CARLOS_MAIL_OPERATORS"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// mailDeployment builds the tenant-email half of the console's config from
+// CARLOS_MAIL_* (tenant-email spec §7, §9): the region and platform suffix
+// every mail walk needs, plus the optional DMARC aggregate-report address
+// and SNS topic ARN that feed the bounce/complaint counts mailcounts.go
+// enforces caps against.
+//
+// DELIBERATELY INDEPENDENT OF PLATFORM_APPS_DOMAIN, the same caution
+// DelegationZone's own comment above already applies to a different zone
+// (#167's blind spot): PLATFORM_APPS_DOMAIN is the edge's routing zone,
+// and conflating it with the zone SES sending identities are verified
+// under would repeat the exact class of bug #167 already cost this
+// codebase once, just for a new pair of variables.
+//
+// NOTHING HERE IS FATAL, unlike storeBackend's coordinates, and — unlike
+// the reasoning that used to sit in this comment — that stays true even
+// now that mailBackends actually constructs a Provisioner and DNS writer
+// from Region and PlatformSuffix. A store deployment booted with the wrong
+// region stamps that region into bucket names and IAM policies it then
+// actually creates — a real, misplaced estate the operator is stuck with.
+// A blank or wrong mail Region/PlatformSuffix cannot do that: blank simply
+// leaves mailBackends' constructors uncalled (MailProvisioner/DNSWriter
+// stay nil, mailProvisionerGate's 404 covers the rest, same as a
+// deployment with no mail estate at all), and a WRONG-but-set region fails
+// the SES/STS call inside NewAWSProvisioner instead of silently creating
+// anything — mailBackends logs that failure and leaves the field nil
+// rather than crashing console boot (unlike storeBackend's
+// log.Fatal — see mailBackends' own doc comment for why mail chose the
+// other direction). Garbage still costs an operator a debugging session,
+// just never an AWS estate in the wrong place, which is the asymmetry that
+// keeps these fields non-fatal where storeBackend's are not.
+func mailDeployment() mail.Deployment {
+	return mail.Deployment{
+		Region:         strings.TrimSpace(os.Getenv("CARLOS_MAIL_REGION")),
+		PlatformSuffix: strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_MAIL_PLATFORM_SUFFIX"))),
+		DMARCRua:       strings.TrimSpace(os.Getenv("CARLOS_MAIL_DMARC_RUA")),
+		SNSTopicARN:    strings.TrimSpace(os.Getenv("CARLOS_MAIL_SNS_TOPIC_ARN")),
+	}
+}
+
+// mailBackends constructs the tenant-email Provisioner and DNS Writer from
+// dep's coordinates — the wiring storeBackend has had since issue #55, now
+// extended to mail (task 17, "the last code step before the feature can be
+// exercised against real AWS"). newProvisioner and newWriter are seams for
+// tests: production always passes mail.NewAWSProvisioner and
+// dnsrec.NewRoute53Writer, a test passes a fake that never touches the
+// network.
+//
+// Each half switches on ITS OWN coordinate, independently:
+//
+//   - dep.Region == "" means no SES estate this deployment owns — leave
+//     MailProvisioner nil, call newProvisioner not at all. Every email door
+//     keeps 404ing via mailProvisionerGate, exactly as before this function
+//     existed.
+//   - dep.PlatformSuffix == "" means no zone CARLOS owns to publish into —
+//     leave DNSWriter nil, call newWriter not at all. Platform domains then
+//     emit records for the member to publish themselves instead of CARLOS
+//     publishing them, which is a supported shape
+//     (mailDeploymentFor's doc comment in internal/console/apimail.go), not
+//     a degraded one — so a deployment can have a Provisioner and no
+//     Writer on purpose.
+//
+// A CONSTRUCTION FAILURE IS NOT FATAL, unlike storeBackend's log.Fatal on
+// the same kind of error. Both constructors do network I/O (SES/STS,
+// Route53) and can fail for reasons that have nothing to do with whether
+// the console itself is healthy: no AWS credentials on this box, a bad
+// region, an AWS outage. storeBackend's coordinates get baked into bucket
+// names and IAM policies the moment they are used, so a console that boots
+// with the wrong ones would go on to create a real, misplaced estate —
+// log.Fatal there stops that before it happens. Mail has no equivalent: a
+// failed construction here simply means email stays unavailable, which
+// mailProvisionerGate already reports as a clean 404 to every caller. A
+// console that refuses to start at all because SES was briefly
+// unreachable would take down every OTHER door — apps, domains, routes,
+// billing — over one feature's dependency, which is a far worse outage
+// than email alone being down. So: log loudly, naming what failed and the
+// consequence, leave the field nil, and keep booting.
+func mailBackends(
+	dep mail.Deployment,
+	newProvisioner func(context.Context, string) (mail.Provisioner, error),
+	newWriter func(context.Context) (dnsrec.Writer, error),
+) (mail.Provisioner, dnsrec.Writer) {
+	var provisioner mail.Provisioner
+	if dep.Region != "" {
+		p, err := newProvisioner(context.Background(), dep.Region)
+		if err != nil {
+			log.Printf("console: email doors will refuse — SES provisioner unavailable (region %s): %v", dep.Region, err)
+		} else {
+			provisioner = p
+		}
+	}
+	var writer dnsrec.Writer
+	if dep.PlatformSuffix != "" {
+		w, err := newWriter(context.Background())
+		if err != nil {
+			log.Printf("console: platform email domains will emit records for the member instead of CARLOS publishing them — Route53 DNS writer unavailable: %v", err)
+		} else {
+			writer = w
+		}
+	}
+	return provisioner, writer
+}
+
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the
 // agent's domains reconcile loop reads, so the console's point-your-DNS-here
 // guidance and the agent's DNS health checks can never name different
@@ -464,11 +704,11 @@ func redirectHosts() []string {
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and
 // everything under them, that `carlos domains attach` refuses (issue #151).
 // This is the operator's list of names the console cannot derive on its own:
-// the edge's reserved tunnel hostname, retired console origins, any other
-// platform-managed domain. The console's own origin host and
-// PLATFORM_APPS_DOMAIN are added by the door itself (deniedDomains,
-// internal/console/apidomains.go), so an unset variable is a legal — and
-// still safe — deployment. Blank entries are dropped: an empty string in the
+// retired console origins, any other platform-managed domain. The edge's
+// reserved tunnel hostname is folded in below from CARLOS_TUNNEL_HOST; the
+// console's own origin host and PLATFORM_APPS_DOMAIN are added by the door
+// itself (deniedDomains, internal/console/apidomains.go), so an unset
+// variable is a legal — and still safe — deployment. Blank entries are dropped: an empty string in the
 // list would be a deny entry no hostname could avoid matching.
 func denyDomains() []string {
 	var out []string
@@ -476,6 +716,15 @@ func denyDomains() []string {
 		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
 			out = append(out, d)
 		}
+	}
+	// The fleet hub's reserved hostname (CARLOS_TUNNEL_HOST — the edge's
+	// variable, but host.env is one file per box) is Allowed by the edge and
+	// is no registry route, so no derived deny entry names it; a tenant must
+	// not attach it. #151 made it the operator's job to list; folding it in
+	// here makes the MUST hold without anyone remembering. Env is read at
+	// this layer only, as every other console setting is.
+	if h := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_TUNNEL_HOST"))); h != "" {
+		out = append(out, strings.TrimSuffix(h, "."))
 	}
 	return out
 }

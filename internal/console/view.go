@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/publicsuffix"
+
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -47,6 +49,61 @@ type AppView struct {
 	// is not deploying" a claim the page can back.
 	Mismatched    []MismatchedRoute
 	AllMismatched bool
+	// Pipeline is the app's declared release pipeline (release pipelines v2
+	// §2) — nil for a legacy app that has never opted in, or when the read
+	// failed (best-effort for a VIEW: a page that cannot read the object
+	// degrades to the legacy ladder rather than failing outright; a WRITE
+	// door such as handlePromote reads its own copy and refuses on error
+	// instead, which is the place that distinction is load-bearing).
+	//
+	// Deliberately NOT populated by Assemble (view.go's own tagByRelease
+	// precedent: VersionView.Tag is never read there either — every caller
+	// that wants it joins separately). Assemble builds a whole account's app
+	// list for the account home page, which never renders Ladder or
+	// Pipeline at all; a pipeline read per app there would be a bucket GET
+	// nobody looks at. appPage (server.go) is the one place every APP page
+	// funnels through, so it is the one place that reads this, and rebuilds
+	// Ladder — and corrects each ChannelView's BakedUntil, which the legacy
+	// per-app table below computes and which means nothing for a pipelined
+	// channel's own window (Task 9 review) — once it has one.
+	Pipeline *release.Pipeline
+}
+
+// OneChannelPipeline reports whether this app has opted into a pipeline with
+// exactly one channel — spec §5's "hide the vocabulary entirely" case: no
+// ladder card, no promote form, no channel table on the app's pages at all,
+// only the releases list and the live marker.
+func (v AppView) OneChannelPipeline() bool {
+	return v.Pipeline != nil && len(v.Pipeline.Channels) == 1
+}
+
+// RollbackChannels is the app's OWN declared channels that have somewhere to
+// roll back to — for the one-channel page, which hides the channel table the
+// rollback control normally rides in but must not hide the control itself: a
+// rollback is a pointer write, not channel vocabulary, and a one-channel app
+// is precisely the app with no promotion step to fall back on when a bad
+// build lands (spec §5 hides the VOCABULARY, not the actions).
+//
+// Declared channels only: canary/* is retired, never rolled back (its control
+// is the canary table's Retire button), and a channel the pipeline does not
+// name is not this app's to offer here. A row that failed to read, or has no
+// history, is left out — there is nothing to go back to.
+func (v AppView) RollbackChannels() []ChannelView {
+	if v.Pipeline == nil {
+		return nil
+	}
+	declared := make(map[string]bool, len(v.Pipeline.Channels))
+	for _, c := range v.Pipeline.Channels {
+		declared[c.Name] = true
+	}
+	var out []ChannelView
+	for _, ch := range v.Channels {
+		if ch.Err != "" || !ch.HasHistory || !declared[ch.Name] {
+			continue
+		}
+		out = append(out, ch)
+	}
+	return out
 }
 
 // MismatchedRoute is one route whose stamped account disagrees with the
@@ -71,6 +128,17 @@ func (v AppView) AccountMismatch() bool { return len(v.Mismatched) > 0 }
 type DomainView struct {
 	Domain, Type, DNS, TLS string
 	Guidance               string
+	// State, Reason and Detail are the derived lifecycle words (#299 §2a) —
+	// the SAME three domainState() gives `carlos domains list` and the API
+	// doors, from the same fleet-wide readings, so the console page and the
+	// CLI can never tell a member two stories about one hostname. That was
+	// the whole complaint #299 opened with.
+	//
+	// Empty on a row that has not been through settingsDomains: the shared
+	// view builder (domainView, below) folds one box's own registry copy and
+	// has no fleet fold to derive a state from. Readers must treat "" as
+	// "this build did not derive one here", never as a verdict.
+	State, Reason, Detail string
 	// Claimed is Settings-only (settingsDomains, appsettings.go): true when
 	// this row corresponds to a domain claim this app holds — routed or not
 	// — which is what the Settings page uses to decide whether a detach
@@ -79,30 +147,138 @@ type DomainView struct {
 	Claimed bool
 }
 
-// domainGuidance is the A-record instruction a custom host that is not
-// pointing at this deployment yet gets shown — shared by domainView (a
-// routed custom host) and claimDomainView (a claim with no route yet), so
-// the two rows never drift into different wording for the same instruction.
-func domainGuidance(host string, edgeIPs []string) string {
-	target := "this deployment's edge IP"
-	if len(edgeIPs) > 0 {
-		target = strings.Join(edgeIPs, ", ")
+// Status is the one word the Domains table shows: the derived lifecycle
+// state where there is one, and otherwise the raw DNS word this box
+// stamped. Never both — a Status column and a DNS column side by side would
+// be two answers to one question, which is what #299 was opened about.
+func (d DomainView) Status() string {
+	if d.State != "" {
+		return d.State
 	}
-	return "Point an A record for " + host + " at " + target + ". Checks run every few minutes."
+	return d.DNS
+}
+
+// Explain is the sentence under a Domains row, or "" for no sentence.
+//
+// A healthy row gets none: "live" beside a current renewal date says
+// everything, and a paragraph repeating it under every working domain is
+// noise that trains people to skip the paragraph under the broken one.
+// Everything else gets the state's own detail — the same sentence the CLI
+// prints, verbatim — followed by the DNS instructions when there are any.
+//
+// A row with no state at all keeps exactly today's behaviour: guidance
+// alone. That is the platform-domain rows and anything the shared view
+// builder produced without a fleet fold.
+func (d DomainView) Explain() string {
+	if d.State == "" {
+		return d.Guidance
+	}
+	if d.State == StateLive || d.Detail == "" {
+		return ""
+	}
+	if d.Guidance == "" {
+		return d.Detail
+	}
+	return d.Detail + " " + d.Guidance
+}
+
+// DNSTargets is where this deployment tells a member to point a custom
+// domain. Two facts, threaded together because the guidance is one
+// sentence and needs both: the edge addresses an A record names, and —
+// only on a deployment that STEERS (multi-region ingress spec, Part 4) —
+// the steering hostname a non-apex host may CNAME to instead.
+type DNSTargets struct {
+	// EdgeIPs is PLATFORM_EDGE_IPS unioned with the deployment's live fold
+	// of every box's edges file (Server.edgeIPs). nil is legal: guidance
+	// then says "this deployment's edge IP" rather than inventing an
+	// address.
+	//
+	// Once a deployment steers, this list must name EVERY armed edge's EIP,
+	// not just the local box's: the DNS check that stamps "pointing"
+	// compares a resolved address against it, and a steered name resolves
+	// to whichever edge the resolver is nearest. The fold is what makes
+	// that true without the operator re-setting an env var on every box
+	// each time a region arms — and it is the SAME fold the domains
+	// reconcile pass judges "pointing" with, so what a member is told to do
+	// and what the platform then grades them on cannot drift apart.
+	EdgeIPs []string
+	// SteeringHost is the deployment's steering hostname (edge.<apps-domain>,
+	// itself latency-routed with one record per armed edge). "" — every
+	// deployment that does not set CARLOS_STEERING_ZONE_ID, which is all of
+	// them today — keeps the guidance byte-for-byte what it has always been.
+	SteeringHost string
+}
+
+// domainGuidance is the point-your-DNS-here instruction a custom host that
+// is not pointing at this deployment yet gets shown — shared by domainView
+// (a routed custom host) and claimDomainView (a claim with no route yet), so
+// the two rows never drift into different wording for the same instruction.
+//
+// With steering armed the CNAME is the RECOMMENDED form for a subdomain:
+// it inherits the steering hostname's latency records and its health
+// checks, so visitors reach the nearest healthy edge and a dead edge stops
+// being handed out within ~90s. An apex cannot carry a CNAME at all (the
+// spec's honesty rule, Part 4: "apexes cannot CNAME, so apex guidance
+// remains A-records-to-all-EIPs — round-robin without latency bias,
+// documented as such in attach guidance"), so an apex is told the truth
+// about what its A records do rather than being offered an impossible
+// option. Apex-ness is decided by the public suffix list, not by counting
+// labels: "example.co.uk" is an apex and "app.example.com" is not, and both
+// have three.
+func domainGuidance(host string, t DNSTargets) string {
+	target := "this deployment's edge IP"
+	if len(t.EdgeIPs) > 0 {
+		target = strings.Join(t.EdgeIPs, ", ")
+	}
+	aRecord := "Point an A record for " + host + " at " + target + "."
+	switch {
+	case t.SteeringHost == "":
+		// No steering: exactly the sentence this deployment has always shown.
+	case isApexDomain(host):
+		aRecord += " " + host + " is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias."
+	default:
+		aRecord = "Point a CNAME for " + host + " at " + t.SteeringHost +
+			" — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically." +
+			" An A record at " + target + " works too, but round-robins without latency bias."
+	}
+	return aRecord + " Checks run every few minutes."
+}
+
+// isApexDomain reports whether host is the registrable domain itself — the
+// one place a CNAME is illegal (RFC 1034: a CNAME cannot coexist with the
+// SOA and NS records an apex must carry). golang.org/x/net/publicsuffix is
+// already in this module's dependency set (the edge's IDNA path pulls
+// x/net), and the PSL is the only correct answer here: label counting calls
+// "example.co.uk" a subdomain and would hand an apex a CNAME it cannot use.
+//
+// The error case — EffectiveTLDPlusOne returns one when the name IS a public
+// suffix ("com", "co.uk") or is empty — is treated as an APEX, which keeps
+// guidance on the A-record form for input no member should be attaching
+// anyway. Note what this does NOT do: an unlisted TLD is not an error case.
+// publicsuffix falls back to the implicit "*" rule, so "example.internal"
+// comes back as its own eTLD+1 and reads as an apex, while
+// "app.example.internal" reads as a subdomain and is offered the CNAME —
+// which is the right answer for both, and not extra conservatism.
+func isApexDomain(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	etld1, err := publicsuffix.EffectiveTLDPlusOne(h)
+	if err != nil {
+		return true
+	}
+	return etld1 == h
 }
 
 // claimDomainView folds a domain claim that has no colocated registry row
 // yet into its own Domains placeholder row — an alias claim (which never
 // gets a route row; see domainattach.go) or a first-route claim before the
 // provisioning reconciler has materialized its route.
-func claimDomainView(host string, edgeIPs []string) DomainView {
-	return DomainView{Domain: host, Type: "custom · attaching", Claimed: true, Guidance: domainGuidance(host, edgeIPs)}
+func claimDomainView(host string, t DNSTargets) DomainView {
+	return DomainView{Domain: host, Type: "custom · attaching", Claimed: true, Guidance: domainGuidance(host, t)}
 }
 
-// domainView folds one registry route into its Domains row. edgeIPs is the
-// console's PLATFORM_EDGE_IPS (nil = unknown; guidance then names "this
-// deployment's edge IP" rather than inventing an address).
-func domainView(rt registry.Route, edgeIPs []string) DomainView {
+// domainView folds one registry route into its Domains row. dns carries the
+// deployment's edge addresses and steering hostname (see DNSTargets).
+func domainView(rt registry.Route, dns DNSTargets) DomainView {
 	typ := "custom"
 	if rt.Platform {
 		typ = "platform"
@@ -124,8 +300,11 @@ func domainView(rt registry.Route, edgeIPs []string) DomainView {
 	dv := DomainView{Domain: rt.Host, Type: typ, DNS: rt.DNSStatus, TLS: tls}
 	// Guidance only for custom + non-pointing: platform domains are ours to
 	// fix, and a pointing custom domain needs no pointing instructions.
-	if !rt.Platform && rt.DNSStatus != "pointing" {
-		dv.Guidance = domainGuidance(rt.Host, edgeIPs)
+	// "unresolved" is excluded too — that means OUR lookup failed, not that
+	// the member's record is missing or wrong, so telling them to (re)point
+	// it would blame them for our outage.
+	if !rt.Platform && rt.DNSStatus != "pointing" && rt.DNSStatus != "unresolved" {
+		dv.Guidance = domainGuidance(rt.Host, dns)
 	}
 	return dv
 }
@@ -346,10 +525,11 @@ func openRegistry(path string) (*registry.Registry, error) {
 
 // Assemble builds the view for the given (owned) apps: routes from the
 // registry at regPath, channels from the release store s verified against
-// pub, Domains rows with guidance targeting edgeIPs (nil = unknown). Every
-// app in apps gets an AppView, even an empty one; per-channel failures
-// degrade to ChannelView.Err.
-func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, edgeIPs []string) ([]AppView, error) {
+// pub, Domains rows with guidance targeting dns (the zero value = neither
+// edge addresses nor a steering hostname known). Every app in apps gets an
+// AppView, even an empty one; per-channel failures degrade to
+// ChannelView.Err.
+func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, dns DNSTargets) ([]AppView, error) {
 	ctx := context.Background()
 	reg, err := openRegistry(regPath)
 	if err != nil {
@@ -432,7 +612,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Caps:        capsFor,
 			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
 		})
-		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
+		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, dns))
 	}
 	now := time.Now()
 	sorted := append([]string(nil), apps...)
@@ -464,12 +644,17 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			}
 		}
 		out = append(out, AppView{
-			App:           app,
-			Routes:        byApp[app], // List orders by host already
-			Domains:       domainsByApp[app],
-			Channels:      channels,
-			Canaries:      assembleCanaries(channels, byApp[app]),
-			Ladder:        assembleLadder(channels, byApp[app], now),
+			App:      app,
+			Routes:   byApp[app], // List orders by host already
+			Domains:  domainsByApp[app],
+			Channels: channels,
+			Canaries: assembleCanaries(channels, byApp[app]),
+			// nil pipeline here, always: this Ladder is the legacy shape.
+			// Pipeline itself is deliberately NOT read here — see
+			// AppView.Pipeline's doc comment — so appPage (server.go) is
+			// where a single app's view gets pipeline-aware, and rebuilds
+			// Ladder from the corrected Channels once it has one.
+			Ladder:        assembleLadder(channels, byApp[app], nil, now),
 			Production:    pv,
 			RouteAccount:  mismatch,
 			Mismatched:    mm,
