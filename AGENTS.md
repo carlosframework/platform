@@ -189,6 +189,13 @@ than commit by commit, while the change can still be turned away.
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
   on the production console before this was isolated.
+- **A known-failing test is a defect in its own right.** `log.Fatal` inside
+  an in-process test aborts the whole binary rather than failing the one
+  test, so everything after it silently never runs — and what gets read
+  afterward is the failure COUNT, not the names. A red root package sat
+  "known-failing" for a week while `TestStoreVerbDispatchAndRefusals` hid a
+  stale usage assertion behind it, and CI stayed red on every push with
+  nobody the wiser (discussion #17).
 - **Absence of `apps/<acct>/<app>/pipeline.json` = the legacy ladder**,
   byte-for-byte; new apps get a one-channel `edge` pipeline at create;
   per-channel rules are console-enforced, bake windows box-enforced through
