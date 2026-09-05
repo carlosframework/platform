@@ -49,6 +49,11 @@ type clamavScanner struct {
 	s3       scanS3API
 	engine   streamScanner
 	maxBytes int64
+	// signer is what makes a tag a verdict. See scantag.go: the app can write
+	// these tags on some gateways whatever the IAM policy says, so authenticity
+	// and not write-permission is the property. Never nil in a running
+	// deployment — the console refuses to construct a scanner without one.
+	signer *TagSigner
 }
 
 var _ Scanner = (*clamavScanner)(nil)
@@ -63,7 +68,13 @@ var _ Scanner = (*clamavScanner)(nil)
 // because a scanner is restarting would be a far worse outage than the one it
 // prevents. An unreachable engine surfaces through Provenance, which is what
 // `carlos store scan status` reports, and fails the pass loudly per tick.
-func NewClamAVScanner(ctx context.Context, region, endpoint, socket string, maxBytes int64) (Scanner, error) {
+func NewClamAVScanner(ctx context.Context, region, endpoint, socket string, maxBytes int64, signer *TagSigner) (Scanner, error) {
+	if signer == nil {
+		// A scanner with no signer would write verdicts nothing can verify and
+		// read every forgery as genuine. Refuse at construction, where an
+		// operator sees it, rather than at the first tag.
+		return nil, ErrNoTagKey
+	}
 	s3c, err := S3ClientFor(ctx, region, endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: clamav scanner: %w", err)
@@ -72,6 +83,7 @@ func NewClamAVScanner(ctx context.Context, region, endpoint, socket string, maxB
 		s3:       s3c,
 		engine:   clamd.New(socket, clamd.Timeouts{}),
 		maxBytes: maxBytes,
+		signer:   signer,
 	}, nil
 }
 
@@ -121,7 +133,7 @@ func (c *clamavScanner) Enforcement() DenyTag {
 // choose. A tag whose recorded version does not match reads as unknown, and
 // the sweep scans it again.
 func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string) (Verdict, error) {
-	verdict, taggedVersion, err := c.readTag(ctx, bucket, key)
+	verdict, taggedVersion, at, stale, err := c.readSignedTag(ctx, bucket, key)
 	if err != nil {
 		return VerdictUnknown, err
 	}
@@ -130,7 +142,27 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string
 		// transport failure, and it must not fail the pass.
 		return VerdictDenied, nil
 	}
-	return c.interpretForSweep(verdict, taggedVersion, version), nil
+	out := c.interpretForSweep(verdict, taggedVersion, version)
+	if stale && out == verdict && verdict != "" {
+		// A verdict issued under the previous key, still valid, still about
+		// these bytes. Re-sign it so the old key can eventually be dropped —
+		// WITHOUT rescanning, and WITHOUT moving carlos-scan-at, because a
+		// re-sign judges nothing and must not claim a fresh scan.
+		c.resign(ctx, bucket, key, taggedVersion, verdict, at)
+	}
+	return out, nil
+}
+
+// resign rewrites the signature of an existing verdict under the current key.
+//
+// Best effort, deliberately. The verdict is already valid under the previous
+// key, so the cost of failing is that it is re-signed on some later tick;
+// returning an error here would abandon the whole page over a housekeeping
+// write and stall every object behind this one.
+func (c *clamavScanner) resign(ctx context.Context, bucket, key, version string, v Verdict, at string) {
+	if _, err := c.tagWith(ctx, bucket, key, version, v, at); err != nil {
+		log.Printf("objstore: could not re-sign %s/%s under the current tag key (it stays valid under the previous one): %v", bucket, key, err)
+	}
 }
 
 // readTag is the one place tags are read, shared by Verdict and Status so the
@@ -140,30 +172,62 @@ func (c *clamavScanner) Verdict(ctx context.Context, bucket, key, version string
 // A denied read comes back as (VerdictDenied, "", nil): unreadable tags are a
 // fact about the object.
 func (c *clamavScanner) readTag(ctx context.Context, bucket, key string) (Verdict, string, error) {
+	v, ver, _, _, err := c.readSignedTag(ctx, bucket, key)
+	return v, ver, err
+}
+
+// readSignedTag is readTag with the two extra facts the re-signing path needs:
+// the recorded timestamp, and whether the signature that vouched for all of it
+// was issued under the PREVIOUS key.
+//
+// THIS IS THE TRUST BOUNDARY. Everything above it — Verdict, Status, the
+// sweep, the drain, the status door — is reading a claim that has already been
+// checked against the deployment's key. An unsigned or badly signed tag does
+// not come back as a suspicious verdict to be handled carefully somewhere
+// else; it comes back as no verdict at all, which is the same answer as a bare
+// object and produces the same behaviour: scan it.
+func (c *clamavScanner) readSignedTag(ctx context.Context, bucket, key string) (verdict Verdict, version, at string, stale bool, err error) {
 	out, err := c.s3.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
 		Bucket: &bucket,
 		Key:    &key,
 	})
 	if err != nil {
 		if isGone(err) {
-			return VerdictUnknown, "", ErrObjectGone
+			return VerdictUnknown, "", "", false, ErrObjectGone
 		}
 		if isDenied(err) {
-			return VerdictDenied, "", nil
+			return VerdictDenied, "", "", false, nil
 		}
-		return VerdictUnknown, "", fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
+		return VerdictUnknown, "", "", false, fmt.Errorf("objstore: read tags %s/%s: %w", bucket, key, err)
 	}
 
-	var verdict, taggedVersion string
+	var raw, sig string
 	for _, t := range out.TagSet {
 		switch aws2s(t.Key) {
 		case TagVerdict:
-			verdict = aws2s(t.Value)
+			raw = aws2s(t.Value)
 		case TagVersion:
-			taggedVersion = aws2s(t.Value)
+			version = aws2s(t.Value)
+		case TagAt:
+			at = aws2s(t.Value)
+		case TagSignature:
+			sig = aws2s(t.Value)
 		}
 	}
-	return Verdict(verdict), taggedVersion, nil
+	if raw == "" {
+		return "", "", "", false, nil
+	}
+	ok, stale := c.signer.Verify(scanFacts{
+		bucket: bucket, key: key, version: version, verdict: raw, at: at,
+	}, sig)
+	if !ok {
+		// Somebody else wrote this. On several gateways an app CAN, whatever
+		// the IAM policy says, so this is the expected shape of an attack and
+		// not an anomaly to shout about. Report exactly what a bare object
+		// reports.
+		return "", "", "", false, nil
+	}
+	return Verdict(raw), version, at, stale, nil
 }
 
 // interpretForSweep applies the SWEEP's reading of a tag: unknown when it does
@@ -337,10 +401,25 @@ func verdictFor(s clamd.Status) Verdict {
 // that is still using them for lifecycle rules or cost allocation. Replacing
 // the set blindly would delete them, silently, on first scan.
 func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v Verdict) (recorded bool, err error) {
+	// The timestamp is minted HERE, once, and threaded through — it goes in a
+	// tag and into the signature over it, and two calls to time.Now() would
+	// produce a signature over a moment the tag does not record.
+	return c.tagWith(ctx, bucket, key, version, v, time.Now().UTC().Format(time.RFC3339))
+}
+
+// tagWith writes a verdict stamped with a GIVEN time, so that re-signing an
+// existing verdict after a key rotation can keep the moment the bytes were
+// actually judged. tag() supplies now; resign() supplies what was already
+// there.
+func (c *clamavScanner) tagWith(ctx context.Context, bucket, key, version string, v Verdict, at string) (recorded bool, err error) {
 	scanTagSet := []s3types.Tag{
 		{Key: s2aws(TagVerdict), Value: s2aws(string(v))},
 		{Key: s2aws(TagVersion), Value: s2aws(version)},
-		{Key: s2aws(TagAt), Value: s2aws(time.Now().UTC().Format(time.RFC3339))},
+		{Key: s2aws(TagAt), Value: s2aws(at)},
+		// The one that makes the other three mean something.
+		{Key: s2aws(TagSignature), Value: s2aws(c.signer.Sign(scanFacts{
+			bucket: bucket, key: key, version: version, verdict: string(v), at: at,
+		}))},
 	}
 	// OURS FIRST, so that truncating to the limit below drops foreign tags
 	// and never one of the three this whole mechanism exists to write.
@@ -405,6 +484,11 @@ func (c *clamavScanner) tag(ctx context.Context, bucket, key, version string, v 
 		}
 		log.Printf("objstore: %s/%s is infected and carries %d foreign tags — evicting %d of them so the verdict can be recorded and enforcement can see it",
 			bucket, key, len(set)-len(scanTagSet), len(set)-maxObjectTags)
+		// set[:maxObjectTags] keeps OUR tags, which are first, and as many
+		// foreign ones as still fit. The room left for a tenant is
+		// maxObjectTags-len(scanTagSet) — derived, because it changed from
+		// three to four the moment the signature tag landed and a hardcoded
+		// number would have quietly started writing an eleven-tag set.
 		set = set[:maxObjectTags]
 	}
 
@@ -424,7 +508,7 @@ const maxObjectTags = 10
 // isScanTag is the set this scanner owns and may overwrite. Everything else on
 // the object belongs to whoever put it there.
 func isScanTag(key string) bool {
-	return key == TagVerdict || key == TagVersion || key == TagAt
+	return key == TagVerdict || key == TagVersion || key == TagAt || key == TagSignature
 }
 
 // normalizeETag strips the quotes S3 wraps an ETag in. The listing and the tag

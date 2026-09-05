@@ -129,7 +129,7 @@ func TestClamAVSkipsOversizeWithoutFetching(t *testing.T) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
 	eng := &fakeEngine{}
-	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 10}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: eng, maxBytes: 10}
 
 	v, _, err := c.Scan(context.Background(), "b", "big.iso", "abc", 11)
 	if err != nil {
@@ -160,7 +160,7 @@ func TestClamAVTagsVerdictWithETag(t *testing.T) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}
-	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: eng, maxBytes: 1 << 20}
 
 	v, _, err := c.Scan(context.Background(), "b", "k", "d41d8cd9@2026-09-01T10:00:00Z", 5)
 	if err != nil {
@@ -189,7 +189,7 @@ func TestClamAVDialFailureWritesNoVerdict(t *testing.T) {
 		return objectBody("hello"), nil
 	}
 	eng := &fakeEngine{err: errors.New("dial unix /run/clamav/clamd.ctl: connection refused")}
-	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: eng, maxBytes: 1 << 20}
 
 	v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 	if err == nil {
@@ -213,7 +213,7 @@ func TestClamAVSizeExceededMapsToSkipped(t *testing.T) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusSizeExceeded}}
-	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 0} // no local ceiling: the engine's own
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: eng, maxBytes: 0} // no local ceiling: the engine's own
 
 	v, _, err := c.Scan(context.Background(), "b", "k", "e", 999)
 	if err != nil {
@@ -241,7 +241,7 @@ func TestClamAVEngineErrorIsRecordedAsFailed(t *testing.T) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusError, Raw: "stream: broken ERROR"}}
-	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: eng, maxBytes: 1 << 20}
 
 	v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 	if err != nil {
@@ -266,7 +266,7 @@ func TestClamAVInfectedVerdictMatchesEnforcementTag(t *testing.T) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
 	eng := &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Signature"}}
-	c := &clamavScanner{s3: s3, engine: eng, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: eng, maxBytes: 1 << 20}
 
 	if _, _, err := c.Scan(context.Background(), "b", "k", "e", 6); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestClamAVVerdictIgnoresStaleETag(t *testing.T) {
 	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
 		return taggingOutput(TagVerdict, "clean", TagVersion, "old-etag"), nil
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	v, err := c.Verdict(context.Background(), "b", "k", "new-etag")
 	if err != nil {
@@ -341,7 +341,7 @@ func TestClamAVUntaggedObjectIsUnknown(t *testing.T) {
 	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
 		return taggingOutput(), nil
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	v, err := c.Verdict(context.Background(), "b", "k", "e")
 	if err != nil {
@@ -357,7 +357,7 @@ func TestClamAVUntaggedObjectIsUnknown(t *testing.T) {
 // alternative, whose per-bucket plans cap at 25 per account per Region.
 func TestClamAVAttachesNothingToTheBucket(t *testing.T) {
 	ctx := context.Background()
-	c := &clamavScanner{s3: &stubScanS3{t: t}, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: &stubScanS3{t: t}, engine: &fakeEngine{}}
 
 	if err := c.EnsureEnabled(ctx, "b"); err != nil {
 		t.Fatal(err)
@@ -378,7 +378,7 @@ func TestClamAVAttachesNothingToTheBucket(t *testing.T) {
 // without a database version is not evidence of anything.
 func TestClamAVProvenanceCarriesSignatureVersion(t *testing.T) {
 	eng := &fakeEngine{version: "ClamAV 1.4.1/27500/Mon Sep  1 08:00:00 2026"}
-	c := &clamavScanner{s3: &stubScanS3{t: t}, engine: eng}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: &stubScanS3{t: t}, engine: eng}
 
 	engine, version, err := c.Provenance(context.Background())
 	if err != nil {
@@ -418,7 +418,7 @@ func TestClamAVUnreadableObjectIsDeniedNotAPassFailure(t *testing.T) {
 				wrote = tagsOf(in)
 				return &awss3.PutObjectTaggingOutput{}, nil
 			}
-			c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+			c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
 			v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 			if err != nil {
@@ -445,7 +445,7 @@ func TestClamAVDeletedObjectIsGone(t *testing.T) {
 	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 		return nil, apiErr("NoSuchKey")
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
 	if _, _, err := c.Scan(context.Background(), "b", "k", "e", 5); !errors.Is(err, ErrObjectGone) {
 		t.Fatalf("err = %v, want ErrObjectGone", err)
@@ -459,7 +459,7 @@ func TestClamAVUnreadableTagsAreDenied(t *testing.T) {
 	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
 		return nil, apiErr("AccessDenied")
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	v, err := c.Verdict(context.Background(), "b", "k", "e")
 	if err != nil {
@@ -477,7 +477,7 @@ func TestClamAVTransportErrorStillFailsThePass(t *testing.T) {
 	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
 		return nil, apiErr("InternalError")
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
 	v, _, err := c.Scan(context.Background(), "b", "k", "e", 5)
 	if err == nil {
@@ -504,7 +504,7 @@ func TestClamAVPreservesForeignTags(t *testing.T) {
 		wrote = tagsOf(in)
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
 	if _, _, err := c.Scan(context.Background(), "b", "k", "fresh", 5); err != nil {
 		t.Fatal(err)
@@ -528,11 +528,10 @@ func TestClamAVPreservesForeignTags(t *testing.T) {
 func TestClamAVDeniedAndFailedAreReIssuedNotInherited(t *testing.T) {
 	for _, stuck := range []Verdict{VerdictDenied, VerdictFailed} {
 		t.Run(string(stuck), func(t *testing.T) {
+			sg := testSigner(t, "test-key", "")
 			s3 := &stubScanS3{t: t}
-			s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
-				return taggingOutput(TagVerdict, string(stuck), TagVersion, "v1"), nil
-			}
-			c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+			s3.allowTagRead(signedTagPairs(t, sg, "b", "k", "v1", stuck)...)
+			c := &clamavScanner{signer: sg, s3: s3, engine: &fakeEngine{}}
 
 			v, err := c.Verdict(context.Background(), "b", "k", "v1")
 			if err != nil {
@@ -548,11 +547,10 @@ func TestClamAVDeniedAndFailedAreReIssuedNotInherited(t *testing.T) {
 	// that have not changed.
 	for _, keep := range []Verdict{VerdictClean, VerdictInfected, VerdictSkipped} {
 		t.Run(string(keep), func(t *testing.T) {
+			sg := testSigner(t, "test-key", "")
 			s3 := &stubScanS3{t: t}
-			s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
-				return taggingOutput(TagVerdict, string(keep), TagVersion, "v1"), nil
-			}
-			c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+			s3.allowTagRead(signedTagPairs(t, sg, "b", "k", "v1", keep)...)
+			c := &clamavScanner{signer: sg, s3: s3, engine: &fakeEngine{}}
 			v, err := c.Verdict(context.Background(), "b", "k", "v1")
 			if err != nil {
 				t.Fatal(err)
@@ -576,7 +574,7 @@ func TestClamAVDoesNotBlindWriteWhenTagReadFails(t *testing.T) {
 	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
 		return nil, apiErr("SlowDown")
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
 	if _, _, err := c.Scan(context.Background(), "b", "k", "v1", 5); err == nil {
 		t.Fatal("an unreadable tag set was written over anyway")
@@ -597,7 +595,7 @@ func TestClamAVSkipsTagWriteRatherThanStallAtTheTagLimit(t *testing.T) {
 		return objectBody("hello"), nil
 	}
 	s3.allowTagRead(foreign...)
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
 	v, _, err := c.Scan(context.Background(), "b", "k", "v1", 5)
 	if err != nil {
@@ -622,7 +620,7 @@ func TestStatusReturnsObjectSoCallerCanScan(t *testing.T) {
 	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
 		return taggingOutput(), nil // no tag yet
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	v, obj, err := c.Status(context.Background(), "b", "k")
 	if err != nil {
@@ -648,12 +646,11 @@ func TestStatusDoesNotApplyTheReIssueRule(t *testing.T) {
 
 	for _, stuck := range []Verdict{VerdictDenied, VerdictFailed} {
 		t.Run(string(stuck), func(t *testing.T) {
+			sg := testSigner(t, "test-key", "")
 			s3 := &stubScanS3{t: t}
 			s3.headOK("abc", mod, 10)
-			s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
-				return taggingOutput(TagVerdict, string(stuck), TagVersion, version), nil
-			}
-			c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+			s3.allowTagRead(signedTagPairs(t, sg, "b", "k", version, stuck)...)
+			c := &clamavScanner{signer: sg, s3: s3, engine: &fakeEngine{}}
 
 			// Status: as written.
 			got, _, err := c.Status(context.Background(), "b", "k")
@@ -686,7 +683,7 @@ func TestStatusIgnoresStaleTag(t *testing.T) {
 		return taggingOutput(TagVerdict, "clean",
 			TagVersion, ScanObject{ETag: "old-etag", Modified: mod}.Version()), nil
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	v, _, err := c.Status(context.Background(), "b", "k")
 	if err != nil {
@@ -723,7 +720,7 @@ func TestStatusOnDeniedHead(t *testing.T) {
 	s3.headObject = func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error) {
 		return nil, apiErr("AccessDenied")
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	v, obj, err := c.Status(context.Background(), "b", "k")
 	if err != nil {
@@ -742,7 +739,7 @@ func TestStatusOnMissingObject(t *testing.T) {
 	s3.headObject = func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error) {
 		return nil, apiErr("NotFound")
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}}
 
 	if _, _, err := c.Status(context.Background(), "b", "k"); !errors.Is(err, ErrObjectGone) {
 		t.Fatalf("err = %v, want ErrObjectGone", err)
@@ -763,7 +760,7 @@ func TestScanReportsUnrecordedAtTheTagLimit(t *testing.T) {
 		return objectBody("hello"), nil
 	}
 	s3.allowTagRead(foreign...)
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
 	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
 	if err != nil {
@@ -787,7 +784,7 @@ func TestScanReportsRecordedOnTheOrdinaryPath(t *testing.T) {
 	s3.putTagging = func(*awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
 	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
 	if err != nil || v != VerdictClean || !recorded {
@@ -806,7 +803,7 @@ func TestScanDeniedIsNeverRecorded(t *testing.T) {
 	s3.putTagging = func(*awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{}, maxBytes: 1 << 20}
 
 	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
 	if err != nil || v != VerdictDenied {
@@ -852,7 +849,7 @@ func TestInfectedIsRecordedEvenWhenForeignTagsCrowdItOut(t *testing.T) {
 		written = in.Tagging.TagSet
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
-	c := &clamavScanner{
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""),
 		s3:       s3,
 		engine:   &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Test"}},
 		maxBytes: 1 << 20,
@@ -904,7 +901,7 @@ func TestInfectedEvictsOnlyAsManyForeignTagsAsItMustNot(t *testing.T) {
 		written = in.Tagging.TagSet
 		return &awss3.PutObjectTaggingOutput{}, nil
 	}
-	c := &clamavScanner{
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""),
 		s3:       s3,
 		engine:   &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Test"}},
 		maxBytes: 1 << 20,
@@ -919,8 +916,16 @@ func TestInfectedEvictsOnlyAsManyForeignTagsAsItMustNot(t *testing.T) {
 			kept++
 		}
 	}
-	// Ten minus our three.
-	if want := maxObjectTags - 3; kept != want {
+	// Ten minus however many WE own — derived, because that number went from
+	// three to four when the signature tag landed and a literal would have
+	// silently started asserting an eleven-tag write.
+	var owned int
+	for _, tg := range written {
+		if isScanTag(aws2s(tg.Key)) {
+			owned++
+		}
+	}
+	if want := maxObjectTags - owned; kept != want {
 		t.Fatalf("kept %d foreign tags, want %d — evict the minimum the limit forces, not all of them:\n%v", kept, want, written)
 	}
 }
@@ -938,7 +943,7 @@ func TestCleanStillYieldsToForeignTagsAtTheLimit(t *testing.T) {
 		return objectBody("hello"), nil
 	}
 	s3.allowTagRead(foreign...)
-	c := &clamavScanner{s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
+	c := &clamavScanner{signer: testSigner(t, "test-key", ""), s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}}, maxBytes: 1 << 20}
 
 	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
 	if err != nil {
@@ -946,5 +951,301 @@ func TestCleanStillYieldsToForeignTagsAtTheLimit(t *testing.T) {
 	}
 	if v != VerdictClean || recorded {
 		t.Fatalf("clean = %q recorded=%v, want clean and unrecorded — a tenant's tags outrank one avoided re-scan", v, recorded)
+	}
+}
+
+// THE FORGERY THE IAM DENYS CANNOT REACH, refused at the only place that
+// matters: the read.
+//
+// A POST-policy form upload sets carlos-scan freely on MinIO with every Deny
+// in place, because no IAM condition key describes a form upload. So the app
+// CAN write these three tags. What it cannot do is make them mean anything:
+// without a signature this deployment issued, readTag reports no verdict and
+// the object is scanned like any other.
+//
+// This is the test that would have caught all four of the tagging defects at
+// once, and it does not care which route the tag arrived by.
+func TestForgedTagWithoutASignatureIsNotAVerdict(t *testing.T) {
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.headObject = func(*awss3.HeadObjectInput) (*awss3.HeadObjectOutput, error) {
+		return &awss3.HeadObjectOutput{ETag: s2aws(`"etag1"`)}, nil
+	}
+	// Exactly what an app can write for itself, and nothing else.
+	s3.allowTagRead(TagVerdict, string(VerdictClean), TagVersion, "v1", TagAt, "2026-09-05T00:00:00Z")
+	c := &clamavScanner{
+		s3:       s3,
+		engine:   &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}},
+		maxBytes: 1 << 20,
+		signer:   testSigner(t, "deployment-key", ""),
+	}
+
+	v, err := c.Verdict(context.Background(), "b", "k", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictUnknown {
+		t.Fatalf("verdict = %q for an unsigned tag, want unknown — an app just marked its own object clean", v)
+	}
+
+	// And Status, the door's read, must agree. Two readers of one tag that
+	// disagree about whether it is a verdict is the drift readTag exists to
+	// prevent.
+	st, _, err := c.Status(context.Background(), "b", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st != VerdictUnknown {
+		t.Fatalf("Status = %q for an unsigned tag, want unknown", st)
+	}
+}
+
+// A signature that is present but not ours — a random value, or one lifted
+// from a different object — is the same answer.
+func TestForgedSignatureIsNotAVerdict(t *testing.T) {
+	signer := testSigner(t, "deployment-key", "")
+	// A signature legitimately issued for a DIFFERENT object, copied across.
+	lifted := signer.Sign(scanFacts{
+		bucket: "b", key: "other", version: "v1",
+		verdict: string(VerdictClean), at: "2026-09-05T00:00:00Z",
+	})
+
+	for _, tc := range []struct{ name, sig string }{
+		{"rubbish", "not-a-signature"},
+		{"another object's", lifted},
+		{"an empty value", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3 := &stubScanS3{t: t}
+			s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+				return objectBody("hello"), nil
+			}
+			s3.allowTagRead(
+				TagVerdict, string(VerdictClean),
+				TagVersion, "v1",
+				TagAt, "2026-09-05T00:00:00Z",
+				TagSignature, tc.sig,
+			)
+			c := &clamavScanner{
+				s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}},
+				maxBytes: 1 << 20, signer: signer,
+			}
+			v, err := c.Verdict(context.Background(), "b", "k", "v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v != VerdictUnknown {
+				t.Fatalf("verdict = %q, want unknown", v)
+			}
+		})
+	}
+}
+
+// The positive half: a verdict this scanner wrote is read back and trusted, so
+// the whole mechanism does not simply refuse everything. Without this the two
+// tests above are satisfied by a readTag that always returns unknown.
+func TestAVerdictThisScannerWroteIsTrusted(t *testing.T) {
+	signer := testSigner(t, "deployment-key", "")
+	var written []s3types.Tag
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead()
+	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		written = in.Tagging.TagSet
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{
+		s3: s3, engine: &fakeEngine{res: clamd.Result{Status: clamd.StatusClean}},
+		maxBytes: 1 << 20, signer: signer,
+	}
+
+	v, recorded, err := c.Scan(context.Background(), "b", "k", "v1", 5)
+	if err != nil || v != VerdictClean || !recorded {
+		t.Fatalf("Scan = %q recorded=%v err=%v", v, recorded, err)
+	}
+	if len(written) != 4 {
+		t.Fatalf("wrote %d tags, want four — the verdict, the version, the time and the signature over them:\n%v", len(written), written)
+	}
+
+	// Read it back through the real path: what was written IS what the next
+	// read sees, which is the round trip the whole mechanism depends on.
+	s3.getTagging = func(*awss3.GetObjectTaggingInput) (*awss3.GetObjectTaggingOutput, error) {
+		return &awss3.GetObjectTaggingOutput{TagSet: written}, nil
+	}
+	got, err := c.Verdict(context.Background(), "b", "k", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != VerdictClean {
+		t.Fatalf("reading back a verdict this scanner just wrote = %q, want clean", got)
+	}
+}
+
+// ROTATION. A verdict signed under the previous key is still a verdict — the
+// alternative is that rotating the key rescans every object in every store at
+// once — and the sweep re-signs it under the current key so the old one can
+// eventually be dropped.
+//
+// The re-sign must NOT move carlos-scan-at. That timestamp is when the bytes
+// were judged, and a rotation judges nothing; moving it would silently make
+// every verdict look freshly scanned and destroy the one field an auditor
+// reads to ask "how old is this answer".
+func TestRotationResignsWithoutRescanningOrMovingTheTimestamp(t *testing.T) {
+	old := testSigner(t, "old-key", "")
+	rotated := testSigner(t, "new-key", "old-key")
+
+	const at = "2026-09-05T00:00:00Z"
+	stale := old.Sign(scanFacts{
+		bucket: "b", key: "k", version: "v1", verdict: string(VerdictClean), at: at,
+	})
+
+	var written []s3types.Tag
+	s3 := &stubScanS3{t: t}
+	s3.allowTagRead(
+		TagVerdict, string(VerdictClean),
+		TagVersion, "v1",
+		TagAt, at,
+		TagSignature, stale,
+	)
+	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		written = in.Tagging.TagSet
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	// getObject is deliberately unset: reaching the engine at all fails the
+	// test, which is how "without rescanning" is asserted rather than assumed.
+	c := &clamavScanner{s3: s3, engine: nil, maxBytes: 1 << 20, signer: rotated}
+
+	v, err := c.Verdict(context.Background(), "b", "k", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != VerdictClean {
+		t.Fatalf("verdict = %q under the previous key, want clean — a rotation must not invalidate stored verdicts", v)
+	}
+	if written == nil {
+		t.Fatal("nothing was re-signed, so the previous key could never be dropped")
+	}
+
+	var gotAt, gotSig string
+	for _, tg := range written {
+		switch aws2s(tg.Key) {
+		case TagAt:
+			gotAt = aws2s(tg.Value)
+		case TagSignature:
+			gotSig = aws2s(tg.Value)
+		}
+	}
+	if gotAt != at {
+		t.Fatalf("carlos-scan-at moved to %q — a re-sign judges nothing and must not claim a fresh scan", gotAt)
+	}
+	if gotSig == stale {
+		t.Fatal("the signature was rewritten unchanged, still under the old key")
+	}
+	if ok, wasStale := rotated.Verify(scanFacts{
+		bucket: "b", key: "k", version: "v1", verdict: string(VerdictClean), at: at,
+	}, gotSig); !ok || wasStale {
+		t.Fatalf("the re-signed value does not verify under the current key (ok=%v stale=%v)", ok, wasStale)
+	}
+}
+
+// A re-sign that cannot be written must not fail the sweep. The verdict is
+// still valid under the previous key; the worst case is that it is re-signed
+// on a later tick, and failing the page over it would stall every object
+// behind this one.
+func TestAFailedResignDoesNotFailTheSweep(t *testing.T) {
+	old := testSigner(t, "old-key", "")
+	rotated := testSigner(t, "new-key", "old-key")
+	const at = "2026-09-05T00:00:00Z"
+
+	s3 := &stubScanS3{t: t}
+	s3.allowTagRead(
+		TagVerdict, string(VerdictClean), TagVersion, "v1", TagAt, at,
+		TagSignature, old.Sign(scanFacts{bucket: "b", key: "k", version: "v1", verdict: string(VerdictClean), at: at}),
+	)
+	s3.putTagging = func(*awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		return nil, errors.New("the bucket had a bad moment")
+	}
+	c := &clamavScanner{s3: s3, engine: nil, maxBytes: 1 << 20, signer: rotated}
+
+	v, err := c.Verdict(context.Background(), "b", "k", "v1")
+	if err != nil {
+		t.Fatalf("a failed re-sign failed the sweep: %v", err)
+	}
+	if v != VerdictClean {
+		t.Fatalf("verdict = %q, want clean", v)
+	}
+}
+
+// Four owned tags, not three, so the room left for a tenant's own is six.
+// 63e80cc computed this from a hardcoded 3; a fourth tag silently made that
+// wrong in the direction of writing an eleven-tag set S3 would reject.
+func TestInfectedEvictionAccountsForTheSignatureTag(t *testing.T) {
+	var foreign []string
+	for i := 0; i < 8; i++ {
+		foreign = append(foreign, "own-"+string(rune('a'+i)), "v")
+	}
+	var written []s3types.Tag
+	s3 := &stubScanS3{t: t}
+	s3.getObject = func(*awss3.GetObjectInput) (*awss3.GetObjectOutput, error) {
+		return objectBody("hello"), nil
+	}
+	s3.allowTagRead(foreign...)
+	s3.putTagging = func(in *awss3.PutObjectTaggingInput) (*awss3.PutObjectTaggingOutput, error) {
+		written = in.Tagging.TagSet
+		return &awss3.PutObjectTaggingOutput{}, nil
+	}
+	c := &clamavScanner{
+		s3:       s3,
+		engine:   &fakeEngine{res: clamd.Result{Status: clamd.StatusInfected, Signature: "Eicar-Test"}},
+		maxBytes: 1 << 20,
+		signer:   testSigner(t, "deployment-key", ""),
+	}
+	if _, _, err := c.Scan(context.Background(), "b", "k", "v1", 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(written) > maxObjectTags {
+		t.Fatalf("wrote %d tags, over S3's limit of %d", len(written), maxObjectTags)
+	}
+	var kept int
+	for _, tg := range written {
+		if !isScanTag(aws2s(tg.Key)) {
+			kept++
+		}
+	}
+	if want := maxObjectTags - 4; kept != want {
+		t.Fatalf("kept %d foreign tags, want %d — four owned tags now, not three:\n%v", kept, want, written)
+	}
+}
+
+// The signature tag is the scanner's own, so a re-scan replaces it rather than
+// treating it as a tenant's and preserving it. A stale signature left beside a
+// fresh verdict is a verdict that will not verify.
+func TestSignatureTagIsOwnedByTheScanner(t *testing.T) {
+	if !isScanTag(TagSignature) {
+		t.Fatal("the signature tag is not in isScanTag — a re-scan would preserve the old one beside a new verdict")
+	}
+}
+
+// signedTagPairs is a tag set as the scanner itself would have written it:
+// verdict, version, time, and a signature over all of it.
+//
+// Every test that asserts on how a verdict READS has to build one of these
+// now. An unsigned set is not a weaker verdict, it is not a verdict — which is
+// the entire point of the mechanism, and is why hand-written tag sets stopped
+// working the moment signing landed.
+func signedTagPairs(t *testing.T, sg *TagSigner, bucket, key, version string, v Verdict) []string {
+	t.Helper()
+	const at = "2026-09-05T00:00:00Z"
+	return []string{
+		TagVerdict, string(v),
+		TagVersion, version,
+		TagAt, at,
+		TagSignature, sg.Sign(scanFacts{
+			bucket: bucket, key: key, version: version, verdict: string(v), at: at,
+		}),
 	}
 }

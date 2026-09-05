@@ -778,7 +778,31 @@ func storeScannerFor(d objstore.Deployment) (objstore.Scanner, bool) {
 		log.Fatal("console: a clamd address is configured but CARLOS_STORE_BACKEND is not — there are no object stores on this deployment to scan")
 	}
 	maxBytes := envBytes("CARLOS_CLAMD_MAX_BYTES", 25<<20)
-	sc, err := objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, addr, maxBytes)
+
+	// THE TAG KEY IS NOT OPTIONAL, and a missing one is fatal here rather than
+	// a scanner that runs without it.
+	//
+	// A verdict is only worth anything because it carries a signature this
+	// deployment issued: on several S3 implementations an app can write the
+	// carlos-scan tag on its own object whatever the IAM policy says (a
+	// browser-direct POST-policy upload does it on MinIO), so authenticity is
+	// the property and not write-permission. A scanner with no key would write
+	// verdicts nothing can verify and read every forgery as genuine — strictly
+	// worse than no scanner at all, because it would report them as clean.
+	//
+	// Fatal, and at boot: an operator who has wired clamd and not the key gets
+	// one line naming the variable, before any tenant byte is read.
+	signer, err := objstore.NewTagSigner(
+		os.Getenv("CARLOS_SCAN_TAG_KEY"),
+		os.Getenv("CARLOS_SCAN_TAG_KEY_PREVIOUS"),
+	)
+	if err != nil {
+		log.Fatalf("console: a clamd address is configured but the scan tag key is not usable: %v — "+
+			"generate one (32 random bytes is plenty), put it in the deployment's secret store as "+
+			"CARLOS_SCAN_TAG_KEY, and keep it: every stored verdict is signed with it", err)
+	}
+
+	sc, err := objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, addr, maxBytes, signer)
 	if err != nil {
 		log.Fatal(err)
 	}
