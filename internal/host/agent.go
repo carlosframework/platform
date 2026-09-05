@@ -2814,18 +2814,19 @@ func RunAdopt(args []string) {
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
-	reg, err := registry.Open(*regPath)
+	// openServiceRegistry, not registry.Open: this pass runs as root
+	// (carlos-adopt/-stage/-restart/-config-sync have no User=), opening the
+	// registry is what creates its -wal/-shm, and the helper hands them back
+	// to the user the edge runs as as part of the open. That matters most for
+	// -restart-only, which returns a dozen lines below — see registryowner.go
+	// for why a converge on every pass is what it takes.
+	reg, err := openServiceRegistry(*regPath)
 	if err != nil {
 		if hint := registryOpenHint(*regPath, err); hint != "" {
 			log.Fatalf("adopt: open registry %s: %v\nadopt: %s", *regPath, err, hint)
 		}
 		log.Fatalf("adopt: open registry %s: %v", *regPath, err)
 	}
-	// This pass runs as root (carlos-adopt/-stage/-restart/-config-sync have
-	// no User=), and opening the registry is what creates its -wal/-shm. Hand
-	// them back to the user the edge runs as, on every pass — see
-	// registryowner.go for why once is not enough.
-	chownRegistryToService(*regPath)
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {

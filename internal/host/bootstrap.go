@@ -251,6 +251,16 @@ func bootstrap(root string, consumers []string) error {
 	// as a registry here: on a re-run over a live box this must not touch
 	// the schema of a database the running edge holds open, and "the file
 	// exists, owned by the right user" is the whole job.
+	//
+	// One constraint this puts on the deploy side: a STAGING run takes this
+	// branch too. `carlos bootstrap -root <dir>` is how a live box refreshes
+	// its unit files (pinfra's update-platform-binary.sh stages into
+	// /tmp/carlos-unitstage), so a staging tree now contains a 0-byte
+	// data/registry.db. Harmless while that script copies only etc/ out of
+	// the tree — and destructive the day anything rsyncs the whole tree over
+	// /, because a 0-byte file would land on top of the live registry and
+	// empty it. The script lives in the private platform-infrastructure repo;
+	// whoever widens what it copies has to exclude data/.
 	regPath := filepath.Join(dataDir, "registry.db")
 	if _, err := os.Stat(regPath); os.IsNotExist(err) {
 		f, err := os.OpenFile(regPath, os.O_CREATE|os.O_WRONLY, 0o640)
