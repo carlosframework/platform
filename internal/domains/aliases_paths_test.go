@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -324,7 +325,11 @@ func TestReconcilePathsRefusesASidecarAsATarget(t *testing.T) {
 	}
 	var logged bytes.Buffer
 	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(nil) })
+	// os.Stderr, not nil: the log package is process-global, and this file's
+	// other tests read it. Restoring nil leaves every later test in the
+	// package writing into a discarded logger — which is how this landed as
+	// a failure in a test that has nothing to do with sidecars.
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	putClaim(t, s, Claim{
 		Host: "eleven.example.com", Account: "bdm", App: "eleven",

@@ -205,6 +205,50 @@ func TestEdgesFileExcludesNonReadyRows(t *testing.T) {
 	}
 }
 
+// A sidecar row is READY — that is what makes it runnable — so the readiness
+// filter above lets it straight through, and this file is published to every
+// box in the deployment. That matters more than it looks: a REMOTE edge has
+// no sidecar row and never sees a Kind, so edge.Reload's refusal cannot
+// protect it. It misses on its own upstream lookup, reads this file through
+// the home map, and backhauls — dialing the home box with the sidecar's own
+// name as SNI. The same entry also satisfies deploymentHost, which is what
+// admits a name to the cert machinery.
+//
+// So the guarantee has to be made by the WRITER, exactly as
+// publishResidentFleetBindings makes it: a sidecar is never advertised as
+// served, by this box or any other.
+func TestEdgesFileNeverPublishesASidecar(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "ready.example.com")
+	// Minted the way the sidecar reconcile pass mints one: ready, and
+	// carrying neither socket nor addr, because nothing dials it.
+	if err := reg.Upsert(registry.Route{
+		Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar",
+		App: "eleven", Account: "bdm", Status: "ready", Provisioned: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var last []byte
+	if err := edgesFilePass(context.Background(), s, reg, edgesFile{Box: "annie"}, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(got, &f); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.Hosts["ready.example.com"]; !ok {
+		t.Fatalf("hosts = %+v, want the ordinary route still published", f.Hosts)
+	}
+	if _, ok := f.Hosts["bot.eleven.bdm.sidecar.internal"]; ok {
+		t.Fatalf("hosts = %+v, want the sidecar ABSENT — publishing it makes every remote edge a backhaul door onto a member nothing may dial", f.Hosts)
+	}
+}
+
 // FINDING 3 (review, 2026-08-22): a catch-all claim's registry row is a real
 // "*.parent" host (Task 3's reconcile pass derives it the same way
 // edge.go's upstream map does). This writer performs no wildcard expansion

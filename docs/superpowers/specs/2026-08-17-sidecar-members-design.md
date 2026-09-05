@@ -659,3 +659,98 @@ result, per the no-infra rule.
   a non-goal.
 - Multi-box placement/failover for a sidecar: one record, one lease, one
   box at a time, exactly as instances work.
+
+## 14. Amended 2026-09-05 — the sweep, redone against 600 commits of main
+
+§9.4's consumer sweep was exhaustive when it was written, against main at
+`d7077d1`. This branch then sat unmerged from 2026-08-18 while main moved 600
+commits, and the sweep was re-run on the merge. It is recorded here rather
+than folded into §9.4 because the *lesson* is the interesting part: the
+consumer list is not a fact about the tree, it is a fact about the tree ON A
+DATE. Two of the three new consumers were built by people who had no reason
+to know an unroutable serving class was coming.
+
+### 14.1 The edges file publishes every served row, and that is now wrong
+
+`internal/host/edgesfile.go` was added to main after this branch. Every box
+publishes `control/edges/<box>.json` naming the hosts it homes, and its own
+comment states the rule it was built to: *every SERVED row on this box, ALL
+kinds — the serving-class split belongs to the reader, not to this writer.*
+
+That rule was coherent when every kind was servable. A sidecar row is
+`Status: "ready"` — that is what makes it runnable — so it passed the only
+filter and was published as `role: "home"`, which is the assertion *this box
+serves that host*. Three consumers act on it:
+
+- **`edge.backhaul`** (`internal/edge/edge.go`, via `homeMap`). This is the
+  sharp one, and it is sharp because the guarantee this design leans on
+  cannot reach it. §6.1's edge refusal lives in `Reload`, which builds THIS
+  box's routing map out of rows THIS box holds. A remote edge holds no
+  sidecar row and never sees a `Kind` at all. It misses on its own upstream
+  lookup, reads this file, and dials the home box with the sidecar's own name
+  as SNI — a live proxy into the one member the platform guarantees nothing
+  can dial.
+- **`deploymentHost`** = `Allowed(host) || homes.KnownHost(host)`, which is
+  what admits a name to the cert machinery. A published sidecar becomes
+  orderable deployment-wide.
+- **`edgesfile.DeploymentRoutes`**, which feeds the alias pass's
+  "routes always win" rule fleet-wide.
+
+The guard therefore belongs to the WRITER, exactly as §6.2a puts
+`publishResidentFleetBindings`' there: *a sidecar is never advertised as
+served, by this box or any other.* Pinned by
+`TestEdgesFileNeverPublishesASidecar`, which fails with the guard removed —
+the row comes back `{Role: home}`.
+
+### 14.2 Path-based routing mints into a third table
+
+`ReconcileAliases` derived two tables when §3's reserved-suffix guard was
+written. Main added `route_paths`, from the same claims, through a branch the
+guard never sees. Both ends are now refused, and they are not the same
+finding twice:
+
+- the **host** end is the alias guard's argument verbatim: a path row keyed on
+  a reserved-suffix name puts that name in the routing map, and edge.go's
+  Kind check never sees it, because the row it reads is a path row.
+- the **target** end has nothing else standing in front of it. The
+  cross-tenant check passes a sidecar, because a sidecar belongs to the
+  claim's own account — that is the ordinary case, not an edge one. The
+  readiness check passes it, because a live sidecar row is ready. So the
+  target field is the one place in this pass where an account can route real
+  traffic into its own undialable member, and only a check on the name closes
+  it. Removing the guard mints `bot -> bot.eleven.bdm.sidecar.internal`.
+
+### 14.3 Two gaps recorded, deliberately not closed here
+
+Both are in the safe direction — a sidecar is left alone rather than acted on
+wrongly — and both are follow-ups rather than merge work.
+
+- **Narrowed restarts reach no sidecar.** `carlos restart --host` (main,
+  after this branch) resolves hosts through `scopedHosts`, which gates on
+  `release.Adoptable`, which is `Kind == "instance"` and stays that way for
+  §9.3's reason. So a narrowed restart naming a sidecar cycles nothing. That
+  is the right failure — a scoped bounce with no wake beside it would strand
+  a worker, which is precisely what `cycleWorkers` exists to prevent — but
+  reaching a sidecar by name wants a selector of its own.
+- **A trashed app's sidecar rows are not retired.** #340 gave the instance
+  pass a second answer off the trash marker (`removable`, guarded by the
+  production flag) and moved retirement onto every box. The sidecar pass keeps
+  the mint-only predicate: retirement is not a question it can answer without
+  inheriting an authority its removal phase was not designed around. A
+  trashed app's sidecars therefore linger until their records go — the
+  pre-#340 behaviour for everything.
+
+### 14.4 Checked and correct, for the record
+
+`internal/schedule` gates on `Kind != "instance"`. `internal/steering` selects
+on the `Steering` column, which no sidecar record can set. `movespass` is
+instance-only. `status/fleet.go` filters by kind. Metrics and the economics
+pass attribute a sidecar's cgroup like any other exec child, which is §9.6's
+stated intent, not an oversight.
+
+One vocabulary inconsistency is left standing: `carlos status --instances`
+matches units to routes through `routeForUnit`, which matches a sidecar's
+`carlos-exec@<host>` cgroup, so a running sidecar is listed there under
+"instances" rather than in the separate bucket §9.5 gives it. The door is
+authenticated and account-scoped, so nothing leaks; it is a naming fix, and
+changing the shape of a status API is not merge work.

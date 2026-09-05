@@ -101,9 +101,11 @@ type edgesFile struct {
 }
 
 // edgesFilePass builds this box's edges file from the routes currently in
-// reg (every SERVED row on this box, ALL kinds — the serving-class split
-// belongs to the reader, Task 3, not to this writer) and publishes it at
-// edgesFileKey(box) when it changed.
+// reg (every SERVED row on this box, every SERVING kind — the split between
+// those belongs to the reader, Task 3, not to this writer; the split between
+// serving and NOT, which no reader of this file can make, belongs here — see
+// the sidecar guard in the loop) and publishes it at edgesFileKey(box) when
+// it changed.
 //
 // The change gate is the marshaled body WITH Generation cleared: Generation
 // is a fresh RFC3339 stamp every pass, so comparing the full body would
@@ -154,6 +156,27 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		// what makes wake-on-request possible), so nothing reachable is
 		// excluded by this filter.
 		if r.Status != "ready" {
+			continue
+		}
+		// A sidecar is NEVER advertised as served — by this box or any
+		// other. This is publishResidentFleetBindings' guard on the file
+		// that superseded it, and it is load-bearing rather than tidy,
+		// because the edge's own Kind refusal cannot reach this path: that
+		// refusal lives in Reload, which builds THIS box's routing map from
+		// rows it holds. A remote edge never sees the row at all. It sees
+		// this file, misses on its own upstream lookup, and takes the
+		// backhaul arm (edge.go's e.backhaul → homeMap) — dialing the home
+		// box with the sidecar's name as SNI, which is a live proxy to the
+		// one member the platform guarantees nothing can dial. The same
+		// entry also passes deploymentHost, so the name becomes orderable
+		// by the cert machinery deployment-wide.
+		//
+		// So the writer's "ALL kinds, the serving-class split belongs to
+		// the reader" rule above holds only while every kind is servable.
+		// It stops holding at the first row that is unroutable BY DESIGN,
+		// and a reader that cannot tell (a remote edge, reading JSON) is
+		// not a reader that can make the split.
+		if r.IsSidecar() {
 			continue
 		}
 		// Keys are registry row Host values verbatim, INCLUDING *.parent
