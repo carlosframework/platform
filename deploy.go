@@ -334,7 +334,15 @@ func runDeploy(args []string) {
 		// per app, so the line names it rather than describing the problem
 		// and leaving the reader to find the verb.
 		mutedf(stdout, "watching the X-Carlos-Version header: it reports the release ADOPTED, not the build running\n")
-		mutedf(stdout, "  a probe proves the process actually cycled — carlos apps build-probe --app %s /api/version\n", *app)
+		// The advisory below assumes a process to probe. A static route has
+		// none — no /api/version, no exec child to cycle — so the suggested
+		// command would only teach the operator to configure a probe that
+		// 404s, which then fails and times out every future `carlos deploy`
+		// for that site. Static deploys get the line above (still true: the
+		// header reports adoption, not a running build) and stop there.
+		if !staticDeploy {
+			mutedf(stdout, "  a probe proves the process actually cycled — carlos apps build-probe --app %s /api/version\n", *app)
+		}
 	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {

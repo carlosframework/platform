@@ -212,6 +212,13 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 	if strings.Contains(out, "watching "+host) {
 		t.Fatalf("static note still repeats the host the deploying line just printed:\n%s", out)
 	}
+	// A static route has no process and no /api/version, so the no-probe
+	// advisory (deploy.go, gated on !staticDeploy) must not tell the
+	// operator to set one — following that advice on a static site sets a
+	// probe that 404s and fails every later `carlos deploy` for it.
+	if strings.Contains(out, "build-probe") {
+		t.Fatalf("static deploy suggested a build probe, which a static route can never serve:\n%s", out)
+	}
 	ptr, err := release.Channel(context.Background(), relStore, pub, release.OpsAccount, app, channel)
 	if err != nil {
 		t.Fatalf("channel after deploy: %v", err)
@@ -266,6 +273,7 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 		app     = "titogo"
 		channel = "canary/e2e"
 		version = "abc1234"
+		label   = "e2e rollout"
 	)
 
 	tmp := t.TempDir()
@@ -377,16 +385,22 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 
 	// --- the verb ------------------------------------------------------
 	buf.Reset()
-	runDeploy([]string{"-app", app, "-account", "ops", "-version", version, "-timeout", "30s", artifact})
+	runDeploy([]string{"-app", app, "-account", "ops", "-version", version, "-label", label, "-timeout", "30s", artifact})
 	out := buf.String()
 
-	// Ship happened, against the bucket, signed.
+	// Ship happened, against the bucket, signed — and --label, wired
+	// straight through to runShipAPI (deploy.go), landed in the manifest
+	// rather than the silently-passed "" this branch exists to fix
+	// (discussion #13).
 	m, err := release.GetManifest(context.Background(), relStore, release.OpsAccount, app, version)
 	if err != nil {
 		t.Fatalf("manifest after deploy: %v", err)
 	}
 	if m.Version != version || m.Kind != "binary" {
 		t.Fatalf("manifest = %+v, want %s binary", m, version)
+	}
+	if m.Label != label {
+		t.Fatalf("manifest label = %q, want %q — carlos deploy --label is not reaching the release", m.Label, label)
 	}
 	// Promote happened, onto the channel the RECORD named — never typed.
 	ptr, err := release.Channel(context.Background(), relStore, pub, release.OpsAccount, app, channel)
