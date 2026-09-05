@@ -54,9 +54,10 @@ func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
 			// The same bare 404 an unknown route gives, and deliberately so:
-			// the answer names other people's accounts, so a non-operator
-			// must not be able to tell this door from one that is not there.
-			// Which means this message has to cover both readings.
+			// the answer names other people's accounts, so the refusal says
+			// nothing about them and nothing about who holds the operator
+			// bit. Which leaves this message covering both readings, because
+			// the caller genuinely cannot tell them apart from here.
 			return nil, errors.New("not found — this needs the fleet-operator bit on your account, " +
 				"or this console predates `carlos status --instances` (deploy a console built from current main)")
 		}
@@ -115,11 +116,21 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 			cpuCell(r.CPU), memCell(r.Mem))
 	}
 	t.Flush()
-	// Said every time. A hibernating instance has no process, so it has no
-	// cgroup and no reading — it is not in this list and its absence is not
-	// evidence that it does not exist. The question this verb answers is
-	// "right now", and that limit belongs next to the answer.
+	// Both said every time, because both are ways a short list misleads.
+	//
+	// A hibernating instance has no process, so it has no cgroup and no
+	// reading — it is not in this list and its absence is not evidence that
+	// it does not exist. The question this verb answers is "right now", and
+	// that limit belongs next to the answer.
 	mutedf(w, "(awake instances only — a hibernating instance has no process to measure)")
+	// The readings are fleet-wide, but the console joins them against its own
+	// box's route registry, so a unit on any other box matches nothing and
+	// lands under (platform) rather than under its tenant. Inert on a
+	// single-box deployment and fixed structurally by PR #137; until then an
+	// operator reading this for "who is using what" has to be told, the same
+	// way `carlos routes` says whose routes it is showing.
+	mutedf(w, "(accounts are joined against the console's own box's route registry; "+
+		"an instance on another box in a fleet can land under (platform))")
 }
 
 // cpuCell renders a fraction of one core. A nil reading prints as a dash: the

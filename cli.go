@@ -3047,7 +3047,11 @@ const statusUsage = `usage: carlos status --dry-run <dir>
                     (carlos auth login), operator only — a non-operator token
                     gets the same bare 404 an unknown route gets. --account
                     <sqid> narrows it to one account. A sleeping instance has
-                    no process and therefore no reading, so it does not appear.
+                    no process and therefore no reading, so it does not appear;
+                    and accounts are joined against the console's own box's
+                    route registry, so an instance on another box in a fleet
+                    can land under (platform). Both limits print with the
+                    table.
 `
 
 // RunStatus is the "carlos status" verb: a fixture dry-run and a live read of

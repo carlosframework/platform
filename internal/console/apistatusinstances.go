@@ -18,19 +18,41 @@
 // for the browser page.
 //
 // GATE: cliUser + IsOperator, then a byte-identical 404 — the same shape
-// handleAPIEconomicsBackhaul and handleAPIEmailPause use. A non-operator must
-// not be able to tell this route from one that does not exist, because the
-// answer names other people's accounts. Registered through cliRoute with an
-// EMPTY role set, which closes it to every service credential outright: this
-// is an operator's view of the whole box, and no app-scoped machine token has
-// any business holding it.
+// handleAPIEconomicsBackhaul and handleAPIEmailPause use. What that buys is
+// worth stating exactly, because it is easy to overclaim: a non-operator
+// learns nothing about the CONTENT — whose accounts run what, on which box,
+// consuming what — and nothing about who holds the operator bit, since the
+// refusal is byte-identical to an unknown route's. It does NOT hide the
+// path's existence. The route is method-scoped, so a POST to it gets the
+// mux's own 405 with an Allow header, before any of this handler runs and to
+// any caller at all. That is true of every method-scoped cliRoute (email
+// pause included) and is not this door's to fix. Registered through cliRoute
+// with an EMPTY role set, which closes it to every service credential
+// outright: this is an operator's view of the whole fleet, and no app-scoped
+// machine token has any business holding it.
 //
-// SCOPE: the console reads the metrics its own deployment publishes, which is
-// fleet-wide (every box writes metrics/boxes/<box>/), so unlike `carlos
-// routes` this answer is not box-local. What it CANNOT see is an instance
-// that is asleep — a hibernating instance has no cgroup and therefore no
-// sample. That is the right shape for the question ("who is using what RIGHT
-// NOW") and the CLI says so rather than letting a short list read as the
+// SCOPE: the two halves of the join do not reach equally far, and the answer
+// is only as fleet-wide as the shorter one. The READINGS are fleet-wide —
+// every box writes metrics/boxes/<box>/ and LoadMetrics sweeps all of it —
+// but the ROUTES they are attributed against come from openPassRegistry,
+// which opens this console's OWN box-local registry file. On a multi-box
+// deployment a unit sampled on any other box therefore matches no route
+// here, falls through routeForUnit's unmatched case, and lands in the answer
+// as platform overhead charged to the ops account: a whole box's tenants
+// read as the platform's own, which is the opposite of what an operator
+// asking "who is using what" would take from it. sweepUsage
+// (economicspass.go) carries this same trap and the same reasoning — both
+// production deployments are single-box today, so it is inert, and the
+// structural fix is routes-as-bucket-records (PR #137, unmerged), which
+// would give every pass a registry view spanning boxes instead of one box's
+// local file. Until that lands the CLI prints the limit beside the answer,
+// the way `carlos routes` does, rather than letting a short list read as the
+// whole fleet.
+//
+// The other limit is by design rather than a defect: an instance that is
+// ASLEEP has no cgroup and therefore no sample, so it is not here at all.
+// That is the right shape for the question ("who is using what RIGHT NOW")
+// and the CLI says so too, rather than letting a short list read as the
 // whole tenancy.
 package console
 
@@ -38,6 +60,8 @@ import (
 	"log"
 	"net/http"
 	"sort"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // apiStatusInstance is one awake instance. Account and app are joined on from
@@ -109,12 +133,14 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 	for _, b := range boxes {
 		for _, u := range b.Units {
 			row := apiStatusInstance{Box: b.Box, Unit: u.Unit, CPU: u.CPUFrac, Mem: u.MemBytes}
+			// unitOwner's two cases, taken off the match already in hand
+			// rather than by walking the whole route list a second time —
+			// same rule, same answers, one pass.
 			if rt, ok := routeForUnit(routes, u.Unit); ok {
-				row.Host, row.App = rt.Host, rt.App
+				row.Host, row.App, row.Account = rt.Host, rt.App, release.RouteAccount(rt)
 			} else {
-				row.Platform = true
+				row.Platform, row.Account = true, release.OpsAccount
 			}
-			row.Account, _, _ = unitOwner(routes, u.Unit)
 			if want != "" && row.Account != want {
 				continue
 			}
