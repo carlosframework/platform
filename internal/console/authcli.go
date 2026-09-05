@@ -469,6 +469,13 @@ func (s *Server) registerCLIRoutes() {
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
 	s.cliRoute("GET /api/cli/apps", svcrole.Allow(svcrole.Publish, svcrole.Instance, svcrole.Operate), s.handleAPIApps)
+	// The fleet-wide live tenancy read (discussion #11). An EMPTY role set:
+	// no service credential of any role reaches it, because the answer names
+	// every account's instances on every box, and that is an operator's view
+	// rather than any workload's. The operator check itself is inside the
+	// handler, since cliRoute's role set can only narrow SERVICE principals
+	// and a person always passes through it.
+	s.cliRoute("GET /api/cli/status/instances", svcrole.Set{}, s.handleAPIStatusInstances)
 	// The literal `new` mirrors the browser door (/a/{sqid}/apps/new); no
 	// bare POST .../{app} route exists to collide with, and the mux prefers
 	// the literal if one ever does.

@@ -851,6 +851,28 @@ its stale readings.
 carlos status --live
 ```
 
+`--instances` answers the other question an operator has about a fleet: who is
+using what, right now. One row per awake instance across every box, with the
+account and app it belongs to and what it is consuming.
+
+```sh
+carlos status --instances --account bac
+```
+
+It goes through the console rather than the status bucket, so it needs no AWS
+credentials — which is the point of it existing. Operator only: a token
+without the fleet-operator bit gets the same bare 404 an unknown route gets,
+so it learns neither the rows nor whether it holds the bit. The path itself is
+not a secret — a wrong-method request gets a 405 from the router, like every
+other route here — but the answer is, because it names other people's
+accounts.
+
+Two things it cannot see, both printed under the table. A sleeping instance
+has no process and so no reading, so it does not appear. And the readings are
+fleet-wide while the account each one is attributed to comes from the
+console's own box's route registry, so on a multi-box deployment an instance
+running elsewhere can show up under `(platform)` rather than under its tenant.
+
 `--dry-run <dir>` is the self-hoster's leak check. It builds a throwaway fleet
 stuffed with fixture secrets, runs it through the real publish path into a
 scratch directory, reads every published object back, and fails if any

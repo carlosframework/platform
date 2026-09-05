@@ -3189,6 +3189,7 @@ func runKeygen(args []string) {
 // "carlos status publish" here; --live only reads what those ticks wrote.
 const statusUsage = `usage: carlos status --dry-run <dir>
        carlos status --live
+       carlos status --instances [--account <sqid>]
 
   --dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
@@ -3207,6 +3208,18 @@ const statusUsage = `usage: carlos status --dry-run <dir>
                    last readings. Needs bucket credentials and
                    CARLOS_STATUS_BUCKET (or CARLOS_DEPLOYMENT_BUCKET, the same
                    defaulting the agent's own status loop applies).
+
+  --instances       who is using what right now: one row per AWAKE instance
+                    across the fleet, with the account and app it belongs to
+                    and what it is consuming. Signed in through the console
+                    (carlos auth login), operator only — a non-operator token
+                    gets the same bare 404 an unknown route gets. --account
+                    <sqid> narrows it to one account. A sleeping instance has
+                    no process and therefore no reading, so it does not appear;
+                    and accounts are joined against the console's own box's
+                    route registry, so an instance on another box in a fleet
+                    can land under (platform). Both limits print with the
+                    table.
 `
 
 // RunStatus is the "carlos status" verb: a fixture dry-run and a live read of
@@ -3217,9 +3230,24 @@ func RunStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
 	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
+	instancesFlag := fs.Bool("instances", false, "one row per awake instance across the fleet, with the account and app it belongs to (operator only, through the console)")
+	acctFilter := fs.String("account", "", "narrow --instances to one account (sqid)")
+	consoleFlag := fs.String("console", "", "console to ask (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, statusUsage)
 	fs.Parse(args)
 
+	if *instancesFlag {
+		// Console-backed, unlike --live: the per-unit readings live in the
+		// deployment's metrics objects, which the console already sweeps, and
+		// the account each one belongs to is a registry join only the console
+		// can do. --live reads the status bucket directly with the operator's
+		// own bucket credentials; this deliberately needs none, which is the
+		// whole point (discussion #11: the alternative was `aws s3 cp`).
+		if err := statusInstances(os.Stdout, *consoleFlag, *acctFilter); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *liveFlag {
 		if err := statusLive(os.Stdout); err != nil {
 			log.Fatal(err)
