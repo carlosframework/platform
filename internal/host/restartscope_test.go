@@ -8,6 +8,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -89,6 +90,38 @@ func TestRestartScopePassCarriesEveryRequestInAWindow(t *testing.T) {
 	// And an unmoved log asks for nothing on the next sweep.
 	if work, _ := restartScopePass(ctx, routes, s, cache); len(work) != 0 {
 		t.Fatalf("an unmoved log asked for %+v", work)
+	}
+}
+
+// TestRestartScopePassReBaselinesALostPosition is the agent's own half of the
+// rolled-off-mark rule, exercised directly rather than through the root pass:
+// a box away long enough for its position to leave the log has no honest
+// answer to "what did I miss", so it records where the log now stands and asks
+// for nothing. Replaying instead would cycle routes for requests served days
+// ago; a dropped one is recovered by typing the verb again.
+func TestRestartScopePassReBaselinesALostPosition(t *testing.T) {
+	ctx, s := genKit(t)
+	routes := titogoRoutes()
+	req := askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeEnvironment, "relay")
+
+	// This box acted up to a request that has since been trimmed off the front
+	// of the log.
+	cache := map[[2]string]string{{"bab", "titogo"}: "rolled-off"}
+	work, errs := restartScopePass(ctx, routes, s, cache)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected read errors: %v", errs)
+	}
+	if len(work) != 0 {
+		t.Fatalf("a lost position asked for %+v — it must re-baseline instead of replaying the log", work)
+	}
+	if got := cache[[2]string{"bab", "titogo"}]; got != req.ID {
+		t.Fatalf("cache = %q, want the re-baseline to the log's newest %q", got, req.ID)
+	}
+	// And the NEXT request is acted on: re-baselining is not a box giving up.
+	next := askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeHost, "bill.example.com")
+	work, _ = restartScopePass(ctx, routes, s, cache)
+	if len(work) != 1 || len(work[0].requests) != 1 || work[0].requests[0].ID != next.ID {
+		t.Fatalf("work = %+v, want the one request made after the re-baseline", work)
 	}
 }
 
@@ -350,36 +383,162 @@ func TestRestartPassReBaselinesALostPosition(t *testing.T) {
 	}
 }
 
-// TestRestartPassReadsAMarksFileThatPredatesNarrowing is the on-disk half of
-// the additive rule. A marks file written by the binary before this feature
-// has no `scopes` key at all: that must read as "this box has never looked at
-// the log" — a first sight, so a seed — and never as an empty memory that
-// makes every request in the log look new.
-func TestRestartPassReadsAMarksFileThatPredatesNarrowing(t *testing.T) {
+// ---- the handover on a box that predates narrowing ---------------------------
+
+// writePreNarrowingMarks puts on disk exactly what the binary before this
+// feature wrote: schema, apps, and no `scopes` key at all. Every box that has
+// ever run the app-wide restart has one of these.
+func writePreNarrowingMarks(t *testing.T, path string, apps map[string]string) {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"schema": 1, "apps": apps})
+	if err != nil {
+		t.Fatalf("marshal old marks: %v", err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write old marks: %v", err)
+	}
+}
+
+// armAgent is one agent start: the two silent sweeps that fill its memory, and
+// the seed that either writes the root pass's baseline or reports that the one
+// already on disk is missing a narrowed mark.
+func armAgent(t *testing.T, ctx context.Context, routes []registry.Route, s release.Store, dd string) (*restartMemory, bool) {
+	t.Helper()
+	mem := newRestartMemory()
+	if _, errs := restartGenPass(ctx, routes, s, mem.gen); len(errs) != 0 {
+		t.Fatalf("gen sweep: %v", errs)
+	}
+	if _, errs := restartScopePass(ctx, routes, s, mem.scope); len(errs) != 0 {
+		t.Fatalf("scope sweep: %v", errs)
+	}
+	need, err := seedRestartMarks(restartMarksPath(dd), mem)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	return mem, need
+}
+
+// TestAPreNarrowingMarksFileIsCompletedBeforeTheNextRequestIsDropped is the
+// shape of every production box on the day this rolls, and the drop it used to
+// cause.
+//
+// The marks file was written before narrowed restarts existed, so it has
+// `apps` and no `scopes`. The agent's create-only seed will not touch it,
+// which leaves the ROOT pass with no narrowed position — and a missing
+// position reads as a FIRST SIGHT, so that pass records the log's newest id
+// and cycles nothing. An operator who ran `carlos restart --host relay2` in
+// that window was told "restart requested" and got no restart: the exec-shaped
+// routes survive because the agent bounces its own children out of memory, and
+// the unit-shaped ones — the relay and the router these flags exist for — are
+// the ones that vanish.
+//
+// The fix is the seed REPORTING the gap so that one root pass records the
+// marks. This walks the whole handover: arm, let that pass run, then ask.
+func TestAPreNarrowingMarksFileIsCompletedBeforeTheNextRequestIsDropped(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := titogoRoutes() // unit-shaped: only the root pass can cycle these
+	marks := restartMarksPath(dd)
+	// A request from before the roll, already in the log. Nothing here may
+	// replay it.
+	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeEnvironment, "router")
+	writePreNarrowingMarks(t, marks, map[string]string{
+		restartMarkKey("bab", "titogo"): genAbsent, // no app-wide object; the old binary recorded the absence
+	})
+
+	if _, need := armAgent(t, ctx, routes, s, dd); !need {
+		t.Fatal("the agent saw a marks file with no narrowed mark and asked for nothing — " +
+			`the next narrowed request would be answered "requested" and cycle nothing unit-shaped`)
+	}
+	if got := marksOf(t, marks).Scopes; len(got) != 0 {
+		t.Fatalf("the seed wrote %v into an existing marks file — it must only report, never race the root pass's own write", got)
+	}
+
+	// The root pass that touch asks for. It records and cycles nothing: the
+	// request already in the log is this box's history, not work it owes.
+	rec := &recordingRestart{}
+	restartPass(ctx, routes, s, marks, rec.fn)
+	if len(rec.hosts) != 0 {
+		t.Fatalf("the baselining pass cycled %v — a box completing its baseline must replay nothing", rec.hosts)
+	}
+	if marksOf(t, marks).Scopes[restartMarkKey("bab", "titogo")] == "" {
+		t.Fatal("the pass recorded no scope mark, so the box would re-seed forever")
+	}
+
+	// And NOW the operator types the verb. This is the request that used to be
+	// dropped.
+	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeHost, "relay2.example.com")
+	rec = &recordingRestart{}
+	restartPass(ctx, routes, s, marks, rec.fn)
+	if !slices.Equal(rec.hosts, []string{"relay2.example.com"}) {
+		t.Fatalf("cycled %v, want the one route the operator named", rec.hosts)
+	}
+
+	// A second agent start over a now-complete baseline asks for nothing: the
+	// repair is one pass per box, not one per agent start.
+	if _, need := armAgent(t, ctx, routes, s, dd); need {
+		t.Fatal("an agent restarting over a complete baseline asked for another root pass")
+	}
+}
+
+// TestSeedOnAFreshBoxAsksForNoRootPass is the genuinely-first-sight case, kept
+// separate because it is the one the create-only seed already handles: with no
+// marks file at all the agent writes BOTH memories itself, so there is nothing
+// left for a root pass to fill in — and the next narrowed request is acted on.
+func TestSeedOnAFreshBoxAsksForNoRootPass(t *testing.T) {
 	ctx, s := genKit(t)
 	dd := t.TempDir()
 	routes := titogoRoutes()
 	marks := restartMarksPath(dd)
-	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeEnvironment, "relay")
+	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeEnvironment, "router") // history
 
-	// Exactly what the old binary wrote: schema, apps, nothing else.
-	old := map[string]any{"schema": 1, "apps": map[string]string{
-		restartMarkKey("bab", "titogo"): genAbsent, // no app-wide object; the old binary recorded the absence
-	}}
-	raw, err := json.Marshal(old)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if err := os.WriteFile(marks, raw, 0o644); err != nil {
-		t.Fatalf("write old marks: %v", err)
-	}
-	rec := &recordingRestart{}
-	restartPass(ctx, routes, s, marks, rec.fn)
-	if len(rec.hosts) != 0 {
-		t.Fatalf("an upgraded box cycled %v on its first read of the log — that is a replay", rec.hosts)
+	if _, need := armAgent(t, ctx, routes, s, dd); need {
+		t.Fatal("a seed that wrote the whole baseline itself still asked for a root pass")
 	}
 	if marksOf(t, marks).Scopes[restartMarkKey("bab", "titogo")] == "" {
-		t.Fatal("the upgraded box recorded no scope mark, so it would re-seed forever")
+		t.Fatal("the fresh seed recorded no scope mark")
+	}
+
+	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeHost, "bill.example.com")
+	rec := &recordingRestart{}
+	restartPass(ctx, routes, s, marks, rec.fn)
+	if !slices.Equal(rec.hosts, []string{"bill.example.com"}) {
+		t.Fatalf("cycled %v, want the named route — the seeded baseline is what the root pass trusts", rec.hosts)
+	}
+}
+
+// TestRestartSeedAsksTheRootPassThroughTheMarker is the same repair through
+// the real entry point, so the marker file — the only way this unprivileged
+// process can reach a root pass at all — is pinned rather than assumed.
+func TestRestartSeedAsksTheRootPassThroughTheMarker(t *testing.T) {
+	ctx, s := genKit(t)
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	for _, rt := range titogoRoutes() {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dd := t.TempDir()
+	writePreNarrowingMarks(t, restartMarksPath(dd), map[string]string{
+		restartMarkKey("bab", "titogo"): genAbsent,
+	})
+	restartSeed(ctx, reg, s, dd, newRestartMemory())
+	if _, err := os.Stat(filepath.Join(dd, restartRequestMarker)); err != nil {
+		t.Fatalf("no marker after arming over a pre-narrowing baseline: %v — "+
+			"the root pass would record no narrowed mark until the hourly floor", err)
+	}
+
+	// A baseline this agent wrote itself leaves the marker alone: an agent that
+	// touched it on every start would start a root pass on every start.
+	fresh := t.TempDir()
+	restartSeed(ctx, reg, s, fresh, newRestartMemory())
+	if _, err := os.Stat(filepath.Join(fresh, restartRequestMarker)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the fresh seed touched the marker (err %v), want no request at all", err)
 	}
 }
 

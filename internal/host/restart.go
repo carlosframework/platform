@@ -275,9 +275,15 @@ type restartMarks struct {
 	// two binaries that roll at different times. A binary that predates the
 	// field ignores it on read (encoding/json drops unknown keys) and DROPS
 	// it on write — which costs a downgraded box exactly one re-baseline,
-	// after which it cycles nothing it was not asked to. The other direction
-	// is free: a marks file with no `scopes` key is a box that has never
-	// looked at the log, which is a first sight, which is a seed.
+	// after which it cycles nothing it was not asked to.
+	//
+	// The other direction is free of REPLAYS but not of drops, and the
+	// difference matters: a marks file with no `scopes` key is a box that has
+	// never looked at the log, which is a first sight, which is a seed — safe,
+	// and exactly wrong for a narrowed request that lands before that seed is
+	// written. Since EVERY box that ran the app-wide feature has such a file,
+	// that window is closed from the agent's side rather than left to the
+	// hourly floor; see seedRestartMarks' needRootPass.
 	Scopes map[string]string `json:"scopes,omitempty"`
 }
 
@@ -367,7 +373,9 @@ func loadRestartMarks(path string) (marks *restartMarks, known bool) {
 	}
 	// A file written before narrowed restarts existed carries no `scopes` key
 	// at all; that is a first sight of every app's log, not an empty memory of
-	// one, and the seed rules below turn it into exactly that.
+	// one, and the seed rules below turn it into exactly that. Which is why
+	// the agent asks for a pass that performs that seed as it arms, instead of
+	// leaving a request typed in the meantime to meet it — scopeBaselineIncomplete.
 	if m.Scopes == nil {
 		m.Scopes = map[string]string{}
 	}
@@ -439,14 +447,40 @@ func (m *restartMarks) save(path string) error {
 // Absent objects ARE recorded, with restartAbsent: "looked, nothing there" is
 // the fact that makes an app's first ever request movement rather than a first
 // sight.
-func seedRestartMarks(path string, mem *restartMemory) error {
+//
+// needRootPass is the SECOND half of the handover, and it exists because
+// create-only cannot repair a baseline that is merely INCOMPLETE. Every box
+// that ran the app-wide feature already has a marks file, written before
+// narrowed restarts existed and so carrying no `scopes` key at all. This
+// function will not touch it — that is the whole create-only rule — so the
+// narrowed mark stays missing until a ROOT pass records it, and until then
+// restartScopeLeg reads every app as a first sight and cycles nothing for a
+// request the CLI has already answered "restart requested". Exec-shaped routes
+// survive that (the agent bounces its own children from mem.scope), but
+// unit-shaped ones — Tito's relay and router, the shape these flags exist for
+// — are dropped silently, for as long as it takes the next root pass to run:
+// worst case the hourly timer.
+//
+// So when the baseline on disk is missing a narrowed mark for an app this box
+// serves, say so, and let restartSeed ask for ONE root pass. That pass is the
+// same pass carlos-adopt.timer runs anyway, under the same lock, against the
+// same marks file and the same seed rules — this changes WHEN it runs, never
+// what it decides — so it can neither replay a request (it dispatches on the
+// per-app marks, which nothing here writes) nor drop one (it strictly shrinks
+// the window in which a narrowed request meets a pass with no narrowed
+// baseline, from an hour to the moment the agent arms, which is the same floor
+// seedRestartMarks already buys the app-wide half).
+func seedRestartMarks(path string, mem *restartMemory) (needRootPass bool, err error) {
 	if mem == nil || len(mem.gen) == 0 {
-		return nil // nothing was seen; nothing may be claimed
+		return false, nil // nothing was seen; nothing may be claimed
 	}
 	if _, err := os.Stat(path); err == nil {
-		return nil // the root pass (or an earlier agent) already has a baseline
+		// The root pass (or an earlier agent) already has a baseline — but it
+		// may predate narrowing, and a half-baseline is what silently eats a
+		// narrowed request.
+		return scopeBaselineIncomplete(path, mem), nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
 	m := newRestartMarks()
 	for k, etag := range mem.gen {
@@ -461,21 +495,58 @@ func seedRestartMarks(path string, mem *restartMemory) error {
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
 	raw = append(raw, '\n')
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return nil // lost the race to the root pass; its mark is the better one
+			// Lost the race to the root pass; its mark is the better one — but
+			// a pass running an OLD binary writes no scopes key, so the same
+			// question has to be asked of what actually landed.
+			return scopeBaselineIncomplete(path, mem), nil
 		}
-		return err
+		return false, err
 	}
 	_, writeErr := f.Write(raw)
 	if err := f.Close(); err != nil && writeErr == nil {
 		writeErr = err
 	}
-	return writeErr
+	// The file this call just wrote carries both memories, so there is nothing
+	// left for a root pass to record.
+	return false, writeErr
+}
+
+// scopeBaselineIncomplete reports whether the marks file on disk leaves the
+// ROOT pass with no narrowed-restart position for an app this box serves.
+//
+// Two shapes count, and they are the same fault:
+//
+//   - the file does not load (missing, unreadable, unparseable), so the next
+//     pass re-baselines everything — which is right, and worth doing NOW
+//     rather than at the hourly floor, since a re-baselining pass dispatches
+//     nothing;
+//   - the file loads but has no `scopes` entry for some app in this sweep,
+//     which is exactly what a marks file written before narrowing existed
+//     looks like.
+//
+// It reads and never writes. The agent cannot take restartPass's lock — that
+// lock file is created by root and doubles as the ROOT pass's writability
+// test — and a lock-free read-modify-write here would race a running pass and
+// revert the advance it had just made, which is the one accident the lock
+// exists to prevent. Reporting the gap and letting the pass that owns the file
+// fill it in is the whole fix.
+func scopeBaselineIncomplete(path string, mem *restartMemory) bool {
+	marks, known := loadRestartMarks(path)
+	if !known {
+		return true
+	}
+	for k := range mem.scope {
+		if _, seen := marks.Scopes[restartMarkKey(k[0], k[1])]; !seen {
+			return true
+		}
+	}
+	return false
 }
 
 // restartPass is the ROOT half: for every app on this box whose restart
@@ -685,6 +756,14 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 // sight — safe) and blocks the marks seed entirely, for the reason
 // seedRestartMarks and restartPass both give: a baseline with holes in it is
 // the thing that manufactures restarts.
+//
+// The one thing it may ask for is a root pass, and only when the baseline on
+// disk is INCOMPLETE — see seedRestartMarks' needRootPass. That is the case of
+// every box already carrying a pre-narrowing marks file, and asking is what
+// keeps the first narrowed request after a roll from being answered "restart
+// requested" and then cycling nothing unit-shaped. It is one marker touch,
+// once, at arming: the pass it starts is the ordinary one, and once that pass
+// has recorded the narrowed marks no later agent start asks again.
 func restartSeed(ctx context.Context, reg *registry.Registry, store release.Store, dd string, mem *restartMemory) {
 	routes, err := reg.List()
 	if err != nil {
@@ -698,7 +777,20 @@ func restartSeed(ctx context.Context, reg *registry.Registry, store release.Stor
 		log.Printf("agent: restart baseline: %d apps unreadable: %v", len(readErrs), readErrs[0])
 		return
 	}
-	if err := seedRestartMarks(restartMarksPath(dd), mem); err != nil {
+	needRootPass, err := seedRestartMarks(restartMarksPath(dd), mem)
+	if err != nil {
 		log.Printf("agent: seed restart marks: %v", err)
+		return
 	}
+	if !needRootPass {
+		return
+	}
+	if err := requestRootRestart(dd); err != nil {
+		// Latency, not correctness: carlos-adopt.timer's hourly pass records
+		// the same marks, it just leaves the window open for longer.
+		log.Printf("agent: ask for a baselining root restart pass: %v", err)
+		return
+	}
+	log.Printf("agent: restart baseline: the root pass has no narrowed-restart mark for at least one app on this box " +
+		"(a marks file written before narrowed restarts existed) — asked for one root pass to record it")
 }

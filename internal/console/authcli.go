@@ -829,16 +829,49 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) bool {
 // its own 413 rather than hiding inside "malformed JSON body" — the caller's
 // fix (split the request, shorten the value) is nothing like a JSON fix.
 func readJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	return decodeJSONBody(w, r, out, limit, false)
+}
+
+// readJSONStrictLimit is readJSONLimit that also refuses a field the struct
+// does not declare, with a 400 that NAMES it.
+//
+// It is for the doors where an unrecognised key would otherwise be dropped and
+// the request acted on as if it had not been sent — which, at a door whose job
+// is to NARROW something, silently widens it. The narrowed restart door
+// (apirestartscope.go) is the case it was written for: a client that renames
+// `host` to `hosts` would, without this, POST a body with no selector in it
+// and be answered by a restart of every route the app owns. A door that exists
+// because another door widens must not itself widen on a typo.
+//
+// The unknown-field check is a prefix match on encoding/json's own message
+// because the package gives no typed error for it; the message is stable and
+// already names the field, which is the whole thing the caller needs.
+func readJSONStrictLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	return decodeJSONBody(w, r, out, limit, true)
+}
+
+// decodeJSONBody is the shared body of the two above: content type, byte cap,
+// decode, and one refusal per failure shape.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any, limit int64, strict bool) bool {
 	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
 		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(out); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		if strict && strings.HasPrefix(err.Error(), "json: unknown field ") {
+			jsonError(w, http.StatusBadRequest, err.Error()+
+				" — this door refuses a body it does not fully understand rather than acting on the part it does")
 			return false
 		}
 		jsonError(w, http.StatusBadRequest, "malformed JSON body")

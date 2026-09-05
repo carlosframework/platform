@@ -286,13 +286,16 @@ this is not a verb to guess on. A selector that matches nothing is refused the
 same way, and the refusal lists the hosts or environments the app actually
 has. Nothing is ever widened back to the whole app.
 
-Two limits worth knowing. The console resolves and lists routes from its own
-box's registry, so on a multi-box fleet the printed set is what that box can
-see — the request itself reaches every box, and each applies the same selector
-to its own routes. And a console or a box that predates these flags does not
-understand a narrowed request: the console answers that it has no such door,
-and a box that has not been rolled yet simply does nothing. Neither one turns
-it into a restart of everything.
+Two limits worth knowing. The console resolves the selector against its own
+box's registry, and it refuses a selector nothing there matches — so on a
+multi-box fleet you can only ask for a `--host` or an `--environment` that at
+least one route on the console's own box reads, and the printed set is what
+that box can see. A request it does accept is a bucket object every box
+converges on, and each box applies the same selector to its own routes; those
+other routes are cycled without appearing in the list. And a console or a box
+that predates these flags does not understand a narrowed request: the console
+answers that it has no such door, and a box that has not been rolled yet simply
+does nothing. Neither one turns it into a restart of everything.
 
 ### carlos schedule
 

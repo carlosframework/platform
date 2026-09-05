@@ -18,6 +18,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 func scopeURL(fx *consoleFixture, app string) string {
@@ -276,34 +277,116 @@ func TestAPIRestartScopeDryRunOfTheWholeApp(t *testing.T) {
 	}
 }
 
-// TestAPIRestartScopeAppWideUsesTheOldObject: an app-wide request through this
-// door writes the generation EVERY box reads, old ones included — narrowing is
-// what the new log is for, and putting an app-wide request there would hide it
-// from the fleet that most needs to see it.
-func TestAPIRestartScopeAppWideUsesTheOldObject(t *testing.T) {
+// TestAPIRestartScopeRefusesAWriteWithNoSelector is the door's own
+// never-widen rule, turned on itself.
+//
+// This path exists BECAUSE the app-wide door widens a request it cannot read.
+// A body with no selector in it — a bare `{}`, or a client that renamed a
+// field — resolves to the whole app, and performing that here would be the
+// nineteen-route accident committed through the door built to prevent it. So
+// the app-wide case is answered only as a --dry-run (which is how somebody
+// sees the blast radius before typing the real verb), and a WRITE with no
+// narrowing is refused, naming the door that does own it.
+func TestAPIRestartScopeRefusesAWriteWithNoSelector(t *testing.T) {
 	fx, token := scopeFixture(t, "code-scope-appwide")
-	if status, _, out := postScope(t, fx, token, `{}`); status != http.StatusOK {
-		t.Fatalf("app-wide scope = %d %s, want 200", status, out)
+	status, _, out := postScope(t, fx, token, `{}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("an app-wide write through the scope door = %d %s, want 400", status, out)
 	}
-	if restartGenEtag(t, fx, "titogo") == "" {
-		t.Fatal("an app-wide request through the scope door did not move the object every box watches")
+	if !strings.Contains(string(out), "carlos restart --app") {
+		t.Fatalf("refusal %s does not name the door that cycles the whole app", out)
+	}
+	if got := restartGenEtag(t, fx, "titogo"); got != "" {
+		t.Fatalf("a refused app-wide write still moved the object every box watches (%q) — that is the whole app cycled", got)
 	}
 	if len(scopeLog(t, fx, "titogo").Requests) != 0 {
-		t.Fatal("an app-wide request was written to the narrowed log, where old boxes cannot see it")
+		t.Fatal("a refused app-wide write still appended to the narrowed log")
+	}
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial = %d after a refusal, want it untouched", got)
+	}
+	// The dry run of the same body is still answered: that is the one form of
+	// app-wide this door is for.
+	if status, res, out := postScope(t, fx, token, `{"dry_run":true}`); status != http.StatusOK || res.Requested {
+		t.Fatalf("app-wide dry run = %d %s (%+v), want 200 and nothing requested", status, out, res)
+	}
+}
+
+// TestAPIRestartScopeRefusesAFieldItDoesNotKnow is the same rule one layer
+// out. A misspelled or renamed selector key that was merely IGNORED would
+// leave a body with no selector in it, which is a whole-app restart requested
+// by a client that asked for one route. The refusal names the field, because
+// the fix is a spelling.
+func TestAPIRestartScopeRefusesAFieldItDoesNotKnow(t *testing.T) {
+	fx, token := scopeFixture(t, "code-scope-unknown-field")
+	status, _, out := postScope(t, fx, token, `{"hosts":"relay2.go.tito.io"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf(`{"hosts":...} = %d %s, want 400 — an ignored key here is an app-wide restart`, status, out)
+	}
+	if !strings.Contains(string(out), "hosts") {
+		t.Fatalf("refusal %s does not name the field, so nobody can find the typo", out)
+	}
+	if restartGenEtag(t, fx, "titogo") != "" || len(scopeLog(t, fx, "titogo").Requests) != 0 {
+		t.Fatal("a body this door refused still wrote a request")
 	}
 }
 
 // TestAPIRestartScopeGateIsTheFamilys404: an app the account never claimed, a
-// stranger's token and an unknown account are one answer, so probing this door
-// teaches nobody anything.
+// stranger's token and a credential bound to another app are ONE answer, byte
+// for byte the answer the app-wide door gives — this repo's rule for these
+// gates is byte-identical, not merely same-status, because a differently
+// shaped 404 is an oracle that says "this door exists for you, that app does
+// not".
 func TestAPIRestartScopeGateIsTheFamilys404(t *testing.T) {
 	fx, _ := scopeFixture(t, "code-scope-gate")
+	// The old door's refusal, read from the old door rather than spelled out
+	// here, so the two cannot drift apart without this failing.
 	eve := cliToken(t, fx, "eve@keymail.dev", "code-scope-gate-eve")
-	if status, _ := postBody(t, scopeURL(fx, "titogo"), eve, `{"environment":"relay"}`); status != http.StatusNotFound {
-		t.Fatalf("a stranger got %d, want 404", status)
+	oldStatus, oldBody := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/restart", eve, "")
+	if oldStatus != http.StatusNotFound {
+		t.Fatalf("the app-wide door answered a stranger %d, want 404", oldStatus)
 	}
-	if len(scopeLog(t, fx, "titogo").Requests) != 0 {
+	for _, c := range []struct {
+		name  string
+		url   string
+		token string
+	}{
+		{"a stranger", scopeURL(fx, "titogo"), eve},
+		// An app-scoped service credential reaching PAST its own app. The
+		// binding is checked before the app is even looked up, so "not your
+		// app" and "no such app" stay the same answer.
+		{"a credential bound to another app", scopeURL(fx, "titogo"),
+			serviceToken(t, fx.st, OpsAccountID, "kassbot", "kass", svcrole.Operate)},
+		{"an app this account never claimed", scopeURL(fx, "nosuchapp"),
+			cliToken(t, fx, "alice@keymail.dev", "code-scope-gate-alice")},
+	} {
+		status, body := postBody(t, c.url, c.token, `{"environment":"relay"}`)
+		if status != oldStatus || string(body) != string(oldBody) {
+			t.Fatalf("%s got %d %q, want the app-wide door's own %d %q",
+				c.name, status, body, oldStatus, oldBody)
+		}
+	}
+	if len(scopeLog(t, fx, "titogo").Requests) != 0 || restartGenEtag(t, fx, "titogo") != "" {
 		t.Fatal("a refused caller still wrote a request")
+	}
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial = %d after refusals, want it untouched", got)
+	}
+}
+
+// TestAPIRestartScopeServiceCredentialReachesItsOwnApp is the other half of
+// the case above: the 404 there is about the app binding, not about services
+// being turned away from this door. An Operate credential bound to titogo
+// narrows a restart of titogo exactly as a member does.
+func TestAPIRestartScopeServiceCredentialReachesItsOwnApp(t *testing.T) {
+	fx, _ := scopeFixture(t, "code-scope-svc-own")
+	tok := serviceToken(t, fx.st, OpsAccountID, "titogobot", "titogo", svcrole.Operate)
+	status, res, out := postScope(t, fx, tok, `{"host":"bill.go.tito.io"}`)
+	if status != http.StatusOK {
+		t.Fatalf("a credential bound to titogo = %d %s, want 200", status, out)
+	}
+	if !res.Requested || res.Scope.Kind != "host" || res.Scope.Value != "bill.go.tito.io" {
+		t.Fatalf("answer = %+v, want the narrowed request", res)
 	}
 }
 

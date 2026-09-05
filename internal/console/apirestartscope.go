@@ -16,6 +16,10 @@
 //
 //	token           — cliUser's one 401, before any name is resolved.
 //	account+app 404 — apiAccountApp, so probing teaches a stranger nothing.
+//	body shape      — 400 for a field this door does not declare. A renamed
+//	                  or misspelled key that was merely IGNORED would leave a
+//	                  body with no selector in it, and no selector means the
+//	                  whole app.
 //	selector shape  — 400 for a malformed host or environment, before the
 //	                  registry is opened.
 //	registry        — 503 when this console serves none. A narrowed request
@@ -26,6 +30,11 @@
 //	                  app actually has. A typo in --environment that fell
 //	                  through to an app-wide restart would be a worse version
 //	                  of the bug being fixed.
+//	narrowing       — 400 for a WRITE with no selector at all. The app-wide
+//	                  case is answered here only as a --dry-run, which is how
+//	                  somebody sees the blast radius before typing the real
+//	                  verb; performing it belongs to the app-wide door, whose
+//	                  object every box in the fleet already reads.
 //	rate limit      — the shared `write` budget, keyed on the address, and
 //	                  only for a request that WRITES. A dry run is a read of
 //	                  this box's own registry, the same read `carlos routes`
@@ -35,13 +44,18 @@
 //
 // SCOPE: like handleAPIRoutes and the config door's restart notice, this
 // console reads its OWN box's registry, so in a multi-box fleet the other
-// boxes' routes are not represented in what it resolves or reports. The
-// REQUEST still reaches them — it is a bucket object every box converges on —
-// and each box matches it against its own routes, which is what makes
-// `--environment relay` mean "everything reading that bundle" fleet-wide. What
-// this console cannot do is LIST what it cannot see, so the answer says which
-// registry it looked at rather than letting a short list read as a complete
-// one.
+// boxes' routes are not represented in what it resolves or reports. Once a
+// request is accepted it does reach them — it is a bucket object every box
+// converges on — and each box matches it against its own routes, which is what
+// makes `--environment relay` mean "everything reading that bundle"
+// fleet-wide.
+//
+// The limit that cuts the other way, and is worth stating plainly because the
+// resolution gate above is what causes it: a selector NO route on this box
+// matches is refused, so a --host or an --environment that only another box in
+// the fleet knows about cannot be requested here at all. That direction is
+// safe — a refusal, never a wider restart — but it is a real limit, not just a
+// reporting one, and docs/site/cli.md says so in the same words.
 package console
 
 import (
@@ -90,7 +104,12 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 		Environment string `json:"environment"`
 		DryRun      bool   `json:"dry_run"`
 	}
-	if !readJSONLimit(w, r, &req, restartScopeMaxBytes) {
+	// STRICT, and that is a safety property rather than pedantry: a key this
+	// door does not declare — `"hosts"` for `"host"`, a field a future client
+	// renamed — would otherwise be dropped, leaving a body with no selector in
+	// it, which resolves to the whole app. A door that exists because the other
+	// door widens must not widen on a typo of its own.
+	if !readJSONStrictLimit(w, r, &req, restartScopeMaxBytes) {
 		return
 	}
 	host := strings.TrimSpace(req.Host)
@@ -150,6 +169,19 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, refusal)
 		return
 	}
+	// An app-wide request may be DESCRIBED here and never PERFORMED here. The
+	// dry run is the whole reason the app-wide case reaches this door at all —
+	// it is how somebody sees the blast radius before typing the real thing —
+	// but a write with no selector in it would cycle every route the app owns
+	// through the very door that exists because the other one widens. The
+	// app-wide restart has its own door, which every box in the fleet
+	// understands; this one only ever narrows.
+	if scope.Kind == release.RestartScopeApp && !req.DryRun {
+		jsonError(w, http.StatusBadRequest,
+			"this door only narrows a restart: name --host or --environment, or add --dry-run to see what a whole-app "+
+				"restart would cycle. To actually cycle the whole app, run: carlos restart --app "+app)
+		return
+	}
 	answer := map[string]any{
 		"account": acct.Sqid, "app": app,
 		"scope":     map[string]string{"kind": scope.Kind, "value": scope.Value},
@@ -197,6 +229,11 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 // the resolved hosts: the row is a record of what somebody asked for, and the
 // set it resolved to is a property of one box's registry at one moment, which
 // would read as a claim about the fleet the moment a route moved.
+//
+// The app-wide branch is kept although the handler no longer lets an app-wide
+// WRITE reach the audit at all: if a later edit ever restores one, the row it
+// writes must read as the app-wide door's own row rather than as
+// "requested a restart of app  (cli)".
 func restartAuditWords(scope release.RestartScope) string {
 	if scope.Kind == release.RestartScopeApp {
 		return "requested a restart (cli)" // the app-wide door's own wording
@@ -204,14 +241,20 @@ func restartAuditWords(scope release.RestartScope) string {
 	return fmt.Sprintf("requested a restart of %s %s (cli)", scope.Kind, scope.Value)
 }
 
-// writeRestartScope puts the request where the boxes will find it. An app-wide
-// request goes to the OLD object, unchanged and for the old reason: every box
-// in the fleet already reads it, including ones that predate narrowing. The
-// narrowed kinds go to the log only new boxes read, which is what keeps an old
-// box from widening a request it cannot understand into a whole-app restart.
+// writeRestartScope puts the request where the boxes will find it: the log
+// only new boxes read, which is what keeps an old box from widening a request
+// it cannot understand into a whole-app restart.
+//
+// An app-wide scope is REFUSED here rather than forwarded to the old object,
+// which is belt to the handler's braces. The handler has already turned that
+// body away, and this is the check that keeps the refusal true if a later edit
+// moves or loses it: an app-wide restart is the other door's write, and a
+// second way to reach it through the narrowing door is exactly the accident
+// this file was built to prevent. The caller answers a store error with "could
+// not request the restart — nothing was cycled", which is the honest outcome.
 func (s *Server) writeRestartScope(ctx context.Context, acct, app string, scope release.RestartScope) error {
-	if scope.Kind == release.RestartScopeApp {
-		return release.TouchRestartGen(ctx, s.cfg.Releases, acct, app)
+	if scope.Kind != release.RestartScopeHost && scope.Kind != release.RestartScopeEnvironment {
+		return fmt.Errorf("restart scope: %q is not a narrowing — an app-wide restart belongs to the app-wide door", scope.Kind)
 	}
 	_, err := release.AppendRestartScope(ctx, s.cfg.Releases, acct, app, scope)
 	return err

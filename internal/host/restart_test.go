@@ -647,8 +647,14 @@ func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 	mem.scope = map[[2]string]string{
 		{"bab", "eleven"}: release.RestartScopeNone,
 	}
-	if err := seedRestartMarks(path, mem); err != nil {
+	need, err := seedRestartMarks(path, mem)
+	if err != nil {
 		t.Fatalf("seed: %v", err)
+	}
+	if need {
+		// The file this seed just wrote carries both memories, so there is
+		// nothing for a root pass to fill in.
+		t.Fatal("a seed that wrote the whole baseline still asked for a root pass")
 	}
 	m := marksOf(t, path)
 	if m.Apps[restartMarkKey("bab", "eleven")] != "etag-1" ||
@@ -663,8 +669,10 @@ func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 	}
 
 	mem.gen[[2]string{"bab", "eleven"}] = "etag-2"
-	if err := seedRestartMarks(path, mem); err != nil {
+	if need, err := seedRestartMarks(path, mem); err != nil {
 		t.Fatalf("second seed: %v", err)
+	} else if need {
+		t.Fatal("a complete baseline on disk still asked for a root pass — every agent start would ask")
 	}
 	if got := marksOf(t, path).Apps[restartMarkKey("bab", "eleven")]; got != "etag-1" {
 		t.Fatalf("mark = %q after a second seed, want the original %q — seeding must never overwrite", got, "etag-1")
@@ -677,8 +685,10 @@ func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 // the box later gains as movement.
 func TestSeedRestartMarksRefusesAnEmptyBaseline(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restart-marks.json")
-	if err := seedRestartMarks(path, newRestartMemory()); err != nil {
+	if need, err := seedRestartMarks(path, newRestartMemory()); err != nil {
 		t.Fatalf("seed: %v", err)
+	} else if need {
+		t.Fatal("a sweep that saw nothing asked for a root pass; it may claim nothing at all")
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("an empty sweep wrote %s (err %v), want no file at all", path, err)
@@ -699,7 +709,8 @@ func TestSeededBaselineIsWhatTheRootPassTrusts(t *testing.T) {
 	// The agent's first tick: baseline in memory, baseline on disk.
 	mem := newRestartMemory()
 	restartGenPass(ctx, routes, s, mem.gen)
-	if err := seedRestartMarks(restartMarksPath(dd), mem); err != nil {
+	restartScopePass(ctx, routes, s, mem.scope)
+	if _, err := seedRestartMarks(restartMarksPath(dd), mem); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
