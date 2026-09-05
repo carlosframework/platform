@@ -592,6 +592,34 @@ func (e *Edge) Reload() error {
 		if hib {
 			managed[t.Host] = true
 		}
+		// A hibernate-flagged instance route on a box with NO activator is
+		// unservable, and silently so — which is what discussion #110 cost.
+		// The row is real, the binary is staged, the socket path is derived,
+		// and nothing will ever create that socket, because only an armed
+		// activator spawns the child that binds it. Every request falls into
+		// unixProxy's dial and comes back as the stdlib ReverseProxy's bare
+		// 502 — a status that reads as "your backend is broken" for a
+		// backend that was never going to exist. On tito this ran for
+		// fifteen minutes across five regions before anyone opened an SSM
+		// session, and the box knew the answer the whole time.
+		//
+		// The fix for the CONSUMER half is the console's (armedPlacements
+		// now requires a published data bucket, so such a region is not
+		// offered and create refuses it). This is the box's half: say it
+		// out loud, name the variable, and let anyone reading the journal
+		// stop looking at the app.
+		//
+		// Throttled, because it is a standing condition — true on every
+		// reload for as long as the row and the missing env both exist — and
+		// keyed per host, a value the box itself controls (logThrottled's
+		// rule). Not an error and not a refusal to serve: `carlos edge` run
+		// without the agent has no activator by design, and taking the route
+		// out of the table would only trade a 502 for a 404.
+		if e.act == nil && t.Kind == "instance" && t.Hibernate && !viaTunnel {
+			e.logThrottled("no-activator "+t.Host, fmt.Sprintf(
+				"route %s is a hibernating instance but this box has no activator — nothing will ever create %s, so every request 502s. Set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge.",
+				t.Host, t.Socket))
+		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed

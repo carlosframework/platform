@@ -33,12 +33,17 @@ type servedBy struct {
 // capacity, and "where is this instance" is the question, not "who is its
 // write home" (that is the home map's question, internal/edge).
 type edgesFilePlacementView struct {
-	V         int                        `json:"v"`
-	Box       string                     `json:"box"`
-	EIP       string                     `json:"eip"`
-	Region    string                     `json:"region"`
-	Placement string                     `json:"placement"`
-	Hosts     map[string]json.RawMessage `json:"hosts"`
+	V         int    `json:"v"`
+	Box       string `json:"box"`
+	EIP       string `json:"eip"`
+	Region    string `json:"region"`
+	Placement string `json:"placement"`
+	// DataBucket is the box's CARLOS_HIBERNATE_BUCKET, verbatim
+	// (internal/host/edgesfile.go writes it from that env and omits the key
+	// entirely when it is unset). It is read here as the box's own answer to
+	// "can I run an instance" — see armedPlacements.
+	DataBucket string                     `json:"data_bucket"`
+	Hosts      map[string]json.RawMessage `json:"hosts"`
 }
 
 // loadEdgesJoin folds every readable edges file into host → the boxes that
@@ -98,22 +103,68 @@ func readEdgesFiles(ctx context.Context, s release.Store) []edgesFilePlacementVi
 
 // armedPlacements folds the fleet's edges files into every published
 // placement code and whether it can take an instance today (issue #329):
-// armed means some box publishing the code also has a dial address (an
-// EIP — a box nothing can reach is not a landing target), so set[code]
-// false is a region that EXISTS but cannot land one, which the regions
-// endpoint (#346) shows and the create door refuses alike. The second
-// return reports whether ANY file carried a placement code at all: false
-// means the fleet predates the field (or the read failed) and the create
-// gate stays DORMANT — the door then accepts what it always accepted, so
-// rolling boxes and console in either order is safe.
+// armed means some box publishing the code can be reached AND can host, so
+// set[code] false is a region that EXISTS but cannot land one, which the
+// regions endpoint (#346) shows and the create door refuses alike. The
+// second return reports whether ANY file carried a placement code at all:
+// false means the fleet predates the field (or the read failed) and the
+// create gate stays DORMANT — the door then accepts what it always
+// accepted, so rolling boxes and console in either order is safe.
+//
+// Reachable is an EIP: a box nothing can dial is not a landing target.
+//
+// Can host is a published data bucket, and it is the half discussion #110
+// paid for. Before it, armed was reachability alone — an EDGE-MEMBERSHIP
+// fact — while every consumer of this set reads it as "a region that can
+// take an instance right now". On tito those two diverged for five of six
+// regions: the boxes served TLS, converged routes and staged binaries
+// perfectly, so they were reachable and published their placement codes,
+// but none had been told a CARLOS_HIBERNATE_BUCKET. Their activators never
+// armed. An instance created into one of them was accepted, placed, staged
+// and routed, and then answered 502 forever, because the edge proxies a
+// hibernate-flagged route straight to a socket that only an armed
+// activator would ever create.
+//
+// data_bucket is the box's own answer and not an inference: internal/host's
+// edges-file pass writes CARLOS_HIBERNATE_BUCKET into it verbatim and omits
+// the key when that env is unset, and it is the SAME env, read in the same
+// process, that decides whether activator.ConfigFromEnv arms the activator
+// at all (internal/host/agent.go). So a published data bucket means that
+// box's activator is armed, which is exactly the question a region picker
+// is asking. It heals with no console change: the moment a region box's
+// host.env grows the variable, its next edges-file pass publishes the key
+// and the region arms itself.
+//
+// DORMANT until some box publishes one, the same roll-order rule the
+// placement field itself got and for the same reason. A fleet whose boxes
+// all predate the data_bucket field would otherwise go from "every region
+// armed" to "no region armed" the moment this console rolled, which is a
+// worse failure than the one it fixes — it would refuse creates into
+// regions that host perfectly well. With the gate dormant such a fleet
+// keeps the reachability-only answer it has always had.
 func armedPlacements(ctx context.Context, s release.Store) (set map[string]bool, published bool) {
+	files := readEdgesFiles(ctx, s)
+	// The dormancy read, taken over every file before any verdict: one box
+	// publishing a data bucket is what makes the fleet's silence on the
+	// field meaningful for every OTHER box.
+	hostingKnown := false
+	for _, f := range files {
+		if f.DataBucket != "" {
+			hostingKnown = true
+			break
+		}
+	}
 	set = map[string]bool{}
-	for _, f := range readEdgesFiles(ctx, s) {
+	for _, f := range files {
 		if f.Placement == "" {
 			continue
 		}
 		published = true
-		set[f.Placement] = set[f.Placement] || f.EIP != ""
+		armed := f.EIP != ""
+		if hostingKnown {
+			armed = armed && f.DataBucket != ""
+		}
+		set[f.Placement] = set[f.Placement] || armed
 	}
 	return set, published
 }
