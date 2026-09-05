@@ -278,3 +278,20 @@ anything.
   PR #10). Hibernating instances are never woken. Static routes carry
   `X-Carlos-Version` from the same roll (#112), so `carlos deploy -kind
   static -host <site>` verifies static sites too.
+- **`carlos restart --host` / `--environment` / `--dry-run`** (discussion
+  #16): the same verb narrowed to one route, or to everything reading one
+  config bundle — the shape that follows `carlos secrets set --environment
+  relay`, since a bundle is delivered to an ENVIRONMENT. `--host` wins over
+  `--environment`, and the console refuses the pair when that host does not
+  read that environment; a selector matching nothing is refused with what
+  the app actually has, never widened. The narrowed request is a SECOND
+  bucket object (`apps/<acct>/<app>/restart-scope.json`, an append log of
+  `{id, requested_at, scope}`) reached through a SECOND console path
+  (`POST .../restart/scope`), because both old readers act on the app-wide
+  object alone: an old box never reads the log and an old console answers
+  404, so neither can turn a narrowed request into a whole-app restart. A
+  box steps OVER a selector `kind` it does not know rather than falling
+  back to the app — never widen on ignorance. Boxes remember the last
+  request id they acted on (`scopes` in `restart-marks.json`, additive in
+  both directions); a mark that has rolled off the log re-baselines and
+  cycles nothing.

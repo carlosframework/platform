@@ -1044,6 +1044,68 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	return res, nil
 }
 
+// apiRestartScopeRoute is one route a narrowed restart addressed — the
+// console's answer to "what exactly is about to stop". Hibernate is not
+// decoration: a hibernating route is named AND left asleep, and an operator
+// who sees it listed with no explanation would read that as a failure.
+type apiRestartScopeRoute struct {
+	Host        string `json:"host"`
+	Environment string `json:"environment"`
+	Unit        string `json:"unit"`
+	Hibernate   bool   `json:"hibernate"`
+}
+
+// apiRestartScopeResult is what the narrowed door answers with. Requested is
+// FALSE for a dry run and true otherwise, so the CLI never has to infer from
+// its own flags what the console did — the console says.
+type apiRestartScopeResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	Scope   struct {
+		Kind  string `json:"kind"`
+		Value string `json:"value"`
+	} `json:"scope"`
+	DryRun    bool                   `json:"dry_run"`
+	Requested bool                   `json:"requested"`
+	Routes    []apiRestartScopeRoute `json:"routes"`
+}
+
+// restartScoped asks the console to cycle ONE route, or everything reading one
+// config environment — or, with dryRun, to say what that would be and touch
+// nothing (discussion #16).
+//
+// A separate path from restart() above, not a body on it, and the 404 message
+// is where that shows. The old door reads no body at all: a narrowed request
+// sent there would be answered by restarting every instance the app owns,
+// which is the accident this exists to prevent. So the CLI asks a path an old
+// console does not serve, gets net/http's byte-identical "404 page not found",
+// and says all three things it could mean — shortest fix first — the way
+// restart() widens its own.
+func (s *apiSession) restartScoped(ctx context.Context, a apiAcct, app, host, environment string, dryRun bool) (apiRestartScopeResult, error) {
+	in := struct {
+		Host        string `json:"host"`
+		Environment string `json:"environment"`
+		DryRun      bool   `json:"dry_run"`
+	}{host, environment, dryRun}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart/scope"), in)
+	if err != nil {
+		return apiRestartScopeResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestartScopeResult{}, fmt.Errorf("%w — or this console predates narrowed restarts "+
+				"(--host, --environment, --dry-run), in which case redeploy the console first; "+
+				"`carlos restart --app` still works on it, but cycles every instance the app has", notFoundErr())
+		}
+		return apiRestartScopeResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRestartScopeResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestartScopeResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // apiScheduleList mirrors handleAPIScheduleList's wire shape
 // (internal/console/apischedule.go's scheduleAnswer) byte for byte — this
 // binary never imports internal/console, so the shape is redeclared here
