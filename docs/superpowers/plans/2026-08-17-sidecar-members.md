@@ -2050,7 +2050,7 @@ func TestSidecarHealthWordIsNotServing(t *testing.T) {
 
 **Files:**
 - Create: `infra/no-inbound-box.md`
-- Modify: `CLAUDE.md`
+- Modify: `AGENTS.md` (was `CLAUDE.md` — see Step 3)
 - Modify: `internal/activator/activator.go` (package doc), `backend_exec.go`
   (the `HasSidecar`/`StartSidecar` comments)
 
@@ -2071,8 +2071,11 @@ func TestSidecarHealthWordIsNotServing(t *testing.T) {
   a host may not have both, and retiring the file path is a follow-up gated
   on Eleven's own migration.
 
-- [ ] **Step 3: Add a CLAUDE.md bullet** under "Rules this repo has paid
-  for":
+- [ ] **Step 3: Add an AGENTS.md bullet** under "Rules this repo has paid
+  for". (Amended 2026-09-05: this said CLAUDE.md, and it was right when it
+  was written. Main has since reduced CLAUDE.md to a pointer and moved the
+  guidance — that section included — into AGENTS.md, which is where the
+  bullet now lives.):
 
   ```markdown
   - **A sidecar is a member that nothing can dial.** `Kind == "sidecar"`
