@@ -42,7 +42,7 @@ const (
 	satelliteKinds = "identity firewall network disk certificate other"
 )
 
-func layout(v *ArchView) {
+func layout(v *ArchEstate) {
 	// Identities, firewalls, networks, disks and certificates are listed in
 	// the tables below the diagram rather than drawn: a graph that draws
 	// every IAM role is a hairball, and the resource groups already carry
@@ -171,6 +171,36 @@ func layout(v *ArchView) {
 	v.Height = padding*2 + maxRows*nodeH + (maxRows-1)*gapY
 }
 
+// RenderArchSVG emits the diagram. Every string that came from a hostname,
+// a tag or a label goes through template.HTMLEscapeString — these are
+// operator-supplied values from a registry and a cloud account, and the one
+// thing this page must never do is execute one of them.
+//
+// width/height are emitted ALONGSIDE the viewBox, and they are what make the
+// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
+// so a browser sizes it at 100% of its container and scales the drawing to
+// fit: a full estate is 1918 units wide and the console's main column is
+// ~1024px, which renders 13px node titles at ~7px and no scrollbar ever
+// appears, because the SVG never overflows anything. With an intrinsic size
+// the drawing renders 1:1 and .archwrap (overflow-x: auto) scrolls when the
+// viewport is narrower — legible everywhere, at the cost of a sideways
+// scroll on the widest graphs, which is the right trade for a diagram whose
+// labels are the content.
+// RenderArchSVG emits the diagram. Every string that came from a hostname,
+// a tag or a label goes through template.HTMLEscapeString — these are
+// operator-supplied values from a registry and a cloud account, and the one
+// thing this page must never do is execute one of them.
+//
+// width/height are emitted ALONGSIDE the viewBox, and they are what make the
+// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
+// so a browser sizes it at 100% of its container and scales the drawing to
+// fit: a full estate is 1918 units wide and the console's main column is
+// ~1024px, which renders 13px node titles at ~7px and no scrollbar ever
+// appears, because the SVG never overflows anything. With an intrinsic size
+// the drawing renders 1:1 and .archwrap (overflow-x: auto) scrolls when the
+// viewport is narrower — legible everywhere, at the cost of a sideways
+// scroll on the widest graphs, which is the right trade for a diagram whose
+// labels are the content.
 // The text-fitting budget. There are no font metrics in a server-rendered
 // SVG, so the width of a string is estimated: for the ui-sans stack these
 // nodes use, an average glyph runs a little over half its point size, and
@@ -207,16 +237,17 @@ func fitText(s string, px, avail int) string {
 	return string(r[:max-1]) + "…"
 }
 
-// alarmRow is the y centre of the alarm marks: the node's BOTTOM edge, below
-// the subtitle's baseline, not the title's line.
+// alarmRow is the y centre of the alarm marks: near the node's BOTTOM edge,
+// below the subtitle's baseline, not on the title's line.
 //
 // They used to share the title's line, and the title had to stop before
-// running underneath them — `alarmRoom` reserved len(Alarms)*14 + 5 pixels of
-// it. With two alarms that left 133px of a 190px node, which at 13px and the
-// 0.58 glyph ratio is 17 characters, and every flagship box is named
-// `carlos-flagship-XX`: 18. Each one truncated exactly one character before
-// the character that tells it apart from the other three (discussion #9),
-// which is the worst possible place to run out of room.
+// running underneath them — an `alarmRoom` helper reserved
+// len(Alarms)*alarmStep + alarmR pixels of it. With the two alarms every
+// flagship box has carried since 2026-08-28 that left 133px of a 190px node,
+// which at 13px and the 0.58 glyph ratio is 17 characters, and every flagship
+// box is named `carlos-flagship-XX`: 18. Each one truncated exactly one
+// character before the character that tells it apart from the other three
+// (discussion #9), which is the worst available place to run out of room.
 //
 // The alarms did not need that space. A node is 64 tall and carries two
 // baselines, at +24 and +44; a 5px mark centred at +56 clears the subtitle's
@@ -239,30 +270,7 @@ func nodeTitleText(n Node) string {
 	return out
 }
 
-// RenderArchSVG emits the diagram. Every string that came from a hostname,
-// a tag or a label goes through template.HTMLEscapeString — these are
-// operator-supplied values from a registry and a cloud account, and the one
-// thing this page must never do is execute one of them.
-//
-// width/height are emitted ALONGSIDE the viewBox, and they are what make the
-// picture readable. An <svg> carrying only a viewBox has no intrinsic size,
-// so a browser sizes it at 100% of its container and scales the drawing to
-// fit: a full estate is 1918 units wide, which at ~1024px renders 13px node
-// titles at ~7px, with no scrollbar ever appearing because the SVG never
-// overflows anything. With an intrinsic size the drawing renders 1:1 and
-// .archwrap scrolls instead — legible everywhere, at the cost of a sideways
-// scroll on the widest graphs, which is the right trade for a diagram whose
-// labels are the content.
-//
-// What changed in #9: .archwrap is now sized to the VIEWPORT rather than the
-// 64rem content column (layout.html). The cap did not move with the window,
-// so 1024px of a 1918-unit drawing showed the DNS and the IPs and hid every
-// box, every app and the deployment bucket — 47% of the picture on every
-// desktop and 77% on mobile, always the same 47%. A page whose subject is
-// how a request reaches a process was hiding the process. It still scrolls
-// when even the viewport is narrower, and the page now says so under the
-// drawing rather than leaving a reader to guess the diagram continues.
-func RenderArchSVG(v ArchView) template.HTML {
+func RenderArchSVG(v ArchEstate) template.HTML {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg class="archsvg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="Deployment architecture">`,
 		v.Width, v.Height, v.Width, v.Height)

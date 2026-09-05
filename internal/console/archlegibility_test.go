@@ -21,8 +21,11 @@ import (
 // three-segment path for both would be checking geometry the renderer does
 // not emit, and would pass while the picture lied.
 func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
-	v := BuildArch(archFixture())
-	assertNoNodeOnAnEdge(t, v)
+	// Per picture: a node in the other diagram cannot obscure this one's
+	// lines, and coordinates only mean anything inside one picture.
+	for name, est := range eachEstate(BuildArch(archFixture())) {
+		assertNoNodeOnAnEdge(t, name, est)
+	}
 }
 
 // TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips is the case #9 caught in
@@ -37,7 +40,7 @@ func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
 // inbound-smtp… -> carlos-flagship-au -> kass -> bucket` — of which two hops
 // are fiction.
 func TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips(t *testing.T) {
-	v := ArchView{
+	est := ArchEstate{
 		Nodes: []Node{
 			{ID: "ip:13.55.0.44", Kind: "ip", Title: "13.55.0.44"},
 			{ID: "ext:mx", Kind: "external", Title: "10 inbound-smtp.eu-west-1.amazonaws.com"},
@@ -46,44 +49,13 @@ func TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips(t *testing.T) {
 		// The one edge, skipping the external column the MX node occupies.
 		Edges: []Edge{{From: "ip:13.55.0.44", To: "box:au", Kind: "routes"}},
 	}
-	layout(&v)
-	assertNoNodeOnAnEdge(t, v)
+	layout(&est)
+	assertNoNodeOnAnEdge(t, "skip", est)
 
 	// And it is the skip routing that is drawn, not the plain one.
-	out := string(RenderArchSVG(v))
+	out := string(RenderArchSVG(est))
 	if !strings.Contains(out, "archedge-skip") {
 		t.Errorf("a layer-skipping edge must be routed around, not straight through:\n%s", out)
-	}
-}
-
-// assertNoNodeOnAnEdge checks every drawn edge against every node that is not
-// one of its endpoints.
-func assertNoNodeOnAnEdge(t *testing.T, v ArchView) {
-	t.Helper()
-	pos := map[string]Node{}
-	for _, n := range v.Nodes {
-		pos[n.ID] = n
-	}
-	for _, e := range v.Edges {
-		from, to := pos[e.From], pos[e.To]
-		hs, vs := edgeSegments(v, from, to)
-		for _, n := range v.Nodes {
-			if n.ID == e.From || n.ID == e.To {
-				continue
-			}
-			for _, h := range hs {
-				if segmentHitsNode(h.a, h.b, h.at, n) {
-					t.Errorf("edge %s -> %s runs horizontally through node %s (%d,%d %dx%d)",
-						e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
-				}
-			}
-			for _, vv := range vs {
-				if verticalHitsNode(vv.at, vv.a, vv.b, n) {
-					t.Errorf("edge %s -> %s runs vertically through node %s (%d,%d %dx%d)",
-						e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
-				}
-			}
-		}
 	}
 }
 
@@ -93,7 +65,7 @@ type seg struct{ at, a, b int }
 // edgeSegments is RenderArchSVG's routing, in the same two branches and with
 // the same numbers. Kept beside the renderer's own code deliberately: the
 // value of this whole file is that it checks what is DRAWN.
-func edgeSegments(v ArchView, from, to Node) (horizontal, vertical []seg) {
+func edgeSegments(v ArchEstate, from, to Node) (horizontal, vertical []seg) {
 	x1, y1 := from.X+from.W, from.Y+from.H/2
 	x2, y2 := to.X, to.Y+to.H/2
 	if archLayer[to.Kind]-archLayer[from.Kind] > 1 {
@@ -110,6 +82,38 @@ func edgeSegments(v ArchView, from, to Node) (horizontal, vertical []seg) {
 	mid := (x1 + x2) / 2
 	return []seg{{at: y1, a: x1, b: mid}, {at: y2, a: mid, b: x2}},
 		[]seg{{at: mid, a: y1, b: y2}}
+}
+
+// assertNoNodeOnAnEdge checks every drawn edge against every node that is not
+// one of its endpoints. name says which picture, since the two estates are
+// checked separately and their coordinates are unrelated.
+func assertNoNodeOnAnEdge(t *testing.T, name string, v ArchEstate) {
+	t.Helper()
+	pos := map[string]Node{}
+	for _, n := range v.Nodes {
+		pos[n.ID] = n
+	}
+	for _, e := range v.Edges {
+		from, to := pos[e.From], pos[e.To]
+		hs, vs := edgeSegments(v, from, to)
+		for _, n := range v.Nodes {
+			if n.ID == e.From || n.ID == e.To {
+				continue
+			}
+			for _, h := range hs {
+				if segmentHitsNode(h.a, h.b, h.at, n) {
+					t.Errorf("%s: edge %s -> %s runs horizontally through node %s (%d,%d %dx%d)",
+						name, e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+				}
+			}
+			for _, vv := range vs {
+				if verticalHitsNode(vv.at, vv.a, vv.b, n) {
+					t.Errorf("%s: edge %s -> %s runs vertically through node %s (%d,%d %dx%d)",
+						name, e.From, e.To, n.ID, n.X, n.Y, n.W, n.H)
+				}
+			}
+		}
+	}
 }
 
 func segmentHitsNode(xa, xb, y int, n Node) bool {
@@ -165,7 +169,7 @@ func TestAlarmsRideTheNodeTheyWatch(t *testing.T) {
 		t.Errorf("firing state not carried per alarm: %+v", box.Alarms)
 	}
 
-	out := string(RenderArchSVG(v))
+	out := renderBoth(v)
 	if !strings.Contains(out, "archalarm-firing") {
 		t.Error("a firing alarm must render differently from a healthy one")
 	}
@@ -181,13 +185,14 @@ func TestSVGTextIsFittedToItsBox(t *testing.T) {
 	in := archFixture()
 	v := BuildArch(in)
 	long := "console, kass, keymail, platform-site, woodstar, status, carloku-site"
-	for i := range v.Nodes {
-		if v.Nodes[i].Kind == "apps" {
-			v.Nodes[i].Title = long
-			v.Nodes[i].Subtitle = "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3"
+	// apps nodes are CARLOS by definition — a box's apps belong to the box.
+	for i := range v.CARLOS.Nodes {
+		if v.CARLOS.Nodes[i].Kind == "apps" {
+			v.CARLOS.Nodes[i].Title = long
+			v.CARLOS.Nodes[i].Subtitle = "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3"
 		}
 	}
-	out := string(RenderArchSVG(v))
+	out := renderBoth(v)
 	if strings.Contains(out, ">"+long+"<") {
 		t.Error("a title wider than its rect must be truncated, not drawn past the box")
 	}

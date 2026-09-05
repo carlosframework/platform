@@ -25,7 +25,11 @@ func TestFlagshipBoxNamesSurviveTheirAlarms(t *testing.T) {
 		{Name: "carlos-flagship-ie-mem-low", State: "OK"},
 		{Name: "carlos-flagship-ie-reachability", State: "OK"},
 	}
-	v := ArchView{Nodes: []Node{
+	// ArchEstate, not ArchView: #387 split the page into two estates drawn one
+	// above the other, and layout/RenderArchSVG each take one estate now.
+	// These three pins are about a box's own pixels, so they belong to an
+	// estate and are otherwise unchanged.
+	v := ArchEstate{Nodes: []Node{
 		{ID: "box:ie", Kind: "box", Title: "carlos-flagship-ie",
 			Subtitle: "t4g.medium running", Alarms: two},
 		{ID: "box:au", Kind: "box", Title: "carlos-flagship-au",
