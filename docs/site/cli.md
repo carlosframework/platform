@@ -929,6 +929,32 @@ fixture escaped. Run it before you ever point this binary at a real bucket.
 Neither mode publishes anything: the public status page is written by each
 box's own agent tick.
 
+### carlos system
+
+The platform's own release channel. `update` promotes a public release (or,
+with `--file`, a binary you built) to `canary` or `stable`; every box on that
+channel fetches it through its normal store, verifies it against the signed
+pointer, installs it, restarts its edge, and rolls back to the previous
+binary if the new one does not come up and stay up. `status` shows each box's
+platform, channel, running build, the channel's target, and the last apply
+outcome with its reason. `rollback` points a channel back at the release
+before this one, and every box on it rolls back the same way it rolled
+forward. All three talk to your console; you need to be an owner of the ops
+account.
+
+```sh
+carlos system update --channel canary
+carlos system status --channel canary
+carlos system update --channel stable --spread 10m
+carlos system rollback --channel stable
+```
+
+A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env.
+Boxes that have not reported a platform yet count as stable. `carlos system
+apply` is the root oneshot behind `carlos-system-update.service`; it is not
+for operators. The console is an app — update it with `carlos deploy --app
+console`.
+
 ## On the host
 
 These are what systemd starts. You will rarely type them, but knowing what

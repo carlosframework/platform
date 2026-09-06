@@ -278,6 +278,13 @@ anything.
   PR #10). Hibernating instances are never woken. Static routes carry
   `X-Carlos-Version` from the same roll (#112), so `carlos deploy -kind
   static -host <site>` verifies static sites too.
+- `carlos-system-update.path` relays the agent's platform self-update request
+  to `carlos system apply` (root; spec 2026-09-06-carlos-system-update-design.md
+  §6). `carlos-system-recover.service` runs once per boot, before the edge,
+  and on the apply's failure. Both must be armed; the last run of
+  `update-platform-binary.sh` does it, and the hourly `carlos adopt` pass
+  installs and arms them if it did not. A box follows `CARLOS_SYSTEM_CHANNEL`
+  (canary|stable, default stable) in host.env.
 - **`carlos restart --host` / `--environment` / `--dry-run`** (discussion
   #16): the same verb narrowed to one route, or to everything reading one
   config bundle — the shape that follows `carlos secrets set --environment

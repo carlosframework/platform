@@ -853,6 +853,10 @@ reach GitHub uses `--file`.
 - A box that is asleep or dark during the promote rolls when it next
   ticks. `status` shows it on the old version until then, which is the
   truth.
+- A permanently failing recovery re-runs every minute (the agent re-touches
+  the marker while its request is unanswered) and never writes
+  `result.json`, so the fleet sees a stale result; that is the needs-a-human
+  state, and it is fleet-invisible.
 
 ---
 
