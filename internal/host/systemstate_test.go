@@ -69,6 +69,16 @@ func TestSystemStateReadersRoundTrip(t *testing.T) {
 	if err != nil || len(seen) != 0 {
 		t.Fatalf("missing seen: %v %v", seen, err)
 	}
+	if a, err := readSystemApplied(opt); err != nil || a != nil {
+		t.Fatalf("missing applied: %v %v", a, err)
+	}
+	if j, err := readSystemJournal(opt); err != nil || j != nil {
+		t.Fatalf("missing journal: %v %v", j, err)
+	}
+	var nilResult *systemResult
+	if nilResult.matches("stable", "v1", time.Time{}) || nilResult.terminal() {
+		t.Fatal("nil *systemResult must answer matches/terminal as false, not panic")
+	}
 	at := time.Date(2026, 9, 6, 9, 0, 0, 0, time.UTC)
 	res := systemResult{Channel: "stable", Version: "v1", PromotedAt: at, Outcome: systemOutcomeRolledBack, Reason: "gate", At: at}
 	if err := writeJSONDurable(filepath.Join(root, "result.json"), res, 0o644); err != nil {
@@ -104,5 +114,13 @@ func TestSystemStateReadersRoundTrip(t *testing.T) {
 	j2, err := readSystemJournal(opt)
 	if err != nil || j2.Phase != systemPhaseInstalled || j2.UnitsAdded[0] != "a.path" {
 		t.Fatalf("journal = %+v err=%v", j2, err)
+	}
+	applied := systemApplied{Version: "v1", Channel: "stable", At: at}
+	if err := writeJSONDurable(filepath.Join(root, "applied.json"), applied, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := readSystemApplied(opt)
+	if err != nil || a2.Version != "v1" || a2.Channel != "stable" || !a2.At.Equal(at) {
+		t.Fatalf("applied = %+v err=%v", a2, err)
 	}
 }

@@ -67,6 +67,9 @@ func (r *systemResult) matches(channel, version string, promotedAt time.Time) bo
 
 // terminal: outcomes the leg must not retry for the same pointer.
 func (r *systemResult) terminal() bool {
+	if r == nil {
+		return false
+	}
 	switch r.Outcome {
 	case systemOutcomeApplied, systemOutcomeRolledBack, systemOutcomeRollbackFailed, systemOutcomeRefused:
 		return true
