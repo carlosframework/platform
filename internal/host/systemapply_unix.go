@@ -40,11 +40,11 @@ func openBeneath(root string, parts ...string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), filepath.Join(append([]string{root}, parts...)...)), nil
 }
 
-// flockExclusive waits for the apply lock (the recovery run must not skip
-// its work); flockExclusiveNonblock refuses when another apply holds it, so
-// a path-unit-triggered run exits quietly instead of queueing.
-func flockExclusive(f *os.File) error { return lockFileEx(f) }
-
+// flockExclusiveNonblock refuses when another apply holds the lock, so a
+// path-unit-triggered run exits quietly instead of queueing. It is the ONLY
+// way this package takes the apply lock: --recover wants it too, and wants
+// it enough to poll for half a minute, but never enough to block — see
+// systemApplier.waitForLock for the deadlock that buys.
 func flockExclusiveNonblock(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 }

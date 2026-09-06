@@ -278,8 +278,14 @@ func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel s
 	return next, nil
 }
 
-// RollbackSystem swaps Current with History[0] and writes a NEW pointer —
-// new PromotedAt — so every box's replay guard sees a promote, not a replay.
+// RollbackSystem POPS History[0] rather than swapping with it: History[0]
+// becomes Current and is removed from History, and the release that was
+// Current is not pushed back on. So a second rollback goes one release
+// further back, not forward again to where it started — the verb means "go
+// back another one", and repeating it walks the history down.
+//
+// It writes a NEW pointer — new PromotedAt — so every box's replay guard
+// sees a promote, not a replay.
 func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel, actor string) (*SystemPointer, error) {
 	key := SystemPointerKey(component, channel)
 	body, etag, err := s.Get(ctx, key)

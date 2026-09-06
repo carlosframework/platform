@@ -186,6 +186,9 @@ func runSystemUpdate(args []string) {
 	if cur.Partial {
 		fmt.Fprintf(stdout, "  %s\n", colorFor(stdout).warn("some fleets could not be read; more boxes than these may roll"))
 	}
+	if msg := systemLadderWarning(cur.Pointers, *channel, *version); msg != "" {
+		fmt.Fprintf(stdout, "%s\n", colorFor(stdout).warn(msg))
+	}
 	if !*yes {
 		if !interactiveTerminal() {
 			log.Fatal("no terminal to confirm on; pass --yes")
@@ -232,6 +235,26 @@ func runSystemUpdate(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s boxes on %s roll themselves; watch with: carlos system status --channel %s\n",
 		colorFor(stdout).ok("promoted"), *channel, *channel)
+}
+
+// systemLadderWarning is the canary → stable ladder, said out loud and not
+// enforced. A promote straight to stable is a legitimate thing to do — a
+// hotfix at three in the morning, a build that has already proved itself
+// somewhere else — so this is a line to read, never a refusal: the operator
+// is the one who knows whether the rung was skipped on purpose.
+//
+// It stays quiet unless it is certain. Without --version the console is
+// promoting "the latest public release", a tag only the server resolves, so
+// there is nothing here to compare against the canary pointer and a warning
+// would be a guess. Only stable has a rung below it worth naming.
+func systemLadderWarning(pointers map[string]*systemPointerRow, channel, version string) string {
+	if channel != "stable" || version == "" {
+		return ""
+	}
+	if canary := pointers["canary"]; canary != nil && canary.Version == version {
+		return ""
+	}
+	return fmt.Sprintf("warning: %s has not been on canary; promoting straight to stable", version)
 }
 
 // watchSystemJob polls the job and prints each step once, as deploy's

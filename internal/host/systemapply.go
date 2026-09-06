@@ -37,6 +37,11 @@ const (
 	systemGateSoak      = 15 * time.Second
 	systemVersionWait   = 30 * time.Second
 	systemBootstrapWait = 120 * time.Second
+
+	// How long --recover waits for the apply lock, and how often it asks.
+	// See waitForLock.
+	systemRecoverLockWait = 30 * time.Second
+	systemRecoverLockPoll = 500 * time.Millisecond
 )
 
 // systemQuiesceUnits are the root units that exec /opt/carlos/carlos
@@ -82,22 +87,41 @@ func RunSystemApply(args []string) {
 		log.Fatal("carlos system apply is the root oneshot behind carlos-system-update.service; it is not for operators")
 	}
 	ctx := context.Background()
-	store, err := openDeployStore(ctx)
-	if err != nil {
-		log.Fatalf("system apply: %v", err)
-	}
-	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
-	if err != nil {
-		log.Fatalf("system apply: %v", err)
+	channel, invalidChannel := systemChannel(os.Getenv)
+	if invalidChannel != "" {
+		log.Printf("system apply: %s=%q is not a channel; this box follows %s", systemChannelEnv, invalidChannel, channel)
 	}
 	a := &systemApplier{
-		ops: productionSysOps(), store: store, pub: pub, channel: systemChannel(os.Getenv),
+		ops: productionSysOps(), openStore: openSystemStore, channel: channel,
 		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
 		platform: runtime.GOOS + "-" + runtime.GOARCH, gateWait: systemGateWait, soak: systemGateSoak,
 	}
 	if err := a.Run(ctx, *recover); err != nil {
 		log.Fatalf("%v", err)
 	}
+}
+
+// openSystemStore is the production openStore: the deploy store and the
+// release public key, opened at the moment the pointer is about to be read
+// and not one step sooner.
+//
+// The lateness is the point. `carlos system apply --recover` runs at boot,
+// before the network is up (its unit deliberately carries no
+// After=network-online.target, because the whole job is to put the box's
+// FILES back so the edge can start at all), and reads nothing from any
+// store. Opening a bucket and parsing CARLOS_RELEASE_PUBKEY up front made
+// recovery — the one path that must work on a broken box — depend on two
+// things a broken box is most likely to be missing.
+func openSystemStore(ctx context.Context) (release.Store, ed25519.PublicKey, error) {
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, pub, nil
 }
 
 // productionSysOps is the real box behind the seam.
@@ -150,9 +174,11 @@ func productionSysOps() sysOps {
 }
 
 type systemApplier struct {
-	ops            sysOps
-	store          release.Store
-	pub            ed25519.PublicKey
+	ops sysOps
+	// openStore is called once, by verifyPointer, and only on a run that
+	// has a request to answer. --recover never calls it: see
+	// openSystemStore for why that matters at boot.
+	openStore      func(ctx context.Context) (release.Store, ed25519.PublicKey, error)
 	channel        string
 	optDir         string
 	dataDir        string
@@ -186,8 +212,13 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 	}
 	defer lock.Close()
 	if recover {
-		if err := flockExclusive(lock); err != nil {
+		got, err := a.waitForLock(lock)
+		if err != nil {
 			return err
+		}
+		if !got {
+			a.ops.logf("system apply: an apply holds the lock; it recovers at its own start")
+			return nil
 		}
 	} else if err := flockExclusiveNonblock(lock); err != nil {
 		if errors.Is(err, errSystemUnsupported) {
@@ -258,6 +289,37 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
 	}
 	return a.install(ctx, req, p, staged)
+}
+
+// waitForLock is --recover's bounded wait for the apply lock: poll
+// systemRecoverLockPoll apart for up to systemRecoverLockWait, then give up.
+// It reports whether it got the lock; an unsupported platform is the one
+// error it returns.
+//
+// The bound is the fix for a real deadlock. An update run holds this lock
+// across `systemctl restart carlos-edge`, and carlos-system-recover.service
+// is ordered Before=carlos-edge.service — so if a recover unit's start job
+// is queued while an apply is mid-restart, systemd makes the edge's restart
+// wait on the recovery, and a recovery that blocked on the lock would wait
+// on the apply that is waiting on the restart. Both then sit there until
+// their unit timeouts fire. There is nothing for a recovery to do in that
+// window anyway: the apply owns the journal it would read, and finishes by
+// recovering from it itself if it dies.
+func (a *systemApplier) waitForLock(lock *os.File) (bool, error) {
+	deadline := a.ops.now().Add(systemRecoverLockWait)
+	for {
+		err := flockExclusiveNonblock(lock)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, errSystemUnsupported) {
+			return false, err
+		}
+		if !a.ops.now().Before(deadline) {
+			return false, nil
+		}
+		a.ops.sleep(systemRecoverLockPoll)
+	}
 }
 
 // install is steps 6–12: decide .prev, stage both unit sets, then the
@@ -371,6 +433,17 @@ func (a *systemApplier) removeJournal() {
 // applied and there is no .prev (a hand-rolled box whose running binary
 // passed the script's own post-condition). Otherwise it leaves .prev alone
 // and reports whether there is one to fall back to at all.
+//
+// The backup is deliberately NOT journaled, though every other box-changing
+// step is. copyFileDurable is whole-or-nothing — it writes carlos.prev.tmp
+// and renames — so a kill here leaves either the old .prev or the new one,
+// never a torn file, and a stray .prev.tmp is truncated by the next write.
+// A journal would make it WORSE: a phase written before the copy is a phase
+// the exec shim in carlos-system-recover.service reads at the next boot,
+// and it would then run a .prev that is one release older than the box, for
+// a whole apply, on the strength of a backup that had nothing to recover.
+// (recoverIfNeeded still knows systemPhaseBackingUp: journals written by
+// the version that did write one outlive the upgrade to this one.)
 func (a *systemApplier) decidePrev(ctx context.Context) (bool, error) {
 	prev := systemPrevPath(a.optDir)
 	_, prevErr := os.Stat(prev)
@@ -383,13 +456,9 @@ func (a *systemApplier) decidePrev(ctx context.Context) (bool, error) {
 	if !known {
 		return prevErr == nil, nil
 	}
-	if err := a.journal(systemJournal{Phase: systemPhaseBackingUp, Target: "", PrevBuild: disk, StartedAt: a.ops.now().UTC()}); err != nil {
-		return false, err
-	}
 	if err := copyFileDurable(systemBinaryPath(a.optDir), prev, 0o755); err != nil {
 		return false, err
 	}
-	a.removeJournal()
 	return true, nil
 }
 
@@ -754,9 +823,12 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	}
 	a.ops.logf("system apply: recovering an apply of %s interrupted at %s", j.Target, j.Phase)
 	if j.Phase == systemPhaseBackingUp {
-		// Nothing on the box had changed yet: only a half-written .prev
-		// copy can be left, and it is not the file anything reads. The run
-		// carries on to the request it was started for.
+		// A legacy journal: this version no longer writes one for the
+		// backup (see decidePrev), but a box killed mid-apply by the
+		// version that did comes up running this one. Nothing on the box
+		// had changed yet — only a half-written .prev copy can be left,
+		// and it is not the file anything reads. The run carries on to the
+		// request it was started for.
 		os.Remove(systemPrevPath(a.optDir) + ".tmp")
 		a.removeJournal()
 		return false, nil
@@ -856,8 +928,17 @@ func (a *systemApplier) readRequest() (systemRequest, error) {
 // verifyPointer fetches THIS box's channel pointer and verifies it with
 // the release public key. The channel is root's own (host.env), never the
 // request's. A store error is deferred, a bad pointer refused.
+//
+// This is where the store is opened and the pubkey parsed — a store the box
+// cannot reach, or an unset CARLOS_RELEASE_PUBKEY, is deferred like any
+// other "could not read the pointer", recorded in result.json where an
+// operator sees it, rather than exiting before the run began.
 func (a *systemApplier) verifyPointer(ctx context.Context) (*release.SystemPointer, error) {
-	p, _, err := release.GetSystemPointer(ctx, a.store, a.pub, release.SystemComponentRouter, a.channel)
+	store, pub, err := a.openStore(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errSystemDeferred, err)
+	}
+	p, _, err := release.GetSystemPointer(ctx, store, pub, release.SystemComponentRouter, a.channel)
 	switch {
 	case err == nil:
 		return p, nil

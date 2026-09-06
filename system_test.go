@@ -113,3 +113,37 @@ func TestPrintSystemStatusShowsWhatItCouldNotRead(t *testing.T) {
 		t.Errorf("a complete fleet warned anyway:\n%s", quiet.String())
 	}
 }
+
+func TestSystemLadderWarning(t *testing.T) {
+	onCanary := map[string]*systemPointerRow{"canary": {Version: "v9"}}
+	never := map[string]*systemPointerRow{}
+	older := map[string]*systemPointerRow{"canary": {Version: "v8"}}
+	const want = "warning: v9 has not been on canary; promoting straight to stable"
+	for _, c := range []struct {
+		name             string
+		pointers         map[string]*systemPointerRow
+		channel, version string
+		warn             string
+	}{
+		{"the version soaked on canary", onCanary, "stable", "v9", ""},
+		{"canary has never been promoted", never, "stable", "v9", want},
+		{"canary is on a different version", older, "stable", "v9", want},
+		// Promoting TO canary is the rung below; nothing to skip.
+		{"promoting to canary", never, "canary", "v9", ""},
+		// No --version: the tag is "the latest public release", which only
+		// the server resolves, so there is nothing to compare and a warning
+		// would be a guess.
+		{"the latest public release", never, "stable", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := systemLadderWarning(c.pointers, c.channel, c.version); got != c.warn {
+				t.Errorf("systemLadderWarning = %q, want %q", got, c.warn)
+			}
+		})
+	}
+	// A nil map is what an unreadable status body leaves behind: it warns
+	// rather than panicking.
+	if got := systemLadderWarning(nil, "stable", "v9"); got != want {
+		t.Errorf("nil pointers = %q, want %q", got, want)
+	}
+}

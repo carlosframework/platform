@@ -15,6 +15,4 @@ func openBeneath(root string, parts ...string) (*os.File, error) {
 	return nil, errSystemUnsupported
 }
 
-func flockExclusive(f *os.File) error { return errSystemUnsupported }
-
 func flockExclusiveNonblock(f *os.File) error { return errSystemUnsupported }

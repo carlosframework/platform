@@ -3,6 +3,7 @@ package host
 import (
 	"strings"
 
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -12,11 +13,28 @@ import (
 // agent's request (spec §6 step 2).
 const systemChannelEnv = "CARLOS_SYSTEM_CHANNEL"
 
-func systemChannel(getenv func(string) string) string {
-	if c := strings.TrimSpace(getenv(systemChannelEnv)); c != "" {
-		return c
+// A value that is not a channel at all — a typo, a shell that expanded to
+// nothing useful, a name with a slash too many — falls back to stable
+// rather than travelling into a bucket key and an on-box state file to ask
+// for a pointer nobody publishes. It comes back as invalid so the caller
+// can say so ONCE: this is read per tick, and a line per tick is a line
+// nobody reads.
+func systemChannel(getenv func(string) string) (channel, invalid string) {
+	c := strings.TrimSpace(getenv(systemChannelEnv))
+	switch {
+	case c == "":
+		return "stable", ""
+	case !release.ValidChannel(c):
+		return "stable", c
 	}
-	return "stable"
+	return c, ""
+}
+
+// boxSystemChannel is systemChannel for the caller that has nowhere to log:
+// the status tick, which publishes this every five minutes.
+func boxSystemChannel(getenv func(string) string) string {
+	c, _ := systemChannel(getenv)
+	return c
 }
 
 // systemStateProbe is root's result.json as the heartbeat carries it, or nil

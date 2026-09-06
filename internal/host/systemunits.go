@@ -2,6 +2,7 @@ package host
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -25,7 +26,12 @@ var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-updat
 // rather than risk tearing a unit file mid-copy. lockPath is the apply's
 // lock file (systemRootDir(release.OptDir())/lock in production; a temp
 // path in tests).
-func ensureSystemUnits(etcDir, lockPath string, systemctl func(args ...string) (string, error), logf func(string, ...any)) {
+//
+// Two systemctl seams, because the two uses want opposite things from an
+// exit status: systemctl runs the arming COMMANDS, where non-zero is a
+// failure to report, and probe asks the two QUESTIONS, where non-zero is
+// half the answer (see the block below).
+func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...string) (string, error), logf func(string, ...any)) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		logf("adopt: system units: %v", err)
 		return
@@ -47,23 +53,35 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl func(args ...string) (
 	}
 
 	unitDir := filepath.Join(etcDir, "systemd", "system")
-	active, activeErr := systemctl("is-active", systemUpdatePathUnit)
-	enabled, enabledErr := systemctl("is-enabled", systemRecoverUnit)
-	if activeErr != nil || enabledErr != nil {
-		probeErr := activeErr
-		if probeErr == nil {
-			probeErr = enabledErr
-		}
-		logf("adopt: system units: systemctl unavailable; not touching the self-update units: %v", probeErr)
+	// systemctl answers these two in stdout and spends its EXIT STATUS on
+	// the answer's polarity: is-active exits 3 for "inactive", is-enabled
+	// exits 1 for "disabled" and again for a unit file that is not there
+	// yet. Reading a non-zero exit as a broken systemctl is what made every
+	// unarmed box — the exact box this pass exists to arm — look like a box
+	// with no systemctl at all, so the printed word is the answer and the
+	// exit status is ignored, exactly as probes.go has always done it.
+	active, activeErr := probe("is-active", systemUpdatePathUnit)
+	// The is-enabled error is dropped on purpose: its cases are the words
+	// parseIsEnabled reads, and "no such unit file" is a perfectly good
+	// "not enabled" on the box we are here to fix.
+	enabled, _ := probe("is-enabled", systemRecoverUnit)
+	// is-active is the probe that tells a silent systemctl from an unarmed
+	// unit: it prints a state word even for a unit systemd has never heard
+	// of, so no word at all means the question could not be asked — no
+	// binary, or an exec that failed outright.
+	isActive := parseIsActive(active)
+	if isActive == nil {
+		logf("adopt: system units: systemctl said nothing; not touching the self-update units: %v", activeErr)
 		return
 	}
+	isEnabled := parseIsEnabled(enabled)
 	missing := false
 	for _, u := range systemUnitFiles {
 		if _, err := os.Stat(filepath.Join(unitDir, u)); err != nil {
 			missing = true
 		}
 	}
-	if !missing && strings.TrimSpace(active) == "active" && strings.TrimSpace(enabled) == "enabled" {
+	if !missing && *isActive && isEnabled != nil && *isEnabled {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -88,4 +106,33 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl func(args ...string) (
 		}
 	}
 	logf("adopt: self-update units installed and armed")
+}
+
+// parseIsEnabled maps `systemctl is-enabled`'s vocabulary onto "armed for
+// the next boot, or not", as probes.go's parseIsActive maps is-active's onto
+// "running now". enabled and enabled-runtime are the wants-symlink states;
+// static, indirect, alias and generated are units that cannot be enabled at
+// all, so an enable would be a no-op and there is nothing there to fix.
+// Everything else — disabled, masked, linked, the empty answer a unit file
+// that is not installed gets, a word a future systemd invents — is nil, and
+// the caller arms a nil, because the answer this must never invent is the
+// reassuring one.
+func parseIsEnabled(out string) *bool {
+	yes, no := true, false
+	switch strings.TrimSpace(out) {
+	case "enabled", "enabled-runtime", "static", "indirect", "alias", "generated":
+		return &yes
+	case "disabled", "masked", "masked-runtime", "linked", "linked-runtime", "transient", "bad":
+		return &no
+	}
+	return nil
+}
+
+// systemctlProbe is `systemctl <args>` asked as a QUESTION: stdout is the
+// answer and the exit status is the caller's to ignore, so it uses Output()
+// rather than productionSysOps().systemctl's fail-on-non-zero. The error
+// comes back only so a caller left with no word to read can say why.
+func systemctlProbe(args ...string) (string, error) {
+	out, err := exec.Command("systemctl", args...).Output()
+	return string(out), err
 }

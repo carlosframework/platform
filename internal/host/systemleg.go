@@ -71,8 +71,9 @@ type systemPending struct {
 const systemObserveEvery = time.Hour
 
 func newSystemLeg(store release.Store, pub ed25519.PublicKey, getenv func(string) string, dataDir, optDir string) *systemLeg {
-	return &systemLeg{
-		store: store, pub: pub, channel: systemChannel(getenv),
+	channel, invalid := systemChannel(getenv)
+	l := &systemLeg{
+		store: store, pub: pub, channel: channel,
 		platform: runtime.GOOS + "-" + runtime.GOARCH, build: version.Build,
 		dataDir: dataDir, optDir: optDir,
 		now:    time.Now,
@@ -82,6 +83,11 @@ func newSystemLeg(store release.Store, pub ed25519.PublicKey, getenv func(string
 		},
 		logf: log.Printf,
 	}
+	// Once, here at arming, rather than on every tick that reads the value.
+	if invalid != "" {
+		l.printf("system: %s=%q is not a channel; this box follows %s", systemChannelEnv, invalid, l.channel)
+	}
+	return l
 }
 
 func (l *systemLeg) printf(format string, args ...any) {

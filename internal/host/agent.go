@@ -2354,7 +2354,10 @@ func statusLoop(reg *registry.Registry) {
 			DiskFreeBytes: readDiskFreeBytes(),
 			Release:       version.Build,
 			Platform:      runtime.GOOS + "-" + runtime.GOARCH,
-			SystemChannel: systemChannel(os.Getenv),
+			// The invalid-value line is newSystemLeg's to say, once at
+			// arming; this tick publishes the channel the box actually
+			// follows, five-minutely, and has nowhere to say it again.
+			SystemChannel: boxSystemChannel(os.Getenv),
 			System:        systemStateProbe(release.OptDir()),
 			Tunnel:        tunnelState(),
 			// The edge's probe table, read WHOLE every tick (never merged
@@ -2859,7 +2862,7 @@ func RunAdopt(args []string) {
 	// Spec §7 belt 2: arm the self-update relay if the last hand roll did
 	// not. Before the fatal gates below, and never fatal itself.
 	if !*restartOnly {
-		ensureSystemUnits("/etc", filepath.Join(systemRootDir(release.OptDir()), systemLockFile), productionSysOps().systemctl, log.Printf)
+		ensureSystemUnits("/etc", filepath.Join(systemRootDir(release.OptDir()), systemLockFile), productionSysOps().systemctl, systemctlProbe, log.Printf)
 	}
 	// openServiceRegistry, not registry.Open: this pass runs as root
 	// (carlos-adopt/-stage/-restart/-config-sync have no User=), opening the

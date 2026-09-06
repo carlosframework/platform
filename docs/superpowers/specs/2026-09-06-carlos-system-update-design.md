@@ -419,7 +419,8 @@ outcome (a no-op request, §6) is shown as such, not as an apply.
 
 Swaps `Current` with `History[0]` — whole releases, so the previous
 artifacts and hashes come back with the version — re-signs with
-`PromotedAt` now, bumps the serial. Nothing GCs `bootstrap/router/` in
+`PromotedAt` now, bumps the serial. `History[0]` becomes `Current` and is
+removed from `History`; a second rollback goes one further back. Nothing GCs `bootstrap/router/` in
 v1, so the objects are there. Every box rolls back through the same path
 it rolled forward on; the box-side `.prev` (§6) is for the box that
 cannot come up, not for this.

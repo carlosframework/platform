@@ -23,6 +23,7 @@ type applyFixture struct {
 	a                   *systemApplier
 	store               *release.DirStore
 	priv                ed25519.PrivateKey
+	pub                 ed25519.PublicKey
 	calls               []string          // "systemctl is-active carlos-edge", "run <base> version", …
 	answer              map[string]string // "version:<path>" → stdout; "plan:<path>" → JSON plan
 	now                 time.Time
@@ -41,9 +42,11 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 	}
 	f := &applyFixture{t: t, store: release.NewDirStore(t.TempDir()), priv: priv, answer: map[string]string{},
 		now: time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC), edgeUp: true, nrestarts: "0", activeEnter: "1000", edgeStartedThisBoot: true}
+	f.pub = pub
 	f.a = &systemApplier{
-		store: f.store, pub: pub, channel: channel,
-		optDir: t.TempDir(), dataDir: t.TempDir(), etcDir: t.TempDir(), build: build,
+		openStore: func(context.Context) (release.Store, ed25519.PublicKey, error) { return f.store, f.pub, nil },
+		channel:   channel,
+		optDir:    t.TempDir(), dataDir: t.TempDir(), etcDir: t.TempDir(), build: build,
 		platform: "linux-arm64",
 	}
 	f.a.ops = sysOps{
@@ -304,7 +307,9 @@ func TestApplyNoOpNotesAndTouchesNothing(t *testing.T) {
 func TestApplyStoreErrorIsDeferredNotRefused(t *testing.T) {
 	f := newApplyFixture(t, "stable", "v1")
 	req := f.promote("v2", []byte("x"), false)
-	f.a.store = unreadableStore{f.store}
+	f.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+		return unreadableStore{f.store}, f.pub, nil
+	}
 	if err := f.a.Run(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -1020,5 +1025,143 @@ func TestARolledBackTupleIsNotAppliedAgain(t *testing.T) {
 	}
 	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
 		t.Fatalf("result = %+v, a refused tuple must stay retryable", r)
+	}
+}
+
+// --recover runs at boot, before the network is up and on a box whose
+// environment may be no more than /etc/carlos/host.env: it must never need
+// a deploy store or CARLOS_RELEASE_PUBKEY. The seam says so out loud —
+// opening the store at all fails the test.
+func TestRecoverNeedsNeitherStoreNorPubkey(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+		t.Error("--recover opened the deploy store")
+		return nil, nil, errors.New("no store on this box")
+	}
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatalf("binary = %q, want the .prev restored", bin)
+	}
+	// And a --recover with nothing to recover — the every-boot case — is
+	// just as storeless.
+	f2, _ := applyHappy(t)
+	f2.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+		t.Error("a no-op --recover opened the deploy store")
+		return nil, nil, errors.New("no store on this box")
+	}
+	if err := f2.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if f2.result() != nil {
+		t.Fatalf("a --recover with no journal wrote a result: %+v", f2.result())
+	}
+}
+
+// --recover waits for the apply lock, but not forever. carlos-system-recover
+// is ordered Before=carlos-edge.service, so a recover start job queued while
+// an apply is mid-`systemctl restart carlos-edge` has systemd holding the
+// restart for the recovery — and a recovery blocking on the lock would hold
+// it for the apply. Both would sit there until their unit timeouts. It waits
+// half a minute and stands down; the apply recovers at its own start.
+func TestRecoverGivesUpOnALockAnApplyHolds(t *testing.T) {
+	f, _ := applyHappy(t)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	held, err := os.OpenFile(f.a.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := flockExclusiveNonblock(held); err != nil {
+		t.Skipf("flock unsupported on this platform: %v", err)
+	}
+	var logged []string
+	f.a.ops.logf = func(format string, args ...any) { logged = append(logged, format) }
+	start := f.now
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatalf("a locked-out --recover must exit 0: %v", err)
+	}
+	if waited := f.now.Sub(start); waited != systemRecoverLockWait {
+		t.Errorf("waited %s, want %s", waited, systemRecoverLockWait)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "it recovers at its own start") {
+		t.Errorf("log = %v", logged)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Error("a locked-out --recover closed the journal it never read")
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("a locked-out --recover touched the box: %v", f.calls)
+	}
+	// The lock is free again: the next run gets it and does the work.
+	held.Close()
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Error("the recovery that got the lock left the journal open")
+	}
+}
+
+// The carlos.prev backup is NOT journaled, though everything else that
+// touches the box is. copyFileDurable is whole-or-nothing, so there is
+// nothing to recover from — and a journal here is actively harmful: the
+// exec shim in carlos-system-recover.service reads it at the next boot and
+// would run a .prev one release behind the box for a whole apply.
+//
+// A sentinel journal makes the absence visible: decidePrev neither writes
+// over it nor removes it. (Nothing puts a journal there in real life —
+// recoverIfNeeded has closed any open one long before install runs.)
+func TestPrevBackupIsNotJournaled(t *testing.T) {
+	f, _ := applyHappy(t)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: "sentinel", Target: "v9", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"),
+		systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
+	ok, err := f.a.decidePrev(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("decidePrev = %v, %v", ok, err)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatalf(".prev = %q, want the known-good v1 backed up", prev)
+	}
+	j, err := readSystemJournal(f.a.optDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j == nil || j.Phase != "sentinel" {
+		t.Fatalf("journal = %+v, want the sentinel untouched: the backup writes no journal", j)
+	}
+}
+
+// A journal written by the version that DID journal the backup outlives the
+// upgrade to the one that does not: recovery still knows the phase, cleans
+// the half-written copy, and carries on to the request it was started for.
+func TestRecoveryStillHandlesALegacyBackingUpJournal(t *testing.T) {
+	f, req := applyHappy(t)
+	tmp := systemPrevPath(f.a.optDir) + ".tmp"
+	os.WriteFile(tmp, []byte("half a binary"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseBackingUp, PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tmp); err == nil {
+		t.Error("the half-written .prev copy was left behind")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Error("the legacy journal was left open")
+	}
+	if r := f.result(); r == nil || !r.matches("stable", req.Version, req.PromotedAt) || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v, want the run to carry on to its request", r)
 	}
 }
