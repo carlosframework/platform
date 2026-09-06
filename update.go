@@ -75,7 +75,7 @@ var noHintVerbs = map[string]bool{
 	"add": true, "remove": true, "route": true, "ops": true,
 	"status": true, "vet": true, "release-keygen": true,
 	"version": true, "help": true, "-h": true, "--help": true,
-	"update": true,
+	"update": true, "system": true,
 }
 
 type updateCache struct {
