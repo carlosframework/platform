@@ -45,11 +45,21 @@ func runDeploy(args []string) {
 	channelFlag := channelFlag(fs, "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
 	hostFlag := fs.String("host", "", "serve on this hostname instead of the app's own platform host (also scopes channel resolution and the watch to it)")
 	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
+	// A deploy IS a ship plus a promote, and the ship half has carried
+	// --label and --notes since it existed — they are the line a person
+	// doing a rollback at 2am reads. Deploy passed "" for both, so
+	// `carlos deploy --label "..."` failed with "flag provided but not
+	// defined" and dumped usage, and the only way to label a release was to
+	// stop using the one-command form (discussion #13, filed alongside the
+	// watch problem). Nothing had to change below: runShipAPI already takes
+	// both.
+	label := fs.String("label", "", "one line describing this release, for carlos releases and the console")
+	notes := fs.String("notes", "", "longer release notes")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] " +
-		"[--channel <ch>] [--host <host>] [--timeout 120s] <files-or-site-dir>\n" +
+		"[--channel <ch>] [--host <host>] [--label <text>] [--notes <text>] [--timeout 120s] <files-or-site-dir>\n" +
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy"
 	if *ver == "" {
 		*ver = gitShortHead()
@@ -235,7 +245,7 @@ func runDeploy(args []string) {
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
-	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false)
+	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, *label, *notes, capsSet, false)
 	if err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
@@ -314,6 +324,25 @@ func runDeploy(args []string) {
 	}
 	if probe != "" {
 		mutedf(stdout, "watching %s for the build %s reports itself\n", probe, *app)
+	} else {
+		// Said out loud, every time, because the silence is what the bug was
+		// made of (discussion #13). With no probe this watch can only ask
+		// the ROUTER what release was adopted; it cannot ask the process
+		// what it is running. A deploy that goes green here has proved that
+		// adoption happened, not that anything restarted — and an app whose
+		// instance failed to cycle looks identical. It is a one-line fix
+		// per app, so the line names it rather than describing the problem
+		// and leaving the reader to find the verb.
+		mutedf(stdout, "watching the X-Carlos-Version header: it reports the release ADOPTED, not the build running\n")
+		// The advisory below assumes a process to probe. A static route has
+		// none — no /api/version, no exec child to cycle — so the suggested
+		// command would only teach the operator to configure a probe that
+		// 404s, which then fails and times out every future `carlos deploy`
+		// for that site. Static deploys get the line above (still true: the
+		// header reports adoption, not a running build) and stop there.
+		if !staticDeploy {
+			mutedf(stdout, "  a probe proves the process actually cycled — carlos apps build-probe --app %s /api/version\n", *app)
+		}
 	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {

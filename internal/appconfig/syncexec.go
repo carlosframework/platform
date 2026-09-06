@@ -161,46 +161,38 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if c, done := optedIn[k]; done {
 			return c
 		}
-		var c optedInRes
 		// The route's OWN bundle first, and only when it STATES something:
 		// a named bundle silent on the field inherits the app default,
 		// exactly as a key it does not set inherits the default bundle's
-		// value. Absence is inheritance, never "off" — an operator who has
-		// never mentioned exec_delivery in a bundle has not asked for
-		// delivery to stop.
-		decided := false
+		// value. That PRECEDENCE now lives in resolveExecDelivery, which
+		// AwaitingRestart resolves through too, so the notice an operator
+		// reads and the file this sweep writes can never disagree about
+		// who is opted in. What stays here is what THIS caller owes the
+		// two non-verdict outcomes: a loud line in the sweep's log, once
+		// per bundle per pass, and every file left exactly as it was.
+		var eb envRes
 		if env != "" {
-			eb := loadEnvBundle(acct, app, env)
-			switch {
-			case eb.err != nil:
+			eb = loadEnvBundle(acct, app, env)
+			if eb.err != nil {
 				// NOT a determination — the same contract the default
 				// bundle's fetch-failure branch below gives: say so loudly,
 				// leave every file alone, retry next pass.
 				fmt.Printf("  %s/%s: exec_delivery unresolved for environment %q (config fetch failed), leaving this bundle's TCP-addr route file(s) as-is: %v\n", acct, app, env, eb.err)
-				c, decided = optedInRes{v: false, known: false}, true
-			case eb.found && eb.m.ExecDelivery == ExecDeliveryFile:
-				c, decided = optedInRes{v: true, known: true}, true
-			case eb.found && eb.m.ExecDelivery != "":
-				// A value THIS binary doesn't understand, in a bundle that
-				// does state one: a statement, so it decides — treated as
-				// not opted in, loudly, once per bundle per pass, never a
-				// hard failure (additive discipline, AGENTS.md).
-				fmt.Printf("  %s/%s: config: exec_delivery %q in environment %q is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, eb.m.ExecDelivery, env)
-				c, decided = optedInRes{v: false, known: true}, true
+				c := optedInRes{v: false, known: false}
+				optedIn[k] = c
+				return c
 			}
 			// found-but-silent, and absent, both fall through to the app
-			// default. A bundle bound but MISSING is a defect the route's
-			// own resolution reports (LoadMerged refuses it) and its file is
-			// left as-is there — the verdict reached here never gets to a
-			// write in that case.
+			// default inside resolveExecDelivery. A bundle bound but
+			// MISSING is a defect the route's own resolution reports
+			// (LoadMerged refuses it) and its file is left as-is there —
+			// the verdict reached here never gets to a write in that case.
 		}
-		if decided {
-			optedIn[k] = c
-			return c
-		}
-		def := loadDefault(acct, app)
-		switch {
-		case def.err != nil:
+		v, err := resolveExecDelivery(eb.m, eb.found, func() (*Manifest, bool, error) {
+			d := loadDefault(acct, app)
+			return d.m, d.found, d.err
+		})
+		if err != nil {
 			// NOT a determination: this app may well be opted in and this
 			// box just failed to see it this pass — indistinguishable here
 			// from any other route's ordinary fetch-failure blip. Silence
@@ -222,22 +214,25 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			// the materialization loop, or reap; its file is untouched by
 			// construction, not because this function decided to spare
 			// it. Next pass retries from scratch.
-			fmt.Printf("  %s/%s: exec_delivery unresolved (config fetch failed), leaving this app's TCP-addr route file(s) as-is: %v\n", acct, app, def.err)
-			c = optedInRes{v: false, known: false}
-		case !def.found:
-			c = optedInRes{v: false, known: true}
-		case def.m.ExecDelivery == ExecDeliveryFile:
-			c = optedInRes{v: true, known: true}
-		case def.m.ExecDelivery == "":
-			c = optedInRes{v: false, known: true}
-		default:
+			fmt.Printf("  %s/%s: exec_delivery unresolved (config fetch failed), leaving this app's TCP-addr route file(s) as-is: %v\n", acct, app, err)
+			c := optedInRes{v: false, known: false}
+			optedIn[k] = c
+			return c
+		}
+		if v.Unknown != "" {
 			// A manifest a NEWER carlos wrote with a value THIS binary
 			// doesn't understand must not brick this box's sync (additive
 			// discipline, AGENTS.md) — ignore it, loudly, once, and treat
-			// the app as not opted in rather than refusing the whole pass.
-			fmt.Printf("  %s/%s: config: exec_delivery %q in the default bundle is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, def.m.ExecDelivery)
-			c = optedInRes{v: false, known: true}
+			// the bundle as not opted in rather than refusing the whole
+			// pass. Which bundle said it is named, because "upgrade
+			// carlos" is useless advice without knowing where to look.
+			where := "the default bundle"
+			if v.FromEnvironment {
+				where = fmt.Sprintf("environment %q", env)
+			}
+			fmt.Printf("  %s/%s: config: exec_delivery %q in %s is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, v.Unknown, where)
 		}
+		c := optedInRes{v: v.On, known: true}
 		optedIn[k] = c
 		return c
 	}
@@ -555,6 +550,243 @@ func ExecConfigApps(routes []registry.Route) [][2]string {
 		return out[i][1] < out[j][1]
 	})
 	return out
+}
+
+// execDeliveryVerdict is the DECIDED half of exec_delivery resolution
+// (issue #195): given a route's bound bundle and its app's default one,
+// what does the flag say? Pure and log-free, so that the two callers who
+// need the answer — SyncExec's checkOptedIn, which writes the files, and
+// AwaitingRestart, which tells an operator a file was written that nothing
+// has read — reach it through one function rather than through two
+// readings of one rule. A notice that disagreed with the sweep about who
+// gets a file would be worse than no notice: it would name the wrong
+// route, in the exact place an operator went looking for certainty.
+//
+// Fetch FAILURES are deliberately not modelled here. They are not
+// determinations (see checkOptedIn's def.err branch), and the two callers
+// owe them different things — a loud log line and a left-alone file on one
+// side, a named "could not tell" host on the other. A caller that could
+// not read a bundle must not call this.
+type execDeliveryVerdict struct {
+	// On is the only question SyncExec asks: does this bundle get files?
+	On bool
+	// Unknown is non-empty when the DECIDING bundle stated a value this
+	// binary does not understand — decided "off", but for a reason worth
+	// saying out loud (additive discipline, AGENTS.md: a manifest a newer
+	// carlos wrote must not brick an older box, and must not pass silently
+	// either). Carried out rather than logged in place, because the two
+	// callers word it differently and print it to different places.
+	Unknown string
+	// FromEnvironment records WHICH bundle decided, so a caller's message
+	// can name it. False means the app default decided — including the
+	// common case where a named bundle was silent and inherited.
+	FromEnvironment bool
+}
+
+// resolveExecDelivery applies the #195 precedence: the route's OWN bundle
+// first, and only when it STATES something; the app default otherwise.
+// Absence is inheritance, never "off" — an operator who has never
+// mentioned exec_delivery in a bundle has not asked for delivery to stop.
+//
+// loadDefault is a thunk rather than a value because the default bundle
+// must not be FETCHED when the named one already decided: eager fetching
+// would let an unrelated blip on the default's read turn a decided verdict
+// into an unresolved one, and would cost a bucket read per call on the
+// path where the answer was already in hand.
+func resolveExecDelivery(envM *Manifest, envFound bool, loadDefault func() (*Manifest, bool, error)) (execDeliveryVerdict, error) {
+	if envFound && envM.ExecDelivery == ExecDeliveryFile {
+		return execDeliveryVerdict{On: true, FromEnvironment: true}, nil
+	}
+	if envFound && envM.ExecDelivery != "" {
+		return execDeliveryVerdict{Unknown: envM.ExecDelivery, FromEnvironment: true}, nil
+	}
+	defM, defFound, err := loadDefault()
+	if err != nil {
+		return execDeliveryVerdict{}, err
+	}
+	switch {
+	case !defFound:
+		return execDeliveryVerdict{}, nil
+	case defM.ExecDelivery == ExecDeliveryFile:
+		return execDeliveryVerdict{On: true}, nil
+	case defM.ExecDelivery == "":
+		return execDeliveryVerdict{}, nil
+	default:
+		return execDeliveryVerdict{Unknown: defM.ExecDelivery}, nil
+	}
+}
+
+// RestartHost names one route a config write delivered a file to and that
+// nothing bounced. Unit is carried because it decides the REMEDY, and the
+// two remedies are not interchangeable: an addr route naming its own unit
+// (issue #110's consoles) is the one addr shape `carlos restart` can
+// actually cycle, where a plain one reaches nothing at all — the agent's
+// restart leg skips it (internal/host/restart.go, the rt.Unit != "" test)
+// and the activator it would otherwise ask has no child for a process
+// carlos never spawned. Telling an operator to run a command that is a
+// documented no-op for their route would be a second silent failure
+// answering the first.
+type RestartHost struct {
+	Host string
+	Unit string
+}
+
+// RestartPending is what a config write left behind on ONE box: files that
+// landed for processes carlos does not own, and therefore does not restart.
+//
+// Unresolved is the honest half and the reason this is not a plain
+// []string. A route whose exec_delivery could not be resolved this call —
+// its bundle unreadable, or the bundle it is bound to missing outright —
+// is a route nothing can say "delivered" or "not delivered" about. Dropping
+// it silently would commit the very conflation this notice exists to end:
+// "nothing needs a restart" and "I could not tell" rendered identically is
+// how discussion #16 got filed in the first place.
+type RestartPending struct {
+	Hosts      []RestartHost
+	Unresolved []string
+}
+
+// Empty reports whether there is nothing to say — no host delivered to and
+// none unresolved. The renderers' one test, so "say nothing" is one
+// judgement rather than four.
+func (r RestartPending) Empty() bool { return len(r.Hosts) == 0 && len(r.Unresolved) == 0 }
+
+// AwaitingRestart answers, for a config write to app's envName bundle
+// ("" = the default), which of this box's routes were handed a file that
+// nothing will make their process read. It is the reporting half of the
+// ownership line SyncExec draws: carlos writes these files and
+// deliberately never bounces the processes behind them, so the only thing
+// that can close the loop is telling the person who just ran the command.
+// See discussion #16 — `secrets set` reported success, `secrets list`
+// confirmed the key, and the value reached nothing for want of one line.
+//
+// keys are the var names the write touched (set and unset together), used
+// ONLY to skip routes whose merged config the write cannot have changed —
+// see the shadowing test below. An empty slice disables that narrowing,
+// which is what a write with no vars in it (turning exec_delivery on)
+// needs: there is nothing to shadow, and the file appears regardless.
+//
+// Eligibility is execAddrCandidate plus the opt-in, which is exactly
+// SyncExec's inScope for the addr shape — reached through the same
+// predicate and the same resolveExecDelivery, from the same file, for the
+// same reason ExecConfigApps is exported from here.
+//
+// SCOPE, and it is a real limit: routes is whatever the caller could see,
+// which is one box's registry (the #145 blind spot internal/console/
+// apiroutes.go documents). This function cannot know what it was not
+// shown, so its callers say what they looked at rather than letting a
+// short list read as a complete one.
+func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Route, acct, app, envName string, keys []string) RestartPending {
+	var out RestartPending
+	// Both caches exist for the same reason SyncExec's do: a box with many
+	// TCP-addr routes on one bundle must not cost more than one read for
+	// it. Unlike SyncExec's, they live for one call.
+	var (
+		defM     *Manifest
+		defFound bool
+		defErr   error
+		defDone  bool
+	)
+	loadDefault := func() (*Manifest, bool, error) {
+		if !defDone {
+			defM, defFound, defErr = getIfExists(ctx, s, acct, app)
+			defDone = true
+		}
+		return defM, defFound, defErr
+	}
+	type envRes struct {
+		m     *Manifest
+		found bool
+		err   error
+	}
+	envBundles := map[string]envRes{}
+	loadEnv := func(env string) envRes {
+		if e, done := envBundles[env]; done {
+			return e
+		}
+		m, found, err := getIfExistsAt(ctx, s, EnvironmentKey(acct, app, env))
+		e := envRes{m: m, found: found, err: err}
+		envBundles[env] = e
+		return e
+	}
+	for _, rt := range routes {
+		if !execAddrCandidate(rt) || rt.App != app || release.RouteAccount(rt) != acct {
+			continue
+		}
+		// Which routes a write REACHES. A named bundle is read by the
+		// routes bound to it and by nothing else. The default bundle is
+		// read by every route of the app, bound or not, because a named
+		// bundle is an overlay ON it (environments.go, LoadMerged) rather
+		// than a replacement for it.
+		if envName != "" && rt.Environment != envName {
+			continue
+		}
+		eb := envRes{}
+		if rt.Environment != "" {
+			eb = loadEnv(rt.Environment)
+			if eb.err != nil {
+				out.Unresolved = append(out.Unresolved, rt.Host)
+				continue
+			}
+			// A route bound to a bundle that does not exist resolves to an
+			// ERROR, not to the app default: LoadMerged refuses it, and
+			// SyncExec leaves the route's file exactly as it was. Nothing
+			// was delivered, so "delivered" would be a lie — but neither
+			// is this route fine, so it is not a skip either.
+			if !eb.found {
+				out.Unresolved = append(out.Unresolved, rt.Host)
+				continue
+			}
+		}
+		v, err := resolveExecDelivery(eb.m, eb.found, loadDefault)
+		if err != nil {
+			out.Unresolved = append(out.Unresolved, rt.Host)
+			continue
+		}
+		// Not opted in — including the Unknown case, which decides "off"
+		// — means no file was ever written for this route, by this write
+		// or any other. Nothing to say.
+		if !v.On {
+			continue
+		}
+		// The shadowing test, and the reason keys is a parameter: a write
+		// to the DEFAULT bundle changes what a bound route resolves to
+		// only for keys that route's own bundle does not state. Where every
+		// touched key is shadowed, the merged manifest is byte-identical,
+		// syncExecHost's bytes.Equal writes nothing, and naming the route
+		// would send someone to restart a process for a value it was never
+		// going to see.
+		//
+		// Only for a default-bundle write reaching a BOUND route: a write
+		// to the route's own bundle is never shadowed, and an unbound
+		// route has nothing above it.
+		if envName == "" && rt.Environment != "" && len(keys) > 0 && allShadowed(keys, eb.m) {
+			continue
+		}
+		out.Hosts = append(out.Hosts, RestartHost{Host: rt.Host, Unit: rt.Unit})
+	}
+	// Sorted so a caller's output — and any test pinning it — is stable
+	// across passes, where registry order is not. Same discipline as
+	// ExecConfigApps'.
+	sort.Slice(out.Hosts, func(i, j int) bool { return out.Hosts[i].Host < out.Hosts[j].Host })
+	sort.Strings(out.Unresolved)
+	return out
+}
+
+// allShadowed reports whether every one of keys is STATED by m — the test
+// that decides whether a default-bundle write can have changed what a route
+// bound to m actually resolves to. An unset key counts the same as a set
+// one: removing a key the overlay shadows changes the merge by nothing.
+func allShadowed(keys []string, m *Manifest) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := m.Vars[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // execAddrConfigHeader is prepended to a TCP-addr (issue #18) route's

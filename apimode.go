@@ -1044,6 +1044,68 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	return res, nil
 }
 
+// apiRestartScopeRoute is one route a narrowed restart addressed — the
+// console's answer to "what exactly is about to stop". Hibernate is not
+// decoration: a hibernating route is named AND left asleep, and an operator
+// who sees it listed with no explanation would read that as a failure.
+type apiRestartScopeRoute struct {
+	Host        string `json:"host"`
+	Environment string `json:"environment"`
+	Unit        string `json:"unit"`
+	Hibernate   bool   `json:"hibernate"`
+}
+
+// apiRestartScopeResult is what the narrowed door answers with. Requested is
+// FALSE for a dry run and true otherwise, so the CLI never has to infer from
+// its own flags what the console did — the console says.
+type apiRestartScopeResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	Scope   struct {
+		Kind  string `json:"kind"`
+		Value string `json:"value"`
+	} `json:"scope"`
+	DryRun    bool                   `json:"dry_run"`
+	Requested bool                   `json:"requested"`
+	Routes    []apiRestartScopeRoute `json:"routes"`
+}
+
+// restartScoped asks the console to cycle ONE route, or everything reading one
+// config environment — or, with dryRun, to say what that would be and touch
+// nothing (discussion #16).
+//
+// A separate path from restart() above, not a body on it, and the 404 message
+// is where that shows. The old door reads no body at all: a narrowed request
+// sent there would be answered by restarting every instance the app owns,
+// which is the accident this exists to prevent. So the CLI asks a path an old
+// console does not serve, gets net/http's byte-identical "404 page not found",
+// and says all three things it could mean — shortest fix first — the way
+// restart() widens its own.
+func (s *apiSession) restartScoped(ctx context.Context, a apiAcct, app, host, environment string, dryRun bool) (apiRestartScopeResult, error) {
+	in := struct {
+		Host        string `json:"host"`
+		Environment string `json:"environment"`
+		DryRun      bool   `json:"dry_run"`
+	}{host, environment, dryRun}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart/scope"), in)
+	if err != nil {
+		return apiRestartScopeResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestartScopeResult{}, fmt.Errorf("%w — or this console predates narrowed restarts "+
+				"(--host, --environment, --dry-run), in which case redeploy the console first; "+
+				"`carlos restart --app` still works on it, but cycles every instance the app has", notFoundErr())
+		}
+		return apiRestartScopeResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRestartScopeResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestartScopeResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // apiScheduleList mirrors handleAPIScheduleList's wire shape
 // (internal/console/apischedule.go's scheduleAnswer) byte for byte — this
 // binary never imports internal/console, so the shape is redeclared here
@@ -1897,22 +1959,60 @@ type apiConfigApply struct {
 // the server's count of unsets ACTUALLY present, never the argument count —
 // the same rule unsetVars already follows for direct mode (a count of
 // arguments reads as success for a typo'd key).
-func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (int, error) {
+func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (apiConfigApplyResult, error) {
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
 	if err != nil {
-		return 0, err
+		return apiConfigApplyResult{}, err
 	}
 	if status != http.StatusOK {
-		return 0, apiErrorFromBody(status, body)
+		return apiConfigApplyResult{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Result  string `json:"result"`
-		Removed int    `json:"removed"`
+		Result  string            `json:"result"`
+		Removed int               `json:"removed"`
+		Restart *apiConfigRestart `json:"restart"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return 0, fmt.Errorf("config: unreadable response: %w", err)
+		return apiConfigApplyResult{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
-	return res.Removed, nil
+	return apiConfigApplyResult{Removed: res.Removed, Restart: res.Restart}, nil
+}
+
+// apiConfigApplyResult is one config write's answer — a struct rather than
+// a bare count for the reason apiPromoteResult is one: a second thing worth
+// returning arrived, and growing a third return value would have meant
+// touching every call site to ignore it.
+type apiConfigApplyResult struct {
+	// Removed is how many vars the unset half ACTUALLY removed, which is
+	// not necessarily how many were asked for.
+	Removed int
+	// Restart is what the write landed on that will not read it, and it
+	// has three states, all meaningful. NIL means the console never
+	// mentioned it — a console older than this field, whose silence must
+	// not be rendered as "nothing to restart", because it is not a claim
+	// at all (the same precedent apiRetentionResult.Eligible sets for a
+	// console that could not compute a number). Present with Known false
+	// means the console looked and could not tell. Present with Known true
+	// means these are the routes, and an empty Hosts there really does mean
+	// none.
+	Restart *apiConfigRestart
+}
+
+// apiConfigRestart mirrors the console's own restart notice across the wire
+// (internal/console/apiconfig.go). Additive: an older console omits it
+// entirely and a newer one may add fields this binary ignores.
+type apiConfigRestart struct {
+	Known      bool                   `json:"known"`
+	Hosts      []apiConfigRestartHost `json:"hosts"`
+	Unresolved []string               `json:"unresolved"`
+}
+
+// apiConfigRestartHost is one delivered-to route. Unit decides which remedy
+// the renderer offers, so it is carried rather than derived: a plain
+// TCP-addr route is one `carlos restart` cannot cycle at all.
+type apiConfigRestartHost struct {
+	Host string `json:"host"`
+	Unit string `json:"unit"`
 }
 
 // configSync asks the console to touch app's generation object — the remote
@@ -2479,6 +2579,7 @@ type apiRouteRow struct {
 	Unit        string `json:"unit"`
 	Backing     string `json:"backing"`
 	Provisioned bool   `json:"provisioned"`
+	Replication string `json:"replication"`
 }
 
 // apiRoutePathRow is one path route of the same answer: a leading URL
@@ -3090,6 +3191,38 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 		return apiErrorFromBody(status, body)
 	}
 	return nil
+}
+
+// setBuildProbe stamps (or, with "", clears) an existing app's build-probe
+// path — the path `carlos deploy` polls INSTEAD of the X-Carlos-Version
+// header, which reports the adopted release rather than the running process.
+//
+// It returns what the console echoes back, which is what the store actually
+// holds: this is the field the deploy watch trusts, so a write that silently
+// failed has to be a loud error rather than a quiet lie. Same discipline the
+// claim door's own echo has.
+func (s *apiSession) setBuildProbe(ctx context.Context, a apiAcct, app, probe string) (string, error) {
+	in := struct {
+		BuildProbe string `json:"build_probe"`
+	}{probe}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/build-probe"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return "", fmt.Errorf("not found — either %s is not an app in this account, "+
+				"or this console predates `carlos apps build-probe` (deploy a console built from current main)", app)
+		}
+		return "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		BuildProbe string `json:"build_probe"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("apps build-probe: unreadable response: %w", err)
+	}
+	return out.BuildProbe, nil
 }
 
 // ---- service credentials (services.go's `carlos services` verbs) ---------

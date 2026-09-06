@@ -602,6 +602,53 @@ func TestReconcileConvergesHibernateOnlyWhenExplicit(t *testing.T) {
 	}
 }
 
+// Converging hibernation OFF drops the route's replication rung with it.
+// This is the quietest of the three doors that flip the column — no operator
+// types it, a record edit somewhere else does — and it is the one that made
+// `carlos route --replication`'s rail point-in-time: the rung is read only on
+// the activator's wake path, so the moment this pass stops a route sleeping,
+// box-wide /etc/litestream.yml owns that database and a stored `daily` is a
+// column `carlos routes` prints and nothing honours (discussion #10).
+//
+// A record cannot express a rung — it is box-scoped, like caps and tunnel —
+// so this pass can only drop one, never restore it. That is why the drop is
+// logged beside the flip rather than left to be discovered.
+func TestReconcileConvergingHibernateOffClearsTheReplicationRung(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	on := true
+	rec.Hibernate = &on
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").Hibernate {
+		t.Fatal("setup: the minted route does not hibernate")
+	}
+	// The operator's own write, on the box, through the only door there is.
+	if err := reg.SetReplication("acme.go.tito.io", registry.ReplicationDaily); err != nil {
+		t.Fatal(err)
+	}
+
+	off := false
+	rec.Hibernate = &off
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt := mustGet(t, reg, "acme.go.tito.io")
+	if rt.Hibernate {
+		t.Fatal("setup: hibernate did not converge off")
+	}
+	if rt.Replication != "" {
+		t.Errorf("replication = %q after the record stopped the route hibernating — the column now names an interval nothing reads", rt.Replication)
+	}
+}
+
 // StatusNamed is converged, so it carries Hibernate's tri-state for
 // Hibernate's reason: explicit true reaches the row, explicit false CLEARS
 // it, and absent is not an answer at all.

@@ -34,13 +34,81 @@ variable "deployment_bucket_arn" {
 }
 
 variable "data_bucket_arn" {
-  description = "ARN of THIS region's data bucket — the only data bucket the host role may reach."
+  description = <<-EOT
+    ARN of THIS region's data bucket — the only data bucket the host role may
+    reach.
+
+    Granting it is half the job. The box must also be TOLD the bucket, as
+    CARLOS_HIBERNATE_BUCKET (plus CARLOS_HIBERNATE_REGION) in
+    /etc/carlos/host.env, or its activator never arms and the box is an edge
+    that cannot host: it will accept an instance, mint the route, stage the
+    binary — and then serve 502 forever, because only an armed activator ever
+    creates the socket the edge is dialling. Five of tito's six regions sat in
+    exactly that state (discussion #110). The console now reads the box's
+    published data_bucket as its hosting signal, so a region that has not been
+    told is reported unarmed and refused at create rather than accepted and
+    stranded.
+  EOT
   type        = string
 }
 
 variable "ssm_parameter_arn" {
   description = "SSM parameter ARN pattern the host may read (e.g. \"arn:aws:ssm:eu-west-1:<account>:parameter/carlos/*\")."
   type        = string
+}
+
+variable "vpc_id" {
+  description = <<-EOT
+    VPC to place this host in. Null (the default) keeps the module's original
+    behaviour: the security group is built in the region's DEFAULT VPC and the
+    instance lands in that VPC's default subnet.
+
+    That default is not safe to rely on. A default VPC is created per region
+    per account, and deleting them is ordinary CIS hygiene — an account that
+    has done so has none, and the failure arrives MID-APPLY as
+    `VPCIdNotSpecified: No default VPC for this user`, after the buckets, the
+    IAM role and the instance profile have already been created (discussion
+    #7: two of six regions, standing up a fleet in a day). The module now
+    fails at PLAN time with a message naming this variable instead.
+
+    Set it together with subnet_id; naming one without the other is refused,
+    because a security group in your VPC and an instance in the default one
+    is an apply that fails at the EC2 layer with a much worse message.
+  EOT
+  type        = string
+  default     = null
+}
+
+variable "subnet_id" {
+  description = "Subnet to launch the host in. Required when vpc_id is set, and must belong to it. Null (the default) lets EC2 pick the default subnet of the default VPC, which is the module's original behaviour."
+  type        = string
+  default     = null
+}
+
+variable "scope_ssm_parameter_reads" {
+  description = <<-EOT
+    Deny this role every SSM parameter read outside ssm_parameter_arn.
+
+    The module attaches the AWS-managed AmazonSSMManagedInstanceCore policy,
+    because Session Manager is the only admin path to these boxes. That policy
+    grants `ssm:GetParameter*` on `Resource: "*"` — so without this deny,
+    every host can read EVERY SSM parameter in the account, whatever
+    ssm_parameter_arn says. On one deployment that included the root
+    release-signing key, readable by an internet-facing edge box (discussion
+    #7, verified with simulate-principal-policy).
+
+    On (the default) adds an explicit Deny on the four parameter-read actions
+    for everything the Allow above does not name. It does not touch any other
+    action, so Session Manager keeps working exactly as before — the deny is
+    scoped to parameter reads and nothing else.
+
+    Set it to false only if this deployment's hosts genuinely read parameters
+    outside ssm_parameter_arn's pattern. The better fix in that case is to
+    widen the pattern, because a role that may read every parameter in the
+    account is not the role this module's variables describe.
+  EOT
+  type        = bool
+  default     = true
 }
 
 variable "extra_ingress" {

@@ -67,7 +67,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause"}
+	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -92,6 +92,15 @@ var closedDoors = []string{
 	// the registration says so where the role table can be read.
 	"GET /api/cli/apps/{account}/{app}/routes",
 	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
+	// The fleet-wide live tenancy read (discussion #11). Shut to every
+	// credential for a reason that is about the door's SUBJECT rather than
+	// any role: the answer names every account's instances on every box.
+	// There is no app-scoped reading of it — narrowing it to the caller's
+	// own account would be a different door answering a different question —
+	// so no service role can be the right holder, whatever roles exist
+	// later. The operator check itself is in the handler, because cliRoute's
+	// Set only narrows service principals and a person always passes it.
+	"GET /api/cli/status/instances",
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
 	"POST /api/cli/fleets/{account}/new",
@@ -130,6 +139,13 @@ var closedDoors = []string{
 	// whose rules it never met. Shut for the same reason the manifest door
 	// is — an app may not rewrite the bounds it runs inside.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
+	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
+	// X-Carlos-Version header — the header being the thing that reports a
+	// release before any process has restarted. A credential that could
+	// repoint the probe could therefore make its own deploys report success
+	// over a process that never cycled, which is the precise failure the
+	// probe exists to prevent. Setting it is a person's one-time act.
+	"POST /api/cli/apps/{account}/{app}/build-probe",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -686,8 +702,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 17 {
-		t.Errorf("walked %d closed doors, want all %d (and 17 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause)",
+	if seen != len(closedDoors) || seen != 19 {
+		t.Errorf("walked %d closed doors, want all %d (and 19 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read)",
 			seen, len(closedDoors))
 	}
 }

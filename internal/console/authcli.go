@@ -469,6 +469,13 @@ func (s *Server) registerCLIRoutes() {
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
 	s.cliRoute("GET /api/cli/apps", svcrole.Allow(svcrole.Publish, svcrole.Instance, svcrole.Operate), s.handleAPIApps)
+	// The fleet-wide live tenancy read (discussion #11). An EMPTY role set:
+	// no service credential of any role reaches it, because the answer names
+	// every account's instances on every box, and that is an operator's view
+	// rather than any workload's. The operator check itself is inside the
+	// handler, since cliRoute's role set can only narrow SERVICE principals
+	// and a person always passes through it.
+	s.cliRoute("GET /api/cli/status/instances", svcrole.Set{}, s.handleAPIStatusInstances)
 	// The literal `new` mirrors the browser door (/a/{sqid}/apps/new); no
 	// bare POST .../{app} route exists to collide with, and the mux prefers
 	// the literal if one ever does.
@@ -482,6 +489,13 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
+	// The NARROWED form (discussion #16): one route, or everything reading one
+	// config environment, plus the dry run that shows the set first. A
+	// SEPARATE path rather than a body on the door above, and deliberately so:
+	// that one reads no body, so a console predating this would answer a
+	// narrowed request by cycling the whole app. Here it answers 404 and the
+	// CLI says why. Same role — the subject is still a running process.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart/scope", svcrole.Allow(svcrole.Operate), s.handleAPIRestartScope)
 	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
 	// recurring work, take it back, and make it fire now. The RESTART class,
 	// not the publish one — operating a running app rather than moving a
@@ -711,6 +725,12 @@ func (s *Server) registerCLIRoutes() {
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/place", svcrole.Allow(svcrole.Admin), s.handleAPIPlace)
+	// The build probe on an EXISTING app (discussion #13). An empty role set:
+	// the probe is what the deploy watch trusts instead of the header, so a
+	// credential that could rewrite it could make its own deploys report
+	// success over a process that never restarted — which is the exact bug
+	// the probe exists to prevent, handed to the wrong caller.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/build-probe", svcrole.Set{}, s.handleAPIBuildProbe)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,
@@ -809,16 +829,49 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) bool {
 // its own 413 rather than hiding inside "malformed JSON body" — the caller's
 // fix (split the request, shorten the value) is nothing like a JSON fix.
 func readJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	return decodeJSONBody(w, r, out, limit, false)
+}
+
+// readJSONStrictLimit is readJSONLimit that also refuses a field the struct
+// does not declare, with a 400 that NAMES it.
+//
+// It is for the doors where an unrecognised key would otherwise be dropped and
+// the request acted on as if it had not been sent — which, at a door whose job
+// is to NARROW something, silently widens it. The narrowed restart door
+// (apirestartscope.go) is the case it was written for: a client that renames
+// `host` to `hosts` would, without this, POST a body with no selector in it
+// and be answered by a restart of every route the app owns. A door that exists
+// because another door widens must not itself widen on a typo.
+//
+// The unknown-field check is a prefix match on encoding/json's own message
+// because the package gives no typed error for it; the message is stable and
+// already names the field, which is the whole thing the caller needs.
+func readJSONStrictLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	return decodeJSONBody(w, r, out, limit, true)
+}
+
+// decodeJSONBody is the shared body of the two above: content type, byte cap,
+// decode, and one refusal per failure shape.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any, limit int64, strict bool) bool {
 	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
 		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(out); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		if strict && strings.HasPrefix(err.Error(), "json: unknown field ") {
+			jsonError(w, http.StatusBadRequest, err.Error()+
+				" — this door refuses a body it does not fully understand rather than acting on the part it does")
 			return false
 		}
 		jsonError(w, http.StatusBadRequest, "malformed JSON body")

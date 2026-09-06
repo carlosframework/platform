@@ -83,6 +83,46 @@ incident to clean up rather than a merge that simply doesn't happen. The
 PR is the one place the branch's diff is read as a single piece rather
 than commit by commit, while the change can still be turned away.
 
+## Work is tracked on amadan, not GitHub (Paul's rule, 2026-09-05)
+
+**Do not open issues on github.com/carlosframework/platform.** Not for a
+bug you hit, not for a follow-up you noticed while doing something else,
+not for a "just so it's written down somewhere" note. That tracker is
+closed for new work.
+
+Everything goes on amadan instead, as a discussion on `carlos/platform`:
+
+    amadan discuss new carlos/platform -title "..." -body -
+    amadan discuss list carlos/platform          # what's already there
+    amadan discuss show carlos/platform <id>
+    amadan discuss reply carlos/platform <id> -body -
+
+Give it a type — `Issue`, `Feature Request` or `Idea` — with
+`amadan discuss type`, or leave it untyped and let a person label it.
+`amadan discuss types` lists what this repo uses.
+
+The reason is that a tracker nobody reads is worse than no tracker. CI
+moved here on 2026-08-24 and `main` lands here through `amadan branch
+merge`; GitHub issues were the last thing left pointing somewhere the
+daily loop had stopped looking. 110 open ones had accumulated by
+2026-09-05, and triaging every one against `main` found 20 already
+fixed — several of them by work that cited the issue number in its own
+comments and still never closed it — plus one duplicate. The remaining
+89 were migrated to discussions that day, each carrying its full
+original text, and all 110 were closed on GitHub with a comment saying
+where it went and why.
+
+That ratio is the argument. Roughly one issue in six was answered
+without anyone noticing, which is what a tracker looks like when it has
+stopped being part of the loop.
+
+Reading the old ones is still fine and often useful — code comments cite
+them by number constantly (`issue #195`, `(#152)`), and those citations
+are historical references, not an invitation to reopen anything. When a
+comment cites a GitHub issue that is still real outstanding work, it now
+has a discussion too; cite that alongside it rather than renumbering
+anything.
+
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean,
@@ -189,6 +229,13 @@ than commit by commit, while the change can still be turned away.
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
   on the production console before this was isolated.
+- **A known-failing test is a defect in its own right.** `log.Fatal` inside
+  an in-process test aborts the whole binary rather than failing the one
+  test, so everything after it silently never runs — and what gets read
+  afterward is the failure COUNT, not the names. A red root package sat
+  "known-failing" for a week while `TestStoreVerbDispatchAndRefusals` hid a
+  stale usage assertion behind it, and CI stayed red on every push with
+  nobody the wiser (discussion #17).
 - **Absence of `apps/<acct>/<app>/pipeline.json` = the legacy ladder**,
   byte-for-byte; new apps get a one-channel `edge` pipeline at create;
   per-channel rules are console-enforced, bake windows box-enforced through
@@ -231,3 +278,20 @@ than commit by commit, while the change can still be turned away.
   PR #10). Hibernating instances are never woken. Static routes carry
   `X-Carlos-Version` from the same roll (#112), so `carlos deploy -kind
   static -host <site>` verifies static sites too.
+- **`carlos restart --host` / `--environment` / `--dry-run`** (discussion
+  #16): the same verb narrowed to one route, or to everything reading one
+  config bundle — the shape that follows `carlos secrets set --environment
+  relay`, since a bundle is delivered to an ENVIRONMENT. `--host` wins over
+  `--environment`, and the console refuses the pair when that host does not
+  read that environment; a selector matching nothing is refused with what
+  the app actually has, never widened. The narrowed request is a SECOND
+  bucket object (`apps/<acct>/<app>/restart-scope.json`, an append log of
+  `{id, requested_at, scope}`) reached through a SECOND console path
+  (`POST .../restart/scope`), because both old readers act on the app-wide
+  object alone: an old box never reads the log and an old console answers
+  404, so neither can turn a narrowed request into a whole-app restart. A
+  box steps OVER a selector `kind` it does not know rather than falling
+  back to the app — never widen on ignorance. Boxes remember the last
+  request id they acted on (`scopes` in `restart-marks.json`, additive in
+  both directions); a mark that has rolled off the log re-baselines and
+  cycles nothing.

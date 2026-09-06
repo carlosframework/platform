@@ -167,7 +167,8 @@ Your apps — ship and run software on a CARLOS deployment
   deploy          ship + promote + wait until the URL serves the new version
   canary          the same, onto a host and channel of this branch's own, so
                    nothing the app already serves changes: deploy | ls | rm
-  restart         cycle an app's instances — no new version, no config change
+  restart         cycle an app's instances — no new version, no config change;
+                   --host or --environment narrows it, --dry-run names the set
   schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
   email           tenant email sending: enable | domains add | status | test |

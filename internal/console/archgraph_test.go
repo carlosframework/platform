@@ -473,6 +473,14 @@ func TestArchDrawsNoEdgeToAnUndrawnNode(t *testing.T) {
 // not the mechanism: BuildArch prunes dangling edges after layout, so by
 // the time the renderer runs there is nothing left for the skip to catch.
 // A build that quietly lost an edge to the skip would otherwise look fine.
+//
+// The count matches the class ATTRIBUTE's opening rather than the whole
+// attribute, because an edge is drawn one of two ways: an adjacent-layer edge
+// carries `class="archedge"` and a layer-skipping one `class="archedge
+// archedge-skip"` (RenderArchSVG). Matching the closed `archedge"` counted
+// only the first kind, so a page drawing every edge correctly still failed
+// this — and, worse, a page that genuinely LOST a skipping edge would have
+// passed once the numbers happened to line up.
 func TestEveryEdgeReachesThePage(t *testing.T) {
 	in := archFixture()
 	in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
@@ -481,7 +489,9 @@ func TestEveryEdgeReachesThePage(t *testing.T) {
 	})
 	v := BuildArch(in)
 	out := renderBoth(v)
-	if got := strings.Count(out, `<path class="archedge"`); got != len(archEdges(v)) {
+	// No closing quote on the class: a layer-skipping edge is drawn as
+	// `archedge archedge-skip` and is an edge the page draws all the same.
+	if got := strings.Count(out, `<path class="archedge`); got != len(archEdges(v)) {
 		t.Errorf("page draws %d edges, view carries %d", got, len(archEdges(v)))
 	}
 }

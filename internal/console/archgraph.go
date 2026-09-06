@@ -205,6 +205,40 @@ type ArchView struct {
 	Account string
 	Partial []string
 	Missing string // "" | "never" | "ungranted" | "unreadable"
+	// Firing names every alarm currently in ALARM, with the node it watches,
+	// so the page can say so above the fold.
+	//
+	// The marks themselves ride their nodes, which is right — an alarm is a
+	// property of the thing it watches — but it made a firing alarm invisible
+	// on arrival: the marks are off to the right of a drawing wider than the
+	// window, and the Alarms table is thousands of pixels down (discussion
+	// #9). A page that knows something is on fire has to say so where the
+	// reader already is.
+	//
+	// It spans BOTH estates: the reader wants to know something is firing,
+	// not which half of the page to look in.
+	Firing []string
+}
+
+// firingAlarms collects the ALARM-state marks across the drawn nodes, in the
+// nodes' own order so the summary is as deterministic as the diagram. A node
+// drawn in more than one band (ArchEstate.Nodes) is counted once: the banner
+// names alarms, and an alarm does not fire twice for being drawn twice.
+func firingAlarms(nodes []Node) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		if seen[n.ID] {
+			continue
+		}
+		seen[n.ID] = true
+		for _, a := range n.Alarms {
+			if a.Firing {
+				out = append(out, a.Name+" ("+n.Title+")")
+			}
+		}
+	}
+	return out
 }
 
 // BuildArch joins the estate to the platform's own model of itself. It reads
@@ -273,6 +307,15 @@ func BuildArch(in ArchInput) ArchView {
 	for i, e := range []*ArchEstate{&v.CARLOS, &v.Rest} {
 		e.Bands = bandsFrom(forBank[i], seeds)
 	}
+
+	// After layout, for the same reason the pruning is: layout is what makes
+	// the node set final, and a summary naming an alarm on a node the diagram
+	// does not draw would send a reader looking for a mark that is not there.
+	//
+	// Both estates, CARLOS first, and each estate's bands in page order
+	// (ArchEstate.Nodes walks them so), so the order is the order the page
+	// draws them in — a firing alarm should be findable by reading downwards.
+	v.Firing = append(firingAlarms(v.CARLOS.Nodes()), firingAlarms(v.Rest.Nodes())...)
 	return v
 }
 
