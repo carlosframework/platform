@@ -171,6 +171,11 @@ func (a *systemApplier) file(name string) string { return filepath.Join(a.rootDi
 // caller should exit non-zero on (an apply that rolled back, a rollback
 // that failed, a broken box); refusals and no-ops are recorded in
 // result.json and return nil.
+//
+// A run whose RECOVERY rolled the box back exits 0, unlike a rollback
+// inside install: the result and the heartbeat carry the truth, the
+// journal is closed, and re-firing OnFailure= over a finished recovery
+// would only start it again with nothing left to do.
 func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 	if err := os.MkdirAll(a.rootDir(), 0o755); err != nil {
 		return err
@@ -272,13 +277,16 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: candidate bootstrap: %v", errSystemRefused, err))
 	}
-	// Only the unit set is kept: a rollback re-runs this bootstrap, so that
-	// what it puts back is derived from the binary it is putting back.
+	// Only the unit set is taken from the return: a rollback picks this
+	// staging up as it stands, plan.json and all, rather than exec'ing the
+	// previous binary again on a box that is already unhealthy.
 	_, prevUnits, err := a.stagePlan(ctx, systemPrevPath(a.optDir), prevDir)
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: carlos.prev bootstrap: %v", errSystemRefused, err))
 	}
-	j := systemJournal{Phase: systemPhaseInstalling, Target: target, PrevBuild: a.prevBuild(ctx),
+	// PromotedAt rides along for the whole transaction: it is half of the
+	// tuple a recovery has to answer for.
+	j := systemJournal{Phase: systemPhaseInstalling, Target: target, PromotedAt: req.PromotedAt, PrevBuild: a.prevBuild(ctx),
 		UnitsAdded: unitsMinus(newUnits, prevUnits), UnitsRemoved: unitsMinus(prevUnits, newUnits), StartedAt: a.ops.now().UTC()}
 	if err := a.journal(j); err != nil {
 		return err
@@ -735,12 +743,14 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	if err != nil || j == nil {
 		return false, err
 	}
-	// The result belongs to the apply being recovered, not to whatever the
-	// agent has asked for since. The request is used only when it is that
-	// same apply — then it carries the real promoted_at.
+	// The result belongs to the promote being recovered, which the journal
+	// names in full. The request is used only when it is that same promote,
+	// version and promoted_at both: a re-promote of the same version is a
+	// new tuple, and recording this rollback against it would refuse the
+	// operator's retry before it started.
 	req, _ := a.readRequest()
-	if req.Version != j.Target {
-		req = systemRequest{Version: j.Target, PromotedAt: j.StartedAt}
+	if req.Version != j.Target || !req.PromotedAt.Equal(j.promoted()) {
+		req = systemRequest{Version: j.Target, PromotedAt: j.promoted()}
 	}
 	a.ops.logf("system apply: recovering an apply of %s interrupted at %s", j.Target, j.Phase)
 	if j.Phase == systemPhaseBackingUp {

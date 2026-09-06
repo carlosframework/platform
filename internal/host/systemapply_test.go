@@ -876,6 +876,36 @@ func TestRecoveryAnswersTheJournalsVersionNotALaterRequest(t *testing.T) {
 	}
 }
 
+func TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote(t *testing.T) {
+	// v2 was interrupted; the operator re-promoted the same v2. The
+	// recovery's result must name the promote it recovered, or the retry
+	// arrives at a box that has already recorded it as rolled back.
+	f, first := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PromotedAt: first.PromotedAt, PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	time.Sleep(1100 * time.Millisecond) // promoted_at has second resolution
+	again := f.promote("v2", []byte("#!/bin/sh\necho carlos v2\n"), false)
+	if again.PromotedAt.Equal(first.PromotedAt) {
+		t.Fatal("fixture: the re-promote must move promoted_at")
+	}
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRolledBack || !r.matches("stable", "v2", first.PromotedAt) {
+		t.Fatalf("result = %+v, want the promote the journal names (%s)", r, first.PromotedAt)
+	}
+	// And the re-promote is a tuple of its own: the terminal-tuple guard
+	// does not refuse it.
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", again.PromotedAt) {
+		t.Fatalf("result = %+v, the operator's re-promote must be applied", r)
+	}
+}
+
 func TestRecoveryFromGatedRollsBackWhenTheBinaryIsNotTheGatedOne(t *testing.T) {
 	// The journal says v2 passed its gate, but v1 is on disk: whatever put
 	// it there, this is a pre-gate state and going forward would record an

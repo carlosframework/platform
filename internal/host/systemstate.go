@@ -92,13 +92,27 @@ type systemSeen map[string]time.Time
 
 // systemJournal is the open transaction. Written before every box-changing
 // step, removed last; a run that finds one recovers before anything else.
+// Target and PromotedAt are the promote it belongs to: the same tuple the
+// result is keyed by, so a recovery answers for the apply that was cut off
+// and not for whatever the agent has asked for since.
 type systemJournal struct {
 	Phase        string    `json:"phase"`
 	Target       string    `json:"target"`
+	PromotedAt   time.Time `json:"promoted_at"`
 	PrevBuild    string    `json:"prev_build"`
 	UnitsAdded   []string  `json:"units_added,omitempty"`
 	UnitsRemoved []string  `json:"units_removed,omitempty"`
 	StartedAt    time.Time `json:"started_at"`
+}
+
+// promoted is the promote the journal is an apply of. A journal written by
+// a build from before the field existed has only StartedAt to offer, which
+// is what recovery keyed results by then.
+func (j *systemJournal) promoted() time.Time {
+	if j.PromotedAt.IsZero() {
+		return j.StartedAt
+	}
+	return j.PromotedAt
 }
 
 var systemVersionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)

@@ -107,13 +107,18 @@ func TestSystemStateReadersRoundTrip(t *testing.T) {
 	if !seen2["stable"].Equal(at) {
 		t.Fatalf("seen = %v", seen2)
 	}
-	j := systemJournal{Phase: systemPhaseInstalled, Target: "v1", PrevBuild: "v0", UnitsAdded: []string{"a.path"}, StartedAt: at}
+	j := systemJournal{Phase: systemPhaseInstalled, Target: "v1", PromotedAt: at.Add(-time.Hour), PrevBuild: "v0", UnitsAdded: []string{"a.path"}, StartedAt: at}
 	if err := writeJSONDurable(filepath.Join(root, "journal.json"), j, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	j2, err := readSystemJournal(opt)
-	if err != nil || j2.Phase != systemPhaseInstalled || j2.UnitsAdded[0] != "a.path" {
+	if err != nil || j2.Phase != systemPhaseInstalled || j2.UnitsAdded[0] != "a.path" || !j2.promoted().Equal(at.Add(-time.Hour)) {
 		t.Fatalf("journal = %+v err=%v", j2, err)
+	}
+	// A journal from before the field existed still names its apply.
+	old := &systemJournal{Phase: systemPhaseInstalled, Target: "v1", StartedAt: at}
+	if !old.promoted().Equal(at) {
+		t.Fatalf("promoted = %v, want the started_at a journal without promoted_at has", old.promoted())
 	}
 	applied := systemApplied{Version: "v1", Channel: "stable", At: at}
 	if err := writeJSONDurable(filepath.Join(root, "applied.json"), applied, 0o644); err != nil {
