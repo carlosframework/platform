@@ -519,6 +519,44 @@ type Config struct {
 	// create buckets and mint keys refuse. The console holds the identity
 	// that MINTS app credentials and never an app's own.
 	StoreProvisioner objstore.Provisioner
+	// StoreScanner is the virus-scanning engine, built at boot from
+	// CARLOS_STORE_SCANNER. nil is the ordinary shape — scanning is opt-in and
+	// off by default — and it means the sweep never runs and the operator
+	// doors that enable an engine refuse. It does NOT stop a member RECORDING
+	// a request, for the same reason a nil StoreProvisioner does not stop a
+	// declaration: a member cannot see whether their deployment has one.
+	//
+	// Teardown needs it too. A store with scanning enabled must have its
+	// engine released before its bucket goes, so a nil scanner over an enabled
+	// record is a refusal rather than a skip.
+	StoreScanner objstore.Scanner
+	// ScanSeedFromDeprecatedEnv says the retired CARLOS_STORE_SCANNER supplied
+	// this deployment's clamd address. The first scan-pass tick then seeds
+	// system/antivirus.json enabled, once, carrying forward an intent the
+	// operator already expressed.
+	//
+	// Read at the first tick rather than at boot because cmd/console builds
+	// the Scanner before it opens the release store, so there is nowhere to
+	// write when the decision is made.
+	ScanSeedFromDeprecatedEnv bool
+	// ScanBudget bounds how much scanning ONE app gets per tick
+	// (CARLOS_STORE_SCAN_BUDGET, default 60s). The arithmetic matters and is
+	// stated in the spec: an hourly tick at 60s is 24 minutes of scanning per
+	// app per day, so at a few hundred objects a minute over INSTREAM a
+	// million-object bucket takes months. The default is honest for small and
+	// medium stores; a deployment with large ones raises it or shortens the
+	// tick.
+	ScanBudget time.Duration
+	// ScanInterval is the floor before a COMPLETED sweep is started again
+	// (CARLOS_STORE_SCAN_INTERVAL, default 24h). A sweep still in flight
+	// ignores it — that is how a bucket bigger than one budget finishes.
+	ScanInterval time.Duration
+	// ScanMaxSigAge is how old an engine's signature database may be before
+	// `store scan status` warns (CARLOS_CLAMD_MAX_SIG_AGE, default 168h). A
+	// clean verdict from three-month-old signatures is not the same claim as
+	// a fresh one, and an audit answer that cannot tell them apart is worth
+	// less than it looks.
+	ScanMaxSigAge time.Duration
 	// StoreDeployment is the deployment-wide half of every store: which
 	// backend, which region and endpoint buckets are made in, and the prefix
 	// minted bucket names carry. Threaded into every walk so this config is
@@ -637,6 +675,12 @@ type Server struct {
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
 	// sweep can be proven to degrade ("unswept") without live AWS.
 	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
+
+	// storeListerFor is the scan pass's test seam for listing a provisioned
+	// bucket, the same shape and for the same reason as storeSizer above: the
+	// sweep is driven against a MemProvisioner's buckets with no S3 and no
+	// credentials.
+	storeListerFor func(ctx context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error)
 	// ceCosts is billPass's test/fake seam for Cost Explorer (cepull.go,
 	// economicspass.go): nil means "use the real, lazily-built CE client"
 	// (s.realCECosts); tests inject a fake so a pull can be proven to

@@ -1018,7 +1018,7 @@ func TestTeardownFullSweep(t *testing.T) {
 	// would fail on a real backend, so the walk must empty it first.
 	p.Buckets[rec.Provisioned.Bucket]["uploads/one.txt"] = []byte("payload")
 
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Buckets) != 0 {
@@ -1049,7 +1049,7 @@ func TestTeardownResumable(t *testing.T) {
 			p.Buckets[rec.Provisioned.Bucket]["uploads/one.txt"] = []byte("payload")
 
 			p.FailNext[method] = errors.New("injected: " + method + " failed")
-			if err := Teardown(ctx, s, p, "bab", "titogo"); err == nil {
+			if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err == nil {
 				t.Fatalf("%s failure: Teardown returned no error", method)
 			}
 			// The record is the ONLY name for what is left standing (§9), so a
@@ -1062,7 +1062,7 @@ func TestTeardownResumable(t *testing.T) {
 				t.Fatalf("record coordinates changed after %s failure: %+v", method, half.Provisioned)
 			}
 
-			if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+			if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 				t.Fatalf("resume after %s failure: %v", method, err)
 			}
 			if len(p.Buckets) != 0 || len(p.Users) != 0 {
@@ -1087,7 +1087,7 @@ func TestTeardownDeclaredOnly(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 		t.Fatal(err)
 	}
 	stored, _, err := Get(ctx, s, "bab", "titogo")
@@ -1110,7 +1110,7 @@ func TestTeardownWithNoProvisioner(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	if err := Teardown(ctx, s, nil, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, nil, nil, "bab", "titogo"); err != nil {
 		t.Fatalf("declared-only teardown with no provisioner: %v", err)
 	}
 
@@ -1124,7 +1124,7 @@ func TestTeardownWithNoProvisioner(t *testing.T) {
 	if _, err := Put(ctx, s, "bab", "titogo", rec, etag); err != nil {
 		t.Fatal(err)
 	}
-	if err := Teardown(ctx, s, nil, "bab", "titogo"); err == nil {
+	if err := Teardown(ctx, s, nil, nil, "bab", "titogo"); err == nil {
 		t.Fatal("teardown of a granted store with no provisioner returned nil — it cannot have destroyed anything")
 	}
 	if stored, _, err := Get(ctx, s, "bab", "titogo"); err != nil || stored == nil || stored.Grant == nil {
@@ -1136,7 +1136,7 @@ func TestTeardownIdempotentOnAbsent(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	p := NewMemProvisioner("eu-west-1")
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 		t.Fatalf("teardown with no record: %v", err)
 	}
 	if len(p.Buckets) != 0 || len(p.Users) != 0 {
@@ -1154,7 +1154,7 @@ func TestTeardownConfigObjectAbsent(t *testing.T) {
 	if _, err := p.EnsureBucket(ctx, "carlos-store-tito-bab-titogo"); err != nil {
 		t.Fatal(err)
 	}
-	arn, err := p.EnsureUser(ctx, "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-store-tito-bab-titogo")
+	arn, err := p.EnsureUser(ctx, "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-store-tito-bab-titogo", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1168,7 +1168,7 @@ func TestTeardownConfigObjectAbsent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 		t.Fatalf("teardown with no config object: %v", err)
 	}
 	if len(p.Buckets) != 0 || len(p.Users) != 0 {
@@ -1194,7 +1194,7 @@ func crashedGrant(t *testing.T, s release.Store, p *MemProvisioner) (bucket, use
 	if _, err := p.EnsureBucket(ctx, bucket); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket); err != nil {
+	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, nil); err != nil {
 		t.Fatal(err)
 	}
 	id, _, err := p.MintKey(ctx, user)
@@ -1231,7 +1231,7 @@ func TestTeardownCrashedGrantSweep(t *testing.T) {
 	bucket, _ := crashedGrant(t, s, p)
 	p.Buckets[bucket]["uploads/one.txt"] = []byte("payload")
 
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Buckets) != 0 || len(p.Users) != 0 {
@@ -1256,7 +1256,7 @@ func TestTeardownCrashedGrantResumable(t *testing.T) {
 	p.Buckets[bucket]["uploads/one.txt"] = []byte("payload")
 
 	p.FailNext["DeleteBucket"] = errors.New("injected: DeleteBucket failed")
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err == nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err == nil {
 		t.Fatal("DeleteBucket failure: Teardown returned no error")
 	}
 	half, _, err := Get(ctx, s, "bab", "titogo")
@@ -1264,7 +1264,7 @@ func TestTeardownCrashedGrantResumable(t *testing.T) {
 		t.Fatalf("record after DeleteBucket failure = %+v, %v", half, err)
 	}
 
-	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); err != nil {
 		t.Fatalf("resume after DeleteBucket failure: %v", err)
 	}
 	if len(p.Buckets) != 0 || len(p.Users) != 0 {
@@ -1319,7 +1319,7 @@ func TestTeardownRefusesConcurrentRegrant(t *testing.T) {
 		}
 	}
 
-	if err := Teardown(ctx, s, p, "bab", "titogo"); !errors.Is(err, release.ErrCASConflict) {
+	if err := Teardown(ctx, s, p, nil, "bab", "titogo"); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("teardown over a concurrent grant: %v, want ErrCASConflict", err)
 	}
 	stored, _, err := Get(ctx, inner, "bab", "titogo")

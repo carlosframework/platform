@@ -1616,6 +1616,197 @@ type apiStoreReply struct {
 	EnvNames      []string             `json:"env_names"`
 	PendingFinish bool                 `json:"pending_finish"`
 	MissingVars   []string             `json:"missing_vars"`
+	// Scanning is nil on every store that never opted in — which is all of
+	// them by default — so an older console that does not send it renders
+	// exactly as it always did.
+	Scanning *apiScanBlock `json:"scanning,omitempty"`
+}
+
+// ---- deployment-wide system settings (system.go) ----------------------
+
+// apiSystemAntivirusReply reports WIRING and POLICY as separate fields on
+// purpose: an engine can be wired with scanning off, and scanning can be on
+// with the engine unreachable, and an operator debugging "nothing is scanning"
+// needs to know which half is missing.
+type apiSystemAntivirusReply struct {
+	Wired   bool   `json:"wired"`
+	Enabled bool   `json:"enabled"`
+	Engine  string `json:"engine,omitempty"` // the engine the RECORD names
+	At      string `json:"at,omitempty"`
+	By      string `json:"by,omitempty"`
+	// EngineWired is what the wired engine calls itself, which can differ from
+	// the record's name — that difference is engine drift, and it is why the
+	// two are separate fields rather than one.
+	EngineWired            string `json:"engine_wired,omitempty"`
+	EngineError            string `json:"engine_error,omitempty"`
+	RecordError            string `json:"record_error,omitempty"`
+	Signature              string `json:"signature,omitempty"`
+	MaxSignatureAgeSeconds int64  `json:"max_signature_age_seconds,omitempty"`
+}
+
+func (s *apiSession) systemAntivirusStatus(ctx context.Context) (apiSystemAntivirusReply, error) {
+	status, body, err := s.getJSON(ctx, "/api/cli/system/antivirus")
+	if err != nil {
+		return apiSystemAntivirusReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSystemAntivirusReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiSystemAntivirusReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSystemAntivirusReply{}, fmt.Errorf("system antivirus status: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// systemAntivirusSet sends enabled explicitly — never omitted. The door
+// refuses a body that says neither, because there is no safe default for a
+// switch that decides whether tenant bytes get read.
+func (s *apiSession) systemAntivirusSet(ctx context.Context, on bool) (apiSystemAntivirusReply, error) {
+	in := struct {
+		Enabled bool `json:"enabled"`
+	}{on}
+	status, body, err := s.postJSON(ctx, "/api/cli/system/antivirus", in)
+	if err != nil {
+		return apiSystemAntivirusReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSystemAntivirusReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiSystemAntivirusReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSystemAntivirusReply{}, fmt.Errorf("system antivirus: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// ---- store scanning (scan.go) ----------------------------------------
+
+// The scan reply's blocks, mirrored here rather than imported from
+// internal/objstore, the way apiStoreProvisioned mirrors its own: this binary
+// decodes what the console sent, and a shared struct would make a server-side
+// field rename a client compile error instead of a wire question.
+
+type apiScanRequested struct {
+	At        time.Time `json:"at"`
+	By        string    `json:"by"`
+	Encrypted bool      `json:"encrypted,omitempty"`
+}
+
+type apiScanEnabled struct {
+	Engine string    `json:"engine"`
+	At     time.Time `json:"at"`
+	By     string    `json:"by"`
+}
+
+type apiScanEnforce struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type apiScanBlock struct {
+	Requested *apiScanRequested `json:"requested,omitempty"`
+	Enabled   *apiScanEnabled   `json:"enabled,omitempty"`
+	Enforce   *apiScanEnforce   `json:"enforce,omitempty"`
+}
+
+// apiSweep is one reconciliation pass. Scanned and Unscanned are NOT
+// complements — skipped, denied and failed objects were never judged — which
+// is why the status line has to name two numbers.
+type apiSweep struct {
+	StartedAt time.Time `json:"started_at"`
+	At        time.Time `json:"at"`
+	Engine    string    `json:"engine"`
+	Signature string    `json:"signature,omitempty"`
+	Objects   int64     `json:"objects"`
+	Scanned   int64     `json:"scanned"`
+	Infected  int64     `json:"infected"`
+	Skipped   int64     `json:"skipped"`
+	Denied    int64     `json:"denied"`
+	Failed    int64     `json:"failed"`
+	Unscanned int64     `json:"unscanned"`
+	// Fresh and Reused split Scanned by WHEN the verdict was reached. A clean
+	// tag is kept while the object's bytes do not change, so a rollup can be
+	// built almost entirely from old judgements against an older database.
+	Fresh  int64  `json:"fresh"`
+	Reused int64  `json:"reused"`
+	Bytes  int64  `json:"bytes"`
+	After  string `json:"after,omitempty"`
+}
+
+type apiScanCoverage struct {
+	NotApplicable bool      `json:"not_applicable,omitempty"`
+	Current       *apiSweep `json:"current,omitempty"`
+	LastComplete  *apiSweep `json:"last_complete,omitempty"`
+}
+
+type apiScanReply struct {
+	App                    string           `json:"app"`
+	Backend                string           `json:"backend"`
+	Engine                 string           `json:"engine"`
+	EngineError            string           `json:"engine_error,omitempty"`
+	Signature              string           `json:"signature,omitempty"`
+	MaxSignatureAgeSeconds int64            `json:"max_signature_age_seconds"`
+	Scanning               *apiScanBlock    `json:"scanning"`
+	Coverage               *apiScanCoverage `json:"coverage"`
+}
+
+// scanCall is every scan door's round trip: they all answer the same shape, so
+// there is one decoder and one place a reply could be misread.
+func (s *apiSession) scanCall(ctx context.Context, verb, path string, in any) (apiScanReply, error) {
+	var status int
+	var body []byte
+	var err error
+	if in == nil {
+		status, body, err = s.getJSON(ctx, path)
+	} else {
+		status, body, err = s.postJSON(ctx, path, in)
+	}
+	if err != nil {
+		return apiScanReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiScanReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiScanReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiScanReply{}, fmt.Errorf("%s: unreadable response: %w", verb, err)
+	}
+	return out, nil
+}
+
+// scanStatus reads what is claimed about this store's objects.
+func (s *apiSession) scanStatus(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan status", apiPath(a, app, "/store/scan"), nil)
+}
+
+// scanRequest records the member's request AND their attestation. encrypted is
+// sent explicitly, never omitted: the server refuses a body without it,
+// because there is no safe default for "can a scanner read these bytes".
+func (s *apiSession) scanRequest(ctx context.Context, a apiAcct, app string, encrypted bool) (apiScanReply, error) {
+	in := struct {
+		Encrypted bool `json:"encrypted"`
+	}{encrypted}
+	return s.scanCall(ctx, "store scan request", apiPath(a, app, "/store/scan"), in)
+}
+
+func (s *apiSession) scanGrant(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan grant", apiPath(a, app, "/store/scan/grant"), struct{}{})
+}
+
+func (s *apiSession) scanRevoke(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan revoke", apiPath(a, app, "/store/scan/revoke"), struct{}{})
+}
+
+func (s *apiSession) scanSweep(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan sweep", apiPath(a, app, "/store/scan/sweep"), struct{}{})
+}
+
+func (s *apiSession) scanEnforce(ctx context.Context, a apiAcct, app string, on bool) (apiScanReply, error) {
+	in := struct {
+		On bool `json:"on"`
+	}{on}
+	return s.scanCall(ctx, "store scan enforce", apiPath(a, app, "/store/scan/enforce"), in)
 }
 
 // storeCreate asks the console to declare (or re-declare) a store for app,

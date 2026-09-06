@@ -12,6 +12,11 @@ import (
 type MemUser struct {
 	ARN  string
 	Keys map[string]string
+	// Policy is the inline policy document EnsureUser last wrote. The real
+	// provisioner's PutUserPolicy overwrites wholesale on every call, so the
+	// fake records it on every call too — including for a user that already
+	// exists, which is the only case enforcement is ever turned on for.
+	Policy string
 }
 
 // MemProvisioner is an in-memory Provisioner for walk tests: no AWS, no
@@ -71,18 +76,35 @@ func (p *MemProvisioner) EnsureBucket(ctx context.Context, name string) (string,
 	return p.region, nil
 }
 
-func (p *MemProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string) (string, error) {
+func (p *MemProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("EnsureUser"); err != nil {
 		return "", err
 	}
+	policy := storePolicyJSON(bucketARN, deny)
 	if u, ok := p.Users[name]; ok {
+		// The policy is rewritten for an existing principal too, mirroring
+		// PutUserPolicy running unconditionally on both of awsProvisioner's
+		// branches. A fake that recorded it only on the create branch would
+		// make enforcement look broken exactly where it matters: every store
+		// this is ever turned on for already has its user.
+		u.Policy = policy
+		p.Users[name] = u // MemUser is a value in the map — mutate, store back
 		return u.ARN, nil
 	}
 	arn := "arn:mem:iam::user" + path + name
-	p.Users[name] = MemUser{ARN: arn, Keys: map[string]string{}}
+	p.Users[name] = MemUser{ARN: arn, Keys: map[string]string{}, Policy: policy}
 	return arn, nil
+}
+
+// PolicyFor is the inline policy the fake last wrote for a user, so a walk
+// test can assert that enforcement reached the backend rather than only
+// reaching the record.
+func (p *MemProvisioner) PolicyFor(user string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.Users[user].Policy
 }
 
 func (p *MemProvisioner) MintKey(ctx context.Context, user string) (string, string, error) {

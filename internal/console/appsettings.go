@@ -831,6 +831,16 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 			"this deployment has to tear it down.")
 		return
 	}
+	// The same shape for the scanner. objstore.Teardown refuses a store whose
+	// scanning is enabled when it has no engine to release it with — without
+	// this pre-check that refusal arrives as the generic "Could not destroy"
+	// flash below, which tells the member nothing they can act on.
+	if rec.Scanning != nil && rec.Scanning.Enabled != nil && s.cfg.StoreScanner == nil {
+		fail("“" + app + "” has virus scanning enabled and this console has no scanner configured " +
+			"(CARLOS_STORE_SCANNER), so it cannot release the scanning engine — nothing was destroyed. " +
+			"An operator of this deployment has to tear it down.")
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -842,7 +852,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// button says "Destroy store", and the success flash below names only
 	// the object store. Email teardown belongs to ownership.go's
 	// handlePurgeApp, which destroys the whole app and says so.
-	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
+	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); err != nil {
 		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
 		if errors.Is(err, release.ErrCASConflict) {
 			fail("The store changed while you confirmed — nothing was destroyed; reload and try again.")
