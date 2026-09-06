@@ -18,9 +18,20 @@ import (
 )
 
 // carlos system: what is not an app (spec §0, the console-as-an-app
-// dividing line). One component today, the router — the substrate binary.
-// `carlos system router update` is the same verb scoped to it, so the
-// command Paul named works and a future split needs no new verb.
+// dividing line), and what is true of the DEPLOYMENT rather than of one app.
+//
+// Two families live here. The first is the platform's own binary: one
+// component today, the router — the substrate binary. `carlos system router
+// update` is the same verb scoped to it, so the command Paul named works and
+// a future split needs no new verb. The second is deployment-wide settings an
+// operator owns, which today is `antivirus`: whether object scanning is on at
+// all, a question whose answer should not require logging into a box to read
+// a unit file.
+//
+// They are one command because they answer the same shape of question — what
+// is this deployment doing — and they keep separate verbs because the
+// authority differs: the update family wants the deployment OWNER, antivirus
+// wants an address on CARLOS_STORE_OPERATORS.
 
 const systemComponentRouter = "router"
 
@@ -33,7 +44,9 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 		return "", nil, component
 	}
 	switch args[0] {
-	case "update", "status", "rollback", "apply", "help", "-h", "--help":
+	// antivirus is a FAMILY, not a leaf: its own sub-verbs come back
+	// untouched in rest for runSystemAntivirusVerb to read.
+	case "update", "status", "rollback", "apply", "antivirus", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -50,6 +63,8 @@ func runSystem(args []string) {
 		runSystemStatus(rest)
 	case "rollback":
 		runSystemRollback(rest)
+	case "antivirus":
+		runSystemAntivirusVerb(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:
@@ -80,11 +95,30 @@ func systemUnknownVerbMessage(args, rest []string) string {
 func systemUsage() {
 	fmt.Fprint(os.Stderr, `usage: carlos system <verb> [flags]
        carlos system router <verb> [flags]
+       carlos system antivirus <status|enable|disable> [flags]
+
+The platform's own binary (deployment owner):
 
   update    promote a platform release to a channel; every box on it rolls itself
   status    every box: platform, channel, running build, channel target, last apply outcome
   rollback  point a channel back at the release before this one
   apply     (root oneshot behind carlos-system-update.service; not for operators)
+
+Deployment-wide settings (CARLOS_STORE_OPERATORS):
+
+  antivirus status    is object scanning wired, switched on, and answering?
+                      Reports wiring and policy separately, because they fail
+                      separately.
+  antivirus enable    turn object scanning on for this deployment. Refused if
+                      no engine is wired: a record claiming enabled with
+                      nothing behind it would report health where no scan can
+                      run.
+  antivirus disable   turn it off. Takes effect on the next tick — no restart,
+                      which is the point of the switch living in a record
+                      rather than in the unit file.
+
+Enabling antivirus scans nothing by itself: a member still requests scanning
+for their app, and an operator still grants it per store.
 
 The platform is not an app: the console is updated with carlos deploy --app console.
 `)
@@ -441,4 +475,94 @@ func runSystemRollback(args []string) {
 	}
 	_ = json.Unmarshal(body, &out)
 	fmt.Fprintf(stdout, "%s %s → %s\n", colorFor(stdout).ok("rolled back"), *channel, out.Version)
+}
+
+// ---- carlos system antivirus -------------------------------------------
+
+// runSystemAntivirusVerb reads the sub-verb off rest. systemVerb hands the
+// family through whole, so the shape of `carlos system antivirus <verb>` is
+// decided in one place rather than smeared across the dispatch.
+func runSystemAntivirusVerb(rest []string) {
+	if len(rest) == 0 {
+		fmt.Fprint(os.Stderr, "system antivirus: no verb given\n\n")
+		systemUsage()
+		os.Exit(2)
+	}
+	switch rest[0] {
+	case "status", "enable", "disable":
+		runSystemAntivirus(rest[1:], rest[0])
+	default:
+		fmt.Fprintf(os.Stderr, "system antivirus: unknown verb %q\n\n", rest[0])
+		systemUsage()
+		os.Exit(2)
+	}
+}
+
+func runSystemAntivirus(args []string, verb string) {
+	fs := flag.NewFlagSet("system antivirus "+verb, flag.ExitOnError)
+	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+
+	sess := requireStoreAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+
+	ctx := context.Background()
+	var res apiSystemAntivirusReply
+	var err error
+	switch verb {
+	case "status":
+		res, err = sess.systemAntivirusStatus(ctx)
+	case "enable":
+		res, err = sess.systemAntivirusSet(ctx, true)
+	case "disable":
+		res, err = sess.systemAntivirusSet(ctx, false)
+	}
+	if err != nil {
+		log.Fatalf("system antivirus %s: %v", verb, err)
+	}
+	printSystemAntivirus(stdout, res)
+}
+
+// printSystemAntivirus reports wiring and policy as the two separate facts
+// they are. An operator debugging "why is nothing scanning" needs to know
+// which half is missing, and a single "healthy" line would send half of them
+// to the wrong place.
+func printSystemAntivirus(w io.Writer, res apiSystemAntivirusReply) {
+	c := colorFor(w)
+	fmt.Fprintf(w, "%s\n", c.head("object scanning, deployment-wide"))
+
+	if !res.Wired {
+		warnf(w, "no engine is wired on this deployment — an operator sets CARLOS_CLAMD_ADDR")
+	} else if res.EngineError != "" {
+		warnf(w, "the engine is wired but not answering: %s", res.EngineError)
+	} else {
+		fmt.Fprintf(w, "  engine: %s\n", res.EngineWired)
+		if res.Signature != "" {
+			fmt.Fprintf(w, "  engine database now: %s\n", res.Signature)
+			if age, ok := signatureAge(res.Signature, time.Now()); ok {
+				max := time.Duration(res.MaxSignatureAgeSeconds) * time.Second
+				if max > 0 && age > max {
+					warnf(w, "those definitions are %d days old — update the engine's database",
+						int(age.Hours()/24))
+				}
+			}
+		}
+	}
+
+	if res.RecordError != "" {
+		warnf(w, "the scanning record could not be read: %s", res.RecordError)
+		return
+	}
+
+	if !res.Enabled {
+		mutedf(w, "  scanning is OFF for this deployment — carlos system antivirus enable")
+		if res.By != "" {
+			mutedf(w, "  turned off by %s at %s", res.By, res.At)
+		}
+		return
+	}
+	fmt.Fprintf(w, "  scanning is ON, enabled by %s at %s\n", res.By, res.At)
+	mutedf(w, "  this alone scans nothing: a member requests scanning for their app,")
+	mutedf(w, "  and an operator grants it per store (carlos store scan grant)")
 }

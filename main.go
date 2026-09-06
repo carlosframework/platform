@@ -231,6 +231,7 @@ On the host — what systemd runs; rarely typed by hand
   agent           edge + activator + release adoption for this host
   adopt           one release-adoption pass (the hourly timer's verb)
   ops             box operations: litestream | restore-verify
-  system          platform self-update: update | status | rollback (apply is the root oneshot)
+  system          platform self-update: update | status | rollback (apply is the
+                   root oneshot); antivirus: deployment-wide object scanning
   version         print the build id`)
 }

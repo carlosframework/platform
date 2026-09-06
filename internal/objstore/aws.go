@@ -113,6 +113,12 @@ type policyStatement struct {
 	Effect   string   `json:"Effect"`
 	Action   []string `json:"Action"`
 	Resource string   `json:"Resource"`
+	// Condition is omitted entirely when nil. The value side is `any` because
+	// IAM condition values are sometimes a string (StringEquals on one tag)
+	// and sometimes a list (ForAnyValue:StringEquals over tag KEYS); a
+	// map[string]string could only express the first, and the second is what
+	// closes the upload-tagging route below.
+	Condition map[string]map[string]any `json:"Condition,omitempty"`
 }
 
 type policyDocument struct {
@@ -121,14 +127,96 @@ type policyDocument struct {
 }
 
 // storePolicyJSON is the exact document every store user's inline policy
-// carries: ListBucket on the bucket itself, object verbs scoped under it.
-func storePolicyJSON(bucketARN string) string {
+// carries: ListBucket on the bucket itself, object verbs scoped under it, and
+// — when deny is non-nil — a Deny on reading an object the scanner has tagged
+// infected (spec §8).
+//
+// s3:GetObjectTagging is in the Allow so an app can read the verdict on its
+// own object. s3:PutObjectTagging is NOT, and MUST NEVER BE: every verdict
+// this platform reports is only worth anything while an app cannot mark its
+// own object clean.
+//
+// ABSENCE IS NOT ENOUGH, which cost this design a real hole. There are TWO
+// ways to put a tag on an object, and leaving the permission out of the Allow
+// only closes one of them: PutObjectTagging, the explicit call. The other is
+// the `x-amz-tagging` header on PutObject itself, which sets tags during the
+// upload without ever naming the tagging action. AWS documents that header as
+// requiring s3:PutObjectTagging; a gateway that does not enforce that reading
+// hands any app with s3:PutObject the ability to upload a payload already
+// marked clean — and the sweep, finding a version-matching clean tag, will
+// never scan it. `carlos store scan status` then reports it clean forever.
+//
+// This is not hypothetical. Against MinIO RELEASE.2025-09-07T16-13-09Z, run
+// from CI's own contract fixture (.amadan/ci.d/30-minio-contract), the upload
+// succeeded with the tag attached. Adding an explicit Deny on
+// s3:PutObjectTagging — the obvious fix, and the first one tried — did NOT
+// close it, because the gateway never attributed the header to that action.
+// Only denying s3:PutObject itself when the request carries one of our tag
+// keys did. Both Denys are therefore below, unconditionally, for every store
+// whether or not enforcement is on: an explicit Deny costs nothing where the
+// permission was already absent, and it is the only form that travels to a
+// backend whose IAM does not read the header the way AWS's does.
+//
+// TestDeliveredContractMinio holds the live half of this against a real
+// server on every push. Do not weaken either statement without watching that
+// test fail first.
+//
+// Adding GetObjectTagging changes this document for every existing store,
+// which is picked up on the next grant re-walk. That is a deliberate one-time
+// rewrite, not a regression: PutUserPolicy overwrites wholesale and is
+// idempotent, so the cost is one extra IAM call per re-walk.
+//
+// The deny is weaker than AWS's own tag-based access control example, which
+// denies reads UNLESS an object is tagged clean and so blocks unscanned
+// objects too. This one blocks only known-infected objects; unscanned ones
+// stay readable. That is the right trade when the goal is evidence rather
+// than enforcement, but anyone quoting it in a compliance answer needs to
+// know which of the two they have.
+func storePolicyJSON(bucketARN string, deny *DenyTag) string {
 	doc := policyDocument{
 		Version: "2012-10-17",
 		Statement: []policyStatement{
 			{Effect: "Allow", Action: []string{"s3:ListBucket"}, Resource: bucketARN},
-			{Effect: "Allow", Action: []string{"s3:GetObject", "s3:PutObject", "s3:DeleteObject"}, Resource: bucketARN + "/*"},
+			{Effect: "Allow", Action: []string{
+				"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging",
+			}, Resource: bucketARN + "/*"},
 		},
+	}
+	// The two anti-forgery Denys, always. See above for why the second one
+	// exists and why the first is not sufficient on its own.
+	doc.Statement = append(doc.Statement,
+		policyStatement{
+			Effect: "Deny",
+			Action: []string{
+				"s3:PutObjectTagging", "s3:DeleteObjectTagging",
+				// Nothing here ever calls PutBucketVersioning, so these two
+				// are unreachable today. They cost nothing and close the shape
+				// before a bucket is ever versioned — which is the cheap half
+				// of the lesson this policy has already learned once.
+				"s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging",
+			},
+			Resource: bucketARN + "/*",
+		},
+		policyStatement{
+			Effect:   "Deny",
+			Action:   []string{"s3:PutObject"},
+			Resource: bucketARN + "/*",
+			Condition: map[string]map[string]any{
+				"ForAnyValue:StringEquals": {
+					"s3:RequestObjectTagKeys": []string{TagVerdict, TagVersion, TagAt},
+				},
+			},
+		},
+	)
+	if deny != nil {
+		doc.Statement = append(doc.Statement, policyStatement{
+			Effect:   "Deny",
+			Action:   []string{"s3:GetObject"},
+			Resource: bucketARN + "/*",
+			Condition: map[string]map[string]any{
+				"StringEquals": {"s3:ExistingObjectTag/" + deny.Key: deny.Value},
+			},
+		})
 	}
 	b, err := json.Marshal(doc)
 	if err != nil {
@@ -279,7 +367,7 @@ func (p *awsProvisioner) DeleteBucket(ctx context.Context, name string) error {
 // a crash between CreateUser and PutUserPolicy) is resolved to its ARN via
 // GetUser rather than treated as an error; PutUserPolicy is an idempotent
 // overwrite, so it always runs regardless of which branch produced the ARN.
-func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string) (string, error) {
+func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag) (string, error) {
 	var arn string
 	out, err := p.iam.CreateUser(ctx, &iam.CreateUserInput{
 		UserName: aws.String(name),
@@ -302,7 +390,7 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN s
 	_, err = p.iam.PutUserPolicy(ctx, &iam.PutUserPolicyInput{
 		UserName:       aws.String(name),
 		PolicyName:     aws.String(policyName),
-		PolicyDocument: aws.String(storePolicyJSON(bucketARN)),
+		PolicyDocument: aws.String(storePolicyJSON(bucketARN, deny)),
 	})
 	if err != nil {
 		return "", fmt.Errorf("objstore: put policy for user %q: %w", name, err)

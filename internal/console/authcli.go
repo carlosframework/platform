@@ -746,22 +746,43 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/grant", svcrole.Allow(svcrole.Admin), s.handleAPIStoreGrant)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIStoreRotate)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/rotate/finish", svcrole.Allow(svcrole.Admin), s.handleAPIStoreRotateFinish)
-	// `carlos system` (apisystem.go, spec §5) — the operator's promote of
-	// the PLATFORM's own binary: what is running where, roll the fleet
-	// forward onto a signed public release (or a local build), and roll it
-	// back. Every one of them is the ZERO Set, and for the sharpest version
-	// of the escalation cut in this file: the subject is the substrate every
-	// tenant runs inside. A credential that reached these doors could point
-	// every box in the deployment at a binary of its choosing, which is not
-	// a widening of any workload's authority — it is the end of the
-	// boundary the roles are drawn inside. The owner check itself is in the
-	// handlers (apiSystemOwner), because cliRoute's Set can only narrow
-	// SERVICE principals and a person always passes through it.
+	// The scan family (internal/console/apiscan.go). `scan` itself is the
+	// member's request-and-status pair; grant, revoke, sweep and enforce are
+	// operator verbs. Literal segments again, so no app or host name reaches
+	// them.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan", svcrole.Allow(svcrole.Admin), s.handleAPIScanRequest)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/store/scan", svcrole.Allow(svcrole.Admin), s.handleAPIScanStatus)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/grant", svcrole.Allow(svcrole.Admin), s.handleAPIScanGrant)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/revoke", svcrole.Allow(svcrole.Admin), s.handleAPIScanRevoke)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/sweep", svcrole.Allow(svcrole.Admin), s.handleAPIScanSweep)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/enforce", svcrole.Allow(svcrole.Admin), s.handleAPIScanEnforce)
+	// `carlos system` (apisystemupdate.go and apisystem.go, spec §5) — the
+	// deployment-wide doors. No {account} segment, so no service credential
+	// can be scoped to them at all. Two families sit here: the operator's
+	// promote of the PLATFORM's own binary (what is running where, roll the
+	// fleet forward onto a signed public release or a local build, and roll
+	// it back), and the deployment-wide antivirus policy.
+	//
+	// Every one of them is the ZERO Set, and for the sharpest version of the
+	// escalation cut in this file: the subject is the substrate every tenant
+	// runs inside. A credential that reached the update doors could point
+	// every box in the deployment at a binary of its choosing, which is not a
+	// widening of any workload's authority — it is the end of the boundary
+	// the roles are drawn inside. An empty Set shuts them to every
+	// credential, and closedDoors pins that shut.
+	//
+	// The person check itself is in the handlers, because cliRoute's Set can
+	// only narrow SERVICE principals and a person always passes through it.
+	// The update doors want the deployment OWNER (apiSystemOwner); the
+	// antivirus doors want an address on CARLOS_STORE_OPERATORS
+	// (apiSystemOperator).
 	s.cliRoute("GET /api/cli/system/status", svcrole.Set{}, s.handleAPISystemStatus)
 	s.cliRoute("POST /api/cli/system/update", svcrole.Set{}, s.handleAPISystemUpdate)
 	s.cliRoute("GET /api/cli/system/jobs/{id}", svcrole.Set{}, s.handleAPISystemJob)
 	s.cliRoute("PUT /api/cli/system/upload", svcrole.Set{}, s.handleAPISystemUpload)
 	s.cliRoute("POST /api/cli/system/rollback", svcrole.Set{}, s.handleAPISystemRollback)
+	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
+	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
 }
 
 // clientIP is who the rate limiter counts against.

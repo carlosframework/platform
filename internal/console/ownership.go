@@ -414,7 +414,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		// and it must not be able to hold this handler open indefinitely.
 		tctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
 		defer cancel()
-		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); terr != nil {
+		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); terr != nil {
 			log.Printf("console: purge store teardown %s/%s: %v", acct.Sqid, app, terr)
 			fail("Could not tear down “" + app + "”'s object store — nothing was deleted; try again.")
 			return

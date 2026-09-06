@@ -1,739 +1,194 @@
+// The deployment-wide `carlos system` doors. Today that is antivirus; the
+// shape is meant to carry the next one.
+//
+// THESE HAVE NO {account} SEGMENT, which is the thing that makes them
+// different from every other CLI door. apiPrincipalAccount resolves a caller
+// against an account named in the path, and there is no account here to name:
+// the question is about the deployment. So they resolve a PERSON only, the way
+// GET /api/cli/apps already does, and they are registered with an empty
+// svcrole.Set — no service credential reaches them at all. That registration
+// is pinned by closedDoors in svcroutes_test.go, so a later hand cannot open
+// them by accident.
+//
+// AUTHORITY IS AN ADDRESS, not a role. Operators are the addresses on
+// CARLOS_STORE_OPERATORS (server.go), the same list that governs `store grant`
+// and every scan operator verb. A service actor renders as "service:"/"app:"
+// (apicli.go) and can never match one, so the empty role set and the operator
+// check are belt and braces pointing the same way: enabling this starts
+// reading tenant bytes across the whole deployment, and that is the
+// deployment owner's decision rather than any admin's.
 package console
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
-	"sort"
-	"sync"
 	"time"
 
-	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/status"
 )
 
-// The console half of `carlos system` (spec §5). Every door here is for an
-// OWNER of the ops account on a PERSON session, checked on every call;
-// refusal is a bare 404 like the operator doors, so a non-owner learns
-// nothing. The console holds the bucket, the signing key and the egress;
-// the operator's laptop holds none of them.
-
-const (
-	systemUploadMaxBytes = int64(128 << 20)
-	systemAssetMaxBytes  = int64(256 << 20)
-	systemJobTTL         = time.Hour
-)
-
-// systemPlatformRe validates a "<goos>-<goarch>" the operator typed before it
-// becomes part of an object key — the same shape and the same reason as
-// apicli.go's targetRe, which is why it IS that expression rather than a
-// second copy of it that could drift.
-var systemPlatformRe = targetRe
-
-// systemJob is one promote in flight. Steps is the narration an operator
-// polls; Err is set once, at the end. The mutex guards all three against the
-// polling handler.
-type systemJob struct {
-	mu    sync.Mutex
-	Steps []string
-	Done  bool
-	Err   string
-	at    time.Time
-}
-
-func (j *systemJob) step(format string, args ...any) {
-	j.mu.Lock()
-	j.Steps = append(j.Steps, fmt.Sprintf(format, args...))
-	j.mu.Unlock()
-}
-
-func (j *systemJob) finish(err error) {
-	j.mu.Lock()
-	j.Done = true
-	if err != nil {
-		j.Err = err.Error()
-	}
-	j.mu.Unlock()
-}
-
-func (j *systemJob) done() bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.Done
-}
-
-// snapshot copies the three published fields under the lock, so the caller
-// can serialize them without holding it across a socket write.
-func (j *systemJob) snapshot() (steps []string, done bool, errMsg string) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return append([]string(nil), j.Steps...), j.Done, j.Err
-}
-
-// systemUpload is the one parked local build: `carlos system update --file`
-// PUTs the bytes, then names the handle on the update request. There is no
-// timestamp on it and no TTL sweep, because there is only ever ONE — the next
-// upload evicts it — so the bound on what a forgotten one costs is the upload
-// cap, not the age of the slot.
-type systemUpload struct {
-	version, platform string
-	data              []byte
-}
-
-// apiSystemOwner is the gate every door in this file opens with: a person,
-// and an OWNER of the ops account. A refusal is a bare 404 — the same answer
-// a nonexistent path gives — because whether this deployment has a system
-// surface at all is not something a member needs to learn.
-func (s *Server) apiSystemOwner(w http.ResponseWriter, r *http.Request) (string, bool) {
+// apiSystemPerson resolves the caller as a person and checks the operator
+// list. It is the whole gate for these doors.
+//
+// A non-person gets the same 404 a stranger gets, not a 403: these doors do
+// not confirm the shape of the caller any more than the store doors confirm
+// which apps exist.
+func (s *Server) apiSystemOperator(w http.ResponseWriter, r *http.Request) (string, bool) {
 	p, ok := principalFrom(r.Context())
 	if !ok || p.Kind != PrincipalUser {
 		http.NotFound(w, r)
 		return "", false
 	}
-	role, err := s.store.Role(OpsAccountID, p.Address)
-	if err != nil {
-		log.Printf("console: api system: role: %v", err)
-		http.NotFound(w, r)
+	if !s.storeOperator(p.Address) {
+		jsonError(w, http.StatusForbidden,
+			"changing deployment-wide scanning needs a deployment operator (CARLOS_STORE_OPERATORS)")
 		return "", false
 	}
-	if role != RoleOwner {
-		http.NotFound(w, r)
+	if s.cfg.Releases == nil {
+		storeNoBucket(w)
 		return "", false
 	}
 	return p.Address, true
 }
 
-// auditSystem records an operator's platform action against the OPS account.
+// systemAntivirusReply is the one shape all three doors answer with, so
+// status and the mutating doors cannot describe the deployment differently.
 //
-// It exists instead of s.audit because that one takes an *Account and
-// dereferences it: these actions have no tenant account behind them — their
-// subject is the deployment itself — so there is no *Account to pass and a
-// nil would panic. The ops account is the right home for the row: its owners
-// are the only callers that ever reach these doors.
-//
-// KNOW WHAT THIS IS AND IS NOT. These rows are keyed (OpsAccountID, app
-// "platform"), and NO SURFACE READS THEM TODAY: Store.Events is asked for a
-// real app name by the activity tab, and "platform" is not one. That is
-// deliberate, not an oversight — the row is the DURABLE record of who moved
-// the platform pointer and when, written where a reader can be added later
-// (an operator activity view, `carlos system log`) without a migration.
-// Until such a reader exists this is a write-only table, and the answer to
-// "who promoted this?" comes from the pointer's own Audit list, which
-// PromoteSystem signs into the bucket. Do not delete these rows on the
-// grounds that nothing reads them; do not present them as an audit trail an
-// operator can consult, because they cannot.
-func (s *Server) auditSystem(addr, action, detail string) {
-	if err := s.store.RecordEvent(OpsAccountID, "platform", addr, action, detail, time.Now()); err != nil {
-		log.Printf("console: audit %s platform: %v", action, err)
+// It reports WIRING and POLICY as separate facts, because they fail
+// separately: an engine can be wired with scanning off, and scanning can be on
+// with the engine unreachable. Collapsing them into one "healthy" boolean is
+// how an operator ends up debugging the wrong half.
+func (s *Server) systemAntivirusReply(ctx context.Context) map[string]any {
+	out := map[string]any{
+		"wired":   s.cfg.StoreScanner != nil,
+		"enabled": false,
 	}
-}
-
-// systemBucket refuses on a console with no deployment bucket. Config.Releases
-// == nil is a legal shape (see ensureAccountManifest and bumpSerial, which
-// both guard for it), and every door here reads or writes the bucket — the
-// pointer, the mirrored artifacts, the box heartbeats — so without this the
-// answer to an ops owner on such a console is a nil-interface panic rather
-// than a sentence.
-func (s *Server) systemBucket(w http.ResponseWriter) bool {
-	if s.cfg.Releases == nil {
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console serves no deployment bucket, so there is no platform pointer to read or move")
-		return false
-	}
-	return true
-}
-
-// systemFeed is the release feed this console fetches from: cfg.SystemFeed
-// when it is configured, the vendor feed otherwise.
-//
-// "Configured" means ALL THREE strings, not just one. A feed's three fields
-// are a single fact — where to ask, where to download, and the key the
-// checksum list must verify under — and any subset of them is not a feed at
-// all: a DownloadBase with the vendor's PubKey would fetch one publisher's
-// binaries and check them against another's signature, which cannot ever
-// succeed and would read as "the release is corrupt" rather than as "this
-// console is misconfigured". So a partial override is refused OUT LOUD and
-// falls back, rather than being half-honoured.
-func (s *Server) systemFeed() publicrelease.Feed {
-	f := s.cfg.SystemFeed
-	set := 0
-	for _, v := range []string{f.LatestURL, f.DownloadBase, f.PubKey} {
-		if v != "" {
-			set++
-		}
-	}
-	switch set {
-	case 0:
-		return publicrelease.Default()
-	case 3:
-		return f
-	default:
-		log.Printf("console: SystemFeed is only partly configured (latest_url=%t download_base=%t pub_key=%t) — "+
-			"a feed is all three or none, so this console is using the vendor feed instead",
-			f.LatestURL != "", f.DownloadBase != "", f.PubKey != "")
-		return publicrelease.Default()
-	}
-}
-
-// systemBoxes reads every heartbeat: the platform prefix and each fleet's.
-//
-// strict is what a fleet the console cannot enumerate MEANS, and the two
-// callers need opposite answers. The promote (systemPlatforms) decides from
-// this list which platforms to mirror, and a fleet it cannot see is a fleet
-// whose architecture it would silently omit — so strict refuses rather than
-// guesses. The status read only DESCRIBES, and an operator asking what is
-// running is better served by the boxes that did answer plus an honest
-// "partial" flag than by a blank page. The second return is that flag: true
-// means some fleet's boxes are missing from the slice.
-//
-// NEITHER answer applies to a console with NO REGISTRY. cfg.Registry == ""
-// and a registry file that has not been created yet are legal, ordinary
-// shapes — a console before its first box, or one that serves no route
-// registry at all — and they mean this deployment has no fleets, full stop.
-// Treating them as "unreadable" would refuse every promote such a console
-// could ever make and pin its status at partial forever, which is what the
-// first cut of this function did. Only a registry that EXISTS and still
-// cannot be opened, or one whose fleets cannot be listed, is a fleet set this
-// console cannot see.
-func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bool, error) {
-	boxes, err := status.LoadBoxes(ctx, s.cfg.Releases)
+	av, _, err := release.GetAntivirus(ctx, s.cfg.Releases)
 	if err != nil {
-		return nil, false, err
+		// A record we cannot read is its own state. Reporting it as disabled
+		// would be a guess, and this is the door an operator uses to find out
+		// what is actually true.
+		out["record_error"] = err.Error()
+	} else if av != nil {
+		out["enabled"] = av.Enabled
+		out["engine"] = av.Engine
+		out["at"] = av.At.UTC().Format(time.RFC3339)
+		out["by"] = av.By
 	}
-	if s.cfg.Registry == "" {
-		return boxes, false, nil // this console serves no route registry: no fleets
+
+	if s.cfg.StoreScanner == nil {
+		return out
 	}
-	// openPassRegistry reports the not-yet-created case by wrapping os.Stat's
-	// error, so errors.Is reaches it; the unconfigured case is the guard
-	// above, since that one is a plain message. Distinguished here rather
-	// than in openPassRegistry so its other callers keep the answers they
-	// already expect.
-	reg, err := s.openPassRegistry()
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return boxes, false, nil // no registry file yet: no fleets
-	case err != nil:
-		return s.systemFleetsUnreadable(boxes, strict, err)
+	engine, version, perr := s.cfg.StoreScanner.Provenance(ctx)
+	out["engine_wired"] = engine
+	if perr != nil {
+		out["engine_error"] = perr.Error()
+		return out
 	}
-	fleets, err := reg.ListFleets()
-	if err != nil {
-		return s.systemFleetsUnreadable(boxes, strict, err)
-	}
-	partial := false
-	for _, f := range fleets {
-		fb, err := status.LoadBoxes(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
-		if err != nil {
-			if strict {
-				return nil, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)
-			}
-			log.Printf("console: api system: fleet %s boxes: %v", f.Name, err)
-			partial = true
-			continue
-		}
-		boxes = append(boxes, fb...)
-	}
-	return boxes, partial, nil
+	out["signature"] = version
+	out["max_signature_age_seconds"] = int64(s.scanMaxSigAge() / time.Second)
+	return out
 }
 
-// systemFleetsUnreadable is the shared answer to "this console cannot say
-// what fleets exist": a refusal under strict, a logged degradation otherwise.
-func (s *Server) systemFleetsUnreadable(boxes []status.Box, strict bool, err error) ([]status.Box, bool, error) {
-	if strict {
-		return nil, false, fmt.Errorf("cannot list fleets, refusing to guess which platforms to mirror: %w", err)
+// handleAPISystemAntivirusGet answers `carlos system antivirus status`.
+func (s *Server) handleAPISystemAntivirusGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.apiSystemOperator(w, r); !ok {
+		return
 	}
-	log.Printf("console: api system: list fleets: %v — reporting the platform's own boxes only", err)
-	return boxes, true, nil
+	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+	defer cancel()
+	writeJSON(w, http.StatusOK, s.systemAntivirusReply(ctx))
 }
 
-type systemUpdateRequest struct {
-	Component string `json:"component"`
-	Channel   string `json:"channel"`
-	Version   string `json:"version"`
-	Upload    string `json:"upload"`
-	Spread    string `json:"spread"`
-}
-
-// handleAPISystemUpdate starts the promote and answers with a job id. The
-// work happens off the request because ingesting a release is minutes of
-// downloading and mirroring, and an operator watching a spinner over a
-// connection that may drop is not a place to hold it.
-func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
-	addr, ok := s.apiSystemOwner(w, r)
+// handleAPISystemAntivirusSet answers `enable` and `disable`.
+//
+// `enable` refuses when no engine is wired: a record claiming enabled with
+// nothing behind it would make `scan status` report health for a deployment
+// where no sweep can run, which is the class of lie this whole feature is
+// careful about.
+func (s *Server) handleAPISystemAntivirusSet(w http.ResponseWriter, r *http.Request) {
+	addr, ok := s.apiSystemOperator(w, r)
 	if !ok {
 		return
 	}
-	if !s.systemBucket(w) {
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
-	if s.cfg.Key == nil {
-		jsonError(w, http.StatusServiceUnavailable, "no signing key on this host — the console is running read-only")
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !readJSON(w, r, &req) {
 		return
 	}
-	var in systemUpdateRequest
-	if !readJSONStrictLimit(w, r, &in, 4<<10) {
+	if req.Enabled == nil {
+		jsonError(w, http.StatusBadRequest,
+			"say which: `carlos system antivirus enable` or `... disable`")
 		return
 	}
-	if in.Component == "" {
-		in.Component = release.SystemComponentRouter
-	}
-	if in.Component != release.SystemComponentRouter {
-		jsonError(w, http.StatusBadRequest, "unknown component "+in.Component)
+	if *req.Enabled && s.cfg.StoreScanner == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no scanning engine is wired on this deployment (CARLOS_CLAMD_ADDR) — "+
+				"enabling would record a control that cannot run")
 		return
 	}
-	if in.Channel != release.RungCanary && in.Channel != release.RungStable {
-		jsonError(w, http.StatusBadRequest, "channel must be canary or stable")
-		return
-	}
-	spread := 5 * time.Minute
-	if in.Spread != "" {
-		d, err := time.ParseDuration(in.Spread)
-		if err != nil || d < 0 || d > 24*time.Hour {
-			jsonError(w, http.StatusBadRequest, "spread must be a duration between 0 and 24h")
+
+	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+	defer cancel()
+
+	av, etag, err := release.GetAntivirus(ctx, s.cfg.Releases)
+	if err != nil {
+		if *req.Enabled {
+			log.Printf("console: api system antivirus: read: %v", err)
+			jsonError(w, http.StatusBadGateway, "could not read the scanning state — try again")
 			return
 		}
-		spread = d
-	}
-	id, job, busy := s.startSystemJob(in.Component, in.Channel)
-	if busy != "" {
-		writeJSON(w, http.StatusConflict, map[string]string{
-			"error": "a promote of " + in.Component + "/" + in.Channel + " is already running; watch it or wait for it to finish",
-			"job":   busy,
-		})
-		return
-	}
-	go s.runSystemUpdate(context.WithoutCancel(r.Context()), id, job, addr, in, spread)
-	writeJSON(w, http.StatusOK, map[string]string{"job": id})
-}
-
-// startSystemJob claims the ONE in-flight promote slot for a channel and
-// mints the job that holds it, or reports the id of the job already there.
-//
-// One at a time per channel, and the reason is memory as much as
-// correctness: a promote holds a whole release asset in the heap while it
-// verifies and mirrors it, so N concurrent promotes are N copies, and the
-// door is reachable by an ops owner with a script. Serializing per channel
-// also removes the CAS race two promotes of different versions into the same
-// channel would otherwise run — one of them would lose at PromoteSystem's
-// Put and report a conflict the operator did not cause.
-//
-// It sweeps FINISHED jobs past the TTL on the way past. Keyed on Done rather
-// than age: a promote that has legitimately been running for over an hour
-// (a slow feed, a large asset) must not have its record swept out from under
-// the operator watching it, which is exactly the moment they need it.
-func (s *Server) startSystemJob(component, channel string) (id string, job *systemJob, busy string) {
-	s.systemMu.Lock()
-	defer s.systemMu.Unlock()
-	if running, ok := s.systemRunning[component+"/"+channel]; ok {
-		return "", nil, running
-	}
-	b := make([]byte, 8)
-	rand.Read(b)
-	id = hex.EncodeToString(b)
-	job = &systemJob{at: time.Now()}
-	if s.systemJobs == nil {
-		s.systemJobs = map[string]*systemJob{}
-	}
-	if s.systemRunning == nil {
-		s.systemRunning = map[string]string{}
-	}
-	for k, j := range s.systemJobs {
-		if j.done() && time.Since(j.at) > systemJobTTL {
-			delete(s.systemJobs, k)
+		// DISABLE REPAIRS, and this is the same deadlock argument apiscan.go
+		// makes for revoke and enforce-off. A record this build cannot parse
+		// already stops every sweep — GetAntivirus errors, so the tick returns
+		// early and both doors refuse — but it also leaves the operator with
+		// no door that can put the deployment back into a state it can read.
+		// The one verb whose whole job is "stop" must not be the verb that
+		// refuses for the very reason it is needed.
+		//
+		// The CAS is still honest: the etag comes from a raw read, so a
+		// concurrent writer still wins. Only the CONTENT is being replaced.
+		_, raw, gerr := s.cfg.Releases.Get(ctx, release.SystemKey(release.AntivirusName))
+		if gerr != nil && !errors.Is(gerr, os.ErrNotExist) {
+			log.Printf("console: api system antivirus: raw read: %v", gerr)
+			jsonError(w, http.StatusBadGateway, "could not read the scanning state — try again")
+			return
 		}
+		log.Printf("console: api system antivirus: replacing an unreadable record on disable: %v", err)
+		av, etag = &release.AntivirusSettings{}, raw
 	}
-	s.systemJobs[id] = job
-	s.systemRunning[component+"/"+channel] = id
-	return id, job, ""
-}
+	if av == nil {
+		av = &release.AntivirusSettings{}
+	}
+	av.Enabled = *req.Enabled
+	av.Engine = "clamav"
+	av.At = time.Now().UTC()
+	av.By = addr
+	if _, err := release.PutAntivirus(ctx, s.cfg.Releases, av, etag); err != nil {
+		log.Printf("console: api system antivirus: write: %v", err)
+		jsonError(w, http.StatusBadGateway, "could not record the change — try again")
+		return
+	}
 
-// releaseSystemChannel hands the slot back, and only if this job is still the
-// one holding it: a compare-and-delete on the id, so a late or repeated
-// release can never free a LATER promote's slot and let a third run beside
-// it. That makes it idempotent, which is what lets runSystemUpdate both defer
-// it (the panic path) and call it explicitly at the point the ordering
-// matters.
-func (s *Server) releaseSystemChannel(component, channel, id string) {
-	key := component + "/" + channel
-	s.systemMu.Lock()
-	if s.systemRunning[key] == id {
-		delete(s.systemRunning, key)
+	what := "disabled"
+	if *req.Enabled {
+		what = "enabled"
 	}
-	s.systemMu.Unlock()
-}
-
-// runSystemUpdate is the promote: resolve, ingest (or take the upload),
-// mirror, sign, bump. Every step is idempotent, so a lost job is re-run.
-func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob, actor string, in systemUpdateRequest, spread time.Duration) {
-	// Every exit hands the channel back, a panic included — without this a
-	// crashed promote would wedge its channel for the life of the process.
-	defer s.releaseSystemChannel(in.Component, in.Channel, id)
-	err := func() error {
-		var rel release.SystemRelease
-		if in.Upload != "" {
-			s.systemMu.Lock()
-			up, ok := s.systemUploads[in.Upload]
-			delete(s.systemUploads, in.Upload)
-			s.systemMu.Unlock()
-			if !ok {
-				return errors.New("upload handle unknown or already consumed")
-			}
-			if in.Version != "" && in.Version != up.version {
-				return fmt.Errorf("upload is %s, request says %s", up.version, in.Version)
-			}
-			job.step("using uploaded %s for %s", up.version, up.platform)
-			sum := sha256.Sum256(up.data)
-			sha := hex.EncodeToString(sum[:])
-			rel = release.SystemRelease{Version: up.version, Source: "file", Artifacts: map[string]release.SystemArtifact{}}
-			if err := s.mirrorSystemArtifact(ctx, job, up.version, up.platform, up.data, sha); err != nil {
-				return err
-			}
-			rel.Artifacts[up.platform] = release.SystemArtifact{Key: release.SystemArtifactKey(up.version, up.platform), SHA256: sha}
-		} else {
-			feed := s.systemFeed()
-			tag := in.Version
-			if tag == "" {
-				var err error
-				if tag, err = feed.Latest(ctx); err != nil {
-					return err
-				}
-			}
-			if !publicrelease.TagRe.MatchString(tag) {
-				return fmt.Errorf("%q is not a release tag; use --file for a local build", tag)
-			}
-			job.step("resolved %s", tag)
-			platforms, err := s.systemPlatforms(ctx)
-			if err != nil {
-				return err
-			}
-			rel = release.SystemRelease{Version: tag, Source: "release:" + tag, Artifacts: map[string]release.SystemArtifact{}}
-			for _, plat := range platforms {
-				data, sha, err := feed.Asset(ctx, tag, publicrelease.AssetName(plat), systemAssetMaxBytes)
-				if err != nil {
-					return fmt.Errorf("%s: %w", plat, err)
-				}
-				job.step("verified %s (%d bytes)", publicrelease.AssetName(plat), len(data))
-				if err := s.mirrorSystemArtifact(ctx, job, tag, plat, data, sha); err != nil {
-					return err
-				}
-				rel.Artifacts[plat] = release.SystemArtifact{Key: release.SystemArtifactKey(tag, plat), SHA256: sha}
-			}
-		}
-		p, err := release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), in.Component, in.Channel, rel,
-			release.SystemPromoteOptions{Actor: actor, Spread: spread})
-		if err != nil {
-			return err
-		}
-		job.step("pointed %s/%s at %s (spread %s)", in.Component, in.Channel, p.Current.Version, p.Spread)
-		s.auditSystem(actor, "system-update", "pointed "+in.Component+"/"+in.Channel+" at "+p.Current.Version)
-		s.bumpSerial(ctx)
-		job.step("serial bumped: boxes on %s start their spread", in.Channel)
-		return nil
-	}()
-	// And hand it back BEFORE marking the job done, so an operator who polls
-	// this job to completion and immediately promotes again is never told the
-	// channel is busy by the job they just watched finish. The deferred
-	// release above then finds nothing to do; it is there for the panic path.
-	s.releaseSystemChannel(in.Component, in.Channel, id)
-	job.finish(err)
-}
-
-// systemPlatforms: the distinct platforms the fleet reports; linux-arm64
-// when nothing has reported the field yet. STRICT — a fleet this console
-// cannot enumerate stops the promote, because a platform silently left out
-// of the mirror is a fleet of boxes that will never adopt.
-func (s *Server) systemPlatforms(ctx context.Context) ([]string, error) {
-	boxes, _, err := s.systemBoxes(ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	set := map[string]bool{}
-	for _, b := range boxes {
-		if b.Metrics != nil && b.Metrics.Platform != "" {
-			set[b.Metrics.Platform] = true
-		}
-	}
-	if len(set) == 0 {
-		set["linux-arm64"] = true
-	}
-	var out []string
-	for p := range set {
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-// mirrorSystemArtifact: present with the same sha → skip; present with a
-// different sha → refuse (versions are immutable, spec §3).
-func (s *Server) mirrorSystemArtifact(ctx context.Context, job *systemJob, version, platform string, data []byte, sha string) error {
-	key := release.SystemArtifactKey(version, platform)
-	switch already, err := s.systemArtifactMatches(ctx, key, sha); {
-	case err != nil:
-		return err
-	case already:
-		job.step("%s already mirrored", key)
-		return nil
-	}
-	// Create-only: the empty ifMatch IS the CAS, so a concurrent promote of
-	// the same version loses rather than overwrites a byte a box may already
-	// have fetched. Losing that race is not a failure — the two channels'
-	// promotes of one version want the same bytes at the same key — so
-	// re-read and let the comparison above decide: identical is done, and
-	// different is the immutability refusal it always was.
-	if _, err := s.cfg.Releases.Put(ctx, key, data, ""); err != nil {
-		if !errors.Is(err, release.ErrCASConflict) {
-			return err
-		}
-		// The re-read answers every half: identical bytes means the other
-		// promote wrote what this one would have, different bytes comes back
-		// as the immutability refusal, and absent means the key was taken and
-		// released while this promote looked away.
-		already, cerr := s.systemArtifactMatches(ctx, key, sha)
-		if cerr != nil {
-			return cerr
-		}
-		if !already {
-			return fmt.Errorf("%s: another writer holds the key but it is not there now — re-run, every step is idempotent", key)
-		}
-		job.step("%s mirrored concurrently", key)
-		return nil
-	}
-	job.step("mirrored %s", key)
-	return nil
-}
-
-// systemArtifactMatches answers "is sha already the object at key?" —
-// absent is (false, nil), present and different is the immutability refusal,
-// present and equal is (true, nil).
-//
-// The comparison STREAMS the object already in the bucket through a hasher
-// rather than Getting it. A promote already holds one whole asset in the
-// heap (the verified download, waiting to be Put); buffering the existing
-// object beside it would make the peak two copies of a platform binary per
-// in-flight promote, for no purpose beyond computing one sha256.
-func (s *Server) systemArtifactMatches(ctx context.Context, key, sha string) (bool, error) {
-	rc, _, err := release.OpenObject(ctx, s.cfg.Releases, key)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return false, nil
-	case err != nil:
-		return false, err
-	}
-	h := sha256.New()
-	_, err = io.Copy(h, rc)
-	rc.Close()
-	if err != nil {
-		return false, fmt.Errorf("%s: reading the mirrored object to compare it: %w", key, err)
-	}
-	if hex.EncodeToString(h.Sum(nil)) == sha {
-		return true, nil
-	}
-	return false, fmt.Errorf("%s exists with different bytes — versions are immutable; pick a new version", key)
-}
-
-func (s *Server) handleAPISystemJob(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOwner(w, r); !ok {
-		return
-	}
-	s.systemMu.Lock()
-	job, ok := s.systemJobs[r.PathValue("id")]
-	s.systemMu.Unlock()
-	if !ok {
-		jsonError(w, http.StatusNotFound, "no such job — the console may have restarted; re-run, every step is idempotent")
-		return
-	}
-	steps, done, errMsg := job.snapshot()
-	writeJSON(w, http.StatusOK, map[string]any{"steps": steps, "done": done, "error": errMsg})
-}
-
-// handleAPISystemUpload parks one local build in memory for the job that
-// names its handle. It is a streamed multipart read rather than a JSON body
-// because the payload is a binary; the meta part comes FIRST so the version
-// and platform are known — and refusable — before any bytes are buffered.
-func (s *Server) handleAPISystemUpload(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOwner(w, r); !ok {
-		return
-	}
-	if !s.systemBucket(w) {
-		return // refuse before buffering bytes no promote could ever consume
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, systemUploadMaxBytes+64<<10)
-	mr, err := r.MultipartReader()
-	if err != nil {
-		jsonError(w, http.StatusBadRequest, "multipart body required")
-		return
-	}
-	var meta struct {
-		Version  string `json:"version"`
-		Platform string `json:"platform"`
-	}
-	first, err := mr.NextPart()
-	if err != nil || first.FormName() != "meta" {
-		jsonError(w, http.StatusBadRequest, "first part must be meta")
-		return
-	}
-	if err := json.NewDecoder(io.LimitReader(first, 4<<10)).Decode(&meta); err != nil {
-		jsonError(w, http.StatusBadRequest, "meta: "+err.Error())
-		return
-	}
-	if !release.ValidVersion(meta.Version) || meta.Version == "dev" {
-		jsonError(w, http.StatusBadRequest, "meta.version is required and must be a version")
-		return
-	}
-	if !systemPlatformRe.MatchString(meta.Platform) {
-		jsonError(w, http.StatusBadRequest, "meta.platform is required (e.g. linux-arm64): the console cannot run a foreign binary to ask it")
-		return
-	}
-	part, err := mr.NextPart()
-	if err != nil || part.FormName() != "file" {
-		jsonError(w, http.StatusBadRequest, "second part must be file")
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(part, systemUploadMaxBytes+1))
-	if err != nil {
-		jsonError(w, http.StatusBadRequest, "file: "+err.Error())
-		return
-	}
-	if int64(len(data)) > systemUploadMaxBytes {
-		jsonError(w, http.StatusRequestEntityTooLarge, "file exceeds 128 MiB")
-		return
-	}
-	b := make([]byte, 8)
-	rand.Read(b)
-	handle := hex.EncodeToString(b)
-	s.systemMu.Lock()
-	if s.systemUploads == nil {
-		s.systemUploads = map[string]systemUpload{}
-	}
-	for k := range s.systemUploads { // one slot: a forgotten upload is not a memory leak
-		delete(s.systemUploads, k)
-	}
-	s.systemUploads[handle] = systemUpload{version: meta.Version, platform: meta.Platform, data: data}
-	s.systemMu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"upload": handle, "size": len(data)})
-}
-
-// handleAPISystemRollback points a channel back at what it ran before. It
-// answers inline rather than as a job: nothing is fetched or mirrored,
-// because the previous release travels whole inside the pointer's history.
-func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request) {
-	addr, ok := s.apiSystemOwner(w, r)
-	if !ok {
-		return
-	}
-	if !s.systemBucket(w) {
-		return
-	}
-	if s.cfg.Key == nil {
-		jsonError(w, http.StatusServiceUnavailable, "no signing key on this host — the console is running read-only")
-		return
-	}
-	var in struct {
-		Component string `json:"component"`
-		Channel   string `json:"channel"`
-	}
-	if !readJSONStrictLimit(w, r, &in, 1<<10) {
-		return
-	}
-	// The same two checks the update door makes, and for the same reason:
-	// both arguments become part of an object key, and a door that validates
-	// what it writes but not what it rewinds is a door with two standards.
-	if in.Component == "" {
-		in.Component = release.SystemComponentRouter
-	}
-	if in.Component != release.SystemComponentRouter {
-		jsonError(w, http.StatusBadRequest, "unknown component "+in.Component)
-		return
-	}
-	if in.Channel != release.RungCanary && in.Channel != release.RungStable {
-		jsonError(w, http.StatusBadRequest, "channel must be canary or stable")
-		return
-	}
-	p, err := release.RollbackSystem(r.Context(), s.cfg.Releases, release.RootSigner(s.cfg.Key), in.Component, in.Channel, addr)
-	switch {
-	case errors.Is(err, release.ErrNoSystemHistory):
-		jsonError(w, http.StatusConflict, err.Error())
-		return
-	case errors.Is(err, os.ErrNotExist):
-		jsonError(w, http.StatusNotFound, "no "+in.Channel+" pointer to roll back")
-		return
-	case err != nil:
-		jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.auditSystem(addr, "system-rollback", "pointed "+in.Component+"/"+in.Channel+" back at "+p.Current.Version)
-	s.bumpSerial(r.Context())
-	writeJSON(w, http.StatusOK, map[string]string{"channel": in.Channel, "version": p.Current.Version})
-}
-
-// handleAPISystemStatus is the whole picture in one read: what each channel
-// points at, and what every box actually runs against it.
-func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOwner(w, r); !ok {
-		return
-	}
-	if !s.systemBucket(w) {
-		return
-	}
-	ctx := r.Context()
-	pointers := map[string]any{}
-	targets := map[string]string{}
-	for _, ch := range []string{release.RungCanary, release.RungStable} {
-		p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, release.SystemComponentRouter, ch)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			// null means exactly one thing: this channel has never been
-			// promoted. It must not also mean "there IS a pointer and this
-			// console cannot verify it" — a tampered or wrongly-signed
-			// pointer reading as "never promoted" is the one failure an
-			// operator most needs to see, shown as the one thing they would
-			// ignore.
-			pointers[ch] = nil
-		case err != nil:
-			log.Printf("console: api system status: %s pointer: %v", ch, err)
-			pointers[ch] = map[string]any{"error": err.Error()}
-		default:
-			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.PromotedAt, "spread": p.Spread, "source": p.Current.Source,
-				"history": len(p.History)}
-			targets[ch] = p.Current.Version
-		}
-	}
-	boxes, partial, err := s.systemBoxes(ctx, false)
-	if err != nil {
-		jsonError(w, http.StatusBadGateway, "box heartbeats unreadable: "+err.Error())
-		return
-	}
-	now := time.Now()
-	rows := make([]map[string]any, 0, len(boxes))
-	for _, b := range boxes {
-		row := map[string]any{"label": b.Label, "region": b.Region, "stale": status.BoxStale(b, now, status.SnapshotPeriod),
-			"platform": "", "channel": "", "release": "", "target": "", "system": nil}
-		if b.Metrics != nil {
-			ch := b.Metrics.SystemChannel
-			if ch == "" {
-				ch = release.RungStable
-			}
-			row["platform"], row["channel"], row["release"] = b.Metrics.Platform, ch, b.Metrics.Release
-			row["target"] = targets[ch]
-			if b.Metrics.System != nil {
-				row["system"] = b.Metrics.System
-			}
-		}
-		rows = append(rows, row)
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i]["label"].(string) < rows[j]["label"].(string) })
-	// partial says the box list is INCOMPLETE — some fleet's heartbeats
-	// could not be read. Always present, so a reader never has to tell a
-	// missing key from a false one, and so "no boxes on that fleet" and
-	// "could not ask that fleet" are different answers here.
-	writeJSON(w, http.StatusOK, map[string]any{"pointers": pointers, "boxes": rows, "partial": partial})
+	// Logged, not audited into the events table: RecordEvent is keyed on an
+	// account and this action has none — it is about the deployment. The
+	// durable trail is the record itself, which carries who did it and when,
+	// and which `carlos system antivirus status` reads back. That is a better
+	// answer than an event row anyway: an audit asks what the state IS and who
+	// set it, not what was attempted.
+	log.Printf("console: object scanning %s deployment-wide by %s", what, addr)
+	writeJSON(w, http.StatusOK, s.systemAntivirusReply(ctx))
 }

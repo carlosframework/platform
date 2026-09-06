@@ -70,7 +70,7 @@ import (
 // deployment. A credential reaching one of these could point the whole fleet
 // at a binary of its choosing, which is not a wider version of any workload's
 // authority — it is the end of the boundary the roles are drawn inside. One
-// substring covers all five doors, and no role may ever reach any of them.
+// substring covers all seven doors, and no role may ever reach any of them.
 var (
 	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
@@ -89,6 +89,12 @@ var (
 // Only an equality catches both; "no empty Sets" catches neither, and "these
 // are empty" catches only the first.
 var closedDoors = []string{
+	// Deployment-wide scanning policy. There is no {account} to scope a
+	// service credential to, and enabling it starts reading tenant bytes
+	// across every store on the deployment — an owner's decision, not a
+	// credential's.
+	"GET /api/cli/system/antivirus",
+	"POST /api/cli/system/antivirus",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
@@ -723,8 +729,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 24 {
-		t.Errorf("walked %d closed doors, want all %d (and 24 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors)",
+	if seen != len(closedDoors) || seen != 26 {
+		t.Errorf("walked %d closed doors, want all %d (and 26 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus)",
 			seen, len(closedDoors))
 	}
 }
