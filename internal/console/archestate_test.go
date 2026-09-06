@@ -173,10 +173,10 @@ func TestNoEdgeSpansTheTwoBanks(t *testing.T) {
 	v := BuildArch(sharedAccountFixture())
 
 	bank := map[string]string{}
-	for _, n := range v.CARLOS.Nodes {
+	for _, n := range v.CARLOS.Nodes() {
 		bank[n.ID] = "CARLOS"
 	}
-	for _, n := range v.Rest.Nodes {
+	for _, n := range v.Rest.Nodes() {
 		if bank[n.ID] == "CARLOS" {
 			bank[n.ID] = "both"
 			continue
@@ -192,12 +192,10 @@ func TestNoEdgeSpansTheTwoBanks(t *testing.T) {
 			e.From, f, e.To, to)
 	}
 
-	// And the zone really is the node that straddles: it answers for both
-	// halves, so both pictures show where their records resolve FROM.
-	if bank["zone:Z1"] != "both" {
-		t.Errorf("the shared zone is in %q, want both pictures", bank["zone:Z1"])
-	}
-	// Drawn twice, listed once: a node is not a resource row.
+	// The zone straddles both halves — it answers for records on either side
+	// — and is drawn in NEITHER, because a zone belongs to no region and a
+	// region band is what a picture is now (archregion.go). It reaches the
+	// page as a table row, exactly once, on the side that can prove it.
 	if got := bankOfEachRow(v)["DNS/tito.io"]; got != "CARLOS" {
 		t.Errorf("the shared zone's table row is %q, want exactly one row, on the CARLOS side", got)
 	}
@@ -212,7 +210,7 @@ func TestBothPicturesAreDeterministic(t *testing.T) {
 	if renderBoth(a) != renderBoth(b) {
 		t.Fatal("two builds of the same shared account produced different SVG")
 	}
-	if string(RenderArchSVG(a.CARLOS)) == string(RenderArchSVG(a.Rest)) {
+	if renderEstate(a.CARLOS) == renderEstate(a.Rest) {
 		t.Fatal("fixture drift: the two pictures should differ, or this test proves nothing")
 	}
 }
@@ -237,11 +235,17 @@ func TestAnAccountWithOnlyCARLOSHasAnEmptySecondBank(t *testing.T) {
 	for _, g := range v.Rest.Groups {
 		t.Errorf("nothing should be in the second bank, found %s: %+v", g.Title, g.Rows)
 	}
-	for _, n := range v.Rest.Nodes {
+	for _, n := range v.Rest.Nodes() {
 		t.Errorf("nothing should be drawn in the second picture, found %s", n.ID)
 	}
-	if v.Rest.Width <= 0 || v.Rest.Height <= 0 {
-		t.Errorf("an empty second picture must still carry a positive viewBox: %dx%d", v.Rest.Width, v.Rest.Height)
+	// An empty estate still draws ONE band, so the page has a picture where
+	// one belongs rather than a gap, and that band still carries a positive
+	// viewBox.
+	if len(v.Rest.Bands) != 1 {
+		t.Fatalf("an empty second estate should still draw one band, got %d", len(v.Rest.Bands))
+	}
+	if b := v.Rest.Bands[0]; b.Width <= 0 || b.Height <= 0 {
+		t.Errorf("an empty second picture must still carry a positive viewBox: %dx%d", b.Width, b.Height)
 	}
 }
 

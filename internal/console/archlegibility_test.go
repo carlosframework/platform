@@ -23,15 +23,15 @@ import (
 func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
 	// Per picture: a node in the other diagram cannot obscure this one's
 	// lines, and coordinates only mean anything inside one picture.
-	for name, est := range eachEstate(BuildArch(archFixture())) {
+	for name, est := range eachBand(BuildArch(archFixture())) {
 		assertNoNodeOnAnEdge(t, name, est)
 	}
 }
 
 // TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips is the case #9 caught in
-// a browser and this file's fixture did not have: an ip -> box edge with an
-// `external` node (an MX target, a dead end that leaves the estate) sitting
-// in the layer between them, on the same row.
+// a browser and this file's fixture did not have: an edge that skips a
+// layer, with an unrelated node sitting in the layer between its ends, on
+// the same row.
 //
 // With the plain three-segment route the line turned at the midpoint, which
 // for such an edge is INSIDE the skipped column, so it ran under that node
@@ -39,16 +39,22 @@ func TestNoNodeSitsOnAnEdgePath(t *testing.T) {
 // continuous chain — `carloku.com -> au.oncarlos.com -> 13.55.0.44 -> 10
 // inbound-smtp… -> carlos-flagship-au -> kass -> bucket` — of which two hops
 // are fiction.
+//
+// #9's own edge was ip -> box past an `external` column; #390 folded
+// external into the address column, so that pair is adjacent now. The skip
+// that remains is record -> box: a record whose value is an address the
+// machine holds directly rather than through an allocated IP (recordTarget),
+// which points at the box from two columns away, past whatever ip or
+// external node shares its row.
 func TestLayerSkippingEdgeRoutesAroundTheColumnsItSkips(t *testing.T) {
-	est := ArchEstate{
-		Nodes: []Node{
-			{ID: "ip:13.55.0.44", Kind: "ip", Title: "13.55.0.44"},
-			{ID: "ext:mx", Kind: "external", Title: "10 inbound-smtp.eu-west-1.amazonaws.com"},
-			{ID: "box:au", Kind: "box", Title: "carlos-flagship-au"},
-		},
-		// The one edge, skipping the external column the MX node occupies.
-		Edges: []Edge{{From: "ip:13.55.0.44", To: "box:au", Kind: "routes"}},
+	est := ArchBand{}
+	est.Nodes = []Node{
+		{ID: "record:au", Kind: "record", Title: "au.oncarlos.com"},
+		{ID: "ext:mx", Kind: "external", Title: "10 inbound-smtp.eu-west-1.amazonaws.com"},
+		{ID: "box:au", Kind: "box", Title: "carlos-flagship-au"},
 	}
+	// The one edge, skipping the address column the MX node occupies.
+	est.Edges = []Edge{{From: "record:au", To: "box:au", Kind: "resolves"}}
 	layout(&est)
 	assertNoNodeOnAnEdge(t, "skip", est)
 
@@ -65,7 +71,7 @@ type seg struct{ at, a, b int }
 // edgeSegments is RenderArchSVG's routing, in the same two branches and with
 // the same numbers. Kept beside the renderer's own code deliberately: the
 // value of this whole file is that it checks what is DRAWN.
-func edgeSegments(v ArchEstate, from, to Node) (horizontal, vertical []seg) {
+func edgeSegments(v ArchBand, from, to Node) (horizontal, vertical []seg) {
 	x1, y1 := from.X+from.W, from.Y+from.H/2
 	x2, y2 := to.X, to.Y+to.H/2
 	if archLayer[to.Kind]-archLayer[from.Kind] > 1 {
@@ -85,9 +91,9 @@ func edgeSegments(v ArchEstate, from, to Node) (horizontal, vertical []seg) {
 }
 
 // assertNoNodeOnAnEdge checks every drawn edge against every node that is not
-// one of its endpoints. name says which picture, since the two estates are
-// checked separately and their coordinates are unrelated.
-func assertNoNodeOnAnEdge(t *testing.T, name string, v ArchEstate) {
+// one of its endpoints. name says which picture, since every band is checked
+// separately and their coordinates are unrelated.
+func assertNoNodeOnAnEdge(t *testing.T, name string, v ArchBand) {
 	t.Helper()
 	pos := map[string]Node{}
 	for _, n := range v.Nodes {
@@ -185,12 +191,24 @@ func TestSVGTextIsFittedToItsBox(t *testing.T) {
 	in := archFixture()
 	v := BuildArch(in)
 	long := "console, kass, keymail, platform-site, woodstar, status, carloku-site"
-	// apps nodes are CARLOS by definition — a box's apps belong to the box.
-	for i := range v.CARLOS.Nodes {
-		if v.CARLOS.Nodes[i].Kind == "apps" {
-			v.CARLOS.Nodes[i].Title = long
-			v.CARLOS.Nodes[i].Subtitle = "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3"
+	// A box's apps line is the longest string on the page and the one most
+	// likely to bleed. Written into the BAND's own node slice — Nodes() is a
+	// fresh copy per call, so mutating what it returns would change nothing
+	// and this test would pass by drawing the untouched fixture.
+	touched := false
+	for bi := range v.CARLOS.Bands {
+		for i := range v.CARLOS.Bands[bi].Nodes {
+			if v.CARLOS.Bands[bi].Nodes[i].Kind != "box" {
+				continue
+			}
+			v.CARLOS.Bands[bi].Nodes[i].Extra = []string{
+				long, "static 3 · resident 4 · hibernating 2 · awake 6 · asleep 3",
+			}
+			touched = true
 		}
+	}
+	if !touched {
+		t.Fatal("no box node to widen — the fixture stopped exercising this")
 	}
 	out := renderBoth(v)
 	if strings.Contains(out, ">"+long+"<") {
