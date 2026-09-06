@@ -623,3 +623,194 @@ func TestApplyRecordsAnArmingFailureAgainstTheApply(t *testing.T) {
 		t.Fatalf("applied = %+v (the gate passed; the roll stands)", ap)
 	}
 }
+
+func TestApplyRollsBackWhenTheGateFails(t *testing.T) {
+	f, req := applyHappy(t)
+	// v2 never comes up; v1 does — which is what makes this a rollback and
+	// not a rollback-failed. The fake edge answers for whatever binary is
+	// on disk when the restart is issued.
+	f.edgeUp = false
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); strings.Contains(string(b), "carlos v1") {
+				f.edgeUp = true
+			}
+		}
+		return orig(args...)
+	}
+	err := f.a.Run(context.Background(), false)
+	if err == nil {
+		t.Fatal("a failed gate must exit non-zero")
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRolledBack || !r.matches("stable", "v2", req.PromotedAt) || !strings.Contains(r.Reason, "gate") {
+		t.Fatalf("result = %+v", r)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("binary not restored")
+	}
+	if _, err := os.Stat(systemPrevPath(f.a.optDir)); err != nil {
+		t.Fatal(".prev consumed by the rollback")
+	}
+	units := filepath.Join(f.a.etcDir, "systemd", "system")
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err == nil {
+		t.Error("added unit survived the rollback")
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-old-only.timer")); err != nil {
+		t.Error("removed unit not restored")
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil {
+		t.Fatalf("applied.json written by a rollback: %+v", ap)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatal("journal left open after rollback")
+	}
+	joined := strings.Join(f.calls, "\n")
+	if !strings.Contains(joined, "systemctl disable --now carlos-new-only.path") {
+		t.Error("added unit not disabled")
+	}
+	// reset-failed precedes the rollback's restart too, and the previous
+	// plan is armed afterwards.
+	i := strings.LastIndex(joined, "systemctl reset-failed carlos-edge")
+	k := strings.LastIndex(joined, "systemctl restart carlos-edge")
+	m := strings.LastIndex(joined, "systemctl start carlos-adopt.timer")
+	if !(i < k && k < m) {
+		t.Fatalf("rollback order wrong:\n%s", joined)
+	}
+}
+
+func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
+	f, req := applyHappy(t)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
+	f.edgeUp = false // never comes up, on either binary
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("must exit non-zero")
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRollbackFailed || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	ap, _ := readSystemApplied(f.a.optDir)
+	if ap == nil || ap.Version != "v1" {
+		t.Fatalf("applied = %+v, must still name v1", ap)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatal(".prev damaged")
+	}
+	// A second apply of a NEW version must not refresh .prev from the
+	// unproven disk binary.
+	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos v1\n" // rollback restored v1 on disk
+	os.Remove(systemRequestPath(f.a.dataDir))
+	f.promote("v3", []byte("#!/bin/sh\necho carlos v3\n"), false)
+	f.answer["version:"+filepath.Join(f.a.stagingDir(), "carlos")] = "carlos v3\n"
+	f.answer["plan:"+filepath.Join(f.a.stagingDir(), "carlos")] = f.answer["plan:"+systemPrevPath(f.a.optDir)]
+	f.answer["units:"+filepath.Join(f.a.stagingDir(), "carlos")] = f.answer["units:"+systemPrevPath(f.a.optDir)]
+	_ = f.a.Run(context.Background(), false)
+	prev2, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if string(prev2) != string(prev) {
+		t.Fatal(".prev refreshed after rollback-failed")
+	}
+}
+
+func TestRecoveryRollsBackFilesOnlyAtBootAndRestartsAtRuntime(t *testing.T) {
+	for _, phase := range []string{systemPhaseInstalling, systemPhaseInstalled, systemPhaseUnits, systemPhaseRestarted} {
+		t.Run(phase, func(t *testing.T) {
+			f, _ := applyHappy(t)
+			// Simulate: v2 installed, journal open at phase, box rebooted.
+			os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+			os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+			os.WriteFile(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-new-only.path"), []byte("x"), 0o644)
+			writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+				systemJournal{Phase: phase, Target: "v2", PrevBuild: "v1", UnitsAdded: []string{"carlos-new-only.path"}, UnitsRemoved: []string{"carlos-old-only.timer"}, StartedAt: f.now}, 0o600)
+			f.edgeStartedThisBoot = false
+			if err := f.a.Run(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+			if !strings.Contains(string(bin), "carlos v1") {
+				t.Fatal("binary not restored")
+			}
+			if _, err := os.Stat(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-new-only.path")); err == nil {
+				t.Error("added unit survived")
+			}
+			if _, err := os.Stat(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-old-only.timer")); err != nil {
+				t.Error("removed unit not restored")
+			}
+			joined := strings.Join(f.calls, "\n")
+			if strings.Contains(joined, "systemctl restart carlos-edge") || strings.Contains(joined, "systemctl start ") {
+				t.Fatalf("boot recovery restarted or started something:\n%s", joined)
+			}
+			if !strings.Contains(joined, "systemctl enable carlos-edge.service") {
+				t.Fatal("previous plan not enabled for the boot")
+			}
+			if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack || !strings.Contains(r.Reason, phase) {
+				t.Fatalf("result = %+v", r)
+			}
+			if j, _ := readSystemJournal(f.a.optDir); j != nil {
+				t.Fatal("journal left open")
+			}
+		})
+	}
+	// Runtime (OnFailure=): same, plus a non-blocking restart and the
+	// previous plan's timers/paths started.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	f.edgeStartedThisBoot = true
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(f.calls, "\n")
+	for _, want := range []string{"systemctl stop carlos-adopt.timer", "systemctl reset-failed carlos-edge", "systemctl restart --no-block carlos-edge", "systemctl start carlos-adopt.timer"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("runtime recovery lacks %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRecoveryFinishesForwardFromGated(t *testing.T) {
+	f, req := applyHappy(t)
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	writeJSONDurable(systemRequestPath(f.a.dataDir), req, 0o644)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseGated, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v2") {
+		t.Fatal("a gated apply was undone")
+	}
+	ap, _ := readSystemApplied(f.a.optDir)
+	if ap == nil || ap.Version != "v2" {
+		t.Fatalf("applied = %+v", ap)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestRecoveryRemovesTheJournalLast(t *testing.T) {
+	// A restart that fails mid-recovery leaves the journal for the next run.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseInstalled, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "daemon-reload" {
+			return "", errors.New("systemd busy")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), true); err == nil {
+		t.Fatal("a failed recovery must exit non-zero")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed although recovery did not complete")
+	}
+}
