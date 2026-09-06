@@ -66,6 +66,14 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 				if v, ok := f.answer["version:"+name]; ok {
 					return v, nil
 				}
+				// With no scripted answer the "binary" speaks for its own
+				// bytes ("#!/bin/sh\necho carlos vN"), so a rename over it
+				// changes what it reports — which is what the install does.
+				if b, err := os.ReadFile(name); err == nil {
+					if _, rest, ok := strings.Cut(string(b), "echo "); ok {
+						return strings.SplitN(rest, "\n", 2)[0] + "\n", nil
+					}
+				}
 				return "", errors.New("no such binary")
 			}
 			if len(args) >= 3 && args[0] == "bootstrap" && args[1] == "-root" {
@@ -88,6 +96,10 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 				os.MkdirAll(filepath.Join(args[2], "data"), 0o755)
 				os.WriteFile(filepath.Join(args[2], "data", "registry.db"), nil, 0o640)
 				return plan, nil
+			}
+			// The two config appliers the install shells out to.
+			if b := filepath.Base(name); b == "systemd-sysusers" || b == "systemd-tmpfiles" {
+				return "", nil
 			}
 			return "", errors.New("unexpected command")
 		},
@@ -368,5 +380,164 @@ func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
 	req4, _ := f4.a.readRequest()
 	if _, err := f4.a.stageCandidate(context.Background(), p4, req4); err == nil {
 		t.Fatal("followed a symlinked cache file")
+	}
+}
+
+// applyHappy sets up a v1 box with a v2 candidate whose fake bootstrap
+// plan adds carlos-new-only.path and drops carlos-old-only.timer.
+func applyHappy(t *testing.T) (*applyFixture, systemRequest) {
+	f := newApplyFixture(t, "stable", "v1")
+	body := []byte("#!/bin/sh\necho carlos v2\n")
+	req := f.promote("v2", body, false)
+	staged := filepath.Join(f.a.stagingDir(), "carlos")
+	f.answer["version:"+staged] = "carlos v2\n"
+	f.answer["plan:"+staged] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service","carlos-new-only.path"],"inert":["carlos-restore-verify.timer"]}`
+	f.answer["units:"+staged] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-new-only.path"
+	// .prev, once made, answers as v1 and stages v1's units.
+	prev := systemPrevPath(f.a.optDir)
+	f.answer["version:"+prev] = "carlos v1\n"
+	f.answer["plan:"+prev] = f.answer["plan:"+systemBinaryPath(f.a.optDir)]
+	f.answer["units:"+prev] = f.answer["units:"+systemBinaryPath(f.a.optDir)]
+	// The on-disk binary answers from its own bytes, so it says v1 until
+	// the rename and v2 after it — a scripted answer would make the run a
+	// no-op before it started.
+	delete(f.answer, "version:"+systemBinaryPath(f.a.optDir))
+	return f, req
+}
+
+func TestApplyInstallsGatesArmsAndRecords(t *testing.T) {
+	f, req := applyHappy(t)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	ap, _ := readSystemApplied(f.a.optDir)
+	if ap == nil || ap.Version != "v2" || ap.Channel != "stable" {
+		t.Fatalf("applied = %+v", ap)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("journal left open: %+v", j)
+	}
+	if _, err := os.Stat(f.a.stagingDir()); err == nil {
+		t.Fatal("staging/ left behind")
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v2") {
+		t.Fatal("binary not swapped")
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatal(".prev is not the old binary")
+	}
+	units := filepath.Join(f.a.etcDir, "systemd", "system")
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err != nil {
+		t.Error("new unit not installed")
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-old-only.timer")); err == nil {
+		t.Error("removed unit still installed")
+	}
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "sysusers.d", "carlos.conf")); err != nil {
+		t.Error("sysusers not installed")
+	}
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "tmpfiles.d", "carlos.conf")); err != nil {
+		t.Error("tmpfiles not installed")
+	}
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "registry.db")); err == nil {
+		t.Error("staging data/ copied")
+	}
+	// Order of the systemctl calls is the spec.
+	joined := strings.Join(f.calls, "\n")
+	order := []string{
+		"systemctl stop carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-adopt.service carlos-config-sync.service carlos-stage.service carlos-restart.service",
+		"systemctl disable --now carlos-old-only.timer",
+		"run systemd-sysusers",
+		"run systemd-tmpfiles --create",
+		"systemctl daemon-reload",
+		"systemctl reset-failed carlos-edge",
+		"systemctl restart carlos-edge",
+		"systemctl is-active carlos-edge",
+		"systemctl daemon-reload",
+		"systemctl enable carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-recover.service carlos-new-only.path",
+		"systemctl start carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-new-only.path",
+	}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(joined[at:], want)
+		if i < 0 {
+			t.Fatalf("call order broken: %q not found after position %d in:\n%s", want, at, joined)
+		}
+		at += i + len(want)
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "systemctl start ") && strings.Contains(c, ".service") {
+			t.Fatalf("apply started a service: %s", c)
+		}
+	}
+	if strings.Contains(joined, "systemctl enable --now") {
+		t.Fatal("enable --now is never used")
+	}
+}
+
+func TestApplyGateSoakCatchesAFlap(t *testing.T) {
+	f, req := applyHappy(t)
+	// Edge comes up, then restarts once during the soak.
+	restarts := 0
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "show" {
+			restarts++
+			if restarts > 1 {
+				return "1\n2000\n", nil
+			}
+		}
+		return orig(args...)
+	}
+	err := f.a.Run(context.Background(), false)
+	if err == nil {
+		t.Fatal("a flapping edge passed the gate")
+	}
+	r := f.result()
+	if r == nil || !r.matches("stable", "v2", req.PromotedAt) || r.Outcome == systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestApplyPrevIsRefreshedOnlyWhenTheDiskIsKnownGood(t *testing.T) {
+	// applied.json names v0 but the disk says v1 (a rollback-failed left a
+	// bad v1 in place, .prev is the good v0): .prev must be left alone.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	f.answer["version:"+systemPrevPath(f.a.optDir)] = "carlos v0\n"
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v0", Channel: "stable", At: f.now}, 0o644)
+	_ = f.a.Run(context.Background(), false)
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v0") {
+		t.Fatal(".prev was overwritten by a binary that never passed a gate")
+	}
+}
+
+func TestApplyPrevUnitsComeFromPrevNotFromDisk(t *testing.T) {
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	f.answer["version:"+systemPrevPath(f.a.optDir)] = "carlos v0\n"
+	f.answer["plan:"+systemPrevPath(f.a.optDir)] = `{"enabled":["carlos-edge.service"],"inert":[]}`
+	f.answer["units:"+systemPrevPath(f.a.optDir)] = "carlos-edge.service carlos-v0-only.timer"
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v0", Channel: "stable", At: f.now}, 0o644)
+	// Inspect the journal mid-flight by failing the gate.
+	f.edgeUp = false
+	_ = f.a.Run(context.Background(), false)
+	// units_removed must be computed against .prev's set (v0-only.timer),
+	// not the on-disk v1's (old-only.timer).
+	found := false
+	for _, c := range f.calls {
+		if c == "run carlos.prev bootstrap -root "+filepath.Join(f.a.stagingDir(), "prev")+" -plan-json" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("prev units not staged from carlos.prev:\n%s", strings.Join(f.calls, "\n"))
 	}
 }
