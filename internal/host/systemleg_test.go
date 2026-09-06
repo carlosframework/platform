@@ -101,6 +101,11 @@ func TestSystemLegFetchesVerifiesAndRequestsAfterTheSpread(t *testing.T) {
 	body := []byte("ELF v2")
 	f.promote("v2", body, 10*time.Minute)
 	f.leg.observe(context.Background())
+	// One observe with a pointer present arms the pending update — this is
+	// what fastConvergeLoop's observe-at-arming relies on.
+	if f.leg.pending == nil || f.leg.pending.version != "v2" {
+		t.Fatalf("observe armed pending = %+v, want v2", f.leg.pending)
+	}
 	if _, err := f.marker(); err == nil {
 		t.Fatal("requested before the spread elapsed")
 	}

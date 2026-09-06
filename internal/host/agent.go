@@ -1534,6 +1534,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// in a loop of its own because the spread deadline needs a seconds
 	// cadence to run down on, and this is the loop that already has one.
 	d.systemLeg = newSystemLeg(store, pub, os.Getenv, dd, optDir)
+	// One observe at arming, on restartSeed's precedent: the leg below only
+	// re-observes on a serial move or at its hourly floor, so a box that
+	// (re)starts under an already-promoted pointer would otherwise sit on the
+	// old build for up to an hour with nobody to bump the serial. observe
+	// handles "no pointer" itself, which is every deployment before its first
+	// `carlos system update`.
+	d.systemLeg.observe(ctx)
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes + system pointer)")
 	for {
 		time.Sleep(fastTickEvery + rand.N(time.Second))
