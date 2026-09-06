@@ -592,32 +592,38 @@ func (e *Edge) Reload() error {
 		if hib {
 			managed[t.Host] = true
 		}
-		// A hibernate-flagged instance route on a box with NO activator is
-		// unservable, and silently so — which is what discussion #110 cost.
-		// The row is real, the binary is staged, the socket path is derived,
-		// and nothing will ever create that socket, because only an armed
-		// activator spawns the child that binds it. Every request falls into
-		// unixProxy's dial and comes back as the stdlib ReverseProxy's bare
-		// 502 — a status that reads as "your backend is broken" for a
-		// backend that was never going to exist. On tito this ran for
-		// fifteen minutes across five regions before anyone opened an SSM
-		// session, and the box knew the answer the whole time.
+		// A hibernate-flagged instance route on a box with no activator has
+		// nothing on this box that would ever spawn its process: the row is
+		// real and the socket path is derived, but only an armed activator
+		// starts the child that binds it, so a request that reaches this
+		// route here falls into unixProxy's dial and comes back as the
+		// stdlib ReverseProxy's bare, bodiless 502 — a status that reads as
+		// "your backend is broken" about a backend nothing here will start.
 		//
-		// The fix for the CONSUMER half is the console's (armedPlacements
-		// now requires a published data bucket, so such a region is not
-		// offered and create refuses it). This is the box's half: say it
-		// out loud, name the variable, and let anyone reading the journal
-		// stop looking at the app.
+		// Diagnostic only, and deliberately careful about what it claims. It
+		// says what this box knows — an eligible route, no activator — and
+		// not that every request 502s, because it cannot see whether
+		// something else is answering: a process started outside the
+		// platform could be bound to that socket already. The one deployment
+		// shape it was written for is a box whose /etc/carlos/host.env was
+		// hand-assembled and never given CARLOS_HIBERNATE_BUCKET, which the
+		// region-host bring-up docs make easy to do.
 		//
-		// Throttled, because it is a standing condition — true on every
-		// reload for as long as the row and the missing env both exist — and
-		// keyed per host, a value the box itself controls (logThrottled's
-		// rule). Not an error and not a refusal to serve: `carlos edge` run
-		// without the agent has no activator by design, and taking the route
-		// out of the table would only trade a 502 for a 404.
+		// The advice names both roles rather than guessing which one is
+		// running, because the fix differs and only one of them has one:
+		// `carlos edge` standalone passes a nil activator regardless of the
+		// environment (RunWithActivator), so an unconditional "set this
+		// variable" would send that operator after something that cannot
+		// help them. Saying both costs one clause and is true either way.
+		//
+		// Throttled: a standing condition, true on every reload for as long
+		// as the row and the missing activator both exist. Keyed per host —
+		// a value the box itself controls, per logThrottled's rule. Not a
+		// refusal to serve: dropping the route would only trade a 502 for a
+		// 404, and the row may yet be served once an activator arms.
 		if e.act == nil && t.Kind == "instance" && t.Hibernate && !viaTunnel {
 			e.logThrottled("no-activator "+t.Host, fmt.Sprintf(
-				"route %s is a hibernating instance but this box has no activator — nothing will ever create %s, so every request 502s. Set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge.",
+				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}

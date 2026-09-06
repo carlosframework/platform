@@ -40,14 +40,19 @@ variable "data_bucket_arn" {
 
     Granting it is half the job. The box must also be TOLD the bucket, as
     CARLOS_HIBERNATE_BUCKET (plus CARLOS_HIBERNATE_REGION) in
-    /etc/carlos/host.env, or its activator never arms and the box is an edge
-    that cannot host: it will accept an instance, mint the route, stage the
-    binary — and then serve 502 forever, because only an armed activator ever
-    creates the socket the edge is dialling. Five of tito's six regions sat in
-    exactly that state (discussion #110). The console now reads the box's
-    published data_bucket as its hosting signal, so a region that has not been
-    told is reported unarmed and refused at create rather than accepted and
-    stranded.
+    /etc/carlos/host.env, or its hibernation activator never arms and the box
+    is an edge that cannot host: it will accept an instance, mint the route
+    and stage the binary, and then nothing on it ever starts the process.
+
+    This module does not write host.env — user_data is yours — so it is a
+    step that has to be remembered, and the bring-up README's minimum env
+    does not list it.
+
+    The box publishes what it was told, as hibernation_configured in its
+    control/edges/<box>.json, and the console reads that: a region whose
+    boxes report false is refused at instance create rather than accepted and
+    stranded. The field reports CONFIGURATION only — a box naming a bucket
+    its IAM role cannot reach still reports true and still fails every wake.
   EOT
   type        = string
 }
