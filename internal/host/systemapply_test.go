@@ -319,7 +319,7 @@ func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, _ := f.a.readRequest()
-	staged, err := f.a.stageCandidate(p, req)
+	staged, err := f.a.stageCandidate(context.Background(), p, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,8 +343,11 @@ func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
 	os.WriteFile(systemCachePath(f2.a.dataDir, "v2"), []byte("evil"), 0o644)
 	p2, _ := f2.a.verifyPointer(context.Background())
 	req2, _ := f2.a.readRequest()
-	if _, err := f2.a.stageCandidate(p2, req2); err == nil || !strings.Contains(err.Error(), "sha256") {
+	if _, err := f2.a.stageCandidate(context.Background(), p2, req2); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("err = %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(f2.a.stagingDir(), "carlos")); err == nil && st.Mode().Perm() != 0o600 {
+		t.Fatalf("an unverified copy was made executable: mode = %v", st.Mode().Perm())
 	}
 	// A candidate that lies about its version is refused.
 	f3 := newApplyFixture(t, "stable", "v1")
@@ -352,7 +355,7 @@ func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
 	f3.answer["version:"+filepath.Join(f3.a.stagingDir(), "carlos")] = "carlos v9\n"
 	p3, _ := f3.a.verifyPointer(context.Background())
 	req3, _ := f3.a.readRequest()
-	if _, err := f3.a.stageCandidate(p3, req3); err == nil || !strings.Contains(err.Error(), "reports") {
+	if _, err := f3.a.stageCandidate(context.Background(), p3, req3); err == nil || !strings.Contains(err.Error(), "reports") {
 		t.Fatalf("err = %v", err)
 	}
 	// A symlinked cache file is refused.
@@ -363,7 +366,7 @@ func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
 	os.Symlink(filepath.Join(f4.a.dataDir, "real"), systemCachePath(f4.a.dataDir, "v2"))
 	p4, _ := f4.a.verifyPointer(context.Background())
 	req4, _ := f4.a.readRequest()
-	if _, err := f4.a.stageCandidate(p4, req4); err == nil {
+	if _, err := f4.a.stageCandidate(context.Background(), p4, req4); err == nil {
 		t.Fatal("followed a symlinked cache file")
 	}
 }

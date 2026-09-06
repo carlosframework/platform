@@ -45,6 +45,11 @@ var (
 	errSystemRefused     = errors.New("refused")
 	errSystemDeferred    = errors.New("deferred")
 	errNotYetImplemented = errors.New("system apply: install path not implemented")
+
+	// errSystemUnsupported is what the non-linux build's primitives return.
+	// It is declared here so Run can tell it from a lock another apply holds
+	// without knowing which build it is in.
+	errSystemUnsupported = errors.New("carlos system apply: unsupported on this platform")
 )
 
 // sysOps is the seam between the apply and the box: systemctl, exec with a
@@ -95,6 +100,10 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 			return err
 		}
 	} else if err := flockExclusiveNonblock(lock); err != nil {
+		if errors.Is(err, errSystemUnsupported) {
+			a.ops.logf("system apply: %v", err)
+			return err
+		}
 		a.ops.logf("system apply: another apply is running; leaving it to finish")
 		return nil
 	}
@@ -137,7 +146,7 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 	if req.NoOp || p.Current.Version == a.onDiskBuild(ctx) {
 		return a.writeResult(req, systemOutcomeNoted, "")
 	}
-	staged, err := a.stageCandidate(p, req)
+	staged, err := a.stageCandidate(ctx, p, req)
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
 	}
@@ -187,6 +196,8 @@ func (a *systemApplier) readRequest() (systemRequest, error) {
 	if err != nil {
 		return systemRequest{}, err
 	}
+	// Regular-file only: a FIFO planted here is refused, having already been
+	// opened non-blocking so the open itself could not park root.
 	if !st.Mode().IsRegular() || st.Size() > systemMaxRequest {
 		return systemRequest{}, fmt.Errorf("request: not a regular file under %d bytes", systemMaxRequest)
 	}
@@ -213,7 +224,7 @@ func (a *systemApplier) verifyPointer(ctx context.Context) (*release.SystemPoint
 		return p, nil
 	case errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("%w: no %s pointer for this box's channel", errSystemRefused, a.channel)
-	case strings.Contains(err.Error(), "system pointer"):
+	case errors.Is(err, release.ErrBadSystemPointer):
 		return nil, fmt.Errorf("%w: %v", errSystemRefused, err)
 	default:
 		return nil, fmt.Errorf("%w: %v", errSystemDeferred, err)
@@ -227,13 +238,24 @@ func (a *systemApplier) onDiskBuild(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "carlos "))
+	return carlosVersionOf(out)
+}
+
+// carlosVersionOf reads `carlos version` output — exactly "carlos <build>",
+// nothing else. A build that merely starts with the expected version, or
+// output with anything else on the line, yields "" and matches nothing.
+func carlosVersionOf(out string) string {
+	v, ok := strings.CutPrefix(strings.TrimSpace(out), "carlos ")
+	if !ok {
+		return ""
+	}
+	return v
 }
 
 // stageCandidate copies the agent's cache into staging/ (0700) as 0600,
 // verifies the copy's sha against the pointer, makes it executable, and
 // runs its `version`. Nothing under /data is read after the copy.
-func (a *systemApplier) stageCandidate(p *release.SystemPointer, req systemRequest) (string, error) {
+func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPointer, req systemRequest) (string, error) {
 	art, ok := p.Current.Artifacts[a.platform]
 	if !ok {
 		return "", fmt.Errorf("pointer names no artifact for %s", a.platform)
@@ -245,11 +267,13 @@ func (a *systemApplier) stageCandidate(p *release.SystemPointer, req systemReque
 	if err := os.Chmod(a.stagingDir(), 0o700); err != nil {
 		return "", err
 	}
-	src, err := openBeneath(a.dataDir, "system", systemComponent, req.Version, "carlos")
+	src, err := openBeneath(a.dataDir, systemCacheParts(req.Version)...)
 	if err != nil {
 		return "", fmt.Errorf("candidate: %w", err)
 	}
 	defer src.Close()
+	// Regular-file only: a FIFO or device the sandboxed user planted at the
+	// cache path is refused here, having already been opened non-blocking.
 	if st, err := src.Stat(); err != nil || !st.Mode().IsRegular() {
 		return "", errors.New("candidate: not a regular file")
 	}
@@ -260,9 +284,11 @@ func (a *systemApplier) stageCandidate(p *release.SystemPointer, req systemReque
 	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, systemArtifactLimit+1))
-	dst.Close()
+	if cerr := dst.Close(); err == nil {
+		err = cerr // a close that fails is a copy that did not land
+	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("candidate: copying into staging: %w", err)
 	}
 	if n > systemArtifactLimit {
 		return "", fmt.Errorf("candidate: larger than %d bytes", systemArtifactLimit)
@@ -273,8 +299,11 @@ func (a *systemApplier) stageCandidate(p *release.SystemPointer, req systemReque
 	if err := os.Chmod(staged, 0o755); err != nil {
 		return "", err
 	}
-	out, err := a.ops.run(context.Background(), systemVersionWait, staged, "version")
-	if err != nil || !strings.Contains(out, "carlos "+p.Current.Version) {
+	out, err := a.ops.run(ctx, systemVersionWait, staged, "version")
+	if err != nil {
+		return "", fmt.Errorf("candidate: running its version: %w", err)
+	}
+	if carlosVersionOf(out) != p.Current.Version {
 		return "", fmt.Errorf("candidate reports %q, not %s", strings.TrimSpace(out), p.Current.Version)
 	}
 	return staged, nil

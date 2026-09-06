@@ -148,8 +148,10 @@ func TestSystemPointerTamperAndCrossChannelRefused(t *testing.T) {
 	if _, err := s.Put(ctx, SystemPointerKey("router", "stable"), body, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := GetSystemPointer(ctx, s, pub, "router", "stable"); err == nil {
-		t.Fatal("a canary pointer verified as stable")
+	// Refusals are typed, not stringly: a box tells "not authority" (refuse)
+	// from "the bucket is unreachable" (defer) with errors.Is.
+	if _, _, err := GetSystemPointer(ctx, s, pub, "router", "stable"); err == nil || !errors.Is(err, ErrBadSystemPointer) {
+		t.Fatalf("a canary pointer verified as stable: err = %v", err)
 	}
 	// Tampered signature.
 	var sw signedWrapper
@@ -160,8 +162,8 @@ func TestSystemPointerTamperAndCrossChannelRefused(t *testing.T) {
 	if _, err := s.Put(ctx, SystemPointerKey("router", "canary"), bad, etag); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := GetSystemPointer(ctx, s, pub, "router", "canary"); err == nil {
-		t.Fatal("tampered signature verified")
+	if _, _, err := GetSystemPointer(ctx, s, pub, "router", "canary"); err == nil || !errors.Is(err, ErrBadSystemPointer) {
+		t.Fatalf("tampered signature verified: err = %v", err)
 	}
 }
 

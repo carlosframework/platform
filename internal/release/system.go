@@ -54,6 +54,14 @@ const SystemComponentRouter = "router"
 // moved: there is nothing older to go back to.
 var ErrNoSystemHistory = errors.New("system pointer: nothing to roll back to")
 
+// ErrBadSystemPointer marks every way an object on the wire can fail to be
+// this component and channel's signed pointer: a torn wrapper, a grant, a
+// signature that does not verify, a payload that does not validate. Callers
+// that must tell "this is not authority" from "the bucket is unreachable" —
+// the box's self-update refuses on the first and defers on the second — test
+// with errors.Is instead of reading the message.
+var ErrBadSystemPointer = errors.New("system pointer does not verify")
+
 const (
 	systemSpreadMax     = 24 * time.Hour
 	systemSpreadDefault = 5 * time.Minute
@@ -166,10 +174,20 @@ func signSystemPointer(sg Signer, p *SystemPointer) ([]byte, error) {
 	return json.MarshalIndent(signedWrapper{Payload: b64, Sig: base64.StdEncoding.EncodeToString(sig)}, "", "  ")
 }
 
-// verifySystemPointer is the single parse site for system pointers. A grant
-// on the wire is refused before the signature is looked at (the production
-// flag's rule, production.go).
+// verifySystemPointer is the single parse site for system pointers, and so
+// the one place ErrBadSystemPointer is attached: every refusal below reaches
+// the caller wrapped, whatever its own wording.
 func verifySystemPointer(pub ed25519.PublicKey, wrapper []byte, wantComponent, wantChannel string) (*SystemPointer, error) {
+	p, err := parseSystemPointer(pub, wrapper, wantComponent, wantChannel)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadSystemPointer, err)
+	}
+	return p, nil
+}
+
+// parseSystemPointer does the work. A grant on the wire is refused before
+// the signature is looked at (the production flag's rule, production.go).
+func parseSystemPointer(pub ed25519.PublicKey, wrapper []byte, wantComponent, wantChannel string) (*SystemPointer, error) {
 	var sw signedWrapper
 	if err := json.Unmarshal(wrapper, &sw); err != nil {
 		return nil, fmt.Errorf("system pointer %s/%s: %w", wantComponent, wantChannel, err)

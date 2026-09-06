@@ -110,8 +110,16 @@ func systemDataDir(dd string) string { return filepath.Join(dd, "system", system
 func systemRequestPath(dd string) string {
 	return filepath.Join(systemDataDir(dd), "requested.json")
 }
+
+// systemCacheParts are the components of the agent's cache entry below the
+// data dir. Root walks them one at a time (openBeneath) rather than opening
+// the joined path, so the two must come from here and never drift apart.
+func systemCacheParts(version string) []string {
+	return []string{"system", systemComponent, version, "carlos"}
+}
+
 func systemCachePath(dd, version string) string {
-	return filepath.Join(systemDataDir(dd), version, "carlos")
+	return filepath.Join(append([]string{dd}, systemCacheParts(version)...)...)
 }
 func systemRootDir(optDir string) string    { return filepath.Join(optDir, "system", systemComponent) }
 func systemPrevPath(optDir string) string   { return filepath.Join(optDir, "carlos.prev") }
@@ -186,7 +194,10 @@ func readSystemSeen(optDir string) (systemSeen, error) {
 	s := systemSeen{}
 	err := readJSONFile(filepath.Join(systemRootDir(optDir), "seen.json"), &s)
 	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
+		return systemSeen{}, nil
+	}
+	if s == nil {
+		s = systemSeen{} // a literal `null` on disk unmarshals to a nil map
 	}
 	return s, err
 }
