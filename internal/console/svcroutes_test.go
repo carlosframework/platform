@@ -64,10 +64,18 @@ import (
 // raises the tenant's daily cap — the bound the tenant sends inside. A
 // credential must no more raise its own sending cap than rewrite the
 // manifest it runs under.
+//
+// systemDoors is the `carlos system` family (apisystem.go), and it is the
+// widest subject of the four: the PLATFORM's own binary on every box in the
+// deployment. A credential reaching one of these could point the whole fleet
+// at a binary of its choosing, which is not a wider version of any workload's
+// authority — it is the end of the boundary the roles are drawn inside. One
+// substring covers all five doors, and no role may ever reach any of them.
 var (
 	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
 	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
+	systemDoors = []string{"/api/cli/system/"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -146,6 +154,16 @@ var closedDoors = []string{
 	// over a process that never cycled, which is the precise failure the
 	// probe exists to prevent. Setting it is a person's one-time act.
 	"POST /api/cli/apps/{account}/{app}/build-probe",
+	// `carlos system` (apisystem.go): what the whole deployment RUNS. The
+	// same cut as the mint and fleet doors, taken over the substrate every
+	// tenant sits inside rather than over one account's credentials, so it
+	// is shut to every role including admin. The owner check is in the
+	// handlers, because a person passes cliRoute's Set regardless.
+	"GET /api/cli/system/status",
+	"POST /api/cli/system/update",
+	"GET /api/cli/system/jobs/{id}",
+	"PUT /api/cli/system/upload",
+	"POST /api/cli/system/rollback",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -189,14 +207,16 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 
 // TestNoRoleReachesAMintFleetOrPolicyDoor is the escalation cut: a credential
 // must never be able to mint or rotate a credential — including itself —
-// must never enrol a box, and must never rewrite the policy that bounds what
-// its own app may be brought up as.
+// must never enrol a box, must never rewrite the policy that bounds what its
+// own app may be brought up as, and must never move the platform binary the
+// whole deployment runs (systemDoors).
 func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 	s := newConsoleFixture(t).srv
 	var families []string
 	families = append(families, mintDoors...)
 	families = append(families, fleetDoors...)
 	families = append(families, policyDoors...)
+	families = append(families, systemDoors...)
 	for pattern, set := range s.cliRoles {
 		for _, closed := range families {
 			if !strings.Contains(pattern, closed) {
@@ -685,6 +705,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{label}", "box1",
 			"{name}", "hub",
 			"{host}", "web.go.tito.io",
+			"{id}", "deadbeefdeadbeef",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -702,8 +723,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 19 {
-		t.Errorf("walked %d closed doors, want all %d (and 19 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read)",
+	if seen != len(closedDoors) || seen != 24 {
+		t.Errorf("walked %d closed doors, want all %d (and 24 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors)",
 			seen, len(closedDoors))
 	}
 }
