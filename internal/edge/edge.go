@@ -592,6 +592,34 @@ func (e *Edge) Reload() error {
 		if hib {
 			managed[t.Host] = true
 		}
+		// A hibernate-flagged instance route on a box with NO activator is
+		// unservable, and silently so — which is what discussion #110 cost.
+		// The row is real, the binary is staged, the socket path is derived,
+		// and nothing will ever create that socket, because only an armed
+		// activator spawns the child that binds it. Every request falls into
+		// unixProxy's dial and comes back as the stdlib ReverseProxy's bare
+		// 502 — a status that reads as "your backend is broken" for a
+		// backend that was never going to exist. On tito this ran for
+		// fifteen minutes across five regions before anyone opened an SSM
+		// session, and the box knew the answer the whole time.
+		//
+		// The fix for the CONSUMER half is the console's (armedPlacements
+		// now requires a published data bucket, so such a region is not
+		// offered and create refuses it). This is the box's half: say it
+		// out loud, name the variable, and let anyone reading the journal
+		// stop looking at the app.
+		//
+		// Throttled, because it is a standing condition — true on every
+		// reload for as long as the row and the missing env both exist — and
+		// keyed per host, a value the box itself controls (logThrottled's
+		// rule). Not an error and not a refusal to serve: `carlos edge` run
+		// without the agent has no activator by design, and taking the route
+		// out of the table would only trade a 502 for a 404.
+		if e.act == nil && t.Kind == "instance" && t.Hibernate && !viaTunnel {
+			e.logThrottled("no-activator "+t.Host, fmt.Sprintf(
+				"route %s is a hibernating instance but this box has no activator — nothing will ever create %s, so every request 502s. Set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge.",
+				t.Host, t.Socket))
+		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
@@ -952,28 +980,31 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 //  2. The X-Carlos-Version response header reports the TARGET's release.
 //     Correct: it names the code that produced the response.
 //  3. Purge tenancy is the TARGET's app and account (purgeModifier is built
-//     from up.route). Correct as tenancy — but it is also a real GAP, see
-//     below.
+//     from up.route), while the response CACHE keys on the REQUESTED host.
+//     Those two disagree, and closing that is what the path-routing branch
+//     in resolvePurgeHost exists for — see below.
 //  4. Activator keying and hibernation are the TARGET's (up.hibernating and
 //     up.route come from the same entry), so a request for a flipped prefix
 //     wakes the target instance, not the requested hostname's. Correct: the
 //     target is the process that has to be awake to answer.
 //
-// The gap in (3): the response CACHE keys on the REQUESTED host
-// (CacheKey{Host: host} in ServeHTTP), while purgeModifier resolves the purge
-// host from the target's route. So a path-routed app emitting Carlos-Purge
-// purges under go.tito.io while its entry is stored under ti.to, and nothing
-// is dropped; the documented Carlos-Purge-Host: ti.to escape hatch does not
-// help either, because resolvePurgeHost requires the override to name a host
-// in the SAME app — and path routing exists precisely to cross an app
-// boundary. Aliases never hit this: an alias key maps to the primary's own
-// route, so the app comparison passes trivially.
+// How (3) is closed, and what an app must do. The cache keys on the requested
+// host (CacheKey{Host: host} in ServeHTTP) while purgeModifier is built from
+// the target's route, so a path-routed app emitting a bare Carlos-Purge still
+// purges under go.tito.io while its entry is stored under ti.to, and drops
+// nothing. The fix is the documented escape hatch: name the hostname the
+// request arrived on, Carlos-Purge-Host: ti.to. resolvePurgeHost used to
+// refuse that — it required the override to name a host in the SAME app, and
+// path routing exists precisely to cross an app boundary — and now allows it
+// when a prefix on the named host selects this route. Account is still
+// required. Aliases never hit any of this: an alias key maps to the primary's
+// own route, so the app comparison passes trivially.
 //
-// The bound on that gap: a path-routed response can go stale for at most the
-// cache's max TTL, and only for responses that opted into caching with a
-// positive max-age. Uncached responses are unaffected. Widening the purge
-// tenancy model to follow a prefix map is a design change this feature did
-// not make; it is recorded as a known gap in design spec §11.
+// So an app can emit Carlos-Purge-Host set to the Host header it received,
+// unconditionally, from shared code. The inbound Host is preserved end to end,
+// so on an ordinary request that equals rt.Host and takes resolvePurgeHost's
+// own-host branch; on a path-routed one it names the front hostname and takes
+// the path-routing branch. Nothing in the app has to know which it is.
 func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	m := e.current()
 	up, ok := lookupIn(m, host)

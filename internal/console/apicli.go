@@ -1071,12 +1071,15 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 // path — there is no restart "options" — and a bearer request carries no
 // cookie for a cross-site form to forge.
 //
-// No per-host scoping. The generation is per APP, so every box serving it
-// cycles its own routes for that app; a -host flag would need a per-host
-// object and a way to say what happens to the hosts it doesn't name, and
-// "restart my app" is the request people actually have. Boxes skip their
-// hibernating routes on their own (internal/host/restart.go) — nothing here
-// wakes anything.
+// No per-host scoping HERE, and that is now a division of labour rather than
+// a limit. This door's generation is per APP: every box serving it cycles its
+// own routes for that app, which is what makes it the one form every box in
+// the fleet understands, including the ones that predate narrowing. Narrowed
+// requests (`--host`, `--environment`) live on their own path and their own
+// object — apirestartscope.go, discussion #16 — precisely so that a box or a
+// console that cannot understand a narrowing does NOTHING rather than falling
+// back to this. Boxes skip their hibernating routes on their own
+// (internal/host/restart.go) — nothing here wakes anything.
 func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {

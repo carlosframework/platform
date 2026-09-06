@@ -34,7 +34,21 @@ variable "deployment_bucket_arn" {
 }
 
 variable "data_bucket_arn" {
-  description = "ARN of THIS region's data bucket — the only data bucket the host role may reach."
+  description = <<-EOT
+    ARN of THIS region's data bucket — the only data bucket the host role may
+    reach.
+
+    Granting it is half the job. The box must also be TOLD the bucket, as
+    CARLOS_HIBERNATE_BUCKET (plus CARLOS_HIBERNATE_REGION) in
+    /etc/carlos/host.env, or its activator never arms and the box is an edge
+    that cannot host: it will accept an instance, mint the route, stage the
+    binary — and then serve 502 forever, because only an armed activator ever
+    creates the socket the edge is dialling. Five of tito's six regions sat in
+    exactly that state (discussion #110). The console now reads the box's
+    published data_bucket as its hosting signal, so a region that has not been
+    told is reported unarmed and refused at create rather than accepted and
+    stranded.
+  EOT
   type        = string
 }
 

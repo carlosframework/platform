@@ -17,7 +17,9 @@ import (
 // Codes are CARLOS placement codes, never AWS region strings. armed is
 // EXACTLY the create door's predicate (#329's armedPlacements — a picker
 // built on this can never offer what create would refuse): a box publishes
-// the code, and has a dial address. The home region appears under its NAME
+// the code, has a dial address, and can host (#110 — see armedPlacements
+// for why reachability alone advertised five regions that served 502).
+// The home region appears under its NAME
 // (Config.HomeRegion) with armed true — create accepts it by normalizing
 // the name to the record's "" — and is also the default. A deployment with
 // no named home and no placement-publishing boxes answers empty lists, and

@@ -61,6 +61,12 @@ type apiRoute struct {
 	Unit        string `json:"unit,omitempty"`
 	Backing     string `json:"backing,omitempty"`
 	Provisioned bool   `json:"provisioned"`
+	// Replication is the rung of the replication ladder this route's
+	// database is replicated on — "" (the pre-ladder default), stream,
+	// batched or daily. Additive, omitempty: an older client decodes the
+	// absent field as "", which is exactly what every route carried before
+	// there was a door onto the column (discussion #10).
+	Replication string `json:"replication,omitempty"`
 }
 
 // apiRoutePath is one path route: a leading URL segment on Host that is
@@ -145,6 +151,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			Channel: rt.Channel, Environment: rt.Environment, Status: rt.Status,
 			Health: health[rt.Host], Hibernate: rt.Hibernate, Unit: rt.Unit,
 			Backing: rt.Backing, Provisioned: rt.Provisioned,
+			Replication: rt.Replication,
 		})
 	}
 	// Sorted by host: registry order is not stable across passes, and a

@@ -94,8 +94,13 @@ func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
 	if len(failed) > 0 {
 		v.Partial = append(append([]string{}, v.Partial...), failed...)
 	}
+	// The pictures are NOT rendered here any more: an estate has one band
+	// per region and the count is not known until it is built, so the
+	// template ranges over the bands and each draws itself (ArchBand.SVG).
+	// The SVG is still built in Go, which is what keeps it deterministic
+	// and testable as a whole.
 	p := page{Title: "Architecture", Address: addr, CSRF: raw,
-		Arch: &v, ArchSVG: RenderArchSVG(v), ArchBoxesUnread: boxesUnread}
+		Arch: &v, ArchBoxesUnread: boxesUnread}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "architecture", p)
 }
