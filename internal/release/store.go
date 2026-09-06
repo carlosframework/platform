@@ -100,6 +100,12 @@ func (p prefixStore) Get(ctx context.Context, key string) ([]byte, string, error
 	return p.Store.Get(ctx, p.full(key))
 }
 
+// Open is written out, not promoted: the embedded field is the interface,
+// and a promoted Open would forward the UNREBASED key past the prefix.
+func (p prefixStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return OpenObject(ctx, p.Store, p.full(key))
+}
+
 func (p prefixStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	return p.Store.Put(ctx, p.full(key), body, ifMatch)
 }
@@ -188,6 +194,33 @@ var (
 	_ SizeLister = (*S3Store)(nil)
 )
 
+// Opener is the optional streaming read. Store.Get returns the whole object
+// in memory, which is fine for a pointer and wrong for a platform binary on
+// a box under MemoryHigh=70%. Implemented by every production store; a test
+// fake that only has Get still works through OpenObject. The etag may be ""
+// (DirStore cannot know it without reading the file).
+type Opener interface {
+	Open(ctx context.Context, key string) (io.ReadCloser, string, error)
+}
+
+var (
+	_ Opener = (*DirStore)(nil)
+	_ Opener = (*S3Store)(nil)
+	_ Opener = prefixStore{}
+)
+
+// OpenObject streams key from s, buffering through Get when s cannot stream.
+func OpenObject(ctx context.Context, s Store, key string) (io.ReadCloser, string, error) {
+	if o, ok := s.(Opener); ok {
+		return o.Open(ctx, key)
+	}
+	b, etag, err := s.Get(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(b)), etag, nil
+}
+
 // PageLister is the optional BOUNDED listing. List, ListMod and ListSizes all
 // return every key under a prefix, which is right for a sweep that wants the
 // whole picture and wrong for a queue drain that wants the oldest few.
@@ -263,6 +296,21 @@ func (d *DirStore) Get(_ context.Context, key string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	return b, etagOf(b), nil
+}
+
+func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, error) {
+	p, err := d.path(key)
+	if err != nil {
+		return nil, "", err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("dirstore: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", err
+	}
+	return f, "", nil
 }
 
 func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
@@ -549,6 +597,17 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	return b, aws.ToString(out.ETag), nil
+}
+
+func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	out, err := s.Client.GetObject(ctx, &awss3.GetObjectInput{Bucket: &s.Bucket, Key: &key})
+	if err != nil {
+		if s3NotFound(err) {
+			return nil, "", fmt.Errorf("s3store: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", err
+	}
+	return out.Body, aws.ToString(out.ETag), nil
 }
 
 func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {

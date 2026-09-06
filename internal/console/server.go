@@ -38,6 +38,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -446,6 +447,9 @@ type Config struct {
 	// (view.go) — the same cached handle every reader here already uses.
 	Registry string
 	Releases release.Store // the deployment bucket
+	// SystemFeed is where `carlos system update` fetches a public release
+	// from. Zero value = the vendor feed; tests point it at a stub.
+	SystemFeed publicrelease.Feed
 	// Bucket is that same deployment bucket's NAME — CARLOS_DEPLOYMENT_BUCKET,
 	// the one bucket relationship this console can state as fact.
 	// /fleet/architecture draws the box -> bucket edge from it (archgraph.go's
@@ -771,6 +775,19 @@ type Server struct {
 	// TTL can be proven without a bucket, the same way storeSizer and
 	// ceCosts stand in for AWS above.
 	foldEdgeIPs func(ctx context.Context) []string
+	// The `carlos system` promote's in-memory registries (apisystem.go):
+	// systemJobs is the running/finished update jobs an operator polls,
+	// systemRunning is "<component>/<channel>" -> the id of the job holding
+	// that channel's one in-flight slot, and systemUploads is the single
+	// upload slot a `--file` promote parks its bytes in between the PUT that
+	// carries them and the job that consumes them. All three are
+	// process-lifetime and deliberately NOT durable: a console restart loses
+	// a job's step list, and re-running the promote is the recovery, because
+	// every step of it is idempotent.
+	systemMu      sync.Mutex
+	systemJobs    map[string]*systemJob
+	systemRunning map[string]string
+	systemUploads map[string]systemUpload
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands
