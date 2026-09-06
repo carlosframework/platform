@@ -613,3 +613,29 @@ func TestPaneMintIsAudited(t *testing.T) {
 		t.Fatalf("no service-create event on the app the credential was scoped to: %+v", events)
 	}
 }
+
+// The FORM is the door that offers an account-wide credential, so it is the
+// one most likely to meet the Service-role refusal — and the one where
+// "could not mint, try again" is worst, because the owner would retry the same
+// impossible request forever. Enforcement lives in NewServicePrincipal and
+// held either way; this is about the sentence the owner reads.
+func TestPaneSaysWhyAServiceCredentialNeedsAnApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/services/new"),
+		url.Values{"csrf": {csrf}, "name": {"scanbot"}, "role": {"service"}, "app": {""}})
+	if status != http.StatusSeeOther || loc != fx.path("/settings") {
+		t.Fatalf("account-wide service mint = %d -> %q, want 303 back to the page:\n%s", status, loc, body)
+	}
+	if rows, err := fx.st.ServicePrincipals(OpsAccountID); err != nil || len(rows) != 0 {
+		t.Fatalf("ServicePrincipals = %d rows %v, want the mint refused", len(rows), err)
+	}
+	// The page has to SAY it, not log it: the generic failure would send the
+	// owner round the same loop.
+	_, _, page := get(t, c, fx.u("/settings"))
+	if !strings.Contains(page, "must name one app") {
+		t.Fatalf("the settings page does not explain the refusal:\n%s", page)
+	}
+}

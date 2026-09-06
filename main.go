@@ -75,6 +75,8 @@ func main() {
 		runEconomics(args)
 	case "store":
 		runStore(args)
+	case "system":
+		runSystem(args)
 	case "email":
 		runEmail(args)
 	case "logs":

@@ -6,7 +6,7 @@
 // there is nothing a headless box could do here that this CLI could
 // meaningfully drive on its own.
 //
-// Four sub-verbs, one flag family:
+// Five sub-verbs, one flag family:
 //
 //	create   declare that an app wants a store, under an env prefix. A
 //	         REQUEST, not a provision — see printStoreCreate.
@@ -17,6 +17,9 @@
 //	         credentials. The one verb here that spends the deployment's
 //	         own money.
 //	rotate   mint a fresh credential; --finish retires the previous one.
+//	scan     the virus-scanning family (scan.go): request, status, grant,
+//	         revoke, sweep, enforce. Off by default and opt-in — a
+//	         deployment that sets nothing has no engine and no sweep.
 //
 // The output-honesty rule every line here follows is restart.go's: say what
 // was REQUESTED or RECORDED, never what a box has since done with it. A grant
@@ -38,7 +41,7 @@ import (
 	"time"
 )
 
-const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
+const storeUsage = `usage: carlos store <create|status|grant|rotate|scan> [flags]
 
   create --app <a> [--env-prefix <PREFIX>]
                           declare that this app wants object storage, under
@@ -59,6 +62,12 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
                           mint a fresh credential, leaving the old one live
                           until --finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
+  scan <sub-verb> --app <a>
+                          virus scanning over the store's objects — off by
+                          default. Run carlos store scan on its own to list
+                          the sub-verbs. A clean result on a client-encrypted
+                          store means nothing, and the CLI says so rather
+                          than claiming coverage it cannot have.
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
@@ -70,7 +79,7 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
 
 Signed-in only (carlos auth login): the store record lives in the console's
 own deployment bucket and its grant/rotate walks touch the deployment's own
-cloud account — there is no direct-bucket equivalent for any of these four
+cloud account — there is no direct-bucket equivalent for any of these
 verbs.
 `
 
@@ -91,6 +100,8 @@ func runStore(args []string) {
 		runStoreGrant(args[1:])
 	case "rotate":
 		runStoreRotate(args[1:])
+	case "scan":
+		runStoreScan(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, storeUsage)
 		os.Exit(1)
@@ -354,6 +365,14 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	if res.PendingFinish {
 		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
 	}
+	// Scanning, once it exists. Deliberately three distinct states rather
+	// than a boolean: "requested" is a member waiting on an operator,
+	// "enabled" is an engine looking at objects, and "enforcing" is infected
+	// objects actually being blocked. Collapsing those would let someone read
+	// "scanning: on" and believe reads were denied when they were only
+	// recorded.
+	printStoreScanLine(w, res)
+
 	if len(res.MissingVars) > 0 {
 		// Named as drift, not as a fresh failure: this is the same state a
 		// healthy store passes through for a few seconds after every grant
@@ -363,5 +382,26 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		// rather than pronouncing a verdict.
 		warnf(w, "drift: %s not yet delivered to this app's config — re-run `carlos store grant --app %s` to "+
 			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), res.App)
+	}
+}
+
+// printStoreScanLine is store status's one-line summary of the scan family.
+// The detail lives behind `carlos store scan status`; this exists so a member
+// reading store status is never left believing nothing is looking at their
+// objects when something is, or the reverse.
+func printStoreScanLine(w io.Writer, res apiStoreReply) {
+	sc := res.Scanning
+	if sc == nil || (sc.Requested == nil && sc.Enabled == nil) {
+		return
+	}
+	switch {
+	case sc.Enabled != nil && sc.Enforce != nil:
+		fmt.Fprintf(w, "  scanning: %s, enforcing — infected objects cannot be read by this app\n", sc.Enabled.Engine)
+	case sc.Enabled != nil:
+		fmt.Fprintf(w, "  scanning: %s, recording only — infected objects are NOT blocked\n", sc.Enabled.Engine)
+	case sc.Requested != nil && sc.Requested.Encrypted:
+		mutedf(w, "  scanning: requested, attested client-encrypted — no coverage will be claimed")
+	default:
+		mutedf(w, "  scanning: requested, no engine enabled yet (carlos store scan status --app %s)", res.App)
 	}
 }

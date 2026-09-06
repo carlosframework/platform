@@ -140,10 +140,11 @@ func BakeDir(dir string) PassOption {
 	return func(c *passConfig) { c.bakeDir = dir }
 }
 
-// OnStageBlocked reports a version this pass could not stage because the
-// process cannot WRITE the version store — never because the bucket, the
-// signature or the manifest was bad. It is the release half of the relay
-// carlos-adopt.path already runs for config: the agent's in-process loops are
+// OnStageBlocked reports a version this pass could not stage or point live
+// because the process cannot WRITE the install directory — never because
+// the bucket, the signature or the manifest was bad. It is the release half
+// of the relay carlos-adopt.path already runs for config: the agent's
+// in-process loops are
 // sandboxed (carlos-edge.service sets ProtectSystem=strict with no /opt write),
 // so they can see a promotion within seconds and stage nothing, while the only
 // process that CAN stage runs hourly off carlos-adopt.timer. Without a relay a
@@ -1057,6 +1058,12 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			}
 		}
 		fmt.Printf("  %s: repoint failed: %v%s\n", rt.Host, err, rolled)
+		// A release staged by an earlier root pass can still need root to
+		// swap its live symlink. Relay that write refusal too, or the fast
+		// loop never requests another pass once the artifact exists.
+		if cfg.stageBlocked != nil && stageBlocked(err) {
+			cfg.stageBlocked(rt.Host, ver, err)
+		}
 		return
 	}
 

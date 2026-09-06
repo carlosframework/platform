@@ -139,6 +139,14 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 		// two credentials open this bucket.
 		"pending_finish": rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "",
 		"missing_vars":   missing,
+		// Additive, and additive is the ONLY safe move here: release.PurgeApp
+		// parses this same object with its own struct and freezes the `grant`
+		// and `provisioned` names. A new key it does not know about is
+		// ignored; a renamed one it does know about is a purge that stops
+		// working. Once scanning exists, a status that said nothing about it
+		// would be a half-truth — but it is nil on every store that never
+		// opted in, which is all of them by default.
+		"scanning": rec.Scanning,
 	}, nil
 }
 
