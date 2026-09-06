@@ -7,6 +7,153 @@ import (
 	"time"
 )
 
+func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
+	cases := []struct {
+		in         []string
+		verb, comp string
+		rest       int
+	}{
+		{[]string{"update", "--channel", "canary"}, "update", "router", 2},
+		{[]string{"router", "update"}, "update", "router", 0},
+		{[]string{"router", "status"}, "status", "router", 0},
+		{[]string{"apply", "--recover"}, "apply", "router", 1},
+		// antivirus is a family: its sub-verb stays in rest untouched.
+		{[]string{"antivirus", "status"}, "antivirus", "router", 1},
+		{[]string{"antivirus", "enable", "--console", "x"}, "antivirus", "router", 3},
+		{[]string{"antivirus"}, "antivirus", "router", 0},
+		{[]string{}, "", "router", 0},
+		{[]string{"router"}, "", "router", 0},
+	}
+	for _, c := range cases {
+		verb, rest, comp := systemVerb(c.in)
+		if verb != c.verb || comp != c.comp || len(rest) != c.rest {
+			t.Errorf("systemVerb(%v) = %q %v %q", c.in, verb, rest, comp)
+		}
+	}
+	if verb, _, _ := systemVerb([]string{"console", "update"}); verb != "" {
+		t.Errorf("an unknown component must not be a verb: got %q", verb)
+	}
+}
+
+// TestSystemUnknownVerbMessageNamesTheVerbNotTheComponent holds the one thing
+// the message must never do: report `carlos system router console` as an
+// unknown verb "router". systemVerb has already eaten the component by then,
+// so the message has to read what is LEFT, not what arrived.
+func TestSystemUnknownVerbMessageNamesTheVerbNotTheComponent(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want string
+	}{
+		{[]string{"console"}, `system: unknown verb "console"`},
+		{[]string{"router", "console"}, `system: unknown verb "console"`},
+		{[]string{"router"}, "system: no verb given"},
+		{[]string{}, ""},
+	}
+	for _, c := range cases {
+		_, rest, _ := systemVerb(c.in)
+		if got := systemUnknownVerbMessage(c.in, rest); got != c.want {
+			t.Errorf("carlos system %v: message = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestPrintSystemStatusSaysWhatEachBoxIsDoing(t *testing.T) {
+	resp := systemStatusResponse{
+		Pointers: map[string]*systemPointerRow{"canary": {Version: "v2", Spread: "5m0s"}, "stable": nil},
+		Boxes: []systemBoxRow{
+			{Label: "ie", Platform: "linux-arm64", Channel: "canary", Release: "v2", Target: "v2"},
+			{Label: "us", Platform: "linux-arm64", Channel: "canary", Release: "v1", Target: "v2",
+				System: &systemStateRow{Version: "v2", Outcome: "rolled-back", Reason: "gate: carlos-edge is failed"}},
+			{Label: "au", Platform: "", Channel: "stable", Release: "v1", Target: "", Stale: true},
+			// Two separate facts, so two separate boxes: "au" is stale and
+			// nothing it last said can be trusted, including its blank
+			// platform; "old" is answering, on a build that predates the
+			// platform field. A box that is both must read as UNREACHABLE.
+			{Label: "old", Platform: "", Channel: "stable", Release: "v0", Target: "v1"},
+		},
+	}
+	var b strings.Builder
+	printSystemStatus(&b, resp, "")
+	out := b.String()
+	for _, want := range []string{"canary  v2", "stable  (no pointer)", "ie ", "current", "us ", "rolled-back", "gate: carlos-edge is failed", "au ", "UNREACHABLE", "pre-upgrade"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+	var only strings.Builder
+	printSystemStatus(&only, resp, "stable")
+	if strings.Contains(only.String(), "ie ") {
+		t.Error("--channel stable still listed a canary box")
+	}
+}
+
+// TestPrintSystemStatusShowsWhatItCouldNotRead is the other half: a pointer
+// this console cannot verify and a fleet it could not reach are the two
+// answers an operator must never read as "fine". Neither may render as the
+// thing it is not — a bad pointer as "never promoted", a short box list as
+// the whole fleet.
+func TestPrintSystemStatusShowsWhatItCouldNotRead(t *testing.T) {
+	resp := systemStatusResponse{
+		Pointers: map[string]*systemPointerRow{
+			"canary": {Error: "signature does not verify"},
+			"stable": {Version: "v1", Spread: "5m0s"},
+		},
+		Boxes:   []systemBoxRow{{Label: "ie", Platform: "linux-arm64", Channel: "stable", Release: "v1", Target: "v1"}},
+		Partial: true,
+	}
+	var b strings.Builder
+	printSystemStatus(&b, resp, "")
+	out := b.String()
+	for _, want := range []string{"canary  (pointer does not verify: signature does not verify)", "fleet boxes could not all be read"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "no pointer") {
+		t.Errorf("an unverifiable pointer must not read as an absent one:\n%s", out)
+	}
+
+	var quiet strings.Builder
+	printSystemStatus(&quiet, systemStatusResponse{Boxes: resp.Boxes}, "")
+	if strings.Contains(quiet.String(), "could not all be read") {
+		t.Errorf("a complete fleet warned anyway:\n%s", quiet.String())
+	}
+}
+
+func TestSystemLadderWarning(t *testing.T) {
+	onCanary := map[string]*systemPointerRow{"canary": {Version: "v9"}}
+	never := map[string]*systemPointerRow{}
+	older := map[string]*systemPointerRow{"canary": {Version: "v8"}}
+	const want = "warning: v9 has not been on canary; promoting straight to stable"
+	for _, c := range []struct {
+		name             string
+		pointers         map[string]*systemPointerRow
+		channel, version string
+		warn             string
+	}{
+		{"the version soaked on canary", onCanary, "stable", "v9", ""},
+		{"canary has never been promoted", never, "stable", "v9", want},
+		{"canary is on a different version", older, "stable", "v9", want},
+		// Promoting TO canary is the rung below; nothing to skip.
+		{"promoting to canary", never, "canary", "v9", ""},
+		// No --version: the tag is "the latest public release", which only
+		// the server resolves, so there is nothing to compare and a warning
+		// would be a guess.
+		{"the latest public release", never, "stable", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := systemLadderWarning(c.pointers, c.channel, c.version); got != c.warn {
+				t.Errorf("systemLadderWarning = %q, want %q", got, c.warn)
+			}
+		})
+	}
+	// A nil map is what an unreadable status body leaves behind: it warns
+	// rather than panicking.
+	if got := systemLadderWarning(nil, "stable", "v9"); got != want {
+		t.Errorf("nil pointers = %q, want %q", got, want)
+	}
+}
+
 // Wiring and policy are two facts, and the output keeps them apart. An
 // operator debugging "nothing is scanning" needs to know which half is
 // missing; one "healthy" line would send half of them to the wrong place.

@@ -661,33 +661,8 @@ Setting `CARLOS_STORE_SCANNER` without `CARLOS_STORE_BACKEND` is refused at
 boot — a scanner with no object stores to scan is a misconfiguration, and one
 loud failure beats a pass that silently finds nothing forever.
 
-### carlos system
-
-Deployment-wide settings an operator owns, as against `carlos store` and
-`carlos apps`, which are about one app.
-
-```sh
-carlos system antivirus status
-carlos system antivirus enable
-carlos system antivirus disable
-```
-
-`antivirus status` answers "is object scanning actually working here" without
-logging into a box. It reports **wiring** and **policy** separately, because
-they fail separately: an engine can be wired with scanning switched off, and
-scanning can be switched on with the engine unreachable. It also prints the
-signature-database version and warns when it is stale.
-
-`enable` and `disable` are the switch. It lives in a record rather than in the
-unit file, so turning scanning on or off takes effect on the next tick with no
-restart — and `disable` stops every path, including `carlos store scan sweep`,
-not just the hourly pass. `enable` is refused when no engine is wired: a record
-claiming enabled with nothing behind it would report health for a deployment
-where no scan can run.
-
-Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
-itself — a member still requests scanning for their app and an operator still
-grants it per store.
+Wiring an engine is not the same as switching scanning on. The deployment-wide
+switch is `carlos system antivirus` — see [carlos system](#carlos-system).
 
 ### carlos email
 
@@ -1034,6 +1009,62 @@ scratch directory, reads every published object back, and fails if any
 fixture escaped. Run it before you ever point this binary at a real bucket.
 Neither mode publishes anything: the public status page is written by each
 box's own agent tick.
+
+### carlos system
+
+Two things that are true of the deployment rather than of one app: the
+platform's own release channel, and the deployment-wide settings an operator
+owns.
+
+#### The platform's own binary
+
+`update` promotes a public release (or, with `--file`, a binary you built) to
+`canary` or `stable`; every box on that channel fetches it through its normal
+store, verifies it against the signed pointer, installs it, restarts its edge,
+and rolls back to the previous binary if the new one does not come up and stay
+up. `status` shows each box's platform, channel, running build, the channel's
+target, and the last apply outcome with its reason. `rollback` points a channel
+back at the release before this one, and every box on it rolls back the same
+way it rolled forward. All three talk to your console; you need to be an owner
+of the ops account.
+
+```sh
+carlos system update --channel canary
+carlos system status --channel canary
+carlos system update --channel stable --spread 10m
+carlos system rollback --channel stable
+```
+
+A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env.
+Boxes that have not reported a platform yet count as stable. `carlos system
+apply` is the root oneshot behind `carlos-system-update.service`; it is not
+for operators. The console is an app — update it with `carlos deploy --app
+console`.
+
+#### Deployment-wide object scanning
+
+```sh
+carlos system antivirus status
+carlos system antivirus enable
+carlos system antivirus disable
+```
+
+`antivirus status` answers "is object scanning actually working here" without
+logging into a box. It reports **wiring** and **policy** separately, because
+they fail separately: an engine can be wired with scanning switched off, and
+scanning can be switched on with the engine unreachable. It also prints the
+signature-database version and warns when it is stale.
+
+`enable` and `disable` are the switch. It lives in a record rather than in the
+unit file, so turning scanning on or off takes effect on the next tick with no
+restart — and `disable` stops every path, including `carlos store scan sweep`,
+not just the hourly pass. `enable` is refused when no engine is wired: a record
+claiming enabled with nothing behind it would report health for a deployment
+where no scan can run.
+
+Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
+itself — a member still requests scanning for their app and an operator still
+grants it per store.
 
 ## On the host
 

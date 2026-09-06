@@ -13,8 +13,10 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 
 	"embed"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -60,16 +62,40 @@ const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + 
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
 // enabledUnits are what a live bootstrap turns on: the always-on front door,
-// the hourly adoption timer, and the three path units that let the sandboxed
+// the hourly adoption timer, and the path units that let the sandboxed
 // agent ask a root pass for the halves it cannot do itself: carlos-adopt.path
 // (config fast convergence, issue #44), carlos-stage.path (release staging
-// — the agent sees a promotion in seconds but cannot write /opt) and
+// — the agent sees a promotion in seconds but cannot write /opt),
 // carlos-restart.path (a member's `carlos restart`, issue #113 — the agent
-// bounces its own exec children but cannot cycle a unit). The litestream + restore-verify units install
+// bounces its own exec children but cannot cycle a unit) and
+// carlos-system-update.path (the platform self-update relay, spec §4 — the
+// agent can fetch and verify a candidate but cannot write /opt or /etc).
+// carlos-system-recover.service is enabled (not armed by a path — it also
+// runs Before=carlos-edge.service on every boot, and on the update oneshot's
+// own OnFailure=) so recovery from an interrupted self-update never depends
+// on a marker file surviving a crash. The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
 // replication bucket is unaffected.
-var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path"}
+var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
+	"carlos-system-update.path", "carlos-system-recover.service"}
+
+// inertUnits are installed everywhere and deliberately never armed by
+// bootstrap or by a self-update apply: restore-verify until an operator
+// stages litestream, hibernate-verify by long-standing choice.
+var inertUnits = []string{"carlos-restore-verify.timer", "carlos-hibernate-verify.timer"}
+
+// bootstrapPlan is what `bootstrap -root <dir> -plan-json` prints: the
+// arming list of THIS binary, so a self-update apply arms what the new
+// binary's bootstrap would arm and never a list an older binary remembers.
+type bootstrapPlan struct {
+	Enabled []string `json:"enabled"`
+	Inert   []string `json:"inert"`
+}
+
+func currentBootstrapPlan() bootstrapPlan {
+	return bootstrapPlan{Enabled: append([]string(nil), enabledUnits...), Inert: append([]string(nil), inertUnits...)}
+}
 
 // systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
 // the same sequence a staging run (-root <dir>) PRINTS instead of running, so
@@ -116,17 +142,21 @@ func RunBootstrap(args []string) {
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 	root := fs.String("root", "/", "install root; a staging dir writes files only (no user creation, no systemctl)")
 	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
+	planJSON := fs.Bool("plan-json", false, "with -root: print the arming plan as JSON on stdout instead of the human summary")
 	var consumers repeatableFlag
 	fs.Var(&consumers, "socket-consumer", "host-app user to enroll in the "+socketsGroup+" group (repeatable); members may dial every instance socket on the box")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
+	if *planJSON && filepath.Clean(*root) == "/" {
+		log.Fatal("bootstrap: -plan-json is for a staging root")
+	}
 	if *offcloud {
 		if err := bootstrapOffcloud(*root, consumers); err != nil {
 			log.Fatalf("bootstrap: %v", err)
 		}
 		return
 	}
-	if err := bootstrap(*root, consumers); err != nil {
+	if err := bootstrapWith(*root, consumers, *planJSON); err != nil {
 		log.Fatalf("bootstrap: %v", err)
 	}
 }
@@ -179,7 +209,19 @@ func bootstrapOffcloud(root string, consumers []string) error {
 // A non-"/" root is the staging/test path: files only, with the privileged
 // steps printed instead of run.
 func bootstrap(root string, consumers []string) error {
+	return bootstrapWith(root, consumers, false)
+}
+
+// bootstrapWith is bootstrap's body, plus the -plan-json staging path: when
+// planJSON is set (staging root only — RunBootstrap refuses it with -root /),
+// every "wrote"/"created" line below is redirected to stderr so the JSON
+// plan currentBootstrapPlan() prints is alone on stdout.
+func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	live := filepath.Clean(root) == "/"
+	out := io.Writer(os.Stdout)
+	if planJSON {
+		out = os.Stderr
+	}
 	if live {
 		// Validate consumer users BEFORE any mutation (the offcloud
 		// precondition's discipline): a typo in -socket-consumer must leave
@@ -270,7 +312,7 @@ func bootstrap(root string, consumers []string) error {
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("create %s: %v", regPath, err)
 		}
-		fmt.Printf("  created %s\n", regPath)
+		fmt.Fprintf(out, "  created %s\n", regPath)
 	}
 
 	names, err := unitNames()
@@ -286,7 +328,7 @@ func bootstrap(root string, consumers []string) error {
 		if err := os.WriteFile(path, content, 0o644); err != nil {
 			return fmt.Errorf("write %s: %v", path, err)
 		}
-		fmt.Printf("  wrote %s\n", path)
+		fmt.Fprintf(out, "  wrote %s\n", path)
 	}
 
 	// On a live root the privileged plan runs BEFORE the tmpfiles conf is
@@ -316,15 +358,18 @@ func bootstrap(root string, consumers []string) error {
 	if err := os.WriteFile(sysusersPath, []byte("g "+socketsGroup+" -\n"), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", sysusersPath, err)
 	}
-	fmt.Printf("  wrote %s\n", sysusersPath)
+	fmt.Fprintf(out, "  wrote %s\n", sysusersPath)
 
 	tmpfilesPath := filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf")
 	if err := os.WriteFile(tmpfilesPath, []byte(tmpfilesConf), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", tmpfilesPath, err)
 	}
-	fmt.Printf("  wrote %s\n", tmpfilesPath)
+	fmt.Fprintf(out, "  wrote %s\n", tmpfilesPath)
 
 	if !live {
+		if planJSON {
+			return json.NewEncoder(os.Stdout).Encode(currentBootstrapPlan())
+		}
 		fmt.Printf("bootstrap: staged under %s — on a real box (--root /) it would also:\n", root)
 		// Printed, never run: a staging root is how a LIVE box refreshes its
 		// unit files (pinfra's update-platform-binary.sh stages into

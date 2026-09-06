@@ -43,6 +43,9 @@ var expectedUnits = []string{
 	"carlos-restore-verify.timer",
 	"carlos-stage.path",
 	"carlos-stage.service",
+	"carlos-system-recover.service",
+	"carlos-system-update.path",
+	"carlos-system-update.service",
 }
 
 // requireUnixSockets skips a test when the sandbox forbids unix-socket
@@ -1127,12 +1130,81 @@ func TestParseLoad1(t *testing.T) {
 // confident false — so a typo here would report every box in the fleet as
 // broken, and a renamed unit would report a live box as dead.
 func TestProbedUnitsAreTheOnesBootstrapArms(t *testing.T) {
-	for _, unit := range []string{adoptTimerUnit, configPathUnit} {
+	for _, unit := range []string{adoptTimerUnit, configPathUnit, systemUpdatePathUnit} {
 		if !slices.Contains(enabledUnits, unit) {
 			t.Errorf("%s: probed but not in enabledUnits — bootstrap never arms it", unit)
 		}
 		if !slices.Contains(expectedUnits, unit) {
 			t.Errorf("%s: probed but not an installed unit", unit)
+		}
+	}
+}
+
+func TestBootstrapPlanJSONNamesWhatALiveRunArms(t *testing.T) {
+	p := currentBootstrapPlan()
+	want := map[string]bool{"carlos-edge.service": true, "carlos-adopt.timer": true, "carlos-adopt.path": true,
+		"carlos-stage.path": true, "carlos-restart.path": true, "carlos-system-update.path": true, "carlos-system-recover.service": true}
+	got := map[string]bool{}
+	for _, u := range p.Enabled {
+		got[u] = true
+	}
+	for u := range want {
+		if !got[u] {
+			t.Errorf("plan lacks %s", u)
+		}
+	}
+	if got["carlos-system-update.service"] {
+		t.Error("the path-triggered oneshot must not be enabled: it is started by its .path")
+	}
+	inert := map[string]bool{}
+	for _, u := range p.Inert {
+		inert[u] = true
+	}
+	if !inert["carlos-restore-verify.timer"] || !inert["carlos-hibernate-verify.timer"] {
+		t.Errorf("inert = %v", p.Inert)
+	}
+	// And systemctlPlan never starts a service, whatever is enabled.
+	for _, args := range systemctlPlan(p.Enabled) {
+		if args[0] == "start" {
+			for _, u := range args[1:] {
+				if strings.HasSuffix(u, ".service") {
+					t.Errorf("plan starts a service: %v", args)
+				}
+			}
+		}
+	}
+}
+
+func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
+	read := func(name string) string {
+		b, err := unitsFS.ReadFile("units/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	p := read("carlos-system-update.path")
+	for _, want := range []string{"PathChanged=/data/system-update-requested", "Unit=carlos-system-update.service", "WantedBy=multi-user.target"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("path unit lacks %q", want)
+		}
+	}
+	u := read("carlos-system-update.service")
+	for _, want := range []string{"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=15min", "OnFailure=carlos-system-recover.service",
+		"EnvironmentFile=-/etc/carlos/host.env", "system apply", "carlos.prev", "MemoryMax=256M"} {
+		if !strings.Contains(u, want) {
+			t.Errorf("update unit lacks %q", want)
+		}
+	}
+	for _, never := range []string{"ProtectSystem", "User="} {
+		if strings.Contains(u, never) {
+			t.Errorf("update unit must run as root with /opt writable; found %q", never)
+		}
+	}
+	r := read("carlos-system-recover.service")
+	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=10min", "system apply --recover", "carlos.prev"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("recover unit lacks %q", want)
 		}
 	}
 }

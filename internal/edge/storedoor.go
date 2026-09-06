@@ -352,8 +352,14 @@ func canonicalPrefix(raw string) (string, bool) {
 // aclRead is the read half of F3, prefix-string exact against the
 // authenticated fleet's own identity:
 //
-//	control/serial        the convergence poll
-//	bootstrap/carlos      the sanctioned self-update path (F7)
+//	control/serial                    the convergence poll
+//	bootstrap/carlos                  the sanctioned self-update path (F7);
+//	                                  stays until update-platform-binary.sh
+//	                                  is retired (spec §10)
+//	control/system/<c>/<ch>.json      its platform channel pointer (system
+//	                                  update spec §3) — see systemReadKey
+//	bootstrap/router/<v>/<asset>      a mirrored platform artifact — see
+//	                                  systemReadKey
 //	accounts/<sqid>/**    its owning account's record — the manifest lives at
 //	                      accounts/<sqid>/account.json (domains.AccountManifestKey),
 //	                      NOT accounts/<sqid>.json: a box that cannot read it
@@ -388,12 +394,34 @@ func aclRead(sqid, fleet, key string) bool {
 	case "control/serial", "bootstrap/carlos":
 		return true
 	}
+	if systemReadKey(key) {
+		return true
+	}
 	if strings.HasPrefix(key, "domains/") {
 		return true
 	}
 	return strings.HasPrefix(key, "accounts/"+sqid+"/") ||
 		strings.HasPrefix(key, "apps/"+sqid+"/") ||
 		strings.HasPrefix(key, "fleets/"+fleet+"/")
+}
+
+// systemReadKey is the two shapes the system-update spec (§3) grants every
+// fleet box: its platform channel pointer and a mirrored platform artifact.
+// Shapes, not prefixes — exactly three segments each, so nothing else that
+// ever lands under control/ or bootstrap/ is readable by a box. Listing is
+// not granted (aclDir is unchanged), and canonicalKey has already refused
+// any "." or ".." segment before this runs.
+func systemReadKey(key string) bool {
+	if rest, ok := strings.CutPrefix(key, "control/system/"); ok {
+		comp, file, ok := strings.Cut(rest, "/")
+		return ok && comp != "" && file != "" && !strings.Contains(file, "/") &&
+			strings.HasSuffix(file, ".json") && len(file) > len(".json")
+	}
+	if rest, ok := strings.CutPrefix(key, "bootstrap/router/"); ok {
+		ver, asset, ok := strings.Cut(rest, "/")
+		return ok && ver != "" && asset != "" && !strings.Contains(asset, "/")
+	}
+	return false
 }
 
 // aclDir is aclRead for a LISTING's child prefixes (ListDirs), which are
