@@ -602,6 +602,10 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps)
 		// systemctl verb on the same unit — and it cannot wake anything: it
 		// fires only after a try-restart RETURNED AN ERROR, which a stopped
 		// unit's exit-0 no-op never does.
+		//
+		// DO NOT add the platform self-update here either: the system leg
+		// lives in the fast loop and re-observes hourly on its own, so an
+		// hourly call here would only double the pointer read.
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart),
@@ -1087,6 +1091,7 @@ type fastDeps struct {
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
 	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
+	systemLeg    *systemLeg                // the platform self-update leg (spec §4); nil = not armed
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1366,9 +1371,26 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			if d.scheduleLeg != nil {
 				d.scheduleLeg(ctx)
 			}
+			// The platform self-update leg rides the move too, last: a
+			// `carlos system update` is a console action like any other, and
+			// this is what makes a promote noticed in seconds instead of at
+			// the leg's own hourly floor. It only READS the pointer and sets
+			// a deadline — the fetch and the request happen in the tick
+			// below, after the spread, so a serial move costs one Get.
+			if d.systemLeg != nil {
+				d.systemLeg.observe(ctx)
+			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
 		}
+	}
+
+	// The self-update tick, outside the serial switch and before the sweep's
+	// early return: it is what runs a spread deadline down and re-touches an
+	// unanswered request, and neither has anything to do with routes. It
+	// reads no store unless a deadline has actually come due.
+	if d.systemLeg != nil {
+		d.systemLeg.tick(ctx, now)
 	}
 
 	members := d.fastMembers(now)
@@ -1507,7 +1529,12 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// declarations. Nil when the box has no scheduled work armed, which
 	// fastTick tolerates.
 	d.scheduleLeg = scheduleLegFor(sd)
-	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
+	// The platform self-update leg (spec §4): the sandboxed half, which only
+	// ever fetches into /data and writes a request. It lives here rather than
+	// in a loop of its own because the spread deadline needs a seconds
+	// cadence to run down on, and this is the loop that already has one.
+	d.systemLeg = newSystemLeg(store, pub, os.Getenv, dd, optDir)
+	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes + system pointer)")
 	for {
 		time.Sleep(fastTickEvery + rand.N(time.Second))
 		fastTick(ctx, d, time.Now())
