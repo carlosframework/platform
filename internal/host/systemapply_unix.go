@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build linux
 
 package host
 
@@ -12,6 +12,11 @@ import (
 // The apply's two kernel-level needs, on the platform it actually runs on:
 // opening a path under a user-owned tree without following one symlink, and
 // an advisory lock that fails rather than waits when another apply holds it.
+//
+// linux, not unix: syscall.Openat is not in the stdlib syscall package on
+// darwin, and internal/host is linked into the CLI that people run on Macs.
+// The apply is a root oneshot on a Linux box and nothing else, so every
+// other OS gets systemapply_other.go's refusals and merely has to build.
 
 // openBeneath opens root/parts... one component at a time with
 // O_DIRECTORY|O_NOFOLLOW for every directory and O_NOFOLLOW for the leaf,
