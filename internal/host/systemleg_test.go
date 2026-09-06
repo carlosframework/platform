@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,7 +210,7 @@ func TestSystemLegIgnoresDevBuildEqualityAndOtherPlatforms(t *testing.T) {
 	}
 }
 
-func TestSystemLegRefusesShaMismatchAndOversize(t *testing.T) {
+func TestSystemLegRefusesAnArtifactWhoseShaDoesNotMatch(t *testing.T) {
 	f := newLegFixture(t, "stable", "v1")
 	f.promote("v2", []byte("good"), 0)
 	// Swap the object under the signed sha.
@@ -233,6 +234,116 @@ func TestSystemLegIgnoresAPointerOlderThanTheWatermark(t *testing.T) {
 	f.leg.tick(context.Background(), f.now)
 	if _, err := f.marker(); err == nil {
 		t.Fatal("requested a pointer root would refuse as a replay")
+	}
+}
+
+// countFetches wraps the leg's fetch seam with a counter, leaving the real
+// download in place, and returns a pointer to the count.
+func (f *legFixture) countFetches() *int {
+	n := 0
+	real := f.leg.fetchTo
+	f.leg.fetchTo = func(ctx context.Context, key, dst, sha string) error {
+		n++
+		return real(ctx, key, dst, sha)
+	}
+	return &n
+}
+
+func TestSystemLegBacksOffAGrowingWindowAfterAFailedFetch(t *testing.T) {
+	f := newLegFixture(t, "stable", "v1")
+	f.promote("v2", []byte("good"), 0)
+	fetches := 0
+	f.leg.fetchTo = func(ctx context.Context, key, dst, sha string) error {
+		fetches++
+		return errors.New("store unreachable")
+	}
+	ctx := context.Background()
+	f.leg.observe(ctx)
+	f.leg.tick(ctx, f.now) // first attempt: hold off 2s
+	if fetches != 1 {
+		t.Fatalf("first tick fetched %d times, want 1", fetches)
+	}
+	f.leg.tick(ctx, f.now.Add(time.Second))
+	if fetches != 1 {
+		t.Fatal("re-downloaded inside the first backoff window")
+	}
+	f.leg.tick(ctx, f.now.Add(3*time.Second)) // second attempt: hold off 4s
+	if fetches != 2 {
+		t.Fatalf("after the 2s window fetched %d times, want 2", fetches)
+	}
+	f.leg.tick(ctx, f.now.Add(5*time.Second))
+	if fetches != 2 {
+		t.Fatal("backoff did not grow: re-downloaded 2s after the second failure")
+	}
+	f.leg.tick(ctx, f.now.Add(8*time.Second)) // third attempt: hold off 8s
+	if fetches != 3 {
+		t.Fatalf("after the 4s window fetched %d times, want 3", fetches)
+	}
+	if f.leg.backoff != 8*time.Second {
+		t.Fatalf("ladder = %s after three failures, want 8s", f.leg.backoff)
+	}
+	if _, err := f.marker(); err == nil {
+		t.Fatal("asked root to apply an artifact that never downloaded")
+	}
+}
+
+func TestSystemLegReusesAVerifiedCacheOnARetry(t *testing.T) {
+	f := newLegFixture(t, "stable", "v1")
+	f.promote("v2", []byte("ELF v2"), 0)
+	fetches := f.countFetches()
+	ctx := context.Background()
+	f.leg.observe(ctx)
+	f.leg.tick(ctx, f.now)
+	if *fetches != 1 {
+		t.Fatalf("first tick fetched %d times, want 1", *fetches)
+	}
+	// Root defers: it could not reach the store to verify the pointer.
+	r := f.request()
+	os.MkdirAll(systemRootDir(f.opt), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.opt), "result.json"),
+		systemResult{Channel: "stable", Version: "v2", PromotedAt: r.PromotedAt, Outcome: systemOutcomeDeferred,
+			Reason: "store", At: f.now.Add(500 * time.Millisecond)}, 0o644)
+	f.leg.tick(ctx, f.now.Add(time.Second))   // sees the deferral, re-deadlines
+	f.leg.tick(ctx, f.now.Add(4*time.Second)) // retries
+	if *fetches != 1 {
+		t.Fatalf("retry re-downloaded an artifact the cache already holds (%d fetches)", *fetches)
+	}
+	if got, _ := os.ReadFile(systemCachePath(f.dd, "v2")); string(got) != "ELF v2" {
+		t.Fatalf("cache = %q after the retry", got)
+	}
+}
+
+func TestSystemLegSaysNotForThisBoxOnce(t *testing.T) {
+	f := newLegFixture(t, "stable", "v1")
+	f.promote("v2", []byte("x"), 0)
+	f.leg.platform = "linux-amd64" // no artifact for me
+	lines := 0
+	f.leg.logf = func(format string, args ...any) { lines++ }
+	for i := 0; i < 3; i++ {
+		f.leg.observe(context.Background())
+	}
+	if lines != 1 {
+		t.Fatalf("three observes of the same pointer logged %d lines, want 1", lines)
+	}
+}
+
+func TestSystemLegPrunesTheCacheOfSupersededVersions(t *testing.T) {
+	f := newLegFixture(t, "stable", "v1")
+	f.promote("v2", []byte("two"), 0)
+	ctx := context.Background()
+	f.leg.observe(ctx)
+	f.leg.tick(ctx, f.now)
+	if _, err := os.Stat(systemCachePath(f.dd, "v2")); err != nil {
+		t.Fatalf("v2 not cached: %v", err)
+	}
+	// v3 lands before root ever answered for v2.
+	f.promote("v3", []byte("three"), 0)
+	f.leg.observe(ctx)
+	if _, err := os.Stat(systemCachePath(f.dd, "v2")); err == nil {
+		t.Fatal("v2's binary kept after v3 superseded it")
+	}
+	if f.request() == nil {
+		t.Fatal("the prune took the request with it")
 	}
 }
 
