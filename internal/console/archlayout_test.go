@@ -19,24 +19,46 @@ func TestLayoutIsDeterministic(t *testing.T) {
 	}
 }
 
-// renderBoth is the whole page's drawing: the CARLOS picture and the
-// account's other one. Determinism is a property of the PAGE, so every test
-// about it renders both — a split that made one picture stable by letting
-// the other reshuffle would be no improvement on one that reshuffled.
+// renderBoth is the whole page's drawing: every band of the CARLOS estate
+// and every band of the account's other one, in page order. Determinism is a
+// property of the PAGE, so every test about it renders all of it — a split
+// that made one picture stable by letting another reshuffle would be no
+// improvement on one that reshuffled. It also covers the band ORDER, which
+// is part of what a reader would see move.
 func renderBoth(v ArchView) string {
-	return string(RenderArchSVG(v.CARLOS)) + "\n" + string(RenderArchSVG(v.Rest))
+	return renderEstate(v.CARLOS) + "\n" + renderEstate(v.Rest)
 }
 
-// eachEstate names the two pictures, so a test that must hold of both says
-// which one failed.
-func eachEstate(v ArchView) map[string]ArchEstate {
-	return map[string]ArchEstate{"CARLOS": v.CARLOS, "rest of the account": v.Rest}
+// renderEstate is one estate's drawing: every band of it, in page order.
+func renderEstate(e ArchEstate) string {
+	var out []string
+	for _, b := range e.Bands {
+		out = append(out, b.Label+"\n"+string(RenderArchSVG(b)))
+	}
+	return strings.Join(out, "\n")
 }
 
-// Layer order is the story the page tells: DNS enters at the left, routers
-// and boxes in the middle, apps at the right. A record pointing outside the
-// estate must sit to the RIGHT of the record that names it — the diagram's
-// headline unjoined case reads left-to-right like everything else.
+// eachBand names every picture on the page — one per estate per region — so
+// a test that must hold of all of them says which one failed. It is the
+// unit those tests want: a band is what gets laid out, sized and drawn, and
+// the properties they assert (nothing overlaps, nothing sits on an edge,
+// the viewBox is positive) are properties of one picture.
+func eachBand(v ArchView) map[string]ArchBand {
+	out := map[string]ArchBand{}
+	for name, e := range map[string]ArchEstate{"CARLOS": v.CARLOS, "rest of the account": v.Rest} {
+		for _, b := range e.Bands {
+			out[name+" / "+b.Label] = b
+		}
+	}
+	return out
+}
+
+// Layer order is the story one band tells: a DNS name enters at the left,
+// resolves to an address, and reaches the box that answers for it. Four
+// columns, because four is what fits the page (archLayer). A record
+// pointing outside the estate must sit to the RIGHT of the record that
+// names it — the diagram's headline unjoined case reads left-to-right like
+// everything else.
 func TestLayoutOrdersLayers(t *testing.T) {
 	in := archFixture()
 	in.Inv.Resources = append(in.Inv.Resources, infraview.Resource{
@@ -48,9 +70,16 @@ func TestLayoutOrdersLayers(t *testing.T) {
 	for _, n := range archNodes(v) {
 		x[n.ID] = n.X
 	}
-	if !(x["zone:Z1"] < x["record:r1"] && x["record:r1"] < x["ip:eipalloc-1"] &&
-		x["ip:eipalloc-1"] < x["box:carlos-eu-west-1"] && x["box:carlos-eu-west-1"] < x["apps:carlos-eu-west-1"]) {
+	if !(x["record:r1"] < x["ip:eipalloc-1"] && x["ip:eipalloc-1"] < x["box:carlos-eu-west-1"]) {
 		t.Fatalf("layers out of order: %+v", x)
+	}
+	// And the whole band fits the console's 64rem main column, which is the
+	// entire reason the columns were folded down to four. A picture wider
+	// than this is one the operator has to drag.
+	for name, b := range eachBand(v) {
+		if b.Width > 1024 {
+			t.Errorf("%s: band is %d units wide — it must fit the 1024px main column without scrolling sideways", name, b.Width)
+		}
 	}
 	if !(x["record:r2"] < x["external:203.0.113.9"]) {
 		t.Fatalf("external must sit right of the record that points at it: %+v", x)
@@ -63,7 +92,7 @@ func TestLayoutDoesNotOverlap(t *testing.T) {
 	v := BuildArch(archFixture())
 	// Per picture: two nodes in DIFFERENT diagrams sharing a coordinate is
 	// not an overlap, it is two diagrams.
-	for name, est := range eachEstate(v) {
+	for name, est := range eachBand(v) {
 		for i := range est.Nodes {
 			for j := i + 1; j < len(est.Nodes); j++ {
 				a, b := est.Nodes[i], est.Nodes[j]
@@ -95,7 +124,7 @@ func TestSVGIsSelfContainedAndEscaped(t *testing.T) {
 // page an operator sees after this ships, not a contrived corner case.
 func TestLayoutEmptyGraphHasValidViewBox(t *testing.T) {
 	v := BuildArch(ArchInput{})
-	for name, est := range eachEstate(v) {
+	for name, est := range eachBand(v) {
 		if len(est.Nodes) != 0 {
 			t.Fatalf("%s: expected to draw no nodes at all, got %d", name, len(est.Nodes))
 		}
@@ -122,7 +151,7 @@ func TestLayoutEmptyGraphHasValidViewBox(t *testing.T) {
 func TestSVGCarriesIntrinsicSize(t *testing.T) {
 	v := BuildArch(archFixture())
 	out := renderBoth(v)
-	for name, est := range eachEstate(v) {
+	for name, est := range eachBand(v) {
 		if want := fmt.Sprintf(`width="%d" height="%d"`, est.Width, est.Height); !strings.Contains(out, want) {
 			t.Errorf("%s: SVG must carry %s so it renders 1:1 and .archwrap scrolls; got:\n%s", name, want, out)
 		}
@@ -175,7 +204,7 @@ func TestLayoutAlarmBearingEstateStaysClean(t *testing.T) {
 		}
 	}
 
-	for name, est := range eachEstate(v) {
+	for name, est := range eachBand(v) {
 		for i := range est.Nodes {
 			for j := i + 1; j < len(est.Nodes); j++ {
 				a, b := est.Nodes[i], est.Nodes[j]
@@ -190,29 +219,31 @@ func TestLayoutAlarmBearingEstateStaysClean(t *testing.T) {
 	}
 }
 
-// The ordering contract between layout and pruneDanglingEdges. LAYOUT is
-// what decides which nodes are drawn — it drops the satellite kinds the page
-// lists in tables instead of drawing — so the prune has to run after it, or
-// the shipped ArchView carries edges to nodes nobody draws and the invariant
-// rests entirely on RenderArchSVG's skip. Two halves: the two functions
-// compose in that order, and a built view is already clean when it ships.
+// The ordering contract inside bandsFrom: satellites are dropped, THEN the
+// bands are decided, THEN each is laid out, and only then are its dangling
+// edges pruned. Get it wrong and the page carries edges to nodes nobody
+// draws, leaving the invariant to rest entirely on RenderArchSVG's skip.
+// Two halves: the steps compose in that order, and a built view is already
+// clean when it ships.
 func TestPruneRunsAfterLayoutDropsSatellites(t *testing.T) {
-	e := ArchEstate{
+	g := archGraph{
 		Nodes: []Node{
 			{ID: "box:a", Kind: "box", Title: "a"},
 			{ID: "identity:role", Kind: "identity", Title: "carlos-box-role"},
 		},
 		Edges: []Edge{{From: "box:a", To: "identity:role", Kind: "runs"}},
 	}
-	layout(&e)
-	pruneDanglingEdges(&e)
-	for _, n := range e.Nodes {
+	bands := bandsFrom(g, map[string]string{"box:a": "eu-west-1"})
+	if len(bands) != 1 || bands[0].Region != "eu-west-1" {
+		t.Fatalf("bands = %+v, want one eu-west-1 band", bands)
+	}
+	for _, n := range bands[0].Nodes {
 		if n.ID == "identity:role" {
-			t.Fatal("an identity is table-only; layout must drop it")
+			t.Fatal("an identity is table-only; it must be dropped before it is drawn")
 		}
 	}
-	if len(e.Edges) != 0 {
-		t.Errorf("edges = %+v, want none — the only edge pointed at a node layout dropped", e.Edges)
+	if len(bands[0].Edges) != 0 {
+		t.Errorf("edges = %+v, want none — the only edge pointed at a dropped node", bands[0].Edges)
 	}
 
 	// And on a real build carrying both drawn alarms and a partial estate:
@@ -224,7 +255,7 @@ func TestPruneRunsAfterLayoutDropsSatellites(t *testing.T) {
 		Attrs: map[string]string{"target": "i-terminated", "state": "OK"},
 	})
 	built := BuildArch(in)
-	for name, est := range eachEstate(built) {
+	for name, est := range eachBand(built) {
 		before := len(est.Edges)
 		pruneDanglingEdges(&est)
 		if len(est.Edges) != before {

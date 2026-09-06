@@ -58,14 +58,17 @@
      NOTHING IS FILTERED. Every node and every resource on the old single
      page is still here, under one of the two headings — the split groups,
      it does not hide (archestate.go). */}}
-{{/* Said out loud because nothing else says it. Each drawing is as wide as
-     its estate is deep, and on a narrow window the right-hand end — the
-     boxes, the apps, the bucket — is off-screen with no scrollbar visible
-     until you try. */}}
-<p class="small archscroll">The diagrams scroll sideways: DNS on the left, then the addresses, the boxes, their apps, and the deployment bucket.</p>
-
 <h2>CARLOS</h2>
-<div class="archwrap">{{$.ArchSVG}}</div>
+{{/* One picture per region, stacked down the page. Region is the
+     STRUCTURE here, not a word on a card: a box is the only thing on this
+     diagram that is really in a region, and everything else is drawn in the
+     band of the box it reaches (archregion.go). That is also what keeps
+     each picture inside the 64rem column — a band is at most four nodes
+     wide — so this page scrolls down and never across. */}}
+{{range .CARLOS.Bands}}
+<h4 class="archband">{{.Label}}</h4>
+<div class="archwrap">{{.SVG}}</div>
+{{end}}
 
 <h3>Boxes</h3>
 {{range .Boxes}}
@@ -124,7 +127,16 @@
 <p class="small">Everything else the account is carrying. The console has no
 first-hand knowledge of these — it can see them, and it cannot trace a path
 to any of them from a box it runs or the bucket it deploys from.</p>
-<div class="archwrap">{{$.ArchRestSVG}}</div>
+{{/* One picture per region, stacked down the page. Region is the
+     STRUCTURE here, not a word on a card: a box is the only thing on this
+     diagram that is really in a region, and everything else is drawn in the
+     band of the box it reaches (archregion.go). That is also what keeps
+     each picture inside the 64rem column — a band is at most four nodes
+     wide — so this page scrolls down and never across. */}}
+{{range .Rest.Bands}}
+<h4 class="archband">{{.Label}}</h4>
+<div class="archwrap">{{.SVG}}</div>
+{{end}}
 {{range .Rest.Groups}}
 <h3>{{.Title}}</h3>
 {{template "archtable" .}}

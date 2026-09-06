@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -250,8 +252,23 @@ func TestArchitectureDrawsBothEstates(t *testing.T) {
 	if strings.Contains(body, "legacy") || strings.Contains(body, "Legacy") {
 		t.Errorf("the second bank must not be named for one deployment's history:\n%s", body)
 	}
-	if n := strings.Count(body, `class="archsvg"`); n != 2 {
-		t.Errorf("page draws %d diagrams, want 2 — one per estate", n)
+	// One diagram per REGION BAND, each under its own heading — not one per
+	// estate. That is what makes the page scroll down instead of across, so
+	// a page that had quietly gone back to one picture per estate would draw
+	// the same content and be the bug this shape exists to fix.
+	bands := strings.Count(body, `<h4 class="archband">`)
+	if bands < 2 {
+		t.Fatalf("page draws %d bands — a page back to one picture per estate is the bug this shape exists to fix:\n%s", bands, body)
+	}
+	if n := strings.Count(body, `class="archsvg"`); n != bands {
+		t.Errorf("page draws %d diagrams under %d band headings — every band has exactly one picture", n, bands)
+	}
+	// Every drawn picture fits the console's 64rem main column, which is the
+	// whole user-visible point: the page grows downwards, never sideways.
+	for _, w := range regexp.MustCompile(`<svg class="archsvg" width="(\d+)"`).FindAllStringSubmatch(body, -1) {
+		if px, _ := strconv.Atoi(w[1]); px > 1024 {
+			t.Errorf("a band is %dpx wide — the page would scroll sideways", px)
+		}
 	}
 }
 
