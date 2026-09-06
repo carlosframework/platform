@@ -91,6 +91,8 @@
 //     free text chosen by the operator, never derived from cloud metadata —
 //     the public commitment is a human-readable region, not a specific
 //     datacenter.
+//   - CARLOS_SYSTEM_CHANNEL — platform channel this box follows for
+//     self-update, canary|stable (default stable).
 //   - STATUS_HOST / STATUS_PUBLIC — NOT read anywhere in this file. They
 //     gate whether ops/tofu fronts the bucket's published status/ prefix
 //     with a public hostname; recorded here only so the fleet status
@@ -155,6 +157,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -2316,6 +2319,9 @@ func statusLoop(reg *registry.Registry) {
 			Load1:         readLoad1(),
 			DiskFreeBytes: readDiskFreeBytes(),
 			Release:       version.Build,
+			Platform:      runtime.GOOS + "-" + runtime.GOARCH,
+			SystemChannel: systemChannel(os.Getenv),
+			System:        systemStateProbe(release.OptDir()),
 			Tunnel:        tunnelState(),
 			// The edge's probe table, read WHOLE every tick (never merged
 			// with the last one), so a route this box has stopped probing
