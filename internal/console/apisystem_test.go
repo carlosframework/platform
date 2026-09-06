@@ -12,7 +12,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,14 @@ import (
 // points the fixture's console at it.
 func systemFeed(t *testing.T, fx *consoleFixture, assets map[string][]byte) {
 	t.Helper()
+	systemFeedHeld(t, fx, assets, nil)
+}
+
+// systemFeedHeld is systemFeed with a gate on /latest.txt: while hold is open
+// the feed never answers, so a promote that has to resolve "latest" stays in
+// flight for as long as the test needs it to.
+func systemFeedHeld(t *testing.T, fx *consoleFixture, assets map[string][]byte, hold <-chan struct{}) {
+	t.Helper()
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	var sums strings.Builder
 	for name, body := range assets {
@@ -33,7 +43,12 @@ func systemFeed(t *testing.T, fx *consoleFixture, assets map[string][]byte) {
 	}
 	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(sums.String())))
 	mux := http.NewServeMux()
-	mux.HandleFunc("/latest.txt", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "v0.18.0") })
+	mux.HandleFunc("/latest.txt", func(w http.ResponseWriter, r *http.Request) {
+		if hold != nil {
+			<-hold
+		}
+		fmt.Fprintln(w, "v0.18.0")
+	})
 	mux.HandleFunc("/dl/v0.18.0/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, sums.String()) })
 	mux.HandleFunc("/dl/v0.18.0/SHA256SUMS.txt.sig", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, sig) })
 	for name, body := range assets {
@@ -187,6 +202,129 @@ func TestSystemUpdateMirrorsSignsAndBumps(t *testing.T) {
 	}
 }
 
+// TestSystemUpdateIsOnePromotePerChannel: a promote holds a whole platform
+// binary in the heap, and the door is reachable by a script. One at a time
+// per channel, and the second caller is told which job to watch rather than
+// being handed a parallel one.
+func TestSystemUpdateIsOnePromotePerChannel(t *testing.T) {
+	fx := newConsoleFixture(t)
+	hold := make(chan struct{})
+	var once sync.Once
+	unhold := func() { once.Do(func() { close(hold) }) }
+	defer unhold() // the feed server's Close waits on in-flight requests
+	systemFeedHeld(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")}, hold)
+	seedBox(t, fx, "ie", "linux-arm64", "canary", "v0.17.0")
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-one")
+
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary"}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("first update = %d %v", st, out)
+	}
+	first := str(t, out, "job")
+
+	// The slot is claimed by the handler, before the goroutine runs, so this
+	// needs no sleep to be deterministic.
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary"}, owner)
+	if st != http.StatusConflict {
+		t.Fatalf("second update on a busy channel = %d %v, want 409", st, out)
+	}
+	if str(t, out, "job") != first {
+		t.Errorf("409 named job %q, want the running one %q", str(t, out, "job"), first)
+	}
+	// A DIFFERENT channel is not blocked by canary's promote.
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "stable"}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update on the other channel = %d %v, want 200", st, out)
+	}
+	stable := str(t, out, "job")
+
+	unhold()
+	// Both jobs mirror the SAME artifact key concurrently — one wins the
+	// create-only Put and the other must read it back and agree, not report
+	// a conflict the operator did not cause.
+	for _, id := range []string{first, stable} {
+		if job := waitJob(t, fx, owner, id); job["error"] != "" {
+			t.Fatalf("job %s: %v", id, job)
+		}
+	}
+	// The slot is handed back before the job is marked done, so an operator
+	// who watched it finish can promote again immediately.
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary"}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update after the first finished = %d %v, want 200", st, out)
+	}
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != "" {
+		t.Fatalf("re-promote after the slot was handed back: %v", job)
+	}
+}
+
+// TestSystemUpdateRefusesWhenFleetsAreUnreadable: which platforms to mirror
+// is derived from what the fleet reports, so a fleet this console cannot
+// enumerate is not a fleet to quietly leave out — those boxes would never
+// find a binary to adopt. The promote refuses and says why.
+func TestSystemUpdateRefusesWhenFleetsAreUnreadable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+	seedBox(t, fx, "ie", "linux-arm64", "canary", "v0.17.0")
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-fleeterr")
+	fx.srv.cfg.Registry = filepath.Join(t.TempDir(), "gone.db")
+
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary"}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update = %d %v", st, out)
+	}
+	job := waitJob(t, fx, owner, str(t, out, "job"))
+	e, _ := job["error"].(string)
+	if !strings.Contains(e, "cannot list fleets") {
+		t.Fatalf("job error = %q, want a refusal naming the fleet listing", e)
+	}
+	if _, _, err := release.GetSystemPointer(context.Background(), fx.rel, fx.pub, "router", "canary"); err == nil {
+		t.Error("the pointer moved even though the platform set was unknown")
+	}
+
+	// The STATUS read degrades instead: the boxes that did answer, plus the
+	// flag that says the list is short.
+	st, out = getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
+	if st != http.StatusOK {
+		t.Fatalf("status = %d %v", st, out)
+	}
+	if out["partial"] != true {
+		t.Errorf("status partial = %v, want true when a fleet could not be listed", out["partial"])
+	}
+	if boxes, _ := out["boxes"].([]any); len(boxes) != 1 {
+		t.Errorf("status boxes = %v, want the platform's own box still shown", out["boxes"])
+	}
+}
+
+// TestSystemStatusNamesAnUnverifiablePointer: null means "never promoted"
+// and nothing else. A pointer that exists but does not verify is the one
+// thing an operator most needs to see, so it must not render as the one
+// thing they would scroll past.
+func TestSystemStatusNamesAnUnverifiablePointer(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-tampered")
+	key := release.SystemPointerKey("router", "canary")
+	if _, err := fx.rel.Put(context.Background(), key, []byte(`{"payload":"bm90LWEtcG9pbnRlcg==","sig":"AAAA"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	st, out := getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
+	if st != http.StatusOK {
+		t.Fatalf("status = %d %v", st, out)
+	}
+	p, _ := out["pointers"].(map[string]any)
+	canary, ok := p["canary"].(map[string]any)
+	if !ok {
+		t.Fatalf("canary pointer = %v, want an object carrying the error (null would read as never promoted)", p["canary"])
+	}
+	if e, _ := canary["error"].(string); e == "" {
+		t.Errorf("canary pointer = %v, want an error naming the refusal", canary)
+	}
+	// stable really has never been promoted, and that IS null.
+	if p["stable"] != nil {
+		t.Errorf("stable pointer = %v, want null", p["stable"])
+	}
+}
+
 func TestSystemUpdateFromAnUpload(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-upload")
@@ -269,5 +407,38 @@ func TestSystemStatusAndRollback(t *testing.T) {
 	}
 	if st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]string{"channel": "canary"}, owner); st != http.StatusConflict {
 		t.Fatalf("second rollback = %d %v (nothing left in history)", st, out)
+	}
+	// Rollback validates what it is asked to rewind, exactly as update
+	// validates what it is asked to write — both arguments become part of an
+	// object key.
+	for _, body := range []map[string]string{{"channel": "edge"}, {"channel": ""}, {"channel": "canary", "component": "../etc"}} {
+		if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/rollback", body, owner); st != http.StatusBadRequest {
+			t.Errorf("rollback %v = %d %v, want 400", body, st, out)
+		}
+	}
+}
+
+// TestSystemFeedIsAllThreeFieldsOrNone: a half-configured feed would fetch
+// one publisher's binaries and check them against another's key, which fails
+// as "the release is corrupt" rather than as "this console is misconfigured".
+func TestSystemFeedIsAllThreeFieldsOrNone(t *testing.T) {
+	fx := newConsoleFixture(t)
+	def := publicrelease.Default()
+	full := publicrelease.Feed{LatestURL: "https://x/latest.txt", DownloadBase: "https://x/dl", PubKey: "k"}
+	for _, c := range []struct {
+		name string
+		cfg  publicrelease.Feed
+		want publicrelease.Feed
+	}{
+		{"unset", publicrelease.Feed{}, def},
+		{"all three", full, full},
+		{"base only", publicrelease.Feed{DownloadBase: full.DownloadBase}, def},
+		{"base and key, no latest", publicrelease.Feed{DownloadBase: full.DownloadBase, PubKey: full.PubKey}, def},
+		{"key only", publicrelease.Feed{PubKey: full.PubKey}, def},
+	} {
+		fx.srv.cfg.SystemFeed = c.cfg
+		if got := fx.srv.systemFeed(); got != c.want {
+			t.Errorf("%s: systemFeed() = %+v, want %+v", c.name, got, c.want)
+		}
 	}
 }

@@ -731,15 +731,18 @@ type Server struct {
 	// TTL can be proven without a bucket, the same way storeSizer and
 	// ceCosts stand in for AWS above.
 	foldEdgeIPs func(ctx context.Context) []string
-	// The `carlos system` promote's two in-memory registries (apisystem.go):
-	// systemJobs is the running/finished update jobs an operator polls, and
-	// systemUploads is the single upload slot a `--file` promote parks its
-	// bytes in between the PUT that carries them and the job that consumes
-	// them. Both are process-lifetime and deliberately NOT durable: a
-	// console restart loses a job's step list, and re-running the promote is
-	// the recovery, because every step of it is idempotent.
+	// The `carlos system` promote's in-memory registries (apisystem.go):
+	// systemJobs is the running/finished update jobs an operator polls,
+	// systemRunning is "<component>/<channel>" -> the id of the job holding
+	// that channel's one in-flight slot, and systemUploads is the single
+	// upload slot a `--file` promote parks its bytes in between the PUT that
+	// carries them and the job that consumes them. All three are
+	// process-lifetime and deliberately NOT durable: a console restart loses
+	// a job's step list, and re-running the promote is the recovery, because
+	// every step of it is idempotent.
 	systemMu      sync.Mutex
 	systemJobs    map[string]*systemJob
+	systemRunning map[string]string
 	systemUploads map[string]systemUpload
 }
 
