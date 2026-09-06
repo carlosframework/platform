@@ -7,15 +7,11 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -26,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -94,28 +91,20 @@ func updateCachePath() (string, error) {
 	return filepath.Join(home, ".carlos", "update-check.json"), nil
 }
 
+// updateFeed builds the publicrelease.Feed from this package's vars, at
+// call time — never cached — so update_test.go's repointing of the vars
+// (a fresh httptest server per test) always reaches the feed it expects.
+func updateFeed() publicrelease.Feed {
+	return publicrelease.Feed{LatestURL: updateLatestURL, DownloadBase: updateDownloadBase, PubKey: cliUpdatePubKey}
+}
+
 // fetchLatest asks the apt site which release is current. One small GET
 // with its own short deadline — the caller is done with its real work, and
 // a slow feed must cost nobody anything.
 func fetchLatest(timeout time.Duration) (string, error) {
-	client := &http.Client{Timeout: timeout}
-	res, err := client.Get(updateLatestURL)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("latest.txt: status %d", res.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 128))
-	if err != nil {
-		return "", err
-	}
-	tag := strings.TrimSpace(string(raw))
-	if !releaseBuild(tag) {
-		return "", fmt.Errorf("latest.txt: %q is not a release tag", tag)
-	}
-	return tag, nil
+	f := updateFeed()
+	f.Client = &http.Client{Timeout: timeout}
+	return f.Latest(context.Background())
 }
 
 // maybeUpdateHint prints the one-line "a newer carlos exists" nudge after
@@ -294,38 +283,9 @@ func windowsAsset() string {
 // writes, so no failure can leave half a binary answering `carlos`.
 func selfReplace(exe, latest string) error {
 	asset := fmt.Sprintf("carlos-%s-%s", runtime.GOOS, runtime.GOARCH)
-	sums, err := fetchUpdateFile(latest, "SHA256SUMS.txt", 1<<20)
+	binData, _, err := updateFeed().Asset(context.Background(), latest, asset, 256<<20)
 	if err != nil {
 		return err
-	}
-	sig, err := fetchUpdateFile(latest, "SHA256SUMS.txt.sig", 4096)
-	if err != nil {
-		return fmt.Errorf("%v (a release without a signed checksum list predates carlos update)", err)
-	}
-	pub, err := base64.StdEncoding.DecodeString(cliUpdatePubKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return errors.New("embedded update key is invalid — this binary cannot self-update")
-	}
-	rawSig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sig)))
-	if err != nil || !ed25519.Verify(ed25519.PublicKey(pub), sums, rawSig) {
-		return errors.New("SHA256SUMS.txt signature does not verify — refusing the download")
-	}
-	wantSum := ""
-	for _, line := range strings.Split(string(sums), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == asset {
-			wantSum = fields[0]
-		}
-	}
-	if wantSum == "" {
-		return fmt.Errorf("no %s in the release's checksum list", asset)
-	}
-	binData, err := fetchUpdateFile(latest, asset, 256<<20)
-	if err != nil {
-		return err
-	}
-	if got := hex.EncodeToString(func() []byte { s := sha256.Sum256(binData); return s[:] }()); got != wantSum {
-		return fmt.Errorf("%s does not match its signed checksum — refusing to install it", asset)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(exe), ".carlos-update-*")
 	if err != nil {
@@ -353,17 +313,4 @@ func selfReplace(exe, latest string) error {
 			strings.TrimSpace(string(out)), latest)
 	}
 	return os.Rename(tmp.Name(), exe)
-}
-
-func fetchUpdateFile(tag, name string, limit int64) ([]byte, error) {
-	client := &http.Client{Timeout: 5 * time.Minute}
-	res, err := client.Get(updateDownloadBase + "/" + tag + "/" + name)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: status %d", name, res.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(res.Body, limit))
 }
