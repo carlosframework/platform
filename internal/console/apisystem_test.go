@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -267,7 +268,14 @@ func TestSystemUpdateRefusesWhenFleetsAreUnreadable(t *testing.T) {
 	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
 	seedBox(t, fx, "ie", "linux-arm64", "canary", "v0.17.0")
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-fleeterr")
-	fx.srv.cfg.Registry = filepath.Join(t.TempDir(), "gone.db")
+	// A registry that EXISTS and cannot be opened — a directory where the
+	// database should be. Not a missing path: a path that is not there yet is
+	// an ordinary console with no fleets, which the sibling test covers.
+	broken := filepath.Join(t.TempDir(), "registry.db")
+	if err := os.Mkdir(broken, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.Registry = broken
 
 	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary"}, owner)
 	if st != http.StatusOK {
@@ -293,6 +301,46 @@ func TestSystemUpdateRefusesWhenFleetsAreUnreadable(t *testing.T) {
 	}
 	if boxes, _ := out["boxes"].([]any); len(boxes) != 1 {
 		t.Errorf("status boxes = %v, want the platform's own box still shown", out["boxes"])
+	}
+}
+
+// TestSystemUpdateWithNoRegistryHasNoFleets: a console with no route registry
+// — cfg.Registry unset, or the file not created yet — is an ordinary console
+// with no fleets, not one whose fleets are unreadable. It must be able to
+// promote, and its status must not claim to be short of anything.
+func TestSystemUpdateWithNoRegistryHasNoFleets(t *testing.T) {
+	for _, c := range []struct{ name, registry string }{
+		{"unset", ""},
+		{"not created yet", filepath.Join(t.TempDir(), "never-made.db")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+			owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-noreg-"+strings.ReplaceAll(c.name, " ", "-"))
+			fx.srv.cfg.Registry = c.registry
+
+			st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary"}, owner)
+			if st != http.StatusOK {
+				t.Fatalf("update = %d %v", st, out)
+			}
+			if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != "" {
+				t.Fatalf("job: %v", job)
+			}
+			p, _, err := release.GetSystemPointer(context.Background(), fx.rel, fx.pub, "router", "canary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := p.Current.Artifacts["linux-arm64"]; !ok {
+				t.Fatalf("artifacts = %+v, want linux-arm64 mirrored", p.Current.Artifacts)
+			}
+			st, out = getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
+			if st != http.StatusOK {
+				t.Fatalf("status = %d %v", st, out)
+			}
+			if out["partial"] != false {
+				t.Errorf("status partial = %v, want false — no registry is no fleets, not unreadable ones", out["partial"])
+			}
+		})
 	}
 }
 
