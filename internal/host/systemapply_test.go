@@ -671,6 +671,11 @@ func TestApplyRollsBackWhenTheGateFails(t *testing.T) {
 	if !strings.Contains(joined, "systemctl disable --now carlos-new-only.path") {
 		t.Error("added unit not disabled")
 	}
+	// The install already staged carlos.prev; the rollback reuses it rather
+	// than re-running a bootstrap on a box that is already unhealthy.
+	if n := strings.Count(joined, "run carlos.prev bootstrap"); n != 1 {
+		t.Errorf("carlos.prev bootstrapped %d times, want 1:\n%s", n, joined)
+	}
 	// reset-failed precedes the rollback's restart too, and the previous
 	// plan is armed afterwards.
 	i := strings.LastIndex(joined, "systemctl reset-failed carlos-edge")
@@ -701,8 +706,11 @@ func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
 		t.Fatal(".prev damaged")
 	}
 	// A second apply of a NEW version must not refresh .prev from the
-	// unproven disk binary.
-	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos v1\n" // rollback restored v1 on disk
+	// unproven disk binary. The box a failed rollback leaves behind is the
+	// one that makes that matter: applied.json still names v1, and the v2
+	// that never passed a gate is what is on disk.
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos v2\n"
 	os.Remove(systemRequestPath(f.a.dataDir))
 	f.promote("v3", []byte("#!/bin/sh\necho carlos v3\n"), false)
 	f.answer["version:"+filepath.Join(f.a.stagingDir(), "carlos")] = "carlos v3\n"
@@ -795,7 +803,39 @@ func TestRecoveryFinishesForwardFromGated(t *testing.T) {
 }
 
 func TestRecoveryRemovesTheJournalLast(t *testing.T) {
-	// A restart that fails mid-recovery leaves the journal for the next run.
+	// The restore is done and the result is the last thing before the
+	// journal goes: a restart that fails after the files are back leaves
+	// both the journal and no result at all for the next run to redo.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseInstalled, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	f.edgeStartedThisBoot = true
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			return "", errors.New("job for carlos-edge.service failed")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), true); err == nil {
+		t.Fatal("a failed recovery must exit non-zero")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed although recovery did not complete")
+	}
+	if r := f.result(); r != nil {
+		t.Fatalf("result written before the restart was issued: %+v", r)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("the restore itself did not happen")
+	}
+}
+
+func TestRecoveryKeepsTheJournalWhenTheRestoreFails(t *testing.T) {
+	// systemd will not reload, so the units are not back: the journal stays
+	// open and the next run recovers again.
 	f, _ := applyHappy(t)
 	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
@@ -812,5 +852,143 @@ func TestRecoveryRemovesTheJournalLast(t *testing.T) {
 	}
 	if j, _ := readSystemJournal(f.a.optDir); j == nil {
 		t.Fatal("journal removed although recovery did not complete")
+	}
+}
+
+func TestRecoveryAnswersTheJournalsVersionNotALaterRequest(t *testing.T) {
+	// The agent has moved on to v3 while a v2 apply lay interrupted. The
+	// result belongs to v2 — v3 has not been tried at all.
+	f, _ := applyHappy(t)
+	started := f.now
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: started}, 0o600)
+	v3 := f.promote("v3", []byte("#!/bin/sh\necho carlos v3\n"), false)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Version != "v2" || !r.PromotedAt.Equal(started) {
+		t.Fatalf("result = %+v, want the v2 the journal names at %s", r, started)
+	}
+	if r.PromotedAt.Equal(v3.PromotedAt) {
+		t.Fatal("the recovery answered for the request the agent wrote later")
+	}
+}
+
+func TestRecoveryFromGatedRollsBackWhenTheBinaryIsNotTheGatedOne(t *testing.T) {
+	// The journal says v2 passed its gate, but v1 is on disk: whatever put
+	// it there, this is a pre-gate state and going forward would record an
+	// apply of a build that is not installed.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseGated, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil {
+		t.Fatalf("applied.json written for a build that is not on disk: %+v", ap)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestRollbackThatCannotRestoreKeepsTheJournalForTheNextRun(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.edgeUp = false
+	prevDir := filepath.Join(f.a.stagingDir(), "prev")
+	prevPlan := f.answer["plan:"+systemPrevPath(f.a.optDir)]
+	stops := 0
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		// The rollback's own quiesce: by then the staging is gone and
+		// carlos.prev will not bootstrap, so the restore stops after the
+		// binary and before the units.
+		if args[0] == "stop" {
+			if stops++; stops == 2 {
+				os.RemoveAll(prevDir)
+				delete(f.answer, "plan:"+systemPrevPath(f.a.optDir))
+			}
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("a failed rollback must exit non-zero")
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRollbackFailed {
+		t.Fatalf("result = %+v", r)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed although the restore never finished")
+	}
+	units := filepath.Join(f.a.etcDir, "systemd", "system")
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err != nil {
+		t.Fatal("precondition: the failed build's units are what is still installed")
+	}
+	// The next run recovers what the rollback could not: the bootstrap
+	// works again, and the previous build's units go back.
+	f.answer["plan:"+systemPrevPath(f.a.optDir)] = prevPlan
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err == nil {
+		t.Error("added unit survived the recovery")
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-old-only.timer")); err != nil {
+		t.Error("removed unit not restored by the recovery")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Error("journal left open after a complete recovery")
+	}
+}
+
+func TestARecoveredRunDoesNotThenApplyTheRequest(t *testing.T) {
+	// The v2 request is still on disk, and the recovery has just rolled v2
+	// back. Applying it again in the same run would overwrite the result
+	// the agent is waiting for and restart the edge a second time.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack {
+		t.Fatalf("result = %+v", r)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil {
+		t.Fatalf("the request was applied on top of the recovery: %+v", ap)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("the binary is not the one the recovery restored")
+	}
+}
+
+func TestARolledBackTupleIsNotAppliedAgain(t *testing.T) {
+	f, req := applyHappy(t)
+	results := filepath.Join(systemRootDir(f.a.optDir), "result.json")
+	writeJSONDurable(results, systemResult{Channel: "stable", Version: req.Version, PromotedAt: req.PromotedAt,
+		Outcome: systemOutcomeRolledBack, Reason: "gate: carlos-edge is failed", At: f.now}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("a build that already rolled back here was applied again: %v", f.calls)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack {
+		t.Fatalf("result = %+v, the standing outcome must be left alone", r)
+	}
+	// A refusal is not terminal: the same tuple is tried again.
+	writeJSONDurable(results, systemResult{Channel: "stable", Version: req.Version, PromotedAt: req.PromotedAt,
+		Outcome: systemOutcomeRefused, Reason: "seen.json unreadable", At: f.now}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v, a refused tuple must stay retryable", r)
 	}
 }
