@@ -393,6 +393,9 @@ func applyHappy(t *testing.T) (*applyFixture, systemRequest) {
 	f.answer["version:"+staged] = "carlos v2\n"
 	f.answer["plan:"+staged] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service","carlos-new-only.path"],"inert":["carlos-restore-verify.timer"]}`
 	f.answer["units:"+staged] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-new-only.path"
+	// The unit v1 owns and v2 drops is on the box, so removing it is a
+	// thing that can be seen to happen — or not to.
+	os.WriteFile(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-old-only.timer"), []byte("[Unit]\n# v1\n"), 0o644)
 	// .prev, once made, answers as v1 and stages v1's units.
 	prev := systemPrevPath(f.a.optDir)
 	f.answer["version:"+prev] = "carlos v1\n"
@@ -445,7 +448,7 @@ func TestApplyInstallsGatesArmsAndRecords(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.a.etcDir, "tmpfiles.d", "carlos.conf")); err != nil {
 		t.Error("tmpfiles not installed")
 	}
-	if _, err := os.Stat(filepath.Join(f.a.etcDir, "registry.db")); err == nil {
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "data", "registry.db")); err == nil {
 		t.Error("staging data/ copied")
 	}
 	// Order of the systemctl calls is the spec.
@@ -539,5 +542,84 @@ func TestApplyPrevUnitsComeFromPrevNotFromDisk(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("prev units not staged from carlos.prev:\n%s", strings.Join(f.calls, "\n"))
+	}
+	// And units_removed follows from that set: v0's timer goes, and the
+	// on-disk v1's — a build nothing here is restoring — is left alone.
+	if !f.called("systemctl disable --now carlos-v0-only.timer") {
+		t.Errorf("carlos-v0-only.timer not removed:\n%s", strings.Join(f.calls, "\n"))
+	}
+	if f.called("systemctl disable --now carlos-old-only.timer") {
+		t.Errorf("removed a unit computed against the on-disk build:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+func TestApplyPrevIsRefreshedWhenAppliedNamesTheDisk(t *testing.T) {
+	// The ordinary box: applied.json names the binary that is on disk, so
+	// that binary passed a gate here and is the one to fall back to.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatalf(".prev = %q, want the v1 the box had applied", prev)
+	}
+}
+
+func TestApplyPrevIsLeftAloneWhenNothingWasEverApplied(t *testing.T) {
+	// No applied.json, but a .prev exists: the box's history is unknown, so
+	// the untested disk binary does not get to become the fallback.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	f.answer["version:"+systemPrevPath(f.a.optDir)] = "carlos v0\n"
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v0") {
+		t.Fatalf(".prev = %q, want the v0 that was already there", prev)
+	}
+}
+
+func TestApplyGateDemandsZeroRestartsNotJustAStillOne(t *testing.T) {
+	// The edge crashed once and then settled: nothing moves across the
+	// soak, but NRestarts is not 0 and the build is not one to keep.
+	f, req := applyHappy(t)
+	f.nrestarts = "1"
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("an edge that had already crash-restarted passed the gate")
+	}
+	r := f.result()
+	if r == nil || !r.matches("stable", "v2", req.PromotedAt) || r.Outcome == systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestApplyRecordsAnArmingFailureAgainstTheApply(t *testing.T) {
+	// The gate passed, so the roll stands; but `enable` is one batched
+	// call, and a box left unarmed must not look like a clean apply.
+	f, req := applyHappy(t)
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "enable" {
+			orig(args...)
+			return "", errors.New("Failed to enable unit carlos-new-only.path")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	if !strings.Contains(r.Reason, "armed with errors") {
+		t.Fatalf("reason = %q, want the arming failure recorded", r.Reason)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap == nil || ap.Version != "v2" {
+		t.Fatalf("applied = %+v (the gate passed; the roll stands)", ap)
 	}
 }

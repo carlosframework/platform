@@ -3,6 +3,7 @@ package host
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -125,10 +126,13 @@ func systemRootDir(optDir string) string    { return filepath.Join(optDir, "syst
 func systemPrevPath(optDir string) string   { return filepath.Join(optDir, "carlos.prev") }
 func systemBinaryPath(optDir string) string { return filepath.Join(optDir, "carlos") }
 
-// writeFileDurable: temp, fsync, rename, directory fsync. A crash leaves the
-// old file or the new one, never a torn one, and the rename itself is on
-// disk before the caller's next step depends on it.
-func writeFileDurable(path string, data []byte, mode os.FileMode) (err error) {
+// writeDurable is the one durable-write protocol on this box: fn fills
+// <path>.tmp, which is fsynced, renamed over path, and the directory
+// fsynced. A crash leaves the old file or the new one, never a torn one,
+// and the rename itself is on disk before the caller's next step depends
+// on it. A failure anywhere leaves the temp file behind no more than the
+// target: it is removed.
+func writeDurable(path string, mode os.FileMode, fn func(io.Writer) error) (err error) {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
@@ -140,7 +144,7 @@ func writeFileDurable(path string, data []byte, mode os.FileMode) (err error) {
 			os.Remove(tmp)
 		}
 	}()
-	if _, err = f.Write(data); err != nil {
+	if err = fn(f); err != nil {
 		return err
 	}
 	if err = f.Chmod(mode); err != nil {
@@ -155,7 +159,21 @@ func writeFileDurable(path string, data []byte, mode os.FileMode) (err error) {
 	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
-	d, err := os.Open(filepath.Dir(path))
+	return syncDir(filepath.Dir(path))
+}
+
+func writeFileDurable(path string, data []byte, mode os.FileMode) error {
+	return writeDurable(path, mode, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// syncDir fsyncs a directory, so a rename into it is on disk. What a
+// failure means is the caller's to decide: after a recorded apply it is a
+// line in the log, before one it is a reason to stop.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
