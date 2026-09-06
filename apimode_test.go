@@ -85,7 +85,7 @@ func TestResolveModeDirWins(t *testing.T) {
 }
 
 func TestResolveModeAPI(t *testing.T) {
-	useTempCredentials(t)
+	useIsolatedConfig(t)
 	clearDeploymentEnv(t)
 
 	f, _ := loadCredentials()
@@ -113,7 +113,7 @@ func TestResolveModeAPI(t *testing.T) {
 }
 
 func TestResolveModeNothing(t *testing.T) {
-	useTempCredentials(t)
+	useIsolatedConfig(t)
 	clearDeploymentEnv(t)
 	forceTerminal(t, false) // pin: this asserts the NON-interactive refusal
 
@@ -137,7 +137,7 @@ func TestResolveModeNothing(t *testing.T) {
 // all, and deserves a message that says so instead of offering to set up
 // direct mode from scratch.
 func TestResolveModeExpiredCredentialOnly(t *testing.T) {
-	useTempCredentials(t)
+	useIsolatedConfig(t)
 	clearDeploymentEnv(t)
 	forceTerminal(t, false) // pin: this asserts the NON-interactive refusal
 
@@ -771,7 +771,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 
 	s := newTestSession(ts.URL)
 	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"a.example.com", "", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
+		"a.example.com", "", "", "", "", []string{"10.0.0.1:8090", "10.0.0.2:8090"},
 		&instanceProbeReq{Path: "/healthz", Status: 200})
 	if err != nil {
 		t.Fatalf("instanceCreate: %v", err)
@@ -799,7 +799,7 @@ func TestInstanceCreateSendsAddrsAndProbe(t *testing.T) {
 	// No addrs/probe given at all: neither key crosses the wire.
 	gotBody = ""
 	if _, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"b.example.com", "", "", "", nil, nil); err != nil {
+		"b.example.com", "", "", "", "", nil, nil); err != nil {
 		t.Fatalf("instanceCreate (no addrs/probe): %v", err)
 	}
 	if strings.Contains(gotBody, "addrs") || strings.Contains(gotBody, "probe") {
@@ -2873,7 +2873,7 @@ func TestAPISessionConfigApplyUnsetBody(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	removed, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+	res, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
 		Environment: "",
 		Unset:       []string{"OLD_KEY", "ALSO_MISSING"},
 	})
@@ -2885,8 +2885,14 @@ func TestAPISessionConfigApplyUnsetBody(t *testing.T) {
 	}
 	// removed is the server's ACTUAL count, never the argument count — two
 	// keys were asked for, only one was really removed.
-	if removed != 1 {
-		t.Fatalf("removed = %d, want 1 (the server's count, not len(Unset)==2)", removed)
+	if res.Removed != 1 {
+		t.Fatalf("removed = %d, want 1 (the server's count, not len(Unset)==2)", res.Removed)
+	}
+	// A response with no "restart" key at all leaves Restart nil — the
+	// "console said nothing" state, which the CLI renders as silence rather
+	// than as "nothing needs restarting".
+	if res.Restart != nil {
+		t.Fatalf("Restart = %+v, want nil for a response that omits the field", res.Restart)
 	}
 }
 
@@ -3760,7 +3766,7 @@ func TestAPISessionInstanceCreateSendsKind(t *testing.T) {
 			defer ts.Close()
 
 			rec, err := newTestSession(ts.URL).instanceCreate(context.Background(),
-				apiAcct{Seg: "bab"}, "mysite", "mysite.bab.oncarlos.test", "", "edge", tc.kind, nil, nil)
+				apiAcct{Seg: "bab"}, "mysite", "mysite.bab.oncarlos.test", "", "edge", tc.kind, "", nil, nil)
 			if err != nil {
 				t.Fatalf("instanceCreate: %v", err)
 			}

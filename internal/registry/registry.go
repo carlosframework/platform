@@ -121,9 +121,21 @@ type Route struct {
 	// routing, and the edge has no reason to reload for one.
 	Caps string
 
-	Hibernate   bool
-	Canary      bool
-	Replication string // "" | "stream" | "batched" | "daily"
+	Hibernate bool
+	Canary    bool
+	// Replication is the route's litestream sync class — the rung of the
+	// replication ladder its database is replicated on. The vocabulary is
+	// the four Replication* constants below, and internal/activator maps it
+	// to a real sync interval on every wake. "" is not a fifth rung: it is
+	// the pre-ladder default, and it deliberately buys what stream buys, so
+	// a registry written before the column existed keeps its behaviour.
+	//
+	// Upsert PRESERVES a non-empty value (see its doc comment), which is
+	// what stops the provisioning reconciler — which mints routes from
+	// instance records, and records carry no replication class — from
+	// silently returning an operator's `daily` route to the default within
+	// seconds of the next serial bump.
+	Replication string
 	NextDue     int64
 	StatusNamed bool // publish this route's app by name on the status page — the app's own opt-in
 
@@ -303,6 +315,45 @@ func ValidUnitName(name string) bool {
 	return name == "" || unitNameRe.MatchString(name)
 }
 
+// The replication ladder — the vocabulary of the routes.replication column,
+// and the ONE place it is written down. internal/activator maps these to
+// litestream sync intervals; `carlos route --replication` is the door that
+// sets one. They lived only in the activator, unexported, for as long as
+// nothing could set the column (discussion #10): three named rungs, one of
+// them reachable, and it was the most expensive one.
+const (
+	// ReplicationDefault is the unset column. It buys what ReplicationStream
+	// buys — change-driven ~1s sync — so a registry written before the ladder
+	// existed behaves exactly as it did. It is the pre-ladder default rather
+	// than a rung anyone chooses.
+	ReplicationDefault = ""
+	// ReplicationStream syncs on change, ~1s. Loss window: seconds.
+	ReplicationStream = "stream"
+	// ReplicationBatched syncs at most every 5m. Loss window: minutes.
+	ReplicationBatched = "batched"
+	// ReplicationDaily syncs at wake and every 24h. Loss window: up to a day.
+	ReplicationDaily = "daily"
+)
+
+// ReplicationClasses lists the rungs an operator may set, in order of
+// decreasing durability. ReplicationDefault is absent on purpose: it is what
+// a route has before anyone chooses, and the way back to it is the CLI's
+// clear sentinel, not a name to type.
+func ReplicationClasses() []string {
+	return []string{ReplicationStream, ReplicationBatched, ReplicationDaily}
+}
+
+// ValidReplication reports whether class is a value this column may hold.
+// "" is valid: it is the column's default and the state a cleared route
+// returns to, exactly as ValidUnitName accepts "".
+func ValidReplication(class string) bool {
+	switch class {
+	case ReplicationDefault, ReplicationStream, ReplicationBatched, ReplicationDaily:
+		return true
+	}
+	return false
+}
+
 func Open(path string) (*Registry, error) {
 	d, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -415,6 +466,27 @@ CREATE TABLE IF NOT EXISTS wildcard_domains (
   account    TEXT NOT NULL DEFAULT '',
   app        TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL DEFAULT 0
+);`); err != nil {
+		return err
+	}
+	// route_paths is a derived table (the domains reconcile pass owns every
+	// row, materializing a claim's Paths map into it) — a plain CREATE TABLE
+	// IF NOT EXISTS, the same additive shape as route_aliases and
+	// wildcard_domains above, so existing DBs migrate on open with zero rows
+	// and no behaviour change.
+	//
+	// The key is the PAIR: `routes` has host as its primary key and must
+	// stay one row per hostname (that row owns the cert, the home box, the
+	// DNS state and the aliases), so a hostname's prefixes live here instead.
+	// prefix is a BARE segment — "paulca", never "/paulca".
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS route_paths (
+  host    TEXT NOT NULL,
+  prefix  TEXT NOT NULL,
+  target  TEXT NOT NULL,
+  account TEXT NOT NULL DEFAULT '',
+  app     TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (host, prefix)
 );`); err != nil {
 		return err
 	}
@@ -683,12 +755,12 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Seven columns are deliberately
+// Upsert inserts or updates a route by host. Eight columns are deliberately
 // not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
-// `seed`, `unit` and `fleet_box` all keep the existing row's value when the
-// incoming Route carries the zero one.
+// `seed`, `unit`, `fleet_box` and `replication` all keep the existing row's
+// value when the incoming Route carries the zero one.
 //
-// The reason is the same for all seven, and it is structural: a full-row
+// The reason is the same for all eight, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
 // provision pass's mint) builds its Route from what IT knows, and none of
 // them knows about the columns another feature owns. `environment` was the
@@ -713,12 +785,46 @@ func (r *Registry) Delete(host string) error {
 // the next promote would stamp X-Carlos-Version onto a console still serving
 // the old build, which is issue #110 returning silently.
 //
+// `replication` joined them when the ladder got a door (discussion #10) —
+// the same CASE as `environment`, but NOT, as an earlier draft of this
+// paragraph claimed, because the provisioning reconciler re-Upserts owned
+// rows. It does not: its only reg.Upsert is the mint branch (reconcile.go,
+// `case !ok`), and the owned branch converges through narrow setters
+// (convergeOwned, SetHibernate, SetSeed), exactly as the addrs/health
+// paragraph below already says. The domains reconciler's two Upserts are
+// mint-only too, guarded by byHost/hasApex. A reader who checks the old
+// claim finds it false and reasonably concludes the protection is
+// unnecessary, so it is worth stating what is actually true.
+//
+// The caller that really does Upsert over an EXISTING row is `carlos add`
+// (cli.go's runAdd — it prints "updated <host> (existing route)" when it
+// does). It builds its Route literal from flags alone, and it has no
+// replication flag: without this CASE, a re-add to restamp a unit or
+// repoint an addr would return an operator's `daily` route to the
+// every-second default, silently, at roughly 100x the S3 traffic the
+// setting was chosen to avoid. That is the same gap `environment` was
+// caught in and the same gap Addrs/Health/Steering are closed against at
+// the CLI's own door below.
+//
+// Against the two mint-only reconcilers the CASE is defensive rather than
+// load-bearing, and it stays that way deliberately: the rule for this
+// column is then identical to the seven beside it, so the NEXT full-row
+// Upsert caller — which will know nothing about replication either — is
+// covered before it is written rather than after it is diagnosed.
+//
 // An explicit non-zero value still wins in every case; clearing keeps
 // exactly one door per column, none of which goes through Upsert:
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
-// -unit -`), SetSeed, SetFleetBox, and for `provisioned` the row's own
-// deletion.
+// -unit -`), SetReplication (`carlos route -replication -`), SetSeed,
+// SetFleetBox, and for `provisioned` the row's own deletion.
+//
+// `replication` is the one column with a SECOND clearing door, and it is not
+// an operator's: SetHibernate clears it when a route stops hibernating,
+// because a rung is read only on the activator's wake path and describes
+// nothing on a route that no longer sleeps. This statement's own
+// `excluded.hibernate = 0` arm is that same rule reaching the full-row
+// callers. See SetHibernate for the whole of it.
 //
 // `addrs` and `health` (multi-upstream routing, issue #152) are, by
 // contrast, PLAIN overwrites — see their ON CONFLICT clause below — same as
@@ -763,6 +869,16 @@ func (r *Registry) Upsert(t Route) error {
 	if t.Kind == "" {
 		t.Kind = "instance"
 	}
+	// The replication invariant, INSERT half (the ON CONFLICT half is the
+	// `excluded.hibernate = 0` arm below): a non-empty class on a row that
+	// does not hibernate is a column that lies. Nothing reads it there —
+	// the activator's wake path is its only reader, and box-wide
+	// /etc/litestream.yml covers every non-hibernating database at its own
+	// interval — so a stored `daily` would be reported by `carlos routes`
+	// while the database was streamed every second. See SetHibernate.
+	if !t.Hibernate {
+		t.Replication = ""
+	}
 	b2i := func(b bool) int {
 		if b {
 			return 1
@@ -779,12 +895,13 @@ ON CONFLICT(host) DO UPDATE SET
   prev_version=excluded.prev_version, app=excluded.app, pool=excluded.pool,
   region=excluded.region, channel=excluded.channel,
   hibernate=excluded.hibernate, canary=excluded.canary,
-  replication=excluded.replication, next_due=excluded.next_due,
+  next_due=excluded.next_due,
   backing=excluded.backing, status_named=excluded.status_named,
   platform=excluded.platform, dns_status=excluded.dns_status,
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
   environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END,
+  replication=CASE WHEN excluded.hibernate = 0 THEN '' WHEN excluded.replication = '' THEN routes.replication ELSE excluded.replication END,
   caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END,
   tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
@@ -1011,6 +1128,39 @@ func (r *Registry) SetUnit(host, unit string) error {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service) or \"\" to clear", unit)
 	}
 	res, err := r.sql.Exec(`UPDATE routes SET unit = ? WHERE host = ?`, unit, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetReplication puts a route on a rung of the replication ladder, as a
+// narrow UPDATE for the reason SetChannel and SetUnit are: a
+// read-modify-write Upsert racing a deploy's SetVersions or the activator's
+// SetNextDue would clobber those columns.
+//
+// It validates, like SetUnit and unlike SetBacking: the value reaches
+// internal/activator's replicationSyncInterval, which answers an unknown
+// class with litestream's default — so `--replication dayly` would be
+// accepted, written, and discovered as a route that quietly never left the
+// most expensive rung. That is the failure the column's whole existence is
+// meant to end.
+//
+// "" is a legal value: it is the pre-ladder default a cleared route returns
+// to. It reaches here only from `carlos route --replication -`, never from
+// a full-row Upsert, which preserves the column instead.
+func (r *Registry) SetReplication(host, class string) error {
+	if !ValidReplication(class) {
+		return fmt.Errorf("replication %q: want one of %s, or \"\" for the default", class, strings.Join(ReplicationClasses(), ", "))
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET replication = ? WHERE host = ?`, class, host)
 	if err != nil {
 		return err
 	}
@@ -1357,12 +1507,36 @@ func (r *Registry) SetVersions(host, ver, prev string) error {
 }
 
 // SetHibernate flips the per-host hibernation opt-in as a narrow UPDATE.
+// Turning hibernation OFF also clears `replication`, and that is the point
+// of doing it here rather than in each caller. The replication class is read
+// in exactly one place — the activator's wake path — and box-wide
+// /etc/litestream.yml deliberately covers every NON-hibernating database at
+// its own interval (internal/ops/litestream.go, ops.FleetDBsWithSkipped).
+// So the moment a route stops hibernating, a stored `daily` describes
+// nothing that happens: `carlos routes` would keep printing it while
+// litestream streamed the database every second, which is the lying column
+// the `carlos route --replication` rail (cli.go's replicationRail) exists to
+// prevent, merely relocated to a later moment.
+//
+// Both doors that turn hibernation off come through here — `carlos route
+// --hibernate=false` (cli.go's runRouteHibernate) and the provisioning
+// converge, which flips the column from the instance record on every pass —
+// and any door added later will too. The third writer, a full-row Upsert
+// carrying hibernate=0 (`carlos add` with no --hibernate), is covered by the
+// matching arm of that statement's ON CONFLICT clause. Between them the
+// invariant is total: a non-empty `replication` implies a hibernating row.
+//
+// Clearing rather than preserving-for-later is deliberate. A preserved class
+// is invisible state that changes behaviour weeks after it was typed, and
+// the operator turning hibernation back on is already at a prompt where
+// naming the rung again costs one command; runRouteHibernate prints what was
+// dropped so it is a fact they are told, not one they discover.
 func (r *Registry) SetHibernate(host string, on bool) error {
-	v := 0
-	if on {
-		v = 1
+	if !on {
+		_, err := r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ?`, host)
+		return err
 	}
-	_, err := r.sql.Exec(`UPDATE routes SET hibernate = ? WHERE host = ?`, v, host)
+	_, err := r.sql.Exec(`UPDATE routes SET hibernate = 1 WHERE host = ?`, host)
 	return err
 }
 
@@ -1594,8 +1768,69 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 	return err
 }
 
-// Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases and
-// wildcard_domains tables over a fresh connection, for the edge's cheap
+// RoutePath is one derived row of the route_paths table: a leading URL path
+// segment on Host that is served by the route at Target instead of by Host's
+// own route. Wholly pass-owned, like route_aliases and wildcard_domains:
+// every row traces to a claim's Paths entry, so removal needs no ownership
+// flag.
+//
+// A path row deliberately carries NO upstream, channel or environment of its
+// own. It is a pointer; everything about how the traffic is served comes from
+// Target's ordinary route row. That is what makes pointing a subset of
+// prefixes at a second route a working canary rather than a special case.
+//
+// Prefix is a bare segment — "paulca", never "/paulca".
+type RoutePath struct {
+	Host    string
+	Prefix  string
+	Target  string
+	Account string
+	App     string
+}
+
+// ListPaths returns every path route, ordered by host then prefix.
+func (r *Registry) ListPaths() ([]RoutePath, error) {
+	rows, err := r.sql.Query(`SELECT host, prefix, target, account, app
+FROM route_paths ORDER BY host, prefix`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RoutePath
+	for rows.Next() {
+		var p RoutePath
+		if err := rows.Scan(&p.Host, &p.Prefix, &p.Target, &p.Account, &p.App); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// UpsertPath inserts or repoints one path route by its (host, prefix) key.
+// Unlike UpsertAlias there are no stamp columns to preserve — nothing on this
+// table is maintained on a separate cadence — so every column is overwritten.
+func (r *Registry) UpsertPath(p RoutePath) error {
+	_, err := r.sql.Exec(`
+INSERT INTO route_paths (host, prefix, target, account, app)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(host, prefix) DO UPDATE SET
+  target=excluded.target, account=excluded.account, app=excluded.app`,
+		p.Host, p.Prefix, p.Target, p.Account, p.App)
+	return err
+}
+
+// DeletePath removes one path route. Idempotent: a row already gone is a
+// success, the same contract as DeleteAlias — the reconcile pass deletes
+// unconditionally from its own view of what is no longer desired.
+func (r *Registry) DeletePath(host, prefix string) error {
+	_, err := r.sql.Exec(`DELETE FROM route_paths WHERE host = ? AND prefix = ?`, host, prefix)
+	return err
+}
+
+// Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases,
+// wildcard_domains and route_paths tables over a fresh connection, for the
+// edge's cheap
 // change poll. It is content-accurate: it hashes the actual VALUES of the
 // reload-relevant columns, not a length-weighted aggregate, so two
 // DIFFERENT values of the SAME length
@@ -1668,6 +1903,13 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 // usual few-second bound every other route/alias mutation gets. All four
 // columns are hashed — there is no cadence-stamped column on this table to
 // exclude, unlike route_aliases' dns_status/cert_expires_at.
+//
+// route_paths is hashed for the same reload-latency reason, and it is the
+// section most worth stating explicitly: a path flip is the ONLY routing
+// change in the system whose whole observable effect is in this table. A
+// missing section here would not degrade a flip, it would make flips do
+// nothing at all — reconciled correctly, stored correctly, never served —
+// until some unrelated route write happened to move the digest.
 //
 // The ORDER BY clauses are what make the digest deterministic across polls;
 // a hypothetical reordering would only cost a redundant reload (idempotent),
@@ -1789,6 +2031,30 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1e", host, account, app, createdAt)
 	}
 	if err := wrows.Err(); err != nil {
+		return "", err
+	}
+
+	// route_paths: which prefix on which hostname reaches which route is a
+	// routing decision in exactly the sense route_aliases' alias/host is, so
+	// it hashes here or a flip never reaches the live map. All five columns
+	// hash — unlike route_aliases there is no box-stamped, cadence-driven
+	// column on this table to exclude, so there is nothing here that could
+	// force a pointless fleet-wide reload.
+	fmt.Fprint(h, "\x1droute_paths\x1e")
+	prows, err := db.Query(`SELECT host, prefix, target, account, app
+FROM route_paths ORDER BY host, prefix`)
+	if err != nil {
+		return "", err
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var host, prefix, target, account, app string
+		if err := prows.Scan(&host, &prefix, &target, &account, &app); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e", host, prefix, target, account, app)
+	}
+	if err := prows.Err(); err != nil {
 		return "", err
 	}
 

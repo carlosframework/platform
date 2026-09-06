@@ -1044,6 +1044,68 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	return res, nil
 }
 
+// apiRestartScopeRoute is one route a narrowed restart addressed — the
+// console's answer to "what exactly is about to stop". Hibernate is not
+// decoration: a hibernating route is named AND left asleep, and an operator
+// who sees it listed with no explanation would read that as a failure.
+type apiRestartScopeRoute struct {
+	Host        string `json:"host"`
+	Environment string `json:"environment"`
+	Unit        string `json:"unit"`
+	Hibernate   bool   `json:"hibernate"`
+}
+
+// apiRestartScopeResult is what the narrowed door answers with. Requested is
+// FALSE for a dry run and true otherwise, so the CLI never has to infer from
+// its own flags what the console did — the console says.
+type apiRestartScopeResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	Scope   struct {
+		Kind  string `json:"kind"`
+		Value string `json:"value"`
+	} `json:"scope"`
+	DryRun    bool                   `json:"dry_run"`
+	Requested bool                   `json:"requested"`
+	Routes    []apiRestartScopeRoute `json:"routes"`
+}
+
+// restartScoped asks the console to cycle ONE route, or everything reading one
+// config environment — or, with dryRun, to say what that would be and touch
+// nothing (discussion #16).
+//
+// A separate path from restart() above, not a body on it, and the 404 message
+// is where that shows. The old door reads no body at all: a narrowed request
+// sent there would be answered by restarting every instance the app owns,
+// which is the accident this exists to prevent. So the CLI asks a path an old
+// console does not serve, gets net/http's byte-identical "404 page not found",
+// and says all three things it could mean — shortest fix first — the way
+// restart() widens its own.
+func (s *apiSession) restartScoped(ctx context.Context, a apiAcct, app, host, environment string, dryRun bool) (apiRestartScopeResult, error) {
+	in := struct {
+		Host        string `json:"host"`
+		Environment string `json:"environment"`
+		DryRun      bool   `json:"dry_run"`
+	}{host, environment, dryRun}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart/scope"), in)
+	if err != nil {
+		return apiRestartScopeResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestartScopeResult{}, fmt.Errorf("%w — or this console predates narrowed restarts "+
+				"(--host, --environment, --dry-run), in which case redeploy the console first; "+
+				"`carlos restart --app` still works on it, but cycles every instance the app has", notFoundErr())
+		}
+		return apiRestartScopeResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRestartScopeResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestartScopeResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // apiScheduleList mirrors handleAPIScheduleList's wire shape
 // (internal/console/apischedule.go's scheduleAnswer) byte for byte — this
 // binary never imports internal/console, so the shape is redeclared here
@@ -1897,22 +1959,60 @@ type apiConfigApply struct {
 // the server's count of unsets ACTUALLY present, never the argument count —
 // the same rule unsetVars already follows for direct mode (a count of
 // arguments reads as success for a typo'd key).
-func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (int, error) {
+func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (apiConfigApplyResult, error) {
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
 	if err != nil {
-		return 0, err
+		return apiConfigApplyResult{}, err
 	}
 	if status != http.StatusOK {
-		return 0, apiErrorFromBody(status, body)
+		return apiConfigApplyResult{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Result  string `json:"result"`
-		Removed int    `json:"removed"`
+		Result  string            `json:"result"`
+		Removed int               `json:"removed"`
+		Restart *apiConfigRestart `json:"restart"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return 0, fmt.Errorf("config: unreadable response: %w", err)
+		return apiConfigApplyResult{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
-	return res.Removed, nil
+	return apiConfigApplyResult{Removed: res.Removed, Restart: res.Restart}, nil
+}
+
+// apiConfigApplyResult is one config write's answer — a struct rather than
+// a bare count for the reason apiPromoteResult is one: a second thing worth
+// returning arrived, and growing a third return value would have meant
+// touching every call site to ignore it.
+type apiConfigApplyResult struct {
+	// Removed is how many vars the unset half ACTUALLY removed, which is
+	// not necessarily how many were asked for.
+	Removed int
+	// Restart is what the write landed on that will not read it, and it
+	// has three states, all meaningful. NIL means the console never
+	// mentioned it — a console older than this field, whose silence must
+	// not be rendered as "nothing to restart", because it is not a claim
+	// at all (the same precedent apiRetentionResult.Eligible sets for a
+	// console that could not compute a number). Present with Known false
+	// means the console looked and could not tell. Present with Known true
+	// means these are the routes, and an empty Hosts there really does mean
+	// none.
+	Restart *apiConfigRestart
+}
+
+// apiConfigRestart mirrors the console's own restart notice across the wire
+// (internal/console/apiconfig.go). Additive: an older console omits it
+// entirely and a newer one may add fields this binary ignores.
+type apiConfigRestart struct {
+	Known      bool                   `json:"known"`
+	Hosts      []apiConfigRestartHost `json:"hosts"`
+	Unresolved []string               `json:"unresolved"`
+}
+
+// apiConfigRestartHost is one delivered-to route. Unit decides which remedy
+// the renderer offers, so it is carried rather than derived: a plain
+// TCP-addr route is one `carlos restart` cannot cycle at all.
+type apiConfigRestartHost struct {
+	Host string `json:"host"`
+	Unit string `json:"unit"`
 }
 
 // configSync asks the console to touch app's generation object — the remote
@@ -2236,6 +2336,12 @@ type apiInstanceRecord struct {
 	// on a pre-steering console's response too — the field predates it, not
 	// a proof steering is off.
 	Steering string `json:"steering"`
+	// Environment is the named config bundle this route binds to ("" = the
+	// app's default bundle). The list door has always carried it — the row
+	// embeds provision.Record — but nothing on this side decoded it until
+	// the binding became something a member could set (2026-09-04), and a
+	// column the CLI cannot read is a column the CLI cannot show is wrong.
+	Environment string `json:"environment"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -2272,15 +2378,16 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
-		Host    string            `json:"host"`
-		Region  string            `json:"region,omitempty"`
-		Channel string            `json:"channel,omitempty"`
-		Kind    string            `json:"kind,omitempty"`
-		Addrs   []string          `json:"addrs,omitempty"`
-		Probe   *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, kind, addrs, probe}
+		Host        string            `json:"host"`
+		Region      string            `json:"region,omitempty"`
+		Channel     string            `json:"channel,omitempty"`
+		Kind        string            `json:"kind,omitempty"`
+		Environment string            `json:"environment,omitempty"`
+		Addrs       []string          `json:"addrs,omitempty"`
+		Probe       *instanceProbeReq `json:"probe,omitempty"`
+	}{host, region, channel, kind, environment, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -2362,6 +2469,42 @@ func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, h
 // steering is always sent (never omitted): unlike addrs/probe there is no
 // "leave it alone" spelling this verb needs — every invocation states the
 // value the caller wants, "latency" or "" (off).
+// instanceSetEnvironment rebinds one route to a named config bundle —
+// `carlos instances set-environment`, over the same PATCH door
+// set-upstreams and set-steering use.
+//
+// environment is always sent, never omitted, for the same reason steering
+// is: every invocation states the value the caller wants. "" is a real
+// request — return this route to the app's default bundle — and not a
+// "leave it alone", which is why the field carries no omitempty and why
+// this signature takes a plain string rather than a pointer. The CLI's own
+// flag handling is what refuses an invocation that named nothing.
+//
+// This is the door that closes the gap `carlos canary` opened. Config is
+// per-app, so a canary route created without it inherits the default bundle
+// — including the single origin the app's framework compares against — and
+// every POST to the canary host fails closed while every GET looks fine.
+func (s *apiSession) instanceSetEnvironment(ctx context.Context, a apiAcct, app, host, environment string) (apiInstanceRecord, error) {
+	in := struct {
+		Environment string `json:"environment"`
+	}{environment}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status == http.StatusAccepted {
+		return apiInstanceRecord{}, proposedFromBody(body)
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-environment: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, host, steering string) (apiInstanceRecord, error) {
 	in := struct {
 		Steering string `json:"steering"`
@@ -2436,24 +2579,41 @@ type apiRouteRow struct {
 	Unit        string `json:"unit"`
 	Backing     string `json:"backing"`
 	Provisioned bool   `json:"provisioned"`
+	Replication string `json:"replication"`
 }
 
-// routeList reads one app's routes on the console's own box (issue #64).
-func (s *apiSession) routeList(ctx context.Context, a apiAcct, app string) ([]apiRouteRow, error) {
+// apiRoutePathRow is one path route of the same answer: a leading URL
+// segment on Host served by the route at Target rather than by Host's own
+// route. Additive like every field above — a console that predates path
+// routing sends no `paths` key and this decodes as an empty list, which is
+// the same thing it means on a console that has one and no rows in it.
+type apiRoutePathRow struct {
+	Host   string `json:"host"`
+	Prefix string `json:"prefix"`
+	Target string `json:"target"`
+}
+
+// routeList reads one app's routes on the console's own box (issue #64), and
+// the path routes hanging off them. Two returns rather than one joined
+// structure: a path row is a pointer at a route, not a kind of route, and
+// flattening them into one list would make every existing caller's loop
+// start having to ask which it was looking at.
+func (s *apiSession) routeList(ctx context.Context, a apiAcct, app string) ([]apiRouteRow, []apiRoutePathRow, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/routes"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return nil, nil, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Routes []apiRouteRow `json:"routes"`
+		Routes []apiRouteRow     `json:"routes"`
+		Paths  []apiRoutePathRow `json:"paths"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("routes: unreadable response: %w", err)
+		return nil, nil, fmt.Errorf("routes: unreadable response: %w", err)
 	}
-	return res.Routes, nil
+	return res.Routes, res.Paths, nil
 }
 
 // apiLogsResponse is the console's logs answer (internal/console/apilogs.go)
@@ -2666,6 +2826,34 @@ func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]a
 		return nil, fmt.Errorf("domains list: unreadable response: %w", err)
 	}
 	return res.Domains, nil
+}
+
+// domainPaths reads ONE hostname's published prefix map off the per-host
+// claim door. Published, not derived: this is the map the owning platform
+// PUT, which is a different fact from the route_paths rows `carlos routes`
+// prints. The reconcile pass drops an entry whose target is not a
+// same-account route on the box, so a prefix present here and absent there is
+// a refused flip — the one thing an operator debugging a migration needs to
+// see, and invisible everywhere else.
+//
+// A console that predates path routing sends no `paths` key, which decodes as
+// an empty map: "this hostname splits no traffic" is the same answer such a
+// deployment would give if asked, so there is nothing to distinguish.
+func (s *apiSession) domainPaths(ctx context.Context, a apiAcct, app, host string) (map[string]string, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Paths map[string]string `json:"paths"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("domains paths: unreadable response: %w", err)
+	}
+	return res.Paths, nil
 }
 
 // shipTimeout bounds ship's own context — generous on purpose. The console
@@ -3003,6 +3191,38 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 		return apiErrorFromBody(status, body)
 	}
 	return nil
+}
+
+// setBuildProbe stamps (or, with "", clears) an existing app's build-probe
+// path — the path `carlos deploy` polls INSTEAD of the X-Carlos-Version
+// header, which reports the adopted release rather than the running process.
+//
+// It returns what the console echoes back, which is what the store actually
+// holds: this is the field the deploy watch trusts, so a write that silently
+// failed has to be a loud error rather than a quiet lie. Same discipline the
+// claim door's own echo has.
+func (s *apiSession) setBuildProbe(ctx context.Context, a apiAcct, app, probe string) (string, error) {
+	in := struct {
+		BuildProbe string `json:"build_probe"`
+	}{probe}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/build-probe"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return "", fmt.Errorf("not found — either %s is not an app in this account, "+
+				"or this console predates `carlos apps build-probe` (deploy a console built from current main)", app)
+		}
+		return "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		BuildProbe string `json:"build_probe"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("apps build-probe: unreadable response: %w", err)
+	}
+	return out.BuildProbe, nil
 }
 
 // ---- service credentials (services.go's `carlos services` verbs) ---------

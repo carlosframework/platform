@@ -413,7 +413,23 @@
      with no second palette to keep in sync, and the SVG scrolls inside its
      own wrapper rather than making the page scroll sideways — the drawing
      has a minimum readable width the viewport may not have. */
-  .archwrap { overflow-x: auto; margin: 1rem 0 2rem; }
+  /* Sized to main's 64rem column, and no wider: a band is at most four
+     nodes across (archLayer), 1018 units, which fits inside it. The wrapper
+     used to be sized to the viewport instead, because the single-picture
+     page drew an estate 1918 units wide and the column showed the DNS and
+     the IPs and hid every box; one picture per region is what made that
+     unnecessary, and overflow-x only has work to do on a window narrower
+     than the column. */
+  .archwrap { overflow-x: auto; margin: 0.2rem 0 1.6rem; }
+  /* The band heading. A region code is a machine string an operator reads
+     dozens of times a day, so it is set in the mono face and quietly — the
+     picture under it is the content, and a loud heading every 400px down a
+     six-region page reads as six separate documents. */
+  h4.archband {
+    border-top: 1px solid var(--rule); color: var(--muted);
+    font: 600 0.8rem var(--mono); letter-spacing: 0.02em;
+    margin: 1.5rem 0 0; padding-top: 0.5rem;
+  }
   /* No width rule: the SVG carries its own width/height (RenderArchSVG), so
      it renders 1:1 and .archwrap scrolls when the viewport is narrower.
      Sizing it to the container instead would scale a 1918-unit-wide drawing
@@ -434,9 +450,12 @@
      rather than only in the words of its hover title. */
   .archsvg .archalarm { fill: var(--good); }
   .archsvg .archalarm-firing { fill: var(--bad); }
+  /* 64rem, not 44rem: the resource tables below run the full width of the
+     column, and a 44rem card left the column edge stepping in and out down
+     the page (discussion #9). */
   .archbox {
     border: 1px solid var(--rule); border-radius: 0.6rem;
-    padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 44rem;
+    padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 64rem;
   }
   .archbox h3 { margin: 0 0 0.3rem; }
   .archbox p { margin: 0 0 0.2rem; }

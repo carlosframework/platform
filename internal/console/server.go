@@ -1249,16 +1249,19 @@ type page struct {
 	MetricAlerts []AlertRow
 
 	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
-	// only on paths this handler never takes; ArchSVG is pre-rendered in Go
-	// rather than assembled in the template because the layout has to be
-	// deterministic and testable as a whole.
+	// on every other page, and the template's {{with .Arch}} is what keeps
+	// this page's blocks off them.
+	//
+	// There is no pre-rendered SVG here: an estate is drawn as one picture
+	// per region band and the number of bands is a property of the estate,
+	// so the template ranges over Arch.CARLOS.Bands / Arch.Rest.Bands and
+	// each band renders itself.
 	//
 	// ArchBoxesUnread is why the box list is empty: an empty Boxes with a
 	// failed fleet/host read behind it must say "could not be read", never
 	// "no box has reported". The distinction cannot be made from Boxes
 	// alone — both cases are len 0 — so the handler carries it here.
 	Arch            *ArchView
-	ArchSVG         template.HTML
 	ArchBoxesUnread bool
 
 	// /fleet/economics: the operator unit-economics dashboard (Task 13),

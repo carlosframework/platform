@@ -198,6 +198,9 @@ func RunAgent(args []string) {
 	// one feeds the activator's due-time index and the adopt loop.
 	reg, err := registry.Open(regPath)
 	if err != nil {
+		if hint := registryOpenHint(regPath, err); hint != "" {
+			log.Fatalf("agent: open registry %s: %v\nagent: %s", regPath, err, hint)
+		}
 		log.Fatalf("agent: open registry %s: %v", regPath, err)
 	}
 
@@ -1433,12 +1436,14 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
-	// The restart check's memory (issue #113), seeded ONCE here — one read per
-	// app at arming and never again except on a serial move, which is what
-	// keeps an idle box at exactly one serial GET per tick. See restartSeed for
-	// why the baseline cannot wait for the first request to establish itself.
-	restartCache := map[[2]string]string{}
-	restartSeed(ctx, reg, store, dd, restartCache)
+	// The restart check's memory (issue #113, narrowed requests added by
+	// discussion #16), seeded ONCE here — two reads per app at arming (the
+	// app-wide generation and the narrowed request log) and never again except
+	// on a serial move, which is what keeps an idle box at exactly one serial
+	// GET per tick. See restartSeed for why the baseline cannot wait for the
+	// first request to establish itself.
+	restartMem := newRestartMemory()
+	restartSeed(ctx, reg, store, dd, restartMem)
 	restartBounce := bounceFn(svc)
 	// The schedule converge's own seed, on restartSeed's precedent and for the
 	// same shape of reason: the leg below runs only on a serial MOVE, so
@@ -1493,7 +1498,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 			log.Printf("agent: restart check: list routes: %v", err)
 			return
 		}
-		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
+		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartMem)
 	}
 	// The schedule leg: converge this box's timer rows from the apps'
 	// declarations. Nil when the box has no scheduled work armed, which
@@ -2811,8 +2816,17 @@ func RunAdopt(args []string) {
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
-	reg, err := registry.Open(*regPath)
+	// openServiceRegistry, not registry.Open: this pass runs as root
+	// (carlos-adopt/-stage/-restart/-config-sync have no User=), opening the
+	// registry is what creates its -wal/-shm, and the helper hands them back
+	// to the user the edge runs as as part of the open. That matters most for
+	// -restart-only, which returns a dozen lines below — see registryowner.go
+	// for why a converge on every pass is what it takes.
+	reg, err := openServiceRegistry(*regPath)
 	if err != nil {
+		if hint := registryOpenHint(*regPath, err); hint != "" {
+			log.Fatalf("adopt: open registry %s: %v\nadopt: %s", *regPath, err, hint)
+		}
 		log.Fatalf("adopt: open registry %s: %v", *regPath, err)
 	}
 	ctx := context.Background()

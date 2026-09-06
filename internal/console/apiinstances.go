@@ -525,14 +525,35 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// below — the same door the reconcile pass re-checks them at, because
 		// neither side trusts the other about what is in the bucket.
 		//
-		// What is deliberately NOT here: pool (manifest policy), hibernate,
-		// unit and environment (operator columns with their own verbs), and
-		// anything that could widen which HOST this app may claim — the
-		// suffix check below is unchanged, so a "kind":"static" body cannot
-		// reach for a hostname outside the app's own domain.
-		Kind   string            `json:"kind"`
-		Addrs  []string          `json:"addrs"`
-		Health *provision.Health `json:"probe"`
+		// What is deliberately NOT here: pool (manifest policy), hibernate
+		// and unit (operator columns with their own verbs), and anything
+		// that could widen which HOST this app may claim — the suffix check
+		// below is unchanged, so a "kind":"static" body cannot reach for a
+		// hostname outside the app's own domain.
+		//
+		// Environment WAS on that list until 2026-09-04, and the omission
+		// had a cost worth recording. Config in CARLOS is per-app, so a
+		// second instance standing alongside a live one inherits the
+		// default bundle — including whatever single origin the app's
+		// framework compares the request's Origin header against. That
+		// makes every POST to the new host fail closed: sign-in, magic
+		// links, WebAuthn RP ID, the cookie Secure flag, all keyed off a
+		// scalar that names the OTHER host. `carlos canary` mints exactly
+		// such a route, so without this field the verb hands you a live
+		// hostname that cannot accept a form submission for any app that
+		// carries config, which is most of them.
+		//
+		// It is not an operator column in the way pool and unit are. Those
+		// govern host resources the member has no standing over; a config
+		// bundle is the app's own, written by the app's own `carlos env
+		// --environment`, and binding one of an app's routes to one of its
+		// own bundles is squarely inside what a member already controls.
+		// ValidateShape (provision.go) checks the name, and the same
+		// control-plane guard the PATCH door applies is applied above.
+		Kind        string            `json:"kind"`
+		Environment string            `json:"environment"`
+		Addrs       []string          `json:"addrs"`
+		Health      *provision.Health `json:"probe"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -656,11 +677,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Channel: channel,
 		// UTC, like every other timestamp written to the bucket: these
 		// records are read on boxes in other regions.
-		CreatedAt: time.Now().UTC(),
-		CreatedBy: principal,
-		Kind:      strings.TrimSpace(req.Kind),
-		Addrs:     req.Addrs,
-		Health:    req.Health,
+		CreatedAt:   time.Now().UTC(),
+		CreatedBy:   principal,
+		Kind:        strings.TrimSpace(req.Kind),
+		Environment: strings.TrimSpace(req.Environment),
+		Addrs:       req.Addrs,
+		Health:      req.Health,
 	}
 	// A static platform host is HA by default. Static is the one serving
 	// class every platform box materializes unconditionally
@@ -940,17 +962,24 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// Absent (nil) leaves the record's steering alone; `"steering":""` turns
 	// it off; `"steering":"latency"` turns it on (subject to the pool rail
 	// below).
+	// Environment is a *string for the same reason Steering is: one scalar
+	// fact, so absent (nil) leaves the record's binding alone and
+	// `"environment":""` returns the route to the app's default bundle.
+	// Rebinding is exactly what the handler doc above describes as
+	// legitimate-when-deliberate — this door repoints the control plane, and
+	// refuseServiceControlPlane has already decided whether this caller may.
 	var req struct {
-		Addrs    *[]string       `json:"addrs"`
-		Probe    json.RawMessage `json:"probe"`
-		Steering *string         `json:"steering"`
+		Addrs       *[]string       `json:"addrs"`
+		Probe       json.RawMessage `json:"probe"`
+		Steering    *string         `json:"steering"`
+		Environment *string         `json:"environment"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.Addrs == nil && req.Probe == nil && req.Steering == nil {
+	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil {
 		jsonError(w, http.StatusBadRequest,
-			"nothing to update — send addrs, probe, steering, or a combination")
+			"nothing to update — send addrs, probe, steering, environment, or a combination")
 		return
 	}
 	var probe *provision.Health
@@ -993,6 +1022,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Steering != nil {
 		rec.Steering = *req.Steering
+	}
+	if req.Environment != nil {
+		rec.Environment = strings.TrimSpace(*req.Environment)
 	}
 	// The same door the create path and the box's reconcile pass check
 	// against, so a shape that could not have been created cannot be patched

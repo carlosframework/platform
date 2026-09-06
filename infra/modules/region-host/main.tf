@@ -24,9 +24,41 @@ data "aws_ami" "debian_arm64" {
   }
 }
 
+# Does this region have a default VPC at all? Asked with aws_vpcs (a LIST)
+# rather than aws_vpc (a lookup), on purpose: the lookup ERRORS when nothing
+# matches, and an error inside a data source cannot be turned into a useful
+# message. The list comes back empty instead, so the precondition below can
+# say what to do about it. Not evaluated at all when vpc_id is set.
+data "aws_vpcs" "default" {
+  count = var.vpc_id == null ? 1 : 0
+  filter {
+    name   = "is-default"
+    values = ["true"]
+  }
+}
+
 resource "aws_security_group" "host" {
   name        = var.name
   description = var.sg_description
+  # Null = the region's default VPC, which is what this module did before it
+  # took the input at all.
+  vpc_id = var.vpc_id
+
+  lifecycle {
+    # Both preconditions exist to move a failure from the middle of an apply
+    # to the start of a plan. The buckets and the IAM role are created before
+    # the instance, so a mid-apply failure here leaves a half-built region
+    # that the next run has to reconcile.
+    precondition {
+      condition     = var.vpc_id != null || length(try(data.aws_vpcs.default[0].ids, [])) > 0
+      error_message = "This region has no default VPC, so the host has nowhere to go. Pass vpc_id and subnet_id naming the VPC and subnet this box should live in. (A default VPC is created per region per account and deleting them is ordinary hygiene; without this check the apply fails half-way through with `VPCIdNotSpecified: No default VPC for this user`, after the buckets and IAM already exist.)"
+    }
+    precondition {
+      condition     = (var.vpc_id == null) == (var.subnet_id == null)
+      error_message = "vpc_id and subnet_id go together: name both, or neither. A security group in your VPC and an instance in the default one is an apply that fails at the EC2 layer with a much worse message than this one."
+    }
+  }
+
   ingress {
     from_port   = 80
     to_port     = 80
@@ -327,9 +359,53 @@ resource "aws_iam_role_policy" "host_metrics" {
   })
 }
 
+# Session Manager. This is the ONLY admin path to these boxes — there is no
+# SSH ingress at all — so the managed policy is attached rather than
+# hand-rolled: getting its action list wrong locks everyone out of a fleet
+# whose recovery path is the thing that just broke.
 resource "aws_iam_role_policy_attachment" "host_ssm" {
   role       = aws_iam_role.host.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# ...and the hole that comes with it, closed.
+#
+# AmazonSSMManagedInstanceCore grants `ssm:GetParameter*` on `Resource: "*"`.
+# So the Allow above — one parameter ARN pattern, the variable named
+# ssm_parameter_arn, whose whole description is about scoping — bounds
+# nothing at all on its own: every host can read every SSM parameter in the
+# account. On one deployment that included /carlos/release-key, the root
+# release-signing key, readable by an internet-facing edge box. Verified with
+# simulate-principal-policy; found standing up a fleet, not in review
+# (discussion #7).
+#
+# An explicit Deny is the fix that does not risk the admin path: IAM's
+# explicit deny wins over any Allow, including a managed policy's, and this
+# one names ONLY the four parameter-read actions. Session Manager's channel
+# actions, inventory, association and patch actions are untouched, so an
+# operator's `aws ssm start-session` behaves exactly as it did.
+#
+# NotResource, not Resource: the deny covers everything the Allow does not
+# name, which is the shape that stays correct when ssm_parameter_arn changes.
+resource "aws_iam_role_policy" "host_ssm_parameter_scope" {
+  count = var.scope_ssm_parameter_reads ? 1 : 0
+  name  = "${var.iam_name}-ssm-parameter-scope"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Deny"
+        Action = [
+          "ssm:GetParameter",
+          "ssm:GetParameters",
+          "ssm:GetParameterHistory",
+          "ssm:GetParametersByPath",
+        ]
+        NotResource = [var.ssm_parameter_arn]
+      },
+    ]
+  })
 }
 
 resource "aws_iam_instance_profile" "host" {
@@ -338,8 +414,12 @@ resource "aws_iam_instance_profile" "host" {
 }
 
 resource "aws_instance" "host" {
-  ami                         = data.aws_ami.debian_arm64.id
-  instance_type               = var.instance_type
+  ami           = data.aws_ami.debian_arm64.id
+  instance_type = var.instance_type
+  # Null = the default VPC's default subnet, EC2's own behaviour and this
+  # module's original one. The security group's precondition guarantees this
+  # is only null when a default VPC exists to hold it.
+  subnet_id                   = var.subnet_id
   vpc_security_group_ids      = [aws_security_group.host.id]
   iam_instance_profile        = aws_iam_instance_profile.host.name
   user_data                   = var.user_data
