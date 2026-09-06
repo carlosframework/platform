@@ -2856,6 +2856,11 @@ func RunAdopt(args []string) {
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
+	// Spec §7 belt 2: arm the self-update relay if the last hand roll did
+	// not. Before the fatal gates below, and never fatal itself.
+	if !*restartOnly {
+		ensureSystemUnits("/etc", productionSysOps().systemctl, log.Printf)
+	}
 	// openServiceRegistry, not registry.Open: this pass runs as root
 	// (carlos-adopt/-stage/-restart/-config-sync have no User=), opening the
 	// registry is what creates its -wal/-shm, and the helper hands them back
