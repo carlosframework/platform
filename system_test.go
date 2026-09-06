@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 	cases := []struct {
@@ -23,5 +26,90 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 	}
 	if verb, _, _ := systemVerb([]string{"console", "update"}); verb != "" {
 		t.Errorf("an unknown component must not be a verb: got %q", verb)
+	}
+}
+
+// TestSystemUnknownVerbMessageNamesTheVerbNotTheComponent holds the one thing
+// the message must never do: report `carlos system router console` as an
+// unknown verb "router". systemVerb has already eaten the component by then,
+// so the message has to read what is LEFT, not what arrived.
+func TestSystemUnknownVerbMessageNamesTheVerbNotTheComponent(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want string
+	}{
+		{[]string{"console"}, `system: unknown verb "console"`},
+		{[]string{"router", "console"}, `system: unknown verb "console"`},
+		{[]string{"router"}, "system: no verb given"},
+		{[]string{}, ""},
+	}
+	for _, c := range cases {
+		_, rest, _ := systemVerb(c.in)
+		if got := systemUnknownVerbMessage(c.in, rest); got != c.want {
+			t.Errorf("carlos system %v: message = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestPrintSystemStatusSaysWhatEachBoxIsDoing(t *testing.T) {
+	resp := systemStatusResponse{
+		Pointers: map[string]*systemPointerRow{"canary": {Version: "v2", Spread: "5m0s"}, "stable": nil},
+		Boxes: []systemBoxRow{
+			{Label: "ie", Platform: "linux-arm64", Channel: "canary", Release: "v2", Target: "v2"},
+			{Label: "us", Platform: "linux-arm64", Channel: "canary", Release: "v1", Target: "v2",
+				System: &systemStateRow{Version: "v2", Outcome: "rolled-back", Reason: "gate: carlos-edge is failed"}},
+			{Label: "au", Platform: "", Channel: "stable", Release: "v1", Target: "", Stale: true},
+			// Two separate facts, so two separate boxes: "au" is stale and
+			// nothing it last said can be trusted, including its blank
+			// platform; "old" is answering, on a build that predates the
+			// platform field. A box that is both must read as UNREACHABLE.
+			{Label: "old", Platform: "", Channel: "stable", Release: "v0", Target: "v1"},
+		},
+	}
+	var b strings.Builder
+	printSystemStatus(&b, resp, "")
+	out := b.String()
+	for _, want := range []string{"canary  v2", "stable  (no pointer)", "ie ", "current", "us ", "rolled-back", "gate: carlos-edge is failed", "au ", "UNREACHABLE", "pre-upgrade"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+	var only strings.Builder
+	printSystemStatus(&only, resp, "stable")
+	if strings.Contains(only.String(), "ie ") {
+		t.Error("--channel stable still listed a canary box")
+	}
+}
+
+// TestPrintSystemStatusShowsWhatItCouldNotRead is the other half: a pointer
+// this console cannot verify and a fleet it could not reach are the two
+// answers an operator must never read as "fine". Neither may render as the
+// thing it is not — a bad pointer as "never promoted", a short box list as
+// the whole fleet.
+func TestPrintSystemStatusShowsWhatItCouldNotRead(t *testing.T) {
+	resp := systemStatusResponse{
+		Pointers: map[string]*systemPointerRow{
+			"canary": {Error: "signature does not verify"},
+			"stable": {Version: "v1", Spread: "5m0s"},
+		},
+		Boxes:   []systemBoxRow{{Label: "ie", Platform: "linux-arm64", Channel: "stable", Release: "v1", Target: "v1"}},
+		Partial: true,
+	}
+	var b strings.Builder
+	printSystemStatus(&b, resp, "")
+	out := b.String()
+	for _, want := range []string{"canary  (pointer does not verify: signature does not verify)", "fleet boxes could not all be read"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "no pointer") {
+		t.Errorf("an unverifiable pointer must not read as an absent one:\n%s", out)
+	}
+
+	var quiet strings.Builder
+	printSystemStatus(&quiet, systemStatusResponse{Boxes: resp.Boxes}, "")
+	if strings.Contains(quiet.String(), "could not all be read") {
+		t.Errorf("a complete fleet warned anyway:\n%s", quiet.String())
 	}
 }
