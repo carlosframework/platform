@@ -2890,6 +2890,7 @@ type apiAnalyticsResponse struct {
 	To             string                 `json:"to"`
 	On             bool                   `json:"on"`
 	Count          string                 `json:"count"`
+	CountFrom      string                 `json:"count_from"`
 	PV             int64                  `json:"pv"`
 	Visitors       int64                  `json:"visitors"`
 	Bytes          int64                  `json:"bytes"`

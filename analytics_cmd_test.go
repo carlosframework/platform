@@ -50,17 +50,81 @@ func TestPrintAnalytics(t *testing.T) {
 	output := buf.String()
 
 	checks := []string{
-		"5",                          // PV count
-		"4",                          // Visitors count
-		"daily visitors, summed",     // text from headline
-		"/pricing",                   // page
-		"news.ycombinator.com",       // referer
-		"signup",                     // event
+		"5",                      // PV count
+		"4",                      // Visitors count
+		"daily visitors, summed", // text from headline
+		"/pricing",               // page
+		"news.ycombinator.com",   // referer
+		"signup",                 // event
 	}
 
 	for _, check := range checks {
 		if !bytes.Contains(buf.Bytes(), []byte(check)) {
 			t.Errorf("output missing %q:\n%s", check, output)
 		}
+	}
+}
+
+func TestAnalyticsSetFlags(t *testing.T) {
+	tests := []struct {
+		name    string
+		count   string
+		door    string
+		wantErr bool
+		want    map[string]string
+	}{
+		{
+			name:  "both flags",
+			count: "edge",
+			door:  "on",
+			want:  map[string]string{"count": "edge", "door": "on"},
+		},
+		{
+			name:  "count only",
+			count: "off",
+			want:  map[string]string{"count": "off"},
+		},
+		{
+			name: "door only",
+			door: "off",
+			want: map[string]string{"door": "off"},
+		},
+		{
+			name: "neither",
+			want: map[string]string{},
+		},
+		{
+			name:    "invalid count",
+			count:   "invalid",
+			wantErr: true,
+		},
+		{
+			name:    "invalid door",
+			door:    "maybe",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := analyticsSetBody(tt.count, tt.door)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("analyticsSetBody() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if err != nil {
+				return
+			}
+			if len(got) != len(tt.want) {
+				t.Errorf("analyticsSetBody() got %v, want %v", got, tt.want)
+				return
+			}
+			for k, v := range tt.want {
+				if got[k] != v {
+					t.Errorf("analyticsSetBody() got %v, want %v", got, tt.want)
+					return
+				}
+			}
+		})
 	}
 }

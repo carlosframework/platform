@@ -38,25 +38,23 @@ func runAnalytics(args []string) {
 	app2 := resolvedApp(sess, acct, *app, analyticsUsage)
 	ctx := context.Background()
 
-	if *setCounting != "" {
-		if *setCounting != "edge" && *setCounting != "off" {
-			log.Fatalf("analytics: --set-count wants edge or off")
-		}
-		if err := sess.telemetryPut(ctx, acct, app2, map[string]any{"analytics": map[string]string{"count": *setCounting}}); err != nil {
+	if *setCounting != "" || *setDoor != "" {
+		body, err := analyticsSetBody(*setCounting, *setDoor)
+		if err != nil {
 			log.Fatalf("analytics: %v", err)
 		}
-		fmt.Fprintf(stdout, "Analytics counting for %s is now %s.\n", app2, *setCounting)
-		return
-	}
-
-	if *setDoor != "" {
-		if *setDoor != "on" && *setDoor != "off" {
-			log.Fatalf("analytics: --set-door wants on or off")
-		}
-		if err := sess.telemetryPut(ctx, acct, app2, map[string]any{"analytics": map[string]string{"door": *setDoor}}); err != nil {
+		if err := sess.telemetryPut(ctx, acct, app2, map[string]any{"analytics": body}); err != nil {
 			log.Fatalf("analytics: %v", err)
 		}
-		fmt.Fprintf(stdout, "Analytics door for %s is now %s.\n", app2, *setDoor)
+		// Build summary of what was set
+		var parts []string
+		if *setCounting != "" {
+			parts = append(parts, fmt.Sprintf("counting %s", *setCounting))
+		}
+		if *setDoor != "" {
+			parts = append(parts, fmt.Sprintf("door %s", *setDoor))
+		}
+		fmt.Fprintf(stdout, "Analytics for %s: %s.\n", app2, joinOr(parts, ""))
 		return
 	}
 
@@ -67,8 +65,27 @@ func runAnalytics(args []string) {
 	}
 	printAnalytics(stdout, res)
 	if !res.On {
-		mutedf(stdout, "analytics is off for this app — turn it on with `carlos analytics --app %s --set-count edge`", app2)
+		mutedf(stdout, "analytics is off for this app (from the %s) — turn it on with `carlos analytics --app %s --set-count edge`", res.CountFrom, app2)
 	}
+}
+
+// analyticsSetBody builds the analytics settings map from the given flag values,
+// validating them first. Returns error for invalid values.
+func analyticsSetBody(count, door string) (map[string]string, error) {
+	if count != "" && count != "edge" && count != "off" {
+		return nil, fmt.Errorf("--set-count wants edge or off")
+	}
+	if door != "" && door != "on" && door != "off" {
+		return nil, fmt.Errorf("--set-door wants on or off")
+	}
+	body := make(map[string]string)
+	if count != "" {
+		body["count"] = count
+	}
+	if door != "" {
+		body["door"] = door
+	}
+	return body, nil
 }
 
 // printAnalytics renders the analytics summary: a headline line with totals,
