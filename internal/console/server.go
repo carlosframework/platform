@@ -1039,6 +1039,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	s.mux.HandleFunc("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
+	s.mux.HandleFunc("POST /a/{sqid}/analytics/setting", s.handleAccountAnalyticsSetting)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -1054,6 +1055,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// (CSRF, then owner, then the byte-identical 404).
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
+	// The analytics switch (analyticsview.go) rides the same gate at both
+	// levels, and bumps the serial where the errors level does not: a box
+	// acts on whether the edge counts.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
@@ -1403,6 +1408,14 @@ type page struct {
 	// says it could not be read, and offers no form at all.
 	ErrLevelSetting telemetry.Resolved
 	ErrLevelUnread  bool
+
+	// AnalyticsSetting is the same resolved object, under the name the
+	// Analytics section of those two pages reads it by — telemetry.Resolve
+	// returns both halves at once, so the pages fill these from the ONE call
+	// they already make. AnalyticsUnread carries the same refusal to show
+	// defaults as if they were the setting.
+	AnalyticsSetting telemetry.Resolved
+	AnalyticsUnread  bool
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -2397,11 +2410,14 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	// is said rather than defaulted (see ErrLevelUnread), and never fails
 	// the page.
 	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, ""); err != nil {
-		log.Printf("console: account errors level %s: %v", acct.Sqid, err)
+		log.Printf("console: account telemetry %s: %v", acct.Sqid, err)
 		p.ErrLevelUnread = true
 	} else {
 		p.ErrLevelSetting = res
 	}
+	// The analytics switch is the OTHER half of that same resolved object —
+	// one settings file, one read — under the name its own section uses.
+	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -2800,11 +2816,14 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	// rather than defaulted (see ErrLevelUnread), and never fails a page
 	// that is mostly about something else.
 	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
-		log.Printf("console: errors level %s/%s: %v", acct.Sqid, p.AppName, err)
+		log.Printf("console: telemetry %s/%s: %v", acct.Sqid, p.AppName, err)
 		p.ErrLevelUnread = true
 	} else {
 		p.ErrLevelSetting = res
 	}
+	// The analytics switch is the OTHER half of that same resolved object —
+	// one settings file, one read — under the name its own section uses.
+	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 
