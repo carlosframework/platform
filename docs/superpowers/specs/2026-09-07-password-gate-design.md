@@ -122,17 +122,14 @@ in a log.
 
 ### 4.1 The step, and its place in the chain
 
-`upstream` gains `gate string`, copied from `rt.Gate` in `Reload()` for every
-handler class the switch produces (aliases inherit it with the rest of the
-entry). `ServeHTTP` gains one step, placed **after** `lookupUpstreamPath`
-resolves `up` and the usage meter wraps `w`, and **before** the upgrade
-branch:
+The hash rides `up.route.Gate` — the `upstream` entry already carries the
+whole row, and an alias copies the entry, so nothing new is folded.
+`ServeHTTP` gains one step, placed **after** `lookupUpstreamPath` resolves
+`up` and the usage meter wraps `w`, and **before** the upgrade branch:
 
 ```go
-if up.gate != "" {
-    if !e.gate.Admit(w, r, up.route.Host, up.gate) {
-        return
-    }
+if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+    return
 }
 ```
 
@@ -241,26 +238,30 @@ thing; the page belongs to their hostname.
 
 ## 5. The doors
 
-### 5.1 One core, two doors
+### 5.1 One set of rules, two doors
+
+The password rules live in `internal/gate` and both doors call them:
 
 ```go
-// setInstanceGate is the one place a gate is set or cleared: it hashes the
-// password (bcrypt, cost 10), validates, rewrites the record under its
-// etag, and audits. Both the API PATCH and the Settings form call it, so
-// the two doors cannot disagree about a rule.
-func (s *Server) setInstanceGate(ctx, acct *Account, app, host, password string, clear bool, principal string) (*provision.Record, *doorRefusal)
+// CheckPassword is the door's rule: 8..72 bytes (72 is bcrypt's input
+// limit; longer is refused rather than silently truncated).
+func CheckPassword(p string) error
+// Hash is bcrypt at cost 10.
+func Hash(p string) (string, error)
 ```
 
-Rules, enforced here and nowhere else:
+The API PATCH applies them inside its existing read-mutate-validate-write
+flow (a PATCH may carry other fields in the same body, so it keeps its one
+write). The Settings form handler has the same read, write and audit
+sequence of its own, against one field. Shared, and enforced at both:
 
-- password length 8..72 bytes (72 is bcrypt's input limit; a longer one is
-  refused rather than silently truncated);
-- `clear` and a password together is a 400;
+- `CheckPassword` before anything is hashed;
 - the record must exist (404, byte-identical to the family's other 404s);
 - CAS loss is a 409, as for every other record write;
-- audit action `gate`, detail `set password gate on <host>` or `cleared
-  password gate on <host>`, suffixed `(cli)` or `(console)`. The password
-  is never in the detail, the log, or an error message.
+- audit detail names `gate` among the changed fields (PATCH) or reads
+  `set password gate on <host>` / `cleared password gate on <host>` with a
+  `(console)` suffix (form). The password is never in the detail, the log,
+  or an error message.
 
 ### 5.2 The API PATCH
 
