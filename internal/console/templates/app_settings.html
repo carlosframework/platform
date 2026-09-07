@@ -84,6 +84,44 @@ certificate itself and renews it, so nothing has to visit the domain
 first.</p>
 {{end}}
 
+<h2>Password gate</h2>
+<p class="small">One shared password in front of a hostname — for a static
+site or a prototype that should not be world-readable. Visitors see a plain
+page asking for it and stay signed in for a week. It is set per instance.</p>
+{{if .Settings.GatesUnavailable}}<p class="small">{{.Settings.GatesUnavailable}}</p>
+{{else if .Settings.Gates}}
+<div class="tablewrap">
+<table>
+  <tr><th>Host</th><th>State</th><th></th></tr>
+  {{range $i, $g := .Settings.Gates}}
+  <tr>
+    <td><code>{{$g.Host}}</code></td>
+    <td>{{if $g.Gated}}Password set{{else}}Open{{end}}</td>
+    <td>
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/gate" class="settings-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{$g.Host}}">
+        <input type="hidden" name="action" value="set">
+        <label class="visually-hidden" for="gate-pw-{{$i}}">Password for {{$g.Host}}</label>
+        <input type="password" id="gate-pw-{{$i}}" name="password" minlength="8" maxlength="72"
+          autocomplete="new-password" placeholder="password" required>
+        <button type="submit" class="btn-sm">{{if $g.Gated}}Change{{else}}Set password{{end}}</button>
+      </form>
+      {{if $g.Gated}}
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/gate" class="settings-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{$g.Host}}">
+        <input type="hidden" name="action" value="clear">
+        <button type="submit" class="btn-sm btn-danger">Turn off</button>
+      </form>
+      {{end}}
+    </td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No instances yet. A password gate is set per instance.</p>{{end}}
+
 {{if and .Settings .Settings.MismatchTarget}}
 <h2>Account</h2>
 <p>This app's hosts read releases from account

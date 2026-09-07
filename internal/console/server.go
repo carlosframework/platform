@@ -1068,6 +1068,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
+	// The password-gate form (appsettings.go's handleAppGate): member-gated,
+	// unlike the owner-only writes above it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
