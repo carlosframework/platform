@@ -166,7 +166,10 @@ and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
 <h2>Errors</h2>
-{{if .IsOwner}}
+{{if .ErrLevelUnread}}
+<p class="small">This app&rsquo;s Errors log level could not be read just now, so it is not shown
+and cannot be changed from here. Reload before concluding anything.</p>
+{{else if .IsOwner}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/errors/level" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label>Log lines counted as errors:
@@ -180,8 +183,8 @@ and delivers its credentials into this app's config.</p>
 </form>
 {{else}}
 <p class="small">Log lines at <code>{{.ErrLevelSetting.LogLevel}}</code> and above are counted as
-errors for this app, from the {{.ErrLevelSetting.LogLevelFrom}}. Changing it is the account
-owner&rsquo;s.</p>
+errors for this app, from the {{.ErrLevelSetting.LogLevelFrom}}. Only the account owner can
+change it.</p>
 {{end}}
 <p class="small">The <a href="{{.Base}}/apps/{{.Detail.App}}/errors">Errors tab</a> always lets you
 widen one look to warn without changing this.</p>

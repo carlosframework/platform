@@ -1395,7 +1395,14 @@ type page struct {
 	// ErrLevelSetting is the resolved log level for the two SETTINGS pages
 	// (app and account), which is where the level is changed rather than
 	// read past. Zero everywhere else.
+	//
+	// ErrLevelUnread says the resolve FAILED, so the zero Resolved beside it
+	// must not be shown as if the defaults were the setting: a form
+	// pre-selecting "error" over a level that is really "warn" invites an
+	// owner to save a change they did not mean to make. The section then
+	// says it could not be read, and offers no form at all.
 	ErrLevelSetting telemetry.Resolved
+	ErrLevelUnread  bool
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -2386,9 +2393,15 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	// The account's own Errors log level. Resolved with an EMPTY app name on
 	// purpose: AppKey(sqid, "") names a key no app ever writes, so the app
 	// layer contributes nothing and what comes back is the account setting
-	// or the default — which is exactly what this page sets. Best-effort,
-	// like the pane above.
-	p.ErrLevelSetting, _ = telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, "")
+	// or the default — which is exactly what this page sets. A failed read
+	// is said rather than defaulted (see ErrLevelUnread), and never fails
+	// the page.
+	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, ""); err != nil {
+		log.Printf("console: account errors level %s: %v", acct.Sqid, err)
+		p.ErrLevelUnread = true
+	} else {
+		p.ErrLevelSetting = res
+	}
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -2713,6 +2726,13 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 // CLI (`carlos logs`) is the door for more, and the page says so.
 const appLogsPageCap = 200
 
+// appErrorsPageCap bounds the Errors tab the same way, on both of its
+// shapes: the number of GROUPS in the table, and the number of OCCURRENCE
+// cards in an expanded group. readErrors collects up to logsCollectCap
+// records per family, so without this a busy app's tab is a page nobody can
+// read and a render nobody asked for. `carlos errors` is the door for more.
+const appErrorsPageCap = 200
+
 // handleAppLogs renders the app's merged log timeline — the same window the
 // CLI reads (apilogs.go), tailed to the newest appLogsPageCap records, with
 // stream and window filters as plain GET params so a view is a URL.
@@ -2776,11 +2796,15 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Settings = s.assembleSettings(r.Context(), &p, acct)
 	// The Errors log level this app resolves to, and where it comes from —
-	// the one setting the tab itself cannot change. Best-effort: an
-	// unreadable telemetry object leaves the zero Resolved, and the section
-	// says nothing rather than failing a page that is mostly about
-	// something else.
-	p.ErrLevelSetting, _ = telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName)
+	// the one setting the tab itself cannot change. A failed read is said
+	// rather than defaulted (see ErrLevelUnread), and never fails a page
+	// that is mostly about something else.
+	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
+		log.Printf("console: errors level %s/%s: %v", acct.Sqid, p.AppName, err)
+		p.ErrLevelUnread = true
+	} else {
+		p.ErrLevelSetting = res
+	}
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 

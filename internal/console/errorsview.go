@@ -148,6 +148,12 @@ var validFP = regexp.MustCompile(`^[A-Za-z0-9_.-]{0,64}$`)
 // worth looking back further for.
 const errorsDefaultSince = "24h"
 
+// accountAuditSubject is the app column an ACCOUNT-level setting change is
+// filed under. An empty column reads as "no subject" in the activity feed,
+// which is not what an account-wide decision is; this follows
+// serviceAuditKey's convention of naming the subject instead.
+const accountAuditSubject = "account"
+
 // handleAppErrors renders the Errors tab: the same read the API answers,
 // with the filters as GET params so a view is a URL.
 func (s *Server) handleAppErrors(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +186,22 @@ func (s *Server) handleAppErrors(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("console: app errors %s/%s: %v", acct.Sqid, p.AppName, err)
 			p.ErrsErr = "The errors could not be read just now — try again in a moment."
+			// A failed read leaves no resolved setting, and the filter's
+			// "setting (…)" option must still name a level rather than an
+			// empty pair of brackets.
+			win.LogLevel, win.LogLevelFrom = telemetry.LogLevelError, "default"
+		}
+		// The page shows a page's worth. Groups come newest first, so the
+		// head of that list is the one to keep; occurrences come oldest
+		// first, so it is the tail. Either trim is the same truncation the
+		// window itself reports.
+		if len(win.Groups) > appErrorsPageCap {
+			win.Groups = win.Groups[:appErrorsPageCap]
+			win.Truncated = true
+		}
+		if len(win.Records) > appErrorsPageCap {
+			win.Records = win.Records[len(win.Records)-appErrorsPageCap:]
+			win.Truncated = true
 		}
 		p.ErrWin = win
 	} else {
@@ -268,7 +290,12 @@ func (s *Server) handleAccountErrorLevel(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
-	s.audit(acct, "", addr, "errors-level", "set the account's Errors log level to "+level)
+	// Filed under a stable SUBJECT rather than an empty app column, the way
+	// serviceAuditKey files an account-scoped credential under its own name
+	// (apiservices.go): the subject of this row is the account itself, and
+	// "account" is what the activity feed shows for it. An app's own level
+	// change is filed under that app, above.
+	s.audit(acct, accountAuditSubject, addr, "errors-level", "set the account's Errors log level to "+level)
 	s.setFlash(w, "ok", "Errors now include "+level+" lines and above for every app without its own setting.")
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }

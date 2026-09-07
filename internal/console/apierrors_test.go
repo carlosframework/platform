@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +96,22 @@ func TestAPITelemetryPutSetsLogLevel(t *testing.T) {
 	if status != http.StatusForbidden && status != http.StatusNotFound {
 		t.Fatalf("instance token PUT = %d %s", status, body)
 	}
+	// A PERSON must be an owner: the browser form for this setting 404s a
+	// member, so the API must not be the way around it. alice (the
+	// fixture's token) is a member.
+	status, _, body = rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", token, `{"errors":{"log_level":"warn"}}`)
+	if status != http.StatusForbidden {
+		t.Fatalf("member PUT = %d %s", status, body)
+	}
+	if r, _ := telemetry.Resolve(context.Background(), fx.rel, fx.sqid, "titogo"); r.LogLevel != "error" {
+		t.Fatalf("a refused PUT wrote anyway: %+v", r)
+	}
+	// paul owns the ops account in the fixture.
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-errors-owner")
+	status, _, body = rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", owner, `{"errors":{"log_level":"error"}}`)
+	if status != http.StatusOK {
+		t.Fatalf("owner PUT = %d %s", status, body)
+	}
 	op := serviceToken(t, fx.st, OpsAccountID, "ops", "titogo", svcrole.Operate)
 	status, _, body = rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", op, `{"errors":{"log_level":"warn"}}`)
 	if status != http.StatusOK {
@@ -113,6 +130,62 @@ func TestAPITelemetryPutSetsLogLevel(t *testing.T) {
 	status, _, body = rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", op, `{"errors":{"log_level":"loud"}}`)
 	if status != http.StatusBadRequest {
 		t.Fatalf("bad level = %d %s", status, body)
+	}
+}
+
+// TestAppErrorsPageCaps: the tab renders a page's worth of both of its
+// shapes — appErrorsPageCap groups in the table, appErrorsPageCap
+// occurrences in an expanded group — and says so. readErrors collects up to
+// logsCollectCap records, so without the cap a busy app's tab is a render
+// nobody asked for.
+func TestAppErrorsPageCaps(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-errors-cap")
+	now := time.Now().UTC()
+	var recs []apperr.Record
+	for i := 0; i < appErrorsPageCap+50; i++ {
+		ts := now.Add(-10 * time.Minute).Add(time.Duration(i) * time.Second)
+		recs = append(recs,
+			// One group each: the table's cap.
+			apperr.Record{TS: ts, Box: "box1", Host: "titogo.example.com",
+				Source: apperr.SourceEdge, Kind: apperr.KindHTTP,
+				Name: "500 GET /bulk" + strconv.Itoa(i), Path: "/bulk" + strconv.Itoa(i), Status: 500,
+				FP: "bulk" + strconv.Itoa(i), FPV: 1, Count: 1, First: ts, Last: ts, Seq: uint64(1000 + i)},
+			// One group of many: the expanded view's cap.
+			apperr.Record{TS: ts, Box: "box1", Host: "titogo.example.com",
+				Source: apperr.SourceEdge, Kind: apperr.KindHTTP,
+				Name: "500 POST /one", Path: "/one", Status: 500,
+				FP: "bulkone", FPV: 1, Count: 1, First: ts, Last: ts, Seq: uint64(9000 + i)})
+	}
+	body, err := apperr.EncodeChunk(recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), apperr.ChunkKey(release.OpsAccount, "titogo", "box1", apperr.HourOf(recs[0].TS), 1000, len(body)), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("paul@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-errors-cap-signin")
+
+	status, _, page := get(t, c, fx.u("/apps/titogo/errors"))
+	if status != http.StatusOK {
+		t.Fatalf("errors page: %d", status)
+	}
+	if n := strings.Count(page, "fp=bulk"); n != appErrorsPageCap {
+		t.Errorf("group rows = %d, want %d", n, appErrorsPageCap)
+	}
+	if !strings.Contains(page, "groups of a larger window") {
+		t.Error("a capped table must say it was capped")
+	}
+	status, _, page = get(t, c, fx.u("/apps/titogo/errors?fp=bulkone"))
+	if status != http.StatusOK {
+		t.Fatalf("expanded page: %d", status)
+	}
+	if n := strings.Count(page, "<th>Path</th>"); n != appErrorsPageCap {
+		t.Errorf("occurrence cards = %d, want %d", n, appErrorsPageCap)
+	}
+	if !strings.Contains(page, "occurrences of a larger window") {
+		t.Error("a capped occurrence list must say it was capped")
 	}
 }
 

@@ -64,6 +64,14 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The browser form for this setting is owner-only, so the person path
+	// here is too. A SERVICE holds no account role (AccountByID does not
+	// populate Role), which is why this reads the kind first.
+	p, _ := principalFrom(r.Context())
+	if p.Kind == PrincipalUser && acct.Role != RoleOwner {
+		jsonError(w, http.StatusForbidden, "only an account owner can change the Errors log level")
+		return
+	}
 	var body telemetry.Settings
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
 		jsonError(w, http.StatusBadRequest, "body: want {\"errors\":{\"log_level\":\"error|warn\"}}")

@@ -38,7 +38,8 @@ Counts are to the nearest flush. Messages are redacted for addresses and credent
 {{if .ErrFP}}
 {{with .ErrWin.Records}}
 <h3>Occurrences of <code>{{$.ErrFP}}</code></h3>
-<p class="small"><a href="?since={{$.ErrSince}}">All groups</a></p>
+<p class="small"><a href="?since={{$.ErrSince}}{{if $.ErrSource}}&amp;source={{$.ErrSource}}{{end}}{{if $.ErrHost}}&amp;host={{$.ErrHost}}{{end}}{{if $.ErrLevel}}&amp;level={{$.ErrLevel}}{{end}}">All groups</a></p>
+{{if $.ErrWin.Truncated}}<p class="small">Showing the newest {{len $.ErrWin.Records}} occurrences of a larger window — narrow the window, or use <code>carlos errors</code> for all of them.</p>{{end}}
 {{range .}}
 <div class="tablewrap"><table>
   <tr><th>Last</th><td>{{.Last.UTC.Format "2006-01-02 15:04:05"}}</td></tr>
@@ -55,15 +56,16 @@ Counts are to the nearest flush. Messages are redacted for addresses and credent
 {{end}}
 {{else}}<p>No occurrences of this group in the window.</p>{{end}}
 {{else if .ErrWin.Groups}}
-{{if .ErrWin.Truncated}}<p class="small">Showing the most recent 50,000 records of a larger window — counts are within what was read.</p>{{end}}
+{{if .ErrWin.Truncated}}<p class="small">Showing {{len .ErrWin.Groups}} groups of a larger window — counts are within what was read. Narrow the window, or use <code>carlos errors</code> for all of them.</p>{{end}}
 <div class="tablewrap">
 <table>
-  <tr><th>Last seen</th><th>Count</th><th>Source</th><th>Error</th><th>Hosts</th><th>Releases</th></tr>
+  <tr><th>Last seen</th><th>First seen</th><th>Count</th><th>Source</th><th>Error</th><th>Hosts</th><th>Releases</th></tr>
   {{range .ErrWin.Groups}}<tr>
     <td>{{.Last.UTC.Format "2006-01-02 15:04"}}</td>
-    <td>{{.Count}}{{if eq .FP "_overflow"}} <span class="small" title="more kinds than the hourly cap; occurrences">(overflow)</span>{{end}}</td>
-    <td>{{.Source}}{{if .Level}} <span class="small">{{.Level}}</span>{{end}}</td>
-    <td><a href="?since={{$.ErrSince}}&amp;fp={{.FP}}{{if $.ErrLevel}}&amp;level={{$.ErrLevel}}{{end}}">{{.Name}}</a></td>
+    <td>{{.First.UTC.Format "2006-01-02 15:04"}}</td>
+    <td>{{.Count}}{{if eq .FP "_overflow"}} <span class="small" title="occurrences beyond the hourly cap on distinct errors">(overflow)</span>{{end}}</td>
+    <td>{{.Source}}{{if .Kind}} <span class="small">{{.Kind}}</span>{{end}}{{if .Level}} <span class="small">{{.Level}}</span>{{end}}</td>
+    <td><a href="?since={{$.ErrSince}}&amp;fp={{.FP}}{{if $.ErrSource}}&amp;source={{$.ErrSource}}{{end}}{{if $.ErrHost}}&amp;host={{$.ErrHost}}{{end}}{{if $.ErrLevel}}&amp;level={{$.ErrLevel}}{{end}}">{{.Name}}</a></td>
     <td>{{range $i, $h := .Hosts}}{{if $i}}, {{end}}{{$h}}{{end}}</td>
     <td>{{range $i, $r := .Releases}}{{if $i}}, {{end}}<code>{{$r}}</code>{{end}}</td>
   </tr>{{end}}

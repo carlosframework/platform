@@ -133,6 +133,10 @@
   Minting and rotating both ask for your passkey; revoking does not, so it stays one step in an
   emergency.</p>
 <h2>Errors</h2>
+{{if .ErrLevelUnread}}
+<p class="small">This account&rsquo;s Errors log level could not be read just now, so it is not
+shown and cannot be changed from here. Reload before concluding anything.</p>
+{{else}}
 <form class="signin" method="post" action="{{.Base}}/errors/level">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label>Log lines counted as errors:
@@ -147,6 +151,7 @@
 &mdash; the level for every app without its own setting, which an app&rsquo;s own Settings tab
 overrides. Widening one look to warn is always available on an app&rsquo;s Errors tab and changes
 nothing here.</p>
+{{end}}
 
 <h2>Delete this account</h2>
 {{if .HasApps}}
