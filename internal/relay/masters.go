@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// MasterKeyLen is the length of a region master in bytes (spec §4). Both
+// the parser and `carlos relay keygen` are held to it from here.
+const MasterKeyLen = 32
+
 type Master struct {
 	Kid      string
 	Key      []byte
@@ -40,8 +44,8 @@ func ParseMasters(r io.Reader) (*Masters, error) {
 			return nil, fmt.Errorf("relay masters line %d: bad kid %q", line, f[0])
 		}
 		key, err := base64.StdEncoding.DecodeString(f[1])
-		if err != nil || len(key) != 32 {
-			return nil, fmt.Errorf("relay masters line %d: key must be base64 of 32 bytes", line)
+		if err != nil || len(key) != MasterKeyLen {
+			return nil, fmt.Errorf("relay masters line %d: key must be base64 of %d bytes", line, MasterKeyLen)
 		}
 		var retire time.Time
 		if f[2] != "-" {

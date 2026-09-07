@@ -1821,6 +1821,12 @@ func readPublicIP() string {
 	return ip
 }
 
+// ReadPublicIP is readPublicIP for callers outside this package — the relay
+// advertises the box's Elastic IP as its relay address and learns it exactly
+// as the edge does (relay spec §3, "Listeners"). Same contract: "" means
+// unknown, never an error.
+func ReadPublicIP() string { return readPublicIP() }
+
 // readPlacementRegion best-effort reads this box's AWS region from EC2
 // IMDSv2 (token PUT, then the placement/region leaf) — the same idiom and
 // the same "" on any failure contract as readPublicIP: not on EC2, IMDS
@@ -1840,6 +1846,13 @@ func readPlacementRegion() string {
 	}
 	return region
 }
+
+// ReadPlacementRegion is readPlacementRegion for callers outside this
+// package. The relay names its region in every heartbeat and checks it
+// against each app's region list, and it must be the SAME string the edges
+// file uses — hence the same probe, with the caller applying the same
+// CARLOS_AWS_REGION override edgesFileRegion applies.
+func ReadPlacementRegion() string { return readPlacementRegion() }
 
 // domainsLoop runs the domains reconcile pass forever on the STATUS tick's
 // cadence (5min + jitter), not the adopt loop's hour: the console's
@@ -2692,6 +2705,13 @@ func bounceFn(svc *activator.Service) func(host string) bool {
 func openDeployStore(ctx context.Context) (release.Store, error) {
 	return openDeployStoreEnv(ctx, os.Getenv)
 }
+
+// OpenDeployStore is openDeployStore for callers outside this package. The
+// relay reads its authority record and writes its heartbeat and metering to
+// the same store the agent adopts from, chosen by the same rule, so a box
+// that has moved onto the fleet door does not leave the relay behind on a
+// bucket it can no longer reach.
+func OpenDeployStore(ctx context.Context) (release.Store, error) { return openDeployStore(ctx) }
 
 // openDeployStoreEnv is openDeployStore with the environment injected — the
 // same getenv seam resolveStatusBucket already uses in this file, so the

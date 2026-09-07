@@ -1,0 +1,276 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+func TestReadPSI(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want float64
+		err  bool
+	}{
+		{
+			name: "quiet box",
+			body: "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+			want: 0,
+		},
+		{
+			// The `full` line is deliberately higher: taking it instead of
+			// `some` would read as pressure the relay must not shed on.
+			name: "under pressure",
+			body: "some avg10=23.47 avg60=11.20 avg300=3.01 total=91234567\nfull avg10=44.00 avg60=9.00 avg300=1.00 total=44\n",
+			want: 23.47,
+		},
+		{name: "no some line", body: "full avg10=1.00 avg60=0 avg300=0 total=0\n", err: true},
+		{name: "unparseable", body: "some avg10=lots avg60=0 avg300=0 total=0\n", err: true},
+		{name: "empty", body: "", err: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pressure")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readPSI(path)
+			if tc.err {
+				if err == nil {
+					t.Fatalf("readPSI(%q) = %v, want an error", tc.body, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("readPSI: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("readPSI = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A missing pressure file is the ordinary state on a kernel without PSI and
+// on the platforms this binary cross-compiles for: an error the caller skips
+// a tick on, never a panic.
+func TestReadPSIMissingFile(t *testing.T) {
+	if _, err := readPSI(filepath.Join(t.TempDir(), "nope")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readPSI on a missing file = %v, want ErrNotExist", err)
+	}
+}
+
+func TestConfigFromEnvRefusesNoPublicIP(t *testing.T) {
+	_, err := ConfigFromEnv(context.Background(), func(string) string { return "" },
+		func() string { return "" }, func() string { return "eu-west-1" }, newMemStore(t))
+	if err == nil {
+		t.Fatal("ConfigFromEnv with no public IP anywhere: want an error")
+	}
+	if !strings.Contains(err.Error(), "CARLOS_RELAY_PUBLIC_IP") {
+		t.Fatalf("error should name the override: %v", err)
+	}
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	env := map[string]string{
+		"CARLOS_RELAY_PUBLIC_IP":       " 203.0.113.7 ",
+		"CARLOS_AWS_REGION":            "us-east-1",
+		"CARLOS_RELAY_DENY_CIDRS":      "10.4.0.0/16, 198.51.100.9/32",
+		"CARLOS_RELAY_MASTERS_PATH":    "/tmp/masters",
+		"CARLOS_RELAY_BOX":             "box-7",
+		"CARLOS_RELAY_LIMIT_APP_LIVE":  "9",
+		"CARLOS_RELAY_PRESSURE_PATH":   "/tmp/pressure",
+		"CARLOS_DEPLOYMENT_BUCKET_ETC": "ignored",
+	}
+	cfg, err := ConfigFromEnv(context.Background(), func(k string) string { return env[k] },
+		func() string { return "192.0.2.1" }, func() string { return "eu-west-1" }, newMemStore(t))
+	if err != nil {
+		t.Fatalf("ConfigFromEnv: %v", err)
+	}
+	// Both overrides must beat IMDS, and the region one must match
+	// edgesFileRegion's rule so the relay and the edges file agree.
+	if got := cfg.PublicIP.String(); got != "203.0.113.7" {
+		t.Errorf("PublicIP = %s, want the override", got)
+	}
+	if cfg.Region != "us-east-1" {
+		t.Errorf("Region = %s, want the override", cfg.Region)
+	}
+	if cfg.Box != "box-7" || cfg.MastersPath != "/tmp/masters" || cfg.PressurePath != "/tmp/pressure" {
+		t.Errorf("config = %+v", cfg)
+	}
+	if len(cfg.DenyCIDRs) != 2 || cfg.DenyCIDRs[0].String() != "10.4.0.0/16" || cfg.DenyCIDRs[1].String() != "198.51.100.9/32" {
+		t.Errorf("DenyCIDRs = %v", cfg.DenyCIDRs)
+	}
+	if cfg.Limits.AppLive != 9 {
+		t.Errorf("AppLive = %d, want the env limit", cfg.Limits.AppLive)
+	}
+}
+
+// A malformed deny list is an operator typo that would otherwise open the
+// VPC to anything that can reach 3478, so it stops the relay.
+func TestConfigFromEnvRefusesBadDenyCIDR(t *testing.T) {
+	env := map[string]string{"CARLOS_RELAY_PUBLIC_IP": "203.0.113.7", "CARLOS_RELAY_DENY_CIDRS": "10.4.0.0/16,not-a-cidr"}
+	if _, err := ConfigFromEnv(context.Background(), func(k string) string { return env[k] }, nil, nil, newMemStore(t)); err == nil {
+		t.Fatal("want an error for a malformed CIDR")
+	}
+}
+
+// With no override, IMDS supplies both, and an off-EC2 box with neither
+// region source is region-"" rather than an error: it serves STUN.
+func TestConfigFromEnvFallsBackToIMDS(t *testing.T) {
+	cfg, err := ConfigFromEnv(context.Background(), func(string) string { return "" },
+		func() string { return "192.0.2.5" }, func() string { return "" }, newMemStore(t))
+	if err != nil {
+		t.Fatalf("ConfigFromEnv: %v", err)
+	}
+	if cfg.PublicIP.String() != "192.0.2.5" || cfg.Region != "" || cfg.MastersPath != defaultMastersPath {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
+func TestKidsOfNilMasters(t *testing.T) {
+	if got := kidsOf(nil); got != nil {
+		t.Fatalf("kidsOf(nil) = %v, want nil", got)
+	}
+	m, err := ParseMasters(strings.NewReader("k1 " + b64(testMaster()) + " -\nk2 " + b64(testMaster()) + " -\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := kidsOf(m); len(got) != 2 || got[0] != "k1" || got[1] != "k2" {
+		t.Fatalf("kidsOf = %v", got)
+	}
+}
+
+// seedWindows must charge a restart's rebuilt window with in+out, keyed on
+// the FIRST slash: an app name can never contain one, an account sqid never
+// can either, and a malformed key is skipped rather than seeding a garbage
+// identity.
+func TestSeedWindows(t *testing.T) {
+	srv, _, _, _, _ := newTestServer(t, "203.0.113.7", nil, func(cfg *ServerConfig) {
+		cfg.Limits = Limits{AppLive: 1, AppPerMinute: 1, AppBytesPerHour: 1000,
+			AccountLive: 1, AccountPerMinute: 1, AccountBytesPerHour: 1 << 40, BoxLive: 1, BoxPerMinute: 1}
+	})
+	at := time.Now().Add(-30 * time.Minute)
+	seedWindows(srv, []MeterSample{{
+		At: at,
+		Apps: map[string]MeterApp{
+			"abc/meet":  {In: 400, Out: 300},
+			"abc/other": {In: 1, Out: 1},
+			"nokey":     {In: 999999},
+		},
+	}})
+	meet := Identity{Account: "abc", App: "meet"}
+	if srv.adm.OverBudget(meet, time.Now()) {
+		t.Fatal("700 of 1000 bytes seeded should not be over budget")
+	}
+	seedWindows(srv, []MeterSample{{At: at, Apps: map[string]MeterApp{"abc/meet": {In: 400}}}})
+	if !srv.adm.OverBudget(meet, time.Now()) {
+		t.Fatal("1100 of 1000 bytes seeded should be over budget")
+	}
+	if srv.adm.OverBudget(Identity{Account: "nokey"}, time.Now()) {
+		t.Fatal("a key with no slash must not seed anything")
+	}
+}
+
+// The serve loop, end to end on ephemeral ports: it binds, reads the
+// authority record, writes the heartbeat the console reads, and shuts down
+// cleanly when its context is cancelled (systemd's SIGTERM).
+func TestServeWritesHeartbeatAndStops(t *testing.T) {
+	store := newMemStore(t)
+	dir := t.TempDir()
+	masters := filepath.Join(dir, "relay-masters")
+	if err := os.WriteFile(masters, []byte("k1 "+b64(testMaster())+" -\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Box:          "box-serve",
+		Region:       "eu-west-1",
+		MastersPath:  masters,
+		PublicIP:     net.ParseIP("203.0.113.7"),
+		Store:        store,
+		Limits:       DefaultLimits(),
+		PressurePath: filepath.Join(dir, "no-pressure-here"),
+		udp:          "127.0.0.1:0",
+		tcp:          "127.0.0.1:0",
+	}
+	// The masters watcher outlives Serve by up to one poll interval, and
+	// t.Logf from a finished test is a data race, so the log goes quiet
+	// when the test body does.
+	var logMu sync.Mutex
+	quiet := false
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		if !quiet {
+			t.Logf(format, args...)
+		}
+	}
+	t.Cleanup(func() { logMu.Lock(); quiet = true; logMu.Unlock() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, cfg, logf) }()
+
+	hb := waitHeartbeat(t, store, "box-serve")
+	if hb.Region != "eu-west-1" || len(hb.Listeners) != 2 {
+		t.Errorf("heartbeat = %+v, want both listeners and the region", hb)
+	}
+	if hb.ReadAt.IsZero() {
+		t.Error("heartbeat carries no read time, so the lease clock is invisible")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil on a cancelled context", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return after its context was cancelled")
+	}
+}
+
+// Serve refuses to start without the two things it cannot invent: the box
+// label its objects are keyed by, and a store to write them to.
+func TestServeRefusesIncompleteConfig(t *testing.T) {
+	base := Config{Box: "b", Store: newMemStore(t), PublicIP: net.ParseIP("203.0.113.7")}
+	for name, mutate := range map[string]func(*Config){
+		"no box":   func(c *Config) { c.Box = "" },
+		"no store": func(c *Config) { c.Store = nil },
+		"no ip":    func(c *Config) { c.PublicIP = nil },
+	} {
+		cfg := base
+		mutate(&cfg)
+		if err := Serve(context.Background(), cfg, nil); err == nil {
+			t.Errorf("%s: Serve returned nil, want an error", name)
+		}
+	}
+}
+
+func waitHeartbeat(t *testing.T, store release.Store, box string) Heartbeat {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		body, _, err := store.Get(context.Background(), HeartbeatKey(box))
+		if err == nil {
+			var hb Heartbeat
+			if err := json.Unmarshal(body, &hb); err != nil {
+				t.Fatalf("heartbeat is not JSON: %v", err)
+			}
+			return hb
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no heartbeat at %s within the deadline (last error %v)", HeartbeatKey(box), err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

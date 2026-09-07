@@ -369,6 +369,21 @@ func (s *Server) Live() int {
 	return len(s.allocs)
 }
 
+// LiveByIdentity is Live broken down per app, for the meter's `allocs`
+// gauge (spec §3, "Metering"). The Meter the server holds is narrowed to
+// Add, deliberately — the server counts bytes as it forwards them and knows
+// nothing about sample boundaries — so the gauge is the serve loop's job to
+// set, and this is where it reads it from.
+func (s *Server) LiveByIdentity() map[Identity]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[Identity]int, len(s.allocs))
+	for _, e := range s.allocs {
+		out[e.id]++
+	}
+	return out
+}
+
 // Seed replays metered bytes into the rolling-hour windows, so a restart
 // resumes its budgets from the metrics objects it wrote.
 func (s *Server) Seed(id Identity, at time.Time, n int64) { s.adm.Seed(id, at, n) }

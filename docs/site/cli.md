@@ -664,6 +664,31 @@ loud failure beats a pass that silently finds nothing forever.
 Wiring an engine is not the same as switching scanning on. The deployment-wide
 switch is `carlos system antivirus` — see [carlos system](#carlos-system).
 
+### carlos relay
+
+The platform's STUN and TURN relay — the thing that lets a browser-to-browser
+call connect across the internet rather than only across a LAN. Two verbs
+exist so far, and neither is one an app developer types.
+
+```sh
+carlos relay keygen
+```
+
+`keygen` prints one line — a key id, a key, and `-` for "no retirement date"
+— for a region's master key. Stage it in `/etc/carlos/relay-masters` on that
+region's boxes, mode 0640, root-owned, group `carlos`, and put the same pair
+in the console's `CARLOS_RELAY_MASTERS_<REGION>` secret. The key is printed
+once and stored nowhere by this command.
+
+`serve` is what `carlos-relay.service` execs. The unit only starts on a box
+that has a masters file, so a box with no key never listens; a box with one
+answers STUN to anyone and TURN to credentials an enabled app minted. It
+reads its configuration from `/etc/carlos/host.env`:
+`CARLOS_RELAY_PUBLIC_IP` (the address it advertises, when IMDS cannot say),
+`CARLOS_RELAY_DENY_CIDRS` (peer ranges it refuses, on top of the private
+ones it always refuses), `CARLOS_AWS_REGION`, `CARLOS_RELAY_MASTERS_PATH`,
+and the `CARLOS_RELAY_LIMIT_*` family.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one
