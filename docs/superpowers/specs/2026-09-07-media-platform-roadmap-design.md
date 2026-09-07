@@ -629,15 +629,17 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
   would end any longer call). The exact wire shape, a base64-wrapped
   JSON `CARLOS_RELAY` with a platform-supplied username suffix and a
   key id, is the stage 4a spec's §2. The relay holds a **relay
-  authority record** it syncs from the route table the way the edge
-  syncs routes: for each enabled app, its allowed regions and current
-  incarnation. On a request it parses the username, refuses it unless
-  the app is enabled and the incarnation matches the record, re-derives
-  the key from its own region master and the username's fields, and
-  verifies. Verification is local and per-app metering is real. Disable
-  bumps the incarnation in the record, which ends existing allocations
-  and makes every outstanding credential fail, and the incarnation is
-  never reused across deletion or name reuse. A relay whose authority
+  authority record**, `control/relay.json`, rebuilt by the console from
+  per-app relay records and read by every relay every minute: for each
+  enabled app, its regions and current incarnation. On a request it
+  parses the username, refuses it unless the app is enabled and the
+  incarnation matches the record, re-derives the key from its own
+  region master and the username's fields, and verifies. Verification
+  is local and per-app metering is real. Disable removes the app from
+  the record, which ends existing allocations and makes every
+  outstanding credential fail; re-enable draws a new random
+  incarnation, so nothing minted before a disable ever works again and
+  nothing is reused across deletion or name reuse. A relay whose authority
   record is older than fifteen minutes refuses new allocations **and
   terminates the ones it is carrying**, the same lease rule the edge
   applies to media: a disable the relay never heard about must not
@@ -647,20 +649,29 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
 - **What that does and does not protect.** Per-region masters mean a
   relay box holds no other region's master. They do not mean a
   compromised host learns nothing about other regions: sealed config is
-  decryptable on every host (§1), so a compromised host can read every
-  enabled app's derived keys for every region, exactly as it can read
-  every app's store keys today. Relay keys are no worse than the secrets
-  the platform already delivers this way, and no better. A short-lived
-  issuance API would narrow that and is the alternative if it is ever
-  wanted. **(codex R2-2)**
+  decryptable on every host (§1), and the console must hold every
+  region's master as sealed config to derive app keys, so **a
+  compromised host can read every region's master** and mint for any
+  app in any region, present and future, until the operator rotates
+  (Paul, 2026-09-07, stage 4a spec ruling 3). That is wider than the
+  derived-key exposure alone, and it is stated in those words in the
+  operator docs. Rotation of one region recovers that region. A design
+  where only a region's boxes ever hold its master, the relay deriving
+  and writing app keys itself, is filed as the tightening. **(codex
+  R2-2; amended by the stage 4a spec)**
 - **Policy and limits.** Peer permissions refuse loopback, link-local,
-  RFC 1918, the VPC's ranges and the relay's own addresses. Allocations,
+  RFC 1918, the VPC's ranges and the box's private addresses; the box's
+  own Elastic IP is reachable, but only on ports holding a live relay
+  allocation, so two clients on one relay can reach each other and
+  nothing else on the box is exposed. Allocations,
   allocation rate, bandwidth and lifetimes are bounded per app, per
   account and per box. Established allocations end when their
   credential expires or the app is disabled. These are operational
   limits in 4a; commercial quotas wait for measurement. **(codex 14)**
-- **Placement.** `CARLOS_RELAY_URLS` lists the allowed regions with the
-  instance's own first. The browser gathers candidates from all of them
+- **Placement.** The app's `CARLOS_RELAY` lists its regions in the
+  console's order, one list for the whole app, since placement names
+  are not regions and an app may have several placements (stage 4a
+  spec). The browser gathers candidates from all of them
   and ICE nominates a working pair by its own procedures; that is not a
   lowest-latency guarantee and the roadmap does not claim one.
   Client-aware relay selection is a separate later decision.
@@ -977,8 +988,9 @@ Every finding from revisions 2 to 5 was accepted.
   for apps; the platform's own relay and SFU units are the exception and
   are specified in stage 4.
 - `2026-08-11-unit-economics-design.md`: a media section, at stage 1
-  for served bytes, at 4a for the three relay meters, at 4b for SFU
-  egress.
+  for served bytes, at 4a for the two relay meters (bytes forwarded in
+  each direction), at stage 5 for the inter-region meter and the usage
+  line, at 4b for SFU egress.
 - `infra/modules/region-host/main.tf:6` header: residency by
   construction now has a named exception, the per-region media bucket
   policy, and the exception is itself region-scoped.

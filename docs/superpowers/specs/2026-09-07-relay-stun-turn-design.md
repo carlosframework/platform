@@ -1,13 +1,14 @@
 # Stage 4a: a platform STUN and TURN relay
 
-**Date:** 2026-09-07, revision 3
+**Date:** 2026-09-07, revision 4
 **Status:** rulings taken. Paul ruled on the six decisions in §9 on
 2026-09-07, each marked **(ruling)**; the roadmap's stage 4a text and
-gate are amended in the same commit so the two documents agree.
-Reviewed twice by GPT-6 via Codex: revision 1's 20 findings are in
+gate are amended so the two documents agree. Reviewed three times by
+GPT-6 via Codex: revision 1's 20 findings are in
 `CODEX-FINDINGS-RELAY.md`, revision 2's 12 in
-`CODEX-FINDINGS-RELAY-R2.md`, unedited; every one is taken, marked
-**(codex R1-N)** or **(codex R2-N)**. Stage 4a of the media roadmap
+`CODEX-FINDINGS-RELAY-R2.md`, revision 3's 8 in
+`CODEX-FINDINGS-RELAY-R3.md`, unedited; every one is taken, marked
+**(codex R1-N)**, **(codex R2-N)** or **(codex R3-N)**. Stage 4a of the media roadmap
 (`2026-09-07-media-platform-roadmap-design.md`), built under rulings 8,
 10 and 11 there.
 
@@ -107,12 +108,15 @@ restart and a master rotation all keep it. **(codex R1-13)**
 
 **What changes the key.** A master rotation in a region changes that
 region's key and `kid`; a new incarnation changes every region's key.
-Either re-renders the app's config, which for unit-backed routes, and
-exec-backed routes whose bundle opts into file delivery, restarts the
-instance within about a minute, as any config change does today; a
-TCP-address route without file delivery receives nothing and the app
-must fetch its config another way (`internal/appconfig/syncexec.go:11`).
-**(codex R1-10, R1-14, R2-6)**
+Either re-renders the app's config within about a minute, as any config
+change does today, and what happens next depends on the route's shape
+(`internal/appconfig/sync.go:30`, `syncexec.go:1`): a unit-backed route
+and a socket-backed exec route are restarted onto the new file; a
+TCP-address exec route whose bundle opts into file delivery receives
+the file and is **not** restarted, so the app must re-read it; a
+TCP-address route without file delivery receives nothing. `carlos relay
+status` names which of these each route is. **(codex R1-10, R1-14,
+R2-6, R3-4)**
 
 **A credential keeps working for its whole life** provided the master
 that signed its key is not force-retired before its expiry. The
@@ -159,16 +163,21 @@ network-facing platform unit like the edge, not a codec helper.
   `User=carlos`, `ProtectSystem=strict`, `ReadWritePaths=/data/relay
   /run/carlos`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
   Memory: `MemoryMax=256M`, `MemoryHigh=160M`, `OOMScoreAdjust=1000`.
-  The box's ceilings oversubscribe it (edge 80% of RAM, tenants' tier
-  1 GiB, relay 256 MiB on a 2 GiB `t4g.small`), and no setting makes
-  the kernel's choice strict, so the relay is made the cheapest victim
-  by arithmetic and sheds itself first: the kernel's score is RSS as a
-  fraction of RAM in thousandths plus the adjustment, so the relay
-  scores at least 1000 and at most 1125, a tenant at most 1000 (1 GiB
-  cap, adjustment 500), the edge at most 800; and above `MemoryHigh`
-  the relay refuses new allocations and ends its oldest until it is
-  under, before the kernel is involved. `Nice=5` and `CPUWeight=50` for
-  CPU. **(codex R1-19, R2-8)**
+  What that guarantees, stated exactly: the relay can never take more
+  than 256 MiB of the box; above 160 MiB it refuses new allocations and
+  ends its oldest until it is under; and it is the kernel's preferred
+  victim among processes of similar footprint, since 1000 is the
+  largest adjustment there is. What it does not guarantee: that the
+  relay dies before a tenant under every host-wide pressure. The
+  kernel's score counts swap and page tables as well as RSS, tenants
+  may swap up to their memory cap (`internal/cgroup/cgroup.go:313`),
+  and a kill inside the edge's own 80% cgroup considers only the edge's
+  tree. So the relay does not wait for the kernel: it watches the
+  box's memory pressure (`/proc/pressure/memory`, the `some` ten-second
+  average) and sheds allocations, oldest first, whenever it exceeds
+  20%, whatever caused the pressure, resuming admission when it falls
+  under 10%. The gate in §7 tests that shedding, not a kill order.
+  `Nice=5` and `CPUWeight=50` for CPU. **(codex R1-19, R2-8, R3-7)**
 - **Listeners.** UDP 3478 and TCP 3478 on the box's primary address.
   No TLS listener **(ruling 4)**. The relay allocation range is UDP
   49152 to 65535, bound through the relay's own address generator
@@ -208,8 +217,15 @@ network-facing platform unit like the edge, not a codec helper.
   `OnAllocationCreated` it records that key to the identity fields
   (account, app, incarnation); its `AuthHandler` refuses a username
   whose identity differs from the one bound to a live allocation from
-  that key; `OnAllocationDeleted` removes only the binding whose relay
-  address matches the event's. **(codex R1-3, R2-3)**
+  that key. Cleanup belongs to the wrapped relay socket, not to
+  `OnAllocationDeleted`, which carries no relay address
+  (`internal/allocation/event_handler.go:20`): each wrapper knows the
+  binding it belongs to, and on `Close`, whether pion closed it or the
+  relay did, it removes that binding only if the map still points at
+  itself, so a replacement allocation bound while the old one was
+  closing (pion removes from its manager before closing,
+  `allocation_manager.go:150`) is never erased. **(codex R1-3, R2-3,
+  R3-3)**
 - **Termination.** An allocation is ended, by closing its relay socket,
   at the earliest of: its credential's expiry (a timer set at creation
   from the username's expiry field); the app being disabled, its
@@ -241,8 +257,9 @@ network-facing platform unit like the edge, not a codec helper.
   Refusals and drops are counted per app. **(codex R1-8, R2-9)**
 - **Limits (ruling 6)**, all admitted under one mutex across every
   listener so counts cannot race, with counters reset on process start
-  and the rolling-hour byte windows rebuilt from the relay's own
-  metrics object on start:
+  and the rolling-hour byte windows rebuilt on start from every hourly
+  metrics object that intersects the window, normally the previous
+  hour's and the current one **(codex R3-6)**:
   - per app per box: 64 live allocations, 30 new a minute, 20 GB a
     rolling hour;
   - per account per box: 256 live, 60 new a minute, 60 GB a rolling
@@ -313,8 +330,10 @@ ignored for new requests and its live allocations are ended (§3).
 The console must hold every region's masters to derive app keys at
 enable. It holds them as console secrets, `CARLOS_RELAY_MASTERS_<REGION>`
 (region name uppercased with hyphens as underscores, since variable
-names refuse hyphens, `internal/appconfig/appconfig.go:103`), and
-console secrets are sealed config like any app's. Sealed config is
+names refuse hyphens, `internal/appconfig/appconfig.go:103`), one or
+more `kid:key` pairs per region, of which the one named by the issuer
+pointer `control/relay-issuer.json` is the one keys are derived from
+(§5, rotation); and console secrets are sealed config like any app's. Sealed config is
 decryptable on every host (roadmap §1). So the honest statement is: **a
 compromised host can read every region's master**, not only the derived
 keys the roadmap already conceded, and with a master it can mint
@@ -386,21 +405,29 @@ ours. **(codex R1-20)**
   so relays notice within seconds; the bump is a latency hint, not the
   lease.
 
-**Every operation is a walk the reconcile can finish.** An operation
-writes its intent to `relay.json` first (`op` bumped, `phase` set),
-then does the config write, then the aggregate publish, advancing
-`phase` after each step with a CAS that carries the `op`, so a writer
-whose `op` has been superseded finds its CAS refused and stops. Before
-the config write it re-reads the record and refuses if the `op` is not
-its own. The **reconcile** lists every record every five minutes and
-at console start, and for any record not at `phase: done` performs the
-remaining steps of that record's operation idempotently (the config
-value is a pure function of the record and the masters, so re-applying
-it is harmless; the aggregate publish is always a rebuild). So an
-interrupted enable delivers its config within five minutes, an
-interrupted disable removes it within five minutes, and a repeated
-`enable` while a previous one is unfinished resumes it rather than
-skipping the config write. **(codex R2-2)**
+**Every operation is a walk the reconcile can finish, and the
+reconcile converges everything.** An operation writes its intent to
+`relay.json` first (`op` bumped, `phase` set), then does the config
+write, then the aggregate publish, advancing `phase` after each step
+with a CAS that carries the `op`. Two fences against a superseded
+writer: first, the console serialises every relay operation for one
+app, handler or reconcile, behind a per-app lock in its process, so
+two operations on one app never interleave their steps in the common
+case; second, because the config write is a separate object the lock
+cannot cover across processes, the **reconcile** does not only finish
+unfinished records, it **converges both derived artefacts from every
+record, every five minutes and at console start**: for each enabled
+record it derives the expected `CARLOS_RELAY` value from the record and
+the active masters and re-applies it if the config bundle holds
+anything else; for each disabled record it removes the entry if
+present; and it always rebuilds and publishes the aggregate whether or
+not any record is unfinished. So a stale config write that lands after
+a disable is undone within five minutes, an interrupted enable
+delivers its config within five minutes, an interrupted disable
+removes it within five minutes, a repeated `enable` while a previous
+one is unfinished resumes it rather than skipping the config write, and
+a deletion that removed the record but died before publishing is
+repaired by the next unconditional rebuild. **(codex R2-2, R3-1, R3-2)**
 
 **When a disable is complete.** The app is out of every relay's
 authority when the aggregate has been published without it **and**
@@ -452,27 +479,38 @@ ruling 2):
    "config generation <g> written; delivery is reported by `carlos
    relay status`", never "delivered".
 
-**Config adoption, observed.** The host's config sync, after it renders
-an app's env file and restarts the route (or writes the file for an
-exec route that opted into file delivery), writes an additive
-acknowledgement `control/config-ack/<box>/<acct>/<app>.json` carrying
-the generation string it rendered, the time, and whether a restart
-happened. Nothing reads it today but `carlos relay status`; it is the
-first per-instance statement of "this config is what the process runs"
+**Config adoption, observed per route.** The host's config sync, after
+it renders a route's env file and does whatever that route's shape
+calls for, writes an additive acknowledgement
+`control/config-ack/<box>/<route host>.json`: the route's shape (unit,
+socket exec, TCP exec with file delivery), the time, whether a restart
+happened and succeeded, and **the relay key identities it rendered**:
+the `kid` per region parsed out of the `CARLOS_RELAY` value it just
+wrote, or none. The ack is keyed on the route, not the app, because an
+app can have several routes on one box and one can adopt while another
+does not; and it names the kids rather than a generation string,
+because the app-wide generation object is a change notification that
+can coalesce or fail after the manifest write
+(`internal/appconfig/generation.go:28`) and is not an identity of what
+was rendered. Nothing reads the ack today but `carlos relay status`;
+it is the first per-route statement of "this is what the process has"
 the platform has, and the plan adds it to `internal/appconfig/sync.go`
-as its own small step. **(codex R1-14, R2-6)**
+as its own small step. **(codex R1-14, R2-6, R3-4)**
 
 **`carlos relay status`** reports, separately: desired state from
-`relay.json` with its `op` and `phase`; the config generation written;
-delivery per box, "adopted at <time>" when a config-ack for that
-generation exists, "written, awaiting delivery" when it does not,
-"written, not restarted by the platform" for an exec route with file
-delivery, and "not delivered: route has no config delivery" for a
-TCP-address route without it; disable progress as above; and per
-region, from `control/relay-ack/<box>.json`, the heartbeat age, whether
-the record it holds is current, whether its lease is live, which
-listeners are up, and which `kid`s it has loaded. A heartbeat older than
-five minutes is shown as "stale", so a dead relay cannot look current.
+`relay.json` with its `op` and `phase`; the kids the console last
+issued per region; delivery per route, "adopted at <time>, restarted"
+when a config-ack names the issued kids and a successful restart,
+"written, awaiting delivery" when no ack names them yet, "file
+delivered, not restarted by the platform" for a TCP exec route with
+file delivery (the app must re-read), "restart failed" when the ack
+says so, "hibernating, delivered on wake" when the route is asleep,
+and "not delivered: route has no config delivery" for a TCP-address
+route without it; disable progress as above; and per region, from
+`control/relay-ack/<box>.json`, the heartbeat age, whether the record
+it holds is current, whether its lease is live, which listeners are
+up, and which `kid`s it has loaded. A heartbeat older than five minutes
+is shown as "stale", so a dead relay cannot look current.
 
 **`carlos relay disable`** applies the transition (`phase: config`),
 removes the `CARLOS_RELAY` entry through `appconfig.Apply`, publishes
@@ -486,26 +524,40 @@ R1-10, R2-4)**
    region's boxes with `retire_at` `-`. The relay re-reads the file;
    no restart, no allocation touched. Its next heartbeat lists the new
    `kid`.
-3. Operator updates the console secret for the region to the new
-   `kid:key`.
+3. Operator **adds** the new `kid:key` to the console secret for the
+   region, which holds every master the console may need,
+   `CARLOS_RELAY_MASTERS_<REGION>="<kid>:<key>[,<kid>:<key>]"`. Adding
+   it issues nothing: **which master the console issues from is a
+   separate, unsealed pointer**, `control/relay-issuer.json`
+   `{"<region>": "<kid>"}`, and every path that derives a key for an
+   app (enable, region change, re-enable, reconcile) reads that
+   pointer and uses the master it names. A staged master is inert
+   until the pointer moves. **(codex R3-5)**
 4. `carlos relay rotate --region r` **refuses until every armed relay
-   in the region has heartbeated the new `kid`**, then re-derives and
-   re-delivers keys for every app enabled in that region as an
-   operation on each record, and prints the earliest permitted
-   retirement time for the old `kid`: 28 hours from now.
-5. `carlos relay status --region r` shows, per app, whether the new
-   generation is adopted. The old master's `retire_at` may be set to
-   the later of: 28 hours after rotation, and four hours after the last
-   app's adoption of the new generation. Setting it earlier is refused
-   by nothing but the docs, and ends any allocation still on the old
-   `kid`, which is the force-retirement case §2 excludes from its
-   guarantee.
-6. After `retire_at` the operator removes the line at leisure.
+   in the region has heartbeated the new `kid`**, then moves the
+   issuer pointer to it, re-derives and re-delivers keys for every app
+   enabled in that region as an operation on each record, and prints
+   the earliest permitted retirement time for the old `kid`: 28 hours
+   from now.
+5. `carlos relay status --region r` shows, per route of every enabled
+   app, which kid its config-ack names, and lists the routes that
+   cannot be observed (TCP-address exec routes with file delivery,
+   which must be restarted by hand, and routes with no delivery). The
+   old master's `retire_at` may be set to the later of: 28 hours after
+   rotation, and four hours after the last observed route acked the
+   new kid with every unobservable route restarted by hand. Setting it
+   earlier is refused by nothing but the docs, and ends any allocation
+   still on the old `kid`, which is the force-retirement case §2
+   excludes from its guarantee. **(codex R3-4)**
+6. After `retire_at` the operator removes the line from the boxes and
+   the console secret at leisure.
 
 **App deletion** removes `relay.json` with the rest of the app prefix,
 and the deletion walk publishes the aggregate so the app is gone from
-authority at once; the reconcile would catch it within five minutes
-otherwise.
+authority at once. If the walk dies between the two, the reconcile's
+unconditional rebuild, which lists records rather than looking for
+unfinished ones, publishes without the app within five minutes.
+**(codex R3-1)**
 
 ## 6. Infrastructure
 
@@ -538,7 +590,10 @@ otherwise.
   a token bucket dropping a burst; the meter against wrapped in-memory
   sockets, checking that rejected peer ingress is not counted as `in`
   and that both forwarding legs are counted; the hourly object surviving
-  a restart.
+  a restart, including a restart across an hour boundary that rebuilds
+  the rolling window from both objects; a wrapper's close removing only
+  its own binding while a replacement binding for the same typed
+  source survives; shedding triggered by a fake pressure reading.
 - End to end, on loopback with a fixture master: a pion TURN client
   allocates, refreshes, and keeps relaying until the credential's
   expiry, at which point traffic stops with no further client request;
@@ -557,8 +612,13 @@ otherwise.
   the transition table, the config entry written and removed, the
   aggregate after concurrent enable and disable of two apps with the
   etag-first ordering, an enable interrupted after `phase: config`
-  finished by the reconcile, a superseded writer refused by its CAS,
-  and `rotate` refusing until the fixture heartbeats list the kid.
+  finished by the reconcile, a superseded writer refused by its CAS, a
+  stale config write landing after a disable and undone by the next
+  reconcile, a deletion that removed the record without publishing
+  repaired by the next rebuild, an enable during a staged-but-unmoved
+  rotation issuing from the old kid, and `rotate` refusing until the
+  fixture heartbeats list the kid; the config sync writing a per-route
+  ack naming the kids it rendered.
 - `docs/site/cli.md` gains `### carlos relay` with a fenced example, or
   the docsite gate fails.
 - Flagship gate, as amended in the roadmap: a Meet call between two
@@ -572,8 +632,9 @@ otherwise.
   lease older than fifteen minutes refusing new allocations and ending
   carried ones; a permission to a private address refused; the relay
   meter object showing the call's bytes on both legs; a rotation
-  during a call with the call unaffected; the relay shedding and then
-  being killed first under memory pressure with the edge still serving.
+  during a call with the call unaffected; the relay shedding
+  allocations under host memory pressure caused by a tenant, with the
+  edge still serving.
 
 ## 8. Not built
 
