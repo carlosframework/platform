@@ -28,7 +28,8 @@ func testMaster() []byte {
 // loopback sockets must advertise something else, because the EIP port
 // gate (spec §3) drops anything aimed at the advertised address on a port
 // that is not a live allocation — and on loopback every peer is on it.
-func newTestServer(t *testing.T, relayIP string, meter *fakeMeter) (s *Server, setNow func(time.Time), now func() time.Time, masters *Masters, auth *Authority) {
+// tweak, when given, is applied to the config before the server starts.
+func newTestServer(t *testing.T, relayIP string, meter *fakeMeter, tweak func(*ServerConfig)) (s *Server, setNow func(time.Time), now func() time.Time, masters *Masters, auth *Authority) {
 	t.Helper()
 	master := testMaster()
 	masters, err := ParseMasters(strings.NewReader("k1 " + b64(master) + " -\n"))
@@ -65,6 +66,9 @@ func newTestServer(t *testing.T, relayIP string, meter *fakeMeter) (s *Server, s
 	}
 	if meter != nil {
 		cfg.Meter = meter
+	}
+	if tweak != nil {
+		tweak(&cfg)
 	}
 	s, err = NewServer(cfg)
 	if err != nil {
@@ -128,7 +132,7 @@ func waitFor(t *testing.T, cond func() bool) {
 }
 
 func TestServerEndToEnd(t *testing.T) {
-	s, setNow, now, _, _ := newTestServer(t, "127.0.0.1", nil)
+	s, setNow, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
 
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	client := turnClient(t, s.UDPAddr(), username, password)
@@ -155,7 +159,9 @@ func TestServerEndToEnd(t *testing.T) {
 	if _, err := turnClient(t, s.UDPAddr(), otherUser, otherPass).Allocate(); err == nil {
 		t.Fatal("unknown app allocated")
 	}
-	if s.refusalCount(Identity{"abc", "docs"}, "unknown app") != 1 {
+	// It is counted against the shared unknown bucket, not against an
+	// identity the caller made up.
+	if s.refusalCount(Identity{}, "unknown app") != 1 {
 		t.Fatalf("refusals = %v", s.refusals)
 	}
 
@@ -169,12 +175,8 @@ func TestServerEndToEnd(t *testing.T) {
 // and checks both meter legs. It advertises an EIP that is not the peers'
 // address, as a real box does.
 func TestServerRelaysBothLegs(t *testing.T) {
-	allowLoopbackPeers(t)
 	meter := &fakeMeter{}
-	s, _, now, _, _ := newTestServer(t, "203.0.113.5", meter)
-	// The fixture listens on loopback, so its own listener address is the
-	// peers' address too; a real box's listener is not on the peer's net.
-	s.local = nil
+	s, _, now, _, _ := newTestServer(t, "203.0.113.5", meter, allowLoopbackPeers)
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	client := turnClient(t, s.UDPAddr(), username, password)
 	relayConn, err := client.Allocate()
@@ -225,19 +227,11 @@ func TestServerRelaysBothLegs(t *testing.T) {
 	}
 }
 
-// allowLoopbackPeers drops loopback from the built-in deny list for one
-// test. A relay on a real box never permits a loopback peer; a test that
-// carries traffic between two sockets on this machine has nowhere else to
-// put them, which is why builtinDeny is a var.
-func allowLoopbackPeers(t *testing.T) {
-	t.Helper()
-	saved := builtinDeny
-	builtinDeny = mustCIDRs(
-		"169.254.0.0/16", "fe80::/10",
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-		"fc00::/7", "100.64.0.0/10",
-	)
-	t.Cleanup(func() { builtinDeny = saved })
+// allowLoopbackPeers is the ExtraAllow seam: a relay on a real box never
+// permits a loopback peer, and a test that carries traffic between two
+// sockets on this machine has nowhere else to put them.
+func allowLoopbackPeers(cfg *ServerConfig) {
+	cfg.ExtraAllow = mustCIDRs("127.0.0.0/8")
 }
 
 // fakeMeter is the Task 7 meter's shape, which ServerConfig.Meter names as
@@ -265,7 +259,7 @@ func (m *fakeMeter) totals(id Identity) (in, out, rejected int64) {
 }
 
 func TestServerRefusesPrivatePeer(t *testing.T) {
-	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil)
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	client := turnClient(t, s.UDPAddr(), username, password)
 	if _, err := client.Allocate(); err != nil {
@@ -277,7 +271,7 @@ func TestServerRefusesPrivatePeer(t *testing.T) {
 }
 
 func TestServerEndWhere(t *testing.T) {
-	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil)
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	client := turnClient(t, s.UDPAddr(), username, password)
 	if _, err := client.Allocate(); err != nil {
@@ -291,7 +285,7 @@ func TestServerEndWhere(t *testing.T) {
 }
 
 func TestServerShedOldest(t *testing.T) {
-	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil)
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	first := turnClient(t, s.UDPAddr(), username, password)
 	if _, err := first.Allocate(); err != nil {
@@ -312,7 +306,7 @@ func TestServerShedOldest(t *testing.T) {
 // only refuses new allocations bounds nothing: seeded past its hourly
 // budget, the app's live allocation goes too.
 func TestServerBudgetEndsAllocations(t *testing.T) {
-	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil)
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	client := turnClient(t, s.UDPAddr(), username, password)
 	if _, err := client.Allocate(); err != nil {
@@ -324,12 +318,9 @@ func TestServerBudgetEndsAllocations(t *testing.T) {
 }
 
 func TestServerAuthRefusals(t *testing.T) {
-	s, _, now, masters, auth := newTestServer(t, "127.0.0.1", nil)
+	s, _, now, masters, auth := newTestServer(t, "127.0.0.1", nil, nil)
 	src := &net.UDPAddr{IP: net.ParseIP("192.0.2.7"), Port: 5000}
 
-	sign := func(username, account, app, incarnation string) string {
-		return Credential(DeriveKey(testMaster(), account, app, incarnation), username)
-	}
 	ok := func(username string) bool {
 		key, ok := s.auth(username, "carlos", src)
 		return ok && len(key) > 0
@@ -352,7 +343,7 @@ func TestServerAuthRefusals(t *testing.T) {
 		if ok(c.username) {
 			t.Fatalf("%s: accepted", c.name)
 		}
-		if s.refusalCount(refusalIdentity(c.username), c.reason) == 0 {
+		if s.refusalCount(s.attrib(refusalIdentity(c.username)), c.reason) == 0 {
 			t.Fatalf("%s: reason %q not counted (%v)", c.name, c.reason, s.refusals)
 		}
 	}
@@ -381,7 +372,6 @@ func TestServerAuthRefusals(t *testing.T) {
 	s.mu.Unlock()
 	auth.Apps = append(auth.Apps, AuthorityApp{Account: "abc", App: "docs", Incarnation: "0123456789abcdef", Regions: []string{"test"}})
 	docs := fmt.Sprintf("%d:%s", now().Add(time.Hour).Unix(), Suffix("abc", "docs", "0123456789abcdef", "k1"))
-	_ = sign(docs, "abc", "docs", "0123456789abcdef")
 	if ok(docs) {
 		t.Fatal("a second app allocated from a bound source")
 	}
@@ -396,6 +386,177 @@ func TestServerAuthRefusals(t *testing.T) {
 	tcpSrc := &net.TCPAddr{IP: src.IP, Port: src.Port}
 	if key, okAuth := s.auth(docs, "carlos", tcpSrc); !okAuth || len(key) == 0 {
 		t.Fatal("a tcp source shares the udp source's binding")
+	}
+}
+
+// TestServerRefusalStateIsBounded is the memory-exhaustion case: pion
+// hands the AuthHandler the raw username before it checks
+// MESSAGE-INTEGRITY, and the nonce is not source-bound, so an unauthenticated
+// sender chooses the account and app strings. None of that may become a
+// map entry of its own.
+func TestServerRefusalStateIsBounded(t *testing.T) {
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
+	src := &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 6000}
+	exp := now().Add(time.Hour).Unix()
+	const flood = 10000
+	for i := 0; i < flood; i++ {
+		username := fmt.Sprintf("%d:%s", exp, Suffix(fmt.Sprintf("a%d", i), "meet", "0123456789abcdef", "k1"))
+		if _, ok := s.auth(username, "carlos", src); ok {
+			t.Fatalf("made-up account %d authenticated", i)
+		}
+	}
+	if n := s.refusalIdentities(); n > 2 {
+		t.Fatalf("refusal identities = %d, want at most 2", n)
+	}
+	if got := s.refusalCount(Identity{}, "unknown app"); got != flood {
+		t.Fatalf("unknown-app refusals = %d, want %d", got, flood)
+	}
+	s.mu.Lock()
+	auths, logs := len(s.lastAuth), len(s.logged)
+	s.mu.Unlock()
+	if auths != 0 {
+		t.Fatalf("lastAuth = %d, want 0: nothing authenticated", auths)
+	}
+	if logs > 2 {
+		t.Fatalf("log records = %d, want the refusal log rate-limited", logs)
+	}
+}
+
+// TestServerAuthMemoryIsCapped covers the other half: usernames that do
+// verify are remembered for the allocation event, but only so many.
+func TestServerAuthMemoryIsCapped(t *testing.T) {
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
+	username, _ := creds(now(), "abc", "meet", "0123456789abcdef")
+	for i := 0; i < s.maxLastAuth+600; i++ {
+		src := &net.UDPAddr{IP: net.ParseIP("192.0.2.11"), Port: 1024 + i}
+		if _, ok := s.auth(username, "carlos", src); !ok {
+			t.Fatalf("source %d refused", i)
+		}
+	}
+	s.mu.Lock()
+	n := len(s.lastAuth)
+	s.mu.Unlock()
+	if n > s.maxLastAuth {
+		t.Fatalf("lastAuth = %d, want at most %d", n, s.maxLastAuth)
+	}
+}
+
+// TestServerCountsRejectedPeerBytes is spec §3's `rejected`: peer bytes
+// that reached a relay socket and were dropped for want of a permission.
+func TestServerCountsRejectedPeerBytes(t *testing.T) {
+	meter := &fakeMeter{}
+	s, _, now, _, _ := newTestServer(t, "203.0.113.5", meter, nil)
+	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
+	client := turnClient(t, s.UDPAddr(), username, password)
+	relayed, err := client.Allocate()
+	if err != nil {
+		t.Fatalf("allocate: %v", err)
+	}
+	defer relayed.Close()
+	port := relayed.LocalAddr().(*net.UDPAddr).Port
+
+	peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	// No permission was ever created for this peer, so pion drops both.
+	to := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}
+	for i := 0; i < 2; i++ {
+		if _, err := peer.WriteTo(make([]byte, 100), to); err != nil {
+			t.Fatalf("peer write: %v", err)
+		}
+	}
+	id := Identity{"abc", "meet"}
+	waitFor(t, func() bool { _, _, rejected := meter.totals(id); return rejected >= 100 })
+
+	s.EndAll("test")
+	waitFor(t, func() bool { return s.Live() == 0 })
+	in, out, rejected := meter.totals(id)
+	if rejected != 200 {
+		t.Fatalf("rejected = %d, want 200", rejected)
+	}
+	if out != 0 {
+		t.Fatalf("out = %d, want 0: nothing was forwarded to the client", out)
+	}
+	if in != 0 {
+		t.Fatalf("in = %d, want 0", in)
+	}
+}
+
+// TestServerControlIsNotBucketed: at a saturated per-allocation bucket a
+// client must still be able to allocate and refresh. Only relayed payload
+// is bucketed and metered.
+func TestServerControlIsNotBucketed(t *testing.T) {
+	meter := &fakeMeter{}
+	s, _, now, _, _ := newTestServer(t, "203.0.113.5", meter, func(cfg *ServerConfig) {
+		cfg.Limits.AllocBitsPerSec = 8 // one byte a second: every control response would be dropped
+		cfg.Limits.BoxBitsPerSec = 8
+	})
+	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
+	client := turnClient(t, s.UDPAddr(), username, password)
+	relayed, err := client.Allocate()
+	if err != nil {
+		t.Fatalf("allocate at a saturated bucket: %v", err)
+	}
+	defer relayed.Close()
+	// A second round trip on the same listener, after the allocation
+	// exists: its response must get through too.
+	if _, err := client.SendBindingRequest(); err != nil {
+		t.Fatalf("binding request at a saturated bucket: %v", err)
+	}
+	if in, out, rejected := meter.totals(Identity{"abc", "meet"}); in|out|rejected != 0 {
+		t.Fatalf("signalling was metered: in=%d out=%d rejected=%d", in, out, rejected)
+	}
+}
+
+// TestServerClosesOrphanedAllocation: if the pending socket is gone by the
+// time pion reports the allocation, pion owns an allocation no deadline of
+// ours can end. It must be ended on the spot.
+func TestServerClosesOrphanedAllocation(t *testing.T) {
+	s, setNow, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
+	src := &net.UDPAddr{IP: net.ParseIP("192.0.2.12"), Port: 7000}
+
+	// The socket is still ours, but its pending record has gone.
+	_, addr, err := s.AllocatePacketConn("udp4", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := addr.(*net.UDPAddr).Port
+	username, _ := creds(now(), "abc", "meet", "0123456789abcdef")
+	if _, ok := s.auth(username, "carlos", src); !ok {
+		t.Fatal("fixture credential refused")
+	}
+	s.mu.Lock()
+	delete(s.pending, port)
+	s.mu.Unlock()
+	s.created(src, nil, "udp", username, "carlos", addr, 0)
+	if s.Live() != 0 {
+		t.Fatalf("live = %d, want the orphan ended", s.Live())
+	}
+	if s.ports.has(port) {
+		t.Fatal("the orphaned socket was left open")
+	}
+
+	// And the real race: the sweep reclaimed the socket before pion
+	// reported the allocation.
+	_, addr2, err := s.AllocatePacketConn("udp4", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port2 := addr2.(*net.UDPAddr).Port
+	setNow(now().Add(pendingLife + time.Second))
+	s.tick()
+	if s.ports.has(port2) {
+		t.Fatal("the sweep left the socket open")
+	}
+	username2, _ := creds(now(), "abc", "meet", "0123456789abcdef")
+	if _, ok := s.auth(username2, "carlos", src); !ok {
+		t.Fatal("fixture credential refused after the clock moved")
+	}
+	s.created(src, nil, "udp", username2, "carlos", addr2, 0)
+	if s.Live() != 0 {
+		t.Fatalf("live = %d, want no allocation for a reclaimed socket", s.Live())
 	}
 }
 
@@ -450,7 +611,7 @@ func TestServerPermit(t *testing.T) {
 // a replacement allocation on the same typed source can exist while the old
 // wrapper is still closing. The old wrapper's close must not erase it.
 func TestServerCloseKeepsReplacementBinding(t *testing.T) {
-	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil)
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, nil)
 	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
 	client := turnClient(t, s.UDPAddr(), username, password)
 	if _, err := client.Allocate(); err != nil {

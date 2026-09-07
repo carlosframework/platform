@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/pion/stun/v3"
 	"github.com/pion/turn/v4"
 )
 
@@ -28,6 +30,25 @@ const pendingLife = 30 * time.Second
 // and never allocates cannot grow the map without bound.
 const authMemory = 10 * time.Minute
 
+const (
+	// maxRefusalIdentities and maxLoggedRefusals bound the two maps an
+	// unauthenticated client can otherwise grow: pion calls AuthHandler
+	// with the raw username before it checks MESSAGE-INTEGRITY, so every
+	// counter keyed on something the caller chose is remote memory. Only
+	// identities in the authority record get their own row; everything
+	// else shares the zero identity, and these caps are the backstop.
+	maxRefusalIdentities = 4096
+	maxLoggedRefusals    = 4096
+
+	// refusalLogEvery is how often one identity's one refusal reason may
+	// put a line in the log.
+	refusalLogEvery = time.Minute
+
+	// minLastAuthEntries is the floor under Limits.BoxLive*2 for how many
+	// typed sources may hold a remembered username at once.
+	minLastAuthEntries = 256
+)
+
 var errTCPAllocUnsupported = errors.New("relay: TCP relay allocations are not supported")
 
 // ServerConfig is everything the relay needs from its process: where to
@@ -39,6 +60,7 @@ type ServerConfig struct {
 	UDP, TCP         string       // listen addresses, e.g. ":3478"; empty disables
 	MinPort, MaxPort uint16       // 49152, 65535
 	DenyCIDRs        []*net.IPNet // from CARLOS_RELAY_DENY_CIDRS, on top of the built-in private ranges
+	ExtraAllow       []*net.IPNet // peer ranges allowed despite the built-in list; empty in production
 	Masters          func() *Masters
 	Authority        func() *Authority
 	Lease            func(now time.Time) bool
@@ -61,11 +83,13 @@ type Server struct {
 	now func() time.Time
 	log func(string, ...any)
 
-	adm   *Admission
-	box   *Bucket
-	ports *portSet
-	deny  []*net.IPNet
-	local []net.IP // our listeners' own addresses, when not wildcard
+	adm         *Admission
+	box         *Bucket
+	ports       *portSet
+	deny        []*net.IPNet
+	allow       []*net.IPNet
+	local       []net.IP // our listeners' own addresses, when not wildcard
+	maxLastAuth int
 
 	turn      *turn.Server
 	udp       net.PacketConn
@@ -80,8 +104,15 @@ type Server struct {
 	bound    map[string]*Binding        // typed source -> the identity it is bound to
 	allocs   map[string]*allocEntry     // typed source -> its live allocation
 	owners   map[*relayConn]*allocEntry // socket -> what closing it must undo
+	byPort   map[int]*relayConn         // relay port -> its socket, however far the allocation got
 	refusals map[Identity]map[string]int
+	logged   map[logKey]time.Time
 	shedding map[Identity]bool
+}
+
+type logKey struct {
+	id     Identity
+	reason string
 }
 
 type allocEntry struct {
@@ -90,11 +121,68 @@ type allocEntry struct {
 	key   string // the typed source this allocation was created for
 	seq   int64
 	timer *time.Timer
+	flow  *flow
 }
 
 type pendingConn struct {
 	conn *relayConn
+	flow *flow
 	at   time.Time
+}
+
+// flow is one allocation's peer-to-client accounting. pion's allocation
+// reads a peer packet and then either forwards it to the client or drops
+// it for want of a permission, both on the allocation's own goroutine, so
+// a packet that is still unforwarded when the next one arrives (or when
+// the socket closes) is a packet that was dropped. That is what spec §3
+// counts as `rejected`, and it is never charged to a budget.
+type flow struct {
+	mu       sync.Mutex
+	awaiting int64 // size of the peer packet read and not yet forwarded
+}
+
+// read records a peer packet and returns the bytes of the previous one if
+// it was never forwarded.
+func (f *flow) read(n int) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dropped := f.awaiting
+	f.awaiting = int64(n)
+	return dropped
+}
+
+// forwarded clears the packet the listener has just written to the client.
+func (f *flow) forwarded() {
+	f.mu.Lock()
+	f.awaiting = 0
+	f.mu.Unlock()
+}
+
+// flush is the last packet's verdict when the socket closes.
+func (f *flow) flush() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dropped := f.awaiting
+	f.awaiting = 0
+	return dropped
+}
+
+// readCounter is the relay socket's peer-ingress leg. It sits under
+// relayConn so that relayConn keeps counting only what it forwards.
+type readCounter struct {
+	net.PacketConn
+	f      *flow
+	onDrop func(int64)
+}
+
+func (r *readCounter) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := r.PacketConn.ReadFrom(p)
+	if n > 0 {
+		if dropped := r.f.read(n); dropped > 0 && r.onDrop != nil {
+			r.onDrop(dropped)
+		}
+	}
+	return n, addr, err
 }
 
 type authRec struct {
@@ -153,22 +241,30 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, errors.New("relay: no listener configured")
 	}
 
+	maxLastAuth := cfg.Limits.BoxLive * 2
+	if maxLastAuth < minLastAuthEntries {
+		maxLastAuth = minLastAuthEntries
+	}
 	s := &Server{
-		cfg:      cfg,
-		now:      cfg.Now,
-		log:      cfg.Log,
-		adm:      NewAdmission(cfg.Limits, cfg.Now),
-		box:      NewBucket(cfg.Limits.BoxBitsPerSec, cfg.Now),
-		ports:    &portSet{m: map[int]bool{}},
-		deny:     append(append([]*net.IPNet{}, builtinDeny...), cfg.DenyCIDRs...),
-		pending:  map[int]pendingConn{},
-		lastAuth: map[string]authRec{},
-		admits:   map[string]admitRec{},
-		bound:    map[string]*Binding{},
-		allocs:   map[string]*allocEntry{},
-		owners:   map[*relayConn]*allocEntry{},
-		refusals: map[Identity]map[string]int{},
-		shedding: map[Identity]bool{},
+		cfg:         cfg,
+		now:         cfg.Now,
+		log:         cfg.Log,
+		adm:         NewAdmission(cfg.Limits, cfg.Now),
+		box:         NewBucket(cfg.Limits.BoxBitsPerSec, cfg.Now),
+		ports:       &portSet{m: map[int]bool{}},
+		deny:        append(append([]*net.IPNet{}, builtinDeny...), cfg.DenyCIDRs...),
+		allow:       append([]*net.IPNet{}, cfg.ExtraAllow...),
+		maxLastAuth: maxLastAuth,
+		pending:     map[int]pendingConn{},
+		lastAuth:    map[string]authRec{},
+		admits:      map[string]admitRec{},
+		bound:       map[string]*Binding{},
+		allocs:      map[string]*allocEntry{},
+		owners:      map[*relayConn]*allocEntry{},
+		byPort:      map[int]*relayConn{},
+		refusals:    map[Identity]map[string]int{},
+		logged:      map[logKey]time.Time{},
+		shedding:    map[Identity]bool{},
 	}
 
 	var packets []turn.PacketConnConfig
@@ -411,6 +507,21 @@ func (s *Server) tick() {
 			delete(s.lastAuth, key)
 		}
 	}
+	// Refusal counters live only for apps the authority still names; the
+	// zero identity is the shared bucket for everything else and stays.
+	for id := range s.refusals {
+		if id == (Identity{}) {
+			continue
+		}
+		if _, ok := s.cfg.Authority().Lookup(id.Account, id.App); !ok {
+			delete(s.refusals, id)
+		}
+	}
+	for k, at := range s.logged {
+		if now.Sub(at) >= refusalLogEvery {
+			delete(s.logged, k)
+		}
+	}
 	s.mu.Unlock()
 
 	for _, id := range lapsed {
@@ -470,11 +581,17 @@ func (s *Server) AllocatePacketConn(network string, requestedPort int) (net.Pack
 			continue
 		}
 		bucket := NewBucket(s.cfg.Limits.AllocBitsPerSec, s.now)
-		c := newRelayConn(pc, &Binding{}, s.cfg.RelayIP, s.ports, bucket, s.box,
-			s.countIn, s.countRejected, func(rc *relayConn) { s.release(port, rc) })
+		f := &flow{}
+		var c *relayConn
+		// The socket counts peer ingress under the wrapper, so a peer
+		// packet pion drops for want of a permission is still seen.
+		counted := &readCounter{PacketConn: pc, f: f, onDrop: func(n int64) { s.countRejected(c.b.ID, n) }}
+		c = newRelayConn(counted, &Binding{}, s.cfg.RelayIP, s.ports, bucket, s.box,
+			s.countIn, s.countGated, func(rc *relayConn) { s.release(port, rc) })
 		s.ports.add(port)
 		s.mu.Lock()
-		s.pending[port] = pendingConn{conn: c, at: s.now()}
+		s.pending[port] = pendingConn{conn: c, flow: f, at: s.now()}
+		s.byPort[port] = c
 		s.mu.Unlock()
 		return c, &net.UDPAddr{IP: s.cfg.RelayIP, Port: port}, nil
 	}
@@ -537,10 +654,38 @@ func (s *Server) auth(username, realm string, src net.Addr) ([]byte, bool) {
 	}
 
 	key := DeriveKey(master.Key, u.Account, u.App, u.Incarnation)
-	s.mu.Lock()
-	s.lastAuth[typedSrc(src)] = authRec{u: u, at: now}
-	s.mu.Unlock()
+	s.rememberAuth(typedSrc(src), u, now)
 	return turn.GenerateAuthKey(username, realm, Credential(key, username)), true
+}
+
+// rememberAuth stores the username a source last authenticated with, for
+// the allocation event that follows. pion verifies MESSAGE-INTEGRITY only
+// after the handler returns, so this map is written for sources that have
+// not proved anything yet: tick ages entries out, and this caps them at
+// twice the box's live-allocation limit, dropping the oldest quarter when
+// it fills.
+func (s *Server) rememberAuth(key string, u Username, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, known := s.lastAuth[key]; !known && len(s.lastAuth) >= s.maxLastAuth {
+		type aged struct {
+			key string
+			at  time.Time
+		}
+		all := make([]aged, 0, len(s.lastAuth))
+		for k, r := range s.lastAuth {
+			all = append(all, aged{k, r.at})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+		drop := len(all) / 4
+		if drop == 0 {
+			drop = 1
+		}
+		for _, a := range all[:drop] {
+			delete(s.lastAuth, a.key)
+		}
+	}
+	s.lastAuth[key] = authRec{u: u, at: now}
 }
 
 // quota is pion's QuotaHandler, called on Allocate only: a refusal answers
@@ -591,8 +736,17 @@ func (s *Server) created(src, _ net.Addr, _, _, _ string, relayAddr net.Addr, _ 
 	s.mu.Lock()
 	p, havePending := s.pending[ua.Port]
 	if !havePending {
+		// The sweep already reclaimed this socket, or it was never ours.
+		// Either way pion now owns an allocation no deadline of ours can
+		// end, so end it here by closing the socket it reads from.
+		orphan := s.byPort[ua.Port]
 		s.mu.Unlock()
-		s.log("relay: allocation created on port %d with no socket of ours", ua.Port)
+		if orphan != nil {
+			s.log("relay: allocation created on port %d after its socket was reclaimed: ending it", ua.Port)
+			orphan.Close()
+		} else {
+			s.log("relay: allocation created on port %d with no socket of ours", ua.Port)
+		}
 		return
 	}
 	delete(s.pending, ua.Port)
@@ -610,7 +764,7 @@ func (s *Server) created(src, _ net.Addr, _, _, _ string, relayAddr net.Addr, _ 
 	c.b.Incarnation = rec.u.Incarnation
 	c.b.Src = key
 	s.seq++
-	e := &allocEntry{conn: c, id: c.b.ID, key: key, seq: s.seq}
+	e := &allocEntry{conn: c, id: c.b.ID, key: key, seq: s.seq, flow: p.flow}
 	s.allocs[key] = e
 	s.owners[c] = e
 	s.bound[key] = c.b
@@ -643,11 +797,17 @@ func (s *Server) release(port int, c *relayConn) {
 	s.ports.remove(port)
 	var id Identity
 	var release bool
+	var last int64
 	s.mu.Lock()
 	if p, ok := s.pending[port]; ok && p.conn == c {
 		delete(s.pending, port)
+		last = p.flow.flush()
+	}
+	if cur, ok := s.byPort[port]; ok && cur == c {
+		delete(s.byPort, port)
 	}
 	if e, ok := s.owners[c]; ok {
+		last = e.flow.flush()
 		delete(s.owners, c)
 		if e.timer != nil {
 			e.timer.Stop()
@@ -663,6 +823,10 @@ func (s *Server) release(port int, c *relayConn) {
 	s.mu.Unlock()
 	if release {
 		s.adm.Release(id)
+	}
+	if last > 0 {
+		// The last peer packet was read and never forwarded.
+		s.countRejected(c.b.ID, last)
 	}
 }
 
@@ -691,6 +855,13 @@ func (s *Server) permit(client net.Addr, peer net.IP) bool {
 	// candidates on it and must reach each other.
 	if s.cfg.RelayIP != nil && peer.Equal(s.cfg.RelayIP) {
 		return true
+	}
+	// ExtraAllow is the operator's (and the test fixture's) way to permit
+	// a range the built-in list denies. Empty on a real box.
+	for _, n := range s.allow {
+		if n.Contains(peer) {
+			return true
+		}
 	}
 	for _, n := range s.deny {
 		if n.Contains(peer) {
@@ -729,13 +900,20 @@ func (s *Server) countOut(id Identity, n int) {
 	}
 }
 
-// countRejected is what we dropped rather than forwarded: a packet aimed at
-// our own EIP on a port that is not a live allocation. Never a budget.
-func (s *Server) countRejected(id Identity, n int) {
+// countRejected is spec §3's `rejected`: peer bytes that reached a relay
+// socket and were dropped for want of a permission. Metered, never charged
+// to a budget.
+func (s *Server) countRejected(id Identity, n int64) {
 	if s.cfg.Meter != nil {
-		s.cfg.Meter.Add(id, 0, 0, int64(n))
+		s.cfg.Meter.Add(id, 0, 0, n)
 	}
-	s.countRefusal(id, "eip port")
+}
+
+// countGated is the other kind of drop: a client packet aimed at our own
+// EIP on a port that is not a live allocation. It is a policy refusal, not
+// a meter line, so it is counted per app and goes no further.
+func (s *Server) countGated(id Identity, _ int) {
+	s.countRefusal(id, "gated")
 }
 
 // overBudget ends an app's allocations once its rolling-hour budget is
@@ -757,9 +935,29 @@ func (s *Server) overBudget(id Identity) {
 	}()
 }
 
+// attrib is which identity a refusal may be counted against. pion hands
+// the AuthHandler whatever username arrived, before any integrity check,
+// so an unauthenticated sender picks the account and app strings. Only an
+// app the authority record actually names gets a row of its own; every
+// other refusal shares the zero identity.
+func (s *Server) attrib(id Identity) Identity {
+	if id.Account == "" || id.App == "" {
+		return Identity{}
+	}
+	if _, ok := s.cfg.Authority().Lookup(id.Account, id.App); !ok {
+		return Identity{}
+	}
+	return id
+}
+
 func (s *Server) countRefusal(id Identity, reason string) {
+	id = s.attrib(id)
 	s.mu.Lock()
 	m := s.refusals[id]
+	if m == nil && len(s.refusals) >= maxRefusalIdentities {
+		id = Identity{}
+		m = s.refusals[id]
+	}
 	if m == nil {
 		m = map[string]int{}
 		s.refusals[id] = m
@@ -768,11 +966,31 @@ func (s *Server) countRefusal(id Identity, reason string) {
 	s.mu.Unlock()
 }
 
+// mayLog rate-limits one identity's one refusal reason to a line a minute,
+// so a flood of refusals cannot be turned into a flood of log.
+func (s *Server) mayLog(id Identity, reason string) bool {
+	k := logKey{id: s.attrib(id), reason: reason}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if at, ok := s.logged[k]; ok {
+		if now.Sub(at) < refusalLogEvery {
+			return false
+		}
+	} else if len(s.logged) >= maxLoggedRefusals {
+		return false
+	}
+	s.logged[k] = now
+	return true
+}
+
 // refused counts a refusal against the app and logs why. Its return values
 // are the AuthHandler's, so a refusal is one line at the call site.
 func (s *Server) refused(id Identity, reason, format string, args ...any) ([]byte, bool) {
 	s.countRefusal(id, reason)
-	s.log(format, args...)
+	if s.mayLog(id, reason) {
+		s.log(format, args...)
+	}
 	return nil, false
 }
 
@@ -780,6 +998,12 @@ func (s *Server) refusalCount(id Identity, reason string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.refusals[id][reason]
+}
+
+func (s *Server) refusalIdentities() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.refusals)
 }
 
 // entryFor is the owner binding lookup the out leg is attributed through.
@@ -801,21 +1025,54 @@ type listenerConn struct {
 }
 
 func (c *listenerConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	// A TURN response is the client asking us something, not relayed
+	// media: bucketing it would drop Refresh responses at the app's rate
+	// cap and end calls for a reason spec §3 does not list, and metering
+	// it would bill the client for its own signalling.
+	if !relayedPayload(p) {
+		return c.PacketConn.WriteTo(p, addr)
+	}
 	e := c.s.entryFor(typedSrc(addr))
 	if e != nil {
 		// Peek both, then spend both: a box refusal must not leave the
 		// app's bucket debited (see relayConn.WriteTo).
-		if !e.conn.appBucket.Peek(len(p)) || !c.s.box.Peek(len(p)) {
+		if e.conn.appBucket != nil && !e.conn.appBucket.Peek(len(p)) {
 			return len(p), nil
 		}
-		e.conn.appBucket.Spend(len(p))
-		c.s.box.Spend(len(p))
+		if c.s.box != nil && !c.s.box.Peek(len(p)) {
+			return len(p), nil
+		}
+		if e.conn.appBucket != nil {
+			e.conn.appBucket.Spend(len(p))
+		}
+		if c.s.box != nil {
+			c.s.box.Spend(len(p))
+		}
 	}
 	n, err := c.PacketConn.WriteTo(p, addr)
 	if n > 0 && e != nil {
+		e.flow.forwarded()
 		c.s.countOut(e.id, n)
 	}
 	return n, err
+}
+
+// relayedPayload reports whether a packet bound for a client carries peer
+// media rather than TURN signalling: a ChannelData message (first two bits
+// 0b01, so 0x40 to 0x7f) or a Data indication.
+func relayedPayload(p []byte) bool {
+	if len(p) == 0 {
+		return false
+	}
+	if p[0]&0xc0 == 0x40 {
+		return true
+	}
+	if !stun.IsMessage(p) {
+		return false
+	}
+	var t stun.MessageType
+	t.ReadValue(binary.BigEndian.Uint16(p[0:2]))
+	return t.Method == stun.MethodData && t.Class == stun.ClassIndication
 }
 
 // countingListener wraps the TCP listener so the out leg is metered for
@@ -841,11 +1098,17 @@ type countingConn struct {
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
+	payload := relayedPayload(p)
 	n, err := c.Conn.Write(p)
-	if n > 0 {
+	if n > 0 && payload {
 		if e := c.s.entryFor(c.key); e != nil {
-			e.conn.appBucket.Spend(n)
-			c.s.box.Spend(n)
+			if e.conn.appBucket != nil {
+				e.conn.appBucket.Spend(n)
+			}
+			if c.s.box != nil {
+				c.s.box.Spend(n)
+			}
+			e.flow.forwarded()
 			c.s.countOut(e.id, n)
 		}
 	}
