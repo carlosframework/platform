@@ -566,6 +566,50 @@ func TestReconcileConvergesSteering(t *testing.T) {
 	}
 }
 
+func TestReconcileConvergesGate(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	if before.Gate != "" {
+		t.Fatalf("minted Gate = %q, want open", before.Gate)
+	}
+
+	const hash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	rec.Gate = hash
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after.Gate != hash {
+		t.Errorf("gate = %q, want the hash", after.Gate)
+	}
+	after.Gate = before.Gate
+	if after != before {
+		t.Errorf("converging gate touched another column:\n before %+v\n after  %+v", before, after)
+	}
+
+	// A record with no gate field is an OPEN host — it is a string, not a
+	// pointer: absent and "" are the same fact, and clearing must reach the
+	// row through SetGate.
+	rec.Gate = ""
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "acme.go.tito.io").Gate; got != "" {
+		t.Errorf("gate = %q, want it cleared", got)
+	}
+}
+
 // An explicit Hibernate converges; an absent one never does. Absent means
 // "the record does not speak to this", and a pass that stamped its
 // derivation over an operator's deliberate SetHibernate would be the silent
