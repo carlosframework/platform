@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -29,5 +30,35 @@ func TestDaySaltIsStableAndRotates(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "analytics-salt-2026-09-07")); !os.IsNotExist(err) {
 		t.Fatal("rotation must delete the previous day's salt")
+	}
+}
+
+func TestDaySaltConcurrentCallersAgree(t *testing.T) {
+	dir := t.TempDir()
+	const n = 8
+	results := make([][]byte, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = DaySalt(dir, "2026-09-07")
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("goroutine %d: %v", i, err)
+		}
+		if len(results[i]) != 32 {
+			t.Fatalf("goroutine %d: len=%d", i, len(results[i]))
+		}
+	}
+	for i := 1; i < n; i++ {
+		if string(results[i]) != string(results[0]) {
+			t.Fatalf("goroutine %d's salt disagrees with goroutine 0's", i)
+		}
 	}
 }

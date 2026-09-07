@@ -75,11 +75,11 @@ func DayKey(sqid, app, box, date string) string { return BoxPrefix(sqid, app, bo
 // Merge folds x into d unless x.Seq is not above the recorded seq for
 // x.Box — the idempotency rule that makes a retried conditional put safe.
 func (d *Day) Merge(x Delta) (bool, error) {
-	if d.Seq == nil {
-		d.Seq = map[string]int64{}
-	}
 	if x.Seq <= d.Seq[x.Box] {
 		return false, nil
+	}
+	if d.Seq == nil {
+		d.Seq = map[string]int64{}
 	}
 	d.V, d.Date = 1, x.Date
 	if d.Hours == nil {
@@ -92,9 +92,12 @@ func (d *Day) Merge(x Delta) (bool, error) {
 		cur.Bytes += row.Bytes
 		d.Hours[h] = cur
 	}
+	// A corrupt or unreadable sketch must not poison the whole day: start
+	// fresh rather than fail the merge. The bad string is overwritten by
+	// the freshly encoded sketch below either way.
 	vis, err := DecodeHLL(d.Visitors)
 	if err != nil {
-		return false, err
+		vis = &HLL{}
 	}
 	if x.Visitors != nil {
 		vis.Merge(x.Visitors)

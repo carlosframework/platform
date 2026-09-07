@@ -47,6 +47,24 @@ func TestDayMergeIsSeqIdempotent(t *testing.T) {
 	}
 }
 
+func TestDayMergeReplacesCorruptSketch(t *testing.T) {
+	d := Day{Visitors: "garbage!"}
+	ok, err := d.Merge(delta("box-a", 1, 5))
+	if !ok || err != nil {
+		t.Fatalf("merge with corrupt sketch: %v %v", ok, err)
+	}
+	if d.Hours["09"].PV != 5 || d.Pages["/"] != 5 {
+		t.Fatalf("day = %+v", d)
+	}
+	vis, err := DecodeHLL(d.Visitors)
+	if err != nil {
+		t.Fatalf("decode replaced sketch: %v", err)
+	}
+	if c := vis.Count(); c < 0.5 {
+		t.Fatalf("expected at least one visitor recorded, got %.2f", c)
+	}
+}
+
 func TestUpsertDayCASAcrossBoxes(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
