@@ -8,6 +8,13 @@
 // applies before hashing, the cookie's shape, the attempt limiter — is
 // owned by this package so the two console doors and the edge cannot
 // drift from one another.
+//
+// The cookie is Secure, always. A gate that a network can read the answer
+// to is not a curtain, and the platform terminates TLS at the edge for
+// every real host — so the one place this bites is a plain-http dev edge
+// (`carlos edge -dev`), which cannot pass its own gate except on
+// localhost, where browsers make an exception for Secure. Testing a gate
+// off-localhost means testing it over https.
 package gate
 
 import (
@@ -229,6 +236,14 @@ func clientKey(r *http.Request) string {
 
 // stripCookie removes the gate cookie from the request so the app behind
 // the curtain never sees it. Other cookies pass through in their order.
+//
+// It re-serialises from r.Cookies() rather than editing the header text,
+// which has two consequences worth knowing: a cookie Go's parser drops as
+// malformed does not reach the app either, and a quoted value arrives
+// unquoted, because that is what Cookie.Value holds. Both are narrower
+// than what the app would have received unproxied, and neither has ever
+// mattered for a real client — but an app that hand-parses exotic cookies
+// is looking at this function, not at a browser bug.
 func stripCookie(r *http.Request) {
 	cookies := r.Cookies()
 	r.Header.Del("Cookie")

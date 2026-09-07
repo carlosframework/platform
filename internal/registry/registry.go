@@ -686,7 +686,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 36 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 37 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -919,8 +919,8 @@ ON CONFLICT(host) DO UPDATE SET
   seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END,
   unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
   fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END,
-  addrs=excluded.addrs, health=excluded.health, steering=excluded.steering
-  , gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END`,
+  addrs=excluded.addrs, health=excluded.health, steering=excluded.steering,
+  gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
