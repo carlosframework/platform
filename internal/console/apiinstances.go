@@ -1163,6 +1163,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if req.Steering != nil {
 		changed = append(changed, "steering")
 	}
+	if req.Environment != nil {
+		changed = append(changed, "environment")
+	}
 	// "gate" names that the host's password was set or cleared, never which
 	// it was: the audit log answers "did anyone change the gate on this host
 	// last week?" without becoming a place a password can be read.
