@@ -131,8 +131,8 @@ type Record struct {
 	// (internal/gate.Hash), and is never stored, logged or echoed — the
 	// console's record views shadow this field (apiinstances.go). A
 	// string, not a pointer: absent and "" are the same fact, an open
-	// host. Converged into routes.gate by convergeGate and read by the
-	// edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
+	// host. Converged into routes.gate by Reconcile's owned-converge arm
+	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
 	Gate string `json:"gate,omitempty"`
 }
 
