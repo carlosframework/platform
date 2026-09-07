@@ -10,7 +10,8 @@ GPT-6 via Codex: revision 1's 20 findings are in
 `CODEX-FINDINGS-RELAY-R3.md`, revision 4's 3 in
 `CODEX-FINDINGS-RELAY-R4.md`, revision 5's 1 in
 `CODEX-FINDINGS-RELAY-R5.md`, unedited; every one is taken, marked
-**(codex R1-N)** through **(codex R5-N)**. Stage 4a of the media roadmap
+**(codex R1-N)** through **(codex R5-N)**. **Round 6 returned accept**
+with no findings (`CODEX-FINDINGS-RELAY-R6.md`). Stage 4a of the media roadmap
 (`2026-09-07-media-platform-roadmap-design.md`), built under rulings 8,
 10 and 11 there.
 
