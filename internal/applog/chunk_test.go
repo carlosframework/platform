@@ -118,3 +118,48 @@ func TestHourBefore(t *testing.T) {
 		}
 	}
 }
+
+func TestFamilyKeysMirrorLogs(t *testing.T) {
+	if got, want := FamilyPrefix(FamilyLogs, "bab", "web"), Prefix("bab", "web"); got != want {
+		t.Fatalf("FamilyPrefix(logs) = %q, Prefix = %q", got, want)
+	}
+	if got, want := FamilyChunkKey(FamilyLogs, "bab", "web", "box1", "2026-09-07-10", 42, 7), ChunkKey("bab", "web", "box1", "2026-09-07-10", 42, 7); got != want {
+		t.Fatalf("FamilyChunkKey(logs) = %q, ChunkKey = %q", got, want)
+	}
+	got := FamilyChunkKey(FamilyErrors, "bab", "web", "box1", "2026-09-07-10", 42, 7)
+	want := "apps/bab/web/errors/box1/2026-09-07-10/0000000000000042-7.jsonl.gz"
+	if got != want {
+		t.Fatalf("errors key = %q, want %q", got, want)
+	}
+	if n, ok := ChunkKeySize(got); !ok || n != 7 {
+		t.Fatalf("ChunkKeySize on an errors key = %d,%v", n, ok)
+	}
+}
+
+func TestEncodeJSONLRoundTripsAnyShape(t *testing.T) {
+	type rec struct {
+		A string `json:"a"`
+		N int    `json:"n,omitempty"`
+	}
+	b, err := EncodeJSONL([]rec{{A: "x", N: 1}, {A: "y"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := DecodeJSONL[rec](b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 || out[0].A != "x" || out[0].N != 1 || out[1].A != "y" || out[1].N != 0 {
+		t.Fatalf("round trip = %+v", out)
+	}
+	// EncodeChunk must be byte-identical to EncodeJSONL over the same
+	// records: the logs family's wire shape does not move.
+	recs := []Record{{TS: time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC), Msg: "hi", Seq: 1}}
+	a, _ := EncodeChunk(recs)
+	c, _ := EncodeJSONL(recs)
+	da, _ := DecodeChunk(a)
+	dc, _ := DecodeJSONL[Record](c)
+	if len(da) != 1 || len(dc) != 1 || da[0].Msg != dc[0].Msg || !da[0].TS.Equal(dc[0].TS) {
+		t.Fatalf("EncodeChunk and EncodeJSONL disagree: %+v vs %+v", da, dc)
+	}
+}

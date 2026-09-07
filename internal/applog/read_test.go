@@ -104,3 +104,32 @@ func TestHourIntersects(t *testing.T) {
 		t.Error("the window's own hour should intersect")
 	}
 }
+
+func TestReadChunksWalksAnyFamily(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	type ev struct {
+		TS   time.Time `json:"ts"`
+		Name string    `json:"name"`
+	}
+	now := time.Date(2026, 9, 7, 10, 30, 0, 0, time.UTC)
+	body, _ := EncodeJSONL([]ev{{TS: now, Name: "boom"}, {TS: now.Add(time.Minute), Name: "skip"}})
+	key := FamilyChunkKey(FamilyErrors, "bab", "web", "box1", HourOf(now), 1, len(body))
+	if _, err := s.Put(ctx, key, body, ""); err != nil {
+		t.Fatal(err)
+	}
+	perBox, trimmed, err := ReadChunks[ev](ctx, s, FamilyPrefix(FamilyErrors, "bab", "web"),
+		now.Add(-time.Hour), now.Add(time.Hour), func(e ev) bool { return e.Name != "skip" }, 100)
+	if err != nil || trimmed {
+		t.Fatalf("ReadChunks: %v trimmed=%v", err, trimmed)
+	}
+	if len(perBox) != 1 || len(perBox[0]) != 1 || perBox[0][0].Name != "boom" {
+		t.Fatalf("perBox = %+v", perBox)
+	}
+	// An hour outside the window is never listed.
+	perBox, _, err = ReadChunks[ev](ctx, s, FamilyPrefix(FamilyErrors, "bab", "web"),
+		now.Add(2*time.Hour), time.Time{}, func(ev) bool { return true }, 100)
+	if err != nil || len(perBox) != 1 || len(perBox[0]) != 0 {
+		t.Fatalf("out-of-window read = %+v, %v", perBox, err)
+	}
+}
