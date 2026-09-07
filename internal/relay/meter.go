@@ -106,6 +106,28 @@ func (m *Meter) SetAllocs(id Identity, n int) {
 	m.mu.Unlock()
 }
 
+// SetAllocsAll sets the gauge from a complete census of live allocations:
+// every id in live gets its count, and every id the meter is carrying that
+// live does NOT name gets zero.
+//
+// The zeroing half is the point. Flush keeps an app whose gauge is above
+// zero and evicts one whose four counters are all zero, so an app that is
+// only ever set and never cleared reports a phantom allocation in every
+// sample from then on and is never evicted — a slow leak in a process the
+// unit caps at 256 MiB, and a lie in the numbers the bill is made of.
+// Setting the gauge one id at a time cannot do this, because the ids that
+// need zeroing are precisely the ones the caller no longer sees.
+func (m *Meter) SetAllocsAll(live map[Identity]int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, a := range m.cur {
+		a.Allocs = live[id] // absent from live: zero
+	}
+	for id, n := range live {
+		m.get(id).Allocs = n
+	}
+}
+
 // Flush writes one sample of deltas since the previous flush, appended to
 // this box's hourly object by read-append-CAS. The relay is the only
 // writer of these objects, so the CAS only ever races with itself.

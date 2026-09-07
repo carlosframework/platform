@@ -136,3 +136,71 @@ func TestMeterEvictsDeadApps(t *testing.T) {
 		t.Fatalf("second sample still has dead app abc/docs: %+v", second.Apps)
 	}
 }
+
+// TestSetAllocsAllZeroesDepartedApps is the leak test. SetAllocs alone can
+// only ever raise a gauge, because the ids that need lowering are precisely
+// the ones a census of live allocations no longer names — so an app whose
+// last call ended would report a phantom allocation in every sample from
+// then on and would never be evicted, growing m.cur without bound in a
+// process the unit caps at 256 MiB.
+func TestSetAllocsAllZeroesDepartedApps(t *testing.T) {
+	s := newMemStore(t)
+	now := time.Date(2026, 9, 7, 12, 30, 0, 0, time.UTC)
+	m := NewMeter("box1", func() time.Time { return now }, nil)
+	a := Identity{"abc", "meet"}
+	b := Identity{"abc", "docs"}
+
+	// Both live and forwarding.
+	m.Add(a, 10, 20, 0)
+	m.Add(b, 30, 40, 0)
+	m.SetAllocsAll(map[Identity]int{a: 1, b: 2})
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	// b's call ends part way through the next minute: it forwarded some
+	// bytes and then went, so the census no longer names it.
+	m.Add(b, 5, 5, 0)
+	m.SetAllocsAll(map[Identity]int{a: 1})
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	// And a third flush finds nothing left to say about b at all.
+	m.SetAllocsAll(map[Identity]int{a: 1})
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _, err := s.Get(context.Background(), MeterKey("box1", "2026-09-07-12"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c MeterChunk
+	if err := json.Unmarshal(body, &c); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Samples) != 3 {
+		t.Fatalf("want 3 samples, got %+v", c.Samples)
+	}
+	if got := c.Samples[0].Apps["abc/docs"].Allocs; got != 2 {
+		t.Errorf("first sample abc/docs allocs = %d, want 2", got)
+	}
+	// The gauge came back DOWN. Without the census this would still read 2,
+	// which is the whole finding.
+	if got, ok := c.Samples[1].Apps["abc/docs"]; !ok || got.Allocs != 0 || got.In != 5 {
+		t.Errorf("second sample abc/docs = %+v ok=%v, want its last 5 bytes with allocs 0", got, ok)
+	}
+	if _, ok := c.Samples[2].Apps["abc/docs"]; ok {
+		t.Errorf("third sample still carries the departed app: %+v", c.Samples[2].Apps)
+	}
+	if got := c.Samples[2].Apps["abc/meet"].Allocs; got != 1 {
+		t.Errorf("third sample abc/meet allocs = %d, want the live app kept at 1", got)
+	}
+	// And it is out of the meter's live set, not merely out of the sample:
+	// the gauge that never fell was a leak as much as a lie.
+	m.mu.Lock()
+	n := len(m.cur)
+	m.mu.Unlock()
+	if n != 1 {
+		t.Errorf("meter still carries %d apps, want only the live one", n)
+	}
+}

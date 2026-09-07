@@ -1,10 +1,9 @@
 // Package relay: serve.go is the process. Everything else in this package
-// binds a socket or parses a record; this is the loop that owns them for
-// the life of
-// `carlos relay serve` (spec §3). It reads the masters file as it changes,
-// the authority record every minute and on every control/serial change,
-// writes a heartbeat on each read, flushes the meter each minute, sweeps
-// expiry, and sheds under the box's memory pressure.
+// binds a socket or parses a record; this is the loop that owns them for the
+// life of `carlos relay serve` (spec §3). It reads the masters file as it
+// changes, the authority record every minute and on every control/serial
+// change, writes a heartbeat on each read, flushes the meter each minute,
+// sweeps expiry, and sheds under the box's memory pressure.
 package relay
 
 import (
@@ -53,7 +52,54 @@ var (
 	meterInterval  = time.Minute
 	expiryInterval = 10 * time.Second
 	psiInterval    = 5 * time.Second
+
+	// The store-open backoff (OpenStoreWithRetry).
+	storeRetryInitial  = time.Second
+	storeRetryMax      = 30 * time.Second
+	storeRetryLogEvery = time.Minute
 )
+
+// OpenStoreWithRetry calls open until it succeeds or ctx is done, backing
+// off from a second to half a minute and logging at most one line a minute.
+//
+// It exists because the alternative is worse than it looks. The relay's
+// unit is Restart=always, and systemd's default start limit turns five
+// restarts in ten seconds into a unit that sits in `failed` and stays
+// there: a box whose deployment bucket was unreachable for the fifteen
+// seconds around boot would then serve no STUN until a platform update or
+// a human touched it — and STUN, the whole reason this stage exists, needs
+// no store at all. A relay that waits is a relay that comes back on its
+// own. Configuration errors are NOT retried here; they are fatal at the
+// call site, because no amount of waiting fixes a missing public IP.
+func OpenStoreWithRetry(ctx context.Context, open func(context.Context) (release.Store, error), logf func(string, ...any)) (release.Store, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	delay := storeRetryInitial
+	var lastLog time.Time
+	for attempt := 1; ; attempt++ {
+		s, err := open(ctx)
+		if err == nil {
+			if attempt > 1 {
+				logf("relay: deploy store opened on attempt %d", attempt)
+			}
+			return s, nil
+		}
+		if now := time.Now(); lastLog.IsZero() || now.Sub(lastLog) >= storeRetryLogEvery {
+			logf("relay: deploy store unavailable after %d attempt(s): %v (retrying in %s; STUN is unaffected)", attempt, err, delay)
+			lastLog = now
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+		if delay > storeRetryMax {
+			delay = storeRetryMax
+		}
+	}
+}
 
 // Config is everything `carlos relay serve` needs from its box: who it is,
 // where it listens from, what it may not forward to, and the store it reads
@@ -184,9 +230,16 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 	now := time.Now
 	meter := NewMeter(cfg.Box, now, logf)
 
+	// Each defaults on its own, so an empty tcp seam can never silently
+	// take the UDP listener down with it (or the reverse): spec §3 says
+	// both listeners, always, and a half-configured pair is a bug rather
+	// than a supported shape. A test seams both or neither.
 	udp, tcp := cfg.udp, cfg.tcp
-	if udp == "" && tcp == "" {
-		udp, tcp = relayUDPAddr, relayTCPAddr
+	if udp == "" {
+		udp = relayUDPAddr
+	}
+	if tcp == "" {
+		tcp = relayTCPAddr
 	}
 	srv, err := NewServer(ServerConfig{
 		Region:    cfg.Region,
@@ -243,6 +296,7 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 	readAuth := func() {
 		a, _, err := ReadAuthority(ctx, cfg.Store)
 		t := now()
+		listeners := srv.Listeners() // outside mu: it takes the server's own lock
 		mu.Lock()
 		if err == nil {
 			auth = a
@@ -252,10 +306,13 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 		hb := Heartbeat{
 			Box:          cfg.Box,
 			Region:       cfg.Region,
-			ReadAt:       t,
-			Listeners:    srv.Listeners(),
+			ReadAt:       lease.Last(), // the last SUCCESSFUL read, never the wall clock
+			Listeners:    listeners,
 			Kids:         kidsOf(masters),
 			MastersError: mastersE,
+		}
+		if err != nil {
+			hb.AuthorityError = err.Error()
 		}
 		if cur != nil {
 			hb.WrittenAt = cur.WrittenAt
@@ -281,9 +338,10 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 	readAuth()
 
 	flush := func(ctx context.Context) {
-		for id, n := range srv.LiveByIdentity() {
-			meter.SetAllocs(id, n)
-		}
+		// A complete census, not one id at a time: an app whose last
+		// allocation ended has to be told its gauge is zero, or it reports
+		// a phantom allocation forever and the meter never evicts it.
+		meter.SetAllocsAll(srv.LiveByIdentity())
 		if err := meter.Flush(ctx, cfg.Store); err != nil {
 			logf("relay: meter flush: %v", err)
 		}

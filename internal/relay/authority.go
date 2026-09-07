@@ -61,16 +61,30 @@ type Lease struct{ last time.Time }
 func (l *Lease) Renew(now time.Time)     { l.last = now }
 func (l *Lease) Live(now time.Time) bool { return !l.last.IsZero() && now.Sub(l.last) <= LeaseMaxAge }
 
+// Last is the time of the last successful read, zero if there has never
+// been one. It is what the heartbeat reports as read_at: the wall clock
+// would say "just now" on a relay whose every read has failed for twenty
+// minutes, which is the one thing a console watching this record must not
+// be told.
+func (l *Lease) Last() time.Time { return l.last }
+
 func HeartbeatKey(box string) string { return "control/relay-ack/" + box + ".json" }
 
 type Heartbeat struct {
-	Box          string    `json:"box"`
-	Region       string    `json:"region"`
-	WrittenAt    time.Time `json:"written_at"` // of the authority record held; zero if none
-	ReadAt       time.Time `json:"read_at"`
-	Listeners    []string  `json:"listeners"`
-	Kids         []string  `json:"kids"`
-	MastersError string    `json:"masters_error,omitempty"`
+	Box       string    `json:"box"`
+	Region    string    `json:"region"`
+	WrittenAt time.Time `json:"written_at"` // of the authority record held; zero if none
+	// ReadAt is the last SUCCESSFUL authority read — the lease clock, not
+	// the wall clock — so the gap between it and the heartbeat's own
+	// arrival is how far the relay has drifted from the record it serves.
+	ReadAt    time.Time `json:"read_at"`
+	Listeners []string  `json:"listeners"`
+	Kids      []string  `json:"kids"`
+	// The two "why is this record stale" fields: the last masters-file
+	// reload error and the last authority read error, either of which
+	// explains a ReadAt that has stopped moving.
+	MastersError   string `json:"masters_error,omitempty"`
+	AuthorityError string `json:"authority_error,omitempty"`
 }
 
 // WriteHeartbeat writes a box's heartbeat by read-then-CAS: Get the current

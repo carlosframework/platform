@@ -105,6 +105,34 @@ func TestBootstrapStartsRelayUnit(t *testing.T) {
 	}
 }
 
+// TestRelayUnitIsGatedAndLosesFirst pins the three lines that make it safe
+// to enable and start carlos-relay.service on every box in the fleet. The
+// condition is what keeps an unarmed box from ever listening; the OOM
+// adjustment and the absence of the bind capability are what keep the relay
+// from costing the edge anything when they share a box (relay spec §3).
+func TestRelayUnitIsGatedAndLosesFirst(t *testing.T) {
+	b, err := unitsFS.ReadFile("units/" + relayUnitName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := string(b)
+	for _, want := range []string{
+		"ConditionPathExists=/etc/carlos/relay-masters",
+		"OOMScoreAdjust=1000",
+		"MemoryMax=256M",
+		"ExecStart=/opt/carlos/carlos relay serve",
+		"ReadWritePaths=/data/relay /run/carlos",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("%s: missing %q", relayUnitName, want)
+		}
+	}
+	// 3478 is unprivileged; only the edge may bind below 1024.
+	if strings.Contains(unit, "CAP_NET_BIND_SERVICE") {
+		t.Errorf("%s: must not carry CAP_NET_BIND_SERVICE — 3478 needs no capability", relayUnitName)
+	}
+}
+
 func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	root := t.TempDir()
 	if err := bootstrap(root, nil); err != nil {

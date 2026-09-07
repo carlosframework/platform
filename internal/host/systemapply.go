@@ -675,8 +675,11 @@ func (a *systemApplier) gateOnce(ctx context.Context, target string) error {
 	return nil
 }
 
-// arm is systemctlPlan verbatim: enable all, start timers and paths, never
-// a service — which is why apply can call it from inside itself.
+// arm is systemctlPlan verbatim: enable all, start timers and paths, and of
+// the services only carlos-relay, whose ConditionPathExists makes the start
+// a no-op on a box with no region master (relay spec §3). It starts nothing
+// else — in particular not the edge, which is running this very code — which
+// is why apply can call it from inside itself.
 func (a *systemApplier) arm(plan bootstrapPlan) error {
 	for _, args := range systemctlPlan(plan.Enabled) {
 		if _, err := a.ops.systemctl(args...); err != nil {

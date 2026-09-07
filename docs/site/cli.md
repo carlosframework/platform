@@ -675,10 +675,14 @@ carlos relay keygen
 ```
 
 `keygen` prints one line — a key id, a key, and `-` for "no retirement date"
-— for a region's master key. Stage it in `/etc/carlos/relay-masters` on that
-region's boxes, mode 0640, root-owned, group `carlos`, and put the same pair
-in the console's `CARLOS_RELAY_MASTERS_<REGION>` secret. The key is printed
-once and stored nowhere by this command.
+— for a region's master key. Stage that line in `/etc/carlos/relay-masters`
+on the region's boxes, mode 0640, root-owned, group `carlos`. The console
+needs the same key in a different shape: set its
+`CARLOS_RELAY_MASTERS_<REGION>` secret to `<kid>:<key>`, or to a
+comma-separated list, `<kid>:<key>,<kid>:<key>`, while a rotation has two
+live. The region name is uppercased with hyphens as underscores, since
+variable names refuse hyphens. The key is printed once and stored nowhere by
+this command.
 
 `serve` is what `carlos-relay.service` execs. The unit only starts on a box
 that has a masters file, so a box with no key never listens; a box with one

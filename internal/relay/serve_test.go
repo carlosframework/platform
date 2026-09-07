@@ -239,6 +239,157 @@ func TestServeWritesHeartbeatAndStops(t *testing.T) {
 	}
 }
 
+// A failed authority read must not look like a healthy one. read_at is the
+// lease clock — the last SUCCESSFUL read — so the gap between it and the
+// heartbeat's arrival is the relay's real drift from the record it serves;
+// a wall clock there would say "just now" for a relay whose every read has
+// failed for twenty minutes, and the console would believe it.
+func TestServeHeartbeatIsHonestAboutAFailedRead(t *testing.T) {
+	inner := newMemStore(t)
+	store := &flakyStore{Store: inner}
+	dir := t.TempDir()
+	masters := filepath.Join(dir, "relay-masters")
+	if err := os.WriteFile(masters, []byte("k1 "+b64(testMaster())+" -\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Box: "box-honest", Region: "eu-west-1", MastersPath: masters,
+		PublicIP: net.ParseIP("203.0.113.7"), Store: store, Limits: DefaultLimits(),
+		PressurePath: filepath.Join(dir, "none"), udp: "127.0.0.1:0", tcp: "127.0.0.1:0",
+	}
+
+	var logMu sync.Mutex
+	quiet := false
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		if !quiet {
+			t.Logf(format, args...)
+		}
+	}
+	t.Cleanup(func() { logMu.Lock(); quiet = true; logMu.Unlock() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, cfg, logf) }()
+
+	// The first read succeeds, so the lease clock is set and honest.
+	good := waitHeartbeat(t, inner, "box-honest")
+	if good.ReadAt.IsZero() || good.AuthorityError != "" {
+		t.Fatalf("first heartbeat = %+v, want a read time and no error", good)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	// Now every authority read fails. Serve is stopped, so drive readAuth's
+	// contract directly through a second run whose store is already broken:
+	// the lease clock must not move and the reason must be recorded.
+	store.failGet(AuthorityKey)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- Serve(ctx2, cfg, logf) }()
+	deadline := time.Now().Add(10 * time.Second)
+	var hb Heartbeat
+	for {
+		hb = waitHeartbeat(t, inner, "box-honest")
+		if hb.AuthorityError != "" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel2()
+	<-done2
+
+	if hb.AuthorityError == "" {
+		t.Fatalf("heartbeat = %+v, want the read error recorded", hb)
+	}
+	// A relay that has never read successfully has no lease and no read
+	// time to report — the one thing it must not do is invent one.
+	if !hb.ReadAt.IsZero() {
+		t.Errorf("read_at = %v on a relay whose every read failed, want zero", hb.ReadAt)
+	}
+}
+
+// flakyStore is a release.Store that can be told to fail Get for one key,
+// so a test can watch what the relay says when the bucket stops answering.
+type flakyStore struct {
+	release.Store
+	mu   sync.Mutex
+	fail map[string]bool
+}
+
+func (f *flakyStore) failGet(key string) {
+	f.mu.Lock()
+	if f.fail == nil {
+		f.fail = map[string]bool{}
+	}
+	f.fail[key] = true
+	f.mu.Unlock()
+}
+
+func (f *flakyStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	f.mu.Lock()
+	bad := f.fail[key]
+	f.mu.Unlock()
+	if bad {
+		return nil, "", errors.New("bucket unreachable")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// OpenStoreWithRetry waits a store out rather than dying on it: the unit is
+// Restart=always, systemd's start limit would park it in `failed` within
+// ten seconds, and STUN — which needs no store at all — would go down with
+// it.
+func TestOpenStoreWithRetry(t *testing.T) {
+	defer swapRetryTimings(t)()
+	want := newMemStore(t)
+	calls := 0
+	got, err := OpenStoreWithRetry(context.Background(), func(context.Context) (release.Store, error) {
+		calls++
+		if calls < 3 {
+			return nil, errors.New("no credentials yet")
+		}
+		return want, nil
+	}, t.Logf)
+	if err != nil {
+		t.Fatalf("OpenStoreWithRetry: %v", err)
+	}
+	if calls != 3 {
+		t.Errorf("opener called %d times, want 3 (two failures then a success)", calls)
+	}
+	if got != want {
+		t.Errorf("returned a different store than the opener gave")
+	}
+}
+
+// And it gives up the moment systemd asks the process to stop, rather than
+// holding a shutdown open for the length of the backoff.
+func TestOpenStoreWithRetryStopsOnCancel(t *testing.T) {
+	defer swapRetryTimings(t)()
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	_, err := OpenStoreWithRetry(ctx, func(context.Context) (release.Store, error) {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return nil, errors.New("still down")
+	}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func swapRetryTimings(t *testing.T) func() {
+	t.Helper()
+	oi, om, ol := storeRetryInitial, storeRetryMax, storeRetryLogEvery
+	storeRetryInitial, storeRetryMax, storeRetryLogEvery = time.Millisecond, 2*time.Millisecond, time.Millisecond
+	return func() { storeRetryInitial, storeRetryMax, storeRetryLogEvery = oi, om, ol }
+}
+
 // Serve refuses to start without the two things it cannot invent: the box
 // label its objects are keyed by, and a store to write them to.
 func TestServeRefusesIncompleteConfig(t *testing.T) {

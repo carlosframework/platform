@@ -59,9 +59,14 @@ func runRelayServe(_ []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	store, err := host.OpenDeployStore(ctx)
+	// A store that will not open is waited out, not died on: the unit is
+	// Restart=always and systemd's start limit would park it in `failed`
+	// within ten seconds, taking STUN — which needs no store — down with
+	// it. Configuration errors below are fatal, because waiting fixes
+	// nothing about a missing public IP or a malformed CIDR.
+	store, err := relay.OpenStoreWithRetry(ctx, host.OpenDeployStore, log.Printf)
 	if err != nil {
-		log.Fatalf("relay serve: %v", err)
+		return // ctx cancelled: systemd asked us to stop before we ever started
 	}
 	cfg, err := relay.ConfigFromEnv(ctx, os.Getenv, host.ReadPublicIP, host.ReadPlacementRegion, store)
 	if err != nil {
