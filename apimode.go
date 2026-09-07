@@ -2535,8 +2535,14 @@ type apiInstanceRecord struct {
 	Environment string `json:"environment"`
 	// Gated says whether the host has a password gate (spec
 	// 2026-09-07-password-gate-design §5.4). The hash itself never leaves
-	// the console. False from a console that predates the field.
-	Gated bool `json:"gated"`
+	// the console. A POINTER because absent and false are different facts
+	// here: nil means the console predates the field and has told us
+	// nothing, while false is its word that the host is open. Decoding the
+	// silence as "open" would have `carlos gate list` print a reassuring
+	// OPEN for hosts it knows nothing about — the one wrong answer this
+	// column can give, since the person reading it is checking whether
+	// something private is exposed.
+	Gated *bool `json:"gated"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)

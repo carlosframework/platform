@@ -127,27 +127,55 @@ func runGateSet(args []string) {
 	if passwordGiven && *pw == "" {
 		log.Fatal("gate set: -password is empty — give a password of 8 to 72 characters")
 	}
+	// The session is resolved BEFORE the password is read. Reading first
+	// meant a shell with no console sat there swallowing a typed password
+	// and only then said it could not use it — and the person has now typed
+	// a secret at a prompt that was never going to work, with no way to
+	// know where it went.
+	sess := requireGateAPISession(*consoleFlag)
+	// A pipe gets no prompt (nothing is there to read it, and it would land
+	// in whatever the caller is capturing); a person typing gets told what
+	// the waiting cursor is for, on stderr so a redirected stdout stays
+	// clean. isTerminal is color.go's dependency-free isatty — no x/term,
+	// and no echo suppression: the gate's plaintext is a shared site
+	// password that -password already puts in full view.
+	if !passwordGiven && isTerminal(os.Stdin) {
+		fmt.Fprint(os.Stderr, "Password: ")
+	}
 	password, err := readGatePassword(*pw, os.Stdin)
 	if err != nil {
 		log.Fatalf("gate set: %v", err)
 	}
-	sess := requireGateAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, gateUsage)
-	failed := 0
-	for _, h := range gateHosts(sess, acct, app2, strings.TrimSpace(*host)) {
-		if _, err := sess.instanceSetGate(context.Background(), acct, app2, h, password); err != nil {
-			failed++
-			fmt.Fprintf(stdout, "%s %s: %v\n", colorFor(stdout).bad("gate not set on"), h, err)
-			continue
-		}
-		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("password set on"), h)
-	}
+	failed := gateApply(sess, acct, app2, gateHosts(sess, acct, app2, strings.TrimSpace(*host)), password, stdout)
 	mutedf(stdout, "  the box picks it up within seconds of the next converge tick; visitors already signed in are signed out")
 	if failed > 0 {
 		os.Exit(1)
 	}
+}
+
+// gateApply is the set/clear loop both verbs share: one PATCH per host, one
+// line each, and the number that failed — which the callers turn into the
+// exit code. A failure on one host does NOT stop the others: with no -host
+// the fan-out is every instance of the app, and stopping at the first
+// refusal would leave the operator guessing which of the rest took the
+// password. password == "" is the clear.
+func gateApply(sess *apiSession, acct apiAcct, app string, hosts []string, password string, w io.Writer) (failed int) {
+	bad, ok := "gate not set on", "password set on"
+	if password == "" {
+		bad, ok = "gate not cleared on", "password turned off on"
+	}
+	for _, h := range hosts {
+		if _, err := sess.instanceSetGate(context.Background(), acct, app, h, password); err != nil {
+			failed++
+			fmt.Fprintf(w, "%s %s: %v\n", colorFor(w).bad(bad), h, err)
+			continue
+		}
+		fmt.Fprintf(w, "%s %s\n", colorFor(w).ok(ok), h)
+	}
+	return failed
 }
 
 func runGateClear(args []string) {
@@ -157,15 +185,7 @@ func runGateClear(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, gateUsage)
-	failed := 0
-	for _, h := range gateHosts(sess, acct, app2, strings.TrimSpace(*host)) {
-		if _, err := sess.instanceSetGate(context.Background(), acct, app2, h, ""); err != nil {
-			failed++
-			fmt.Fprintf(stdout, "%s %s: %v\n", colorFor(stdout).bad("gate not cleared on"), h, err)
-			continue
-		}
-		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("password turned off on"), h)
-	}
+	failed := gateApply(sess, acct, app2, gateHosts(sess, acct, app2, strings.TrimSpace(*host)), "", stdout)
 	if failed > 0 {
 		os.Exit(1)
 	}
@@ -182,16 +202,29 @@ func runGateList(args []string) {
 	if err != nil {
 		log.Fatalf("gate list: %v", err)
 	}
+	printGateList(stdout, recs)
+}
+
+// printGateList renders the GATE column's three states. The third one is
+// the honest half: a console that predates the field sends no "gated" key,
+// which decodes to nil, and printing "open" for that would tell someone
+// checking whether a host is exposed exactly what they hoped to hear on no
+// evidence at all.
+func printGateList(out io.Writer, recs []apiInstanceRecord) {
 	if len(recs) == 0 {
-		fmt.Fprintln(stdout, "no instances")
+		fmt.Fprintln(out, "no instances")
 		return
 	}
-	w := newTable(stdout)
+	w := newTable(out)
 	fmt.Fprintln(w, "HOST\tGATE")
 	for _, r := range recs {
-		state := "open"
-		if r.Gated {
+		state := "unknown — console predates gates"
+		switch {
+		case r.Gated == nil:
+		case *r.Gated:
 			state = "password set"
+		default:
+			state = "open"
 		}
 		fmt.Fprintf(w, "%s\t%s\n", r.Host, state)
 	}
