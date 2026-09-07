@@ -38,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -168,6 +169,11 @@ type instanceListRecord struct {
 	// Record.Region, which is the REQUESTED placement code ("" =
 	// unconstrained, "fleet/<name>"), and absent for a host no file names.
 	ServedBy []servedBy `json:"served_by,omitempty"`
+	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
+	// the same name wins), so the bcrypt hash never leaves the console; it
+	// is always "" and omitted. Gated is what a member may know.
+	HiddenGate string `json:"gate,omitempty"`
+	Gated      bool   `json:"gated"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -409,7 +415,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		}
 		matched = append(matched, instanceListRecord{Record: rec,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
-			ServedBy: served[rec.Host]})
+			ServedBy: served[rec.Host], Gated: rec.Gate != ""})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -469,7 +475,7 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec,
-		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host]})
+		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: rec.Gate != ""})
 }
 
 // instanceGetRecord is the single-record answer: the stored record plus the
@@ -480,6 +486,25 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 type instanceGetRecord struct {
 	provision.Record
 	ServedBy []servedBy `json:"served_by,omitempty"`
+	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
+	// the same name wins), so the bcrypt hash never leaves the console; it
+	// is always "" and omitted. Gated is what a member may know.
+	HiddenGate string `json:"gate,omitempty"`
+	Gated      bool   `json:"gated"`
+}
+
+// apiRecordView is a record as the write doors answer it: the whole record
+// with the gate hash shadowed and a gated flag in its place. Every handler
+// that used to writeJSON a bare record answers through this, so there is one
+// place — not five — where "the hash never leaves" has to hold.
+type apiRecordView struct {
+	provision.Record
+	HiddenGate string `json:"gate,omitempty"`
+	Gated      bool   `json:"gated"`
+}
+
+func recordView(rec provision.Record) apiRecordView {
+	return apiRecordView{Record: rec, Gated: rec.Gate != ""}
 }
 
 // handleAPIInstanceCreate is the point of the feature: one create-only
@@ -754,7 +779,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusCreated, rec)
+	writeJSON(w, http.StatusCreated, recordView(rec))
 }
 
 // instanceChannel answers "which channel is this record born on" for a
@@ -973,13 +998,18 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		Probe       json.RawMessage `json:"probe"`
 		Steering    *string         `json:"steering"`
 		Environment *string         `json:"environment"`
+		// Gate is a *string like Steering: absent leaves the gate alone,
+		// "" opens the host, anything else is the new password — hashed
+		// here, never stored or echoed (spec §5.2). The plaintext crosses
+		// the wire once, over TLS, the same as a sign-in.
+		Gate *string `json:"gate"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil {
+	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil {
 		jsonError(w, http.StatusBadRequest,
-			"nothing to update — send addrs, probe, steering, environment, or a combination")
+			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
 		return
 	}
 	var probe *provision.Health
@@ -1025,6 +1055,30 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Environment != nil {
 		rec.Environment = strings.TrimSpace(*req.Environment)
+	}
+	// The gate is the one field this door does not store as it was sent: the
+	// record carries a bcrypt hash and nothing else, so the plaintext lives
+	// only in this stack frame. Not trimmed either — a password's leading and
+	// trailing spaces are part of it, and the login POST compares the bytes
+	// the member typed.
+	if req.Gate != nil {
+		if *req.Gate == "" {
+			rec.Gate = ""
+		} else {
+			// CheckPassword's sentences name the rule and never the value:
+			// nothing below (and nothing logged) can echo the password back.
+			if err := gate.CheckPassword(*req.Gate); err != nil {
+				jsonError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			h, err := gate.Hash(*req.Gate)
+			if err != nil {
+				log.Printf("console: api instances update %s/%s/%s: hash gate: %v", acct.Sqid, app, host, err)
+				jsonError(w, http.StatusInternalServerError, "could not set the password — try again")
+				return
+			}
+			rec.Gate = h
+		}
 	}
 	// The same door the create path and the box's reconcile pass check
 	// against, so a shape that could not have been created cannot be patched
@@ -1109,6 +1163,12 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if req.Steering != nil {
 		changed = append(changed, "steering")
 	}
+	// "gate" names that the host's password was set or cleared, never which
+	// it was: the audit log answers "did anyone change the gate on this host
+	// last week?" without becoming a place a password can be read.
+	if req.Gate != nil {
+		changed = append(changed, "gate")
+	}
 	s.audit(acct, app, principal, "instance-update",
 		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")
 	// Strictly after the write landed, and exactly once: the record is what a
@@ -1116,7 +1176,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// so this announcement is what makes the new set live in seconds instead
 	// of on the hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, recordView(*rec))
 }
 
 // handleAPIInstanceDelete retires an instance's route authorization. The
