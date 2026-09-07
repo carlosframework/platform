@@ -51,6 +51,23 @@ func TestAPITelemetryPutSetsAnalytics(t *testing.T) {
 	if doc, _, err := release.ReadSerial(context.Background(), fx.rel); err != nil || doc.Serial == 0 {
 		t.Fatalf("serial not bumped: %+v %v", doc, err)
 	}
+
+	// An errors-only PUT touches no box-acted-on setting, so it must not
+	// bump the serial: boxes would converge for no reason.
+	before, _, err := release.ReadSerial(context.Background(), fx.rel)
+	if err != nil {
+		t.Fatalf("serial before: %v", err)
+	}
+	if st, b := put(`{"errors":{"log_level":"error"}}`); st != 200 {
+		t.Fatalf("errors-only: %d %s", st, b)
+	}
+	after, _, err := release.ReadSerial(context.Background(), fx.rel)
+	if err != nil {
+		t.Fatalf("serial after: %v", err)
+	}
+	if after.Serial != before.Serial {
+		t.Fatalf("errors-only PUT bumped the serial: before %+v, after %+v", before, after)
+	}
 }
 
 func TestSettingsPagesShowAnalyticsSwitch(t *testing.T) {

@@ -95,23 +95,24 @@ type Meter struct {
 	saltDir string
 	now     func() time.Time
 
-	mu          sync.Mutex
-	cur         map[AppKey]map[string]*Delta // app → date → delta being built
-	pending     map[AppKey][]Delta           // re-queued after a failed flush, each marked once
-	dropPending map[AppKey]int64             // deltas dropped by a Requeue that found an already-marked one, awaiting the next delta to land on
-	seq         int64
-	saltDay     string
-	salt        []byte
-	saltFailDay string    // date DaySalt last failed for, "" once it next succeeds
-	saltFailAt  time.Time // when it failed; not retried until saltRetryDelay has passed
-	started     string    // date the process started: Restarted is set on the very first delta created after start
+	mu               sync.Mutex
+	cur              map[AppKey]map[string]*Delta // app → date → delta being built
+	pending          map[AppKey][]Delta           // re-queued after a failed flush, each marked once
+	dropPending      map[AppKey]int64             // deltas dropped by a Requeue that found an already-marked one, awaiting the next delta to land on
+	seq              int64
+	saltDay          string
+	salt             []byte
+	saltFailDay      string          // date DaySalt last failed for, "" once it next succeeds
+	saltFailAt       time.Time       // when it failed; not retried until saltRetryDelay has passed
+	started          string          // date the process started; "" once the wall clock has moved past it (see Drain)
+	restartedFlagged map[AppKey]bool // apps whose start-day delta has already carried Restarted
 }
 
 // NewMeter returns a meter whose salts live in saltDir (the box data dir).
 func NewMeter(saltDir, box string, now func() time.Time) *Meter {
 	return &Meter{box: box, saltDir: saltDir, now: now, cur: map[AppKey]map[string]*Delta{},
 		pending: map[AppKey][]Delta{}, dropPending: map[AppKey]int64{},
-		seq: now().UnixMilli(), started: usage.DayOf(now())}
+		seq: now().UnixMilli(), started: usage.DayOf(now()), restartedFlagged: map[AppKey]bool{}}
 }
 
 func (m *Meter) saltFor(date string) []byte {
@@ -132,6 +133,12 @@ func (m *Meter) saltFor(date string) []byte {
 	return s
 }
 
+// delta returns the app's delta being built for date, creating it (and
+// setting Restarted) on first touch. Restarted is per (app, day), not per
+// process: every app gets its own first-delta-of-the-start-day flag, since
+// each app's counts since the last flush may be missing regardless of
+// which app happened to be observed first. restartedFlagged stops a later
+// drain's fresh delta for the same app-day from being flagged again.
 func (m *Meter) delta(k AppKey, date string) *Delta {
 	days := m.cur[k]
 	if days == nil {
@@ -140,12 +147,12 @@ func (m *Meter) delta(k AppKey, date string) *Delta {
 	}
 	d := days[date]
 	if d == nil {
-		restarted := date == m.started
+		restarted := date == m.started && !m.restartedFlagged[k]
 		d = &Delta{Date: date, Box: m.box, Hours: map[string]HourRow{}, Visitors: &HLL{},
 			Pages: NewTopK(), Referers: NewTopK(), Events: NewTopK(), Restarted: restarted}
 		days[date] = d
 		if restarted {
-			m.started = "" // the note belongs to the first delta created after start, not every delta of the day
+			m.restartedFlagged[k] = true // this app's start-day note is spent; a later drain's fresh delta for the same day must not repeat it
 		}
 	}
 	return d
@@ -226,7 +233,8 @@ func (m *Meter) Drain() map[AppKey][]Delta {
 		}
 	}
 	if m.started != "" && usage.DayOf(m.now()) != m.started {
-		m.started = "" // the restart note is only for the day it happened
+		m.started = ""                         // the restart note is only for the day it happened
+		m.restartedFlagged = map[AppKey]bool{} // free the bookkeeping once no future delta can consult it
 	}
 	return out
 }

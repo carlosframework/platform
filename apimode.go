@@ -2930,8 +2930,9 @@ func (s *apiSession) analyticsGet(ctx context.Context, a apiAcct, app string, qu
 	return res, nil
 }
 
-// telemetryPut sets an app's telemetry settings (currently just the errors
-// log level) — PUT /api/cli/apps/{account}/{app}/telemetry.
+// telemetryPut sets an app's telemetry settings: the errors log level and
+// the analytics switches, either or both in one body — PUT
+// /api/cli/apps/{account}/{app}/telemetry.
 func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, body any) error {
 	status, resp, err := s.putJSON(ctx, apiPath(a, app, "/telemetry"), body)
 	if err != nil {

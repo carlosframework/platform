@@ -178,23 +178,47 @@ func TestMeterSaltFailureIsThrottled(t *testing.T) {
 	}
 }
 
-// TestMeterRestartedOnlyOnFirstDelta: Restarted marks the very first
-// delta created after the meter starts, not every app-day's first
-// delta.
-func TestMeterRestartedOnlyOnFirstDelta(t *testing.T) {
+// TestMeterRestartedPerAppOnStartDay: Restarted is per (app, day), not per
+// process. Every app observed on the start day gets its own first-delta
+// flag (the "counts since the last flush may be missing" note is true for
+// each app independently); a later drain of the same start day must not
+// repeat it; and it never fires once the wall clock has moved past the
+// start day.
+func TestMeterRestartedPerAppOnStartDay(t *testing.T) {
 	now := time.Date(2026, 9, 7, 9, 30, 0, 0, time.UTC)
 	m := NewMeter(t.TempDir(), "box1", func() time.Time { return now })
-	m.Observe(obs("GET", 200, "text/html")) // first delta created since start: bab/web
+
+	appA := AppKey{Acct: "bab", App: "web"}
+	appB := AppKey{Acct: "other", App: "app2"}
+
+	m.Observe(obs("GET", 200, "text/html")) // app A's first delta of the start day
 	o := obs("GET", 200, "text/html")
-	o.Acct, o.App = "other", "app2"
-	m.Observe(o) // a different app's first delta of the day, but not the meter's first since start
+	o.Acct, o.App = appB.Acct, appB.App
+	m.Observe(o) // app B's first delta of the start day
 
 	out := m.Drain()
-	if !out[AppKey{Acct: "bab", App: "web"}][0].Restarted {
-		t.Fatal("the very first delta created after start must carry Restarted")
+	if !out[appA][0].Restarted {
+		t.Fatal("app A's first delta of the start day must carry Restarted")
 	}
-	if out[AppKey{Acct: "other", App: "app2"}][0].Restarted {
-		t.Fatal("only the meter's first delta since start should carry Restarted, not every app's")
+	if !out[appB][0].Restarted {
+		t.Fatal("app B's first delta of the start day must also carry Restarted: the flag is per app-day, not per process")
+	}
+
+	// A second drain of the same start day for app A must not repeat the note.
+	m.Observe(obs("GET", 200, "text/html"))
+	out = m.Drain()
+	if out[appA][0].Restarted {
+		t.Fatal("app A's second delta of the start day must not be flagged again")
+	}
+
+	// The next day, nothing is flagged: the note belongs to the start day.
+	now = time.Date(2026, 9, 8, 9, 30, 0, 0, time.UTC)
+	next := obs("GET", 200, "text/html")
+	next.When = now
+	m.Observe(next)
+	out = m.Drain()
+	if out[appA][0].Restarted {
+		t.Fatal("a day after the start day must never carry Restarted")
 	}
 }
 
