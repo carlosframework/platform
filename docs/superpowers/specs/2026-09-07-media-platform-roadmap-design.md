@@ -610,11 +610,13 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
 
 - **Ingress.** UDP 3478 and a relay allocation range (49152 to 65535)
   opened in the region security group and configured as the allocator's
-  only range; TCP 3478 and TLS 5349 for networks that block UDP. The
-  relay advertises the box's public Elastic IP. TURN over TLS on 443
-  would need a second address on the box because 443 is the edge's;
-  version one does not provide it and the docs say a 443-only network
-  is the remaining case that fails. **(codex 15)**
+  only range; TCP 3478 for networks that block UDP. The relay advertises
+  the box's public Elastic IP. **No TURN over TLS in version one**
+  (Paul, 2026-09-07, stage 4a spec ruling 4): 5349 needs certificate
+  issuance for a non-HTTP listener, which is its own small design, and
+  443 would need a second address on the box because 443 is the edge's.
+  The docs say a network that blocks 3478 is the remaining case that
+  fails. **(codex 15; amended by the stage 4a spec)**
 - **Credentials, scoped per app and per region.** Each region has a
   relay master key. At `carlos relay enable` the instance receives,
   sealed through `config.json`, one derived key per allowed region:
@@ -622,7 +624,11 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
   `CARLOS_RELAY_KEYS` alongside `CARLOS_RELAY_URLS`. The app mints TURN
   REST credentials per call, `username =
   expiry:account:app:incarnation`, `credential = HMAC(derived key,
-  username)`, with a one-hour maximum. The relay holds a **relay
+  username)`, with a four-hour maximum (Paul, 2026-09-07, stage 4a
+  spec ruling 1; the relay ends the allocation at expiry, so one hour
+  would end any longer call). The exact wire shape, a base64-wrapped
+  JSON `CARLOS_RELAY` with a platform-supplied username suffix and a
+  key id, is the stage 4a spec's §2. The relay holds a **relay
   authority record** it syncs from the route table the way the edge
   syncs routes: for each enabled app, its allowed regions and current
   incarnation. On a request it parses the username, refuses it unless
@@ -659,9 +665,12 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
   lowest-latency guarantee and the roadmap does not claim one.
   Client-aware relay selection is a separate later decision.
   **(codex 15)**
-- **Metering.** Bytes received by the relay, bytes sent by it, and
-  inter-region bytes are three meters, per app, because they are billed
-  differently; the unit-economics spec gets the definitions. **(codex 26)**
+- **Metering.** Bytes forwarded from the client and bytes forwarded to
+  the client are two meters, per app, written by the relay to its own
+  metrics objects; the inter-region meter the first draft named, and
+  the account usage line, move to stage 5 with the usage view (Paul,
+  2026-09-07, stage 4a spec ruling 5). The unit-economics spec gets the
+  definitions. **(codex 26; amended by the stage 4a spec)**
 - **Custody language.** A platform relay is not egress under ruling 6:
   the recipient is the operator the team already trusts with its pages.
   A third-party relay is egress, and under doctrine §8 which third
@@ -929,14 +938,16 @@ failing, then playback working. **(codex 27, R3-9)**
   job for a non-Ireland bucket refused at the door; the ladder measured,
   not promised.
 - **Stage 4a**: a Meet call between two symmetric-NAT networks connecting
-  through the Ireland relay with a credential that expires in an hour;
-  a credential minted for one app refused for another; a credential
+  through the Ireland relay with a credential that expires in four
+  hours, and both browsers forced to relay connecting through it; a
+  credential minted for one app refused for another; a credential
   minted before a disable refused after re-enable, and the allocation
   it held ended; a relay with an authority record older than fifteen
   minutes refusing a new allocation and ending one already carrying
   traffic; a relay permission to a private
-  address refused; the three meters moving on the account's usage line;
-  a 443-only network failing the way the docs say it will.
+  address refused; the two meters moving in the relay's metrics object;
+  a network that blocks 3478 failing the way the docs say it will. The
+  full gate is the stage 4a spec's §7.
 - **Stage 4b**: a token minted for one app refused for another app's
   room; a participant removed by the app dropped within a second and
   unable to rejoin with its old token or a LiveKit-refreshed one, with
