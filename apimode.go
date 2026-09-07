@@ -32,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
@@ -2881,8 +2882,57 @@ func (s *apiSession) errorsGet(ctx context.Context, a apiAcct, app string, query
 	return res, nil
 }
 
-// telemetryPut sets an app's telemetry settings (currently just the errors
-// log level) — PUT /api/cli/apps/{account}/{app}/telemetry.
+// apiAnalyticsResponse is the console's analytics answer — days, pages,
+// referers, and events are the wire shapes decoded as-is.
+type apiAnalyticsResponse struct {
+	Range          string                 `json:"range"`
+	From           string                 `json:"from"`
+	To             string                 `json:"to"`
+	On             bool                   `json:"on"`
+	Count          string                 `json:"count"`
+	CountFrom      string                 `json:"count_from"`
+	PV             int64                  `json:"pv"`
+	Visitors       int64                  `json:"visitors"`
+	Bytes          int64                  `json:"bytes"`
+	Bots           int64                  `json:"bots"`
+	Pages          map[string]int64       `json:"pages"`
+	Referers       map[string]int64       `json:"referers"`
+	Events         map[string]int64       `json:"events"`
+	PagesApprox    bool                   `json:"pages_approx"`
+	ReferersApprox bool                   `json:"referers_approx"`
+	EventsApprox   bool                   `json:"events_approx"`
+	Days           []analytics.DaySummary `json:"days"`
+	Dropped        analytics.Dropped      `json:"dropped"`
+}
+
+// analyticsGet reads an app's analytics for the given range. query carries
+// the filter params exactly as the endpoint speaks them.
+func (s *apiSession) analyticsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiAnalyticsResponse, error) {
+	path := apiPath(a, app, "/analytics")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiAnalyticsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("analytics: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// telemetryPut sets an app's telemetry settings: the errors log level and
+// the analytics switches, either or both in one body — PUT
+// /api/cli/apps/{account}/{app}/telemetry.
 func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, body any) error {
 	status, resp, err := s.putJSON(ctx, apiPath(a, app, "/telemetry"), body)
 	if err != nil {

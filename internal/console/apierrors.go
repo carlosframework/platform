@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
@@ -56,9 +57,9 @@ func (s *Server) handleAPIErrors(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleAPITelemetryPut sets the app-level telemetry object: today the
-// errors log level; the analytics keys arrive with step 2. Operate only —
-// an app's own token must not widen what its owner sees.
+// handleAPITelemetryPut sets the app-level telemetry object: the errors log
+// level, the analytics keys, or both in one call. Operate only — an app's
+// own token must not widen what its owner sees.
 func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -69,31 +70,86 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	// populate Role), which is why this reads the kind first.
 	p, _ := principalFrom(r.Context())
 	if p.Kind == PrincipalUser && acct.Role != RoleOwner {
-		jsonError(w, http.StatusForbidden, "only an account owner can change the Errors log level")
+		jsonError(w, http.StatusForbidden, "only an account owner can change an app's telemetry settings")
 		return
 	}
 	var body telemetry.Settings
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
-		jsonError(w, http.StatusBadRequest, "body: want {\"errors\":{\"log_level\":\"error|warn\"}}")
+		jsonError(w, http.StatusBadRequest, "body: want {\"errors\":{\"log_level\":\"error|warn\"}} or {\"analytics\":{\"count\":\"edge|off\",\"door\":\"on|off\"}}")
 		return
 	}
-	if body.Errors == nil || !telemetry.ValidLogLevel(body.Errors.LogLevel) {
+	// Either half may be absent — a caller setting the log level must not
+	// have to restate the analytics keys, and vice versa — but a body that
+	// sets nothing is a mistake worth naming rather than a silent no-op.
+	if body.Errors == nil && body.Analytics == nil {
+		jsonError(w, http.StatusBadRequest, "nothing to set: want errors, analytics or both")
+		return
+	}
+	if body.Errors != nil && !telemetry.ValidLogLevel(body.Errors.LogLevel) {
 		jsonError(w, http.StatusBadRequest, "errors.log_level: want error or warn")
 		return
 	}
-	if body.Analytics != nil {
-		jsonError(w, http.StatusBadRequest, "analytics: not settable yet")
-		return
+	if a := body.Analytics; a != nil {
+		if a.Count == "" && a.Door == "" {
+			jsonError(w, http.StatusBadRequest, "analytics: want count, door or both")
+			return
+		}
+		// An empty key means "leave this one alone", so only a value that is
+		// present is checked — and "browser", the mode step 3 reserves, is
+		// not one of them yet: a setting no box acts on must not be storable.
+		if a.Count != "" && !validCount(a.Count) {
+			jsonError(w, http.StatusBadRequest, "analytics.count: want edge or off")
+			return
+		}
+		if a.Door != "" && !validDoor(a.Door) {
+			jsonError(w, http.StatusBadRequest, "analytics.door: want on or off")
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	if err := telemetry.Update(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app), func(st *telemetry.Settings) {
-		st.Errors = &telemetry.Errors{LogLevel: body.Errors.LogLevel}
+		if body.Errors != nil {
+			st.Errors = &telemetry.Errors{LogLevel: body.Errors.LogLevel}
+		}
+		if body.Analytics != nil {
+			mergeAnalytics(st, body.Analytics.Count, body.Analytics.Door)
+		}
 	}); err != nil {
 		log.Printf("console: api telemetry %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not write the setting")
 		return
 	}
-	s.audit(acct, app, principal, "errors-level", "set the Errors log level to "+body.Errors.LogLevel)
-	writeJSON(w, http.StatusOK, map[string]string{"log_level": body.Errors.LogLevel})
+	// The audit row names what THIS call changed: a PUT that moved the log
+	// level and a PUT that turned counting on must not read alike in the
+	// activity feed, and a half nobody sent must not be claimed as set.
+	resp, action, changed := map[string]string{}, "", []string(nil)
+	if body.Errors != nil {
+		action = "errors-level"
+		resp["log_level"] = body.Errors.LogLevel
+		changed = append(changed, "the Errors log level to "+body.Errors.LogLevel)
+	}
+	if body.Analytics != nil {
+		if action == "" {
+			action = "analytics-setting"
+		} else {
+			action = "telemetry" // both halves in one call
+		}
+		if c := body.Analytics.Count; c != "" {
+			resp["count"] = c
+			changed = append(changed, "analytics counting to "+c)
+		}
+		if d := body.Analytics.Door; d != "" {
+			resp["door"] = d
+			changed = append(changed, "the analytics browser door to "+d)
+		}
+	}
+	s.audit(acct, app, principal, action, "set "+strings.Join(changed, " and "))
+	if body.Analytics != nil {
+		// The analytics switch is BOX-consumed: the edge counts or does not,
+		// so every box has to hear about the change rather than wait for the
+		// hourly floor. The errors level is console-read and needs no bump.
+		s.bumpSerial(ctx)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

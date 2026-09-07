@@ -2,9 +2,10 @@
 
 **Date:** 2026-09-07
 **Status:** approved (Paul, 2026-09-07: "go ahead with that and plan, build
-review cycle overnight"). Rollout step 1 (§7) is implemented on branch
-`spec-errors-analytics`; its plan is
-`docs/superpowers/plans/2026-09-07-errors-step1-log-and-edge.md`. Every
+review cycle overnight"). Rollout step 1 (§7) is merged (forge main 1a99060; plan
+`docs/superpowers/plans/2026-09-07-errors-step1-log-and-edge.md`). Step 2 is
+implemented on branch `analytics-step2` (plan
+`docs/superpowers/plans/2026-09-07-analytics-step2-edge-counting.md`). Every
 choice below is marked **(decision)** and can be overturned cheaply; the
 four in §8 are Paul's **(ruling)**s of 2026-09-07 and are marked where
 they land. Drafted by Claude Fable,

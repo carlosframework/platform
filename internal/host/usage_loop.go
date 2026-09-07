@@ -7,14 +7,38 @@ import (
 	"os"
 	"time"
 
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
 )
 
 // usageFlush drains the edge meter and CAS-merges the deltas into the box's
-// usage/edge day object. One flush; the loop below owns cadence.
-func usageFlush(ctx context.Context, s release.Store, box string, drain func() map[string]usage.EdgeRow, now time.Time) error {
-	return usage.UpsertEdgeDay(ctx, s, box, now, drain())
+// usage/edge day object, then (when am is non-nil) drains the analytics
+// meter's deltas into their app-day objects (spec §3.3: the same tick, a
+// second CAS write per app). Usage writes go to s (rebased under
+// CARLOS_STATUS_PREFIX on a fleet box); analytics writes go to raw — a day
+// file lives under apps/<sqid>/<app>/analytics/, the app's own data, and
+// must NOT be rebased (same reasoning as log shipping — logship.go:54-61).
+// A failed analytics batch is re-queued for the next tick; a failed usage
+// write is returned but does not block the analytics flush.
+func usageFlush(ctx context.Context, s, raw release.Store, box string, drain func() map[string]usage.EdgeRow, am *analytics.Meter, now time.Time) error {
+	err := usage.UpsertEdgeDay(ctx, s, box, now, drain())
+	if am == nil {
+		return err
+	}
+	failed := map[analytics.AppKey][]analytics.Delta{}
+	for k, ds := range am.Drain() {
+		for _, d := range ds {
+			if uerr := analytics.UpsertDay(ctx, raw, k.Acct, k.App, d); uerr != nil {
+				log.Printf("agent: analytics flush %s/%s %s: %v (re-queued)", k.Acct, k.App, d.Date, uerr)
+				failed[k] = append(failed[k], d)
+			}
+		}
+	}
+	if len(failed) > 0 {
+		am.Requeue(failed)
+	}
+	return err
 }
 
 // usageLoop flushes edge usage every 5 minutes, forever — the metricsLoop
@@ -23,8 +47,9 @@ func usageFlush(ctx context.Context, s release.Store, box string, drain func() m
 // distinction at metrics_loop.go:773-779, rather than the brief's single log
 // line, so the two loops read the same way in the logs), errors logged and
 // never fatal (the drained window is lost, the next one is not; modelling
-// grade tolerates the gap).
-func usageLoop(drain func() map[string]usage.EdgeRow) {
+// grade tolerates the gap). am is the analytics meter (nil disables the
+// analytics half of the flush); its deltas are folded in on the same tick.
+func usageLoop(drain func() map[string]usage.EdgeRow, am *analytics.Meter) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("agent: usage loop panic, edge metering stopped for this process: %v", r)
@@ -48,7 +73,7 @@ func usageLoop(drain func() map[string]usage.EdgeRow) {
 	log.Printf("agent: usage loop armed (5min flush), publishing to %s", target)
 	for {
 		time.Sleep(5 * time.Minute)
-		if err := usageFlush(ctx, s, box, drain, time.Now()); err != nil {
+		if err := usageFlush(ctx, s, raw, box, drain, am, time.Now()); err != nil {
 			log.Printf("agent: usage flush: %v", err)
 		}
 	}
