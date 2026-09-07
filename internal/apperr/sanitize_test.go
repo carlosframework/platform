@@ -14,6 +14,18 @@ func TestSanitize(t *testing.T) {
 		"b64 QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0MTIzNA== ok": "b64 <hex> ok",
 		"short 4123 stays":                                    "short 4123 stays",
 		"nothing here":                                        "nothing here",
+		// Regression: a long run of letters/digits/"/"/"-"/"_" is not
+		// automatically a secret — a path or a long identifier must
+		// survive; only something hex- or base64-shaped is redacted.
+		"at Object.<anonymous> (/app/node_modules/express/lib/router/index.js:284:7)": "at Object.<anonymous> (/app/node_modules/express/lib/router/index.js:284:7)",
+		"internalServerErrorHandlerMiddlewareFactory":                                 "internalServerErrorHandlerMiddlewareFactory",
+		"sess 0123456789abcdef0123456789abcdef0123456789abcdef done":                  "sess <hex> done",
+		// A JWT's dot-separated base64url segments: the "." breaks the
+		// candidate run into two tokens. The first (36 chars, mixes
+		// digit/upper/lower) clears the 32-char floor and is redacted;
+		// the second (19 chars) is below the floor and survives — see
+		// the report for why that is an accepted partial redaction here.
+		"jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0 x": "jwt <hex>.eyJzdWIiOiIxMjM0In0 x",
 	}
 	for in, want := range cases {
 		if got := Sanitize(in); got != want {
