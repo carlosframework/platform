@@ -79,6 +79,8 @@ func main() {
 		runEmail(args)
 	case "logs":
 		runLogs(args)
+	case "errors":
+		runErrors(args)
 	case "channels":
 		runChannels(args)
 	case "pipeline":
@@ -196,6 +198,8 @@ Your apps — ship and run software on a CARLOS deployment
                    platform, never interpreted: set | list
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
+  errors          error groups for an app: log lines at the set level plus
+                   5xx the edge saw
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
   update          update this carlos binary to the latest release (or name
