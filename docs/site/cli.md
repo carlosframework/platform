@@ -680,12 +680,14 @@ config: a base64-wrapped JSON list of regions, each with its ICE server URLs,
 a key and a username suffix. The app mints a TURN credential per call from
 the key (see the relay design spec, §2). `status` shows what was issued,
 which routes have picked it up, and the health of each region's relay,
-none of which needs box access. `disable` removes it and ends every
-allocation the app holds. `adopted --host <route>` is how a member tells the
-platform that a TCP-address route it restarted by hand now runs the new
-key. `rotate --region <r>` is the operator's verb after staging a new
-master; `keygen` prints one. `serve` is the unit's entry point and not a
-thing to run by hand.
+none of which needs box access. `disable` removes it; every allocation the
+app holds ends on the relays' next authority read, within a minute.
+`adopted --host <route>` is how a member tells the platform that a
+TCP-address route it restarted by hand now runs the new key — `status` names
+the routes waiting on that, since they are the one shape this platform
+cannot restart for you. `rotate --region <r>` is the operator's verb after
+staging a new master; `keygen` prints one. `serve` is the unit's entry point
+and not a thing to run by hand.
 
 `keygen` prints one line — a key id, a key, and `-` for "no retirement date"
 — for a region's master key. Stage that line in `/etc/carlos/relay-masters`

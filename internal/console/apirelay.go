@@ -25,11 +25,13 @@
 // DELIVERY IS DELIBERATELY THIN FOR NOW. Spec §5 describes five delivery
 // states a route can be in, most of them read from a per-route config-ack
 // (`control/config-ack/<box>/<route host>.json`) that Task 12 has not written
-// yet. This file reports only what a route's shape and the record's own
-// Cutovers can say today — "adopted by member at <time>" once a member has
-// acknowledged the identities that are issued NOW, "written, awaiting
-// delivery" otherwise — and marks the place Task 12 fills in with a TODO. It
-// does not invent the ack's shape.
+// yet. This file reports only what a route's SHAPE, its config bundle and the
+// record's own Cutovers can say today: that the key was written, that a route
+// this platform cannot restart is waiting on the member, that a route with no
+// config delivery will never receive one at all, and that a member's
+// acknowledgement either does or no longer does name the identities issued
+// now. It marks the place Task 12 fills in with a TODO rather than inventing
+// the ack's shape.
 //
 // Spec: docs/superpowers/specs/2026-09-07-relay-stun-turn-design.md §2, §5.
 package console
@@ -102,10 +104,10 @@ func relayDoorError(w http.ResponseWriter, verb string, err error) {
 func relayLooksLikeClientError(err error) bool {
 	msg := err.Error()
 	for _, s := range []string{
-		"runs no relay in",        // relayResolveRegions, relayRotate: unarmed region named
-		"no new master is staged", // relayRotate: nothing new in CARLOS_RELAY_MASTERS_<REGION>
-		"has not loaded kid",      // relayRotate: a box has not picked up the staged master yet
-		"has not heartbeated in",  // relayRotate: no live relay in the region at all
+		"runs no relay in",            // relayResolveRegions, relayRotate: unarmed region named
+		"no new master is staged",     // relayRotate: nothing new in CARLOS_RELAY_MASTERS_<REGION>
+		"has not loaded kid",          // relayRotate: a box has not picked up the staged master yet
+		"has heartbeated in the last", // relayRotate: no live relay in the region at all
 	} {
 		if strings.Contains(msg, s) {
 			return true
@@ -120,8 +122,12 @@ func relayLooksLikeClientError(err error) bool {
 // it: which of spec §5's delivery shapes it is, and what the console can say
 // about whether its key has arrived.
 type apiRelayRoute struct {
-	Host     string `json:"host"`
-	Shape    string `json:"shape"` // "unit" | "socket-exec" | "tcp-exec-file"
+	Host string `json:"host"`
+	// One of the relayShape* constants below: the first three are spec §5's
+	// delivery shapes, "no-delivery" is a route a key can never reach, and
+	// "unknown" is the fail-closed answer for a route this console cannot
+	// describe.
+	Shape    string `json:"shape"`
 	Delivery string `json:"delivery"`
 	// AckedAt and Cutover are both empty/false until a member has run
 	// `carlos relay adopted --host` for this route (relay.RouteCutover).
@@ -145,6 +151,12 @@ type apiRelayRegion struct {
 	// authority read is older than relayHeartbeatFresh (five minutes) cannot
 	// be read as current, so a dead relay cannot look alive by silence.
 	Stale bool `json:"stale"`
+	// The relay's own last two errors, verbatim (relay.Heartbeat): the
+	// masters file it could not reload, and the authority record it could not
+	// read. Either one is the REASON a row is stale, and printing the state
+	// without the reason leaves a member with nothing to act on.
+	MastersError   string `json:"masters_error,omitempty"`
+	AuthorityError string `json:"authority_error,omitempty"`
 }
 
 // apiRelayReply is the one answer shape enable, status, disable and adopted
@@ -190,29 +202,53 @@ type apiRelayRotateReply struct {
 	RetireNoEarlierThan string `json:"retire_no_earlier_than"` // RFC3339
 }
 
-// relayRouteShape names which of spec §5's three delivery shapes a route is,
-// in relayDeliverable's OWN precedence (relayops.go), branch for branch: a
-// unit wins over a socket, an `instance` route is the platform's own — the
-// config sync restarts it whatever else the record says — and only then does
-// a bare TCP address read as the shape a member has to adopt by hand.
+// The five shapes `carlos relay status` reports a route as. The first three
+// are spec §5's delivery shapes; relayShapeNone is a route the config sync
+// can never reach at all, and relayShapeUnknown is the fail-closed answer for
+// a route that matches none of them.
+const (
+	relayShapeUnit    = "unit"
+	relayShapeSocket  = "socket-exec"
+	relayShapeFile    = "tcp-exec-file"
+	relayShapeNone    = "no-delivery"
+	relayShapeUnknown = "unknown"
+)
+
+// relayRouteShape names which shape a route is, in relayDeliverable's OWN
+// branch order (relayops.go), so that "what status calls this route" and
+// "what enable refused, or did not refuse, about it" can never disagree:
 //
-// The instance branch sits ABOVE the address one for the same reason
-// relayDeliverable's does: an instance record carries the address the router
-// dials, and reading that address as "a TCP process this platform does not
-// own" would tell a member to run `carlos relay adopted` for a route the
-// platform restarts itself.
+//  1. a named UNIT is a unit whatever else the row carries — the config sync
+//     restarts it, so the key arrives without anyone being asked;
+//  2. a unix SOCKET is a socket-exec, restarted the same way;
+//  3. an `instance` route (Kind "" reads as instance) is the platform's OWN,
+//     restarted by the config sync even though its record also carries the
+//     TCP address the router dials. This branch sits ABOVE the address one
+//     deliberately: reading that address as a foreign process would tell a
+//     member to run `carlos relay adopted` for a route they must not adopt;
+//  4. only what is left — a TCP address belonging to a process this platform
+//     never spawned — is the shape a member has to restart and acknowledge.
+//
+// Whether that last shape can receive the file at all is a SEPARATE question
+// this function cannot answer (it needs the route's config bundle):
+// relayReply asks relayNoDelivery and downgrades the row to relayShapeNone.
+//
+// The default is relayShapeUnknown, not "unit". A route with no unit, no
+// socket, no address and a kind this code does not recognise is something
+// this console cannot describe, and calling it a unit would promise a
+// restart-on-write that nothing is going to perform.
 func relayRouteShape(rt relayRoute) string {
 	switch {
 	case rt.Unit != "":
-		return "unit"
+		return relayShapeUnit
 	case rt.Socket != "":
-		return "socket-exec"
+		return relayShapeSocket
 	case rt.Kind == "" || rt.Kind == "instance":
-		return "unit"
+		return relayShapeUnit
 	case rt.Addr != "":
-		return "tcp-exec-file"
+		return relayShapeFile
 	default:
-		return "unit"
+		return relayShapeUnknown
 	}
 }
 
@@ -247,35 +283,67 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 			// here for a relay key to ever reach.
 			continue
 		}
-		row := apiRelayRoute{Host: rt.Host, Shape: relayRouteShape(rt), Delivery: "written, awaiting delivery"}
-		if !rec.Enabled {
+		shape := relayRouteShape(rt)
+		// A route can be ADDED after an enable, and nothing re-runs enable's
+		// refusal when it is. Asked here, every status answer names such a
+		// route instead of reporting it as fine — which is the whole point of
+		// spec §5's "a route added without delivery after enable shows 'no
+		// config delivery'": it blocks the next retirement, and the member is
+		// the only one who can fix it.
+		if shape == relayShapeFile {
+			none, err := s.relayNoDelivery(ctx, acct.Sqid, app, rt)
+			if err != nil {
+				return apiRelayReply{}, err
+			}
+			if none {
+				shape = relayShapeNone
+			}
+		}
+		row := apiRelayRoute{Host: rt.Host, Shape: shape}
+		switch {
+		case !rec.Enabled:
 			// A disabled record has no key to deliver: relayDisable removed
 			// the variable from the bundle. "Written, awaiting delivery"
 			// would name a write that has been UNDONE, and a member reading
 			// it would go looking for a key that is on its way out.
 			row.Delivery = "the relay key was removed from this app's config"
-		}
-		if cut := relayCutoverFor(rec, rt.Host); cut != nil && rec.Enabled {
-			row.AckedAt = cut.At.UTC().Format(time.RFC3339)
-			// An ack counts only for the identities it NAMED. relayAdopted
-			// stamps the record's issued suffixes into the cutover for
-			// exactly this comparison: a rotation since then re-issued the
-			// app under a new kid, and reporting the older acknowledgement as
-			// current would say a route runs a key it has never seen.
-			if maps.Equal(cut.Suffixes, rec.IssuedSuffixes) {
-				row.Cutover = true
-				row.Delivery = "adopted by member at " + row.AckedAt
-			} else {
-				row.Delivery = "acknowledged at " + row.AckedAt +
-					", but the identities have changed since — re-run `carlos relay adopted --host " + rt.Host + "`"
+		case shape == relayShapeNone:
+			row.Delivery = "no config delivery: relay will not reach this route; " +
+				"opt it into exec_delivery file or move it to a unit"
+		default:
+			row.Delivery = "written, awaiting delivery"
+			if shape == relayShapeFile {
+				// The ONE shape whose process this platform cannot bounce.
+				// The console cannot know the file has landed until Task 12's
+				// ack exists, but it can say whose move it is — and leaving
+				// that out is how a route sits un-adopted for a month and
+				// blocks a retirement nobody can explain.
+				row.Delivery = "file delivered, awaiting `carlos relay adopted --host " + rt.Host + "` after you restart it"
+			}
+			if cut := relayCutoverFor(rec, rt.Host); cut != nil {
+				row.AckedAt = cut.At.UTC().Format(time.RFC3339)
+				// An ack counts only for the identities it NAMED. relayAdopted
+				// stamps the record's issued suffixes into the cutover for
+				// exactly this comparison: a rotation since then re-issued the
+				// app under a new kid, and reporting the older acknowledgement
+				// as current would say a route runs a key it has never seen.
+				if maps.Equal(cut.Suffixes, rec.IssuedSuffixes) {
+					row.Cutover = true
+					row.Delivery = "adopted by member at " + row.AckedAt
+				} else {
+					row.Delivery = "acknowledged at " + row.AckedAt +
+						", but the identities have changed since — re-run `carlos relay adopted --host " + rt.Host + "`"
+				}
 			}
 		}
 		// TODO(task 12): once internal/appconfig/sync.go writes
 		// control/config-ack/<box>/<route host>.json, read it here and
 		// report the fuller set of states spec §5 describes for a unit or
 		// socket-exec route ("adopted at <time>, restarted", "restart
-		// failed", "hibernating, delivered on wake") instead of the two
-		// states above, which is all the console can see without it.
+		// failed", "hibernating, delivered on wake") instead of the states
+		// above, which is all the console can see without it — including
+		// whether the FILE half of a tcp-exec-file route's sentence has
+		// actually happened yet.
 		out.Routes = append(out.Routes, row)
 	}
 
@@ -298,6 +366,13 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 				LeaseLive: !hb.ReadAt.IsZero() && now.Sub(hb.ReadAt) <= relay.LeaseMaxAge,
 				Stale:     hb.ReadAt.IsZero() || now.Sub(hb.ReadAt) > relayHeartbeatFresh,
 				Current:   auth != nil && !hb.WrittenAt.IsZero() && !hb.WrittenAt.Before(auth.WrittenAt),
+				// The two "why has this relay stopped moving" fields, carried
+				// straight through. A stale row without them tells a member
+				// their calls will fail and nothing about who fixes it: a
+				// masters error is the operator's staging, an authority error
+				// is this console's bucket.
+				MastersError:   hb.MastersError,
+				AuthorityError: hb.AuthorityError,
 			}
 			if hb.ReadAt.IsZero() {
 				row.HeartbeatAge = "never"
@@ -309,16 +384,23 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 	}
 
 	// "When a disable is complete" (spec §5): the app is out of a region's
-	// authority once that region's own armed relay has heartbeated an
-	// authority record written at or after the disable. rec.DisabledAt is
-	// the record's own timestamp for that publish (relayDisable, relayops.go)
-	// — close enough to the aggregate's own written_at for this purpose,
-	// since the publish is the very next step in the same walk.
+	// authority once the aggregate has been published without it AND that
+	// region's own armed relay has heartbeated an authority record written at
+	// or after that publish. The published record's OWN written_at is the
+	// timestamp to compare against — the same one the Current field above
+	// uses — because it is the object the relays actually read. rec.DisabledAt
+	// is only this console's note of when it started the walk, and it stands
+	// in when the aggregate has never been published at all (in which case no
+	// relay can possibly have caught up, so every region is pending).
 	if !rec.Enabled && !rec.DisabledAt.IsZero() {
+		publishedAt := rec.DisabledAt
+		if auth != nil && !auth.WrittenAt.IsZero() {
+			publishedAt = auth.WrittenAt
+		}
 		for _, region := range rec.Regions {
 			revoked := false
 			for _, hb := range hbs {
-				if hb.Region == region && !hb.WrittenAt.IsZero() && !hb.WrittenAt.Before(rec.DisabledAt) {
+				if hb.Region == region && !hb.WrittenAt.IsZero() && !hb.WrittenAt.Before(publishedAt) {
 					revoked = true
 					break
 				}

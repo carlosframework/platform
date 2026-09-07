@@ -51,7 +51,8 @@ const relayUsage = `usage: carlos relay <enable|status|disable|adopted|rotate|ke
           and each region relay's heartbeat, lease and loaded masters. The
           only sight of any of that without box access.
   disable --app <a>
-          remove the key and end every allocation the app holds.
+          remove the key. Every allocation the app holds ends on the
+          relays' next authority read, within a minute.
   adopted --app <a> --host <route>
           tell the platform that a TCP-address route you restarted by hand
           now runs the issued key. The one route shape this platform cannot
@@ -344,11 +345,19 @@ func splitList(s string) []string {
 func printRelayStatus(w io.Writer, res apiRelayReply) {
 	c := colorFor(w)
 	fmt.Fprintf(w, "%s %s\n", c.head("relay for"), res.App)
-	if !res.Enabled {
-		mutedf(w, "not enabled — carlos relay enable --app %s", res.App)
-	} else {
+	switch {
+	case res.Enabled:
 		fmt.Fprintf(w, "  enabled in %s, incarnation %s (op %d, %s)\n",
 			strings.Join(res.Regions, ", "), res.Incarnation, res.Op, res.Phase)
+	case res.Incarnation != "":
+		// A record that HAS been enabled and is now off still carries an
+		// operation and a phase, and both matter: a disable that stopped at
+		// phase "config" is one the reconcile has yet to finish, and hiding
+		// that behind "not enabled" would make a half-done disable look
+		// complete.
+		fmt.Fprintf(w, "  disabled (op %d, %s)\n", res.Op, res.Phase)
+	default:
+		mutedf(w, "not enabled — carlos relay enable --app %s", res.App)
 	}
 	// The issued identity per region: account, app, incarnation and kid, the
 	// public half of the credential the app mints per call. Printed so a
@@ -359,10 +368,28 @@ func printRelayStatus(w io.Writer, res apiRelayReply) {
 		}
 	}
 	for _, rt := range res.Routes {
-		fmt.Fprintf(w, "  route %s (%s): %s\n", rt.Host, rt.Shape, rt.Delivery)
+		line := fmt.Sprintf("  route %s (%s): %s", rt.Host, rt.Shape, rt.Delivery)
+		// A route the relay key will never reach is the one row here that is
+		// a fault rather than a state: it blocks the next master retirement
+		// until someone fixes it, and only the member can.
+		if rt.Shape == "no-delivery" {
+			warnf(w, "%s", line)
+			continue
+		}
+		fmt.Fprintln(w, line)
 	}
 	if len(res.Routes) == 0 && res.Enabled {
 		mutedf(w, "  no routes yet — the key is written and waits for the first one")
+	}
+	// Disable progress before region health, spec §5's own order: when a
+	// member has just disabled, "is it off everywhere yet" is the question
+	// they typed the command to answer.
+	if len(res.DisablePending) > 0 {
+		warnf(w, "  disable pending on %s — those relays have not read the record without this app yet; "+
+			"allocations there end on their next authority read, within a minute",
+			strings.Join(res.DisablePending, ", "))
+	} else if !res.Enabled && res.Incarnation != "" {
+		fmt.Fprintln(w, "  revoked: every relay has read a record without this app")
 	}
 	for _, rg := range res.RegionStatus {
 		line := fmt.Sprintf("  relay %s in %s: heartbeat %s", rg.Box, rg.Region, rg.HeartbeatAge)
@@ -379,8 +406,11 @@ func printRelayStatus(w io.Writer, res apiRelayReply) {
 		case rg.Stale:
 			// STALE is the important word and it gets the warning colour: a
 			// relay that stopped reading the authority keeps serving until its
-			// lease runs out, so "up" and "current" are different facts.
-			warnf(w, "%s — STALE (no successful read in over five minutes)", line)
+			// lease runs out, so "up" and "current" are different facts. The
+			// relay's own last error, when it reported one, is the whole
+			// difference between a member filing a bug and an operator
+			// fixing a masters file.
+			warnf(w, "%s — STALE (no successful read in over five minutes)%s", line, relayWhyStale(rg))
 		case !rg.LeaseLive:
 			warnf(w, "%s — lease expired, this relay is no longer serving", line)
 		default:
@@ -388,15 +418,25 @@ func printRelayStatus(w io.Writer, res apiRelayReply) {
 		}
 	}
 	if res.Enabled && len(res.RegionStatus) == 0 {
-		warnf(w, "no relay in %s has heartbeated at all — calls will not connect through TURN",
+		warnf(w, "  no relay in %s has heartbeated at all — calls will not connect through TURN",
 			strings.Join(res.Regions, ", "))
 	}
-	if len(res.DisablePending) > 0 {
-		warnf(w, "disable pending on %s — those relays have not read the record without this app yet; "+
-			"allocations there end on their next read", strings.Join(res.DisablePending, ", "))
-	} else if !res.Enabled && res.Incarnation != "" {
-		fmt.Fprintln(w, "  revoked: every relay has read a record without this app")
+}
+
+// relayWhyStale is the reason half of a stale row: the relay's own last
+// masters-file error, its last authority-read error, or nothing when it
+// reported neither (a relay that simply stopped writing heartbeats has no
+// error to tell us about, and inventing one would be worse than the silence).
+func relayWhyStale(rg apiRelayRegion) string {
+	switch {
+	case rg.MastersError != "" && rg.AuthorityError != "":
+		return ": masters " + rg.MastersError + "; authority " + rg.AuthorityError
+	case rg.MastersError != "":
+		return ": masters " + rg.MastersError
+	case rg.AuthorityError != "":
+		return ": authority " + rg.AuthorityError
 	}
+	return ""
 }
 
 // printRelayRotate is the operator's answer: which master the region issues

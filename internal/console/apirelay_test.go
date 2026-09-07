@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
 )
 
@@ -345,5 +347,182 @@ func TestAPIRelayRotateNeedsAnOperatorAndSaysNothingOtherwise(t *testing.T) {
 	// An empty region is the caller's own mistake, before anything moves.
 	if status, _ := postJSON(t, rotate, map[string]any{}, token); status != http.StatusBadRequest {
 		t.Fatalf("rotate with no region = %d, want 400", status)
+	}
+}
+
+// ---- routes: what each shape is, and whose move it is ------------------------
+
+// relayRouteRows indexes a status reply's routes by host, so an assertion
+// names the route it is about rather than a position in a list.
+func relayRouteRows(t *testing.T, out map[string]any) map[string]map[string]any {
+	t.Helper()
+	raw, _ := out["routes"].([]any)
+	rows := map[string]map[string]any{}
+	for _, r := range raw {
+		row, ok := r.(map[string]any)
+		if !ok {
+			t.Fatalf("route row = %#v, want an object", r)
+		}
+		rows[str(t, row, "host")] = row
+	}
+	return rows
+}
+
+// wantRoute asserts one route row's shape and that its delivery sentence
+// contains each fragment.
+func wantRoute(t *testing.T, rows map[string]map[string]any, host, shape string, deliveryHas ...string) {
+	t.Helper()
+	row, ok := rows[host]
+	if !ok {
+		t.Fatalf("no route row for %s (have %v)", host, rows)
+	}
+	if got := str(t, row, "shape"); got != shape {
+		t.Fatalf("%s shape = %q, want %q", host, got, shape)
+	}
+	got := str(t, row, "delivery")
+	for _, want := range deliveryHas {
+		if !strings.Contains(got, want) {
+			t.Fatalf("%s delivery = %q, want it to contain %q", host, got, want)
+		}
+	}
+}
+
+// TestAPIRelayStatusNamesEachRouteShapeAndWhoseMoveItIs is the delivery half
+// of `carlos relay status`, which is the only sight a member with no box
+// access has of it. Four routes, four different answers:
+//
+//   - a unit and a socket-exec are restarted by the config sync, so the key
+//     arrives without anyone being asked and the row says only that it was
+//     written;
+//   - a TCP-address route with file delivery is the one shape this platform
+//     cannot restart, so its row says whose move it is — spec §5's
+//     "awaiting `carlos relay adopted`" — rather than leaving a member to
+//     wonder why a rotation never completes;
+//   - a route with NO config delivery, added after the enable that would have
+//     refused it, is named as the fault it is. `adopted` refuses it too: a
+//     cutover there would claim a process holds a key nothing ever wrote for
+//     it, and a retirement would later be checked against that claim.
+//
+// Then the ack itself: recorded, it reads as adopted; after a rotation
+// re-issues the app under a new kid, the SAME ack must stop reading as
+// adopted, because it named identities that no longer exist.
+func TestAPIRelayStatusNamesEachRouteShapeAndWhoseMoveItIs(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-shapes")
+	ctx := context.Background()
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-shapes-2")
+
+	// One named bundle opts into file delivery; the app's default does not.
+	// That is what lets two otherwise identical TCP routes differ, and it is
+	// the per-route precedence relayExecDelivery applies (#195).
+	if err := appconfig.SetExecDeliveryAt(ctx, fx.rel, fx.sqid, "titogo", "prod", appconfig.ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "a.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Unit: "titogo-a.service", Status: "ready"})
+	fx.addRoute(t, registry.Route{Host: "b.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Socket: "/run/titogo-b.sock", Status: "ready"})
+	fx.addRoute(t, registry.Route{Host: "c.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Addr: "10.0.0.5:8080", Environment: "prod", Status: "ready"})
+
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+	// Added AFTER the enable, which is the only way it can exist: enable
+	// itself refuses an app that already has one.
+	fx.addRoute(t, registry.Route{Host: "d.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Addr: "10.0.0.6:8080", Status: "ready"})
+
+	status, out := getJSON(t, relayURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v, want 200", status, out)
+	}
+	rows := relayRouteRows(t, out)
+	if len(rows) != 4 {
+		t.Fatalf("routes = %v, want four rows", rows)
+	}
+	wantRoute(t, rows, "a.titogo.oncarlos.com", "unit", "written, awaiting delivery")
+	wantRoute(t, rows, "b.titogo.oncarlos.com", "socket-exec", "written, awaiting delivery")
+	wantRoute(t, rows, "c.titogo.oncarlos.com", "tcp-exec-file",
+		"carlos relay adopted --host c.titogo.oncarlos.com")
+	wantRoute(t, rows, "d.titogo.oncarlos.com", "no-delivery",
+		"no config delivery", "exec_delivery file")
+
+	// The undeliverable route cannot be acknowledged away.
+	status, out = postJSON(t, relayURL(fx, "titogo")+"/adopted",
+		map[string]any{"host": "d.titogo.oncarlos.com"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("adopted for a no-delivery route = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "no config delivery") {
+		t.Fatalf("error = %q, want the reason named", msg)
+	}
+
+	// The deliverable one can, and then reads as adopted.
+	if status, out := postJSON(t, relayURL(fx, "titogo")+"/adopted",
+		map[string]any{"host": "c.titogo.oncarlos.com"}, token); status != http.StatusOK {
+		t.Fatalf("adopted = %d %v, want 200", status, out)
+	}
+	_, out = getJSON(t, relayURL(fx, "titogo"), token)
+	rows = relayRouteRows(t, out)
+	wantRoute(t, rows, "c.titogo.oncarlos.com", "tcp-exec-file", "adopted by member at")
+	if rows["c.titogo.oncarlos.com"]["cutover"] != true {
+		t.Fatalf("cutover = %v after an ack, want true", rows["c.titogo.oncarlos.com"]["cutover"])
+	}
+
+	// A rotation re-issues the app under a new kid. The ack named the OLD
+	// identities, so it must stop reading as adopted — otherwise a member
+	// would believe a route runs a key it has never seen, and the old master
+	// would be retired out from under it.
+	t.Setenv(relayMastersEnv("eu-west-1"), "k1:"+relayTestMaster(1)+",k2:"+relayTestMaster(2))
+	seedHeartbeat(t, fx, "box1", "eu-west-1", time.Minute, "k1", "k2")
+	if _, err := fx.srv.relayRotate(ctx, "eu-west-1"); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	_, out = getJSON(t, relayURL(fx, "titogo"), token)
+	rows = relayRouteRows(t, out)
+	wantRoute(t, rows, "c.titogo.oncarlos.com", "tcp-exec-file",
+		"the identities have changed since", "carlos relay adopted --host c.titogo.oncarlos.com")
+	if rows["c.titogo.oncarlos.com"]["cutover"] != false {
+		t.Fatalf("cutover = %v after a rotation, want false", rows["c.titogo.oncarlos.com"]["cutover"])
+	}
+	if rows["c.titogo.oncarlos.com"]["acked_at"] == nil {
+		t.Fatal("acked_at was dropped — the ack still happened, it just no longer counts")
+	}
+}
+
+// TestAPIRelayRotateStagingRefusalsAreClientErrors pins the two refusal
+// sentences relayLooksLikeClientError matches by wording rather than by
+// sentinel: nothing new staged, and no live relay in the region at all.
+// Both are the OPERATOR's to fix by finishing the runbook, so both are a 400
+// naming what is wrong — and if either sentence is ever reworded without
+// updating the matcher, they become a 502 that reads as "the console broke"
+// and this test is what says so.
+func TestAPIRelayRotateStagingRefusalsAreClientErrors(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-staging")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-staging-2")
+	fx.srv.cfg.RelayOperators = []string{"alice@keymail.dev"}
+	rotate := fx.ts.URL + "/api/cli/relay/rotate"
+
+	// (a) nothing new staged: the only entry is already the issuer.
+	seedHeartbeat(t, fx, "box1", "eu-west-1", time.Minute, "k1")
+	status, out := postJSON(t, rotate, map[string]any{"region": "eu-west-1"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("rotate with nothing new staged = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "no new master is staged") {
+		t.Fatalf("error = %q, want the nothing-staged sentence", msg)
+	}
+
+	// (b) a new master staged, but every heartbeat in the region is stale.
+	// Issuing now would mint credentials nothing can verify, and a dead relay
+	// must not be able to consent by silence.
+	t.Setenv(relayMastersEnv("eu-west-1"), "k1:"+relayTestMaster(1)+",k2:"+relayTestMaster(2))
+	seedHeartbeat(t, fx, "box1", "eu-west-1", 6*time.Minute, "k1", "k2")
+	status, out = postJSON(t, rotate, map[string]any{"region": "eu-west-1"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("rotate with no live relay = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "has heartbeated in the last") {
+		t.Fatalf("error = %q, want the no-live-relay sentence", msg)
 	}
 }

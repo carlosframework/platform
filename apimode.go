@@ -710,6 +710,18 @@ func notFoundErr() error {
 	return errors.New("not found: check --account and --app, and that your token's address is a member")
 }
 
+// hasJSONError reports whether a body carries the {"error": "..."} shape —
+// the difference between a door's own diagnosis and the mux's byte-identical
+// text/plain refusal. apiErrorFromBody asks it to decide which message to
+// give; a caller with a better sentence for the second case (relayRotate)
+// asks the same question rather than string-matching the answer.
+func hasJSONError(body []byte) bool {
+	var e struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(body, &e) == nil && e.Error != ""
+}
+
 // apiErrorFromBody turns a non-2xx status and its raw body into an error.
 // The JSON {"error": "..."} shape is tried FIRST, whatever the status code —
 // several doors (promote's unshipped-version 404, rollback's no-history 409)
@@ -1928,7 +1940,7 @@ func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, fin
 
 type apiRelayRoute struct {
 	Host     string `json:"host"`
-	Shape    string `json:"shape"` // unit | socket-exec | tcp-exec-file
+	Shape    string `json:"shape"` // unit | socket-exec | tcp-exec-file | no-delivery | unknown
 	Delivery string `json:"delivery"`
 	AckedAt  string `json:"acked_at,omitempty"`
 	Cutover  bool   `json:"cutover"`
@@ -1943,6 +1955,10 @@ type apiRelayRegion struct {
 	Listeners    []string `json:"listeners"`
 	Kids         []string `json:"kids"`
 	Stale        bool     `json:"stale"`
+	// The relay's own last two errors: why it stopped reading. Printed on a
+	// stale row, because the state without the reason is not actionable.
+	MastersError   string `json:"masters_error,omitempty"`
+	AuthorityError string `json:"authority_error,omitempty"`
 }
 
 type apiRelayReply struct {
@@ -2041,6 +2057,17 @@ func (s *apiSession) relayRotate(ctx context.Context, region string) (apiRelayRo
 		return apiRelayRotateReply{}, err
 	}
 	if status != http.StatusOK {
+		// A 404 with no JSON body is either gate: a console too old to have
+		// this door, or apiRelayOperator refusing an address that is not on
+		// CARLOS_RELAY_OPERATORS — deliberately indistinguishable on the
+		// wire, so the message states both possibilities rather than
+		// notFoundErr()'s advice to check --account and --app, two flags this
+		// verb does not have. Saying both leaks nothing: a caller who is on
+		// the list finds out by the call succeeding.
+		if status == http.StatusNotFound && !hasJSONError(body) {
+			return apiRelayRotateReply{}, errors.New(
+				"no such door on this console, or your address is not on CARLOS_RELAY_OPERATORS")
+		}
 		return apiRelayRotateReply{}, apiErrorFromBody(status, body)
 	}
 	var out apiRelayRotateReply

@@ -858,10 +858,8 @@ func (s *Server) relayExecDelivery(ctx context.Context, acct, app, envName strin
 	return m.ExecDelivery == appconfig.ExecDeliveryFile, nil
 }
 
-// relayDeliverable is enable's second refusal (spec §5, step 2): a route that
-// could never receive a rotated key must not be enabled, because it would
-// block every future retirement forever and nobody would find out until the
-// rotation stalled.
+// relayNoDelivery answers the ONE question three callers need about a route:
+// can the config sync put a relay key in front of its process at all?
 //
 // The three shapes: an `instance` route is the platform's own — it has a
 // socket or a unit and the config sync restarts it, so it is deliverable. A
@@ -869,27 +867,39 @@ func (s *Server) relayExecDelivery(ctx context.Context, acct, app, envName strin
 // deliverable only if it has a socket or a unit to bounce, or its bundle opts
 // into file delivery — a bare TCP address whose process this platform never
 // spawned is exactly the route the spec refuses.
+//
+// It lives in one function because the three callers must agree: enable
+// REFUSES such a route (below), `carlos relay status` NAMES it (relayReply,
+// apirelay.go), and `carlos relay adopted` refuses to record a cutover for
+// one (relayAdopted). Three copies of this switch would eventually let a
+// member acknowledge a key that had never been written for them.
+func (s *Server) relayNoDelivery(ctx context.Context, acct, app string, rt relayRoute) (bool, error) {
+	switch {
+	case rt.Kind == "static",
+		rt.Kind == "" || rt.Kind == "instance",
+		rt.Socket != "" || rt.Unit != "",
+		rt.Addr == "":
+		return false, nil
+	}
+	on, err := s.relayExecDelivery(ctx, acct, app, rt.Environment)
+	return !on, err
+}
+
+// relayDeliverable is enable's second refusal (spec §5, step 2): a route that
+// could never receive a rotated key must not be enabled, because it would
+// block every future retirement forever and nobody would find out until the
+// rotation stalled.
 func (s *Server) relayDeliverable(ctx context.Context, acct, app string) error {
 	routes, err := s.relayAppRoutes(ctx, acct, app)
 	if err != nil {
 		return err
 	}
 	for _, rt := range routes {
-		switch {
-		case rt.Kind == "static":
-			continue
-		case rt.Kind == "" || rt.Kind == "instance":
-			continue
-		case rt.Socket != "" || rt.Unit != "":
-			continue
-		case rt.Addr == "":
-			continue
-		}
-		on, err := s.relayExecDelivery(ctx, acct, app, rt.Environment)
+		none, err := s.relayNoDelivery(ctx, acct, app, rt)
 		if err != nil {
 			return err
 		}
-		if !on {
+		if none {
 			return fmt.Errorf("route %s is a TCP address this platform does not own and its config bundle does not opt into file delivery, "+
 				"so it could never pick up a rotated relay key — set it with `carlos env exec-delivery file` first: %w", rt.Host, errRelayUndelivered)
 		}
@@ -1068,8 +1078,22 @@ func (s *Server) relayAdopted(ctx context.Context, acct *Account, app, host, by 
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(routes, func(rt relayRoute) bool { return rt.Host == host }) {
+	i := slices.IndexFunc(routes, func(rt relayRoute) bool { return rt.Host == host })
+	if i < 0 {
 		return nil, fmt.Errorf("%s is not a route of this app: %w", host, errRelayUnknownHost)
+	}
+	// A route the config sync cannot reach has been sent NOTHING to adopt, so
+	// an acknowledgement of it would be false — and worse than merely false:
+	// a cutover is what the retirement of an old master is eventually checked
+	// against, and one recorded here would say a process has a key it has
+	// never seen. Such a route can only appear after an enable (enable itself
+	// refuses it), which is exactly when a member might reach for this verb
+	// to make the warning go away.
+	if none, err := s.relayNoDelivery(ctx, acct.Sqid, app, routes[i]); err != nil {
+		return nil, err
+	} else if none {
+		return nil, fmt.Errorf("%s has no config delivery, so no relay key has been written for it to adopt — "+
+			"opt it into file delivery with `carlos env exec-delivery file` or move it to a unit: %w", host, errRelayUndelivered)
 	}
 	cut := relay.RouteCutover{
 		Host:     host,
