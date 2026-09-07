@@ -1,6 +1,6 @@
 # Media on CARLOS: a staged roadmap
 
-**Date:** 2026-09-07, revision 5
+**Date:** 2026-09-07, revision 6
 **Status:** rulings taken. Paul ruled on all eleven decisions in §7 on
 2026-09-07; each is marked **(ruling)**. Everything not so marked is a
 **(decision)** that a stage spec may overturn cheaply.
@@ -11,9 +11,12 @@ by GPT-6 via Codex, independently of the author: revision 1's 27
 findings are in `CODEX-FINDINGS-MEDIA.md`, revision 2's 14 in
 `CODEX-FINDINGS-MEDIA-R2.md`, revision 3's 9 in
 `CODEX-FINDINGS-MEDIA-R3.md`, revision 4's 8 in
-`CODEX-FINDINGS-MEDIA-R4.md`, all unedited. Each place a finding changed
-the text is marked **(codex N)**, **(codex R2-N)**, **(codex R3-N)** or
-**(codex R4-N)**. §10 names the two parts declined.
+`CODEX-FINDINGS-MEDIA-R4.md`, and revision 5's 2 in
+`CODEX-FINDINGS-MEDIA-R5.md`, all unedited. **Round 5 returned accept:
+no P1 or P2 remained, and its two wording corrections are in this
+revision.** Each place a finding changed the text is marked
+**(codex N)**, **(codex R2-N)**, **(codex R3-N)** or **(codex R4-N)**.
+§10 names the two parts declined.
 
 This is a roadmap, not an implementation spec. Each stage below gets its
 own design and plan when it is picked up. The roadmap exists so the first
@@ -316,8 +319,8 @@ its open questions answered. **(codex R4-8)**
 **What an app sees.** `carlos media enable` writes an additive `media`
 block into `store.json` (prefix, allowed regions, key ids, hostname)
 and mints `media-<app>.<sqid>.<apps domain>`, one label so the account
-wildcard already covers it. **(codex 24)** Because `media-<app>` is
-also a valid app name, the hostname is a **media-host claim** of its
+wildcard already covers it. **(codex 24)** Because `media-<app>` can
+also be a valid app name, the hostname is a **media-host claim** of its
 own, owned by the source app and recorded in the account, not an app
 row. It is one entry in the account's hostname namespace, and every
 door that acquires a hostname there consults it: new app names,
@@ -707,9 +710,10 @@ about sixty room-hours a month, since both are dominated by bandwidth.
   refresh for connected clients does not matter, because admission is
   keyed on identity and room against platform state, not on a token
   being unexpired. Removal is an app-to-platform door that records the
-  revocation, calls LiveKit's remove-participant, and has the proxy drop
-  that participant's signalling connection, which ends the session
-  without waiting for anything the client does. Webhooks are for
+  revocation, calls LiveKit's remove-participant, which is what ends the
+  active media session, and has the proxy close that participant's
+  signalling connection and refuse its next admission, none of it
+  waiting for anything the client does. Webhooks are for
   observation and reconciliation, never enforcement. Management
   operations are the door's, scoped to the app's rooms. **(codex R3-6,
   R4-1, R4-2)**
@@ -952,7 +956,7 @@ failing, then playback working. **(codex 27, R3-9)**
   tenant reports a 443-only network, because it changes the fleet's
   networking for every box to serve a case nobody has hit yet.
 
-Every revision-2, revision-3 and revision-4 finding was accepted.
+Every finding from revisions 2 to 5 was accepted.
 
 ## 11. Amendments to existing specs
 
