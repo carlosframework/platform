@@ -73,11 +73,37 @@ type Heartbeat struct {
 	MastersError string    `json:"masters_error,omitempty"`
 }
 
+// WriteHeartbeat writes a box's heartbeat by read-then-CAS: Get the current
+// etag (absent means create with ifMatch ""), then Put with it. A box owns
+// its own heartbeat key, so an ErrCASConflict can only be our own previous
+// write racing a restart — retry the whole sequence once more and return
+// whatever the second attempt reports.
 func WriteHeartbeat(ctx context.Context, s release.Store, hb Heartbeat) error {
 	body, err := json.Marshal(hb)
 	if err != nil {
 		return err
 	}
-	_, err = s.Put(ctx, HeartbeatKey(hb.Box), body, "")
-	return err
+	key := HeartbeatKey(hb.Box)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		etag := ""
+		_, curEtag, err := s.Get(ctx, key)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			// no existing record: create-only Put below.
+		case err != nil:
+			return err
+		default:
+			etag = curEtag
+		}
+		if _, err := s.Put(ctx, key, body, etag); err != nil {
+			lastErr = err
+			if errors.Is(err, release.ErrCASConflict) {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return lastErr
 }
