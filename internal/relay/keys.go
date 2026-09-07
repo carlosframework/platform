@@ -41,6 +41,14 @@ func DeriveKey(master []byte, account, app, incarnation string) []byte {
 	return key
 }
 
+// ValidKid reports whether s is usable as a key id: 1-8 lowercase letters or
+// digits, the same alphabet ParseUsername and ParseMasters hold a kid to.
+// Exported so a WRITER of masters — `carlos relay keygen`, and the console
+// parsing its own CARLOS_RELAY_MASTERS_<REGION> — refuses a typo where the
+// operator can still fix it, instead of minting usernames every relay
+// silently declines.
+func ValidKid(s string) bool { return kidRe.MatchString(s) }
+
 func Suffix(account, app, incarnation, kid string) string {
 	return account + ":" + app + ":" + incarnation + ":" + kid
 }

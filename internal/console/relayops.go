@@ -37,6 +37,7 @@ package console
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -45,7 +46,6 @@ import (
 	"log"
 	"maps"
 	"os"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -123,12 +123,10 @@ var (
 		"this console does not hold the relay writer lease — another console is driving the relay; the operation was not started")
 	errRelayNotEnabled  = errors.New("the relay is not enabled for this app")
 	errRelayUndelivered = errors.New("a route has no config delivery")
+	// errRelayUnknownHost is `carlos relay adopted --host` naming something
+	// that is not a route of this app — the door's 404.
+	errRelayUnknownHost = errors.New("no such route on this app")
 )
-
-// relayKidRe mirrors internal/relay's own kid alphabet (keys.go). Enforced
-// on the way OUT of the console's environment so a typo in a staged master
-// becomes a refusal here, not a username the relay silently declines.
-var relayKidRe = regexp.MustCompile(`^[a-z0-9]{1,8}$`)
 
 // relayLease is control/relay-writer.json.
 type relayLease struct {
@@ -333,7 +331,7 @@ func relayStagedMasters(region string) ([]relayStagedMaster, error) {
 			return nil, fmt.Errorf("%s holds an entry that is not <kid>:<base64 key>", name)
 		}
 		kid = strings.TrimSpace(kid)
-		if !relayKidRe.MatchString(kid) {
+		if !relay.ValidKid(kid) {
 			return nil, fmt.Errorf("%s holds an invalid kid %q (1-8 lowercase letters or digits)", name, kid)
 		}
 		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(keyB64))
@@ -536,6 +534,15 @@ func (s *Server) relayExpectedSuffixes(ctx context.Context, acct, app string, re
 	return out, nil
 }
 
+// relayEnvelopeDigest identifies a sealed envelope without opening it:
+// hex(sha256) of the envelope string as it sits in the bundle. It is what
+// makes "the bundle still holds exactly what we wrote" checkable by a console
+// that holds no decryption key — see relay.Record.IssuedDigest.
+func relayEnvelopeDigest(envelope string) string {
+	sum := sha256.Sum256([]byte(envelope))
+	return hex.EncodeToString(sum[:])
+}
+
 // relayConfigVar reads the app's delivered CARLOS_RELAY entry, if any.
 func (s *Server) relayConfigVar(ctx context.Context, acct, app string) (appconfig.Var, bool, error) {
 	m, err := appconfig.Get(ctx, s.cfg.Releases, acct, app)
@@ -576,6 +583,7 @@ func (s *Server) relayApplyConfig(ctx context.Context, acct, app string, rec *re
 		return err
 	}
 	rec.IssuedSuffixes = suffixes
+	rec.IssuedDigest = relayEnvelopeDigest(env)
 	return nil
 }
 
@@ -606,6 +614,18 @@ func (s *Server) relayUnsetConfig(ctx context.Context, acct, app string) (bool, 
 func (s *Server) relayAppLock(acct, app string) *sync.Mutex {
 	v, _ := s.relayAppLocks.LoadOrStore(acct+"/"+app, &sync.Mutex{})
 	return v.(*sync.Mutex)
+}
+
+// relayPutRecord is relay.PutRecord behind the lease check. EVERY record
+// write in this file goes through it rather than calling PutRecord directly:
+// a walk is several writes long, the lease can lapse between any two of them,
+// and spec §5's rule is a check before each bucket write, not one per
+// operation.
+func (s *Server) relayPutRecord(ctx context.Context, acct, app string, rec *relay.Record, etag string) (string, error) {
+	if err := s.requireRelayLease(); err != nil {
+		return "", err
+	}
+	return relay.PutRecord(ctx, s.cfg.Releases, acct, app, rec, etag)
 }
 
 // relayAppRecord is one app's record with the coordinates that name it and
@@ -728,7 +748,7 @@ func (s *Server) relayPublishAggregate(ctx context.Context) error {
 		}
 		err = s.relayPublishOnce(ctx, etag)
 		if err == nil {
-			if err := release.BumpSerial(ctx, s.cfg.Releases, time.Now()); err != nil {
+			if err := release.BumpSerial(ctx, s.cfg.Releases, s.relayTime()); err != nil {
 				log.Printf("console: relay serial bump (relays converge on their own timer anyway): %v", err)
 			}
 			return nil
@@ -761,9 +781,18 @@ type relayRoute struct {
 // Records first, registry second, deduped on host: a route that exists in
 // both is one route, and the record is the authority on its shape.
 func (s *Server) relayAppRoutes(ctx context.Context, acct, app string) ([]relayRoute, error) {
-	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct, app, relayRouteMax)
+	recs, truncated, err := provision.ListRecords(ctx, s.cfg.Releases, acct, app, relayRouteMax)
 	if err != nil {
 		return nil, err
+	}
+	// A truncated listing is a REFUSAL, not a partial answer. The one caller
+	// that matters is the delivery check, and a check that only saw the first
+	// 500 routes would enable the relay over an undeliverable route it never
+	// read — the exact state spec §5 refuses because it blocks retirement
+	// forever, arrived at silently.
+	if truncated {
+		return nil, fmt.Errorf("%s/%s has more than %d instance records — the relay cannot check them all, so it will not act on a partial list",
+			acct, app, relayRouteMax)
 	}
 	var out []relayRoute
 	seen := map[string]bool{}
@@ -928,21 +957,21 @@ func (s *Server) relayEnable(ctx context.Context, acct *Account, app string, reg
 			Op: op + 1, Phase: relayPhaseConfig, EnabledAt: now,
 		}
 	}
-	if etag, err = relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+	if etag, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
 	if err := s.relayApplyConfig(ctx, acct.Sqid, app, rec); err != nil {
 		return nil, err
 	}
 	rec.Phase = relayPhaseAggregate
-	if etag, err = relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+	if etag, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
 	if err := s.relayPublishAggregate(ctx); err != nil {
 		return nil, err
 	}
 	rec.Phase = relayPhaseDone
-	if _, err = relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+	if _, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
 	log.Printf("console: relay enabled %s/%s in %s by %s (incarnation %s, op %d)",
@@ -982,7 +1011,8 @@ func (s *Server) relayDisable(ctx context.Context, acct *Account, app string, by
 		// Nothing is issued any more. Cutovers stay: they are a historical
 		// record of what a member acknowledged, and a re-enable clears them.
 		rec.IssuedSuffixes = nil
-		if etag, err = relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+		rec.IssuedDigest = ""
+		if etag, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 			return nil, err
 		}
 	}
@@ -990,14 +1020,14 @@ func (s *Server) relayDisable(ctx context.Context, acct *Account, app string, by
 		return nil, err
 	}
 	rec.Phase = relayPhaseAggregate
-	if etag, err = relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+	if etag, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
 	if err := s.relayPublishAggregate(ctx); err != nil {
 		return nil, err
 	}
 	rec.Phase = relayPhaseDone
-	if _, err = relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+	if _, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
 	log.Printf("console: relay disabled %s/%s by %s (op %d)", acct.Sqid, app, by, rec.Op)
@@ -1030,6 +1060,17 @@ func (s *Server) relayAdopted(ctx context.Context, acct *Account, app, host, by 
 	if rec == nil || !rec.Enabled {
 		return nil, errRelayNotEnabled
 	}
+	// The host must be one of the app's own routes. Cheap, and it is what
+	// keeps the record bounded: without it, an ack naming anything at all
+	// appends a cutover forever, and `status` would report identities against
+	// routes that do not exist.
+	routes, err := s.relayAppRoutes(ctx, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(routes, func(rt relayRoute) bool { return rt.Host == host }) {
+		return nil, fmt.Errorf("%s is not a route of this app: %w", host, errRelayUnknownHost)
+	}
 	cut := relay.RouteCutover{
 		Host:     host,
 		Suffixes: maps.Clone(rec.IssuedSuffixes),
@@ -1047,7 +1088,7 @@ func (s *Server) relayAdopted(ctx context.Context, acct *Account, app, host, by 
 	if !replaced {
 		rec.Cutovers = append(rec.Cutovers, cut)
 	}
-	if _, err := relay.PutRecord(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+	if _, err := s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
 	return rec, nil
@@ -1130,14 +1171,15 @@ func (s *Server) relayRotate(ctx context.Context, region string) (relayRotateRes
 	if curKid == "" {
 		curKid = staged[0].Kid
 	}
-	next := ""
-	for _, m := range staged {
-		if m.Kid != curKid {
-			next = m.Kid
-		}
-	}
-	if next == "" {
-		return res, fmt.Errorf("no new master is staged for %s — add one to %s (and to /etc/carlos/relay-masters on the region's boxes) before rotating",
+	// The new kid is the LAST staged entry, full stop — never "the last one
+	// that is not the issuer". After a rotation the variable holds
+	// "<old>,<new>" with the pointer on <new> for the 28 hours before the old
+	// one may be retired, and a second rotate in that window must refuse, not
+	// walk the pointer BACK onto the master about to be retired and re-issue
+	// every app under it.
+	next := staged[len(staged)-1].Kid
+	if next == curKid {
+		return res, fmt.Errorf("no new master is staged for %s: the last entry in %s is already the issuer",
 			region, relayMastersEnv(region))
 	}
 	hbs, err := s.relayHeartbeats(ctx)
@@ -1220,21 +1262,21 @@ func (s *Server) relayReissue(ctx context.Context, r relayAppRecord) error {
 	}
 	rec.Op++
 	rec.Phase = relayPhaseConfig
-	if etag, err = relay.PutRecord(ctx, s.cfg.Releases, r.Account, r.App, rec, etag); err != nil {
+	if etag, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag); err != nil {
 		return err
 	}
 	if err := s.relayApplyConfig(ctx, r.Account, r.App, rec); err != nil {
 		return err
 	}
 	rec.Phase = relayPhaseAggregate
-	if etag, err = relay.PutRecord(ctx, s.cfg.Releases, r.Account, r.App, rec, etag); err != nil {
+	if etag, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag); err != nil {
 		return err
 	}
 	if err := s.relayPublishAggregate(ctx); err != nil {
 		return err
 	}
 	rec.Phase = relayPhaseDone
-	_, err = relay.PutRecord(ctx, s.cfg.Releases, r.Account, r.App, rec, etag)
+	_, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag)
 	return err
 }
 
@@ -1317,7 +1359,16 @@ func (s *Server) relayConverge(ctx context.Context, r relayAppRecord) (string, b
 		if err != nil {
 			return "", false, err
 		}
-		current := present && v.Kind == "secret" && v.Envelope != "" && maps.Equal(rec.IssuedSuffixes, want)
+		// Current means BOTH halves agree: the identities the record says it
+		// issued are the ones the masters in force imply (a rotation,
+		// re-enable or region change moves those), AND the bundle still holds
+		// the exact envelope this console last wrote (a straggler write from
+		// a superseded console, or a member setting CARLOS_RELAY themselves,
+		// moves that). A record from before IssuedDigest existed has none, so
+		// it re-applies once and then carries one.
+		current := present && v.Kind == "secret" && v.Envelope != "" &&
+			maps.Equal(rec.IssuedSuffixes, want) &&
+			rec.IssuedDigest != "" && relayEnvelopeDigest(v.Envelope) == rec.IssuedDigest
 		if current && rec.Phase == relayPhaseDone {
 			return etag, false, nil
 		}
@@ -1335,7 +1386,7 @@ func (s *Server) relayConverge(ctx context.Context, r relayAppRecord) (string, b
 		}
 	}
 	rec.Phase = relayPhaseAggregate
-	etag, err = relay.PutRecord(ctx, s.cfg.Releases, r.Account, r.App, rec, etag)
+	etag, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag)
 	if err != nil {
 		return "", false, err
 	}
@@ -1359,6 +1410,6 @@ func (s *Server) relayMarkDone(ctx context.Context, r relayAppRecord, etag strin
 		return nil // moved on under us; its own walk owns the phase now
 	}
 	rec.Phase = relayPhaseDone
-	_, err = relay.PutRecord(ctx, s.cfg.Releases, r.Account, r.App, rec, etag)
+	_, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag)
 	return err
 }

@@ -14,6 +14,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +39,14 @@ import (
 func relayFixture(t *testing.T, code string) (*consoleFixture, string) {
 	t.Helper()
 	fx, _ := storeFixture(t, code)
+	return fx, armRelay(t, fx)
+}
+
+// armRelay gives any console fixture a relay: one armed region, a sealing key
+// whose private half comes back to the caller, a staged master, and the
+// writer lease held.
+func armRelay(t *testing.T, fx *consoleFixture) string {
+	t.Helper()
 	pub, priv, _ := sealedFor(t, "irrelevant")
 	fx.srv.cfg.SecretsPub = pub
 	fx.srv.cfg.RelayRegions = []string{"eu-west-1"}
@@ -45,7 +55,7 @@ func relayFixture(t *testing.T, code string) (*consoleFixture, string) {
 	if err := fx.srv.relayAcquire(context.Background()); err != nil {
 		t.Fatalf("acquire the writer lease: %v", err)
 	}
-	return fx, priv
+	return priv
 }
 
 // relayTestMaster is a deterministic 32-byte master, base64 as the console
@@ -412,6 +422,36 @@ func TestRelayReconcileRepairsDeletionWithoutRecord(t *testing.T) {
 	}
 }
 
+// TestRelayPurgeRepublishesTheAggregate: permanently deleting an app takes it
+// out of every relay's authority AT ONCE, not within five minutes. The
+// deletion walk sweeps the record; publishing right after is what makes the
+// app's credentials stop verifying while the operator is still watching.
+func TestRelayPurgeRepublishesTheAggregate(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+	armRelay(t, fx)
+	ctx := context.Background()
+
+	if _, err := fx.srv.relayEnable(ctx, fx.account(t), "kass", nil, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := relayAuthority(t, fx).Lookup(fx.sqid, "kass"); !ok {
+		t.Fatal("the enable did not publish")
+	}
+
+	status, _, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("purge = %d:\n%s", status, body)
+	}
+	if keys := appKeys(t, fx, "kass"); len(keys) != 0 {
+		t.Fatalf("the bucket still holds %v", keys)
+	}
+	// No reconcile anywhere in this test: the purge itself republished.
+	if _, ok := relayAuthority(t, fx).Lookup(fx.sqid, "kass"); ok {
+		t.Fatal("a purged app still holds relay authority")
+	}
+}
+
 // TestRelayEnableRefusesRouteWithoutDelivery: a TCP-address route this
 // platform does not own, whose bundle has not opted into file delivery, could
 // never pick up a rotated key — so it would block every future retirement
@@ -442,6 +482,41 @@ func TestRelayEnableRefusesRouteWithoutDelivery(t *testing.T) {
 	}
 	if _, err := fx.srv.relayEnable(ctx, fx.account(t), "titogo", nil, "alice@keymail.dev"); err != nil {
 		t.Fatalf("enable after opting into file delivery: %v", err)
+	}
+}
+
+// TestRelayAdoptedRecordsTheIssuedIdentitiesAndRefusesAStranger: a member's
+// ack stamps the identities issued AT THAT MOMENT against their own route, so
+// an ack given before a later rotation cannot count for it — and a host that
+// is not a route of this app is refused rather than appended, which is what
+// keeps the record bounded.
+func TestRelayAdoptedRecordsTheIssuedIdentitiesAndRefusesAStranger(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-adopted")
+	ctx := context.Background()
+	acct := fx.account(t)
+	fx.addRoute(t, registry.Route{Host: "titogo.oncarlos.com", App: "titogo",
+		Kind: "instance", Status: "ready", Addr: "10.0.0.9:8080"})
+
+	rec, err := fx.srv.relayEnable(ctx, acct, "titogo", nil, "alice@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.srv.relayAdopted(ctx, acct, "titogo", "somewhere.else.example", "alice@keymail.dev"); !errors.Is(err, errRelayUnknownHost) {
+		t.Fatalf("adopted for a host that is not a route = %v, want a refusal", err)
+	}
+	after, err := fx.srv.relayAdopted(ctx, acct, "titogo", "titogo.oncarlos.com", "alice@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Cutovers) != 1 || after.Cutovers[0].Host != "titogo.oncarlos.com" ||
+		after.Cutovers[0].Suffixes["eu-west-1"] != rec.IssuedSuffixes["eu-west-1"] {
+		t.Fatalf("cutovers = %+v, want one naming the issued identity", after.Cutovers)
+	}
+	// A second ack for the same route replaces the first rather than growing
+	// the record.
+	again, err := fx.srv.relayAdopted(ctx, acct, "titogo", "titogo.oncarlos.com", "alice@keymail.dev")
+	if err != nil || len(again.Cutovers) != 1 {
+		t.Fatalf("second ack = %+v (%v), want one cutover still", again.Cutovers, err)
 	}
 }
 
@@ -487,6 +562,17 @@ func TestRelayRotateRefusesUntilHeartbeatsCarryKid(t *testing.T) {
 	if res.Kid != "k2" || res.Apps != 1 {
 		t.Fatalf("rotate result = %+v, want kid k2 and one app re-issued", res)
 	}
+	// A SECOND rotate in the same window must refuse. The staged variable
+	// still holds "k1,k2" — the old master stays there for the 28 hours before
+	// it may be retired — and rotating "to the entry that is not the issuer"
+	// would walk the pointer back onto the master about to be retired.
+	if _, err := fx.srv.relayRotate(ctx, "eu-west-1"); err == nil ||
+		!strings.Contains(err.Error(), "already the issuer") {
+		t.Fatalf("re-rotate with nothing new staged = %v, want a refusal naming the last entry", err)
+	}
+	if issuers, _, err := fx.srv.relayIssuers(ctx); err != nil || issuers["eu-west-1"] != "k2" {
+		t.Fatalf("issuer pointer = %v (%v) after a refused re-rotate, want it still on k2", issuers, err)
+	}
 	if d := time.Until(res.RetireNoEarlierThan); d < 27*time.Hour || d > 29*time.Hour {
 		t.Fatalf("retire-no-earlier-than is %s away, want about 28h", d)
 	}
@@ -503,6 +589,66 @@ func TestRelayRotateRefusesUntilHeartbeatsCarryKid(t *testing.T) {
 	}
 	if after.Op != before.Op+1 || after.Phase != relayPhaseDone {
 		t.Fatalf("record = %+v, want one finished operation past %d", after, before.Op)
+	}
+
+	// Staging a THIRD master, with the pointer on the middle one, rotates
+	// forward to it — the last entry, not merely a different one.
+	t.Setenv(relayMastersEnv("eu-west-1"),
+		"k1:"+relayTestMaster(1)+",k2:"+relayTestMaster(2)+",k3:"+relayTestMaster(3))
+	hb.Kids = []string{"k1", "k2", "k3"}
+	if err := relay.WriteHeartbeat(ctx, fx.rel, hb); err != nil {
+		t.Fatal(err)
+	}
+	third, err := fx.srv.relayRotate(ctx, "eu-west-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Kid != "k3" {
+		t.Fatalf("rotate with k1,k2,k3 staged and the pointer on k2 = %q, want k3", third.Kid)
+	}
+	if !strings.HasSuffix(relayRecord(t, fx, "titogo").IssuedSuffixes["eu-west-1"], ":k3") {
+		t.Fatal("the app was not re-issued under the newest kid")
+	}
+}
+
+// TestRelayReconcileRepairsOverwrittenEnvelope: the bundle holding SOMETHING
+// under CARLOS_RELAY is not the same fact as it holding what this console
+// wrote. A straggler write from a superseded console, or a member setting the
+// variable themselves, leaves suffixes that still agree and a value that does
+// not — which is exactly what the record's issued digest catches.
+func TestRelayReconcileRepairsOverwrittenEnvelope(t *testing.T) {
+	fx, priv := relayFixture(t, "code-relay-envelope")
+	ctx := context.Background()
+
+	rec, err := fx.srv.relayEnable(ctx, fx.account(t), "titogo", nil, "alice@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.IssuedDigest == "" {
+		t.Fatal("enable recorded no issued digest")
+	}
+	// Someone else's envelope, under the same name, with the record untouched.
+	_, _, foreign := sealedFor(t, "not what the console issued")
+	if _, err := appconfig.Apply(ctx, fx.rel, fx.sqid, "titogo",
+		map[string]appconfig.Var{relayVar: {Kind: "secret", Envelope: foreign}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fx.srv.relayReconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	v := appVars(t, fx, "titogo")[relayVar]
+	if v.Envelope == foreign {
+		t.Fatal("the reconcile left an envelope this console did not write")
+	}
+	after := relayRecord(t, fx, "titogo")
+	if after.IssuedDigest != relayEnvelopeDigest(v.Envelope) {
+		t.Fatalf("record digest %q does not describe the bundle's envelope", after.IssuedDigest)
+	}
+	entries, err := relay.ParseConfig(openSecret(t, priv, v))
+	if err != nil || len(entries) != 1 || entries[0].UsernameSuffix != after.IssuedSuffixes["eu-west-1"] {
+		t.Fatalf("re-delivered value = %+v (%v), want the record's own identity", entries, err)
 	}
 }
 

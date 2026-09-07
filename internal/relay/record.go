@@ -43,9 +43,22 @@ type Record struct {
 	Op             int64             `json:"op"`
 	Phase          string            `json:"phase"`           // "config"|"aggregate"|"done"
 	IssuedSuffixes map[string]string `json:"issued_suffixes"` // region -> username_suffix last issued
-	Cutovers       []RouteCutover    `json:"cutovers"`        // member acks for TCP exec routes
-	EnabledAt      time.Time         `json:"enabled_at"`
-	DisabledAt     time.Time         `json:"disabled_at"`
+	// IssuedDigest is hex(sha256) of the sealed CARLOS_RELAY envelope the
+	// console last WROTE into the app's config bundle. Additive (omitempty,
+	// no schema bump): a record written before this field simply has none,
+	// and the console's reconcile re-applies once to fill it in.
+	//
+	// It exists because the console cannot open the envelope it wrote — it
+	// holds no decryption key — and two seals of identical plaintext differ
+	// anyway. Without a digest the reconcile can only compare the record to
+	// itself, and a bundle carrying a DIFFERENT envelope (a straggler write
+	// from a superseded console, or a member's own `carlos secrets set
+	// CARLOS_RELAY`) reads as converged forever. With it, "the bundle holds
+	// exactly what we last wrote" is a fact the console can check.
+	IssuedDigest string         `json:"issued_digest,omitempty"`
+	Cutovers     []RouteCutover `json:"cutovers"` // member acks for TCP exec routes
+	EnabledAt    time.Time      `json:"enabled_at"`
+	DisabledAt   time.Time      `json:"disabled_at"`
 }
 
 // GetRecord reads the record. Absent is (nil, "", nil) — same idiom as
