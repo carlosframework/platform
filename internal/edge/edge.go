@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -50,6 +51,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -93,6 +95,11 @@ type Edge struct {
 	// processes woken per request. Nil keeps the proxy-only behavior; with it
 	// set, unflagged routes are still proxied straight (the flag is per host).
 	act Activator
+	// gate is the password curtain (internal/gate) for routes whose row
+	// carries a gate hash. Always constructed: the check is one string
+	// compare on up.route.Gate for every ungated host, and the limiter it
+	// carries is shared across the box's gated hosts.
+	gate *gate.Gate
 	// fallbackURL, when set, is where requests for unknown hosts are redirected
 	// (e.g. the apex marketing site) instead of a bare 404 — a wildcard DNS
 	// record then makes typo'd or retired subdomains land somewhere useful. Note
@@ -286,7 +293,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -1270,6 +1277,62 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A login POST re-resolves its upstream by the path in `next`, not by
+	// its own (spec §4.2). On a hostname that routes by path prefix,
+	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
+	// segment that can ever be a prefix, so a login POST falls through to
+	// the FRONT host's route — the password would be judged by the wrong
+	// row (or proxied to an app that never asked for it, which the
+	// ungated-route branch below then refuses), and the cookie would be
+	// signed for the wrong host. `next` is the path the visitor was refused
+	// on, so resolving by it lands on the route that put up the page. On a
+	// host with no prefix map it resolves to the same route either way.
+	//
+	// Placed AFTER the lookup above and its !ok branch, which stay
+	// byte-for-byte what they were, because this reads the request BODY: a
+	// host this box does not serve may be backhauled to the box that homes
+	// it (e.backhaul, above), and that reverse-proxies this very request —
+	// draining its body here would send the home box a ContentLength it
+	// cannot fill, and the hop would 502. Nothing is read until the host is
+	// known to be ours. Placed before the meter so every step below,
+	// billing included, sees one settled up.
+	//
+	// A body that will not parse — over gate.MaxFormBody, or malformed — is
+	// answered 413 here and never reaches Admit, so it spends no limiter
+	// token and no bcrypt comparison. Refusing junk must not cost a real
+	// visitor their attempts.
+	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	if loginPost {
+		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		// Resolve on the PATH of `next`, never on the raw string. The 401
+		// page's next is SafeNext(r.URL.RequestURI()), so it carries the
+		// query the visitor was refused on and it is percent-ENCODED —
+		// while the prefix map is keyed on decoded segments, the way
+		// r.URL.Path arrives for an ordinary request. Splitting the raw
+		// string makes firstSegment("/paulca?tab=1") "paulca?tab=1", which
+		// matches nothing and drops the login onto the FRONT route: the
+		// wrong hash judges the password and the cookie is signed for the
+		// wrong host. Parsing first drops the query and the fragment and
+		// decodes the segments, so both shapes land where the refusal did.
+		//
+		// A miss cannot happen — SafeNext yields a path on this host, and
+		// the worst case "/" resolves to the host's own route, the one
+		// already in up — but keeping the first up is the honest answer if
+		// the table changed underneath.
+		next := gate.SafeNext(r.PostForm.Get("next"))
+		lookupPath := "/"
+		if u, err := url.ParseRequestURI(next); err == nil && u.Path != "" {
+			lookupPath = u.Path
+		}
+		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
+			up = target
+		}
+	}
+
 	// Observe every route this box serves except the platform's own status
 	// host (not billable, and not a member's app) — wrapping w here, once,
 	// before the upgrade/cache branching below, is what makes all three
@@ -1317,6 +1380,29 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			e.observeAnalytics(up.route, r, ob, bytes)
 		}()
+	}
+
+	// The password gate (internal/gate; spec 2026-09-07-password-gate-design
+	// §4.1). Placed HERE and the neighbours are load-bearing: after the
+	// meter, so the login page's bytes bill to the route that caused them;
+	// before the upgrade branch, so a WebSocket handshake is gated; before
+	// the cache check, so a cache hit is only ever served to a request that
+	// already passed (the LRU keys on host and path, not on cookies); and
+	// before the activator, so a stranger — a crawler, a scanner, a guessed
+	// hostname — never wakes a sleeping instance. Admit strips the cookie
+	// on the way through, so the app never sees it.
+	//
+	// A login POST that lands on an UNGATED route is a 404 and is never
+	// proxied (spec §4.2): the form is only ever rendered by a gated route,
+	// so this is a stray or a probe, and forwarding a field named
+	// "password" to an app that never asked for it is the one outcome to
+	// rule out. Every other method leaves the path ordinary.
+	if loginPost && up.route.Gate == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+		return
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)

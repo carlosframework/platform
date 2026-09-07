@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -121,6 +123,17 @@ type Record struct {
 	// converger (Tasks 4-6) are what give a non-empty value any effect, and
 	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
 	Steering string `json:"steering,omitempty"`
+
+	// Gate is the bcrypt hash of the host's shared password ("" = open,
+	// the value every record written before this field existed decodes
+	// to). The ONLY place the secret material lives in the bucket; the
+	// plaintext crosses the console once, at the door that hashes it
+	// (internal/gate.Hash), and is never stored, logged or echoed — the
+	// console's record views shadow this field (apiinstances.go). A
+	// string, not a pointer: absent and "" are the same fact, an open
+	// host. Converged into routes.gate by Reconcile's owned-converge arm
+	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
+	Gate string `json:"gate,omitempty"`
 }
 
 // Health is the per-route probe config (HA spec Part II). Zero value =
@@ -383,6 +396,11 @@ func ValidateShape(rec Record) error {
 	}
 	if !ValidSteering(rec.Steering) {
 		return fmt.Errorf("steering %q: want \"\" or \"latency\"", rec.Steering)
+	}
+	if rec.Gate != "" {
+		if _, err := bcrypt.Cost([]byte(rec.Gate)); err != nil {
+			return errors.New("gate: want a bcrypt hash — the console hashes the password; a record never carries it in clear")
+		}
 	}
 	if rec.Addr != "" {
 		if err := validAddr(rec.Addr); err != nil {

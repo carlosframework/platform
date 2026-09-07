@@ -293,6 +293,7 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
 		Steering:    rec.Steering,
+		Gate:        rec.Gate,
 		Provisioned: true, Seed: seed, Status: "ready",
 	}
 	if rec.DerivesPaths() {
@@ -837,6 +838,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					log.Printf("provision: converged %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
 				}
 			}
+			if existing.Gate != rec.Gate {
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
+				} else if err := reg.SetGate(rec.Host, rec.Gate); err != nil {
+					log.Printf("provision: converge gate on %s: %v", rec.Host, err)
+				} else {
+					log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
+				}
+			}
 			// seedIsKnown guards against stamping a transient manifest-read
 			// failure's "" fallback over a working seed — see seedFor.
 			if seedIsKnown && existing.Seed != seed {
@@ -1000,6 +1010,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 	}
 	return nil
+}
+
+// gateWord renders a gate column for a log line: "open" or "set", never the
+// hash — it has no business in a journal.
+func gateWord(hash string) string {
+	if hash == "" {
+		return "open"
+	}
+	return "set"
 }
 
 // knownAccounts lists accounts/ and materializes the sqid set this pass

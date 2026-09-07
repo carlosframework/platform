@@ -854,8 +854,8 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 	}
 
 	// 5) ADDITIVE: the OLD client's shape still parses, and every field a
-	//    record already had is byte-identical. The only key the wire gained
-	//    is "health".
+	//    record already had is byte-identical. The keys the wire gained are
+	//    "health", "staged_version" and "gated".
 	_, raw := get(t, "")
 	var old struct {
 		Instances []provision.Record `json:"instances"`
@@ -896,8 +896,11 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 			}
 		}
 		sort.Strings(extra)
-		if !slices.Equal(extra, []string{"health", "staged_version"}) {
-			t.Errorf("%s carries extra keys %v, want exactly health and staged_version", rec.Host, extra)
+		// "gated" joined health and staged_version when the gate landed: the
+		// hash itself is shadowed out of the wire (recordView), so what a
+		// list gains is the one bit a member may know.
+		if !slices.Equal(extra, []string{"gated", "health", "staged_version"}) {
+			t.Errorf("%s carries extra keys %v, want exactly gated, health and staged_version", rec.Host, extra)
 		}
 	}
 }
@@ -1457,13 +1460,33 @@ func TestAPIInstanceUpdateAuditNamesChangedFields(t *testing.T) {
 
 	// Multi-field case: a patch touching addrs AND steering together names
 	// both, in the order the request struct declares them (addrs, probe,
-	// steering) — not just one of the two, and not a generic "updated".
+	// steering, environment, gate) — not just one of the two, and not a
+	// generic "updated".
 	if status, _, out := rawReq(t, http.MethodPatch, pu, token,
 		`{"addrs":["127.0.0.1:7002"],"steering":""}`); status != http.StatusOK {
 		t.Fatalf("patch addrs+steering = %d %s, want 200", status, out)
 	}
 	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (addrs, steering) (cli)" {
 		t.Fatalf("audit detail = %q, want it to name both addrs and steering", detail)
+	}
+
+	// environment-only case: an environment patch names ONLY environment —
+	// the mutation applies req.Environment, so the audit line must too.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"environment":"demo"}`); status != http.StatusOK {
+		t.Fatalf("patch environment = %d %s, want 200", status, out)
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (environment) (cli)" {
+		t.Fatalf("audit detail = %q, want it to name exactly environment", detail)
+	}
+
+	// Combined case: steering, environment and gate together name all
+	// three, in request-struct order.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token,
+		`{"steering":"","environment":"","gate":""}`); status != http.StatusOK {
+		t.Fatalf("patch steering+environment+gate = %d %s, want 200", status, out)
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance audit.go.tito.io (steering, environment, gate) (cli)" {
+		t.Fatalf("audit detail = %q, want it to name steering, environment and gate", detail)
 	}
 }
 
@@ -2407,5 +2430,102 @@ func TestAPIInstanceCreateStaticInAPoolDoesNotSteer(t *testing.T) {
 	}
 	if stored.Steering != "" {
 		t.Fatalf("stored Steering = %q, want empty — steering requires the shared pool", stored.Steering)
+	}
+}
+
+// TestAPIInstanceUpdateGateRoundTrip: the PATCH takes a PLAINTEXT password,
+// hashes it here (spec §5.2) and answers with a record carrying "gated":true
+// and no "gate" key at all — the bcrypt hash is written to the bucket and
+// never leaves the console again, not on the write reply, not on the list,
+// not on the GET. Clearing is `{"gate":""}`, which opens the host and flips
+// the same flag back.
+func TestAPIInstanceUpdateGateRoundTrip(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-gate-round")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"gate.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	pu := updateURL(fx, "bab", "titogo", "gate.go.tito.io")
+
+	status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"gate":"correct horse"}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch gate = %d %s, want 200", status, out)
+	}
+	var echoed map[string]any
+	if err := json.Unmarshal([]byte(out), &echoed); err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := echoed["gate"]; leaked {
+		t.Fatalf("patch reply carries the gate hash: %s", out)
+	}
+	if echoed["gated"] != true {
+		t.Fatalf("patch reply gated = %v, want true", echoed["gated"])
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "gate.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stored.Gate, "$2a$10$") {
+		t.Fatalf("stored gate = %q, want a bcrypt hash", stored.Gate)
+	}
+	if strings.Contains(stored.Gate, "correct horse") {
+		t.Fatal("stored gate carries the plaintext")
+	}
+	if detail := lastEventDetail(t, fx, "titogo"); detail != "updated instance gate.go.tito.io (gate) (cli)" {
+		t.Fatalf("audit detail = %q", detail)
+	}
+
+	// The list and the GET shadow the hash the same way.
+	for _, path := range []string{u, pu} {
+		_, _, body := rawReq(t, http.MethodGet, path, token, "")
+		if strings.Contains(body, "$2a$") {
+			t.Fatalf("GET %s leaks the hash: %s", path, body)
+		}
+		if !strings.Contains(body, `"gated":true`) {
+			t.Fatalf("GET %s lacks gated:true: %s", path, body)
+		}
+	}
+
+	status, _, out = rawReq(t, http.MethodPatch, pu, token, `{"gate":""}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch clear = %d %s", status, out)
+	}
+	stored, _ = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "gate.go.tito.io")
+	if stored.Gate != "" {
+		t.Fatalf("stored gate after clear = %q", stored.Gate)
+	}
+	_, _, body := rawReq(t, http.MethodGet, pu, token, "")
+	if !strings.Contains(body, `"gated":false`) {
+		t.Fatalf("GET after clear: %s", body)
+	}
+}
+
+// TestAPIInstanceUpdateGateRefusals: gate.CheckPassword's two bounds are this
+// door's own 400, in the caller's terms — and the refusal never echoes the
+// password back, because a 400 body is exactly where a rejected password
+// would otherwise land in a log or a terminal's scrollback.
+func TestAPIInstanceUpdateGateRefusals(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-gate-refuse")
+	enableInstances(t, fx, "titogo", sharedPoolManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"gr.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	pu := updateURL(fx, "bab", "titogo", "gr.go.tito.io")
+	for _, body := range []string{`{"gate":"short7!"}`, `{"gate":"` + strings.Repeat("x", 73) + `"}`} {
+		status, _, out := rawReq(t, http.MethodPatch, pu, token, body)
+		if status != http.StatusBadRequest || !strings.Contains(out, "password") {
+			t.Fatalf("%s -> %d %s, want 400 naming the password rule", body, status, out)
+		}
+		if strings.Contains(out, "short7!") || strings.Contains(out, "xxxxxxxx") {
+			t.Fatalf("refusal echoes the password: %s", out)
+		}
+	}
+	// The empty-body rail names gate among the patchable fields.
+	if _, _, out := rawReq(t, http.MethodPatch, pu, token, `{}`); !strings.Contains(out, "gate") {
+		t.Fatalf("empty-body refusal should name gate: %s", out)
 	}
 }
