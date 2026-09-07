@@ -677,6 +677,48 @@ func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
 	}
 }
 
+// TestSyncExecOptedInMultiAddrRouteMaterializesFile pins the HA registry
+// spelling of the externally managed TCP route. Addrs replaced Addr for HA
+// routes, including one-upstream routes, and must enter the same opt-in path:
+// carlos writes their file but never claims to own or bounce the process.
+func TestSyncExecOptedInMultiAddrRouteMaterializesFile(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "woodstar", map[string]string{"PROVISION_TOKEN": "sealed-value"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "woodstar", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "woodstar.example.com", Kind: "instance", App: "woodstar", Account: "bab",
+		Status: "ready", Addrs: "127.0.0.1:8451",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	bounces := 0
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error {
+		bounces++
+		return nil
+	}, ""); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "woodstar.example.com.config.env"))
+	if err != nil {
+		t.Fatalf("opted-in multi-addr route got no config file: %v", err)
+	}
+	want := execAddrConfigHeader + "PROVISION_TOKEN=sealed-value\n"
+	if string(got) != want {
+		t.Fatalf("config env = %q, want %q", got, want)
+	}
+	if bounces != 0 {
+		t.Fatalf("multi-addr route bounced %d times, want zero: its supervisor owns restarts", bounces)
+	}
+}
+
 // TestSyncExecUnoptedAddrRouteIsSkipped pins the un-opted case: the exact
 // same TCP-addr route shape, but its app never set exec_delivery, is
 // skipped exactly as before issue #18's third case existed — no file, no
@@ -1523,6 +1565,9 @@ func TestExecConfigApps(t *testing.T) {
 		// In: the TCP-addr shape (issue #18), opt-in unknown and unread.
 		{Host: "addr.example.com", Kind: "instance", App: "titogo", Account: "zed",
 			Status: "ready", Addr: "127.0.0.1:9000"},
+		// In: the HA spelling is the same externally managed TCP shape.
+		{Host: "multi-addr.example.com", Kind: "instance", App: "woodstar", Account: "zed",
+			Status: "ready", Addrs: "127.0.0.1:8451"},
 		// In, and deduped with sock.example.com: one app, two routes, one
 		// generation object between them.
 		{Host: "sock2.example.com", Kind: "instance", App: "eleven", Account: "bab",
@@ -1556,6 +1601,7 @@ func TestExecConfigApps(t *testing.T) {
 		{"bab", "eleven"},
 		{"bab", "kass"},
 		{"zed", "titogo"},
+		{"zed", "woodstar"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ExecConfigApps = %v, want %v (distinct, sorted by account then app)", got, want)

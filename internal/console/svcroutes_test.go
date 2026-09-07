@@ -284,8 +284,18 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // account and app and refuses a control-plane app outright, so an instance
 // token can only ever publish its OWN app's map.
 // TestAPIDomainPathsReachesPublishAndInstance pins the contract itself.
+//
+// GET .../errors is the eighth (spec 2026-09-07 §3.6). It did not exist
+// before service principals, so listing it in `want` would make the legacy
+// map lie. The instance role reaches it DELIBERATELY, to match the logs door
+// pinned in `want` below: the errors window is the same records read from the
+// other end, and a credential that may read EVERY line of its own app's logs
+// gains nothing by reading the error-level ones grouped. The telemetry PUT
+// registered beside it is Operate-only and no instance credential reaches it
+// — TestAPITelemetryPutSetsLogLevel pins that refusal.
 var exemptFromLegacyPin = map[string]bool{
-	"GET /api/cli/apps": true,
+	"GET /api/cli/apps":                                            true,
+	"GET /api/cli/apps/{account}/{app}/errors":                     true,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
 	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":       true,
 	"GET /api/cli/apps/{account}/{app}/features":                   true,

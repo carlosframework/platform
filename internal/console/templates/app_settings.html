@@ -203,6 +203,30 @@ credentials — an operator of this deployment has to tear it down.</p>
 and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
+<h2>Errors</h2>
+{{if .ErrLevelUnread}}
+<p class="small">This app&rsquo;s Errors log level could not be read just now, so it is not shown
+and cannot be changed from here. Reload before concluding anything.</p>
+{{else if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/errors/level" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Log lines counted as errors:
+    <select name="level">
+      <option value="error"{{if eq .ErrLevelSetting.LogLevel "error"}} selected{{end}}>error and above</option>
+      <option value="warn"{{if eq .ErrLevelSetting.LogLevel "warn"}} selected{{end}}>warn and above</option>
+    </select>
+  </label>
+  <button type="submit" class="btn-sm">Save</button>
+  <span class="small">currently {{.ErrLevelSetting.LogLevel}}, from the {{.ErrLevelSetting.LogLevelFrom}}</span>
+</form>
+{{else}}
+<p class="small">Log lines at <code>{{.ErrLevelSetting.LogLevel}}</code> and above are counted as
+errors for this app, from the {{.ErrLevelSetting.LogLevelFrom}}. Only the account owner can
+change it.</p>
+{{end}}
+<p class="small">The <a href="{{.Base}}/apps/{{.Detail.App}}/errors">Errors tab</a> always lets you
+widen one look to warn without changing this.</p>
+
 {{if .Settings}}{{with .Settings.Features}}
 <h2>Feature flags</h2>
 {{if .Flags}}

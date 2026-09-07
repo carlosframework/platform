@@ -54,6 +54,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -371,8 +372,10 @@ func (e *errLeaseHeld) Error() string {
 var errWakeTimeout = errors.New("timed out waiting for instance wake")
 
 // Service is the activator (Eleven's activatorSvc). It structurally satisfies
-// the edge package's Activator interface — internal/edge is deliberately not
-// imported: the dependency points edge→activator only.
+// the edge package's Activator interface — the edge never imports this
+// package: the dependency points activator→edge only (backend_exec.go takes
+// edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
+// seam back is the interface the edge declares for itself.
 type Service struct {
 	cfg     Config
 	backend Backend
@@ -1297,6 +1300,9 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 				return true // the sidecar hung up while queued on a wake
 			}
 			w.Header().Set("Retry-After", "5")
+			// Ours, not the app's: the edge must not file this 503 as an
+			// edge error (edge/answered.go; spec 2026-09-07 §3.2).
+			edge.MarkAnswered(r)
 			http.Error(w, "instance is asleep; sidecar requests do not wake it", http.StatusServiceUnavailable)
 			return true
 		}
@@ -1317,14 +1323,20 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		case errors.As(err, &held):
 			retry := int(held.retryAfter/time.Second) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			edge.MarkAnswered(r)
 			http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
 		case errors.Is(err, errWakeTimeout):
 			w.Header().Set("Retry-After", "5")
+			edge.MarkAnswered(r)
 			http.Error(w, "instance is waking; retry shortly", http.StatusServiceUnavailable)
 		case errors.Is(err, context.Canceled):
 			// The client hung up while queued; nothing to write.
 		default:
+			// The wake failure is already the member's platform log error
+			// (this log line, shipped by logsink.go); marking it keeps the
+			// edge from filing the same failure a second time.
 			log.Printf("activator: wake %s: %v", rt.Host, err)
+			edge.MarkAnswered(r)
 			http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 		}
 		return true

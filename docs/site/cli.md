@@ -584,6 +584,23 @@ carlos logs --app hello --since 1h -f
 an RE2 pattern, `--stream app` drops the platform commentary, and `--host`
 narrows to one instance.
 
+### carlos errors
+
+One row per distinct error, newest first, with how many times it happened
+in the window and where. Two sources need no wiring at all: log lines the
+app tagged `error` (or `warn`, if you set the level) and responses of 500
+or above that the edge saw. Server-side and browser hooks come later.
+
+```sh
+carlos errors --app hello --since 24h
+carlos errors --app hello --fp 3f2a9c1b5e7d0a4c
+carlos errors --app hello --set-level warn
+```
+
+`--fp` expands one group to its occurrences. `--level warn` widens a single
+read without changing the setting; `--set-level` changes it for the app.
+The same view is the Errors tab on the app's dashboard.
+
 ### carlos store
 
 Object storage for an app. `create` declares that the app wants a bucket,
