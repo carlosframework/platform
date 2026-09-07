@@ -8,8 +8,11 @@ import (
 )
 
 // MaxGroupsPerAppHour caps coalesced records per app per UTC hour, counting
-// (fp, host, release) combinations (spec §3.2). Per app, not per box: one
-// tenant's storm must not suppress a neighbour's.
+// distinct (fp, host, release) combinations admitted within the hour, across
+// every drain (spec §3.2) — not admissions since the last drain. A key once
+// admitted this hour stays admitted; only genuinely new keys count against
+// the cap. Per app, not per box: one tenant's storm must not suppress a
+// neighbour's.
 const MaxGroupsPerAppHour = 1000
 
 // OverflowFP names the one row the excess beyond the cap folds into. Its
@@ -36,8 +39,8 @@ type appBuf struct {
 	groups   map[groupKey]*Record
 	order    []groupKey // insertion order, for a deterministic drain
 	overflow *Record
-	hour     string // the UTC hour `admitted` counts for
-	admitted int    // distinct groups admitted this hour, cap counter
+	hour     string            // the UTC hour `seen` counts for
+	seen     map[groupKey]bool // keys admitted this hour, across every drain — the cap counter; Drain must not touch it
 }
 
 // NewSink returns a Sink stamping records with box and timestamps from now.
@@ -83,7 +86,7 @@ func (s *Sink) Add(acct, app string, r Record) {
 		s.apps[applog.AppKey{Acct: acct, App: app}] = b
 	}
 	if h := applog.HourOf(now); h != b.hour {
-		b.hour, b.admitted = h, 0
+		b.hour, b.seen = h, make(map[groupKey]bool)
 	}
 	k := groupKey{r.FP, r.Host, r.Release}
 	if g := b.groups[k]; g != nil {
@@ -91,7 +94,7 @@ func (s *Sink) Add(acct, app string, r Record) {
 		g.Last = now
 		return
 	}
-	if b.admitted >= MaxGroupsPerAppHour {
+	if !b.seen[k] && len(b.seen) >= MaxGroupsPerAppHour {
 		if b.overflow == nil {
 			o := r
 			o.FP = OverflowFP
@@ -105,7 +108,7 @@ func (s *Sink) Add(acct, app string, r Record) {
 		b.overflow.Last = now
 		return
 	}
-	b.admitted++
+	b.seen[k] = true
 	s.seq++
 	r.TS, r.First, r.Last, r.Count = now, now, now, 1
 	r.Box = s.box
@@ -115,8 +118,10 @@ func (s *Sink) Add(acct, app string, r Record) {
 }
 
 // Drain returns everything buffered, keyed by app, and resets the groups
-// (the per-hour cap counter and seq persist — they are the hour's and the
-// process's, not the batch's). Empty apps are omitted.
+// (the per-hour cap counter `seen` and seq persist — they are the hour's and
+// the process's, not the batch's; a key seen in an earlier drain this hour
+// stays admitted without counting against the cap again). Empty apps are
+// omitted.
 func (s *Sink) Drain() map[applog.AppKey][]Record {
 	s.mu.Lock()
 	defer s.mu.Unlock()

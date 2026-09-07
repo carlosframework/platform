@@ -95,3 +95,54 @@ func TestSinkSanitisesAndFingerprintsOnAdd(t *testing.T) {
 		t.Fatalf("stamps = %+v", r)
 	}
 }
+
+// TestSinkCapCountsDistinctKeysAcrossDrains replays the ship loop: a 10 s
+// drain, a handful of distinct errors recurring in every tick. Six distinct
+// errors must never overflow, however many ticks the hour has.
+func TestSinkCapCountsDistinctKeysAcrossDrains(t *testing.T) {
+	base := time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC)
+	clock := base
+	s := NewSink("box1", func() time.Time { return clock })
+	for tick := 0; tick < 360; tick++ {
+		clock = base.Add(time.Duration(tick*10) * time.Second)
+		for i := 0; i < 6; i++ {
+			s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: fmt.Sprintf("500 GET /p%d", i), Host: "h1", Release: "v1"})
+		}
+		for _, recs := range s.Drain() {
+			for _, r := range recs {
+				if r.FP == OverflowFP {
+					t.Fatalf("overflow at tick %d with only 6 distinct errors", tick)
+				}
+			}
+			if len(recs) != 6 {
+				t.Fatalf("tick %d drained %d records, want 6", tick, len(recs))
+			}
+		}
+	}
+	// The cap still binds on genuinely distinct keys within the hour, and
+	// a key already seen this hour is admitted even after the cap is hit.
+	clock = base.Add(30 * time.Minute)
+	for i := 0; i < MaxGroupsPerAppHour+5; i++ {
+		s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "x", FP: fmt.Sprintf("d%d", i)})
+	}
+	s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "500 GET /p0", Host: "h1", Release: "v1"}) // seen this hour: admitted, not overflow
+	out := s.Drain()[applog.AppKey{Acct: "bab", App: "web"}]
+	var over, p0 int
+	for _, r := range out {
+		if r.FP == OverflowFP {
+			over = r.Count
+		}
+		if r.Name == "500 GET /p0" && r.FP != OverflowFP {
+			p0++
+		}
+	}
+	if over != 11 || p0 != 1 { // 6 recurring + 994 new = 1000; 11 new beyond it overflow; p0 was seen
+		t.Fatalf("overflow count = %d (want 11), p0 admitted = %d (want 1)", over, p0)
+	}
+	// A new hour starts the count over.
+	clock = base.Add(time.Hour)
+	s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "fresh", FP: "fresh"})
+	if recs := s.Drain()[applog.AppKey{Acct: "bab", App: "web"}]; len(recs) != 1 || recs[0].FP != "fresh" {
+		t.Fatalf("next hour = %+v", recs)
+	}
+}
