@@ -9,7 +9,7 @@
 // 2026-08-02-exec-config-delivery-design.md.
 //
 // A third eligibility case (issue #18): a TCP-addr exec route (Backing ==
-// "", Socket == "", Addr != "") whose BOUND BUNDLE has opted in via the
+// "", Socket == "", Addr or Addrs set) whose BOUND BUNDLE has opted in via
 // additive "exec_delivery": "file" manifest field (Manifest.ExecDelivery)
 // gets the identical file, materialized with the same layering guarantees,
 // environments-awareness, reap discipline, and mass-removal/path-traversal
@@ -495,7 +495,10 @@ func execSyncable(rt registry.Route) bool {
 // owns the process of (titogo's router fleet is the motivating case:
 // titogo-router + controld own the instance processes, carlos just
 // proxies to 127.0.0.1:<port>). Narrows execRouteBase to an addr upstream
-// with no socket.
+// with no socket. Both registry spellings are accepted: Addr is the legacy
+// single-upstream field, while Addrs is the HA field used even when a route
+// currently has only one upstream. Treating only Addr as eligible silently
+// skipped config delivery when an existing route migrated to Addrs.
 //
 // This predicate is the ROUTE-SHAPE half only — it says nothing about
 // whether the route is actually in scope this pass. Unlike execSyncable,
@@ -507,7 +510,7 @@ func execSyncable(rt registry.Route) bool {
 // signal, an unwanted bounce at worst. See SyncExec's checkOptedIn/
 // inScope closures, which gate this predicate on that opt-in.
 func execAddrCandidate(rt registry.Route) bool {
-	return execRouteBase(rt) && rt.Socket == "" && rt.Addr != ""
+	return execRouteBase(rt) && rt.Socket == "" && (rt.Addr != "" || rt.Addrs != "")
 }
 
 // ExecConfigApps is the distinct (account, app) set the agent's fast
