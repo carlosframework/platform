@@ -82,6 +82,11 @@ func EventName(s string) (string, bool) {
 	return s, true
 }
 
+// saltRetryDelay bounds how often a failing DaySalt is retried. Visitors
+// go uncounted while it fails, but Observe must never do that I/O (or log)
+// on every request — one attempt, and one log line, per window.
+const saltRetryDelay = 30 * time.Second
+
 // Meter accumulates per-app deltas between flushes. One per edge process;
 // Observe sits on the serving path (one mutex, no I/O except the first
 // salt read of a day).
@@ -90,30 +95,39 @@ type Meter struct {
 	saltDir string
 	now     func() time.Time
 
-	mu      sync.Mutex
-	cur     map[AppKey]map[string]*Delta // app → date → delta being built
-	pending map[AppKey][]Delta           // re-queued after a failed flush (one window)
-	seq     int64
-	saltDay string
-	salt    []byte
-	started string // date the process started: Restarted is set on that day's first delta
+	mu          sync.Mutex
+	cur         map[AppKey]map[string]*Delta // app → date → delta being built
+	pending     map[AppKey][]Delta           // re-queued after a failed flush, each marked once
+	dropPending map[AppKey]int64             // deltas dropped by a Requeue that found an already-marked one, awaiting the next delta to land on
+	seq         int64
+	saltDay     string
+	salt        []byte
+	saltFailDay string    // date DaySalt last failed for, "" once it next succeeds
+	saltFailAt  time.Time // when it failed; not retried until saltRetryDelay has passed
+	started     string    // date the process started: Restarted is set on the very first delta created after start
 }
 
 // NewMeter returns a meter whose salts live in saltDir (the box data dir).
 func NewMeter(saltDir, box string, now func() time.Time) *Meter {
 	return &Meter{box: box, saltDir: saltDir, now: now, cur: map[AppKey]map[string]*Delta{},
-		pending: map[AppKey][]Delta{}, seq: now().UnixMilli(), started: usage.DayOf(now())}
+		pending: map[AppKey][]Delta{}, dropPending: map[AppKey]int64{},
+		seq: now().UnixMilli(), started: usage.DayOf(now())}
 }
 
 func (m *Meter) saltFor(date string) []byte {
 	if m.saltDay == date && m.salt != nil {
 		return m.salt
 	}
+	if m.saltFailDay == date && m.now().Sub(m.saltFailAt) < saltRetryDelay {
+		return nil // still within the backoff window: don't retry, don't log again
+	}
 	s, err := DaySalt(m.saltDir, date)
 	if err != nil {
+		m.saltFailDay, m.saltFailAt = date, m.now()
 		log.Printf("analytics: day salt: %v (visitors not counted until it works)", err)
 		return nil
 	}
+	m.saltFailDay = ""
 	m.saltDay, m.salt = date, s
 	return s
 }
@@ -126,9 +140,13 @@ func (m *Meter) delta(k AppKey, date string) *Delta {
 	}
 	d := days[date]
 	if d == nil {
+		restarted := date == m.started
 		d = &Delta{Date: date, Box: m.box, Hours: map[string]HourRow{}, Visitors: &HLL{},
-			Pages: NewTopK(), Referers: NewTopK(), Events: NewTopK(), Restarted: date == m.started}
+			Pages: NewTopK(), Referers: NewTopK(), Events: NewTopK(), Restarted: restarted}
 		days[date] = d
+		if restarted {
+			m.started = "" // the note belongs to the first delta created after start, not every delta of the day
+		}
 	}
 	return d
 }
@@ -163,18 +181,25 @@ func (m *Meter) Observe(o Obs) {
 }
 
 // Track counts one named event (the doors call it; nothing does in step 2).
+// An invalid name is not silently discarded: it counts against the app's
+// current-day Dropped.A.Malformed so the honesty block sees it.
 func (m *Meter) Track(acct, app, name string, when time.Time) {
-	n, ok := EventName(name)
-	if !ok {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.delta(AppKey{Acct: acct, App: app}, usage.DayOf(when)).Events.Add(n, 1)
+	d := m.delta(AppKey{Acct: acct, App: app}, usage.DayOf(when))
+	n, ok := EventName(name)
+	if !ok {
+		d.Dropped.A.Malformed++
+		return
+	}
+	d.Events.Add(n, 1)
 }
 
 // Drain returns everything buffered — re-queued deltas first, then the
 // current ones, each stamped with a fresh box-monotonic seq — and resets.
+// A window an earlier Requeue had to drop (because it was already marked
+// re-queued when Requeue saw it again) is not silently lost: its count is
+// added to Dropped.Flush on the first delta this drain emits for that app.
 func (m *Meter) Drain() map[AppKey][]Delta {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -191,29 +216,42 @@ func (m *Meter) Drain() map[AppKey][]Delta {
 		}
 	}
 	m.cur = map[AppKey]map[string]*Delta{}
+	for k, ds := range out {
+		if len(ds) == 0 {
+			continue
+		}
+		if dropped := m.dropPending[k]; dropped > 0 {
+			ds[0].Dropped.Flush += dropped
+			delete(m.dropPending, k)
+		}
+	}
 	if m.started != "" && usage.DayOf(m.now()) != m.started {
 		m.started = "" // the restart note is only for the day it happened
 	}
 	return out
 }
 
-// Requeue holds a failed flush for the next drain. One window survives: a
-// window already sitting in pending when Requeue is called again (i.e. no
-// successful Drain emptied it in between) is dropped and its delta count
-// is added to Dropped.Flush on the newest delta of the incoming batch.
-// Seq is left untouched — a re-queued delta keeps the seq it was drained
-// with, so a replay that actually landed is a no-op at the day file.
+// Requeue holds a failed flush for the next drain. Each delta may survive
+// one failed flush: Requeue marks it (an unexported field on Delta, never
+// serialised) and holds it in pending. A delta Requeue is handed that is
+// already marked — the flush carrying it forward also failed, with no
+// successful Drain landing it in between — is dropped instead, and the
+// drop is counted per app in dropPending rather than kept, so pending
+// never grows past one window's worth of history no matter how many
+// flushes in a row fail. Seq is left untouched — a re-queued delta keeps
+// the seq it was drained with, so a replay that actually landed is a
+// no-op at the day file.
 func (m *Meter) Requeue(failed map[AppKey][]Delta) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for k, ds := range failed {
-		if n := len(m.pending[k]); n > 0 {
-			dropped := int64(n)
-			m.pending[k] = nil
-			if len(ds) > 0 {
-				ds[len(ds)-1].Dropped.Flush += dropped
+		for _, d := range ds {
+			if d.requeued {
+				m.dropPending[k]++
+				continue
 			}
+			d.requeued = true
+			m.pending[k] = append(m.pending[k], d)
 		}
-		m.pending[k] = append(m.pending[k], ds...)
 	}
 }

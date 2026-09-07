@@ -61,6 +61,12 @@ type Delta struct {
 	Events    *TopK
 	Dropped   Dropped
 	Restarted bool
+
+	// requeued marks a delta that has already been through one failed
+	// flush (internal/analytics.Meter.Requeue). Not serialised: it never
+	// reaches the day file, only decides whether a second Requeue keeps
+	// or drops the delta.
+	requeued bool
 }
 
 // Prefix is the app's analytics/ subtree.
