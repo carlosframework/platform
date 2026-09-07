@@ -1,14 +1,15 @@
 # Stage 4a: a platform STUN and TURN relay
 
-**Date:** 2026-09-07, revision 4
+**Date:** 2026-09-07, revision 5
 **Status:** rulings taken. Paul ruled on the six decisions in §9 on
 2026-09-07, each marked **(ruling)**; the roadmap's stage 4a text and
-gate are amended so the two documents agree. Reviewed three times by
+gate are amended so the two documents agree. Reviewed four times by
 GPT-6 via Codex: revision 1's 20 findings are in
 `CODEX-FINDINGS-RELAY.md`, revision 2's 12 in
 `CODEX-FINDINGS-RELAY-R2.md`, revision 3's 8 in
-`CODEX-FINDINGS-RELAY-R3.md`, unedited; every one is taken, marked
-**(codex R1-N)**, **(codex R2-N)** or **(codex R3-N)**. Stage 4a of the media roadmap
+`CODEX-FINDINGS-RELAY-R3.md`, revision 4's 3 in
+`CODEX-FINDINGS-RELAY-R4.md`, unedited; every one is taken, marked
+**(codex R1-N)** through **(codex R4-N)**. Stage 4a of the media roadmap
 (`2026-09-07-media-platform-roadmap-design.md`), built under rulings 8,
 10 and 11 there.
 
@@ -409,14 +410,23 @@ ours. **(codex R1-20)**
 reconcile converges everything.** An operation writes its intent to
 `relay.json` first (`op` bumped, `phase` set), then does the config
 write, then the aggregate publish, advancing `phase` after each step
-with a CAS that carries the `op`. Two fences against a superseded
-writer: first, the console serialises every relay operation for one
-app, handler or reconcile, behind a per-app lock in its process, so
-two operations on one app never interleave their steps in the common
-case; second, because the config write is a separate object the lock
-cannot cover across processes, the **reconcile** does not only finish
-unfinished records, it **converges both derived artefacts from every
-record, every five minutes and at console start**: for each enabled
+with a CAS that carries the `op`. **One writer, enforced.** Every relay
+operation, handler or reconcile, runs only in a console process that
+holds the relay-writer lease, `control/relay-writer.json`: a CAS-written
+record naming the holder with a sixty-second expiry, renewed every
+twenty seconds, taken over by another process only after it lapses. A
+process that fails a renewal stops every relay write in flight before
+its next bucket write and abandons the operation, which the next
+holder's reconcile finishes. Inside the holder, operations on one app
+are serialised behind a per-app lock. So two console processes,
+during a deploy overlap or otherwise, never both write relay config,
+and a superseded key selection cannot reach config after a migration:
+the writer that selected it either holds the lease, in which case it
+is the only writer and no migration happened under it, or lost it and
+stopped. **(codex R3-2, R4-1)** On top of that fence, the **reconcile**
+does not only finish unfinished records, it **converges both derived
+artefacts from every record, every five minutes and at console
+start**: for each enabled
 record it derives the expected `CARLOS_RELAY` value from the record and
 the active masters and re-applies it if the config bundle holds
 anything else; for each disabled record it removes the entry if
@@ -485,10 +495,14 @@ calls for, writes an additive acknowledgement
 `control/config-ack/<box>/<route host>.json`: the route's shape (unit,
 socket exec, TCP exec with file delivery), the time, whether a restart
 happened and succeeded, and **the relay key identities it rendered**:
-the `kid` per region parsed out of the `CARLOS_RELAY` value it just
-wrote, or none. The ack is keyed on the route, not the app, because an
+the `username_suffix` per region parsed out of the `CARLOS_RELAY` value
+it just wrote (account, app, incarnation and kid together), or none. A
+kid alone would not do: a disable and re-enable between two host syncs
+changes the incarnation and the key while keeping the kid, and an ack
+naming only kids would report the old credentials as adopted.
+**(codex R4-2)** The ack is keyed on the route, not the app, because an
 app can have several routes on one box and one can adopt while another
-does not; and it names the kids rather than a generation string,
+does not; and it names identities rather than a generation string,
 because the app-wide generation object is a change notification that
 can coalesce or fail after the manifest write
 (`internal/appconfig/generation.go:28`) and is not an identity of what
@@ -498,9 +512,10 @@ the platform has, and the plan adds it to `internal/appconfig/sync.go`
 as its own small step. **(codex R1-14, R2-6, R3-4)**
 
 **`carlos relay status`** reports, separately: desired state from
-`relay.json` with its `op` and `phase`; the kids the console last
-issued per region; delivery per route, "adopted at <time>, restarted"
-when a config-ack names the issued kids and a successful restart,
+`relay.json` with its `op` and `phase`; the identities (username
+suffixes) the console last issued per region; delivery per route,
+"adopted at <time>, restarted" when a config-ack names exactly the
+issued identities and a successful restart,
 "written, awaiting delivery" when no ack names them yet, "file
 delivered, not restarted by the platform" for a TCP exec route with
 file delivery (the app must re-read), "restart failed" when the ack
@@ -540,15 +555,20 @@ R1-10, R2-4)**
    the earliest permitted retirement time for the old `kid`: 28 hours
    from now.
 5. `carlos relay status --region r` shows, per route of every enabled
-   app, which kid its config-ack names, and lists the routes that
-   cannot be observed (TCP-address exec routes with file delivery,
-   which must be restarted by hand, and routes with no delivery). The
-   old master's `retire_at` may be set to the later of: 28 hours after
-   rotation, and four hours after the last observed route acked the
-   new kid with every unobservable route restarted by hand. Setting it
-   earlier is refused by nothing but the docs, and ends any allocation
-   still on the old `kid`, which is the force-retirement case §2
-   excludes from its guarantee. **(codex R3-4)**
+   app, which identities its config-ack names and when, and for the
+   routes the sync cannot observe adopting (TCP-address exec routes
+   with file delivery, and routes with no delivery) the time of their
+   last platform-driven restart through `carlos restart`, which the
+   activator records, since a process on such a route holds the old
+   key until it is restarted. **Each route's cutover** is its ack time
+   or, for an unobservable route, its restart time after the file was
+   delivered. The old master's `retire_at` may be set no earlier than
+   `max(rotation + 28h, latest cutover + 4h)` across every route of
+   every enabled app in the region, and `status` prints that time once
+   every route has one. Setting it earlier is refused by nothing but
+   the docs, and ends any allocation still on the old `kid`, which is
+   the force-retirement case §2 excludes from its guarantee. **(codex
+   R3-4, R4-3)**
 6. After `retire_at` the operator removes the line from the boxes and
    the console secret at leisure.
 
@@ -616,9 +636,13 @@ unfinished ones, publishes without the app within five minutes.
   stale config write landing after a disable and undone by the next
   reconcile, a deletion that removed the record without publishing
   repaired by the next rebuild, an enable during a staged-but-unmoved
-  rotation issuing from the old kid, and `rotate` refusing until the
-  fixture heartbeats list the kid; the config sync writing a per-route
-  ack naming the kids it rendered.
+  rotation issuing from the old kid, a process that lost the writer
+  lease making no further relay write, a delayed old-key publisher
+  refused after a migration, a disable and re-enable between two host
+  syncs not reported as adopted by the old ack, and `rotate` refusing
+  until the fixture heartbeats list the kid; the config sync writing a
+  per-route ack naming the identities it rendered; the retirement time
+  computed with a manual cutover after hour 28.
 - `docs/site/cli.md` gains `### carlos relay` with a fenced example, or
   the docsite gate fails.
 - Flagship gate, as amended in the roadmap: a Meet call between two
