@@ -1520,3 +1520,39 @@ func TestVerifyDrillsRestoreToDiskNotTmpfs(t *testing.T) {
 		}
 	}
 }
+
+// The journal cap ships with every bootstrap (discussion #111): uncapped,
+// journald's default is 10% of the filesystem, and 1.2 GB of the flagship's
+// 20 GB root was journal by the time it filled.
+func TestBootstrapWritesJournaldCap(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrap(root, nil); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	path := filepath.Join(root, "etc", "systemd", "journald.conf.d", journaldConfName)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("journald drop-in not written: %v", err)
+	}
+	got := string(b)
+	// The section header is not optional: journald ignores a bare assignment.
+	for _, want := range []string{"[Journal]", "SystemMaxUse=256M", "RuntimeMaxUse="} {
+		if !strings.Contains(got, want) {
+			t.Errorf("drop-in missing %q:\n%s", want, got)
+		}
+	}
+	// The name has to match the one placed by hand on the flagship during the
+	// 2026-09-06 relief, or the two files sit side by side and name order
+	// decides which cap wins.
+	if journaldConfName != "50-cap.conf" {
+		t.Errorf("journaldConfName = %q; it must supersede the hand-placed 50-cap.conf", journaldConfName)
+	}
+	// A staged root is the delivery path to boxes that predate the cap: the
+	// self-update apply copies this file out of one by name (installUnits).
+	if err := bootstrap(root, nil); err != nil {
+		t.Fatalf("re-run: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("drop-in gone after a re-run: %v", err)
+	}
+}

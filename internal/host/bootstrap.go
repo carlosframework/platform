@@ -61,6 +61,34 @@ const socketsGroup = "carlos-sockets"
 const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
+// journaldConfName is the journald drop-in every box gets (discussion #111).
+//
+// The name matches the one placed by hand on the flagship during the
+// 2026-09-06 relief, and must keep matching it: drop-ins are read in name
+// order and the LAST assignment wins, so a differently-named file would sit
+// beside the hand-placed one and whichever sorted later would decide the cap.
+// Same name means this file supersedes it on every box that has it, and the
+// hand-placed copy can be deleted or left alone with the same result.
+const journaldConfName = "50-cap.conf"
+
+// journaldConf caps the journal. Uncapped, journald's default is 10% of the
+// filesystem — 2 GB of a 20 GB root, of which the flagship had spent 1.2 GB
+// by the time it filled. A cap is not a fix for a chatty box, it is the
+// difference between a chatty box losing old log lines and a chatty box
+// losing the ability to accept a push.
+//
+// Both halves are set explicitly. SystemMaxUse governs /var/log/journal, the
+// persistent journal, which is the one that filled; RuntimeMaxUse governs
+// /run/log/journal, which is tmpfs — so its default 10% is 10% of RAM, and on
+// a small box a journal storm there is memory pressure rather than disk. One
+// drop-in that leaves the volatile half at the default would have to be
+// reasoned about again the first time that matters.
+const journaldConf = "# Written by carlos bootstrap (discussion #111). Do not edit by hand:\n" +
+	"# the next bootstrap or self-update apply rewrites this file.\n" +
+	"[Journal]\n" +
+	"SystemMaxUse=256M\n" +
+	"RuntimeMaxUse=64M\n"
+
 // enabledUnits are what a live bootstrap turns on: the always-on front door,
 // the hourly adoption timer, and the path units that let the sandboxed
 // agent ask a root pass for the halves it cannot do itself: carlos-adopt.path
@@ -119,6 +147,14 @@ func currentBootstrapPlan() bootstrapPlan {
 // Starting timers is safe in a way starting services is not: a timer that
 // fires before the binary lands just fails one adoption pass and tries again
 // on the next tick.
+// journaldReload is the one systemctl call that makes a freshly written
+// journald drop-in take effect. Kept out of systemctlPlan on purpose: that
+// plan is "enable these units and arm the triggers among them", and it is
+// also what the self-update relay's arm step and ensureSystemUnits run over
+// narrow unit lists — neither of which should be bouncing the box's logging
+// daemon. Both places that install the drop-in call this explicitly instead.
+var journaldReload = []string{"restart", "systemd-journald"}
+
 func systemctlPlan(units []string) [][]string {
 	plan := [][]string{
 		{"daemon-reload"},
@@ -262,6 +298,10 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		// root before dropping to the unit's DynamicUser, so 0600 root works).
 		{filepath.Join(root, "etc", "carlos", "apps"), 0o755},
 		{unitDir, 0o755},
+		// The journal cap's drop-in dir. systemd creates it on demand for a
+		// hand-placed file, but nothing creates it on a fresh box, and the
+		// write below would fail ENOENT if this line were missing.
+		{filepath.Join(root, "etc", "systemd", "journald.conf.d"), 0o755},
 		{filepath.Join(root, "etc", "tmpfiles.d"), 0o755},
 		{filepath.Join(root, "etc", "sysusers.d"), 0o755},
 	}
@@ -360,6 +400,20 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	}
 	fmt.Fprintf(out, "  wrote %s\n", sysusersPath)
 
+	// The journal cap (discussion #111). Written on every root, live or
+	// staging, because a staging root is how a live box refreshes its etc/
+	// tree — both the self-update apply (systemapply.go's installUnits) and
+	// pinfra's update-platform-binary.sh stage with `bootstrap -root <dir>`
+	// and copy named files out of it. The apply path names this one; the
+	// pinfra script copies only units, sysusers and tmpfiles today, so a box
+	// updated by hand gets the cap on its next self-update or bootstrap
+	// rather than on that script's next run.
+	journaldPath := filepath.Join(root, "etc", "systemd", "journald.conf.d", journaldConfName)
+	if err := os.WriteFile(journaldPath, []byte(journaldConf), 0o644); err != nil {
+		return fmt.Errorf("write %s: %v", journaldPath, err)
+	}
+	fmt.Fprintf(out, "  wrote %s\n", journaldPath)
+
 	tmpfilesPath := filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf")
 	if err := os.WriteFile(tmpfilesPath, []byte(tmpfilesConf), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", tmpfilesPath, err)
@@ -382,6 +436,7 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		for _, args := range systemctlPlan(enabledUnits) {
 			fmt.Printf("  systemctl %s\n", strings.Join(args, " "))
 		}
+		fmt.Printf("  systemctl %s\n", strings.Join(journaldReload, " "))
 		return nil
 	}
 
@@ -389,6 +444,15 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		if err := systemctl(args...); err != nil {
 			return err
 		}
+	}
+	// A journald drop-in is inert until journald re-reads its configuration,
+	// and journald re-reads it only on restart — so a bootstrap that writes
+	// the cap and stops leaves a box whose journal is capped from its next
+	// reboot, which on a long-lived box is never. Non-fatal: the cap is a
+	// safety margin, and refusing to finish bootstrap over it would be a
+	// worse outcome than an uncapped journal on one box.
+	if err := systemctl(journaldReload...); err != nil {
+		fmt.Printf("bootstrap: could not restart systemd-journald (%v) — the journal cap in %s takes effect at the next restart\n", err, journaldConfName)
 	}
 	fmt.Printf("bootstrap: units installed, %s enabled (timers and path units armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
 	fmt.Println("  next: copy the carlos binary to /opt/carlos/carlos, stage /etc/carlos/host.env, then: systemctl start carlos-edge")

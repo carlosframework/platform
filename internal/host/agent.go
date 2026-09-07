@@ -2859,6 +2859,22 @@ func RunAdopt(args []string) {
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
+	// One exclusive lock for the whole pass, in every mode, because the four
+	// units that exec this verb can start in the same second and the sweep
+	// below is the first thing a pass does that a concurrent pass cannot
+	// safely repeat (lockAdoptPass).
+	//
+	// A lock that cannot be taken is NOT fatal: it drops the sweep and runs
+	// the pass exactly as this verb ran before the sweep existed. Every other
+	// half is idempotent against a concurrent pass — that is why they were
+	// unserialized for a year — so the honest response to "I cannot serialize"
+	// is to skip the one half that needs it, not to stop converging the box.
+	unlockPass, passLockErr := lockAdoptPass(dataDir())
+	if passLockErr != nil {
+		log.Printf("adopt: pass lock %s unavailable (%v) — continuing unserialized, staged-version sweep skipped", adoptPassLockPath(dataDir()), passLockErr)
+	} else {
+		defer unlockPass()
+	}
 	// Spec §7 belt 2: arm the self-update relay if the last hand roll did
 	// not. Before the fatal gates below, and never fatal itself.
 	if !*restartOnly {
@@ -2877,6 +2893,27 @@ func RunAdopt(args []string) {
 		}
 		log.Fatalf("adopt: open registry %s: %v", *regPath, err)
 	}
+
+	// Step 0 (discussion #111): evict the staged versions nothing on this box
+	// still names, BEFORE anything that can fail because the disk is full.
+	//
+	// The placement is the whole point of the fix, not a detail. Below this
+	// line are three fatal gates — openDeployStore, the release pubkey parse,
+	// and release.Pass, whose bake clock is written with CreateTemp under
+	// /data and which log.Fatalf's the pass on error. On the box this is for,
+	// with 1.2 MB free, a sweep placed after any of them never runs, and the
+	// box has no way to free itself. It needs only the registry and /opt, so
+	// it goes as early as having a registry allows. restartPass sits below
+	// release.Pass's fatality for exactly this reason and says so.
+	//
+	// Hourly only: -stage-only is triggered per relayed release, up to once a
+	// minute per loop, and walking the version store that often to free a
+	// day's worth of shipping is work for no gain. -config-only and
+	// -restart-only are narrow triggers that must do their one job.
+	if passLockErr == nil && !*stageOnly && !*configOnly && !*restartOnly {
+		sweepStagedVersionsPass(reg)
+	}
+
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
