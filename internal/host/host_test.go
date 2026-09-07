@@ -37,6 +37,7 @@ var expectedUnits = []string{
 	"carlos-hibernate-verify.service",
 	"carlos-hibernate-verify.timer",
 	"carlos-litestream.service",
+	"carlos-relay.service",
 	"carlos-restart.path",
 	"carlos-restart.service",
 	"carlos-restore-verify.service",
@@ -80,6 +81,27 @@ func TestUnitsEmbedComplete(t *testing.T) {
 	}
 	if len(names) != len(expectedUnits) {
 		t.Errorf("embed FS has %d units %v, expected list has %d — keep them in step", len(names), names, len(expectedUnits))
+	}
+}
+
+// TestBootstrapStartsRelayUnit pins the one service bootstrap starts and the
+// one it must not. The relay is safe to start fleet-wide because its
+// ConditionPathExists gates it on a masters file; the edge is not, and a
+// change that quietly promoted every service into the start line would arm
+// half-staged boxes.
+func TestBootstrapStartsRelayUnit(t *testing.T) {
+	plan := systemctlPlan(enabledUnits)
+	var started []string
+	for _, step := range plan {
+		if step[0] == "start" {
+			started = step[1:]
+		}
+	}
+	if !slices.Contains(started, "carlos-relay.service") {
+		t.Fatalf("relay not started by plan: %v", plan)
+	}
+	if slices.Contains(started, "carlos-edge.service") {
+		t.Fatalf("edge must stay start-by-hand: %v", plan)
 	}
 }
 
@@ -889,7 +911,10 @@ func TestIsCanaryRoute(t *testing.T) {
 // deploy quietly needed a hand-run `systemctl start carlos-adopt.service`.
 // Every timer bootstrap enables must therefore also be started, and no
 // SERVICE may be (carlos-edge needs its binary and host.env staged first —
-// bootstrap's own closing line tells the operator to start it).
+// bootstrap's own closing line tells the operator to start it). The one
+// exemption is carlos-relay.service, whose ConditionPathExists makes the
+// start a no-op on any box the operator has not armed with a region master
+// (relay spec §3); TestBootstrapStartsRelayUnit pins that it IS started.
 //
 // PATH units are the same trap with the same fix: an enabled-but-unstarted
 // carlos-adopt.path watches nothing until the next reboot, so the agent's
@@ -920,7 +945,7 @@ func TestSystemctlPlanArmsTimers(t *testing.T) {
 		if (strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path")) && !started[u] {
 			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the unit arms at the next boot)", u)
 		}
-		if strings.HasSuffix(u, ".service") && started[u] {
+		if strings.HasSuffix(u, ".service") && u != relayUnitName && started[u] {
 			t.Errorf("%s: bootstrap must not start a service — the binary and /etc/carlos/host.env may not be staged yet", u)
 		}
 	}
@@ -1163,11 +1188,13 @@ func TestBootstrapPlanJSONNamesWhatALiveRunArms(t *testing.T) {
 	if !inert["carlos-restore-verify.timer"] || !inert["carlos-hibernate-verify.timer"] {
 		t.Errorf("inert = %v", p.Inert)
 	}
-	// And systemctlPlan never starts a service, whatever is enabled.
+	// And systemctlPlan starts no service but the relay, whatever is
+	// enabled — the relay is safe because its ConditionPathExists gates it
+	// on a masters file the operator stages (relay spec §3).
 	for _, args := range systemctlPlan(p.Enabled) {
 		if args[0] == "start" {
 			for _, u := range args[1:] {
-				if strings.HasSuffix(u, ".service") {
+				if strings.HasSuffix(u, ".service") && u != relayUnitName {
 					t.Errorf("plan starts a service: %v", args)
 				}
 			}

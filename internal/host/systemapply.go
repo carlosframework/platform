@@ -31,6 +31,7 @@ import (
 
 const (
 	systemEdgeUnit      = "carlos-edge"
+	systemRelayUnit     = "carlos-relay"
 	systemLockFile      = "lock"
 	systemMaxRequest    = 4 << 10
 	systemGateWait      = 20 * time.Second
@@ -382,6 +383,7 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	if err := a.restartEdge(); err != nil {
 		return fail("restart", err)
 	}
+	a.restartRelay()
 	j.Phase = systemPhaseRestarted
 	if err := a.journal(j); err != nil {
 		return fail("journal", err)
@@ -571,6 +573,21 @@ func (a *systemApplier) restartEdge() error {
 	return err
 }
 
+// restartRelay mirrors restartEdge for the relay (relay spec §3), with one
+// difference that decides its shape: the relay is optional. A box with no
+// /etc/carlos/relay-masters has the unit installed but inactive, because its
+// ConditionPathExists failed, and `try-restart` on it is a no-op that may
+// still report an error. That is not a failure of the update — the edge, the
+// binary and the gate are all fine — so the error is logged and swallowed,
+// and try-restart (not restart) is what keeps an unarmed box from being
+// handed a relay it never asked for.
+func (a *systemApplier) restartRelay() {
+	a.ops.systemctl("reset-failed", systemRelayUnit)
+	if _, err := a.ops.systemctl("try-restart", systemRelayUnit); err != nil {
+		a.ops.logf("system apply: relay try-restart: %v", err)
+	}
+}
+
 // gate: within gateWait the edge is active, answers on loopback, and the
 // installed binary reports the target; then a soak across which NRestarts
 // stays 0 — step 9's reset-failed zeroed it, so anything above 0 is a
@@ -692,6 +709,7 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err := a.restartEdge(); err != nil {
 		return failed("restart", err) // journal kept: the edge is still to come back
 	}
+	a.restartRelay()
 	if err := a.gate(ctx, j.PrevBuild); err != nil {
 		err := failed("previous build failed its gate too", err)
 		a.removeJournal()
