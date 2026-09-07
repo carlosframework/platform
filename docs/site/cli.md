@@ -443,7 +443,8 @@ An app's instances are the places it actually runs. `carlos instances enable`
 is the app's opt-in to provisioning, and until it is set the API refuses to
 create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
 `set-channel` and `set-environment` work on records through the console, and
-the box's reconcile pass turns a record into a live route.
+the box's reconcile pass turns a record into a live route. A password in
+front of an instance's hostname is `carlos gate`.
 
 ```sh
 carlos instances enable --app hello
@@ -547,6 +548,27 @@ fetches beside `managed_domains`, so a change lands on its next poll — no
 restart, no environment edit, no root-owned file on an edge box. Setting is
 an admin-role write and every change is audited under the app's Activity;
 the app's own instance credential can read the flags but never set them.
+
+### carlos gate
+
+Puts one shared password in front of an app's hostnames — for a static site
+or a prototype that should not be world-readable. Visitors see a plain page
+asking for the password and stay signed in for a week; the app behind it
+never sees the cookie.
+
+```sh
+carlos gate set --app site
+carlos gate list --app site
+carlos gate clear --app site
+```
+
+`set` reads the password from `--password` or, without it, one line from
+stdin, so it need not land in your shell history. Without `--host` the
+change applies to every instance of the app; name one to narrow it. Changing
+or clearing the password signs every visitor out at once. Custom domains
+attached to the app are gated along with the platform hostname. This is a
+curtain in front of the whole hostname, not accounts for the app's own
+users; an app with real sign-in keeps doing that itself.
 
 ### carlos logs
 

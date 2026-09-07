@@ -2533,6 +2533,10 @@ type apiInstanceRecord struct {
 	// the binding became something a member could set (2026-09-04), and a
 	// column the CLI cannot read is a column the CLI cannot show is wrong.
 	Environment string `json:"environment"`
+	// Gated says whether the host has a password gate (spec
+	// 2026-09-07-password-gate-design §5.4). The hash itself never leaves
+	// the console. False from a console that predates the field.
+	Gated bool `json:"gated"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -2710,6 +2714,31 @@ func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, ho
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("steering: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetGate sets ("" clears) one instance's password gate through
+// the console, which hashes it; the plaintext crosses the wire once, over
+// TLS. A console older than the field answers 400 "nothing to update",
+// which is reported as exactly that.
+func (s *apiSession) instanceSetGate(ctx context.Context, a apiAcct, app, host, password string) (apiInstanceRecord, error) {
+	in := struct {
+		Gate string `json:"gate"`
+	}{password}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusBadRequest && strings.Contains(string(body), "nothing to update") {
+			return apiInstanceRecord{}, fmt.Errorf("this console does not know about password gates yet — it needs a newer carlos")
+		}
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("gate: unreadable response: %w", err)
 	}
 	return out, nil
 }
