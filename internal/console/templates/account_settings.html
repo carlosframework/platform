@@ -132,6 +132,22 @@
 <p class="small">The secret is shown once, on the next screen, and is never recoverable from here.
   Minting and rotating both ask for your passkey; revoking does not, so it stays one step in an
   emergency.</p>
+<h2>Errors</h2>
+<form class="signin" method="post" action="{{.Base}}/errors/level">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Log lines counted as errors:
+    <select name="level">
+      <option value="error"{{if eq .ErrLevelSetting.LogLevel "error"}} selected{{end}}>error and above</option>
+      <option value="warn"{{if eq .ErrLevelSetting.LogLevel "warn"}} selected{{end}}>warn and above</option>
+    </select>
+  </label>
+  <button type="submit">Save</button>
+</form>
+<p class="small">Currently {{.ErrLevelSetting.LogLevel}}, from the {{.ErrLevelSetting.LogLevelFrom}}
+&mdash; the level for every app without its own setting, which an app&rsquo;s own Settings tab
+overrides. Widening one look to warn is always available on an app&rsquo;s Errors tab and changes
+nothing here.</p>
+
 <h2>Delete this account</h2>
 {{if .HasApps}}
 <p class="small">This account has apps, so it can't be deleted. Delete or move the apps first;

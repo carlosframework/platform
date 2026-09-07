@@ -43,6 +43,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
+	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/usage"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -1037,6 +1038,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
+	s.mux.HandleFunc("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -1046,6 +1048,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
+	// The Errors tab and its two setting doors (errorsview.go): the tab is
+	// member-readable like every other app tab; the level is the owner's,
+	// at app and account level, and both POSTs go through the console gate
+	// (CSRF, then owner, then the byte-identical 404).
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
@@ -1372,6 +1380,22 @@ type page struct {
 	LogSince     string
 	LogTruncated bool
 	LogsErr      string
+
+	// App Errors (errorsview.go's page, apierrors.go's sibling): the
+	// assembled window plus the filter state the form re-renders with. Empty
+	// ErrWin with ErrsErr "" is the normal nothing-failed-yet state, never an
+	// error.
+	ErrWin    errorsWindow
+	ErrSince  string // "1h" | "24h" | "168h", or any duration a URL named
+	ErrSource string
+	ErrLevel  string // "" = the setting
+	ErrHost   string
+	ErrFP     string // expanded group
+	ErrsErr   string
+	// ErrLevelSetting is the resolved log level for the two SETTINGS pages
+	// (app and account), which is where the level is changed rather than
+	// read past. Zero everywhere else.
+	ErrLevelSetting telemetry.Resolved
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -2359,6 +2383,12 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if role == RoleOwner {
 		s.servicePane(&p, acct)
 	}
+	// The account's own Errors log level. Resolved with an EMPTY app name on
+	// purpose: AppKey(sqid, "") names a key no app ever writes, so the app
+	// layer contributes nothing and what comes back is the account setting
+	// or the default — which is exactly what this page sets. Best-effort,
+	// like the pane above.
+	p.ErrLevelSetting, _ = telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, "")
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -2745,6 +2775,12 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Settings = s.assembleSettings(r.Context(), &p, acct)
+	// The Errors log level this app resolves to, and where it comes from —
+	// the one setting the tab itself cannot change. Best-effort: an
+	// unreadable telemetry object leaves the zero Resolved, and the section
+	// says nothing rather than failing a page that is mostly about
+	// something else.
+	p.ErrLevelSetting, _ = telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName)
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 
