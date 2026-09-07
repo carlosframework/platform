@@ -295,7 +295,20 @@ func relayCutoverFor(rec *relay.Record, host string) *relay.RouteCutover {
 // has never actually seen. "Freshest" (latest At) only matters if more than
 // one box's ack somehow matches, which config sync's own per-(box,host) key
 // makes rare in practice but not impossible across a route migration.
-func relayMatchingAck(acks []appconfig.ConfigAck, host string, issued map[string]string) *appconfig.ConfigAck {
+//
+// phase and issued are checked FIRST, and deliberately: maps.Equal(nil,
+// nil) is true, so without this guard an enabled record still at phase
+// "config" — IssuedSuffixes not written yet, a state an interrupted enable
+// can persist in indefinitely — would match ANY route's ordinary pre-relay
+// ack (RelaySuffixes nil, no CARLOS_RELAY entry at all) and print an
+// adoption for identities the console has never actually issued. Only a
+// record that finished an operation (phase done) with something to show
+// for it (len(issued) > 0) can have an ack legitimately match it at all
+// (review finding 2026-09-07).
+func relayMatchingAck(acks []appconfig.ConfigAck, host string, issued map[string]string, phase string) *appconfig.ConfigAck {
+	if phase != relayPhaseDone || len(issued) == 0 {
+		return nil
+	}
 	var best *appconfig.ConfigAck
 	for i := range acks {
 		a := &acks[i]
@@ -322,13 +335,24 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 	if err != nil {
 		return apiRelayReply{}, err
 	}
-	// Read once for the whole reply, not once per route: there is no
-	// per-host box list to narrow this by (see the file's own doc comment),
-	// so every route below filters this same slice by Host instead of each
-	// paying for its own List+Get pass over every box's acks.
-	acks, err := s.relayConfigAcks(ctx)
-	if err != nil {
-		return apiRelayReply{}, err
+	// Read once for the whole reply, not once per route — and skipped
+	// entirely when there is nothing for an ack to say anything about: a
+	// disabled record has no key delivered (relayReply's own switch below
+	// never reads an ack for it), and no routes means no hosts to match.
+	// relayConfigAcks itself narrows the underlying List to just THIS
+	// app's route hosts before issuing any Get (review finding
+	// 2026-09-07: this used to cost a Get per ack in the whole fleet on
+	// every status call).
+	var acks []appconfig.ConfigAck
+	if rec.Enabled && len(routes) > 0 {
+		hosts := make(map[string]bool, len(routes))
+		for _, rt := range routes {
+			hosts[rt.Host] = true
+		}
+		acks, err = s.relayConfigAcks(ctx, hosts)
+		if err != nil {
+			return apiRelayReply{}, err
+		}
 	}
 	for _, rt := range routes {
 		if rt.Kind == "static" {
@@ -373,7 +397,7 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 			// or a stale ack left over from before a rotation) leaves the
 			// route at the base "written, awaiting delivery" rather than
 			// reporting an adoption under keys the route may never have run.
-			if ca := relayMatchingAck(acks, rt.Host, rec.IssuedSuffixes); ca != nil {
+			if ca := relayMatchingAck(acks, rt.Host, rec.IssuedSuffixes, rec.Phase); ca != nil {
 				row.ConfigAckAt = ca.At.UTC().Format(time.RFC3339)
 				row.ConfigAckShape = ca.Shape
 				switch {

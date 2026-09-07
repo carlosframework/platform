@@ -14,6 +14,7 @@ package console
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -456,7 +457,7 @@ func TestAPIRelayStatusNamesEachRouteShapeAndWhoseMoveItIs(t *testing.T) {
 	issued := relayRecord(t, fx, "titogo").IssuedSuffixes
 	if err := appconfig.WriteConfigAck(ctx, fx.rel, appconfig.ConfigAck{
 		Box: "box1", Host: "c.titogo.oncarlos.com", Shape: "tcp-exec-file", At: time.Now(),
-		RelaySuffixes: cloneSuffixes(issued),
+		RelaySuffixes: maps.Clone(issued),
 	}); err != nil {
 		t.Fatalf("seed ack c: %v", err)
 	}
@@ -545,17 +546,6 @@ func TestAPIRelayRotateStagingRefusalsAreClientErrors(t *testing.T) {
 	}
 }
 
-// cloneSuffixes copies a suffix map so a test can hand one ack the record's
-// real IssuedSuffixes and another a value that merely LOOKS like it without
-// aliasing the record's own map.
-func cloneSuffixes(m map[string]string) map[string]string {
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
 // TestAPIRelayStatusReadsConfigAcks is Task 12's console half: three
 // unit-backed routes, one config-ack each, seeded exactly as config sync
 // itself writes them (control/config-ack/<box>/<host>.json,
@@ -578,6 +568,8 @@ func TestAPIRelayStatusReadsConfigAcks(t *testing.T) {
 		Kind: "service", Unit: "titogo-b.service", Status: "ready"})
 	fx.addRoute(t, registry.Route{Host: "c.titogo.oncarlos.com", App: "titogo",
 		Kind: "service", Unit: "titogo-c.service", Status: "ready"})
+	fx.addRoute(t, registry.Route{Host: "d.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Unit: "titogo-d.service", Status: "ready"})
 
 	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
 		t.Fatalf("enable = %d %v, want 200", status, out)
@@ -590,14 +582,14 @@ func TestAPIRelayStatusReadsConfigAcks(t *testing.T) {
 	now := time.Now()
 	if err := appconfig.WriteConfigAck(ctx, fx.rel, appconfig.ConfigAck{
 		Box: "box1", Host: "a.titogo.oncarlos.com", Shape: "unit", At: now,
-		Restarted: true, RelaySuffixes: cloneSuffixes(issued),
+		Restarted: true, RelaySuffixes: maps.Clone(issued),
 	}); err != nil {
 		t.Fatalf("seed ack a: %v", err)
 	}
 	if err := appconfig.WriteConfigAck(ctx, fx.rel, appconfig.ConfigAck{
 		Box: "box1", Host: "b.titogo.oncarlos.com", Shape: "unit", At: now,
 		RestartError:  "systemctl try-restart carlos-app@b.titogo.oncarlos.com: exit status 1",
-		RelaySuffixes: cloneSuffixes(issued),
+		RelaySuffixes: maps.Clone(issued),
 	}); err != nil {
 		t.Fatalf("seed ack b: %v", err)
 	}
@@ -607,6 +599,12 @@ func TestAPIRelayStatusReadsConfigAcks(t *testing.T) {
 		RelaySuffixes: map[string]string{"eu-west-1": "abc:titogo:stale0000000:k0"},
 	}); err != nil {
 		t.Fatalf("seed ack c: %v", err)
+	}
+	if err := appconfig.WriteConfigAck(ctx, fx.rel, appconfig.ConfigAck{
+		Box: "box1", Host: "d.titogo.oncarlos.com", Shape: "unit", At: now,
+		Hibernating: true, RelaySuffixes: maps.Clone(issued),
+	}); err != nil {
+		t.Fatalf("seed ack d: %v", err)
 	}
 
 	_, out := getJSON(t, relayURL(fx, "titogo"), token)
@@ -619,5 +617,55 @@ func TestAPIRelayStatusReadsConfigAcks(t *testing.T) {
 	}
 	if got := str(t, rows["c.titogo.oncarlos.com"], "delivery"); got != "written, awaiting delivery" {
 		t.Fatalf("c delivery = %q, want the base written-awaiting-delivery sentence", got)
+	}
+	wantRoute(t, rows, "d.titogo.oncarlos.com", "unit", "hibernating, delivered on wake")
+}
+
+// TestAPIRelayStatusNeverAdoptsOnEmptyIssuedSuffixes is the review's finding
+// 2 (2026-09-07): maps.Equal(nil, nil) is true, so without an explicit
+// guard an enabled record still at phase "config" — IssuedSuffixes not
+// written yet, the state an enable interrupted between spec §5 steps 4 and
+// 5 persists in until the reconcile finishes it — would match ANY route's
+// ordinary pre-relay ack (no CARLOS_RELAY entry at all, RelaySuffixes nil)
+// and print an adoption for identities the console has never actually
+// issued.
+func TestAPIRelayStatusNeverAdoptsOnEmptyIssuedSuffixes(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-empty-issued")
+	ctx := context.Background()
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-empty-issued-2")
+
+	fx.addRoute(t, registry.Route{Host: "a.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Unit: "titogo-a.service", Status: "ready"})
+
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+
+	// Roll the finished enable back to the interrupted-mid-walk shape by
+	// hand: still enabled, phase "config", nothing issued yet.
+	rec, etag, err := relay.GetRecord(ctx, fx.rel, fx.sqid, "titogo")
+	if err != nil {
+		t.Fatalf("GetRecord: %v", err)
+	}
+	rec.Phase = "config"
+	rec.IssuedSuffixes = nil
+	if _, err := relay.PutRecord(ctx, fx.rel, fx.sqid, "titogo", rec, etag); err != nil {
+		t.Fatalf("PutRecord: %v", err)
+	}
+
+	// An ordinary ack — the shape a route synced before this app ever
+	// enabled the relay carries: RelaySuffixes nil, no error naming
+	// anything wrong with it.
+	if err := appconfig.WriteConfigAck(ctx, fx.rel, appconfig.ConfigAck{
+		Box: "box1", Host: "a.titogo.oncarlos.com", Shape: "unit", At: time.Now(),
+		Restarted: true,
+	}); err != nil {
+		t.Fatalf("seed ack: %v", err)
+	}
+
+	_, out := getJSON(t, relayURL(fx, "titogo"), token)
+	rows := relayRouteRows(t, out)
+	if got := str(t, rows["a.titogo.oncarlos.com"], "delivery"); strings.Contains(got, "adopted") {
+		t.Fatalf("delivery = %q, an empty-IssuedSuffixes record must never read as adopted", got)
 	}
 }

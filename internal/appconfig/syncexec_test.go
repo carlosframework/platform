@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/relay"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -1894,5 +1895,98 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	}
 	if _, err := os.Stat(agreed); !os.IsNotExist(err) {
 		t.Fatalf("agreeing host's stale file survived, stat err = %v", err)
+	}
+}
+
+// TestSyncExecWritesConfigAckForSocketExecRoute is the review's finding 1
+// (2026-09-07): syncExecHost DOES bounce a socket-exec route (bounce is
+// non-nil for it, only a tcp-exec-file/addr route gets nil), so its ack
+// must carry that bounce's own result — this pins Restarted true and
+// RelaySuffixes naming what was actually sealed, the same way syncHost's
+// unit-path ack does.
+func TestSyncExecWritesConfigAckForSocketExecRoute(t *testing.T) {
+	ctx, s, reg, dd, _, _ := execKit(t)
+	priv, pub := syncRelayTestKeys(t)
+
+	rec := &relay.Record{Enabled: true, Incarnation: "inc00003", Regions: []string{"eu-west-1"}}
+	masters := []relay.RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: []byte("0123456789abcdef0123456789abcdef")}}
+	wantSuffixes := sealRelayConfig(t, ctx, s, pub, "bab", "eleven", rec, masters)
+
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	var acks []ConfigAck
+	ack := func(a ConfigAck) { acks = append(acks, a) }
+	bounce := func(h string) error { return nil }
+	if err := SyncExec(ctx, reg, s, priv, dd, bounce, "", ack); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+
+	if len(acks) != 1 {
+		t.Fatalf("acks = %d, want 1: %+v", len(acks), acks)
+	}
+	got := acks[0]
+	if got.Shape != "socket-exec" {
+		t.Fatalf("ack.Shape = %q, want socket-exec", got.Shape)
+	}
+	if !got.Restarted {
+		t.Fatalf("ack.Restarted = false, want true — bounce succeeded and IS this shape's restart (spec §5 step 5)")
+	}
+	if got.RestartError != "" {
+		t.Fatalf("ack.RestartError = %q, want empty", got.RestartError)
+	}
+	if got.RelaySuffixes["eu-west-1"] != wantSuffixes["eu-west-1"] {
+		t.Fatalf("ack.RelaySuffixes[eu-west-1] = %q, want %q", got.RelaySuffixes["eu-west-1"], wantSuffixes["eu-west-1"])
+	}
+}
+
+// TestSyncExecWritesConfigAckForTCPExecFileRoute is the addr shape's other
+// half of the same ack path: bounce is nil for it (this platform never
+// restarts a process it does not own), so Restarted/RestartError must stay
+// false/empty even though the file itself landed and named real
+// identities.
+func TestSyncExecWritesConfigAckForTCPExecFileRoute(t *testing.T) {
+	ctx, s, reg, dd, _, _ := execKit(t)
+	priv, pub := syncRelayTestKeys(t)
+
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	rec := &relay.Record{Enabled: true, Incarnation: "inc00004", Regions: []string{"eu-west-1"}}
+	masters := []relay.RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: []byte("fedcba9876543210fedcba9876543210")}}
+	wantSuffixes := sealRelayConfig(t, ctx, s, pub, "bab", "titogo", rec, masters)
+
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	var acks []ConfigAck
+	ack := func(a ConfigAck) { acks = append(acks, a) }
+	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", ack); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+
+	if len(acks) != 1 {
+		t.Fatalf("acks = %d, want 1: %+v", len(acks), acks)
+	}
+	got := acks[0]
+	if got.Shape != "tcp-exec-file" {
+		t.Fatalf("ack.Shape = %q, want tcp-exec-file", got.Shape)
+	}
+	if got.Restarted {
+		t.Fatalf("ack.Restarted = true, want false — this platform never restarts this shape's process")
+	}
+	if got.RestartError != "" {
+		t.Fatalf("ack.RestartError = %q, want empty", got.RestartError)
+	}
+	if got.RelaySuffixes["eu-west-1"] != wantSuffixes["eu-west-1"] {
+		t.Fatalf("ack.RelaySuffixes[eu-west-1] = %q, want %q", got.RelaySuffixes["eu-west-1"], wantSuffixes["eu-west-1"])
 	}
 }

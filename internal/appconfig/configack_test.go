@@ -178,3 +178,52 @@ func TestSyncAckWithoutRelayHasNilSuffixes(t *testing.T) {
 		t.Fatalf("ack.RelaySuffixes = %+v, want nil (no CARLOS_RELAY entry)", acks[0].RelaySuffixes)
 	}
 }
+
+// TestSyncAckHibernatingRouteReportsNoRestart is spec §5's "hibernating,
+// delivered on wake" case: try-restart on an inactive unit exits 0 having
+// restarted nothing (sync.go's own long-standing comment on the restart
+// call), so a hibernating route's ack must not read as an ordinary
+// Restarted:true adoption — it has to say the config landed but nothing
+// woke to run it.
+func TestSyncAckHibernatingRouteReportsNoRestart(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := testRegistry(t)
+	envDir := t.TempDir()
+
+	priv, pub := syncRelayTestKeys(t)
+	rec := &relay.Record{Enabled: true, Incarnation: "inc00005", Regions: []string{"eu-west-1"}}
+	masters := []relay.RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: []byte("0123456789abcdef0123456789abcdef")}}
+	sealRelayConfig(t, ctx, s, pub, "abc", "meet", rec, masters)
+
+	if err := reg.Upsert(registry.Route{
+		Host: "meet.example.com", Kind: "instance", App: "meet", Account: "abc", Status: "ready",
+		Backing: registry.BackingUnit, Hibernate: true,
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	var acks []ConfigAck
+	ack := func(a ConfigAck) { acks = append(acks, a) }
+	// try-restart on a hibernating (inactive) unit exits 0 having done
+	// nothing — the no-op restart callers everywhere in this package rely
+	// on returning nil for.
+	restart := func(host string) error { return nil }
+	if err := Sync(ctx, reg, s, priv, envDir, restart, ack); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	if len(acks) != 1 {
+		t.Fatalf("acks = %d, want 1: %+v", len(acks), acks)
+	}
+	got := acks[0]
+	if !got.Hibernating {
+		t.Fatalf("ack.Hibernating = false, want true")
+	}
+	if got.Restarted {
+		t.Fatalf("ack.Restarted = true, want false — the route was asleep, nothing actually restarted")
+	}
+	if got.RestartError != "" {
+		t.Fatalf("ack.RestartError = %q, want empty", got.RestartError)
+	}
+}

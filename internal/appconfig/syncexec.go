@@ -63,10 +63,12 @@ const configEnvSuffix = ".config.env"
 // environments resolve to different manifests, and keying on (acct, app)
 // alone would render whichever route was seen first into both files.
 //
-// ack, if non-nil, is called once per route this pass actually converges
-// (wrote a changed or removed file) with that route's config-adoption
-// acknowledgement (spec §5, configack.go) — nil means no acks, same
-// contract as Sync's.
+// ack, if non-nil, is called once per route this pass actually WRITES a
+// changed file for, with that route's config-adoption acknowledgement
+// (spec §5, configack.go) — nil means no acks, same contract as Sync's. A
+// route whose file is REMOVED (manifest absent) gets no ack: there is
+// nothing for a route to have adopted once its config is gone, and a
+// removal is not one of spec §5's three delivery shapes.
 func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck)) error {
 	routes, err := reg.List()
 	if err != nil {
@@ -851,13 +853,14 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // themselves, so a header-only change (e.g. its text edited in a future
 // release) converges exactly like a var change would, once.
 // ack, if non-nil, is called once this route's file has actually changed
-// (written or removed) with its config-adoption acknowledgement (spec §5).
-// Restarted is always false and RestartError always empty here — unlike
-// syncHost's unit path, this shape's bounce is best-effort and
-// fire-and-forget (bounceLogged swallows its error), and a tcp-exec-file
-// route's process belongs to an external supervisor this platform never
-// restarts at all; that shape's cutover is a member acknowledgement
-// (`carlos relay adopted`) instead.
+// (written, never on removal — see SyncExec's own doc comment) with its
+// config-adoption acknowledgement (spec §5). Restarted/RestartError come
+// from bounceLogged's own outcome when bounce is non-nil (the socket-exec
+// shape: spec §5 step 5 counts that bounce as the cutover, "since the
+// platform restarted it") and are always false/empty when bounce is nil
+// (the tcp-exec-file shape: its process belongs to an external supervisor
+// this platform never restarts at all, so that shape's cutover is a
+// member acknowledgement, `carlos relay adopted`, instead).
 func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string, ack func(ConfigAck)) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
@@ -923,7 +926,7 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		return
 	}
 	fmt.Printf("  %s: config updated\n", rt.Host)
-	bounceLogged(rt.Host, bounce)
+	bounceErr := bounceLogged(rt.Host, bounce)
 	if ack != nil {
 		a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
 		if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
@@ -931,20 +934,41 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		} else {
 			a.RelaySuffixes = suffixes
 		}
+		// bounce == nil (the tcp-exec-file/addr shape) leaves Restarted
+		// false and RestartError empty — see this function's own doc
+		// comment for why. bounce != nil is the socket-exec shape, and its
+		// bounce IS this pass's restart (spec §5 step 5: a socket-exec
+		// route's cutover is the ack "since the platform restarted it"),
+		// so the ack has to carry what bounceLogged actually returned
+		// rather than assume success the way the removal branch above may.
+		if bounce != nil {
+			if bounceErr != nil {
+				a.RestartError = bounceErr.Error()
+			} else {
+				a.Restarted = true
+			}
+		}
 		ack(a)
 	}
 }
 
-// bounceLogged: bounce is best-effort — a failure is logged, never
-// propagated; the file on disk is already correct and the next natural
-// wake picks it up.
-func bounceLogged(host string, bounce func(host string) error) {
+// bounceLogged calls bounce — best-effort in the sense that a failure is
+// logged rather than aborting the pass, the file on disk is already
+// correct and the next natural wake picks it up — and returns what bounce
+// itself returned, so a caller that also writes a config-ack (syncExecHost
+// above) can report whether THIS pass's restart actually succeeded rather
+// than silently discarding that fact. bounce == nil (the tcp-exec-file/
+// addr shape, whose process this platform does not own) is a no-op
+// returning nil.
+func bounceLogged(host string, bounce func(host string) error) error {
 	if bounce == nil {
-		return
+		return nil
 	}
 	if err := bounce(host); err != nil {
 		fmt.Printf("  %s: bounce after config change: %v\n", host, err)
+		return err
 	}
+	return nil
 }
 
 // reapConfigEnv deletes *.config.env (and stale *.config.env.tmp) for

@@ -1163,11 +1163,17 @@ func (s *Server) relayHeartbeats(ctx context.Context) ([]relay.Heartbeat, error)
 }
 
 // relayConfigAcks reads every per-route config-adoption acknowledgement
-// under configAckPrefix, across every box — there is no per-host box list
-// to narrow the read by, the same limit relayHeartbeats accepts for
-// control/relay-ack/, so relayReply reads all of them and filters by Host
-// itself (relayMatchingAck, apirelay.go).
-func (s *Server) relayConfigAcks(ctx context.Context) ([]appconfig.ConfigAck, error) {
+// under configAckPrefix whose HOST — a key's basename, ConfigAckKey's own
+// "<box>/<host>.json" shape — is in hosts. There is no per-host box list
+// to narrow the LISTING by, the same limit relayHeartbeats accepts for
+// control/relay-ack/, so this still lists every key under the prefix; but
+// hosts filters that listing down to this app's own routes before a
+// single Get is issued, so a status call costs one List plus a Get per
+// THIS APP's route, never a Get per ack in the whole fleet (review
+// finding 2026-09-07 — relayReply used to pass every ack for every app on
+// the deployment through this filter instead of narrowing the read
+// itself).
+func (s *Server) relayConfigAcks(ctx context.Context, hosts map[string]bool) ([]appconfig.ConfigAck, error) {
 	keys, err := s.cfg.Releases.List(ctx, configAckPrefix)
 	if err != nil {
 		return nil, err
@@ -1175,6 +1181,13 @@ func (s *Server) relayConfigAcks(ctx context.Context) ([]appconfig.ConfigAck, er
 	var out []appconfig.ConfigAck
 	for _, key := range keys {
 		if !strings.HasSuffix(key, ".json") {
+			continue
+		}
+		host := strings.TrimSuffix(key, ".json")
+		if idx := strings.LastIndexByte(host, '/'); idx >= 0 {
+			host = host[idx+1:]
+		}
+		if !hosts[host] {
 			continue
 		}
 		body, _, err := s.cfg.Releases.Get(ctx, key)
