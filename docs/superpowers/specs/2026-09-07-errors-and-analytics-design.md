@@ -1,10 +1,13 @@
 # Errors and Analytics: two tabs every app gets for free
 
 **Date:** 2026-09-07
-**Status:** DRAFT for Paul's review. Nothing here has been approved. Every
-choice is marked **(decision)** and can be overturned cheaply; none is a
-ruling except the four in §8, which Paul answered on 2026-09-07 and
-which are marked **(ruling)** where they land. Drafted by Claude Fable,
+**Status:** approved (Paul, 2026-09-07: "go ahead with that and plan, build
+review cycle overnight"). Rollout step 1 (§7) is implemented on branch
+`spec-errors-analytics`; its plan is
+`docs/superpowers/plans/2026-09-07-errors-step1-log-and-edge.md`. Every
+choice below is marked **(decision)** and can be overturned cheaply; the
+four in §8 are Paul's **(ruling)**s of 2026-09-07 and are marked where
+they land. Drafted by Claude Fable,
 then reviewed by a second Fable context and by Codex; both returned
 needs-rework on the first draft and §9 records what they changed. Line numbers cite `origin/main` at `09a22d6`.
 
