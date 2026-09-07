@@ -86,6 +86,25 @@ func TestAPIErrorsGroupsBothFamilies(t *testing.T) {
 	}
 }
 
+// TestAPIErrorsRefusals mirrors TestAPILogsRefusals (apilogs_test.go): a
+// non-member's read is the family's byte-identical 404; bad parameters
+// name themselves in a 400.
+func TestAPIErrorsRefusals(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-errs-refusal")
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-errs-eve")
+	want := canonicalNotFound(t)
+	status, h, body := rawReq(t, http.MethodGet, errorsURL(fx, fx.sqid, "titogo", ""), eve, "")
+	assertNotFound(t, "errors as non-member", want, status, h, body)
+
+	token := cliToken(t, fx, "alice@keymail.dev", "code-errs-token")
+	for _, q := range []string{"since=nonsense", "source=mars", "fp=has space", "level=loud"} {
+		status, _, body := rawReq(t, http.MethodGet, errorsURL(fx, fx.sqid, "titogo", q), token, "")
+		if status != http.StatusBadRequest {
+			t.Errorf("?%s = %d, want 400 (%s)", q, status, body)
+		}
+	}
+}
+
 func TestAPITelemetryPutSetsLogLevel(t *testing.T) {
 	fx, token := instanceFixture(t, "code-errors-2")
 	now := time.Now().UTC()

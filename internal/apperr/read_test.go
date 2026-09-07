@@ -49,3 +49,39 @@ func TestReadWindowMergesAndFilters(t *testing.T) {
 		t.Fatalf("host filter = %+v", recs)
 	}
 }
+
+// TestReadWindowListsHourBeforeSince: a record's chunk sits under the hour
+// of its FIRST occurrence, which can be well before the window if the group
+// is still open. Since 11:00 must still find a chunk filed under hour 10 —
+// the listing is widened by one hour behind Since — while a record in that
+// same chunk whose Last never reaches the window stays excluded by Match.
+func TestReadWindowListsHourBeforeSince(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	base := time.Date(2026, 9, 7, 10, 50, 0, 0, time.UTC) // hour dir "…-10"
+	recs := []Record{
+		// Opened at 10:50, still being added to at 11:05: inside the
+		// [Since,Until] window by overlap, but filed under hour 10.
+		{TS: base, Box: "box1", Host: "h1", Source: SourceEdge, Name: "long", FP: "flong",
+			Count: 5, First: base, Last: base.Add(15 * time.Minute), Seq: 1},
+		// Opened and closed at 10:50-10:55, entirely before the window.
+		{TS: base, Box: "box1", Host: "h1", Source: SourceEdge, Name: "gone", FP: "fgone",
+			Count: 1, First: base, Last: base.Add(5 * time.Minute), Seq: 2},
+	}
+	body, err := EncodeChunk(recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, ChunkKey("bab", "web", "box1", HourOf(recs[0].TS), recs[0].Seq, len(body)), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Date(2026, 9, 7, 11, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 9, 7, 11, 30, 0, 0, time.UTC)
+	got, trimmed, err := ReadWindow(ctx, s, "bab", "web", Filter{Since: since, Until: until}, 100)
+	if err != nil || trimmed {
+		t.Fatalf("read: %v %v", err, trimmed)
+	}
+	if len(got) != 1 || got[0].FP != "flong" {
+		t.Fatalf("window = %+v, want only flong", got)
+	}
+}

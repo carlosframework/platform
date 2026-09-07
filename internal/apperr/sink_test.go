@@ -71,6 +71,30 @@ func TestSinkCapsGroupsPerAppPerHour(t *testing.T) {
 	}
 }
 
+// TestSinkDrainOverflowOnly: Drain resets the groups but not the per-hour
+// `seen` cap counter, so an app that was already at the cap when last
+// drained stays at the cap — the next genuinely new key goes straight to
+// overflow, and a drain right after that Add must show nothing else.
+func TestSinkDrainOverflowOnly(t *testing.T) {
+	now := time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC)
+	s := NewSink("box1", func() time.Time { return now })
+	for i := 0; i < MaxGroupsPerAppHour; i++ {
+		s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: fmt.Sprintf("500 GET /p%d-x", i), FP: fmt.Sprintf("fp%d", i)})
+	}
+	if recs := s.Drain()[applog.AppKey{Acct: "bab", App: "web"}]; len(recs) != MaxGroupsPerAppHour {
+		t.Fatalf("fill drain = %d, want %d", len(recs), MaxGroupsPerAppHour)
+	}
+	// One brand-new key, nothing else: the cap counter survived the drain.
+	s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "brand new", FP: "brandnew"})
+	recs := s.Drain()[applog.AppKey{Acct: "bab", App: "web"}]
+	if len(recs) != 1 {
+		t.Fatalf("overflow-only drain = %d records, want 1: %+v", len(recs), recs)
+	}
+	if recs[0].FP != OverflowFP || recs[0].Count != 1 {
+		t.Fatalf("record = %+v", recs[0])
+	}
+}
+
 func TestSinkSanitisesAndFingerprintsOnAdd(t *testing.T) {
 	now := time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC)
 	s := NewSink("box1", func() time.Time { return now })

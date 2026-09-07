@@ -105,6 +105,19 @@ func TestDecodeChunkSkipsMalformedLines(t *testing.T) {
 	}
 }
 
+func TestHourNameOfDir(t *testing.T) {
+	for dir, want := range map[string]string{
+		"apps/x/y/logs/box/2026-09-07-10/": "2026-09-07-10",
+		"apps/x/y/logs/box/2026-09-07-10":  "2026-09-07-10",
+		"plain":                            "plain",
+		"":                                 "",
+	} {
+		if got := HourNameOfDir(dir); got != want {
+			t.Errorf("HourNameOfDir(%q) = %q, want %q", dir, got, want)
+		}
+	}
+}
+
 func TestHourBefore(t *testing.T) {
 	cutoff := time.Date(2026, 8, 10, 21, 30, 0, 0, time.UTC)
 	for hour, want := range map[string]bool{
