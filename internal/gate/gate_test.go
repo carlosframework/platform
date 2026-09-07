@@ -205,7 +205,7 @@ func TestLoginPathOnGetIsJustAGatedRequest(t *testing.T) {
 	}
 }
 
-// safeNext is the whole open-redirect surface, so pin it directly rather
+// SafeNext is the whole open-redirect surface, so pin it directly rather
 // than only through the three shapes the POST test happens to send.
 func TestSafeNextIsAPathOnThisHostOrRoot(t *testing.T) {
 	bad := []string{
@@ -221,13 +221,13 @@ func TestSafeNextIsAPathOnThisHostOrRoot(t *testing.T) {
 		LoginPath, LoginPath + "?x=1", LoginPath + "#f",
 	}
 	for _, bad := range bad {
-		if got := safeNext(bad); got != "/" {
-			t.Errorf("safeNext(%q) = %q, want /", bad, got)
+		if got := SafeNext(bad); got != "/" {
+			t.Errorf("SafeNext(%q) = %q, want /", bad, got)
 		}
 	}
 	for _, ok := range []string{"/", "/docs?x=1", "/a/b#c"} {
-		if got := safeNext(ok); got != ok {
-			t.Errorf("safeNext(%q) = %q, want it unchanged", ok, got)
+		if got := SafeNext(ok); got != ok {
+			t.Errorf("SafeNext(%q) = %q, want it unchanged", ok, got)
 		}
 	}
 }

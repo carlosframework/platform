@@ -1200,7 +1200,31 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
 
-	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	// A login POST resolves its upstream by the path in `next`, not by its
+	// own (spec §4.2). On a hostname that routes by path prefix,
+	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
+	// segment that can ever be a prefix, so a login POST would fall through
+	// to the FRONT host's route — the password would be judged by the wrong
+	// row (or proxied to an app that never asked for it, which the
+	// ungated-route branch below then refuses), and the cookie would be
+	// signed for the wrong host. `next` is the path the visitor was refused
+	// on, so resolving by it lands on the route that put up the page.
+	//
+	// Sanitised with gate.SafeNext before it is used, so the path routed by
+	// and the path redirected to are the same string. A form that will not
+	// parse (a truncated body, a bad encoding) falls back to today's
+	// behaviour; Admit then answers it. On a host with no prefix map this
+	// resolves to exactly the route r.URL.Path would have.
+	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	lookupPath := r.URL.Path
+	if loginPost {
+		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		if err := r.ParseForm(); err == nil {
+			lookupPath = gate.SafeNext(r.PostForm.Get("next"))
+		}
+	}
+
+	up, ok := e.lookupUpstreamPath(host, lookupPath)
 	if !ok {
 		if hopped {
 			// A PROVEN hop from a sibling edge, for a host that has moved (or
@@ -1259,6 +1283,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// before the activator, so a stranger — a crawler, a scanner, a guessed
 	// hostname — never wakes a sleeping instance. Admit strips the cookie
 	// on the way through, so the app never sees it.
+	//
+	// A login POST that lands on an UNGATED route is a 404 and is never
+	// proxied (spec §4.2): the form is only ever rendered by a gated route,
+	// so this is a stray or a probe, and forwarding a field named
+	// "password" to an app that never asked for it is the one outcome to
+	// rule out. Every other method leaves the path ordinary.
+	if loginPost && up.route.Gate == "" {
+		http.NotFound(w, r)
+		return
+	}
 	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
 		return
 	}

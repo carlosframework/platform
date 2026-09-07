@@ -32,10 +32,14 @@ const (
 	// value, so a stolen cookie is bounded even if the browser keeps it.
 	Lifetime = 7 * 24 * time.Hour
 
+	// MaxFormBody bounds the login POST's body. Exported because the edge
+	// parses that form too — it routes a login POST by the `next` field
+	// (spec §4.2) — and the two must agree on one number.
+	MaxFormBody = 4 << 10
+
 	bcryptCost  = 10
 	minPassword = 8
 	maxPassword = 72 // bcrypt's input limit; longer is refused, never truncated
-	maxFormBody = 4 << 10
 )
 
 // CheckPassword is the door's rule, applied by the console before hashing.
@@ -111,17 +115,23 @@ func (g *Gate) Admit(w http.ResponseWriter, r *http.Request, host, hash string) 
 			return true
 		}
 	}
-	writePage(w, r, host, http.StatusUnauthorized, "", safeNext(r.URL.RequestURI()))
+	writePage(w, r, host, http.StatusUnauthorized, "", SafeNext(r.URL.RequestURI()))
 	return false
 }
 
 func (g *Gate) login(w http.ResponseWriter, r *http.Request, host, hash string) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
+	// The edge may already have parsed this form — it routes a login POST
+	// by the `next` field (spec §4.2) — in which case the body is spent
+	// and was bounded there. ParseForm itself is idempotent: with PostForm
+	// already set it returns the cached values.
+	if r.PostForm == nil {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxFormBody)
+	}
 	if err := r.ParseForm(); err != nil {
 		writePage(w, r, host, http.StatusUnauthorized, msgWrong, "/")
 		return
 	}
-	next := safeNext(r.PostForm.Get("next"))
+	next := SafeNext(r.PostForm.Get("next"))
 	if !sameOrigin(r) {
 		// The POST needs no cookie, so SameSite does not cover it: a hidden
 		// form on an attacker's page could auto-submit eleven guesses and
@@ -181,8 +191,12 @@ func hostOnly(h string) string {
 	return h
 }
 
-// safeNext is the entire open-redirect surface: a path on this host, or "/".
-func safeNext(next string) string {
+// SafeNext is the entire open-redirect surface: a path on this host, or
+// "/". Exported because the edge sanitises the login POST's `next` with it
+// before resolving the upstream (spec §4.2) — one sanitiser, so the path
+// the edge routes a login POST by and the path it redirects to cannot
+// differ.
+func SafeNext(next string) string {
 	// A control byte — a tab above all — survives net/http's header writer,
 	// which rewrites only CR and LF, and browsers strip it before they
 	// resolve the URL: "/\t/evil.example/" would leave here intact and land

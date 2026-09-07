@@ -67,6 +67,10 @@ func doHost(t *testing.T, srv *httptest.Server, method, host, path, cookie strin
 }
 
 func TestGatedRouteWithoutCookieNeverWakesOrProxies(t *testing.T) {
+	// refusingActivator's Fatal message talks about caching — that is where
+	// it came from — but here it proves the gate: a route flagged
+	// Hibernate:true whose activator is never invoked is one a stranger
+	// could not have woken.
 	_, srv, _, seen := gatedEdge(t, refusingActivator{t: t}, true)
 	resp := doHost(t, srv, http.MethodGet, "gated.example.com", "/docs", "")
 	if resp.StatusCode != http.StatusUnauthorized {
@@ -78,6 +82,9 @@ func TestGatedRouteWithoutCookieNeverWakesOrProxies(t *testing.T) {
 	}
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("Cache-Control = %q", resp.Header.Get("Cache-Control"))
+	}
+	if resp.Header.Get("X-Robots-Tag") != "noindex, nofollow" {
+		t.Fatalf("X-Robots-Tag = %q", resp.Header.Get("X-Robots-Tag"))
 	}
 	if *seen != "" || strings.Contains(string(b), "secret page") {
 		t.Fatal("upstream was reached without a cookie")
@@ -166,6 +173,159 @@ func TestGatedLoginPostOnAliasKeepsTheInboundHost(t *testing.T) {
 	}
 	if got == "" || !gate.Verify(got, "gated.example.com", h, time.Now()) {
 		t.Fatalf("cookie %q does not verify for the route host", got)
+	}
+}
+
+// gatedPrefixEdge stands up the shape §4.2 is about: a hostname whose own
+// route is UNGATED and whose "paulca" prefix reaches a GATED route on
+// another host. A login POST to /.carlos/gate has no first segment that can
+// ever be a prefix, so the edge must route it by `next` to land on the
+// gated target rather than on the front.
+func gatedPrefixEdge(t *testing.T) (*httptest.Server, string, *string, *string) {
+	t.Helper()
+	front, frontSeen := hostEchoBackend(t, "the front app")
+	target, targetCookie := cookieEchoBackend(t, "secret page")
+	h, err := gate.Hash("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "front.example.com", Kind: "service",
+		Addr: front.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "gated.example.com", Kind: "service",
+		Addr: target.Listener.Addr().String(), Status: "ready", Gate: h}); err != nil {
+		t.Fatal(err)
+	}
+	upsertPath(t, reg, "front.example.com", "paulca", "gated.example.com")
+	e, err := New(reg, &fakeActivator{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+	return srv, h, frontSeen, targetCookie
+}
+
+// TestGatedPrefixTargetCanBeLoggedInto is the §4.2 finding: routing the
+// login POST by its own path would resolve it to the FRONT host's ungated
+// route, which either proxies the password to an app that never asked for
+// it or mints a cookie signed for the wrong host. Routed by `next`, the
+// POST reaches the target whose hash judges it and whose host signs the
+// cookie — and that cookie then admits the visitor on the front hostname,
+// because the prefix resolves to the same route either way.
+func TestGatedPrefixTargetCanBeLoggedInto(t *testing.T) {
+	srv, h, frontSeen, targetCookie := gatedPrefixEdge(t)
+
+	// The refusal itself: the prefix reaches the gated route, so the front
+	// app never sees the request.
+	resp := doHost(t, srv, http.MethodGet, "front.example.com", "/paulca/x", "")
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(b), "Password required") {
+		t.Fatalf("prefix GET without a cookie = %d %s, want the 401 login page", resp.StatusCode, b)
+	}
+	if *frontSeen != "" {
+		t.Fatalf("the front app was reached: Host %q", *frontSeen)
+	}
+
+	form := url.Values{"password": {"correct horse"}, "next": {"/paulca/x"}}
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+gate.LoginPath, strings.NewReader(form.Encode()))
+	req.Host = "front.example.com"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	post, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer post.Body.Close()
+	if post.StatusCode != http.StatusSeeOther || post.Header.Get("Location") != "/paulca/x" {
+		t.Fatalf("login POST = %d -> %q, want 303 -> /paulca/x", post.StatusCode, post.Header.Get("Location"))
+	}
+	if *frontSeen != "" {
+		t.Fatalf("the login POST reached the front app: Host %q — the password must never be proxied", *frontSeen)
+	}
+	var got string
+	for _, k := range post.Cookies() {
+		if k.Name == gate.CookieName {
+			got = k.Value
+		}
+	}
+	if got == "" || !gate.Verify(got, "gated.example.com", h, time.Now()) {
+		t.Fatalf("cookie %q does not verify for the target host", got)
+	}
+
+	resp = doHost(t, srv, http.MethodGet, "front.example.com", "/paulca/x", gate.CookieName+"="+got)
+	b, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(b) != "secret page" {
+		t.Fatalf("prefix GET with the cookie = %d %q", resp.StatusCode, b)
+	}
+	if *targetCookie != "" {
+		t.Fatalf("target Cookie = %q, want the gate cookie stripped", *targetCookie)
+	}
+}
+
+// TestLoginPostToUngatedRouteIs404 is the other half of §4.2: the form is
+// only ever rendered by a gated route, so a login POST that lands on an
+// ungated one is a stray or a probe. It is answered 404 and the body — a
+// field literally named "password" — is never forwarded to an app that did
+// not ask for it.
+func TestLoginPostToUngatedRouteIs404(t *testing.T) {
+	backend, seenHost := hostEchoBackend(t, "open page")
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "open.example.com", Kind: "service",
+		Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, &fakeActivator{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	form := url.Values{"password": {"correct horse"}, "next": {"/"}}
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+gate.LoginPath, strings.NewReader(form.Encode()))
+	req.Host = "open.example.com"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("login POST to an ungated route = %d, want 404", resp.StatusCode)
+	}
+	if *seenHost != "" {
+		t.Fatalf("the app was reached with the password form: Host %q", *seenHost)
+	}
+	// Every other method on that path stays ordinary and reaches the app.
+	if resp := doHost(t, srv, http.MethodGet, "open.example.com", gate.LoginPath, ""); resp.StatusCode != 200 {
+		t.Fatalf("GET %s on an ungated route = %d, want the app's 200", gate.LoginPath, resp.StatusCode)
+	}
+}
+
+// TestGatedRefusalIsMeteredToTheRoute pins the meter neighbour of the gate
+// step: the 401 is the tenant's page, served by the route, and its bytes
+// bill to the route like any other response it caused. Placing the gate
+// above the meter's wrap would make refusals free.
+func TestGatedRefusalIsMeteredToTheRoute(t *testing.T) {
+	e, srv, _, _ := gatedEdge(t, &fakeActivator{}, false)
+	m := NewUsageMeter()
+	e.EnableUsage(m)
+	resp := doHost(t, srv, http.MethodGet, "gated.example.com", "/docs", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+	row, ok := m.Drain()["gated.example.com"]
+	if !ok {
+		t.Fatal("no usage row for the gated route — the refusal was not metered")
+	}
+	if row.Requests != 1 {
+		t.Fatalf("Requests = %d, want 1", row.Requests)
+	}
+	if row.BytesOut <= 0 {
+		t.Fatalf("BytesOut = %d, want the login page's bytes", row.BytesOut)
 	}
 }
 
