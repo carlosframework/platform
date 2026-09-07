@@ -42,6 +42,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -61,7 +62,12 @@ const configEnvSuffix = ".config.env"
 // (pipelines design §4a): two routes of ONE app bound to different
 // environments resolve to different manifests, and keying on (acct, app)
 // alone would render whichever route was seen first into both files.
-func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string) error {
+//
+// ack, if non-nil, is called once per route this pass actually converges
+// (wrote a changed or removed file) with that route's config-adoption
+// acknowledgement (spec §5, configack.go) — nil means no acks, same
+// contract as Sync's.
+func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck)) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -413,7 +419,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			hostBounce = nil
 			header = execAddrConfigHeader
 		}
-		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header)
+		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
@@ -844,7 +850,15 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // unified) — folded into the SAME diff/write/rename path as the vars
 // themselves, so a header-only change (e.g. its text edited in a future
 // release) converges exactly like a var change would, once.
-func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string) {
+// ack, if non-nil, is called once this route's file has actually changed
+// (written or removed) with its config-adoption acknowledgement (spec §5).
+// Restarted is always false and RestartError always empty here — unlike
+// syncHost's unit path, this shape's bounce is best-effort and
+// fire-and-forget (bounceLogged swallows its error), and a tcp-exec-file
+// route's process belongs to an external supervisor this platform never
+// restarts at all; that shape's cutover is a member acknowledgement
+// (`carlos relay adopted`) instead.
+func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string, ack func(ConfigAck)) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
 		return
@@ -910,6 +924,15 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	}
 	fmt.Printf("  %s: config updated\n", rt.Host)
 	bounceLogged(rt.Host, bounce)
+	if ack != nil {
+		a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+		if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
+			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
+		} else {
+			a.RelaySuffixes = suffixes
+		}
+		ack(a)
+	}
 }
 
 // bounceLogged: bounce is best-effort — a failure is logged, never

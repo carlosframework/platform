@@ -1944,6 +1944,17 @@ type apiRelayRoute struct {
 	Delivery string `json:"delivery"`
 	AckedAt  string `json:"acked_at,omitempty"`
 	Cutover  bool   `json:"cutover"`
+	// ConfigAckAt and ConfigAckShape echo config sync's own per-route
+	// acknowledgement (spec §5, internal/appconfig/configack.go) when one
+	// names the identities currently issued — distinct from AckedAt/Cutover
+	// above, which are a MEMBER's own `carlos relay adopted`. Neither this
+	// CLI's printRelayStatus nor anything else here reads these fields
+	// today: Delivery already carries the full sentence either state earns
+	// (see internal/console/apirelay.go's relayMatchingAck); they exist so
+	// a future consumer of the wire reply is not left inventing the ack's
+	// own timestamp out of Delivery's prose.
+	ConfigAckAt    string `json:"config_acked_at,omitempty"`
+	ConfigAckShape string `json:"config_ack_shape,omitempty"`
 }
 
 type apiRelayRegion struct {

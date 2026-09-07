@@ -677,7 +677,28 @@ var configSyncMu sync.Mutex
 func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"))
+	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"))
+}
+
+// configAckFunc builds the callback config sync's two passes (the root
+// pass's appconfig.Sync and this agent's own appconfig.SyncExec, called
+// through syncExecSerialized above) invoke for a route they just converged
+// (relay spec §5, internal/appconfig/configack.go): it stamps this box's
+// label onto the ack — BoxLabel (metrics_loop.go) is the same identity
+// every other per-box artifact this platform writes uses, so a config-ack
+// and this box's heartbeat/metrics rows agree about which box they belong
+// to — and writes it. A write failure is logged, never returned: an ack is
+// best-effort telemetry for `carlos relay status`, not something config
+// delivery itself depends on, and failing the whole sync pass over it would
+// make a bucket blip on the ack object cost every OTHER route its config.
+func configAckFunc(ctx context.Context, store release.Store, logPrefix string) func(appconfig.ConfigAck) {
+	box := BoxLabel()
+	return func(a appconfig.ConfigAck) {
+		a.Box = box
+		if err := appconfig.WriteConfigAck(ctx, store, a); err != nil {
+			log.Printf("%s: config ack %s: %v", logPrefix, a.Host, err)
+		}
+	}
 }
 
 // reconcileMu serializes the two provisioning loops' Reconcile passes
@@ -2954,7 +2975,7 @@ func RunAdopt(args []string) {
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
 			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart); err != nil {
+		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt")); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
 	}

@@ -251,6 +251,16 @@ func TestPrintRelayStatus(t *testing.T) {
 						Delivery: "no config delivery: relay will not reach this route; opt it into exec_delivery file or move it to a unit"},
 					{Host: "e.meet", Shape: "tcp-exec-file", Cutover: true,
 						AckedAt: "2026-09-07T10:00:00Z", Delivery: "adopted by member at 2026-09-07T10:00:00Z"},
+					// f, g, h: the three states Task 12's config-ack adds for a
+					// unit or socket-exec route (internal/console/apirelay.go's
+					// relayMatchingAck) — printRelayStatus computes none of this,
+					// it only prints whatever Delivery sentence it was handed, so
+					// these pin that the sentences flow through unmangled.
+					{Host: "f.meet", Shape: "unit", ConfigAckAt: "2026-09-07T10:05:00Z",
+						Delivery: "adopted at 2026-09-07T10:05:00Z, restarted"},
+					{Host: "g.meet", Shape: "unit",
+						Delivery: "restart failed: systemctl try-restart carlos-app@g.meet: exit status 1"},
+					{Host: "h.meet", Shape: "unit", Delivery: "hibernating, delivered on wake"},
 				}
 			},
 			want: []string{
@@ -259,6 +269,9 @@ func TestPrintRelayStatus(t *testing.T) {
 				"route c.meet (tcp-exec-file): file delivered, awaiting `carlos relay adopted --host c.meet`",
 				"route d.meet (no-delivery): no config delivery",
 				"route e.meet (tcp-exec-file): adopted by member at 2026-09-07T10:00:00Z",
+				"route f.meet (unit): adopted at 2026-09-07T10:05:00Z, restarted",
+				"route g.meet (unit): restart failed: systemctl try-restart carlos-app@g.meet: exit status 1",
+				"route h.meet (unit): hibernating, delivered on wake",
 			},
 			// The lesson restart.go paid for: never say a box has acted.
 			wantNot: []string{"no routes yet"},
@@ -294,10 +307,13 @@ func TestPrintRelayStatus(t *testing.T) {
 }
 
 // TestPrintRelayStatusNeverClaimsDelivery is the output-honesty rule of this
-// whole file in one assertion: the console can say a key was WRITTEN and it
-// can repeat a member's own acknowledgement, but nothing here may claim a
-// running process has picked anything up. Only Task 12's per-route ack can
-// say that, and until it exists no sentence may imply it.
+// whole file in one assertion: given only "written, awaiting delivery" — no
+// config-ack, the state before Task 12's per-route ack (internal/appconfig/
+// configack.go) exists for a route — printRelayStatus must not claim a
+// running process has picked anything up. It is a pure function of
+// res.Routes[i].Delivery either way: what earns the fuller "adopted at
+// <time>, restarted" sentence is relayReply's own config-ack matching
+// (internal/console/apirelay.go), not anything this function decides.
 func TestPrintRelayStatusNeverClaimsDelivery(t *testing.T) {
 	var buf bytes.Buffer
 	printRelayStatus(&buf, apiRelayReply{

@@ -22,16 +22,28 @@
 // that this deployment runs a relay a caller might rotate — the same
 // reasoning apiSystemOwner's family already applies to `carlos system`.
 //
-// DELIVERY IS DELIBERATELY THIN FOR NOW. Spec §5 describes five delivery
-// states a route can be in, most of them read from a per-route config-ack
-// (`control/config-ack/<box>/<route host>.json`) that Task 12 has not written
-// yet. This file reports only what a route's SHAPE, its config bundle and the
-// record's own Cutovers can say today: that the key was written, that a route
-// this platform cannot restart is waiting on the member, that a route with no
-// config delivery will never receive one at all, and that a member's
-// acknowledgement either does or no longer does name the identities issued
-// now. It marks the place Task 12 fills in with a TODO rather than inventing
-// the ack's shape.
+// DELIVERY READS THE PER-ROUTE CONFIG-ACK. Spec §5 describes five delivery
+// states a route can be in; most of them come from a per-route config-ack
+// (`control/config-ack/<box>/<route host>.json`, internal/appconfig/
+// configack.go) config sync writes after it converges a route. There is no
+// per-host box list to narrow that read by (relayHeartbeats' own doc
+// comment says the same for control/relay-ack/<box>.json), so relayReply
+// reads every ack that exists (relayConfigAcks, relayops.go) and matches by
+// Host. An ack counts only when its RelaySuffixes equal exactly what the
+// record currently has issued — the same freshness rule relayCutoverFor's
+// maps.Equal already applies to a member's `carlos relay adopted`: an ack
+// that named an OLDER incarnation's identities must not read as "this route
+// runs what was just issued", so a stale ack falls back to "written,
+// awaiting delivery" rather than reporting an adoption that never happened
+// under the current keys.
+//
+// syncExecHost's ack (the socket-exec and tcp-exec-file shapes) always
+// leaves Restarted false and RestartError empty — its bounce is
+// best-effort and fire-and-forget, and a tcp-exec-file route's process is
+// never restarted by this platform at all — so "adopted at <time>,
+// restarted" is reachable only for a unit-backed route today; a
+// socket-exec route with a matching ack stays "written, awaiting delivery"
+// until its own restart signal exists to report.
 //
 // Spec: docs/superpowers/specs/2026-09-07-relay-stun-turn-design.md §2, §5.
 package console
@@ -46,6 +58,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/relay"
 )
 
@@ -133,6 +146,16 @@ type apiRelayRoute struct {
 	// `carlos relay adopted --host` for this route (relay.RouteCutover).
 	AckedAt string `json:"acked_at,omitempty"`
 	Cutover bool   `json:"cutover"`
+	// ConfigAckAt and ConfigAckShape echo config sync's own per-route
+	// acknowledgement (control/config-ack/<box>/<route host>.json) when one
+	// exists naming exactly the identities this record currently has
+	// issued — empty until then, and left empty for a stale ack (one
+	// naming an older incarnation's identities) exactly like AckedAt above.
+	// Distinct from AckedAt/Cutover: those describe a MEMBER's `carlos
+	// relay adopted`, this describes what the PLATFORM'S OWN config sync
+	// last rendered and, where it could, restarted.
+	ConfigAckAt    string `json:"config_acked_at,omitempty"`
+	ConfigAckShape string `json:"config_ack_shape,omitempty"`
 }
 
 // apiRelayRegion is one region's health as this app's status sees it, built
@@ -263,6 +286,29 @@ func relayCutoverFor(rec *relay.Record, host string) *relay.RouteCutover {
 	return nil
 }
 
+// relayMatchingAck finds the freshest config-ack among acks naming host
+// whose RelaySuffixes equal issued exactly — nil if none does. The equality
+// check is the same freshness rule relayCutoverFor's caller applies to a
+// member's Cutover (maps.Equal against rec.IssuedSuffixes): an ack written
+// before a rotation names the identities that rotation retired, and
+// reporting it as current would tell a member their route runs a key it
+// has never actually seen. "Freshest" (latest At) only matters if more than
+// one box's ack somehow matches, which config sync's own per-(box,host) key
+// makes rare in practice but not impossible across a route migration.
+func relayMatchingAck(acks []appconfig.ConfigAck, host string, issued map[string]string) *appconfig.ConfigAck {
+	var best *appconfig.ConfigAck
+	for i := range acks {
+		a := &acks[i]
+		if a.Host != host || !maps.Equal(a.RelaySuffixes, issued) {
+			continue
+		}
+		if best == nil || a.At.After(best.At) {
+			best = a
+		}
+	}
+	return best
+}
+
 // relayReply assembles apiRelayReply from a record that has already been
 // read or just been written. rec is never nil here — the callers that could
 // see one (handleAPIRelayGet) answer their own 404 first.
@@ -273,6 +319,14 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 	}
 
 	routes, err := s.relayAppRoutes(ctx, acct.Sqid, app)
+	if err != nil {
+		return apiRelayReply{}, err
+	}
+	// Read once for the whole reply, not once per route: there is no
+	// per-host box list to narrow this by (see the file's own doc comment),
+	// so every route below filters this same slice by Host instead of each
+	// paying for its own List+Get pass over every box's acks.
+	acks, err := s.relayConfigAcks(ctx)
 	if err != nil {
 		return apiRelayReply{}, err
 	}
@@ -312,13 +366,29 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 				"opt it into exec_delivery file or move it to a unit"
 		default:
 			row.Delivery = "written, awaiting delivery"
-			if shape == relayShapeFile {
-				// The ONE shape whose process this platform cannot bounce.
-				// The console cannot know the file has landed until Task 12's
-				// ack exists, but it can say whose move it is — and leaving
-				// that out is how a route sits un-adopted for a month and
-				// blocks a retirement nobody can explain.
-				row.Delivery = "file delivered, awaiting `carlos relay adopted --host " + rt.Host + "` after you restart it"
+			// A config-ack counts only when it names EXACTLY the identities
+			// this record has issued now (relayMatchingAck) — the same
+			// freshness rule the member-Cutover comparison just below makes
+			// for `carlos relay adopted`. No match at all (never synced yet,
+			// or a stale ack left over from before a rotation) leaves the
+			// route at the base "written, awaiting delivery" rather than
+			// reporting an adoption under keys the route may never have run.
+			if ca := relayMatchingAck(acks, rt.Host, rec.IssuedSuffixes); ca != nil {
+				row.ConfigAckAt = ca.At.UTC().Format(time.RFC3339)
+				row.ConfigAckShape = ca.Shape
+				switch {
+				case shape == relayShapeFile:
+					// The ONE shape whose process this platform cannot
+					// bounce: the ack proves the FILE landed, but adoption
+					// itself is still the member's move (below).
+					row.Delivery = "file delivered, awaiting `carlos relay adopted --host " + rt.Host + "` after you restart it"
+				case ca.RestartError != "":
+					row.Delivery = "restart failed: " + ca.RestartError
+				case ca.Hibernating:
+					row.Delivery = "hibernating, delivered on wake"
+				case ca.Restarted:
+					row.Delivery = "adopted at " + row.ConfigAckAt + ", restarted"
+				}
 			}
 			if cut := relayCutoverFor(rec, rt.Host); cut != nil {
 				row.AckedAt = cut.At.UTC().Format(time.RFC3339)
@@ -336,14 +406,6 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 				}
 			}
 		}
-		// TODO(task 12): once internal/appconfig/sync.go writes
-		// control/config-ack/<box>/<route host>.json, read it here and
-		// report the fuller set of states spec §5 describes for a unit or
-		// socket-exec route ("adopted at <time>, restarted", "restart
-		// failed", "hibernating, delivered on wake") instead of the states
-		// above, which is all the console can see without it — including
-		// whether the FILE half of a tcp-exec-file route's sentence has
-		// actually happened yet.
 		out.Routes = append(out.Routes, row)
 	}
 

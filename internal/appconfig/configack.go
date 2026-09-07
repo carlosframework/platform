@@ -1,0 +1,173 @@
+// Config adoption, observed per route (relay spec §5). Config sync writes
+// an additive acknowledgement after it converges a route: the shape it
+// delivered into, whether a restart happened and succeeded, and — for a
+// route whose rendered CARLOS_RELAY carries relay config — the identities
+// it just wrote. Nothing reads the ack today but `carlos relay status`
+// (internal/console/apirelay.go); it is the first per-route statement of
+// "this is what the process has" the platform keeps.
+//
+// The ack names IDENTITIES, not kids: RelaySuffixes carries each region's
+// full username_suffix (account:app:incarnation:kid), parsed from the
+// rendered CARLOS_RELAY value with relay.ParseConfig. A kid alone would not
+// do — a disable and re-enable between two host syncs changes the
+// incarnation and the key while keeping the kid, and an ack naming only
+// kids would report the old credentials as adopted.
+//
+// internal/appconfig importing internal/relay is one-directional and safe:
+// internal/relay does not import internal/appconfig.
+package appconfig
+
+import (
+	"context"
+	"crypto/ecdh"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/relay"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// ConfigAck is one route's config-adoption acknowledgement, written after
+// config sync converges its env/config file — see ConfigAckKey for where.
+type ConfigAck struct {
+	Box  string `json:"box"`
+	Host string `json:"host"`
+	// Shape is one of "unit", "socket-exec" or "tcp-exec-file" — spec §5's
+	// three delivery shapes.
+	Shape string    `json:"shape"`
+	At    time.Time `json:"at"`
+	// Restarted and RestartError describe the restart/bounce this sync pass
+	// attempted for the route, if it could attempt one at all: a unit route
+	// that try-restarted cleanly sets Restarted true; one whose try-restart
+	// failed sets RestartError instead. syncExecHost (the exec-file and
+	// socket-exec shapes) always leaves both zero — its bounce is
+	// best-effort and fire-and-forget (bounceLogged swallows the error),
+	// and a TCP-exec-file route's process belongs to an external supervisor
+	// this platform cannot restart at all; its cutover is a member
+	// acknowledgement instead (carlos relay adopted).
+	Restarted    bool   `json:"restarted"`
+	RestartError string `json:"restart_error,omitempty"`
+	// Hibernating is set when the route was asleep at sync time, so its
+	// restart (a systemd try-restart on an inactive unit) was a no-op by
+	// construction — the config landed but nothing woke to run it. `carlos
+	// relay status` reports such a route as "hibernating, delivered on
+	// wake" rather than claiming an adoption that has not happened yet.
+	Hibernating bool `json:"hibernating,omitempty"`
+	// RelaySuffixes is the username_suffix (account:app:incarnation:kid)
+	// this pass rendered into CARLOS_RELAY, per region — nil if the route's
+	// manifest carries no CARLOS_RELAY entry at all.
+	RelaySuffixes map[string]string `json:"relay_suffixes,omitempty"`
+}
+
+// ConfigAckKey is where a route's config-adoption ack lives: additive, one
+// object per (box, route host), rewritten (never appended to) on every sync
+// that changes what was delivered.
+func ConfigAckKey(box, host string) string {
+	return "control/config-ack/" + box + "/" + host + ".json"
+}
+
+// WriteConfigAck writes ack, get-then-put with the CAS etag of whatever is
+// there now — "" (create) only when nothing is. An ack is rewritten on
+// every sync that changes delivery, unlike release.Store.Put's create-only
+// contract, so this can't just Put with "": the object almost always
+// already exists. Retries once on release.ErrCASConflict, the same shape as
+// relay.WriteHeartbeat (internal/relay/authority.go) — a conflict here can
+// only be this route's own previous ack, since ConfigAckKey is unique per
+// (box, host) and nothing else writes it.
+func WriteConfigAck(ctx context.Context, s release.Store, ack ConfigAck) error {
+	body, err := json.Marshal(ack)
+	if err != nil {
+		return err
+	}
+	key := ConfigAckKey(ack.Box, ack.Host)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		etag := ""
+		_, curEtag, err := s.Get(ctx, key)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			// no existing record: create-only Put below.
+		case err != nil:
+			return err
+		default:
+			etag = curEtag
+		}
+		if _, err := s.Put(ctx, key, body, etag); err != nil {
+			lastErr = err
+			if errors.Is(err, release.ErrCASConflict) {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// carlosRelayVar is the well-known var name relay enable's config write
+// (spec §5 step 5) uses — appconfig.Apply, same as any other app var.
+const carlosRelayVar = "CARLOS_RELAY"
+
+// relaySuffixesFromRelayVar decrypts m's CARLOS_RELAY var, if it has one,
+// and parses it with relay.ParseConfig into a region -> username_suffix
+// map. Reads the decrypted manifest var directly — the same "env" vs
+// "secret" decoding RenderEnv applies to every var — never the rendered
+// EnvironmentFile bytes: CARLOS_RELAY is exactly as likely to be a sealed
+// secret entry as any other var, and re-parsing rendered KEY=value lines
+// would just repeat, worse, the decryption RenderEnv already performs.
+//
+// Returns nil, nil when the manifest carries no CARLOS_RELAY entry at all
+// — an ordinary route the relay was never enabled for, not an error.
+func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey) (map[string]string, error) {
+	v, ok := m.Vars[carlosRelayVar]
+	if !ok {
+		return nil, nil
+	}
+	var val string
+	switch v.Kind {
+	case "env":
+		val = v.Value
+	case "secret":
+		if priv == nil {
+			return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosRelayVar)
+		}
+		plain, err := Open(priv, v.Envelope)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt %s: %w", carlosRelayVar, err)
+		}
+		val = string(plain)
+	default:
+		return nil, fmt.Errorf("var %s: unknown kind %q", carlosRelayVar, v.Kind)
+	}
+	entries, err := relay.ParseConfig(val)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", carlosRelayVar, err)
+	}
+	suffixes := make(map[string]string, len(entries))
+	for _, e := range entries {
+		suffixes[e.Region] = e.UsernameSuffix
+	}
+	return suffixes, nil
+}
+
+// shapeOf names which of spec §5's three delivery shapes rt is: "unit" for
+// a carlos-app@<host> unit tenant, "socket-exec" for an activator-spawned
+// route the platform bounces over a unix socket, "tcp-exec-file" for a
+// TCP-address route belonging to a process this platform does not own (the
+// config lands as a file; adoption is a member acknowledgement instead of
+// a restart). Shared by syncHost and syncExecHost so the two never name a
+// shape differently for the same route.
+func shapeOf(rt registry.Route) string {
+	switch {
+	case rt.Backing == registry.BackingUnit:
+		return "unit"
+	case rt.Socket != "":
+		return "socket-exec"
+	default:
+		return "tcp-exec-file"
+	}
+}

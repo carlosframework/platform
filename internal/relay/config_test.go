@@ -3,10 +3,15 @@ package relay
 import (
 	"crypto/sha256"
 	"testing"
-
-	"github.com/carlosframework/platform/internal/appconfig"
 )
 
+// The env-safety assertion this test used to make inline (appconfig.
+// ValidVarValue(val)) moved to config_appconfig_test.go, package
+// relay_test, once Task 12 gave internal/appconfig a real import of
+// internal/relay (configack.go): an INTERNAL test file here (package
+// relay, this file) importing appconfig would close relay -> appconfig ->
+// relay, which go vet refuses. An external test package can import both
+// without cycling, because it isn't part of either package's own build.
 func TestBuildConfigMatchesContract(t *testing.T) {
 	m := sha256.Sum256([]byte("carlos-relay-test-master"))
 	r := &Record{Enabled: true, Incarnation: "0123456789abcdef", Regions: []string{"eu-west-1"}}
@@ -17,9 +22,6 @@ func TestBuildConfigMatchesContract(t *testing.T) {
 	val, suffixes, err := BuildConfig("abc", "meet", r, []RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: m[:]}}, urls)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if err := appconfig.ValidVarValue(val); err != nil {
-		t.Fatalf("not env-safe: %v", err)
 	}
 	entries, err := ParseConfig(val)
 	if err != nil || len(entries) != 1 {

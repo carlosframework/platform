@@ -67,6 +67,10 @@ const (
 	relayIssuerKey = "control/relay-issuer.json"
 	// relayAckPrefix is where each armed relay writes its heartbeat.
 	relayAckPrefix = "control/relay-ack/"
+	// configAckPrefix is where each box's config sync writes a per-route
+	// config-adoption acknowledgement (spec §5, internal/appconfig/
+	// configack.go): configAckPrefix + "<box>/<route host>.json".
+	configAckPrefix = "control/config-ack/"
 
 	// The lease's two numbers, from spec §5: sixty seconds of validity,
 	// renewed every twenty. Three renewals inside one TTL means a single
@@ -1154,6 +1158,38 @@ func (s *Server) relayHeartbeats(ctx context.Context) ([]relay.Heartbeat, error)
 			continue
 		}
 		out = append(out, hb)
+	}
+	return out, nil
+}
+
+// relayConfigAcks reads every per-route config-adoption acknowledgement
+// under configAckPrefix, across every box — there is no per-host box list
+// to narrow the read by, the same limit relayHeartbeats accepts for
+// control/relay-ack/, so relayReply reads all of them and filters by Host
+// itself (relayMatchingAck, apirelay.go).
+func (s *Server) relayConfigAcks(ctx context.Context) ([]appconfig.ConfigAck, error) {
+	keys, err := s.cfg.Releases.List(ctx, configAckPrefix)
+	if err != nil {
+		return nil, err
+	}
+	var out []appconfig.ConfigAck
+	for _, key := range keys {
+		if !strings.HasSuffix(key, ".json") {
+			continue
+		}
+		body, _, err := s.cfg.Releases.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		var a appconfig.ConfigAck
+		if err := json.Unmarshal(body, &a); err != nil {
+			log.Printf("console: relay config ack %s: %v", key, err)
+			continue
+		}
+		out = append(out, a)
 	}
 	return out, nil
 }
