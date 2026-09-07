@@ -22,6 +22,7 @@ const (
 )
 
 var (
+	expiryRe      = regexp.MustCompile(`^[0-9]+$`)
 	accountRe     = regexp.MustCompile(`^[a-z0-9]+$`)
 	appRe         = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	incarnationRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -64,8 +65,11 @@ func ParseUsername(s string) (Username, error) {
 	if len(f) != 5 {
 		return Username{}, fmt.Errorf("relay: username has %d fields, want 5", len(f))
 	}
+	if !expiryRe.MatchString(f[0]) {
+		return Username{}, fmt.Errorf("relay: bad expiry %q", f[0])
+	}
 	exp, err := strconv.ParseInt(f[0], 10, 64)
-	if err != nil || exp < 0 {
+	if err != nil {
 		return Username{}, fmt.Errorf("relay: bad expiry %q", f[0])
 	}
 	switch {
