@@ -49,6 +49,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -92,6 +93,11 @@ type Edge struct {
 	// processes woken per request. Nil keeps the proxy-only behavior; with it
 	// set, unflagged routes are still proxied straight (the flag is per host).
 	act Activator
+	// gate is the password curtain (internal/gate) for routes whose row
+	// carries a gate hash. Always constructed: the check is one string
+	// compare on up.route.Gate for every ungated host, and the limiter it
+	// carries is shared across the box's gated hosts.
+	gate *gate.Gate
 	// fallbackURL, when set, is where requests for unknown hosts are redirected
 	// (e.g. the apex marketing site) instead of a bare 404 — a wildcard DNS
 	// record then makes typo'd or retired subdomains land somewhere useful. Note
@@ -272,7 +278,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -1242,6 +1248,19 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var bytes int64
 		w = &countingWriter{ResponseWriter: w, n: &bytes}
 		defer func() { m.Record(up.route, 1, bytes, hopped) }()
+	}
+
+	// The password gate (internal/gate; spec 2026-09-07-password-gate-design
+	// §4.1). Placed HERE and the neighbours are load-bearing: after the
+	// meter, so the login page's bytes bill to the route that caused them;
+	// before the upgrade branch, so a WebSocket handshake is gated; before
+	// the cache check, so a cache hit is only ever served to a request that
+	// already passed (the LRU keys on host and path, not on cookies); and
+	// before the activator, so a stranger — a crawler, a scanner, a guessed
+	// hostname — never wakes a sleeping instance. Admit strips the cookie
+	// on the way through, so the app never sees it.
+	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+		return
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
