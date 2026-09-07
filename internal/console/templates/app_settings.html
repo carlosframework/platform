@@ -227,6 +227,31 @@ change it.</p>
 <p class="small">The <a href="{{.Base}}/apps/{{.Detail.App}}/errors">Errors tab</a> always lets you
 widen one look to warn without changing this.</p>
 
+<h2>Analytics</h2>
+{{if .AnalyticsUnread}}
+<p class="small">This app&rsquo;s analytics setting could not be read just now. Reload before
+concluding anything.</p>
+{{else if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/analytics/setting" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Count page views at the edge:
+    <select name="count">
+      <option value="off"{{if eq .AnalyticsSetting.Count "off"}} selected{{end}}>off</option>
+      <option value="edge"{{if eq .AnalyticsSetting.Count "edge"}} selected{{end}}>on (edge)</option>
+    </select>
+  </label>
+  <button type="submit" class="btn-sm">Save</button>
+  <span class="small">currently {{.AnalyticsSetting.Count}}, from the {{.AnalyticsSetting.CountFrom}}</span>
+</form>
+{{else}}
+<p class="small">Analytics counting is <code>{{.AnalyticsSetting.Count}}</code> for this app, from
+the {{.AnalyticsSetting.CountFrom}}. Only the account owner can change it.</p>
+{{end}}
+<p class="small">When on, the edge counts HTML page views and daily visitors as it serves them: no
+JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes every day and cannot be
+joined across days. Whether that needs consent where your visitors are is your call, which is why it
+is off until you turn it on.</p>
+
 {{if .Settings}}{{with .Settings.Features}}
 <h2>Feature flags</h2>
 {{if .Flags}}

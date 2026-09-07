@@ -132,6 +132,16 @@ type Edge struct {
 	// errSink, when set, receives edge-observed errors (an upstream 5xx)
 	// — spec 2026-09-07 §3.2. Nil disables emission; nothing else changes.
 	errSink atomic.Pointer[errorSinkRef]
+	// analyticsMeter, when set, receives one observation per completed
+	// response for an app whose analytics are switched on (analytics.go,
+	// spec 2026-09-07 §3.3), and analyticsOn is that switch map keyed
+	// sqid+"/"+app. Both are atomic for the same reason usageMeter is: the
+	// agent role arms the meter after construction, and the telemetry pass
+	// replaces the switch map while serving is underway. Nil meter or nil
+	// map = the edge observes nothing, which is every `carlos edge` box and
+	// every app nobody has switched on.
+	analyticsMeter atomic.Pointer[analyticsMeterRef]
+	analyticsOn    atomic.Pointer[map[string]bool]
 	// tunnels, when non-nil, is the reverse-channel hub (tunnel.go): remote
 	// hosts register on its reserved hostname and routes with Tunnel set are
 	// proxied over the channel they name. nil = tunnel serving not configured
@@ -1368,6 +1378,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if ob.status >= 500 && (answered == nil || !*answered) {
 				e.emitEdgeError(up.route, r, ob.status)
 			}
+			e.observeAnalytics(up.route, r, ob, bytes)
 		}()
 	}
 

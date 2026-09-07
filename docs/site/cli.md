@@ -601,6 +601,21 @@ carlos errors --app hello --set-level warn
 read without changing the setting; `--set-level` changes it for the app.
 The same view is the Errors tab on the app's dashboard.
 
+### carlos analytics
+
+Page views, daily visitors, bytes served, top pages, top referers and named
+events, counted at the edge as it serves your app: no JavaScript, no cookie,
+no stored IP. Off until you turn it on, for one app or for the whole account.
+
+```sh
+carlos analytics --app hello --set-count edge
+carlos analytics --app hello --range 7d
+```
+
+`--range` is `today`, `7d` or `30d`; multi-day visitor totals are daily
+visitors summed. The same view is the Analytics tab on the app's dashboard,
+and the switch is on the Settings tab too.
+
 ### carlos store
 
 Object storage for an app. `create` declares that the app wants a bucket,

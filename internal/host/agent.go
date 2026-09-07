@@ -165,6 +165,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
@@ -446,7 +447,14 @@ func RunAgent(args []string) {
 		if errSink != nil {
 			e.EnableErrors(errSink)
 		}
-		go usageLoop(m.Drain)
+		// The analytics meter (spec 2026-09-07 §3.3): the edge counts
+		// pageviews per (account, app) while telemetryPass (fullPass and
+		// instancesLoop) keeps its switch map current, and usageLoop
+		// drains it into day objects on the same 5-minute tick as usage.
+		am := analytics.NewMeter(dataDir(), status.Label(readMachineID()), time.Now)
+		e.EnableAnalytics(am)
+		setAnalyticsSink(e.SetAnalyticsOn)
+		go usageLoop(m.Drain, am)
 	},
 		// Certificate issuance is a deployment-global duty, so it runs where
 		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
@@ -1506,6 +1514,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 			log.Printf("agent: fast converge reconcile: %v", err)
 		}
+		telemetryPass(ctx, store, reg)
 		runMovesPass(ctx, store)
 		// Folded once per pass and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
@@ -2005,6 +2014,7 @@ func instancesLoop(reg *registry.Registry) {
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
+		telemetryPass(ctx, store, reg)
 		runMovesPass(ctx, store)
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
 		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
