@@ -30,7 +30,9 @@ func TestClientIP(t *testing.T) {
 	if ip := clientIP(r); ip != "203.0.113.5" {
 		t.Fatalf("unverified: %q", ip)
 	}
-	r2 := r.WithContext(withHopVerified(r.Context()))
+	r2 := httptest.NewRequest("GET", "http://h/", nil)
+	r2 = r2.WithContext(withHopVerified(r2.Context()))
+	r2.RemoteAddr = "203.0.113.5:4444"
 	r2.Header.Set("X-Forwarded-For", "10.0.0.1, 198.51.100.7")
 	if ip := clientIP(r2); ip != "198.51.100.7" {
 		t.Fatalf("verified hop: %q", ip)
@@ -72,7 +74,13 @@ func TestEdgeObservesOnlyWhenSwitchedOn(t *testing.T) {
 	if len(m.snap()) != 0 {
 		t.Fatal("nothing is observed while the app is off")
 	}
-	e.SetAnalyticsOn(map[string]bool{release.OpsAccount + "/web": true})
+	on := map[string]bool{release.OpsAccount + "/web": true}
+	e.SetAnalyticsOn(on)
+	// The switch map is copied, so a caller may keep writing to its own:
+	// the edge reads its copy from every serving goroutine without a lock,
+	// and a shared map would be a fatal concurrent map read-and-write.
+	delete(on, release.OpsAccount+"/web")
+	on["scribble"] = true
 	get("/pricing?x=1", map[string]string{"Referer": "https://news.ycombinator.com/item?id=1", "User-Agent": "Mozilla/5.0 Safari", "Sec-Fetch-Dest": "document"})
 	obs := m.snap()
 	if len(obs) != 1 {
@@ -88,9 +96,16 @@ func TestEdgeObservesOnlyWhenSwitchedOn(t *testing.T) {
 	if !m.snap()[1].Prefetch {
 		t.Fatal("prefetch header must be carried")
 	}
+	// A speculation-rules prerender arrives as Sec-Purpose:
+	// prefetch;prerender with Sec-Fetch-Dest: document — a pageview
+	// nobody looked at unless the first token is matched.
+	get("/y", map[string]string{"Sec-Purpose": "prefetch;prerender", "Sec-Fetch-Dest": "document"})
+	if !m.snap()[2].Prefetch {
+		t.Fatal("prefetch;prerender is a prefetch")
+	}
 	e.SetAnalyticsOn(nil)
 	get("/", nil)
-	if len(m.snap()) != 2 {
+	if len(m.snap()) != 3 {
 		t.Fatal("switching off stops observation")
 	}
 }
