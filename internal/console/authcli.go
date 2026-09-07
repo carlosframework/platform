@@ -772,6 +772,23 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/revoke", svcrole.Allow(svcrole.Admin), s.handleAPIScanRevoke)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/sweep", svcrole.Allow(svcrole.Admin), s.handleAPIScanSweep)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/enforce", svcrole.Allow(svcrole.Admin), s.handleAPIScanEnforce)
+	// The relay family (internal/console/apirelay.go, relay spec §5): the
+	// platform STUN/TURN relay's app-facing doors. enable/status/disable are
+	// the member's own verbs — declaring, inspecting and ending the app's own
+	// relay estate is not an authority over anything but that app, unlike the
+	// object store's grant. adopted is the member's cutover ack for a
+	// TCP-address route this platform cannot restart. Literal segments under
+	// .../relay, same as store's, so no app or host name can reach them.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay", svcrole.Allow(svcrole.Admin), s.handleAPIRelayEnable)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/relay", svcrole.Allow(svcrole.Admin), s.handleAPIRelayGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay/disable", svcrole.Allow(svcrole.Admin), s.handleAPIRelayDisable)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay/adopted", svcrole.Allow(svcrole.Admin), s.handleAPIRelayAdopted)
+	// rotate is the ONE relay door with no {account} segment: it moves a
+	// REGION's issuer pointer and re-issues every app enabled there, an
+	// authority over the deployment's key material (RelayOperators, server.go)
+	// rather than over any one tenant's app. apiRelayOperator is its whole
+	// gate.
+	s.cliRoute("POST /api/cli/relay/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIRelayRotate)
 	// `carlos system` (apisystemupdate.go and apisystem.go, spec §5) — the
 	// deployment-wide doors. No {account} segment, so no service credential
 	// can be scoped to them at all. Two families sit here: the operator's

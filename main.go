@@ -77,6 +77,8 @@ func main() {
 		runEconomics(args)
 	case "store":
 		runStore(args)
+	case "relay":
+		runRelay(args)
 	case "email":
 		runEmail(args)
 	case "logs":
@@ -179,6 +181,8 @@ Your apps — ship and run software on a CARLOS deployment
                    --host or --environment narrows it, --dry-run names the set
   schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage for an app: create | status | grant | rotate
+  relay           the platform STUN/TURN relay: serve (what the unit runs)
+                   and keygen (mint a region master)
   email           tenant email sending: enable | domains add | status | test |
                    credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version

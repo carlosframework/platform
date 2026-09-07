@@ -27,3 +27,8 @@ output "ami_id" {
   description = "Resolved AMI id (most recent matching image) — reusable by sibling boxes in the same root."
   value       = data.aws_ami.debian_arm64.id
 }
+
+output "vpc_cidr" {
+  description = "CIDR of the VPC the host lives in — the value for CARLOS_RELAY_DENY_CIDRS on a box that runs the relay."
+  value       = data.aws_vpc.host.cidr_block
+}

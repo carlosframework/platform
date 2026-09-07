@@ -718,6 +718,76 @@ loud failure beats a pass that silently finds nothing forever.
 Wiring an engine is not the same as switching scanning on. The deployment-wide
 switch is `carlos system antivirus` — see [carlos system](#carlos-system).
 
+### carlos relay
+
+A STUN and TURN relay the platform runs for your app's WebRTC calls, so a
+browser can find its public address and, when two networks cannot reach
+each other directly, relay through the deployment instead of a third party.
+
+```sh
+carlos relay enable --app meet
+carlos relay status --app meet
+```
+
+`enable` turns it on for one app and delivers `CARLOS_RELAY` to the app's
+config: a base64-wrapped JSON list of regions, each with its ICE server URLs,
+a key and a username suffix. The app mints a TURN credential per call from
+the key (see the relay design spec, §2). `status` shows what was issued,
+which routes have picked it up, and the health of each region's relay,
+none of which needs box access. `disable` removes it; every allocation the
+app holds ends on the relays' next authority read, within a minute.
+`adopted --host <route>` is how a member tells the platform that a
+TCP-address route it restarted by hand now runs the new key — `status` names
+the routes waiting on that, since they are the one shape this platform
+cannot restart for you. `rotate --region <r>` is the operator's verb after
+staging a new master; `keygen` prints one. `serve` is the unit's entry point
+and not a thing to run by hand.
+
+`keygen` prints one line — a key id, a key, and `-` for "no retirement date"
+— for a region's master key. Stage that line in `/etc/carlos/relay-masters`
+on the region's boxes, mode 0640, root-owned, group `carlos`. The console
+needs the same key in a different shape: set its
+`CARLOS_RELAY_MASTERS_<REGION>` secret to `<kid>:<key>[,<kid>:<key>]`, the
+list form being what a rotation needs while two masters are live. The region
+name is uppercased with hyphens as underscores, since variable names refuse
+hyphens. The key is printed once and stored nowhere by this command. Adding
+a master to that secret issues nothing on its own — `rotate` is what moves
+the region onto it, and it refuses until every live relay there reports the
+new key id, so a rotation cannot mint credentials nothing can verify.
+
+Know what that console copy exposes before you stage it. The console holds
+every region's master as sealed config so it can derive an app's keys.
+Sealed config is decryptable on every host, so a compromised host can read
+every region's master and, with a master, mint credentials for any app in
+that region, present and future, until the operator rotates. Per-region
+masters mean a relay box holds only its own region's, and rotating one
+region recovers that region.
+
+Four console variables turn the relay on for a deployment.
+`CARLOS_RELAY_REGIONS` is a comma-separated list of the regions that run
+one, in the order an app hands them to the browser; unset means this
+deployment has no relay, and `enable` refuses with a sentence naming the
+variable. `CARLOS_RELAY_OPERATORS` is the addresses allowed to run
+`rotate`. `CARLOS_RELAY_MASTERS_<REGION>` carries the masters themselves as
+`<kid>:<key>[,<kid>:<key>]`, the region uppercased with hyphens as
+underscores. `CARLOS_PLATFORM_DOMAIN` is the domain under which
+`relay.<region>.` resolves; unset, it defaults to the apps domain with its
+first label dropped, which is an inference to verify against your own DNS
+rather than assume. The rest is infrastructure: the `A` record for
+`relay.<region>.<domain>` and the security group's `relay = true` are staged
+in the deployment's Terraform, region by region. Arm platform boxes only —
+a fleet box is the customer's own hardware, and a master staged there mints
+credentials for every app in the region.
+
+`serve` is what `carlos-relay.service` execs. The unit only starts on a box
+that has a masters file, so a box with no key never listens; a box with one
+answers STUN to anyone and TURN to credentials an enabled app minted. It
+reads its configuration from `/etc/carlos/host.env`:
+`CARLOS_RELAY_PUBLIC_IP` (the address it advertises, when IMDS cannot say),
+`CARLOS_RELAY_DENY_CIDRS` (peer ranges it refuses, on top of the private
+ones it always refuses), `CARLOS_AWS_REGION`, `CARLOS_RELAY_MASTERS_PATH`,
+and the `CARLOS_RELAY_LIMIT_*` family.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one
