@@ -2430,7 +2430,7 @@ func TestAPITelemetryPutSetsLogLevel(t *testing.T) {
 	if status != http.StatusForbidden && status != http.StatusNotFound {
 		t.Fatalf("instance token PUT = %d %s", status, body)
 	}
-	op := operateToken(t, fx) // see note below
+	op := serviceToken(t, fx.st, OpsAccountID, "ops", "titogo", svcrole.Operate)
 	status, _, body = rawReq(t, http.MethodPut, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/telemetry", op, `{"errors":{"log_level":"warn"}}`)
 	if status != http.StatusOK {
 		t.Fatalf("PUT = %d %s", status, body)
@@ -3190,7 +3190,7 @@ func (s *apiSession) errorsGet(ctx context.Context, a apiAcct, app string, query
 }
 
 func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, body any) error {
-	status, resp, err := s.sendJSON(ctx, http.MethodPut, apiPath(a, app, "/telemetry"), body) // use apimode.go's existing JSON-body sender; name it as it is there
+	status, resp, err := s.putJSON(ctx, apiPath(a, app, "/telemetry"), body)
 	if err != nil {
 		return err
 	}
