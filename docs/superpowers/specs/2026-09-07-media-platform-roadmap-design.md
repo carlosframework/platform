@@ -1,18 +1,19 @@
 # Media on CARLOS: a staged roadmap
 
-**Date:** 2026-09-07, revision 4
+**Date:** 2026-09-07, revision 5
 **Status:** rulings taken. Paul ruled on all eleven decisions in §7 on
 2026-09-07; each is marked **(ruling)**. Everything not so marked is a
 **(decision)** that a stage spec may overturn cheaply.
 
 Brainstormed with Claude from discussions #107, #112 and #113 and the
-requirements the Meet session sent on 2026-09-07. Reviewed three times
+requirements the Meet session sent on 2026-09-07. Reviewed four times
 by GPT-6 via Codex, independently of the author: revision 1's 27
 findings are in `CODEX-FINDINGS-MEDIA.md`, revision 2's 14 in
 `CODEX-FINDINGS-MEDIA-R2.md`, revision 3's 9 in
-`CODEX-FINDINGS-MEDIA-R3.md`, all unedited. Each place a finding changed
-the text is marked **(codex N)**, **(codex R2-N)** or **(codex R3-N)**.
-§10 names the two parts declined.
+`CODEX-FINDINGS-MEDIA-R3.md`, revision 4's 8 in
+`CODEX-FINDINGS-MEDIA-R4.md`, all unedited. Each place a finding changed
+the text is marked **(codex N)**, **(codex R2-N)**, **(codex R3-N)** or
+**(codex R4-N)**. §10 names the two parts declined.
 
 This is a roadmap, not an implementation spec. Each stage below gets its
 own design and plan when it is picked up. The roadmap exists so the first
@@ -54,11 +55,13 @@ and corrected where the reviews found the citations wrong.
   a per-region secret changes it. **(codex R2-2)**
 - **The store already scans.** `internal/objstore` has a ClamAV scanner,
   a resumable sweep that tags every object with a verdict, a scan queue
-  of one object per item under the app's own prefix, and a `Deny` on
-  `GetObject` for objects tagged infected, written into the store user's
-  policy (`internal/objstore/aws.go:211`). There is no upload hook by
-  design; the sweep counts what it has not seen. Any new reader of the
-  bucket must carry the same deny, or it is a bypass. **(codex 4, 26)**
+  of one object per item under the app's own prefix, and, when a store's
+  scan block has enforcement on, a `Deny` on `GetObject` for objects
+  tagged infected, written into the store user's policy
+  (`internal/objstore/aws.go:211`, `objstore.go:82`). There is no upload
+  hook by design; the sweep counts what it has not seen. Any new reader
+  of the bucket must carry the same deny whenever the store user does,
+  or it is a bypass. **(codex 4, 26, R4-8)**
 - **The edge cannot read a store bucket.** The region host role is scoped
   to the deployment bucket and its own region's data bucket
   (`infra/modules/region-host/main.tf:106`, residency argument in the
@@ -111,8 +114,13 @@ and corrected where the reviews found the citations wrong.
   capabilities. **(codex R2-13)**
 - **Wildcard certificates cover exactly two labels** under the apps
   domain (`internal/edge/wildcard.go:186`), and app names are
-  `^[a-z][a-z0-9-]{0,31}$` (`internal/release/release.go:239`), so any
-  one-label media name is also a valid app name. **(codex 24, R2-10)**
+  `^[a-z][a-z0-9-]{0,31}$` (`internal/release/release.go:239`), so a
+  one-label media name for any app of up to 26 characters is also a
+  valid app name, and an app name may end in a hyphen, which a DNS
+  label may not (`internal/provision/provision.go:223`). Hostnames in
+  the account namespace are also claimed by the instances door
+  (`internal/console/apiinstances.go:571`), which lets an app take any
+  unclaimed label, not only its own name. **(codex 24, R2-10, R4-4, R4-5)**
 - **The fleet is small ARM.** Four production regions on Graviton
   `t4g.small`, one `t4g.medium`, burstable at a 20% per-vCPU baseline
   with the same two vCPUs on both sizes; the medium adds memory, not
@@ -299,9 +307,11 @@ ruling 11)**
 
 ### Stage 1: `kind:media`, the serving class
 
-A fourth route kind that serves an app's store bucket through the edge,
-cached, with the three doors of §2. This is piece A of #107 with its
-open questions answered.
+A new serving class, the fourth app-mintable route kind beside
+`instance`, `service` and `static` (the edge also dispatches the
+platform's own `status`), that serves an app's store bucket through the
+edge, cached, with the three doors of §2. This is piece A of #107 with
+its open questions answered. **(codex R4-8)**
 
 **What an app sees.** `carlos media enable` writes an additive `media`
 block into `store.json` (prefix, allowed regions, key ids, hostname)
@@ -309,15 +319,20 @@ and mints `media-<app>.<sqid>.<apps domain>`, one label so the account
 wildcard already covers it. **(codex 24)** Because `media-<app>` is
 also a valid app name, the hostname is a **media-host claim** of its
 own, owned by the source app and recorded in the account, not an app
-row: the claim accepts `media-` plus any valid app name (up to 38
-characters, well inside a DNS label), is taken atomically at enable,
-and is released at disable. New app names and renames check the claim
-table and are refused for a name a media host holds; enabling media is
-refused, with the error saying so, for an app whose `media-<x>` is an
-existing app's name until the operator renames one. The shared
-`release.ValidApp` grammar is not narrowed, because existing manifests
-and channel pointers parse through it. **(codex R2-10, R3-4)** The app
-writes objects under `<prefix>/public/` or
+row. It is one entry in the account's hostname namespace, and every
+door that acquires a hostname there consults it: new app names,
+renames, and the instances door that lets an app take an unclaimed
+label. Enable is refused, with the error saying so, when `media-<x>`
+is already an app's name or an existing route or instance host, and
+those doors refuse a label a media claim holds; the acquisitions are
+serialised on the claim so two racing requests cannot both win. An app
+whose name ends in a hyphen cannot form a DNS label with `media-`
+prefixed and is refused enable before any claim or grant is written,
+with the error saying to rename. The generated label can be up to 38
+characters, inside a DNS label; the shared `release.ValidApp` grammar
+is not narrowed, because existing manifests and channel pointers parse
+through it. **(codex R2-10, R3-4, R4-4, R4-5)** The app writes objects
+under `<prefix>/public/` or
 `<prefix>/protected/` with the store credentials it already has, and
 forms URLs:
 
@@ -419,13 +434,15 @@ That is one serialiser with the state to refuse, which a conditional
 write against the manifest is not: an expired worker with no successor
 would find the manifest's ETag unchanged and its `If-Match` would
 succeed. The serving path reads derived output only through a committed
-manifest, with one exception: the edge that computed a synchronous
-transform may serve those bytes to the request that caused it while its
-publish is in flight, and no other edge sees them until the manifest
-does. Purge, an infected verdict, cancellation and app deletion each
-bump the generation in the registry, so a late commit is refused by the
-door. Attempt keys are swept. This lives in stage 1 because both later
-stages need it and neither may reinvent it. **(codex 17, R2-7, R3-2)**
+manifest, **with no exception**: a synchronous transform's first
+requester waits for the publish door's answer and receives the bytes
+only if it was 200, because an attempt that stalled past its lease or
+across an infected verdict must not reach even the request that caused
+it. One console round trip on a first miss is the cost. Purge, an
+infected verdict, cancellation and app deletion each bump the
+generation in the registry, so a late commit is refused by the door.
+Attempt keys are swept. This lives in stage 1 because both later stages
+need it and neither may reinvent it. **(codex 17, R2-7, R3-2, R4-3)**
 
 **Residency, enforced.** The `media` block names the regions allowed to
 serve and cache the app's media. The bucket policy grants only those
@@ -612,10 +629,12 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
   bumps the incarnation in the record, which ends existing allocations
   and makes every outstanding credential fail, and the incarnation is
   never reused across deletion or name reuse. A relay whose authority
-  record is older than fifteen minutes refuses new allocations, the
-  same lease rule the edge applies to media. Rotation is a new region
-  master and a re-render of every enabled app's config. **(codex 13,
-  R2-2, R3-3; ruling 8)**
+  record is older than fifteen minutes refuses new allocations **and
+  terminates the ones it is carrying**, the same lease rule the edge
+  applies to media: a disable the relay never heard about must not
+  outlive the outage by the length of a credential. Rotation is a new
+  region master and a re-render of every enabled app's config.
+  **(codex 13, R2-2, R3-3, R4-6; ruling 8)**
 - **What that does and does not protect.** Per-region masters mean a
   relay box holds no other region's master. They do not mean a
   compromised host learns nothing about other regions: sealed config is
@@ -670,22 +689,37 @@ about sixty room-hours a month, since both are dominated by bandwidth.
   of its own, `sfu.<region>.<platform domain>`, with TLS terminated by
   the edge on that box and the upgrade proxied to LiveKit. The browser
   reaches it directly, never through the app's route, so an app on a
-  tunnel-backed host still joins SFU rooms. TCP 7881 and UDP 50000 to
-  60000 are opened directly, the same shape as the relay. **(codex R3-5)**
-- **Tenant boundary.** The platform holds LiveKit's API key and secret;
-  no app ever does. Rooms are named `<account>/<app>/<incarnation>/
-  <room>` and only the platform mints tokens: the app calls `POST
+  tunnel-backed host still joins SFU rooms. Port 7880 is reachable only
+  from that proxy. TCP 7881 and UDP 50000 to 60000 are opened directly,
+  the same shape as the relay. **(codex R3-5)**
+- **Tenant boundary, enforced at admission.** The platform holds
+  LiveKit's API key and secret; no app ever does. Rooms are named
+  `<account>/<app>/<incarnation>/<room>` and only the platform mints
+  tokens: the app's backend calls `POST
   /a/<sqid>/apps/<app>/media/sfu/token` with its route credential,
   naming a room, a participant identity and grants, and the door
   prefixes the room, caps the grants to that app's namespace, signs a
-  token with a ten-minute life, and returns it. Participants refresh
-  through the same door, so removal is the app declining to refresh
-  plus the door calling LiveKit's remove-participant, and a removed
-  identity is held on a per-room deny list the door checks on refresh
-  and on LiveKit's participant-joined webhook, so an old token cannot
-  restore access. Management operations are the door's, scoped to the
-  app's rooms. The 4b gate includes a cross-app room name refused and a
-  remove-then-rejoin refused. **(codex R3-6)**
+  ten-minute token, and returns it for the app to hand to its browser.
+  **The proxy in front of 7880 is the admission gate**: on every join
+  and reconnect it verifies the token, checks the room's revocation
+  list, and only then opens the upstream connection, serialised against
+  removals so a rejoin cannot race a removal. LiveKit's own token
+  refresh for connected clients does not matter, because admission is
+  keyed on identity and room against platform state, not on a token
+  being unexpired. Removal is an app-to-platform door that records the
+  revocation, calls LiveKit's remove-participant, and has the proxy drop
+  that participant's signalling connection, which ends the session
+  without waiting for anything the client does. Webhooks are for
+  observation and reconciliation, never enforcement. Management
+  operations are the door's, scoped to the app's rooms. **(codex R3-6,
+  R4-1, R4-2)**
+- **No third-party defaults.** Stock LiveKit hands participants Google's
+  and Twilio's STUN servers when none are configured and uses them for
+  its own external-IP discovery. The platform's LiveKit is configured
+  with the stage 4a relay as its only STUN and TURN, for the server's
+  discovery and the client ICE configuration alike, and the 4b gate
+  runs a call with all third-party network access blocked to prove no
+  fallback remains. This is why 4b follows 4a. **(codex R4-7)**
 - **Recording and ingest are separate LiveKit services** and are
   deferred until asked for, with their prerequisites named now so the
   launch box is not mistaken for them: LiveKit Egress needs Redis to
@@ -870,9 +904,13 @@ failing, then playback working. **(codex 27, R3-9)**
   and a public object moved to `protected/`, both stop being served by
   a disconnected edge within fifteen minutes; an edge outside the
   allowed regions refuses to fill; a late commit from a worker whose
-  lease expired with no successor is refused by the publish door; an
-  app named `media-<x>` created before enable keeps working and enable
-  for `<x>` is refused with the right error. Then: a public hit served from
+  lease expired with no successor is refused by the publish door, and
+  the request that caused a stalled synchronous transform receives no
+  bytes; an app named `media-<x>` created before enable keeps working
+  and enable for `<x>` is refused with the right error; an instance
+  host `media-<x>` taken by another app before enable, and one
+  attempted after, are each refused in the right direction; an app
+  name ending in a hyphen is refused enable. Then: a public hit served from
   a second region's cache, one object reached both by the app's check
   and by a capability, an HLS playlist and its segments loading under
   one capability, and a 2 GB MP4 seeking in a browser through a
@@ -891,14 +929,17 @@ failing, then playback working. **(codex 27, R3-9)**
   a credential minted for one app refused for another; a credential
   minted before a disable refused after re-enable, and the allocation
   it held ended; a relay with an authority record older than fifteen
-  minutes refusing a new allocation; a relay permission to a private
+  minutes refusing a new allocation and ending one already carrying
+  traffic; a relay permission to a private
   address refused; the three meters moving on the account's usage line;
   a 443-only network failing the way the docs say it will.
 - **Stage 4b**: a token minted for one app refused for another app's
-  room; a participant removed by the app unable to rejoin with its old
-  token; a browser on an app served from a tunnel-backed host joining
-  an SFU room; an eight-person room's egress appearing on the account's
-  usage line.
+  room; a participant removed by the app dropped within a second and
+  unable to rejoin with its old token or a LiveKit-refreshed one, with
+  the webhook delayed and then lost; a browser on an app served from a
+  tunnel-backed host joining an SFU room; a call completing with all
+  third-party network access blocked from the SFU box; an eight-person
+  room's egress appearing on the account's usage line.
 
 ## 10. Findings not accepted
 
@@ -911,7 +952,7 @@ failing, then playback working. **(codex 27, R3-9)**
   tenant reports a 443-only network, because it changes the fleet's
   networking for every box to serve a case nobody has hit yet.
 
-Every revision-2 and revision-3 finding was accepted.
+Every revision-2, revision-3 and revision-4 finding was accepted.
 
 ## 11. Amendments to existing specs
 
@@ -926,6 +967,7 @@ Every revision-2 and revision-3 finding was accepted.
 - `infra/modules/region-host/main.tf:6` header: residency by
   construction now has a named exception, the per-region media bucket
   policy, and the exception is itself region-scoped.
-- The console's name-claim gate (`internal/console/server.go:2904`):
-  new app names and renames consult the media-host claim table. The
-  `release.ValidApp` grammar is unchanged. **(codex R3-4)**
+- The console's name-claim gate (`internal/console/server.go:2904`) and
+  the instances door (`internal/console/apiinstances.go:571`): new app
+  names, renames and instance hosts consult the media-host claim table.
+  The `release.ValidApp` grammar is unchanged. **(codex R3-4, R4-4)**
