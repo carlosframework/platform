@@ -593,6 +593,16 @@ func (s *Server) registerCLIRoutes() {
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)
+	// The errors read (`carlos errors`, apierrors.go) — the logs door's twin,
+	// over the same window from the other end: the same gate, the same roles,
+	// and an app token may read its own app's errors for the same reason it
+	// may read its own logs.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/errors", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIErrors)
+	// The telemetry SETTINGS write, Operate only and deliberately narrower
+	// than the read beside it: this decides what counts as an error for the
+	// app's owner, and a credential the app itself holds must not be able to
+	// widen or narrow what its owner is shown.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/telemetry", svcrole.Allow(svcrole.Operate), s.handleAPITelemetryPut)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceCreate)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceGet)
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
