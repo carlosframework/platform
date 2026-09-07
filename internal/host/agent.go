@@ -439,6 +439,13 @@ func RunAgent(args []string) {
 		setUpstreamSource(e.UpstreamStates)
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
+		// Same arming point as the meter: the edge observes an upstream 5xx
+		// on the serving path and files it here (spec 2026-09-07 §3.2), and
+		// errshipLoop above ships what this fills. Guarded, because a typed
+		// nil inside the interface would NOT be nil to the edge.
+		if errSink != nil {
+			e.EnableErrors(errSink)
+		}
 		go usageLoop(m.Drain)
 	},
 		// Certificate issuance is a deployment-global duty, so it runs where

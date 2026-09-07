@@ -48,6 +48,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -121,6 +122,9 @@ type Edge struct {
 	// tunnelLoop attaches via the ready hook — serving may already be
 	// underway.
 	usageMeter atomic.Pointer[UsageMeter]
+	// errSink, when set, receives edge-observed errors (an upstream 5xx)
+	// — spec 2026-09-07 §3.2. Nil disables emission; nothing else changes.
+	errSink atomic.Pointer[errorSinkRef]
 	// tunnels, when non-nil, is the reverse-channel hub (tunnel.go): remote
 	// hosts register on its reserved hostname and routes with Tunnel set are
 	// proxied over the channel they name. nil = tunnel serving not configured
@@ -320,6 +324,44 @@ func (e *Edge) EnableTunnels(hub *TunnelHub) {
 // hook); the bare `carlos edge` role never calls it, so pure-proxy edges
 // meter nothing. Safe to call after serving has started (atomic).
 func (e *Edge) EnableUsage(m *UsageMeter) { e.usageMeter.Store(m) }
+
+// ErrorSink is where the edge files an error it observed on the serving
+// path. apperr.Sink satisfies it; the interface lives here so this package
+// depends on the contract, not the buffer.
+type ErrorSink interface {
+	Add(acct, app string, r apperr.Record)
+}
+
+type errorSinkRef struct{ ErrorSink }
+
+// EnableErrors wires the error sink in. Called once at startup by the
+// agent; nil is a valid no-op.
+func (e *Edge) EnableErrors(s ErrorSink) {
+	if s == nil {
+		e.errSink.Store(nil)
+		return
+	}
+	e.errSink.Store(&errorSinkRef{s})
+}
+
+// emitEdgeError files one edge-observed 5xx for rt. The path is sanitised
+// (query and token segments off) before it becomes the record's name.
+func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int) {
+	ref := e.errSink.Load()
+	if ref == nil {
+		return
+	}
+	path := apperr.SanitizePath(r.URL.Path)
+	ref.Add(release.RouteAccount(rt), rt.App, apperr.Record{
+		Host:    rt.Host,
+		Source:  apperr.SourceEdge,
+		Kind:    apperr.KindHTTP,
+		Name:    fmt.Sprintf("%d %s %s", status, r.Method, path),
+		Path:    path,
+		Status:  status,
+		Release: rt.Version,
+	})
+}
 
 // armStoreDoor builds (or clears) the fleet store door from whatever is
 // configured now. Called from both EnableStatic and EnableTunnels because the
@@ -1218,15 +1260,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Meter every route this box serves except the platform's own status
-	// host (not billable) — wrapping w here, once, before the upgrade/cache
-	// branching below, is what makes all three dispatch shapes (hibernating,
-	// cacheable, plain) plus the upgrade path count through this single
-	// site: the defer fires after whichever branch actually served the
-	// request. Deliberately placed after the tunnel-hostname and store-door
-	// returns above (edge.go:531-544) — that hostname isn't a registry
-	// route, so up.route isn't defined yet there, and neither one is
-	// billable traffic.
+	// Observe every route this box serves except the platform's own status
+	// host (not billable, and not a member's app) — wrapping w here, once,
+	// before the upgrade/cache branching below, is what makes all three
+	// dispatch shapes (hibernating, cacheable, plain) plus the upgrade path
+	// pass through this single site: the defer fires after whichever branch
+	// actually served the request. Deliberately placed after the
+	// tunnel-hostname and store-door returns above (edge.go:531-544) — that
+	// hostname isn't a registry route, so up.route isn't defined yet there,
+	// and neither one is billable traffic.
+	//
+	// The observing writer is installed UNCONDITIONALLY now (spec
+	// 2026-09-07 §3.3) — the usage meter is one of its two consumers, the
+	// errors sink the other — because a box that meters nothing still has
+	// errors to file. Meter and sink are each nil-safe, so a pure-proxy
+	// `carlos edge` pays one wrapper and no more.
 	//
 	// hopped is the ATTRIBUTION half of the backhaul egress ruling
 	// (2026-08-24): a request that arrived over a verified hop is metered
@@ -1238,10 +1286,26 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// about the wrapper stack moves for this — recorder above the
 	// compressor, this counter below it — because the annotation changes
 	// WHAT is written at drain, never WHERE the bytes are counted.
-	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
-		var bytes int64
-		w = &countingWriter{ResponseWriter: w, n: &bytes}
-		defer func() { m.Record(up.route, 1, bytes, hopped) }()
+	var bytes int64
+	ob := &countingWriter{ResponseWriter: w, n: &bytes}
+	w = ob
+	var answered *bool
+	if up.hibernating {
+		// The activator marks the wake-path 503s it writes itself
+		// (MarkAnswered, answered.go); those are already the member's
+		// platform log error and are not filed again as edge errors
+		// (spec §3.2, "exactly once").
+		r, answered = WithAnswerFlag(r)
+	}
+	if up.route.Kind != "status" {
+		defer func() {
+			if m := e.usageMeter.Load(); m != nil {
+				m.Record(up.route, 1, bytes, hopped)
+			}
+			if ob.status >= 500 && (answered == nil || !*answered) {
+				e.emitEdgeError(up.route, r, ob.status)
+			}
+		}()
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
