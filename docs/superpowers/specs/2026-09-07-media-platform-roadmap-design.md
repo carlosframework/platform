@@ -610,11 +610,13 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
 
 - **Ingress.** UDP 3478 and a relay allocation range (49152 to 65535)
   opened in the region security group and configured as the allocator's
-  only range; TCP 3478 and TLS 5349 for networks that block UDP. The
-  relay advertises the box's public Elastic IP. TURN over TLS on 443
-  would need a second address on the box because 443 is the edge's;
-  version one does not provide it and the docs say a 443-only network
-  is the remaining case that fails. **(codex 15)**
+  only range; TCP 3478 for networks that block UDP. The relay advertises
+  the box's public Elastic IP. **No TURN over TLS in version one**
+  (Paul, 2026-09-07, stage 4a spec ruling 4): 5349 needs certificate
+  issuance for a non-HTTP listener, which is its own small design, and
+  443 would need a second address on the box because 443 is the edge's.
+  The docs say a network that blocks 3478 is the remaining case that
+  fails. **(codex 15; amended by the stage 4a spec)**
 - **Credentials, scoped per app and per region.** Each region has a
   relay master key. At `carlos relay enable` the instance receives,
   sealed through `config.json`, one derived key per allowed region:
@@ -622,16 +624,22 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
   `CARLOS_RELAY_KEYS` alongside `CARLOS_RELAY_URLS`. The app mints TURN
   REST credentials per call, `username =
   expiry:account:app:incarnation`, `credential = HMAC(derived key,
-  username)`, with a one-hour maximum. The relay holds a **relay
-  authority record** it syncs from the route table the way the edge
-  syncs routes: for each enabled app, its allowed regions and current
-  incarnation. On a request it parses the username, refuses it unless
-  the app is enabled and the incarnation matches the record, re-derives
-  the key from its own region master and the username's fields, and
-  verifies. Verification is local and per-app metering is real. Disable
-  bumps the incarnation in the record, which ends existing allocations
-  and makes every outstanding credential fail, and the incarnation is
-  never reused across deletion or name reuse. A relay whose authority
+  username)`, with a four-hour maximum (Paul, 2026-09-07, stage 4a
+  spec ruling 1; the relay ends the allocation at expiry, so one hour
+  would end any longer call). The exact wire shape, a base64-wrapped
+  JSON `CARLOS_RELAY` with a platform-supplied username suffix and a
+  key id, is the stage 4a spec's §2. The relay holds a **relay
+  authority record**, `control/relay.json`, rebuilt by the console from
+  per-app relay records and read by every relay every minute: for each
+  enabled app, its regions and current incarnation. On a request it
+  parses the username, refuses it unless the app is enabled and the
+  incarnation matches the record, re-derives the key from its own
+  region master and the username's fields, and verifies. Verification
+  is local and per-app metering is real. Disable removes the app from
+  the record, which ends existing allocations and makes every
+  outstanding credential fail; re-enable draws a new random
+  incarnation, so nothing minted before a disable ever works again and
+  nothing is reused across deletion or name reuse. A relay whose authority
   record is older than fifteen minutes refuses new allocations **and
   terminates the ones it is carrying**, the same lease rule the edge
   applies to media: a disable the relay never heard about must not
@@ -641,27 +649,39 @@ box, built on `pion/turn`, pure Go, in the same binary as the edge, a
 - **What that does and does not protect.** Per-region masters mean a
   relay box holds no other region's master. They do not mean a
   compromised host learns nothing about other regions: sealed config is
-  decryptable on every host (§1), so a compromised host can read every
-  enabled app's derived keys for every region, exactly as it can read
-  every app's store keys today. Relay keys are no worse than the secrets
-  the platform already delivers this way, and no better. A short-lived
-  issuance API would narrow that and is the alternative if it is ever
-  wanted. **(codex R2-2)**
+  decryptable on every host (§1), and the console must hold every
+  region's master as sealed config to derive app keys, so **a
+  compromised host can read every region's master** and mint for any
+  app in any region, present and future, until the operator rotates
+  (Paul, 2026-09-07, stage 4a spec ruling 3). That is wider than the
+  derived-key exposure alone, and it is stated in those words in the
+  operator docs. Rotation of one region recovers that region. A design
+  where only a region's boxes ever hold its master, the relay deriving
+  and writing app keys itself, is filed as the tightening. **(codex
+  R2-2; amended by the stage 4a spec)**
 - **Policy and limits.** Peer permissions refuse loopback, link-local,
-  RFC 1918, the VPC's ranges and the relay's own addresses. Allocations,
+  RFC 1918, the VPC's ranges and the box's private addresses; the box's
+  own Elastic IP is reachable, but only on ports holding a live relay
+  allocation, so two clients on one relay can reach each other and
+  nothing else on the box is exposed. Allocations,
   allocation rate, bandwidth and lifetimes are bounded per app, per
   account and per box. Established allocations end when their
   credential expires or the app is disabled. These are operational
   limits in 4a; commercial quotas wait for measurement. **(codex 14)**
-- **Placement.** `CARLOS_RELAY_URLS` lists the allowed regions with the
-  instance's own first. The browser gathers candidates from all of them
+- **Placement.** The app's `CARLOS_RELAY` lists its regions in the
+  console's order, one list for the whole app, since placement names
+  are not regions and an app may have several placements (stage 4a
+  spec). The browser gathers candidates from all of them
   and ICE nominates a working pair by its own procedures; that is not a
   lowest-latency guarantee and the roadmap does not claim one.
   Client-aware relay selection is a separate later decision.
   **(codex 15)**
-- **Metering.** Bytes received by the relay, bytes sent by it, and
-  inter-region bytes are three meters, per app, because they are billed
-  differently; the unit-economics spec gets the definitions. **(codex 26)**
+- **Metering.** Bytes forwarded from the client and bytes forwarded to
+  the client are two meters, per app, written by the relay to its own
+  metrics objects; the inter-region meter the first draft named, and
+  the account usage line, move to stage 5 with the usage view (Paul,
+  2026-09-07, stage 4a spec ruling 5). The unit-economics spec gets the
+  definitions. **(codex 26; amended by the stage 4a spec)**
 - **Custody language.** A platform relay is not egress under ruling 6:
   the recipient is the operator the team already trusts with its pages.
   A third-party relay is egress, and under doctrine §8 which third
@@ -929,14 +949,16 @@ failing, then playback working. **(codex 27, R3-9)**
   job for a non-Ireland bucket refused at the door; the ladder measured,
   not promised.
 - **Stage 4a**: a Meet call between two symmetric-NAT networks connecting
-  through the Ireland relay with a credential that expires in an hour;
-  a credential minted for one app refused for another; a credential
+  through the Ireland relay with a credential that expires in four
+  hours, and both browsers forced to relay connecting through it; a
+  credential minted for one app refused for another; a credential
   minted before a disable refused after re-enable, and the allocation
   it held ended; a relay with an authority record older than fifteen
   minutes refusing a new allocation and ending one already carrying
   traffic; a relay permission to a private
-  address refused; the three meters moving on the account's usage line;
-  a 443-only network failing the way the docs say it will.
+  address refused; the two meters moving in the relay's metrics object;
+  a network that blocks 3478 failing the way the docs say it will. The
+  full gate is the stage 4a spec's §7.
 - **Stage 4b**: a token minted for one app refused for another app's
   room; a participant removed by the app dropped within a second and
   unable to rejoin with its old token or a LiveKit-refreshed one, with
@@ -966,8 +988,9 @@ Every finding from revisions 2 to 5 was accepted.
   for apps; the platform's own relay and SFU units are the exception and
   are specified in stage 4.
 - `2026-08-11-unit-economics-design.md`: a media section, at stage 1
-  for served bytes, at 4a for the three relay meters, at 4b for SFU
-  egress.
+  for served bytes, at 4a for the two relay meters (bytes forwarded in
+  each direction), at stage 5 for the inter-region meter and the usage
+  line, at 4b for SFU egress.
 - `infra/modules/region-host/main.tf:6` header: residency by
   construction now has a named exception, the per-region media bucket
   policy, and the exception is itself region-scoped.
