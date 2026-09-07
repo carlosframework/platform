@@ -166,6 +166,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -232,8 +233,10 @@ func RunAgent(args []string) {
 	// it away is deliberate and cheap (neither branch makes a call), and it
 	// asks precisely the question logshipLoop will ask again for itself.
 	var logSink *applog.Sink
+	var errSink *apperr.Sink
 	if _, _, err := openStatusStore(context.Background(), os.Getenv); err == nil {
 		logSink = applog.NewSink(status.Label(readMachineID()), time.Now)
+		errSink = apperr.NewSink(status.Label(readMachineID()), time.Now)
 	}
 
 	cfg, err := activator.ConfigFromEnv()
@@ -382,6 +385,9 @@ func RunAgent(args []string) {
 	go fastConvergeLoop(reg, svc, sd)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
+	}
+	if errSink != nil {
+		go errshipLoop(errSink, status.Label(readMachineID()))
 	}
 	go statusLoop(reg)
 	// The memory early-warning (memory-pressure spec §2.4): per box, gated
