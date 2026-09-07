@@ -704,7 +704,7 @@ func TestSyncExecOptedInMultiAddrRouteMaterializesFile(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error {
 		bounces++
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "woodstar.example.com.config.env"))
