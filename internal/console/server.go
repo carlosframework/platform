@@ -626,6 +626,38 @@ type Config struct {
 	// unaffected either way: it calls mail.SetPaused directly, never
 	// through this door.
 	MailOperators []string
+	// RelayRegions are the AWS regions this deployment runs a STUN/TURN
+	// relay in (CARLOS_RELAY_REGIONS, comma-separated), IN THE ORDER an
+	// enabled app's CARLOS_RELAY lists them — the order every browser will
+	// try them in, so it is the operator's list verbatim, not a set. Empty
+	// is a legal deployment and the one this platform has had until now:
+	// `carlos relay enable` refuses with a sentence naming the variable,
+	// and no relay background loop starts at all.
+	//
+	// These are AWS region names (eu-west-1), not placement codes (ie,
+	// fleet/x): they are the vocabulary of the relay hostnames
+	// (relay.<region>.<platform domain>) and of the per-region master
+	// secrets, and an app may sit in several placements at once (relay
+	// spec §5, step 3).
+	RelayRegions []string
+	// RelayOperators are the addresses allowed to drive `carlos relay
+	// rotate` (CARLOS_RELAY_OPERATORS) — the operator verb that moves a
+	// region's issuer pointer to a freshly staged master and re-issues
+	// every enabled app's key. Its own list for the same reason
+	// StoreOperators is: rotating a region's master is an authority over
+	// the DEPLOYMENT's key material, not over any one tenant's app, and a
+	// deployment may want to grant it to different people. Empty is
+	// fail-closed — nobody may rotate.
+	RelayOperators []string
+	// PlatformDomain is the domain relay hostnames are built under
+	// (CARLOS_PLATFORM_DOMAIN; flagship: "oncarlos.com"), so an enabled
+	// app is handed stun:relay.<region>.<PlatformDomain>:3478 and its two
+	// TURN siblings. Optional: unset falls back to AppsDomain, with a
+	// leading "apps." label stripped when the apps domain is a subdomain
+	// of the platform's own — see relayDomain(). Set it explicitly
+	// wherever the two differ by anything but that label; the relay's DNS
+	// names are operator-managed and this console cannot discover them.
+	PlatformDomain string
 }
 
 // Server is the console's http.Handler.
@@ -788,6 +820,21 @@ type Server struct {
 	systemJobs    map[string]*systemJob
 	systemRunning map[string]string
 	systemUploads map[string]systemUpload
+
+	// The relay writer's three fields (relayops.go). relayHolder is this
+	// PROCESS's identity in control/relay-writer.json, drawn once at
+	// construction; relayHeld is whether the lease is currently ours, read
+	// before every relay bucket write by requireRelayLease; relayAppLocks
+	// serialises operations on one app ("<sqid>/<app>" -> *sync.Mutex)
+	// inside the holder, which is the second half of spec §5's one-writer
+	// rule — the lease keeps two CONSOLES apart, this keeps two handlers
+	// of the same console apart.
+	relayHolder   string
+	relayHeld     atomic.Bool
+	relayAppLocks sync.Map
+	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
+	// drive lease expiry with it; nothing in production sets it.
+	relayNow func() time.Time
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands
@@ -978,6 +1025,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
+		// This process's identity in the relay writer lease. Random rather
+		// than derived from the host: two consoles on one box during a
+		// deploy overlap are two writers, and they must be able to tell
+		// each other apart (relayops.go).
+		relayHolder: relayHolderID(),
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp

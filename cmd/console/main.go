@@ -317,6 +317,12 @@ func serve() {
 		MailOperators:   mailOperators(),
 		MailProvisioner: mailProvisioner,
 		DNSWriter:       dnsWriter,
+		// The STUN/TURN relay (relay spec §5). The region list is the whole
+		// switch: unset is every deployment until an operator arms one, and
+		// it leaves the relay doors refusing and no background loop running.
+		RelayRegions:   relayRegions(),
+		RelayOperators: relayOperators(),
+		PlatformDomain: platformDomain(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -340,6 +346,11 @@ func serve() {
 	// here, never in NewServer. It returns immediately when no engine is
 	// configured, which is every deployment that has not opted in.
 	go srv.StartScanPass(context.Background())
+	// The relay's writer lease and its converging reconcile
+	// (internal/console/relayops.go). Same placement rule as every pass
+	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —
+	// which is every deployment that has not armed a relay.
+	go srv.StartRelay(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -554,6 +565,71 @@ func storeOperators() []string {
 		}
 	}
 	return out
+}
+
+// relayRegions parses CARLOS_RELAY_REGIONS (comma-separated AWS region
+// names, e.g. "eu-west-1,us-east-1") — the regions this deployment runs a
+// STUN/TURN relay in, IN THE ORDER an enabled app's CARLOS_RELAY lists them.
+// The order is the operator's, verbatim: it is the order every browser tries
+// the relays in, so sorting it here would quietly re-home calls.
+//
+// Unset is the ordinary shape and means this deployment has no relay: the
+// enable door refuses with a sentence naming this variable, and no relay
+// background loop starts at all. Nothing here is fatal — an unknown region
+// name costs an app a relay it cannot reach, not an estate somewhere the
+// operator did not choose, which is the line storeBackend's fatals draw.
+func relayRegions() []string {
+	var out []string
+	for _, r := range strings.Split(os.Getenv("CARLOS_RELAY_REGIONS"), ",") {
+		if r = strings.ToLower(strings.TrimSpace(r)); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// relayOperators parses CARLOS_RELAY_OPERATORS (comma-separated addresses) —
+// who may run the relay's rotate verb, the one that moves a region's issuer
+// pointer to a newly staged master and re-issues every enabled app's key.
+//
+// Same shape and same direction as storeOperators and mailOperators: unset is
+// fail-closed. The authority here is over the DEPLOYMENT's relay key
+// material, not over any one tenant's app, which is why it is its own list
+// rather than account ownership.
+func relayOperators() []string {
+	var out []string
+	for _, a := range strings.Split(os.Getenv("CARLOS_RELAY_OPERATORS"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// platformDomain reads CARLOS_PLATFORM_DOMAIN — the domain the relay's own
+// hostnames hang off (relay.<region>.<domain>), which an enabled app is
+// handed as its ICE server URLs.
+//
+// Its own variable rather than PLATFORM_APPS_DOMAIN, for the caution
+// DelegationZone and mailDeployment both already state (#167's blind spot):
+// the apps domain is the edge's routing zone, and a deployment may perfectly
+// well serve apps under one name and run its relay under another. Unset is
+// legal and falls back to the apps domain with a leading "apps." label
+// stripped (console.Server.relayDomain) — the one relationship between the
+// two this console can derive without guessing.
+//
+// Shape-checked at boot, like appsDomain and for the same reason: the value
+// rides verbatim into every enabled app's config, where a typo would be a
+// STUN URL that resolves to nothing and a call that silently never connects.
+func platformDomain() string {
+	d := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_PLATFORM_DOMAIN")))
+	if d == "" {
+		return ""
+	}
+	if !provision.ValidHostShape(d) {
+		log.Fatalf("console: CARLOS_PLATFORM_DOMAIN %q is not a valid domain (dot-joined DNS labels, no wildcard, no leading dot)", d)
+	}
+	return d
 }
 
 // mailOperators parses CARLOS_MAIL_OPERATORS (comma-separated addresses) —
