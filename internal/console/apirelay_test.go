@@ -1,0 +1,349 @@
+package console
+
+// The relay's doors (relay spec §5), through the real mux and a real bearer
+// token. What is pinned here, in the order it would hurt if lost: a stranger
+// probing the relay learns nothing — its refusal is byte-for-byte the STORE
+// door's refusal, so the two cannot be told apart by anything but the path;
+// a deployment with no armed region refuses to enable and NAMES the variable
+// an operator would set, rather than minting a key nothing can verify; status
+// tells the truth about a region whose relay has gone quiet, because "stale"
+// is the only way a member with no box access finds out; and rotate — the one
+// door with no account in its path — answers a caller who is not on
+// CARLOS_RELAY_OPERATORS with the same 404 an unknown account gets, never a
+// 403 that would confirm this deployment runs a relay at all.
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/relay"
+)
+
+// relayURL is the app-scoped family's root: enable POSTs here, status GETs
+// here, and disable/adopted hang off it.
+func relayURL(fx *consoleFixture, app string) string {
+	return fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/" + app + "/relay"
+}
+
+// seedHeartbeat writes one armed relay's heartbeat as the box itself would,
+// with its last SUCCESSFUL authority read `age` in the past — the clock
+// status reads, and the one a dead relay cannot move.
+func seedHeartbeat(t *testing.T, fx *consoleFixture, box, region string, age time.Duration, kids ...string) {
+	t.Helper()
+	now := time.Now()
+	hb := relay.Heartbeat{
+		Box: box, Region: region, ReadAt: now.Add(-age), WrittenAt: now.Add(-age),
+		Listeners: []string{"udp:3478", "tcp:3478"}, Kids: kids,
+	}
+	if err := relay.WriteHeartbeat(context.Background(), fx.rel, hb); err != nil {
+		t.Fatalf("seed heartbeat: %v", err)
+	}
+}
+
+// region pulls one row out of a status reply's region_status list.
+func regionRow(t *testing.T, out map[string]any, i int) map[string]any {
+	t.Helper()
+	rows, ok := out["region_status"].([]any)
+	if !ok || len(rows) <= i {
+		t.Fatalf("region_status = %#v, want at least %d row(s)", out["region_status"], i+1)
+	}
+	row, ok := rows[i].(map[string]any)
+	if !ok {
+		t.Fatalf("region_status[%d] = %#v, want an object", i, rows[i])
+	}
+	return row
+}
+
+// ---- enable, status, disable -------------------------------------------------
+
+// TestAPIRelayEnableThenStatusThenDisable is the member's whole path through
+// the doors: turn it on, read what was issued and how the region looks, turn
+// it off. Each assertion is on something only the door can get wrong — the
+// operations themselves are pinned in relayops_test.go.
+func TestAPIRelayEnableThenStatusThenDisable(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-door")
+
+	status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, cliToken(t, fx, "alice@keymail.dev", "code-relay-door-2"))
+	if status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+	if out["enabled"] != true {
+		t.Fatalf("enabled = %v, want true", out["enabled"])
+	}
+	inc := str(t, out, "incarnation")
+	if len(inc) != 16 {
+		t.Fatalf("incarnation = %q, want 16 hex characters", inc)
+	}
+	if got := strList(t, out, "regions"); len(got) != 1 || got[0] != "eu-west-1" {
+		t.Fatalf("regions = %v, want the one armed region", got)
+	}
+	// The username suffix is echoed, the key never is: the suffix is the same
+	// public identity the app's own CARLOS_RELAY carries, and a member needs
+	// it to match a call's credential against a rotation.
+	issued, ok := out["issued"].(map[string]any)
+	if !ok || !strings.Contains(issued["eu-west-1"].(string), inc) {
+		t.Fatalf("issued = %#v, want a suffix naming the incarnation", out["issued"])
+	}
+	// Nothing else: no key, no envelope, no variable. The record holds the
+	// digest of what was sealed and the console cannot open it anyway, but a
+	// door that grew a "value" field would be the one place a key could leak
+	// back out of this system.
+	for _, k := range []string{"value", "key", "envelope", "secret", "master"} {
+		if _, ok := out[k]; ok {
+			t.Fatalf("the enable reply carries %q — nothing key-shaped may cross this door", k)
+		}
+	}
+
+	// A relay that read the authority six minutes ago is STALE, and the lease
+	// it serves on is still live (fifteen minutes) — two different clocks, and
+	// a member debugging a failing call needs both.
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-door-3")
+	seedHeartbeat(t, fx, "box1", "eu-west-1", 6*time.Minute, "k1")
+	status, out = getJSON(t, relayURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v, want 200", status, out)
+	}
+	row := regionRow(t, out, 0)
+	if row["region"] != "eu-west-1" || row["box"] != "box1" {
+		t.Fatalf("region row = %#v, want the seeded box", row)
+	}
+	if row["stale"] != true {
+		t.Fatalf("stale = %v on a six-minute-old heartbeat, want true", row["stale"])
+	}
+	if row["lease_live"] != true {
+		t.Fatalf("lease_live = %v six minutes in, want true (the lease runs 15)", row["lease_live"])
+	}
+	if age, _ := row["heartbeat_age"].(string); !strings.HasPrefix(age, "6m") {
+		t.Fatalf("heartbeat_age = %v, want about six minutes", row["heartbeat_age"])
+	}
+	if kids := strList(t, row, "kids"); len(kids) != 1 || kids[0] != "k1" {
+		t.Fatalf("kids = %v, want the loaded master", kids)
+	}
+
+	status, out = postJSON(t, relayURL(fx, "titogo")+"/disable", map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("disable = %d %v, want 200", status, out)
+	}
+	if out["enabled"] != false {
+		t.Fatalf("enabled = %v after a disable, want false", out["enabled"])
+	}
+	// The disable is not COMPLETE until the region's own relay heartbeats an
+	// authority written at or after it (spec §5). The seeded heartbeat is six
+	// minutes older than the publish, so the region is still pending.
+	if pending := strList(t, out, "disable_pending"); len(pending) != 1 || pending[0] != "eu-west-1" {
+		t.Fatalf("disable_pending = %v, want the region whose relay has not caught up", pending)
+	}
+	if rec := relayRecord(t, fx, "titogo"); rec == nil || rec.Enabled {
+		t.Fatalf("record = %+v after the disable door, want it off", rec)
+	}
+}
+
+// TestAPIRelayStatusBeforeEnableIs404: "never enabled" is a state, not a
+// failure, and it is a sentence rather than an empty record — handleAPIStoreGet's
+// same choice. It speaks only because apiAccountApp has already proved
+// membership above it.
+func TestAPIRelayStatusBeforeEnableIs404(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-unenabled")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-unenabled-2")
+
+	status, out := getJSON(t, relayURL(fx, "titogo"), token)
+	if status != http.StatusNotFound {
+		t.Fatalf("status with no record = %d %v, want 404", status, out)
+	}
+	if !strings.Contains(str(t, out, "error"), "carlos relay enable") {
+		t.Fatalf("error = %q, want the sentence naming the verb that fixes it", out["error"])
+	}
+}
+
+// TestAPIRelayEnableWithoutRegionsIs503: a deployment that arms no region
+// refuses, and the refusal names CARLOS_RELAY_REGIONS. A 500 or a silent
+// success would both be worse than this: the first tells a member nothing,
+// the second would mint an identity no relay would ever accept.
+func TestAPIRelayEnableWithoutRegionsIs503(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-noregions")
+	fx.srv.cfg.RelayRegions = nil
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-noregions-2")
+
+	status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("enable with no armed region = %d %v, want 503", status, out)
+	}
+	if str(t, out, "error") != errRelayNoRegions.Error() {
+		t.Fatalf("error = %q, want the sentinel verbatim", out["error"])
+	}
+	if rec := relayRecord(t, fx, "titogo"); rec != nil {
+		t.Fatalf("a refused enable wrote a record: %+v", rec)
+	}
+}
+
+// TestAPIRelayEnableNamingAnUnarmedRegionIs400: a region the caller typed
+// that this deployment does not run is the CALLER's mistake, so it is a 400
+// naming the armed ones — not the 502 an unmatched error would read as.
+func TestAPIRelayEnableNamingAnUnarmedRegionIs400(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-badregion")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-badregion-2")
+
+	status, out := postJSON(t, relayURL(fx, "titogo"),
+		map[string]any{"regions": []string{"us-east-1"}}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("enable in an unarmed region = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "us-east-1") || !strings.Contains(msg, "eu-west-1") {
+		t.Fatalf("error = %q, want the region asked for and the ones armed", msg)
+	}
+}
+
+// TestAPIRelayAdoptedUnknownHostIs404: the ack must name a route of THIS app.
+// Without that the record would grow a cutover for anything a caller typed,
+// and status would report identities against routes that do not exist.
+func TestAPIRelayAdoptedUnknownHostIs404(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-adopted")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-adopted-2")
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+
+	status, out := postJSON(t, relayURL(fx, "titogo")+"/adopted",
+		map[string]any{"host": "nowhere.example"}, token)
+	if status != http.StatusNotFound {
+		t.Fatalf("adopted for an unknown host = %d %v, want 404", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "nowhere.example") {
+		t.Fatalf("error = %q, want the host named", msg)
+	}
+	// An empty host is the caller's mistake before any lookup happens.
+	if status, _ := postJSON(t, relayURL(fx, "titogo")+"/adopted", map[string]any{"host": "  "}, token); status != http.StatusBadRequest {
+		t.Fatalf("adopted with no host = %d, want 400", status)
+	}
+	if rec := relayRecord(t, fx, "titogo"); rec != nil && len(rec.Cutovers) != 0 {
+		t.Fatalf("a refused ack wrote a cutover: %+v", rec.Cutovers)
+	}
+}
+
+// ---- the gate ----------------------------------------------------------------
+
+// TestAPIRelayGateIsByteIdenticalWithTheStore: every app-scoped relay door
+// refuses a stranger, an account that does not exist and an app that was
+// never claimed with ONE answer — and that answer is byte-for-byte what the
+// STORE door gives the same caller. The cross-door comparison is the point:
+// if the relay's 404 ever drifted from its neighbour's, the difference itself
+// would tell a token holder which of a deployment's apps have a relay.
+func TestAPIRelayGateIsByteIdenticalWithTheStore(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-gate")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-gate-member")
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-relay-gate-eve")
+
+	// The store door's refusal for the same caller, as the yardstick.
+	_, wantBody := getRaw(t, storeURL(fx, "titogo"), eve)
+
+	doors := []struct {
+		name string
+		call func(u, bearer string) (int, string)
+	}{
+		{"GET", func(u, bearer string) (int, string) { return getRaw(t, u, bearer) }},
+		{"POST", func(u, bearer string) (int, string) { return postRaw(t, u, map[string]any{}, bearer) }},
+		{"POST disable", func(u, bearer string) (int, string) {
+			return postRaw(t, u+"/disable", map[string]any{}, bearer)
+		}},
+		{"POST adopted", func(u, bearer string) (int, string) {
+			return postRaw(t, u+"/adopted", map[string]any{"host": "x"}, bearer)
+		}},
+	}
+	for _, d := range doors {
+		t.Run(d.name, func(t *testing.T) {
+			// (a) a member of nothing, against a real account and a real app.
+			statusA, bodyA := d.call(relayURL(fx, "titogo"), eve)
+			// (b) a member, against an account that does not exist.
+			statusB, bodyB := d.call(fx.ts.URL+"/api/cli/apps/zzzz/titogo/relay", token)
+			// (c) a member of the account, against an app it never claimed.
+			statusC, bodyC := d.call(relayURL(fx, "ghost-app"), token)
+			if statusA != http.StatusNotFound || statusB != http.StatusNotFound || statusC != http.StatusNotFound {
+				t.Fatalf("%s gate = %d / %d / %d, want 404 for all three", d.name, statusA, statusB, statusC)
+			}
+			if bodyA != bodyB || bodyB != bodyC {
+				t.Fatalf("%s refusals are not byte-identical:\n(a) %q\n(b) %q\n(c) %q", d.name, bodyA, bodyB, bodyC)
+			}
+			if bodyA != wantBody {
+				t.Fatalf("%s refusal body = %q, want the store door's own refusal %q", d.name, bodyA, wantBody)
+			}
+		})
+	}
+	if rec := relayRecord(t, fx, "titogo"); rec != nil {
+		t.Fatalf("a refused request wrote a record: %+v", rec)
+	}
+	// The token gate runs first, before any name is resolved.
+	if status, _ := getJSON(t, relayURL(fx, "titogo"), ""); status != http.StatusUnauthorized {
+		t.Fatalf("status with no token = %d, want 401", status)
+	}
+	if status, _ := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, ""); status != http.StatusUnauthorized {
+		t.Fatalf("enable with no token = %d, want 401", status)
+	}
+}
+
+// ---- rotate ------------------------------------------------------------------
+
+// TestAPIRelayRotateNeedsAnOperatorAndSaysNothingOtherwise: the one door with
+// no account segment. A member in good standing who is not on
+// CARLOS_RELAY_OPERATORS gets http.NotFound's own bytes — not a 403 naming
+// the variable, which would tell any valid token that this deployment runs a
+// relay worth rotating. Listed, the same caller rotates and is told which kid
+// the region issues from now.
+func TestAPIRelayRotateNeedsAnOperatorAndSaysNothingOtherwise(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-rotate-door")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-rotate-door-2")
+	rotate := fx.ts.URL + "/api/cli/relay/rotate"
+
+	status, body := postRaw(t, rotate, map[string]any{"region": "eu-west-1"}, token)
+	if status != http.StatusNotFound {
+		t.Fatalf("rotate by a non-operator = %d %q, want 404", status, body)
+	}
+	if body != "404 page not found\n" {
+		t.Fatalf("rotate refusal body = %q, want the stdlib http.NotFound output", body)
+	}
+	if status, _ := postRaw(t, rotate, map[string]any{"region": "eu-west-1"}, ""); status != http.StatusUnauthorized {
+		t.Fatalf("rotate with no token = %d, want 401", status)
+	}
+
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+	fx.srv.cfg.RelayOperators = []string{"alice@keymail.dev"}
+	// A rotation refuses until every live relay in the region has loaded the
+	// staged kid, and that refusal is the operator's to fix — a 400 naming the
+	// box, not a 502.
+	t.Setenv(relayMastersEnv("eu-west-1"), "k1:"+relayTestMaster(1)+",k2:"+relayTestMaster(2))
+	seedHeartbeat(t, fx, "box1", "eu-west-1", time.Minute, "k1")
+	status, out := postJSON(t, rotate, map[string]any{"region": "eu-west-1"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("rotate before the box loaded the kid = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "box1") || !strings.Contains(msg, "k2") {
+		t.Fatalf("error = %q, want the box and the kid named", msg)
+	}
+
+	seedHeartbeat(t, fx, "box1", "eu-west-1", time.Minute, "k1", "k2")
+	status, out = postJSON(t, rotate, map[string]any{"region": "eu-west-1"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("rotate = %d %v, want 200", status, out)
+	}
+	if out["kid"] != "k2" || out["region"] != "eu-west-1" {
+		t.Fatalf("rotate reply = %v, want the region on its new kid", out)
+	}
+	if apps, _ := out["apps"].(float64); apps != 1 {
+		t.Fatalf("apps = %v, want the one enabled app re-issued", out["apps"])
+	}
+	retire, err := time.Parse(time.RFC3339, str(t, out, "retire_no_earlier_than"))
+	if err != nil {
+		t.Fatalf("retire_no_earlier_than = %q: %v", out["retire_no_earlier_than"], err)
+	}
+	if d := time.Until(retire); d < 27*time.Hour || d > 29*time.Hour {
+		t.Fatalf("retire_no_earlier_than is %s away, want about 28h", d)
+	}
+	// An empty region is the caller's own mistake, before anything moves.
+	if status, _ := postJSON(t, rotate, map[string]any{}, token); status != http.StatusBadRequest {
+		t.Fatalf("rotate with no region = %d, want 400", status)
+	}
+}

@@ -1,0 +1,578 @@
+// The CLI's doors onto the platform STUN/TURN relay (relay spec §5):
+// `carlos relay enable|status|disable|adopted` for a member, and
+// `carlos relay rotate` for a deployment operator. Every write here is a
+// thin shell over internal/console/relayops.go's operations — the record,
+// the lease, the walk and the reconcile all live there; this file's whole
+// job is the door: gate the caller, decode the request, translate the
+// operation's sentinel errors into HTTP, and answer with the ONE reply
+// shape every member-facing door shares (storeReply's pattern, apistore.go).
+//
+// FOUR DOORS ARE APP-SCOPED, ONE IS NOT. enable, status, disable and adopted
+// sit under .../apps/{account}/{app}/relay, behind apiAccountApp exactly
+// like the store doors: an unknown account, someone else's account and an
+// app that was never claimed are one byte-identical 404 (apiAccountApp's own
+// doc comment). rotate has no account or app in its path at all — it moves a
+// REGION's issuer pointer and re-issues every app enabled there, so its gate
+// is apiRelayOperator, not apiAccountApp, and its refusal is a byte-identical
+// 404 rather than the 403 the store's grant door gives a non-operator MEMBER
+// (apistore.go's handleAPIStoreGrant): that 403 is safe to speak only because
+// apiAccountApp has already proven the caller belongs to the account it
+// named, so it teaches them only what THEY lack. rotate proves no membership
+// at all before answering, so a 403 here would confirm to any valid token
+// that this deployment runs a relay a caller might rotate — the same
+// reasoning apiSystemOwner's family already applies to `carlos system`.
+//
+// DELIVERY IS DELIBERATELY THIN FOR NOW. Spec §5 describes five delivery
+// states a route can be in, most of them read from a per-route config-ack
+// (`control/config-ack/<box>/<route host>.json`) that Task 12 has not written
+// yet. This file reports only what a route's shape and the record's own
+// Cutovers can say today — "adopted by member at <time>" once a member has
+// acknowledged the identities that are issued NOW, "written, awaiting
+// delivery" otherwise — and marks the place Task 12 fills in with a TODO. It
+// does not invent the ack's shape.
+//
+// Spec: docs/superpowers/specs/2026-09-07-relay-stun-turn-design.md §2, §5.
+package console
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"maps"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/relay"
+)
+
+// relayTimeout bounds a single relay round trip: one GET status, one adopted
+// ack. The same 15s storeTimeout uses, for the same reason (apistore.go).
+const relayTimeout = 15 * time.Second
+
+// relayOpTimeout bounds enable and disable: each is relayops.go's three-step
+// walk (record, config, aggregate) rather than one object read, so it gets
+// storeGrantTimeout's ceiling rather than storeTimeout's.
+const relayOpTimeout = 60 * time.Second
+
+// relayRotateTimeout bounds rotate: the issuer pointer move plus a
+// re-issue of every app enabled in the region, one at a time.
+const relayRotateTimeout = 60 * time.Second
+
+// relayNoBucket is the 503 every relay door gives when this console has no
+// deployment bucket — storeNoBucket's exact reasoning (apistore.go): the
+// record IS a bucket object, and answering as if the relay were simply off
+// would be a lie a member could act on.
+func relayNoBucket(w http.ResponseWriter) {
+	jsonError(w, http.StatusServiceUnavailable, errRelayNoBucket.Error())
+}
+
+// relayDoorError turns one of relayops.go's errors into the door's answer.
+// The sentinels each name a configuration fact or a genuine 404; anything
+// else is logged (a relay error can carry bucket paths and request ids, the
+// same reasoning storeGrant's own %v log line gives) and answered with a
+// generic retry.
+//
+// A few of relayops.go's refusals are not sentinels — relayResolveRegions
+// and relayRotate build fmt.Errorf sentences for "no such region" and "the
+// staged master is not loaded yet" because they always name the specific
+// region or kid at fault, which a sentinel compared by value cannot do. They
+// are still the CALLER's mistake or something for the operator to fix by
+// re-running the runbook, not this console failing, so they are matched by
+// their own stable wording rather than left to read as a 502.
+func relayDoorError(w http.ResponseWriter, verb string, err error) {
+	switch {
+	case errors.Is(err, errRelayNoRegions), errors.Is(err, errRelayNoSealKey),
+		errors.Is(err, errRelayNotHeld), errors.Is(err, errRelayNoBucket):
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, errRelayUnknownHost), errors.Is(err, errRelayNotEnabled):
+		jsonError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errRelayUndelivered), relayLooksLikeClientError(err):
+		jsonError(w, http.StatusBadRequest, err.Error())
+	default:
+		log.Printf("console: api relay %s: %v", verb, err)
+		jsonError(w, http.StatusBadGateway, "the relay could not complete that — try again")
+	}
+}
+
+// relayLooksLikeClientError matches the handful of relayResolveRegions' and
+// relayRotate's own sentences that name something the CALLER typed wrong or
+// the OPERATOR has not finished staging — never this console's own failure.
+func relayLooksLikeClientError(err error) bool {
+	msg := err.Error()
+	for _, s := range []string{
+		"runs no relay in",        // relayResolveRegions, relayRotate: unarmed region named
+		"no new master is staged", // relayRotate: nothing new in CARLOS_RELAY_MASTERS_<REGION>
+		"has not loaded kid",      // relayRotate: a box has not picked up the staged master yet
+		"has not heartbeated in",  // relayRotate: no live relay in the region at all
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- the reply shape ---------------------------------------------------------
+
+// apiRelayRoute is one of an app's routes as `carlos relay status` reports
+// it: which of spec §5's delivery shapes it is, and what the console can say
+// about whether its key has arrived.
+type apiRelayRoute struct {
+	Host     string `json:"host"`
+	Shape    string `json:"shape"` // "unit" | "socket-exec" | "tcp-exec-file"
+	Delivery string `json:"delivery"`
+	// AckedAt and Cutover are both empty/false until a member has run
+	// `carlos relay adopted --host` for this route (relay.RouteCutover).
+	AckedAt string `json:"acked_at,omitempty"`
+	Cutover bool   `json:"cutover"`
+}
+
+// apiRelayRegion is one region's health as this app's status sees it, built
+// from a single armed relay's own heartbeat (control/relay-ack/<box>.json).
+// A region with several relays gets one row per box — Box is the reader's
+// only way to tell them apart, since Region alone is not unique across them.
+type apiRelayRegion struct {
+	Region       string   `json:"region"`
+	Box          string   `json:"box"`
+	HeartbeatAge string   `json:"heartbeat_age"` // "never", or a Go duration string
+	Current      bool     `json:"current"`       // this box's authority copy is the latest published
+	LeaseLive    bool     `json:"lease_live"`    // relay.Lease still armed to serve (15-minute ceiling)
+	Listeners    []string `json:"listeners"`
+	Kids         []string `json:"kids"`
+	// Stale mirrors relayRotate's own gate: a heartbeat whose last successful
+	// authority read is older than relayHeartbeatFresh (five minutes) cannot
+	// be read as current, so a dead relay cannot look alive by silence.
+	Stale bool `json:"stale"`
+}
+
+// apiRelayReply is the one answer shape enable, status, disable and adopted
+// all give — storeReply's pattern (apistore.go): describing the SAME record
+// from four different doors in one function is what keeps them from
+// describing it differently. rotate is not app-scoped and does not produce
+// one of these at all; see apiRelayRotateReply below.
+type apiRelayReply struct {
+	App         string   `json:"app"`
+	Enabled     bool     `json:"enabled"`
+	Incarnation string   `json:"incarnation,omitempty"`
+	Regions     []string `json:"regions,omitempty"`
+	Op          int64    `json:"op"`
+	Phase       string   `json:"phase,omitempty"`
+	// Issued is the username suffix the console last issued per region —
+	// relay.Record.IssuedSuffixes, echoed verbatim. Not a secret: it is the
+	// same account/app/incarnation/kid identity §2's CARLOS_RELAY carries,
+	// never the key.
+	Issued       map[string]string `json:"issued,omitempty"`
+	Routes       []apiRelayRoute   `json:"routes,omitempty"`
+	RegionStatus []apiRelayRegion  `json:"region_status,omitempty"`
+	// DisablePending names the regions where the aggregate publish that
+	// removed this app has not yet been confirmed by every armed relay's own
+	// heartbeat (spec §5, "when a disable is complete") — present only while
+	// the record is disabled and at least one region has not caught up.
+	DisablePending []string `json:"disable_pending,omitempty"`
+	// There is deliberately NO retire-no-earlier-than here. That time is a
+	// property of a ROTATION, not of an app: relayRotate computes it from the
+	// moment the issuer pointer moved and hands it to the operator who moved
+	// it (apiRelayRotateReply), and nothing persists it. Reporting a per-region
+	// retirement date on an app's status would mean either inventing state the
+	// console does not keep or recomputing it from a clock, which would tell a
+	// member a retirement deadline that drifts every time they ask.
+}
+
+// apiRelayRotateReply is what `carlos relay rotate` answers with — a region
+// and a kid, not an app's record, so it does not try to fit apiRelayReply's
+// shape.
+type apiRelayRotateReply struct {
+	Region              string `json:"region"`
+	Kid                 string `json:"kid"`
+	Apps                int    `json:"apps"`
+	RetireNoEarlierThan string `json:"retire_no_earlier_than"` // RFC3339
+}
+
+// relayRouteShape names which of spec §5's three delivery shapes a route is,
+// in relayDeliverable's OWN precedence (relayops.go), branch for branch: a
+// unit wins over a socket, an `instance` route is the platform's own — the
+// config sync restarts it whatever else the record says — and only then does
+// a bare TCP address read as the shape a member has to adopt by hand.
+//
+// The instance branch sits ABOVE the address one for the same reason
+// relayDeliverable's does: an instance record carries the address the router
+// dials, and reading that address as "a TCP process this platform does not
+// own" would tell a member to run `carlos relay adopted` for a route the
+// platform restarts itself.
+func relayRouteShape(rt relayRoute) string {
+	switch {
+	case rt.Unit != "":
+		return "unit"
+	case rt.Socket != "":
+		return "socket-exec"
+	case rt.Kind == "" || rt.Kind == "instance":
+		return "unit"
+	case rt.Addr != "":
+		return "tcp-exec-file"
+	default:
+		return "unit"
+	}
+}
+
+// relayCutoverFor finds host's cutover in rec, nil if a member has never
+// acknowledged it.
+func relayCutoverFor(rec *relay.Record, host string) *relay.RouteCutover {
+	for i := range rec.Cutovers {
+		if rec.Cutovers[i].Host == host {
+			return &rec.Cutovers[i]
+		}
+	}
+	return nil
+}
+
+// relayReply assembles apiRelayReply from a record that has already been
+// read or just been written. rec is never nil here — the callers that could
+// see one (handleAPIRelayGet) answer their own 404 first.
+func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec *relay.Record) (apiRelayReply, error) {
+	out := apiRelayReply{
+		App: app, Enabled: rec.Enabled, Incarnation: rec.Incarnation,
+		Regions: rec.Regions, Op: rec.Op, Phase: rec.Phase, Issued: rec.IssuedSuffixes,
+	}
+
+	routes, err := s.relayAppRoutes(ctx, acct.Sqid, app)
+	if err != nil {
+		return apiRelayReply{}, err
+	}
+	for _, rt := range routes {
+		if rt.Kind == "static" {
+			// A static route runs no process at all — relayDeliverable
+			// (relayops.go) ignores it for the same reason: there is nothing
+			// here for a relay key to ever reach.
+			continue
+		}
+		row := apiRelayRoute{Host: rt.Host, Shape: relayRouteShape(rt), Delivery: "written, awaiting delivery"}
+		if !rec.Enabled {
+			// A disabled record has no key to deliver: relayDisable removed
+			// the variable from the bundle. "Written, awaiting delivery"
+			// would name a write that has been UNDONE, and a member reading
+			// it would go looking for a key that is on its way out.
+			row.Delivery = "the relay key was removed from this app's config"
+		}
+		if cut := relayCutoverFor(rec, rt.Host); cut != nil && rec.Enabled {
+			row.AckedAt = cut.At.UTC().Format(time.RFC3339)
+			// An ack counts only for the identities it NAMED. relayAdopted
+			// stamps the record's issued suffixes into the cutover for
+			// exactly this comparison: a rotation since then re-issued the
+			// app under a new kid, and reporting the older acknowledgement as
+			// current would say a route runs a key it has never seen.
+			if maps.Equal(cut.Suffixes, rec.IssuedSuffixes) {
+				row.Cutover = true
+				row.Delivery = "adopted by member at " + row.AckedAt
+			} else {
+				row.Delivery = "acknowledged at " + row.AckedAt +
+					", but the identities have changed since — re-run `carlos relay adopted --host " + rt.Host + "`"
+			}
+		}
+		// TODO(task 12): once internal/appconfig/sync.go writes
+		// control/config-ack/<box>/<route host>.json, read it here and
+		// report the fuller set of states spec §5 describes for a unit or
+		// socket-exec route ("adopted at <time>, restarted", "restart
+		// failed", "hibernating, delivered on wake") instead of the two
+		// states above, which is all the console can see without it.
+		out.Routes = append(out.Routes, row)
+	}
+
+	hbs, err := s.relayHeartbeats(ctx)
+	if err != nil {
+		return apiRelayReply{}, err
+	}
+	auth, _, err := relay.ReadAuthority(ctx, s.cfg.Releases)
+	if err != nil {
+		return apiRelayReply{}, err
+	}
+	now := s.relayTime()
+	for _, region := range rec.Regions {
+		for _, hb := range hbs {
+			if hb.Region != region {
+				continue
+			}
+			row := apiRelayRegion{
+				Region: region, Box: hb.Box, Listeners: hb.Listeners, Kids: hb.Kids,
+				LeaseLive: !hb.ReadAt.IsZero() && now.Sub(hb.ReadAt) <= relay.LeaseMaxAge,
+				Stale:     hb.ReadAt.IsZero() || now.Sub(hb.ReadAt) > relayHeartbeatFresh,
+				Current:   auth != nil && !hb.WrittenAt.IsZero() && !hb.WrittenAt.Before(auth.WrittenAt),
+			}
+			if hb.ReadAt.IsZero() {
+				row.HeartbeatAge = "never"
+			} else {
+				row.HeartbeatAge = now.Sub(hb.ReadAt).Round(time.Second).String()
+			}
+			out.RegionStatus = append(out.RegionStatus, row)
+		}
+	}
+
+	// "When a disable is complete" (spec §5): the app is out of a region's
+	// authority once that region's own armed relay has heartbeated an
+	// authority record written at or after the disable. rec.DisabledAt is
+	// the record's own timestamp for that publish (relayDisable, relayops.go)
+	// — close enough to the aggregate's own written_at for this purpose,
+	// since the publish is the very next step in the same walk.
+	if !rec.Enabled && !rec.DisabledAt.IsZero() {
+		for _, region := range rec.Regions {
+			revoked := false
+			for _, hb := range hbs {
+				if hb.Region == region && !hb.WrittenAt.IsZero() && !hb.WrittenAt.Before(rec.DisabledAt) {
+					revoked = true
+					break
+				}
+			}
+			if !revoked {
+				out.DisablePending = append(out.DisablePending, region)
+			}
+		}
+	}
+	return out, nil
+}
+
+// ---- the app-scoped doors: enable, status, disable, adopted -----------------
+
+// handleAPIRelayEnable answers `carlos relay enable`. The doors, in order,
+// mirror handleAPIStoreCreate's (apistore.go): token 401 (cliRoute), then
+// apiAccountApp's byte-identical 404, then Releases nil (503), the write
+// budget, and only then the body — a malformed request from a stranger must
+// not distinguish itself from one that was never a member to begin with.
+func (s *Server) handleAPIRelayEnable(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Releases == nil {
+		relayNoBucket(w)
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	var req struct {
+		Regions []string `json:"regions,omitempty"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), relayOpTimeout)
+	defer cancel()
+	rec, err := s.relayEnable(ctx, acct, app, req.Regions, addr)
+	if err != nil {
+		relayDoorError(w, "enable", err)
+		return
+	}
+	s.audit(acct, app, addr, "relay-enable",
+		"enabled the relay in "+strings.Join(rec.Regions, ",")+" (cli)")
+	out, err := s.relayReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api relay reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"the relay was enabled, but its status could not be read — try `carlos relay status`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPIRelayGet answers `carlos relay status` — the one sight a member
+// with no box access has of delivery per route and health per region,
+// handleAPIStoreGet's exact reasoning (apistore.go): the 404 here speaks only
+// after apiAccountApp has already proven membership, so it teaches a
+// stranger nothing. Not rate limited, matching every other read door.
+func (s *Server) handleAPIRelayGet(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Releases == nil {
+		relayNoBucket(w)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), relayTimeout)
+	defer cancel()
+	rec, _, err := relay.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api relay status %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the relay record — try again")
+		return
+	}
+	if rec == nil {
+		// A state, not a failure — objstore's same choice (handleAPIStoreGet):
+		// "never enabled" and "enabled with nothing filled in" would
+		// otherwise be indistinguishable to the CLI.
+		jsonError(w, http.StatusNotFound, "the relay has never been enabled for this app — run `carlos relay enable`")
+		return
+	}
+	out, err := s.relayReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api relay delivery %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the relay's delivery status — try again")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPIRelayDisable answers `carlos relay disable`.
+func (s *Server) handleAPIRelayDisable(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Releases == nil {
+		relayNoBucket(w)
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), relayOpTimeout)
+	defer cancel()
+	rec, err := s.relayDisable(ctx, acct, app, addr)
+	if err != nil {
+		relayDoorError(w, "disable", err)
+		return
+	}
+	s.audit(acct, app, addr, "relay-disable", "disabled the relay (cli)")
+	out, err := s.relayReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api relay reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"the relay was disabled, but its status could not be read — try `carlos relay status`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPIRelayAdopted answers `carlos relay adopted --host <route>`: a
+// member telling the platform that a TCP-address route they restarted by
+// hand now runs the identities the console last issued (spec §5, step 5).
+func (s *Server) handleAPIRelayAdopted(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Releases == nil {
+		relayNoBucket(w)
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		jsonError(w, http.StatusBadRequest, "host is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), relayTimeout)
+	defer cancel()
+	rec, err := s.relayAdopted(ctx, acct, app, host, addr)
+	if err != nil {
+		relayDoorError(w, "adopted", err)
+		return
+	}
+	s.audit(acct, app, addr, "relay-adopted", "acknowledged the relay key on "+host+" (cli)")
+	out, err := s.relayReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api relay reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"the acknowledgement was recorded, but status could not be read — try `carlos relay status`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ---- the operator door: rotate -----------------------------------------------
+
+// apiRelayOperator is rotate's whole gate. RelayRegions/RelayOperators name a
+// deployment-wide authority (RelayOperators' own doc comment, server.go) with
+// no account or app to check membership against — POST /api/cli/relay/rotate
+// carries neither segment, the same shape `carlos system`'s doors answer for
+// (apiSystemOwner, apisystemupdate.go; apiSystemOperator, apisystem.go).
+//
+// Unlike those two — and unlike the store's grant door, which gives a
+// member-but-not-operator caller a 403 (apistore.go's storeOperator) — a
+// failed check here is a byte-identical 404, because there is no membership
+// proof for a 403 to be safe AFTER: this door proves nothing about the
+// caller before answering, so a 403 naming CARLOS_RELAY_OPERATORS would tell
+// any valid token holder that this deployment runs a relay at all. A
+// non-person principal (a service credential, or a request that never
+// reached cliRoute) gets the identical answer, never a distinguishing one.
+func (s *Server) apiRelayOperator(w http.ResponseWriter, r *http.Request) (string, bool) {
+	p, ok := principalFrom(r.Context())
+	if !ok || p.Kind != PrincipalUser || !s.relayOperator(p.Address) {
+		http.NotFound(w, r)
+		return "", false
+	}
+	return p.Address, true
+}
+
+// relayOperator reports whether addr may drive `carlos relay rotate` —
+// storeOperator's exact-match rule, verbatim (apistore.go's doc comment
+// explains why EqualFold is wrong for a gate like this one: the ſ homoglyph
+// folds to a lowercase "s" that already survived every ToLower on the way
+// in). Its own list rather than StoreOperators', for RelayOperators' own
+// reason (server.go): rotating a region's master is authority over the
+// deployment's key material, not over spending its cloud bill, and a
+// deployment may grant the two to different people.
+func (s *Server) relayOperator(addr string) bool {
+	for _, op := range s.cfg.RelayOperators {
+		if strings.ToLower(strings.TrimSpace(op)) == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// handleAPIRelayRotate answers `carlos relay rotate --region <r>` (spec §5,
+// step 4): move the region's issuer pointer to the master the operator
+// staged, and re-issue every app enabled there. Not rate limited on the
+// address the way the member doors are — apiRelayOperator's own 404 already
+// bounds who reaches this far, and a rotation the caller is entitled to
+// start must not be delayed by a shared write budget spent by other doors.
+func (s *Server) handleAPIRelayRotate(w http.ResponseWriter, r *http.Request) {
+	addr, ok := s.apiRelayOperator(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Releases == nil {
+		relayNoBucket(w)
+		return
+	}
+	var req struct {
+		Region string `json:"region"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	region := strings.TrimSpace(req.Region)
+	if region == "" {
+		jsonError(w, http.StatusBadRequest, "region is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), relayRotateTimeout)
+	defer cancel()
+	res, err := s.relayRotate(ctx, region)
+	if err != nil {
+		relayDoorError(w, "rotate", err)
+		return
+	}
+	s.auditSystem(addr, "relay-rotate",
+		fmt.Sprintf("rotated %s to kid %s (%d app(s) re-issued, cli)", res.Region, res.Kid, res.Apps))
+	writeJSON(w, http.StatusOK, apiRelayRotateReply{
+		Region: res.Region, Kid: res.Kid, Apps: res.Apps,
+		RetireNoEarlierThan: res.RetireNoEarlierThan.UTC().Format(time.RFC3339),
+	})
+}

@@ -666,23 +666,38 @@ switch is `carlos system antivirus` — see [carlos system](#carlos-system).
 
 ### carlos relay
 
-The platform's STUN and TURN relay — the thing that lets a browser-to-browser
-call connect across the internet rather than only across a LAN. Two verbs
-exist so far, and neither is one an app developer types.
+A STUN and TURN relay the platform runs for your app's WebRTC calls, so a
+browser can find its public address and, when two networks cannot reach
+each other directly, relay through the deployment instead of a third party.
 
 ```sh
-carlos relay keygen
+carlos relay enable --app meet
+carlos relay status --app meet
 ```
+
+`enable` turns it on for one app and delivers `CARLOS_RELAY` to the app's
+config: a base64-wrapped JSON list of regions, each with its ICE server URLs,
+a key and a username suffix. The app mints a TURN credential per call from
+the key (see the relay design spec, §2). `status` shows what was issued,
+which routes have picked it up, and the health of each region's relay,
+none of which needs box access. `disable` removes it and ends every
+allocation the app holds. `adopted --host <route>` is how a member tells the
+platform that a TCP-address route it restarted by hand now runs the new
+key. `rotate --region <r>` is the operator's verb after staging a new
+master; `keygen` prints one. `serve` is the unit's entry point and not a
+thing to run by hand.
 
 `keygen` prints one line — a key id, a key, and `-` for "no retirement date"
 — for a region's master key. Stage that line in `/etc/carlos/relay-masters`
 on the region's boxes, mode 0640, root-owned, group `carlos`. The console
 needs the same key in a different shape: set its
-`CARLOS_RELAY_MASTERS_<REGION>` secret to `<kid>:<key>`, or to a
-comma-separated list, `<kid>:<key>,<kid>:<key>`, while a rotation has two
-live. The region name is uppercased with hyphens as underscores, since
-variable names refuse hyphens. The key is printed once and stored nowhere by
-this command.
+`CARLOS_RELAY_MASTERS_<REGION>` secret to `<kid>:<key>[,<kid>:<key>]`, the
+list form being what a rotation needs while two masters are live. The region
+name is uppercased with hyphens as underscores, since variable names refuse
+hyphens. The key is printed once and stored nowhere by this command. Adding
+a master to that secret issues nothing on its own — `rotate` is what moves
+the region onto it, and it refuses until every live relay there reports the
+new key id, so a rotation cannot mint credentials nothing can verify.
 
 `serve` is what `carlos-relay.service` execs. The unit only starts on a box
 that has a masters file, so a box with no key never listens; a box with one

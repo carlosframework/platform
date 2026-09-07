@@ -1912,6 +1912,144 @@ func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, fin
 	return out, nil
 }
 
+// ---- the STUN/TURN relay (relay.go's member and operator verbs) -----------
+//
+// The reply shapes mirror internal/console/apirelay.go's JSON exactly, and
+// they are redeclared here rather than imported for apiStoreReply's own
+// reason: this binary decodes what the console sent, and sharing a struct
+// would turn a server-side field rename into a client compile error instead
+// of the wire question it actually is.
+//
+// NOTHING KEY-SHAPED CROSSES THESE. The only identity in the reply is the
+// username suffix the console issued per region — account, app, incarnation
+// and kid — which is the same public half the app's own CARLOS_RELAY carries
+// and the thing a member matches a failing call against. The key exists only
+// sealed in the app's config bundle, and this CLI never sees it.
+
+type apiRelayRoute struct {
+	Host     string `json:"host"`
+	Shape    string `json:"shape"` // unit | socket-exec | tcp-exec-file
+	Delivery string `json:"delivery"`
+	AckedAt  string `json:"acked_at,omitempty"`
+	Cutover  bool   `json:"cutover"`
+}
+
+type apiRelayRegion struct {
+	Region       string   `json:"region"`
+	Box          string   `json:"box"`
+	HeartbeatAge string   `json:"heartbeat_age"`
+	Current      bool     `json:"current"`
+	LeaseLive    bool     `json:"lease_live"`
+	Listeners    []string `json:"listeners"`
+	Kids         []string `json:"kids"`
+	Stale        bool     `json:"stale"`
+}
+
+type apiRelayReply struct {
+	App            string            `json:"app"`
+	Enabled        bool              `json:"enabled"`
+	Incarnation    string            `json:"incarnation,omitempty"`
+	Regions        []string          `json:"regions,omitempty"`
+	Op             int64             `json:"op"`
+	Phase          string            `json:"phase,omitempty"`
+	Issued         map[string]string `json:"issued,omitempty"`
+	Routes         []apiRelayRoute   `json:"routes,omitempty"`
+	RegionStatus   []apiRelayRegion  `json:"region_status,omitempty"`
+	DisablePending []string          `json:"disable_pending,omitempty"`
+}
+
+// apiRelayRotateReply is rotate's own answer: a region and a kid, not an
+// app's record.
+type apiRelayRotateReply struct {
+	Region              string `json:"region"`
+	Kid                 string `json:"kid"`
+	Apps                int    `json:"apps"`
+	RetireNoEarlierThan string `json:"retire_no_earlier_than"`
+}
+
+// relayCall is the four app-scoped verbs' one round trip — they all answer
+// with the same record shape, so writing the decode four times would only
+// create four places for it to drift. in == nil is the GET.
+func (s *apiSession) relayCall(ctx context.Context, verb, path string, in any) (apiRelayReply, error) {
+	var (
+		status int
+		body   []byte
+		err    error
+	)
+	if in == nil {
+		status, body, err = s.getJSON(ctx, path)
+	} else {
+		status, body, err = s.postJSON(ctx, path, in)
+	}
+	if err != nil {
+		return apiRelayReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiRelayReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiRelayReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRelayReply{}, fmt.Errorf("%s: unreadable response: %w", verb, err)
+	}
+	return out, nil
+}
+
+// relayEnable turns the relay on for app, in regions or — with none named —
+// every region the deployment arms, in the console's own order. The list is
+// omitted entirely when empty, so a bare `carlos relay enable` sends the
+// literal `{}` the door documents as its default rather than a null the
+// server would have to guess at.
+func (s *apiSession) relayEnable(ctx context.Context, a apiAcct, app string, regions []string) (apiRelayReply, error) {
+	in := struct {
+		Regions []string `json:"regions,omitempty"`
+	}{regions}
+	return s.relayCall(ctx, "relay enable", apiPath(a, app, "/relay"), in)
+}
+
+// relayGet is `carlos relay status`. Its 404 is a real diagnosis ("the relay
+// has never been enabled..."), not the membership gate's byte-identical one,
+// and apiErrorFromBody surfaces it verbatim like any other server sentence.
+func (s *apiSession) relayGet(ctx context.Context, a apiAcct, app string) (apiRelayReply, error) {
+	return s.relayCall(ctx, "relay status", apiPath(a, app, "/relay"), nil)
+}
+
+func (s *apiSession) relayDisable(ctx context.Context, a apiAcct, app string) (apiRelayReply, error) {
+	return s.relayCall(ctx, "relay disable", apiPath(a, app, "/relay/disable"), struct{}{})
+}
+
+// relayAdopted tells the console that host — a TCP-address route this
+// platform cannot restart — now runs the identities it last issued.
+func (s *apiSession) relayAdopted(ctx context.Context, a apiAcct, app, host string) (apiRelayReply, error) {
+	in := struct {
+		Host string `json:"host"`
+	}{host}
+	return s.relayCall(ctx, "relay adopted", apiPath(a, app, "/relay/adopted"), in)
+}
+
+// relayRotate is the operator's verb, and the ONE call in this file with no
+// account or app in its path: it moves a REGION's issuer pointer. The path is
+// therefore a literal, not an apiPath — there is no account segment for
+// apiPath to escape into it. A caller who is not on CARLOS_RELAY_OPERATORS
+// meets the mux's own 404 rather than a 403, so this client cannot tell
+// "not allowed" from "no such console door", and does not try to.
+func (s *apiSession) relayRotate(ctx context.Context, region string) (apiRelayRotateReply, error) {
+	in := struct {
+		Region string `json:"region"`
+	}{region}
+	status, body, err := s.postJSON(ctx, "/api/cli/relay/rotate", in)
+	if err != nil {
+		return apiRelayRotateReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiRelayRotateReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiRelayRotateReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRelayRotateReply{}, fmt.Errorf("relay rotate: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // ledgerAppend asks the console to CAS-append one entry to name's chain,
 // stamping writer from the caller's own authenticated identity server-side
 // (never client-supplied — apiledger.go). A 503 here is contention (too many
