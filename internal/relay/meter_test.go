@@ -3,6 +3,8 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -10,7 +12,7 @@ import (
 func TestMeterFlushAppendsDeltas(t *testing.T) {
 	s := newMemStore(t)
 	now := time.Date(2026, 9, 7, 12, 30, 0, 0, time.UTC)
-	m := NewMeter("box1", func() time.Time { return now })
+	m := NewMeter("box1", func() time.Time { return now }, nil)
 	id := Identity{"abc", "meet"}
 	m.Add(id, 100, 200, 5)
 	if err := m.Flush(context.Background(), s); err != nil {
@@ -31,11 +33,106 @@ func TestMeterFlushAppendsDeltas(t *testing.T) {
 func TestLoadWindowSpansTwoHours(t *testing.T) {
 	s := newMemStore(t)
 	now := time.Date(2026, 9, 7, 12, 1, 0, 0, time.UTC)
-	m := NewMeter("box1", func() time.Time { return now.Add(-30 * time.Minute) }) // 11:31
+	m := NewMeter("box1", func() time.Time { return now.Add(-30 * time.Minute) }, nil) // 11:31
 	m.Add(Identity{"abc", "meet"}, 7, 0, 0)
 	m.Flush(context.Background(), s)
-	samples, err := LoadWindow(context.Background(), s, "box1", now)
+	samples, err := LoadWindow(context.Background(), s, "box1", now, nil)
 	if err != nil || len(samples) != 1 || samples[0].Apps["abc/meet"].In != 7 {
 		t.Fatalf("window = %+v %v", samples, err)
+	}
+}
+
+// TestMeterFlushPreservesCorruptChunk checks that a Flush landing on a
+// chunk that fails to unmarshal doesn't just clobber it: the unreadable
+// bytes are preserved as a ".corrupt-<unix>" sibling, a fresh chunk is
+// written in the real key's place, and the corruption is logged.
+func TestMeterFlushPreservesCorruptChunk(t *testing.T) {
+	s := newMemStore(t)
+	now := time.Date(2026, 9, 7, 12, 30, 0, 0, time.UTC)
+	key := MeterKey("box1", "2026-09-07-12")
+	if _, err := s.Put(context.Background(), key, []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs []string
+	m := NewMeter("box1", func() time.Time { return now }, func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	m.Add(Identity{"abc", "meet"}, 1, 2, 0)
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _, err := s.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c MeterChunk
+	if err := json.Unmarshal(body, &c); err != nil {
+		t.Fatalf("chunk at %s still unreadable: %v", key, err)
+	}
+	if len(c.Samples) != 1 {
+		t.Fatalf("chunk = %+v", c)
+	}
+
+	keys, err := s.List(context.Background(), "metrics/relay/box1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, k := range keys {
+		if strings.Contains(k, ".corrupt-") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no .corrupt- sibling among %v", keys)
+	}
+	if len(logs) == 0 {
+		t.Fatal("expected a log message about the corrupt chunk")
+	}
+}
+
+// TestMeterEvictsDeadApps checks that an app with nothing left to report
+// (zero deltas, zero allocations) drops out of the meter's live set — and
+// out of the sample — after being flushed once, while an app still holding
+// open allocations keeps being reported even with zero deltas.
+func TestMeterEvictsDeadApps(t *testing.T) {
+	s := newMemStore(t)
+	now := time.Date(2026, 9, 7, 12, 30, 0, 0, time.UTC)
+	m := NewMeter("box1", func() time.Time { return now }, nil)
+	a := Identity{"abc", "meet"}
+	b := Identity{"abc", "docs"}
+	m.Add(a, 1, 2, 0)
+	m.Add(b, 3, 4, 0)
+	m.SetAllocs(a, 1)
+	m.SetAllocs(b, 0)
+
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _, err := s.Get(context.Background(), MeterKey("box1", "2026-09-07-12"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c MeterChunk
+	if err := json.Unmarshal(body, &c); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Samples) != 2 {
+		t.Fatalf("chunk = %+v", c)
+	}
+
+	second := c.Samples[1]
+	appA, ok := second.Apps["abc/meet"]
+	if !ok || appA.Allocs != 1 || appA.In != 0 || appA.Out != 0 || appA.Rejected != 0 {
+		t.Fatalf("second sample abc/meet = %+v ok=%v", appA, ok)
+	}
+	if _, ok := second.Apps["abc/docs"]; ok {
+		t.Fatalf("second sample still has dead app abc/docs: %+v", second.Apps)
 	}
 }

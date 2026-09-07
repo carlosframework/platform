@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -60,13 +61,22 @@ type Meter struct {
 	mu  sync.Mutex
 	box string
 	now func() time.Time
+	// Log receives diagnostics (a corrupt chunk found, etc); nil discards.
+	Log func(string, ...any)
 	cur map[Identity]*MeterApp
 }
 
 // NewMeter returns a Meter for box, using now for both sample timestamps
-// and hour selection (a func so tests control it).
-func NewMeter(box string, now func() time.Time) *Meter {
-	return &Meter{box: box, now: now, cur: map[Identity]*MeterApp{}}
+// and hour selection (a func so tests control it), and logf for
+// diagnostics (nil discards them).
+func NewMeter(box string, now func() time.Time, logf func(string, ...any)) *Meter {
+	return &Meter{box: box, now: now, Log: logf, cur: map[Identity]*MeterApp{}}
+}
+
+func (m *Meter) log(format string, args ...any) {
+	if m.Log != nil {
+		m.Log(format, args...)
+	}
 }
 
 func (m *Meter) get(id Identity) *MeterApp {
@@ -99,11 +109,21 @@ func (m *Meter) SetAllocs(id Identity, n int) {
 // Flush writes one sample of deltas since the previous flush, appended to
 // this box's hourly object by read-append-CAS. The relay is the only
 // writer of these objects, so the CAS only ever races with itself.
+//
+// An app with nothing to report — every delta zero and no open
+// allocations — is dropped from the sample and from the meter's live set,
+// so a burst of short-lived apps does not grow m.cur without bound. An app
+// with open allocations is kept (with zero deltas) even while idle, so its
+// allocation gauge keeps being reported.
 func (m *Meter) Flush(ctx context.Context, s release.Store) error {
 	m.mu.Lock()
 	now := m.now()
 	sample := MeterSample{At: now, Apps: map[string]MeterApp{}}
 	for id, a := range m.cur {
+		if a.In == 0 && a.Out == 0 && a.Rejected == 0 && a.Allocs == 0 {
+			delete(m.cur, id)
+			continue
+		}
 		sample.Apps[id.Account+"/"+id.App] = *a
 		m.cur[id] = &MeterApp{Allocs: a.Allocs} // deltas reset, gauge kept
 	}
@@ -121,7 +141,12 @@ func (m *Meter) Flush(ctx context.Context, s release.Store) error {
 		case err != nil:
 			return err
 		default:
-			if json.Unmarshal(body, &c) != nil {
+			if uerr := json.Unmarshal(body, &c); uerr != nil {
+				m.log("relay: meter chunk %s unreadable (%v); starting a fresh chunk, %d bytes discarded", key, uerr, len(body))
+				corruptKey := key + ".corrupt-" + strconv.FormatInt(now.Unix(), 10)
+				if _, perr := s.Put(ctx, corruptKey, body, ""); perr != nil {
+					m.log("relay: could not preserve corrupt meter chunk %s as %s: %v", key, corruptKey, perr)
+				}
 				c = MeterChunk{V: 1, Box: m.box, Hour: hour}
 			}
 		}
@@ -139,11 +164,14 @@ func (m *Meter) Flush(ctx context.Context, s release.Store) error {
 }
 
 // LoadWindow returns every sample from the previous and current hour's
-// objects, for rebuilding rolling-hour budgets after a restart.
-func LoadWindow(ctx context.Context, s release.Store, box string, now time.Time) ([]MeterSample, error) {
+// objects, for rebuilding rolling-hour budgets after a restart. An hour
+// whose chunk is corrupt is logged via logf (nil discards) and skipped
+// rather than failing the whole load.
+func LoadWindow(ctx context.Context, s release.Store, box string, now time.Time, logf func(string, ...any)) ([]MeterSample, error) {
 	var out []MeterSample
 	for _, h := range []string{metrics.HourOf(now.Add(-time.Hour)), metrics.HourOf(now)} {
-		body, _, err := s.Get(ctx, MeterKey(box, h))
+		key := MeterKey(box, h)
+		body, _, err := s.Get(ctx, key)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -151,9 +179,13 @@ func LoadWindow(ctx context.Context, s release.Store, box string, now time.Time)
 			return nil, err
 		}
 		var c MeterChunk
-		if json.Unmarshal(body, &c) == nil {
-			out = append(out, c.Samples...)
+		if uerr := json.Unmarshal(body, &c); uerr != nil {
+			if logf != nil {
+				logf("relay: meter chunk %s unreadable (%v); budgets rebuilt without it", key, uerr)
+			}
+			continue
 		}
+		out = append(out, c.Samples...)
 	}
 	return out, nil
 }
