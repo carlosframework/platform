@@ -72,13 +72,17 @@ func (m *Masters) Kids() []string {
 	return out
 }
 
+// mastersPollInterval is how often WatchMasters checks path's mtime.
+// Overridden in tests to avoid a slow test suite.
+var mastersPollInterval = 5 * time.Second
+
 // WatchMasters re-reads path whenever its mtime changes, polling every
-// five seconds (fsnotify would be a dependency for one file). onChange is
-// called with the parse result or error each time the content changes,
-// and once at start.
+// mastersPollInterval (fsnotify would be a dependency for one file).
+// onChange is called with the parse result or error each time the
+// content changes, and once at start.
 func WatchMasters(ctx context.Context, path string, onChange func(*Masters, error)) {
 	var last time.Time
-	tick := time.NewTicker(5 * time.Second)
+	tick := time.NewTicker(mastersPollInterval)
 	defer tick.Stop()
 	load := func() {
 		st, err := os.Stat(path)
