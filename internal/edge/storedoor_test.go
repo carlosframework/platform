@@ -137,6 +137,18 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"apps/ab12/web/logs/../../zz99/web/logs/x.jsonl.gz", opWrite, false, "traversal out of the logs subtree"},
 		{"apps/ab12/web/logs/../channels/stable.json", opWrite, false, "traversal out of logs into channels"},
 
+		// --- sibling chunk families (errors-and-analytics spec §3.2) ---
+		{"apps/ab12/web/errors/box-a/2026090710/0000000000000001-42.jsonl.gz", opWrite, true, "own app's error chunk"},
+		{"apps/ab12/web/errors/box-a/2026090710/0000000000000001-42.jsonl.gz", opDelete, true, "errship prunes its own subtree hourly"},
+		{"apps/ab12/web/analytics/box-a/days/2026-09-07.json", opWrite, true, "own app's analytics day file"},
+		{"apps/zz99/web/errors/box-a/x.jsonl.gz", opWrite, false, "another account's error chunks"},
+		{"apps/ab12/errors/box-a/x.jsonl.gz", opWrite, false, "errors must sit under an app segment"},
+		{"apps/ab12/web/errors", opWrite, false, "the bare family segment is not a chunk"},
+		{"apps/ab12/web/errors/", opWrite, false, "nor with a slash"},
+		{"apps/ab12/web/other/box-a/x.jsonl.gz", opWrite, false, "the family list is exact: logs, errors, analytics"},
+		{"apps/ab12/web/channels/errors/stable.json", opWrite, false, "\"errors\" deeper in the key grants nothing"},
+		{"apps/ab12/web/errorsx/box-a/x.jsonl.gz", opWrite, false, "the segment is errors/, not a prefix of a longer name"},
+
 		// --- other tenants ---
 		{"apps/zz99/web/channels/stable.json", opRead, false, "another account's app"},
 		{"apps/ab12x/web/channels/stable.json", opRead, false, "sqid prefix must not match a longer sqid"},

@@ -89,7 +89,7 @@ func logshipLoop(sink *applog.Sink, box string) {
 			// other boxes' passes or the app's own deletion sweep. Sub-cap
 			// apps pay one ListDirs each per hour.
 			for _, k := range logshipKnownApps(pending, sink) {
-				logshipPrune(ctx, s, box, k, time.Now())
+				chunkPrune(ctx, s, applog.FamilyLogs, box, k, time.Now())
 			}
 			pruned = hour
 		}
@@ -153,13 +153,13 @@ func logshipKnownApps(pending map[applog.AppKey][]applog.Record, sink *applog.Si
 	return out
 }
 
-// logshipPrune enforces retention for ONE app on THIS box's subtree only —
-// each box owns what it wrote (spec §5). Hour granularity: an hour goes
-// when it is older than the age floor, or (oldest first) while the
+// chunkPrune enforces retention for ONE app's ONE family on THIS box's
+// subtree only — each box owns what it wrote (spec §5). Hour granularity: an
+// hour goes when it is older than the age floor, or (oldest first) while the
 // subtree's key-embedded sizes total over the byte cap. Errors are logged
 // and left for the next hourly pass — retention is idempotent.
-func logshipPrune(ctx context.Context, s release.Store, box string, k applog.AppKey, now time.Time) {
-	prefix := applog.BoxPrefix(k.Acct, k.App, box)
+func chunkPrune(ctx context.Context, s release.Store, fam applog.Family, box string, k applog.AppKey, now time.Time) {
+	prefix := applog.FamilyBoxPrefix(fam, k.Acct, k.App, box)
 	hourDirs, err := s.ListDirs(ctx, prefix)
 	if err != nil {
 		log.Printf("agent: logship prune %s: %v", prefix, err)
@@ -195,7 +195,7 @@ func logshipPrune(ctx context.Context, s release.Store, box string, k applog.App
 	// hours[0] is oldest.
 	cutoff := now.Add(-logshipMaxAge)
 	for _, h := range hours {
-		hourName := hourNameOf(h.dir)
+		hourName := applog.HourNameOfDir(h.dir)
 		drop := applog.HourBefore(hourName, cutoff) || total > logshipMaxBytes
 		if !drop {
 			break // hours are oldest-first; nothing further is droppable
@@ -208,19 +208,4 @@ func logshipPrune(ctx context.Context, s release.Store, box string, k applog.App
 		}
 		total -= h.bytes
 	}
-}
-
-// hourNameOf extracts the hour directory name from its full prefix
-// (".../logs/<box>/<hour>/" → "<hour>").
-func hourNameOf(dir string) string {
-	trimmed := dir
-	if n := len(trimmed); n > 0 && trimmed[n-1] == '/' {
-		trimmed = trimmed[:n-1]
-	}
-	for i := len(trimmed) - 1; i >= 0; i-- {
-		if trimmed[i] == '/' {
-			return trimmed[i+1:]
-		}
-	}
-	return trimmed
 }

@@ -98,7 +98,7 @@ func TestLogshipPrune(t *testing.T) {
 	liveKey := put("box1", "2026-08-10-11", 3, 10)
 	otherBox := put("box2", "2026-08-01-10", 4, 10) // NOT ours to prune
 
-	logshipPrune(ctx, s, "box1", k, now)
+	chunkPrune(ctx, s, applog.FamilyLogs, "box1", k, now)
 
 	for key, want := range map[string]bool{oldKey: false, bigKey: false, liveKey: true, otherBox: true} {
 		_, _, err := s.Get(ctx, key)
@@ -115,13 +115,6 @@ func (failingStore) Put(context.Context, string, []byte, string) (string, error)
 	return "", context.DeadlineExceeded
 }
 
-// TestHourNameOf pins the prefix→name extraction.
-func TestHourNameOf(t *testing.T) {
-	if got := hourNameOf("apps/bde/ledgerpay/logs/box1/2026-08-10-11/"); got != "2026-08-10-11" {
-		t.Fatalf("hourNameOf = %q", got)
-	}
-}
-
 // TestLogshipPruneKeepsRecentUnderCap: nothing under both limits is touched.
 func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
@@ -132,7 +125,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	if _, err := s.Put(ctx, key, make([]byte, 10), ""); err != nil {
 		t.Fatal(err)
 	}
-	logshipPrune(ctx, s, "box1", k, now)
+	chunkPrune(ctx, s, applog.FamilyLogs, "box1", k, now)
 	if _, _, err := s.Get(ctx, key); err != nil {
 		t.Fatalf("live chunk pruned: %v", err)
 	}

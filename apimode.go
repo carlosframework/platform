@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
@@ -2840,6 +2841,57 @@ func (s *apiSession) logsGet(ctx context.Context, a apiAcct, app string, query u
 		return res, fmt.Errorf("logs: unreadable response: %w", err)
 	}
 	return res, nil
+}
+
+// apiErrorsResponse is the console's errors answer (spec
+// 2026-09-07-errors-and-analytics-design.md §3.6) — groups and records are
+// apperr's own wire shapes, decoded as-is.
+type apiErrorsResponse struct {
+	Groups    []apperr.Group  `json:"groups"`
+	Records   []apperr.Record `json:"records"`
+	Truncated bool            `json:"truncated"`
+	LogLevel  string          `json:"log_level"`
+	Sources   []string        `json:"sources"`
+}
+
+// errorsGet reads one window of an app's error groups (or, with
+// query["fp"] set, one group's occurrences). query carries the filter
+// params exactly as the endpoint speaks them; apiPath may already hold a
+// query (exact=sqid), hence the separator dance.
+func (s *apiSession) errorsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiErrorsResponse, error) {
+	path := apiPath(a, app, "/errors")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiErrorsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("errors: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// telemetryPut sets an app's telemetry settings (currently just the errors
+// log level) — PUT /api/cli/apps/{account}/{app}/telemetry.
+func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, body any) error {
+	status, resp, err := s.putJSON(ctx, apiPath(a, app, "/telemetry"), body)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, resp)
+	}
+	return nil
 }
 
 // instanceDelete retires one instance record. Idempotent server-side (the

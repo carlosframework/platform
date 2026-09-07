@@ -166,6 +166,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -232,8 +233,10 @@ func RunAgent(args []string) {
 	// it away is deliberate and cheap (neither branch makes a call), and it
 	// asks precisely the question logshipLoop will ask again for itself.
 	var logSink *applog.Sink
+	var errSink *apperr.Sink
 	if _, _, err := openStatusStore(context.Background(), os.Getenv); err == nil {
 		logSink = applog.NewSink(status.Label(readMachineID()), time.Now)
+		errSink = apperr.NewSink(status.Label(readMachineID()), time.Now)
 	}
 
 	cfg, err := activator.ConfigFromEnv()
@@ -383,6 +386,9 @@ func RunAgent(args []string) {
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
+	if errSink != nil {
+		go errshipLoop(errSink, status.Label(readMachineID()))
+	}
 	go statusLoop(reg)
 	// The memory early-warning (memory-pressure spec §2.4): per box, gated
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
@@ -433,6 +439,13 @@ func RunAgent(args []string) {
 		setUpstreamSource(e.UpstreamStates)
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
+		// Same arming point as the meter: the edge observes an upstream 5xx
+		// on the serving path and files it here (spec 2026-09-07 §3.2), and
+		// errshipLoop above ships what this fills. Guarded, because a typed
+		// nil inside the interface would NOT be nil to the edge.
+		if errSink != nil {
+			e.EnableErrors(errSink)
+		}
 		go usageLoop(m.Drain)
 	},
 		// Certificate issuance is a deployment-global duty, so it runs where

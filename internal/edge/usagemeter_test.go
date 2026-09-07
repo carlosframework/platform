@@ -90,3 +90,29 @@ func TestCountingWriterCountsBytes(t *testing.T) {
 		t.Fatalf("forwarding broken: %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCountingWriterObservesStatusAndType(t *testing.T) {
+	var n int64
+	rec := httptest.NewRecorder()
+	w := &countingWriter{ResponseWriter: rec, n: &n}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(103) // informational: forwarded, not latched
+	w.WriteHeader(http.StatusBadGateway)
+	w.WriteHeader(http.StatusOK) // superfluous second final status: ignored
+	if w.status != http.StatusBadGateway || w.ctype != "text/html; charset=utf-8" {
+		t.Fatalf("latched %d %q", w.status, w.ctype)
+	}
+	// Implicit 200 at first Write.
+	rec2 := httptest.NewRecorder()
+	w2 := &countingWriter{ResponseWriter: rec2, n: &n}
+	w2.Write([]byte("x"))
+	if w2.status != http.StatusOK {
+		t.Fatalf("implicit status = %d", w2.status)
+	}
+	// Nothing written at all: status stays 0 (the caller treats it as a
+	// bodiless 200 that is never a pageview and never an error).
+	w3 := &countingWriter{ResponseWriter: httptest.NewRecorder(), n: &n}
+	if w3.status != 0 {
+		t.Fatal("untouched writer must report 0")
+	}
+}

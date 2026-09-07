@@ -57,16 +57,45 @@ func (u *UsageMeter) Drain() map[string]usage.EdgeRow {
 	return out
 }
 
-// countingWriter counts response body bytes. Deliberately does NOT
-// implement io.ReaderFrom: io.Copy falls back to Write, which counts.
-// Hijack/Flush forward via the interfaces the wrapped writer provides,
-// mirroring recordingResponseWriter (edge.go).
+// countingWriter counts response body bytes and OBSERVES the final status
+// and Content-Type (spec 2026-09-07 §3.3): it is the one wrapper installed
+// at a single site for every response shape — cache hit, plain proxy,
+// hibernating, upgrade — so it is where the edge learns that an upstream
+// answered 5xx (an edge error) or served HTML (a pageview, step 2). It
+// sits below the compressor, so Content-Type is the synced value
+// gzipWriter.syncHeader copied down before calling this WriteHeader.
+// Deliberately does NOT implement io.ReaderFrom: io.Copy falls back to
+// Write, which counts. Hijack/Flush forward via the interfaces the wrapped
+// writer provides, mirroring recordingResponseWriter (edge.go).
 type countingWriter struct {
 	http.ResponseWriter
-	n *int64
+	n        *int64
+	status   int    // final status (>= 200); 0 until one is written
+	ctype    string // Content-Type at the final WriteHeader
+	wroteHdr bool
+}
+
+// WriteHeader latches the first final status. 1xx are forwarded and never
+// latched (recordingResponseWriter.WriteHeader's reasoning).
+func (c *countingWriter) WriteHeader(status int) {
+	if status < 200 {
+		c.ResponseWriter.WriteHeader(status)
+		return
+	}
+	if !c.wroteHdr {
+		c.wroteHdr = true
+		c.status = status
+		c.ctype = c.ResponseWriter.Header().Get("Content-Type")
+	}
+	c.ResponseWriter.WriteHeader(status)
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
+	if !c.wroteHdr {
+		c.wroteHdr = true
+		c.status = http.StatusOK
+		c.ctype = c.ResponseWriter.Header().Get("Content-Type")
+	}
 	n, err := c.ResponseWriter.Write(p)
 	*c.n += int64(n)
 	return n, err
