@@ -127,6 +127,16 @@ func TestAPIAnalyticsSummary(t *testing.T) {
 	if st, _, b := rawReq(t, http.MethodGet, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/analytics?range=7d", token, ""); st != 200 {
 		t.Fatalf("7d: %d %s", st, b)
 	}
+	// Verify snake_case JSON tags
+	if !strings.Contains(body, "\"days\":[{\"date\":") {
+		t.Fatal("missing snake_case days array with date field")
+	}
+	if !strings.Contains(body, "\"pv\":") {
+		t.Fatal("missing snake_case pv field")
+	}
+	if strings.Contains(body, "\"PV\":") {
+		t.Fatal("found PascalCase PV field (should be pv)")
+	}
 }
 
 func TestAppAnalyticsPage(t *testing.T) {

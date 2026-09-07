@@ -17,13 +17,13 @@ import (
 
 // DaySummary is one UTC day across every box.
 type DaySummary struct {
-	Date      string
-	PV        int64
-	Bots      int64
-	Bytes     int64
-	Visitors  int64 // HLL estimate, rounded
-	Hours     [24]int64
-	Restarted bool
+	Date      string    `json:"date"`
+	PV        int64     `json:"pv"`
+	Bots      int64     `json:"bots"`
+	Bytes     int64     `json:"bytes"`
+	Visitors  int64     `json:"visitors"`
+	Hours     [24]int64 `json:"hours"`
+	Restarted bool      `json:"restarted"`
 }
 
 // Summary is what the tab and the API render: per-day rows plus totals.
