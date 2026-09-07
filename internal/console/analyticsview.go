@@ -8,11 +8,17 @@ package console
 // only the console reads.
 
 import (
+	"context"
 	"crypto/subtle"
+	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
+	"sort"
+	"time"
 
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/telemetry"
 )
 
@@ -173,4 +179,231 @@ func analyticsAudit(count, door string) string {
 	default:
 		return "analytics counting to " + count
 	}
+}
+
+// ---- the Analytics tab's read (spec §3.6) -----------------------------------
+//
+// The tab and `carlos analytics` are the same read: readAnalytics assembles
+// the window, the page renders it and apianalytics.go serialises it, exactly
+// as readErrors serves both ends of the Errors pair.
+
+// analyticsWindow is one assembled read: the summary, the range it covers,
+// the resolved setting (so the page can say counting is off, and where that
+// came from), and the chart geometry the template plots.
+type analyticsWindow struct {
+	Sum       analytics.Summary
+	Range     string
+	On        bool
+	Setting   telemetry.Resolved
+	ChartBars []chartBar
+	ChartMax  int64
+}
+
+// chartBar is one plotted column: the reading, and the rectangle that draws
+// it. The geometry is computed here rather than in the template because a
+// template cannot divide, and because the scaling is the part worth testing.
+type chartBar struct {
+	Label   string
+	Value   int64
+	X, Y, W float64
+	H       float64
+}
+
+// The three windows the tab and the API accept. Anything else is a mistake
+// worth naming at the API and worth ignoring at the page.
+const (
+	rangeToday = "today"
+	range7d    = "7d"
+	range30d   = "30d"
+)
+
+func validRange(s string) bool { return s == rangeToday || s == range7d || s == range30d }
+
+// analyticsSpan turns a range name into a UTC span. Truncate(24h) lands on
+// midnight because Go's zero instant is midnight UTC. The end is now, not
+// the end of the day: a window never claims to cover hours that have not
+// happened yet.
+func analyticsSpan(rng string, now time.Time) (from, to time.Time) {
+	to = now.UTC()
+	midnight := to.Truncate(24 * time.Hour)
+	switch rng {
+	case range7d:
+		return midnight.AddDate(0, 0, -6), to
+	case range30d:
+		return midnight.AddDate(0, 0, -29), to
+	default:
+		return midnight, to
+	}
+}
+
+// chartWidth and chartHeight are the plot's viewBox units — not pixels: the
+// SVG scales to whatever column it lands in, so these fix only the aspect
+// and the resolution of the geometry.
+const (
+	chartWidth  = 480.0
+	chartHeight = 120.0
+)
+
+// readAnalytics assembles the window. It resolves the setting first and then
+// reads whichever way that came out: numbers already collected are still
+// shown after an owner turns counting off, because they were collected while
+// it was on and hiding them would read as data loss.
+func (s *Server) readAnalytics(ctx context.Context, sqid, app, rng string, now time.Time) (analyticsWindow, error) {
+	out := analyticsWindow{Range: rng}
+	res, err := telemetry.Resolve(ctx, s.cfg.Releases, sqid, app)
+	if err != nil {
+		return out, err
+	}
+	out.Setting, out.On = res, res.Count == telemetry.CountEdge
+	// No deployment bucket on this host: there is nothing to read, and
+	// ReadRange would be handed a nil store. The resolved defaults above are
+	// still the honest answer to "is counting on".
+	if s.cfg.Releases == nil {
+		return out, nil
+	}
+	from, to := analyticsSpan(rng, now)
+	sum, err := analytics.ReadRange(ctx, s.cfg.Releases, sqid, app, from, to)
+	if err != nil {
+		return out, err
+	}
+	out.Sum = sum
+	vals, labels := chartSeries(rng, sum)
+	out.ChartBars, out.ChartMax = chartBars(vals, labels, chartWidth, chartHeight)
+	return out, nil
+}
+
+// chartSeries picks what the bars plot: today is the 24 hourly page-view
+// counts, a multi-day window is one bar per day. A day the range covers but
+// no box wrote a file for is a zero rather than a gap — ReadRange returns
+// one DaySummary per date either way, so the axis stays evenly spaced.
+func chartSeries(rng string, sum analytics.Summary) (vals []int64, labels []string) {
+	if rng == rangeToday {
+		if len(sum.Days) == 0 {
+			return nil, nil
+		}
+		// The last row, not the first: today's span is one date, and taking
+		// the tail keeps this right if a caller ever passes a wider one.
+		d := sum.Days[len(sum.Days)-1]
+		for h := 0; h < 24; h++ {
+			vals = append(vals, d.Hours[h])
+			labels = append(labels, fmt.Sprintf("%02d", h))
+		}
+		return vals, labels
+	}
+	for _, d := range sum.Days {
+		vals = append(vals, d.PV)
+		labels = append(labels, dayLabel(d.Date))
+	}
+	return vals, labels
+}
+
+// dayLabel shortens a UTC date to MM-DD: thirty bars cannot each carry a
+// year, and the window's own dates are printed in full beside the chart.
+func dayLabel(date string) string {
+	if len(date) == len("2006-01-02") {
+		return date[5:]
+	}
+	return date
+}
+
+// chartBars scales vals onto a w x h box: one column per reading, two units
+// of gap between columns, height proportional to the largest reading in the
+// window — returned as the second value, so the template can say what the
+// peak was rather than leaving the axis unlabelled.
+//
+// Nothing to plot — no readings, or nothing but zeros — returns no bars at
+// all: a row of flat rectangles under a "peak 0" caption is noise, and the
+// template renders no chart rather than an empty one. Coordinates are
+// rounded to two decimals for the reason sparkPoints rounds its own: the
+// trailing digits of a binary fraction are bytes on every page view that
+// change nothing anyone can see.
+func chartBars(vals []int64, labels []string, w, h float64) ([]chartBar, int64) {
+	var max int64
+	for _, v := range vals {
+		if v > max {
+			max = v
+		}
+	}
+	if len(vals) == 0 || max <= 0 {
+		return nil, max
+	}
+	step := w / float64(len(vals))
+	bw := step - 2
+	if bw <= 0 {
+		bw = step // more columns than gaps will fit: draw them touching
+	}
+	out := make([]chartBar, 0, len(vals))
+	for i, v := range vals {
+		b := chartBar{Value: v, X: round2(float64(i) * step), W: round2(bw)}
+		if i < len(labels) {
+			b.Label = labels[i]
+		}
+		if v > 0 {
+			b.H = round2(float64(v) / float64(max) * h)
+		}
+		b.Y = round2(h - b.H)
+		out = append(out, b)
+	}
+	return out, max
+}
+
+func round2(f float64) float64 { return math.Round(f*100) / 100 }
+
+// kv is one row of a top-keys table.
+type kv struct {
+	Key   string
+	Value int64
+}
+
+// sortedKV orders a top-keys map for rendering: biggest first, ties broken
+// by key so two runs of the same data render the same bytes, and the
+// overflow row (analytics.OtherKey — "everything past the cap", not a page
+// anybody visited) pinned to the bottom whatever its count is. It is a
+// template func because a Go template ranges a map in KEY order, which for a
+// top-pages table is the one order that hides the answer.
+func sortedKV(m map[string]int64) []kv {
+	out := make([]kv, 0, len(m))
+	for k, v := range m {
+		out = append(out, kv{Key: k, Value: v})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if a, b := out[i].Key == analytics.OtherKey, out[j].Key == analytics.OtherKey; a != b {
+			return b
+		}
+		if out[i].Value != out[j].Value {
+			return out[i].Value > out[j].Value
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// handleAppAnalytics renders the Analytics tab: the same read the API
+// answers, with the window as a GET param so a view is a URL.
+func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "analytics")
+	if !ok {
+		return
+	}
+	// A page never 400s over its own query string: an unknown range falls
+	// back to today, the way the Errors tab falls back to its default window
+	// rather than refusing a URL someone mistyped.
+	p.AnalyticsRange = r.URL.Query().Get("range")
+	if !validRange(p.AnalyticsRange) {
+		p.AnalyticsRange = rangeToday
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	win, err := s.readAnalytics(ctx, acct.Sqid, p.AppName, p.AnalyticsRange, time.Now())
+	if err != nil {
+		log.Printf("console: app analytics %s/%s: %v", acct.Sqid, p.AppName, err)
+		p.AnalyticsErr = "The analytics could not be read just now — try again in a moment."
+		// A failed read leaves no resolved setting, and the page must not
+		// then say counting is off "from the " with nothing after it. The
+		// defaults are what a nil store resolves to, so ask for them rather
+		// than restating them here.
+		win.Setting, _ = telemetry.Resolve(ctx, nil, acct.Sqid, p.AppName)
+	}
+	p.AnalyticsWin = win
+	s.render(w, http.StatusOK, "app_analytics", p)
 }

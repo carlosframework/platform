@@ -6,11 +6,15 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/telemetry"
@@ -66,5 +70,88 @@ func TestSettingsPagesShowAnalyticsSwitch(t *testing.T) {
 	_, _, body = get(t, c, fx.u("/apps/titogo/settings"))
 	if !strings.Contains(body, "currently edge, from the account") {
 		t.Fatal("inheritance not shown")
+	}
+}
+
+// seedAnalytics writes one box's day file for the fixture's app: five page
+// views of /pricing from five addresses with a referer, one bot hit, and one
+// named event.
+//
+// The observations are stamped at MIDDAY UTC of the current day rather than
+// an hour before the run: an hour before a run that starts just after 00:00
+// UTC lands on YESTERDAY's day file, and range=today would then read an empty
+// window one hour in twenty-four. ReadRange is day-granular — `to` bounds
+// which DATES are read, never which hours inside them — so a stamp anywhere
+// in the current UTC day is counted whatever the wall clock says.
+func seedAnalytics(t *testing.T, fx *consoleFixture, when time.Time) {
+	t.Helper()
+	m := analytics.NewMeter(t.TempDir(), "box1", func() time.Time { return when })
+	for i := 0; i < 5; i++ {
+		m.Observe(analytics.Obs{Acct: release.OpsAccount, App: "titogo", Host: "titogo.example.com", Method: "GET", Status: 200,
+			ContentType: "text/html", Path: "/pricing", RefererHost: "news.ycombinator.com", UA: "Mozilla/5.0 Safari",
+			ClientIP: "203.0.113." + strconv.Itoa(i), Bytes: 1000, When: when})
+	}
+	m.Observe(analytics.Obs{Acct: release.OpsAccount, App: "titogo", Host: "titogo.example.com", Method: "GET", Status: 200,
+		ContentType: "text/html", Path: "/", UA: "Googlebot/2.1", ClientIP: "1.1.1.1", Bytes: 500, When: when})
+	m.Track(release.OpsAccount, "titogo", "signup", when)
+	for k, ds := range m.Drain() {
+		for _, d := range ds {
+			if err := analytics.UpsertDay(context.Background(), fx.rel, k.Acct, k.App, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// seedTime is the stamp seedAnalytics uses — midday of the current UTC day.
+func seedTime() time.Time { return time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour) }
+
+func TestAPIAnalyticsSummary(t *testing.T) {
+	fx, token := instanceFixture(t, "code-analytics-api")
+	seedAnalytics(t, fx, seedTime())
+	status, _, body := rawReq(t, http.MethodGet, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/analytics?range=today", token, "")
+	if status != 200 {
+		t.Fatalf("%d %s", status, body)
+	}
+	var resp analyticsResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.PV != 5 || resp.Bots != 1 || resp.Bytes != 5500 || resp.Visitors < 4 || resp.Visitors > 6 ||
+		resp.Pages["/pricing"] != 5 || resp.Referers["news.ycombinator.com"] != 5 || resp.Events["signup"] != 1 || resp.On {
+		t.Fatalf("resp = %+v", resp)
+	}
+	if st, _, _ := rawReq(t, http.MethodGet, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/analytics?range=fortnight", token, ""); st != 400 {
+		t.Fatal("bad range")
+	}
+	if st, _, b := rawReq(t, http.MethodGet, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/titogo/analytics?range=7d", token, ""); st != 200 {
+		t.Fatalf("7d: %d %s", st, b)
+	}
+}
+
+func TestAppAnalyticsPage(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-analytics-tab")
+	seedAnalytics(t, fx, seedTime())
+	fx.setUser("paul@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-analytics-tab-signin")
+	status, _, body := get(t, c, fx.u("/apps/titogo/analytics"))
+	if status != 200 {
+		t.Fatalf("%d %s", status, body)
+	}
+	// Off: the switch and the reading, and the numbers that exist already.
+	for _, want := range []string{"Analytics is off for this app", "no JavaScript, no cookie", "/pricing", "news.ycombinator.com", "signup", "<svg"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+	if err := telemetry.Update(context.Background(), fx.rel, telemetry.AppKey(fx.sqid, "titogo"), func(st *telemetry.Settings) {
+		st.Analytics = &telemetry.Analytics{Count: telemetry.CountEdge}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/titogo/analytics?range=7d"))
+	if strings.Contains(body, "Analytics is off") || !strings.Contains(body, "daily visitors, summed") || !strings.Contains(body, "carlos analytics --app titogo") {
+		t.Fatal("on + 7d page")
 	}
 }

@@ -123,6 +123,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// (logsview.go). The padding is computed across the whole window, so it
 	// has to be one call over all the records, not one per row.
 	"logLines": logLines,
+	// sortedKV: the Analytics tab's three top-key tables (analyticsview.go).
+	// A Go template ranges a map in key order, which would sort a top-pages
+	// table alphabetically — the one order that hides which page is the
+	// popular one. This puts the biggest first and leaves the overflow
+	// bucket last, wherever its count happens to land.
+	"sortedKV": sortedKV,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -1055,9 +1061,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// (CSRF, then owner, then the byte-identical 404).
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
-	// The analytics switch (analyticsview.go) rides the same gate at both
-	// levels, and bumps the serial where the errors level does not: a box
-	// acts on whether the edge counts.
+	// The Analytics tab (analyticsview.go) and the switch beside it. The tab
+	// is member-readable like every other app tab; the switch rides the same
+	// gate the errors level does at both levels, and bumps the serial where
+	// the errors level does not: a box acts on whether the edge counts.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
@@ -1416,6 +1424,15 @@ type page struct {
 	// defaults as if they were the setting.
 	AnalyticsSetting telemetry.Resolved
 	AnalyticsUnread  bool
+
+	// App Analytics (analyticsview.go's tab, apianalytics.go's sibling): the
+	// assembled window plus the range the form re-renders with. A zero
+	// AnalyticsWin with AnalyticsErr "" is the normal nothing-counted-yet
+	// state, never an error — and the window carries its own resolved
+	// setting, because the tab has to say whether counting is on.
+	AnalyticsWin   analyticsWindow
+	AnalyticsRange string // "today" | "7d" | "30d"
+	AnalyticsErr   string
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
