@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -88,15 +89,27 @@ func New() *Gate {
 // true: the request carries a valid cookie, now stripped from the Cookie
 // header; the caller proxies it exactly as it would have. false: Admit has
 // written the whole response — the login page (401), the redirect after a
-// successful POST (303), or the too-many-attempts page (429).
+// successful POST (303), the cross-origin refusal (403), or the
+// too-many-attempts page (429).
+//
+// Do not call Admit for a row with an empty hash. An empty hash fails
+// closed, not open — no password can match it and no cookie verifies
+// against it, so the host would become unreachable rather than public.
+// The edge gates on up.route.Gate != "" before it gets here.
 func (g *Gate) Admit(w http.ResponseWriter, r *http.Request, host, hash string) bool {
 	if r.Method == http.MethodPost && r.URL.Path == LoginPath {
 		g.login(w, r, host, hash)
 		return false
 	}
-	if c, err := r.Cookie(CookieName); err == nil && Verify(c.Value, host, hash, g.now()) {
-		stripCookie(r)
-		return true
+	// Any cookie by this name will do. Tenant hosts share a wildcard apex,
+	// so a sibling host — or an XSS on one — can plant a second
+	// carlos_gate for .apex that sorts ahead of the real one; taking only
+	// the first would let that lock the visitor out for good.
+	for _, c := range r.Cookies() {
+		if c.Name == CookieName && Verify(c.Value, host, hash, g.now()) {
+			stripCookie(r)
+			return true
+		}
 	}
 	writePage(w, r, host, http.StatusUnauthorized, "", safeNext(r.URL.RequestURI()))
 	return false
@@ -109,6 +122,15 @@ func (g *Gate) login(w http.ResponseWriter, r *http.Request, host, hash string) 
 		return
 	}
 	next := safeNext(r.PostForm.Get("next"))
+	if !sameOrigin(r) {
+		// The POST needs no cookie, so SameSite does not cover it: a hidden
+		// form on an attacker's page could auto-submit eleven guesses and
+		// park a visitor at 429 on a site they can otherwise reach. Refuse
+		// before the bucket is touched and before bcrypt runs, and say
+		// nothing about the password — none was judged.
+		writePage(w, r, host, http.StatusForbidden, "", next)
+		return
+	}
 	if !g.limiter.Allow(clientKey(r) + "\x1f" + host) {
 		w.Header().Set("Retry-After", "60")
 		writePage(w, r, host, http.StatusTooManyRequests, msgTooMany, next)
@@ -128,12 +150,54 @@ func (g *Gate) login(w http.ResponseWriter, r *http.Request, host, hash string) 
 		SameSite: http.SameSiteLaxMode,
 	})
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+// sameOrigin reports whether the POST came from the host it is posting to.
+// An absent Origin is allowed — curl and older clients send none — but a
+// present one must match, and "null" (a sandboxed frame, a file:// page)
+// never does. The comparison is against r.Host, not the route's host: an
+// alias posts from its own name, and the route's primary is a different
+// string.
+func sameOrigin(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return true
+	}
+	u, err := url.Parse(o)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(hostOnly(u.Host), hostOnly(r.Host))
+}
+
+// hostOnly drops the port, if there is one, so :443 and an implicit 443
+// are the same origin here.
+func hostOnly(h string) string {
+	if x, _, err := net.SplitHostPort(h); err == nil {
+		return x
+	}
+	return h
 }
 
 // safeNext is the entire open-redirect surface: a path on this host, or "/".
 func safeNext(next string) string {
+	// A control byte — a tab above all — survives net/http's header writer,
+	// which rewrites only CR and LF, and browsers strip it before they
+	// resolve the URL: "/\t/evil.example/" would leave here intact and land
+	// as "//evil.example/". Refuse the lot before the shape is judged.
+	if strings.IndexFunc(next, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return "/"
+	}
 	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") {
+		return "/"
+	}
+	// Bouncing back to the login path lands on a page the app behind the
+	// curtain does not serve; root is the honest destination.
+	p, _, _ := strings.Cut(next, "?")
+	p, _, _ = strings.Cut(p, "#")
+	if p == LoginPath {
 		return "/"
 	}
 	return next

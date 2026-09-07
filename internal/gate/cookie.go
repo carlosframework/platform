@@ -48,7 +48,9 @@ func Verify(value, host, hash string, now time.Time) bool {
 		return false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || exp <= now.Unix() {
+	// One spelling per expiry: ParseInt accepts "+123" and "-0", which
+	// would MAC differently from what Mint wrote for the same instant.
+	if err != nil || parts[1] != strconv.FormatInt(exp, 10) || exp <= now.Unix() {
 		return false
 	}
 	got, err := base64.RawURLEncoding.DecodeString(parts[2])
