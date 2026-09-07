@@ -214,3 +214,28 @@ func (b *Bucket) Allow(nbytes int) bool {
 	b.tokens -= float64(nbytes)
 	return true
 }
+
+// Peek refills the bucket and reports whether nbytes would fit, without
+// spending anything. Pair it with Spend so multiple buckets can be checked
+// before any of them is debited.
+func (b *Bucket) Peek(nbytes int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t := b.now()
+	b.tokens += t.Sub(b.last).Seconds() * b.rate
+	if b.tokens > b.rate {
+		b.tokens = b.rate
+	}
+	b.last = t
+	return float64(nbytes) <= b.tokens
+}
+
+// Spend debits nbytes unconditionally, clamping at zero.
+func (b *Bucket) Spend(nbytes int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens -= float64(nbytes)
+	if b.tokens < 0 {
+		b.tokens = 0
+	}
+}

@@ -75,8 +75,21 @@ func (c *relayConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		}
 		return len(p), nil // dropped: only live relay ports are reachable on our own EIP
 	}
-	if (c.appBucket != nil && !c.appBucket.Allow(len(p))) || (c.boxBucket != nil && !c.boxBucket.Allow(len(p))) {
-		return len(p), nil // dropped by a token bucket
+	// Check both buckets before spending either: if we spent on appBucket
+	// and boxBucket then refused, the packet is dropped but appBucket is
+	// left debited, throttling the app harder than its rate whenever the
+	// box is under pressure.
+	if c.appBucket != nil && !c.appBucket.Peek(len(p)) {
+		return len(p), nil // dropped by the app bucket
+	}
+	if c.boxBucket != nil && !c.boxBucket.Peek(len(p)) {
+		return len(p), nil // dropped by the box bucket
+	}
+	if c.appBucket != nil {
+		c.appBucket.Spend(len(p))
+	}
+	if c.boxBucket != nil {
+		c.boxBucket.Spend(len(p))
 	}
 	n, err := c.PacketConn.WriteTo(p, addr)
 	if n > 0 && c.onIn != nil {
