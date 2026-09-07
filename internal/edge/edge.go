@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -1255,11 +1256,27 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
 			return
 		}
+		// Resolve on the PATH of `next`, never on the raw string. The 401
+		// page's next is SafeNext(r.URL.RequestURI()), so it carries the
+		// query the visitor was refused on and it is percent-ENCODED —
+		// while the prefix map is keyed on decoded segments, the way
+		// r.URL.Path arrives for an ordinary request. Splitting the raw
+		// string makes firstSegment("/paulca?tab=1") "paulca?tab=1", which
+		// matches nothing and drops the login onto the FRONT route: the
+		// wrong hash judges the password and the cookie is signed for the
+		// wrong host. Parsing first drops the query and the fragment and
+		// decodes the segments, so both shapes land where the refusal did.
+		//
 		// A miss cannot happen — SafeNext yields a path on this host, and
 		// the worst case "/" resolves to the host's own route, the one
 		// already in up — but keeping the first up is the honest answer if
 		// the table changed underneath.
-		if target, hit := e.lookupUpstreamPath(host, gate.SafeNext(r.PostForm.Get("next"))); hit {
+		next := gate.SafeNext(r.PostForm.Get("next"))
+		lookupPath := "/"
+		if u, err := url.ParseRequestURI(next); err == nil && u.Path != "" {
+			lookupPath = u.Path
+		}
+		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
 			up = target
 		}
 	}
