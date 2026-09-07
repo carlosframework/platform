@@ -317,6 +317,10 @@ func TestGatedRefusalIsMeteredToTheRoute(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", resp.StatusCode)
 	}
+	// Drain only once the whole body is in hand: the login page is over
+	// 2 KiB, so the headers reach the client before the handler returns and
+	// the meter's deferred Record has run.
+	io.ReadAll(resp.Body)
 	row, ok := m.Drain()["gated.example.com"]
 	if !ok {
 		t.Fatal("no usage row for the gated route — the refusal was not metered")
@@ -326,6 +330,66 @@ func TestGatedRefusalIsMeteredToTheRoute(t *testing.T) {
 	}
 	if row.BytesOut <= 0 {
 		t.Fatalf("BytesOut = %d, want the login page's bytes", row.BytesOut)
+	}
+}
+
+// TestLoginPostForAnUnknownHostLeavesTheBodyUnread is the backhaul pin. A
+// host this box does not serve may be homed on a sibling edge, and
+// e.backhaul reverse-proxies THIS request there — so nothing on the way to
+// that branch may read the body. Parsing the login form before the route
+// lookup drained it while leaving ContentLength alone, and the hop 502'd
+// with "ContentLength=41 with Body length 0". The form is parsed only once
+// the host is known to be ours.
+func TestLoginPostForAnUnknownHostLeavesTheBodyUnread(t *testing.T) {
+	e, _, _, _ := gatedEdge(t, &fakeActivator{}, false)
+	form := url.Values{"password": {"correct horse"}, "next": {"/docs"}}.Encode()
+	body := strings.NewReader(form)
+	req := httptest.NewRequest(http.MethodPost, gate.LoginPath, body)
+	req.Host = "not.served.here.example"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if body.Len() != len(form) {
+		t.Fatalf("%d of %d body bytes were consumed before the route lookup — a backhauled hop would 502",
+			len(form)-body.Len(), len(form))
+	}
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown host = %d, want the unchanged unknown-host answer (404)", rec.Code)
+	}
+}
+
+// TestOversizedLoginPostIs413AndSpendsNoAttempt: a body over
+// gate.MaxFormBody is refused at the edge, before Admit is ever called, so
+// it costs neither a bcrypt comparison nor a limiter token. The proof that
+// no token was spent is the ten wrong-password attempts that follow from
+// the same address: the bucket holds exactly ten, so if the junk body had
+// taken one, the last would be 429 instead of 401.
+func TestOversizedLoginPostIs413AndSpendsNoAttempt(t *testing.T) {
+	_, srv, _, seen := gatedEdge(t, &fakeActivator{}, false)
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	post := func(t *testing.T, form string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+gate.LoginPath, strings.NewReader(form))
+		req.Host = "gated.example.com"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	if code := post(t, "password="+strings.Repeat("a", 64<<10)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized login POST = %d, want 413", code)
+	}
+	if *seen != "" {
+		t.Fatal("the oversized body reached the upstream")
+	}
+	for i := range 10 {
+		if code := post(t, url.Values{"password": {"wrong horse"}}.Encode()); code != http.StatusUnauthorized {
+			t.Fatalf("wrong-password attempt %d = %d, want 401 — the 413 spent a token", i+1, code)
+		}
 	}
 }
 

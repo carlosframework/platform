@@ -261,7 +261,7 @@ func TestStripCookieDropsTheHeaderWhenTheGateCookieIsTheOnlyOne(t *testing.T) {
 	}
 }
 
-// A body over maxFormBody fails to parse; that must cost no bcrypt and no
+// A body over MaxFormBody fails to parse; that must cost no bcrypt and no
 // limiter token. The bucket is keyed on the sender's own address, so a junk
 // flood only ever starves the flooder — except behind the backhaul fold,
 // where a sibling edge's address stands in for every visitor through it,

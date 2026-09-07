@@ -1200,31 +1200,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
 
-	// A login POST resolves its upstream by the path in `next`, not by its
-	// own (spec §4.2). On a hostname that routes by path prefix,
-	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
-	// segment that can ever be a prefix, so a login POST would fall through
-	// to the FRONT host's route — the password would be judged by the wrong
-	// row (or proxied to an app that never asked for it, which the
-	// ungated-route branch below then refuses), and the cookie would be
-	// signed for the wrong host. `next` is the path the visitor was refused
-	// on, so resolving by it lands on the route that put up the page.
-	//
-	// Sanitised with gate.SafeNext before it is used, so the path routed by
-	// and the path redirected to are the same string. A form that will not
-	// parse (a truncated body, a bad encoding) falls back to today's
-	// behaviour; Admit then answers it. On a host with no prefix map this
-	// resolves to exactly the route r.URL.Path would have.
-	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
-	lookupPath := r.URL.Path
-	if loginPost {
-		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
-		if err := r.ParseForm(); err == nil {
-			lookupPath = gate.SafeNext(r.PostForm.Get("next"))
-		}
-	}
-
-	up, ok := e.lookupUpstreamPath(host, lookupPath)
+	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	if !ok {
 		if hopped {
 			// A PROVEN hop from a sibling edge, for a host that has moved (or
@@ -1246,6 +1222,46 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		e.unknownHost(w, r)
 		return
+	}
+
+	// A login POST re-resolves its upstream by the path in `next`, not by
+	// its own (spec §4.2). On a hostname that routes by path prefix,
+	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
+	// segment that can ever be a prefix, so a login POST falls through to
+	// the FRONT host's route — the password would be judged by the wrong
+	// row (or proxied to an app that never asked for it, which the
+	// ungated-route branch below then refuses), and the cookie would be
+	// signed for the wrong host. `next` is the path the visitor was refused
+	// on, so resolving by it lands on the route that put up the page. On a
+	// host with no prefix map it resolves to the same route either way.
+	//
+	// Placed AFTER the lookup above and its !ok branch, which stay
+	// byte-for-byte what they were, because this reads the request BODY: a
+	// host this box does not serve may be backhauled to the box that homes
+	// it (e.backhaul, above), and that reverse-proxies this very request —
+	// draining its body here would send the home box a ContentLength it
+	// cannot fill, and the hop would 502. Nothing is read until the host is
+	// known to be ours. Placed before the meter so every step below,
+	// billing included, sees one settled up.
+	//
+	// A body that will not parse — over gate.MaxFormBody, or malformed — is
+	// answered 413 here and never reaches Admit, so it spends no limiter
+	// token and no bcrypt comparison. Refusing junk must not cost a real
+	// visitor their attempts.
+	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	if loginPost {
+		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		// A miss cannot happen — SafeNext yields a path on this host, and
+		// the worst case "/" resolves to the host's own route, the one
+		// already in up — but keeping the first up is the honest answer if
+		// the table changed underneath.
+		if target, hit := e.lookupUpstreamPath(host, gate.SafeNext(r.PostForm.Get("next"))); hit {
+			up = target
+		}
 	}
 
 	// Meter every route this box serves except the platform's own status
