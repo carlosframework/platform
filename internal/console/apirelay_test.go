@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
 )
@@ -224,6 +225,77 @@ func TestAPIRelayAdoptedUnknownHostIs404(t *testing.T) {
 	if rec := relayRecord(t, fx, "titogo"); rec != nil && len(rec.Cutovers) != 0 {
 		t.Fatalf("a refused ack wrote a cutover: %+v", rec.Cutovers)
 	}
+}
+
+// TestAPIRelayAdoptedRefusesARouteThePlatformRestarts: the member verb
+// exists for the ONE route shape this platform cannot restart. A unit or
+// socket-exec route is bounced by the config sync itself, so its cutover is
+// an observation — the ack that sync writes, naming what the host actually
+// rendered. A member's word here would stamp the identities the console
+// ISSUED over that observation, and a route whose restart quietly failed
+// would then read as cut over and let the old master be retired under it.
+func TestAPIRelayAdoptedRefusesARouteThePlatformRestarts(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-adopted-shape")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-adopted-shape-2")
+	fx.addRoute(t, registry.Route{Host: "s.titogo.oncarlos.com", App: "titogo",
+		Kind: "service", Socket: "/run/titogo-s.sock", Status: "ready"})
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+
+	status, out := postJSON(t, relayURL(fx, "titogo")+"/adopted",
+		map[string]any{"host": "s.titogo.oncarlos.com"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("adopted for a socket-exec route = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg,
+		"the platform restarts this route itself; its adoption is observed, not declared") {
+		t.Fatalf("error = %q, want the reason in those words", msg)
+	}
+	if rec := relayRecord(t, fx, "titogo"); rec != nil && len(rec.Cutovers) != 0 {
+		t.Fatalf("a refused ack wrote a cutover: %+v", rec.Cutovers)
+	}
+}
+
+// TestAPIRelayMultiUpstreamRouteIsRefusedThenReadsAsTCPExecFile: a record
+// names its upstream EITHER as the legacy Addr or as the Addrs set, never
+// both (provision.ValidateShape), so a multi-upstream external route has an
+// empty Addr. Read unfolded, it looked like a route with no address at all —
+// which the delivery check reads as deliverable — so the enable spec §5 step
+// 2 exists to refuse went through, status called the route "unknown", and
+// `carlos relay adopted` accepted it. Both halves are pinned here: the
+// refusal names the host, and once the bundle opts in, the same route reads
+// as the tcp-exec-file it is.
+func TestAPIRelayMultiUpstreamRouteIsRefusedThenReadsAsTCPExecFile(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-addrs")
+	ctx := context.Background()
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-addrs-2")
+	if err := provision.CreateRecord(ctx, fx.rel, provision.Record{
+		Schema: 1, Host: "m.titogo.oncarlos.com", Slug: "m", App: "titogo",
+		Account: fx.sqid, Kind: "service", Channel: "stable",
+		Addrs:     []string{"10.0.0.5:8080", "10.0.0.6:8080"},
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed a multi-upstream record: %v", err)
+	}
+
+	status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("enable over a multi-upstream route with no file delivery = %d %v, want 400", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "m.titogo.oncarlos.com") {
+		t.Fatalf("error = %q, want the host named", msg)
+	}
+
+	if err := appconfig.SetExecDelivery(ctx, fx.rel, fx.sqid, "titogo", appconfig.ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable after opting into file delivery = %d %v, want 200", status, out)
+	}
+	_, out = getJSON(t, relayURL(fx, "titogo"), token)
+	wantRoute(t, relayRouteRows(t, out), "m.titogo.oncarlos.com", "tcp-exec-file",
+		"written, awaiting delivery")
 }
 
 // ---- the gate ----------------------------------------------------------------

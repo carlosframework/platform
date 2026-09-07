@@ -693,9 +693,12 @@ func TestApplyRollsBackWhenTheGateFails(t *testing.T) {
 
 // The relay rides the platform binary, so a self-update has to bounce it
 // onto the new build the way it bounces the edge — after the edge, and with
-// try-restart rather than restart, because on a box with no region master
-// the unit is inactive by its own ConditionPathExists and there is nothing
-// to restart (relay spec §3).
+// reset-failed then restart. `restart`, not `try-restart`: an unarmed box is
+// kept relay-less by the unit's own ConditionPathExists (bootstrap starts
+// the unit outright and relies on the same thing), while try-restart after a
+// reset-failed cannot revive a relay that crash-looped at boot, because
+// reset-failed has just made it inactive and try-restart skips an inactive
+// unit (relay spec §3).
 func TestApplyRestartsTheRelayAfterTheEdge(t *testing.T) {
 	f, _ := applyHappy(t)
 	if err := f.a.Run(context.Background(), false); err != nil {
@@ -704,29 +707,29 @@ func TestApplyRestartsTheRelayAfterTheEdge(t *testing.T) {
 	joined := strings.Join(f.calls, "\n")
 	edge := strings.Index(joined, "systemctl restart carlos-edge")
 	reset := strings.Index(joined, "systemctl reset-failed carlos-relay")
-	try := strings.Index(joined, "systemctl try-restart carlos-relay")
+	restart := strings.Index(joined, "systemctl restart carlos-relay")
 	switch {
-	case reset < 0 || try < 0:
+	case reset < 0 || restart < 0:
 		t.Fatalf("relay never restarted:\n%s", joined)
-	case !(edge < reset && reset < try):
-		t.Fatalf("want restart carlos-edge, then reset-failed then try-restart carlos-relay:\n%s", joined)
+	case !(edge < reset && reset < restart):
+		t.Fatalf("want restart carlos-edge, then reset-failed then restart carlos-relay:\n%s", joined)
 	}
-	// `restart` would start the relay on a box whose masters file the
-	// operator never staged. try-restart is the whole point.
-	if strings.Contains(joined, "systemctl restart carlos-relay") {
-		t.Errorf("relay restarted rather than try-restarted:\n%s", joined)
+	// try-restart is the bug this test now guards against: it would leave a
+	// failed relay down until the next update.
+	if strings.Contains(joined, "systemctl try-restart carlos-relay") {
+		t.Errorf("relay try-restarted, which cannot revive a failed unit:\n%s", joined)
 	}
 }
 
 // A relay that cannot be restarted is not a failed update. The commonest
-// case is the ordinary one — a box with no masters file, whose unit is
-// inactive and whose try-restart systemd may well answer with an error —
-// and the edge, the binary and the gate are all fine.
+// case is the ordinary one — a box with no masters file, whose unit systemd
+// skips on its condition and may well answer about — and the edge, the
+// binary and the gate are all fine.
 func TestApplyRelayRestartFailureDoesNotFailTheUpdate(t *testing.T) {
 	f, req := applyHappy(t)
 	orig := f.a.ops.systemctl
 	f.a.ops.systemctl = func(args ...string) (string, error) {
-		if args[0] == "try-restart" && args[1] == systemRelayUnit {
+		if args[0] == "restart" && args[1] == systemRelayUnit {
 			orig(args...) // still recorded
 			return "", errors.New("Unit carlos-relay.service is not loaded")
 		}
@@ -739,8 +742,8 @@ func TestApplyRelayRestartFailureDoesNotFailTheUpdate(t *testing.T) {
 	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
 		t.Fatalf("result = %+v", r)
 	}
-	if !f.called("systemctl try-restart " + systemRelayUnit) {
-		t.Fatalf("try-restart never attempted:\n%s", strings.Join(f.calls, "\n"))
+	if !f.called("systemctl restart " + systemRelayUnit) {
+		t.Fatalf("restart never attempted:\n%s", strings.Join(f.calls, "\n"))
 	}
 }
 
@@ -764,15 +767,15 @@ func TestApplyRollbackRestartsTheRelay(t *testing.T) {
 	}
 	joined := strings.Join(f.calls, "\n")
 	edge := strings.LastIndex(joined, "systemctl restart carlos-edge")
-	try := strings.LastIndex(joined, "systemctl try-restart carlos-relay")
-	if try < 0 || try < edge {
+	relay := strings.LastIndex(joined, "systemctl restart carlos-relay")
+	if relay < 0 || relay < edge {
 		t.Fatalf("the rollback left the relay on the withdrawn build:\n%s", joined)
 	}
 	// Twice over the whole run: once for the apply's restart, once for the
 	// rollback's — not just the apply's, which would pass a LastIndex check
 	// by accident if the rollback did nothing.
-	if n := strings.Count(joined, "systemctl try-restart carlos-relay"); n != 2 {
-		t.Errorf("relay try-restarted %d times, want 2 (apply then rollback):\n%s", n, joined)
+	if n := strings.Count(joined, "systemctl restart carlos-relay"); n != 2 {
+		t.Errorf("relay restarted %d times, want 2 (apply then rollback):\n%s", n, joined)
 	}
 }
 

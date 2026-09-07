@@ -490,12 +490,19 @@ func TestRelayEnableRefusesRouteWithoutDelivery(t *testing.T) {
 // an ack given before a later rotation cannot count for it — and a host that
 // is not a route of this app is refused rather than appended, which is what
 // keeps the record bounded.
+//
+// The route is a tcp-exec-file one because that is the only shape a member
+// may acknowledge at all: anything the config sync restarts itself has its
+// cutover observed (TestAPIRelayAdoptedRefusesARouteThePlatformRestarts).
 func TestRelayAdoptedRecordsTheIssuedIdentitiesAndRefusesAStranger(t *testing.T) {
 	fx, _ := relayFixture(t, "code-relay-adopted")
 	ctx := context.Background()
 	acct := fx.account(t)
 	fx.addRoute(t, registry.Route{Host: "titogo.oncarlos.com", App: "titogo",
-		Kind: "instance", Status: "ready", Addr: "10.0.0.9:8080"})
+		Kind: "service", Status: "ready", Addr: "10.0.0.9:8080"})
+	if err := appconfig.SetExecDelivery(ctx, fx.rel, fx.sqid, "titogo", appconfig.ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
 
 	rec, err := fx.srv.relayEnable(ctx, acct, "titogo", nil, "alice@keymail.dev")
 	if err != nil {

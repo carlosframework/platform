@@ -130,6 +130,13 @@ var (
 	// errRelayUnknownHost is `carlos relay adopted --host` naming something
 	// that is not a route of this app — the door's 404.
 	errRelayUnknownHost = errors.New("no such route on this app")
+	// errRelayNotMemberRoute is `carlos relay adopted --host` naming a route
+	// the config sync restarts itself. Spec §5, step 5 gives a route exactly
+	// one way to establish its cutover, decided by shape: a unit or
+	// socket-exec route's cutover is the ack the config sync writes after it
+	// restarted the process, and a member's word would override an observed
+	// fact with a claim.
+	errRelayNotMemberRoute = errors.New("this route's cutover is observed, not declared")
 )
 
 // relayLease is control/relay-writer.json.
@@ -802,7 +809,21 @@ func (s *Server) relayAppRoutes(ctx context.Context, acct, app string) ([]relayR
 	seen := map[string]bool{}
 	for _, rec := range recs {
 		seen[rec.Host] = true
-		out = append(out, relayRoute{Host: rec.Host, Kind: rec.Kind, Addr: rec.Addr,
+		// Fold Addrs the way the registry branch does (routeAddr, below). A
+		// record picks ONE upstream shape — the legacy Addr or the Addrs set,
+		// never both (provision.ValidateShape) — so a multi-upstream external
+		// route carries Addr == "", and "no address" is exactly what the
+		// delivery check reads as deliverable. Left unfolded, such a route
+		// slips past the refusal enable exists to make, shows as shape
+		// "unknown" in status, and can be acknowledged with `carlos relay
+		// adopted`. What every caller here asks is "is there a process at the
+		// far end this platform never spawned", and the first upstream
+		// answers that as well as five.
+		addr := rec.Addr
+		if all := rec.AddrsOrDefault(); len(all) > 0 {
+			addr = all[0]
+		}
+		out = append(out, relayRoute{Host: rec.Host, Kind: rec.Kind, Addr: addr,
 			Unit: rec.Unit, Environment: rec.Environment})
 	}
 	if s.cfg.Registry == "" {
@@ -1098,6 +1119,24 @@ func (s *Server) relayAdopted(ctx context.Context, acct *Account, app, host, by 
 	} else if none {
 		return nil, fmt.Errorf("%s has no config delivery, so no relay key has been written for it to adopt — "+
 			"opt it into file delivery with `carlos env exec-delivery file` or move it to a unit: %w", host, errRelayUndelivered)
+	}
+	// And the route must be the ONE shape whose cutover a member establishes.
+	// Spec §5, step 5: a unit or socket-exec route is restarted by the config
+	// sync, so its cutover is the ack that sync writes — an observed fact,
+	// with the identities the host actually rendered. Accepting a member's
+	// word for such a route would stamp the identities the console ISSUED
+	// over that observation, and a route whose restart silently failed would
+	// read as cut over. The member verb exists only for the process this
+	// platform cannot restart.
+	switch shape := relayRouteShape(routes[i]); shape {
+	case relayShapeFile: // the one shape a member acknowledges
+	case relayShapeUnit, relayShapeSocket:
+		return nil, fmt.Errorf("%s is a %s route: the platform restarts this route itself; its adoption is observed, not declared — "+
+			"`carlos relay status` reports it as adopted once the config sync acknowledges the write: %w",
+			host, shape, errRelayNotMemberRoute)
+	default:
+		return nil, fmt.Errorf("%s has no unit, no socket and no address, so this console cannot say what would run a relay key, "+
+			"let alone that it has: %w", host, errRelayNotMemberRoute)
 	}
 	cut := relay.RouteCutover{
 		Host:     host,

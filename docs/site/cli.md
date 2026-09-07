@@ -701,6 +701,30 @@ a master to that secret issues nothing on its own — `rotate` is what moves
 the region onto it, and it refuses until every live relay there reports the
 new key id, so a rotation cannot mint credentials nothing can verify.
 
+Know what that console copy exposes before you stage it. The console holds
+every region's master as sealed config so it can derive an app's keys.
+Sealed config is decryptable on every host, so a compromised host can read
+every region's master and, with a master, mint credentials for any app in
+that region, present and future, until the operator rotates. Per-region
+masters mean a relay box holds only its own region's, and rotating one
+region recovers that region.
+
+Four console variables turn the relay on for a deployment.
+`CARLOS_RELAY_REGIONS` is a comma-separated list of the regions that run
+one, in the order an app hands them to the browser; unset means this
+deployment has no relay, and `enable` refuses with a sentence naming the
+variable. `CARLOS_RELAY_OPERATORS` is the addresses allowed to run
+`rotate`. `CARLOS_RELAY_MASTERS_<REGION>` carries the masters themselves as
+`<kid>:<key>[,<kid>:<key>]`, the region uppercased with hyphens as
+underscores. `CARLOS_PLATFORM_DOMAIN` is the domain under which
+`relay.<region>.` resolves; unset, it defaults to the apps domain with its
+first label dropped, which is an inference to verify against your own DNS
+rather than assume. The rest is infrastructure: the `A` record for
+`relay.<region>.<domain>` and the security group's `relay = true` are staged
+in the deployment's Terraform, region by region. Arm platform boxes only —
+a fleet box is the customer's own hardware, and a master staged there mints
+credentials for every app in the region.
+
 `serve` is what `carlos-relay.service` execs. The unit only starts on a box
 that has a masters file, so a box with no key never listens; a box with one
 answers STUN to anyone and TURN to credentials an enabled app minted. It

@@ -575,16 +575,26 @@ func (a *systemApplier) restartEdge() error {
 
 // restartRelay mirrors restartEdge for the relay (relay spec §3), with one
 // difference that decides its shape: the relay is optional. A box with no
-// /etc/carlos/relay-masters has the unit installed but inactive, because its
-// ConditionPathExists failed, and `try-restart` on it is a no-op that may
-// still report an error. That is not a failure of the update — the edge, the
-// binary and the gate are all fine — so the error is logged and swallowed,
-// and try-restart (not restart) is what keeps an unarmed box from being
-// handed a relay it never asked for.
+// /etc/carlos/relay-masters must not be handed a relay it never asked for.
+//
+// What keeps that promise is the unit's own ConditionPathExists, not the
+// verb: on an unarmed box `restart` starts nothing, because the condition
+// fails and systemd records the unit as skipped — which is exactly what
+// bootstrap already relies on when it starts the unit outright. So the verb
+// here is `restart`, the same one restartEdge uses, and `try-restart` is
+// wrong for a reason that only shows up on a bad day: reset-failed turns a
+// crash-looped relay from failed into inactive, and try-restart does nothing
+// at all to an inactive unit. A relay that died at boot would then stay down
+// until the NEXT platform update happened to run arm(), with the box's
+// heartbeat the only sign.
+//
+// The error is still logged and swallowed. A relay that will not start is not
+// a failure of the update — the edge, the binary and the gate are all fine —
+// and `carlos relay status` is where a dead region is meant to be read.
 func (a *systemApplier) restartRelay() {
 	a.ops.systemctl("reset-failed", systemRelayUnit)
-	if _, err := a.ops.systemctl("try-restart", systemRelayUnit); err != nil {
-		a.ops.logf("system apply: relay try-restart: %v", err)
+	if _, err := a.ops.systemctl("restart", systemRelayUnit); err != nil {
+		a.ops.logf("system apply: relay restart: %v", err)
 	}
 }
 

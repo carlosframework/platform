@@ -137,6 +137,38 @@ func TestMeterEvictsDeadApps(t *testing.T) {
 	}
 }
 
+// TestMeterFlushOfAnIdleRelayWritesNothing: a sample naming no app carries
+// no information, and a relay box is idle almost all of the time — left
+// unguarded, the flush loop writes 1,440 empty rows a day per box, each one
+// a read, a write, a CAS and a row every reader of the hour has to walk. An
+// hour in which nothing happened is best represented by no object at all.
+func TestMeterFlushOfAnIdleRelayWritesNothing(t *testing.T) {
+	s := newMemStore(t)
+	now := time.Date(2026, 9, 7, 12, 30, 0, 0, time.UTC)
+	m := NewMeter("box1", func() time.Time { return now }, nil)
+	for i := 0; i < 2; i++ {
+		if err := m.Flush(context.Background(), s); err != nil {
+			t.Fatalf("flush %d: %v", i, err)
+		}
+	}
+	keys, err := s.List(context.Background(), "metrics/relay/box1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("an idle relay wrote %v, want nothing", keys)
+	}
+	// And the first byte that IS forwarded still lands, so this is a skip,
+	// not a mute.
+	m.Add(Identity{"abc", "meet"}, 1, 0, 0)
+	if err := m.Flush(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _ := s.List(context.Background(), "metrics/relay/box1/"); len(keys) != 1 {
+		t.Fatalf("after traffic, keys = %v, want the hour's one chunk", keys)
+	}
+}
+
 // TestSetAllocsAllZeroesDepartedApps is the leak test. SetAllocs alone can
 // only ever raise a gauge, because the ids that need lowering are precisely
 // the ones a census of live allocations no longer names — so an app whose

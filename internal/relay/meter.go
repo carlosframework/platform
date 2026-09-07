@@ -136,7 +136,9 @@ func (m *Meter) SetAllocsAll(live map[Identity]int) {
 // allocations — is dropped from the sample and from the meter's live set,
 // so a burst of short-lived apps does not grow m.cur without bound. An app
 // with open allocations is kept (with zero deltas) even while idle, so its
-// allocation gauge keeps being reported.
+// allocation gauge keeps being reported. And a sample left naming no app at
+// all is not written: an idle relay writes nothing rather than a minute-by-
+// minute record of having nothing to say.
 func (m *Meter) Flush(ctx context.Context, s release.Store) error {
 	m.mu.Lock()
 	now := m.now()
@@ -150,6 +152,15 @@ func (m *Meter) Flush(ctx context.Context, s release.Store) error {
 		m.cur[id] = &MeterApp{Allocs: a.Allocs} // deltas reset, gauge kept
 	}
 	m.mu.Unlock()
+	// Nothing to say, so say nothing. Almost every relay box is idle almost
+	// all of the time, and a sample with no apps in it is a read, a write and
+	// a row of JSON that carries no information — 1,440 of them a day per
+	// box, growing the hourly object a reader has to walk and the CAS chain
+	// that guards it. An hour in which nothing happened is best represented
+	// by an hour with no object.
+	if len(sample.Apps) == 0 {
+		return nil
+	}
 	hour := metrics.HourOf(now)
 	key := MeterKey(m.box, hour)
 	var lastErr error

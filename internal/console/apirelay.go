@@ -103,7 +103,8 @@ func relayDoorError(w http.ResponseWriter, verb string, err error) {
 		jsonError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, errRelayUnknownHost), errors.Is(err, errRelayNotEnabled):
 		jsonError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, errRelayUndelivered), relayLooksLikeClientError(err):
+	case errors.Is(err, errRelayUndelivered), errors.Is(err, errRelayNotMemberRoute),
+		relayLooksLikeClientError(err):
 		jsonError(w, http.StatusBadRequest, err.Error())
 	default:
 		log.Printf("console: api relay %s: %v", verb, err)
