@@ -48,6 +48,7 @@ func GroupRecords(recs []Record) []Group {
 		g.Count += count
 		if first.Before(g.First) {
 			g.First = first
+			g.Sample = r
 		}
 		if last.After(g.Last) {
 			g.Last = last
