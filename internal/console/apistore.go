@@ -8,10 +8,9 @@
 // THREE AUTHORS, TWO AUTHORITIES. A store record has three blocks for three
 // actors (spec §4): the member DECLARES, a deployment operator GRANTS, and
 // the console's own walk records what it PROVISIONED. Declaring and rotating
-// are MEMBER verbs — they ask for, or cycle, an estate that costs the
-// deployment nothing new — and they need a bearer token and nothing else.
-// Granting is the one verb that spends money in the DEPLOYMENT's own cloud
-// account, so it needs an address on CARLOS_STORE_OPERATORS as well
+// are member verbs. Provisioning also admits members once a deployment
+// operator has approved their account (apistore_provision.go).
+// Per-app granting needs an address on CARLOS_STORE_OPERATORS as well
 // (Config.StoreOperators). That check runs AFTER the member gate on purpose:
 // a 403 handed to a stranger would confirm which accounts and apps exist.
 // This is the deployment's first explicit operator-identity gate (spec §3).
@@ -111,6 +110,10 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // apps domain: a deployment-wide fact about the platform, carrying nothing
 // about any tenant, and every member of it can already see the consequences.
 func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec *objstore.Record) (map[string]any, error) {
+	entitlement, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
+	if err != nil {
+		return nil, err
+	}
 	prefix := storeEffectivePrefix(rec)
 	wantEndpoint := rec.Provisioned != nil && rec.Provisioned.Endpoint != ""
 	bucket, region, endpoint, accessKey, secretKey := objstore.EnvNames(prefix)
@@ -129,6 +132,7 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 	}
 	return map[string]any{
 		"app":         app,
+		"entitlement": entitlement,
 		"backend":     s.cfg.StoreDeployment.Backend,
 		"declared":    rec.Declared,
 		"grant":       rec.Grant,
@@ -173,10 +177,9 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 // request here — not a zero-length body, which decodes as malformed like
 // anywhere else.
 //
-// IDEMPOTENT by design: re-declaring the same prefix refreshes `at`/`by` and
-// answers 200. `carlos store create` is a thing people re-run — after a failed
-// grant, from a second terminal, from a deploy script — and turning the second
-// run into an error would make the safe verb the scary one.
+// Re-declaring the same prefix preserves the author, timestamp and etag.
+// A no-op must not make an in-flight provision lose its record write. Members
+// re-run create after a failed walk, from second terminals and deploy scripts.
 func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -254,24 +257,26 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 			"store already provisioned — the env prefix is fixed; destroy and re-create to change it")
 		return
 	}
-	rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
-	if _, err := objstore.Put(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
-		if errors.Is(err, release.ErrCASConflict) {
-			// Someone else wrote this record between our read and our write —
-			// plausibly the operator's grant landing. Re-read and re-ask; this
-			// door deliberately does not retry, because the thing it would be
-			// overwriting is the half it doesn't own.
-			jsonError(w, http.StatusConflict, "the store record changed underneath you — try again")
+	if rec.Declared == nil || storeEffectivePrefix(rec) != prefix {
+		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
+		if _, err := objstore.Put(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+			if errors.Is(err, release.ErrCASConflict) {
+				// Someone else wrote this record between our read and our write —
+				// plausibly the operator's grant landing. Re-read and re-ask; this
+				// door deliberately does not retry, because the thing it would be
+				// overwriting is the half it doesn't own.
+				jsonError(w, http.StatusConflict, "the store record changed underneath you — try again")
+				return
+			}
+			log.Printf("console: api store create %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not record the store — nothing was declared; try again")
 			return
 		}
-		log.Printf("console: api store create %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not record the store — nothing was declared; try again")
-		return
+		// Audited, unlike a read: this is the request an operator will act on by
+		// spending money in the deployment's own cloud account, so who asked and
+		// under what prefix has to be visible to anyone reading rows.
+		s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+" (cli)")
 	}
-	// Audited, unlike a read: this is the request an operator will act on by
-	// spending money in the deployment's own cloud account, so who asked and
-	// under what prefix has to be visible to anyone reading rows.
-	s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+" (cli)")
 	// No bumpSerial: nothing a box reads has changed. See the file comment.
 	out, err := s.storeReply(ctx, acct, app, rec)
 	if err != nil {
@@ -323,7 +328,7 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 	out, err := s.storeReply(ctx, acct, app, rec)
 	if err != nil {
 		log.Printf("console: api store delivery %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not read the store's config delivery — try again")
+		jsonError(w, http.StatusBadGateway, "could not read the store's status — try again")
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

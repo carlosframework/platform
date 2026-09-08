@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/schedule"
 )
 
@@ -1532,6 +1533,7 @@ type apiStoreGrantBlock struct {
 	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
 	At      time.Time `json:"at"`
 	By      string    `json:"by"`
+	Source  string    `json:"source"`
 }
 
 type apiStoreProvisioned struct {
@@ -1546,15 +1548,18 @@ type apiStoreProvisioned struct {
 }
 
 type apiStoreReply struct {
-	App           string               `json:"app"`
-	Backend       string               `json:"backend"`
-	Declared      *apiStoreDeclared    `json:"declared"`
-	Grant         *apiStoreGrantBlock  `json:"grant"`
-	Provisioned   *apiStoreProvisioned `json:"provisioned"`
-	EnvNames      []string             `json:"env_names"`
-	PendingFinish bool                 `json:"pending_finish"`
-	MissingVars   []string             `json:"missing_vars"`
+	App           string                `json:"app"`
+	Backend       string                `json:"backend"`
+	Declared      *apiStoreDeclared     `json:"declared"`
+	Grant         *apiStoreGrantBlock   `json:"grant"`
+	Provisioned   *apiStoreProvisioned  `json:"provisioned"`
+	EnvNames      []string              `json:"env_names"`
+	PendingFinish bool                  `json:"pending_finish"`
+	MissingVars   []string              `json:"missing_vars"`
+	Entitlement   *objstore.Entitlement `json:"entitlement"`
 }
+
+const storeProvisionHTTPTimeout = 75 * time.Second
 
 // storeCreate asks the console to declare (or re-declare) a store for app,
 // under envPrefix ("" takes the console's own default — objstore.
@@ -1579,6 +1584,32 @@ func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, envPrefix 
 	var out apiStoreReply
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiStoreReply{}, fmt.Errorf("store create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeProvision runs the account-approved provisioning walk. The server may
+// spend its full 60-second storeGrantTimeout on backend work, so this one JSON
+// door gets a scoped client with a slightly longer deadline; mutating the
+// session's ordinary 30-second client would silently widen every later call.
+func (s *apiSession) storeProvision(ctx context.Context, a apiAcct, app string) (apiStoreReply, error) {
+	clone := *s
+	client := *s.c
+	httpc := *s.c.httpc
+	httpc.Timeout = storeProvisionHTTPTimeout
+	client.httpc = &httpc
+	clone.c = &client
+
+	status, body, err := clone.postJSON(ctx, apiPath(a, app, "/store/provision"), struct{}{})
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store create: unreadable provision response: %w", err)
 	}
 	return out, nil
 }

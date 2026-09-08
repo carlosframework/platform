@@ -16,7 +16,20 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/objstore"
 )
+
+func approvedEntitlement() *objstore.Entitlement {
+	return &objstore.Entitlement{
+		Schema:  objstore.EntitlementSchema,
+		Account: "bac",
+		Applied: &objstore.Applied{By: "owner@example.com", At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)},
+		Decision: &objstore.Decision{Approved: true, By: "operator@example.com",
+			At: time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)},
+	}
+}
 
 // ---- apiSession.store* wire shape -------------------------------------------
 
@@ -95,6 +108,90 @@ func TestAPISessionStoreCreateSendsChosenPrefix(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(gotBody), &sent); err != nil || sent.EnvPrefix != "TITO_S3" {
 		t.Fatalf("body = %q, want env_prefix TITO_S3", gotBody)
+	}
+}
+
+func TestStoreCreateAndProvisionPrintsDeclarationBeforeProvisionFailure(t *testing.T) {
+	var paths []string
+	var out bytes.Buffer
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/cli/apps/bac/keymail/store":
+			json.NewEncoder(w).Encode(apiStoreReply{
+				App: "keymail", Backend: "aws", Entitlement: approvedEntitlement(),
+				Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE", By: "owner@example.com"},
+				EnvNames: []string{"CARLOS_STORE_BUCKET"},
+			})
+		case "/api/cli/apps/bac/keymail/store/provision":
+			if !strings.Contains(out.String(), "declared a store for keymail") {
+				t.Errorf("provision began before declaration was printed: %q", out.String())
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]string{"error": "object storage provisioning failed — retry store create; a recently destroyed bucket name may still be unavailable"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", &out)
+	if err == nil || !strings.Contains(err.Error(), "provisioning failed") {
+		t.Fatalf("error = %v, want provision failure", err)
+	}
+	if got := strings.Join(paths, ","); got != "/api/cli/apps/bac/keymail/store,/api/cli/apps/bac/keymail/store/provision" {
+		t.Fatalf("paths = %q, want declare then provision", got)
+	}
+}
+
+func TestStoreCreateAndProvisionBranchesOnReply(t *testing.T) {
+	tests := []struct {
+		name        string
+		backend     string
+		entitlement *objstore.Entitlement
+		wantCalls   int
+	}{
+		{name: "approved with backend", backend: "aws", entitlement: approvedEntitlement(), wantCalls: 2},
+		{name: "approved without backend", entitlement: approvedEntitlement(), wantCalls: 1},
+		{name: "not applied", backend: "aws", wantCalls: 1},
+		{name: "pending", backend: "aws", entitlement: &objstore.Entitlement{Applied: &objstore.Applied{}}, wantCalls: 1},
+		{name: "declined", backend: "aws", entitlement: &objstore.Entitlement{Applied: &objstore.Applied{}, Decision: &objstore.Decision{Approved: false}}, wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if strings.HasSuffix(r.URL.Path, "/provision") {
+					json.NewEncoder(w).Encode(apiStoreReply{App: "keymail", Backend: tt.backend, Entitlement: tt.entitlement, Provisioned: &apiStoreProvisioned{Bucket: "b", Region: "eu-west-1", IAMUser: "u"}})
+					return
+				}
+				json.NewEncoder(w).Encode(apiStoreReply{App: "keymail", Backend: tt.backend, Entitlement: tt.entitlement, Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}})
+			}))
+			defer ts.Close()
+			if err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", new(bytes.Buffer)); err != nil {
+				t.Fatal(err)
+			}
+			if calls != tt.wantCalls {
+				t.Fatalf("calls = %d, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestStoreProvisionUsesLongWalkClient(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(40 * time.Millisecond)
+		json.NewEncoder(w).Encode(apiStoreReply{App: "keymail"})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	s.c.httpc.Timeout = time.Millisecond
+	if _, err := s.storeProvision(context.Background(), apiAcct{Seg: "bac"}, "keymail"); err != nil {
+		t.Fatalf("storeProvision inherited ordinary JSON timeout: %v", err)
+	}
+	if s.c.httpc.Timeout != time.Millisecond {
+		t.Fatalf("ordinary client timeout changed to %s", s.c.httpc.Timeout)
 	}
 }
 

@@ -147,11 +147,26 @@ func runStoreCreate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeCreate(context.Background(), acct, name, strings.TrimSpace(*envPrefix))
-	if err != nil {
+	if err := storeCreateAndProvision(context.Background(), sess, acct, name, strings.TrimSpace(*envPrefix), stdout); err != nil {
 		log.Fatalf("store create: %v", err)
 	}
-	printStoreCreate(stdout, res)
+}
+
+func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct, app, envPrefix string, out io.Writer) error {
+	res, err := sess.storeCreate(ctx, acct, app, envPrefix)
+	if err != nil {
+		return err
+	}
+	printStoreCreate(out, res)
+	if res.Backend == "" || !res.Entitlement.Approved() {
+		return nil
+	}
+	res, err = sess.storeProvision(ctx, acct, app)
+	if err != nil {
+		return err
+	}
+	printStoreGrant(out, res)
+	return nil
 }
 
 func runStoreStatus(args []string) {
@@ -258,7 +273,9 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 	}
 	fmt.Fprintf(w, "%s %s under prefix %s — delivers %s\n",
 		c.ok("declared a store for"), res.App, prefix, strings.Join(res.EnvNames, ", "))
-	mutedf(w, "nothing is provisioned until a deployment operator grants it (carlos store grant --app %s)", res.App)
+	if !res.Entitlement.Approved() {
+		mutedf(w, "nothing is provisioned until a deployment operator grants it (carlos store grant --app %s)", res.App)
+	}
 	if res.Backend == "" {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets "+
 			"CARLOS_STORE_BACKEND) — the declaration will simply wait until one is")
