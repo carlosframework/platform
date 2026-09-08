@@ -1354,7 +1354,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	fenced := a.fences[rt.Host] != 0
 	a.mu.Unlock()
 	if fenced {
-		maintenanceResponse(w)
+		maintenanceResponse(w, r)
 		return true
 	}
 	// Per-host gating: only a hibernate-flagged instance is activator-managed;
@@ -1383,7 +1383,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		r.Header.Del(SidecarHeader)
 		if err := a.BeginSidecarRequest(r.Context(), rt); err != nil {
 			if errors.Is(err, ErrFenced) {
-				maintenanceResponse(w)
+				maintenanceResponse(w, r)
 				return true
 			}
 			if errors.Is(err, context.Canceled) {
@@ -1411,7 +1411,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		var held *errLeaseHeld
 		switch {
 		case errors.Is(err, ErrFenced):
-			maintenanceResponse(w)
+			maintenanceResponse(w, r)
 		case errors.As(err, &held):
 			retry := int(held.retryAfter/time.Second) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(retry))

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -138,7 +139,8 @@ func (a *Service) rememberStopLocked(host string, observation *stopObservation) 
 	}
 	a.stopHistory[host] = observation
 }
-func maintenanceResponse(w http.ResponseWriter) {
+func maintenanceResponse(w http.ResponseWriter, r *http.Request) {
+	edge.MarkAnswered(r)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Retry-After", "5")
 	http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)

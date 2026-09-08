@@ -3,6 +3,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"net/http"
 	"net/http/httptest"
@@ -130,6 +131,7 @@ func TestMaintenanceFenceBlocksEveryAdmissionIncludingStaleRoute(t *testing.T) {
 					route.Kind = "service"
 				}
 				req := httptest.NewRequest("GET", "https://"+host+"/", nil)
+				req, answered := edge.WithAnswerFlag(req)
 				if sidecar {
 					req.Header.Set(SidecarHeader, "1")
 				}
@@ -142,7 +144,7 @@ func TestMaintenanceFenceBlocksEveryAdmissionIncludingStaleRoute(t *testing.T) {
 				} else {
 					handled = a.ServeHTTP(out, req, route, proxy)
 				}
-				if !handled || proxied || out.Code != 503 || out.Header().Get("Cache-Control") != "no-store" {
+				if !handled || proxied || !*answered || out.Code != 503 || out.Header().Get("Cache-Control") != "no-store" {
 					t.Fatal("fence bypassed by stale or scheduled route")
 				}
 			}
