@@ -1298,7 +1298,7 @@ func TestAppPageInstances(t *testing.T) {
 		Status: "ready", App: "kass"})
 	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
-		"<h2>Running</h2>", "Reported by the app itself", "tracks its own internal workers",
+		"<h2>Instances</h2>", "Reported by the app itself", "tracks its own internal workers",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
@@ -2173,9 +2173,9 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 // the same "just the per-route metrics chrome" scope, at its new address.
 func resourcesSection(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, "<h2>Running</h2>")
+	i := strings.Index(body, "<h2>Instances</h2>")
 	if i < 0 {
-		t.Fatalf("no Running section in:\n%s", body)
+		t.Fatalf("no Instances section in:\n%s", body)
 	}
 	j := strings.Index(body[i:], "</main>")
 	if j < 0 {

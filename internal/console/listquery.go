@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -24,6 +25,9 @@ var healthWords = []string{"Running", "Serving", "Setting up", "Asleep", "No rea
 // instanceQuery is one request's list controls. Zero value = everything,
 // first page.
 type instanceQuery struct {
+	Channel string
+	Group   bool
+
 	Q      string // substring match on host, trimmed
 	Health string // canonical health word ("" = all)
 	Cursor string // opaque; list resumes after the host inside it
@@ -31,9 +35,11 @@ type instanceQuery struct {
 
 func parseInstanceQuery(v url.Values) instanceQuery {
 	return instanceQuery{
-		Q:      strings.TrimSpace(v.Get("q")),
-		Health: healthFromSlug(v.Get("health")),
-		Cursor: v.Get("cursor"),
+		Channel: strings.TrimSpace(v.Get("channel")),
+		Group:   v.Get("group") == "channel",
+		Q:       strings.TrimSpace(v.Get("q")),
+		Health:  healthFromSlug(v.Get("health")),
+		Cursor:  v.Get("cursor"),
 	}
 }
 
@@ -41,6 +47,28 @@ func parseInstanceQuery(v url.Values) instanceQuery {
 // "not-responding".
 func healthSlug(word string) string {
 	return strings.ReplaceAll(strings.ToLower(word), " ", "-")
+}
+
+func healthTone(word string) string {
+	switch word {
+	case "Running", "Serving":
+		return "ok"
+	case "Failed", "Not responding":
+		return "attention"
+	case "Asleep", "Setting up":
+		return "notdeployed"
+	default:
+		return "unknown"
+	}
+}
+
+func hasInstanceChannel(channels []string, selected string) bool {
+	for _, channel := range channels {
+		if channel == selected {
+			return true
+		}
+	}
+	return false
 }
 
 // healthFromSlug inverts healthSlug. An unknown slug returns "" — no filter:
@@ -55,6 +83,9 @@ func healthFromSlug(slug string) string {
 }
 
 type instanceCursor struct {
+	Channel string `json:"channel,omitempty"`
+	Grouped bool   `json:"grouped,omitempty"`
+
 	Host string `json:"host"`
 }
 
@@ -83,14 +114,16 @@ type healthLink struct {
 	Word, Slug string
 	Count      int
 	Active     bool
+	URL        string
 }
 
 // instancePage is one screen of the list: the rows to render plus the
 // numbers and links the header states.
 type instancePage struct {
 	Rows       []InstanceRow
+	Matching   []InstanceRow  // rows matching Q+Health+Channel, across all pages
 	Counts     map[string]int // health word -> count over ALL rows
-	Total      int            // rows matching Q+Health, across all pages
+	Total      int            // rows matching Q+Health+Channel, across all pages
 	Links      []healthLink   // non-zero words, healthWords order
 	NextCursor string         // "" on the last page
 	NextURL    string         // the whole next-page href; "" on the last page
@@ -107,16 +140,28 @@ func pageInstanceRows(rows []InstanceRow, q instanceQuery, limit int) instancePa
 		if q.Q != "" && !strings.Contains(r.Host, q.Q) {
 			continue
 		}
+		if q.Channel != "" && r.Channel != q.Channel {
+			continue
+		}
 		if q.Health != "" && r.HealthWord != q.Health {
 			continue
 		}
 		matched = append(matched, r)
 	}
+	if q.Group {
+		sort.SliceStable(matched, func(i, j int) bool {
+			if matched[i].Channel != matched[j].Channel {
+				return matched[i].Channel < matched[j].Channel
+			}
+			return matched[i].Host < matched[j].Host
+		})
+	}
 	p.Total = len(matched)
+	p.Matching = matched
 	start := 0
-	if after, ok := decodeInstanceCursor(q.Cursor); ok {
+	if after, ok := decodePageCursor(q.Cursor, q.Group); ok {
 		for i, r := range matched {
-			if r.Host > after {
+			if (!q.Group && r.Host > after.Host) || (q.Group && (r.Channel > after.Channel || (r.Channel == after.Channel && r.Host > after.Host))) {
 				start = i
 				break
 			}
@@ -125,7 +170,7 @@ func pageInstanceRows(rows []InstanceRow, q instanceQuery, limit int) instancePa
 	}
 	end := start + limit
 	if end < len(matched) {
-		p.NextCursor = encodeInstanceCursor(matched[end-1].Host)
+		p.NextCursor = encodePageCursor(matched[end-1], q.Group)
 	} else {
 		end = len(matched)
 	}
@@ -134,18 +179,14 @@ func pageInstanceRows(rows []InstanceRow, q instanceQuery, limit int) instancePa
 		if p.Counts[w] == 0 {
 			continue
 		}
-		p.Links = append(p.Links, healthLink{Word: w, Slug: healthSlug(w), Count: p.Counts[w], Active: q.Health == w})
+		linkQuery := q
+		linkQuery.Health, linkQuery.Cursor = w, ""
+		p.Links = append(p.Links, healthLink{Word: w, Slug: healthSlug(w), Count: p.Counts[w], Active: q.Health == w, URL: instanceQuerySuffix(linkQuery)})
 	}
 	if p.NextCursor != "" {
-		v := url.Values{}
-		if q.Q != "" {
-			v.Set("q", q.Q)
-		}
-		if q.Health != "" {
-			v.Set("health", healthSlug(q.Health))
-		}
-		v.Set("cursor", p.NextCursor)
-		p.NextURL = "?" + v.Encode()
+		next := q
+		next.Cursor = p.NextCursor
+		p.NextURL = instanceQuerySuffix(next)
 	}
 	return p
 }

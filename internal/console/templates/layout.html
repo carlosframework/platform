@@ -144,6 +144,16 @@
     padding: 0.6rem 0.9rem; margin: 0 0 1.5rem; max-width: 40rem;
   }
   .tablewrap { overflow-x: auto; }
+  .instances .instance-address { white-space: nowrap; }
+  .instances td:nth-child(2) { white-space: nowrap; }
+  .instance-open { display: inline-flex; padding: .25rem; }
+  .instance-group th { text-align: left; padding-top: 1rem; background: var(--accent-soft); }
+  .instance-group .small { font-weight: normal; }
+  .small a[aria-current="true"] { color: var(--ink); font-weight: 700; text-decoration-thickness: 3px; }
+  .instance-facts { display: grid; grid-template-columns: minmax(8rem, auto) 1fr; gap: .5rem 1.5rem; margin: 1rem 0; }
+  .instance-facts dt { color: var(--muted); }
+  .instance-facts dd { margin: 0; overflow-wrap: anywhere; }
+  .instance-facts .cellspark { max-width: 24rem; }
   /* The Logs tab (logsview.go): the pane reads as the terminal it mirrors —
      the same line `carlos logs` prints, monospaced, one line per record, no
      wrapping. A table wrapped every message across three rows and put the

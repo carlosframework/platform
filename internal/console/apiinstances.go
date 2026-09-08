@@ -410,6 +410,9 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		if q.Q != "" && !strings.Contains(rec.Host, q.Q) {
 			continue
 		}
+		if q.Channel != "" && rec.Channel != q.Channel {
+			continue
+		}
 		if q.Health != "" && h != q.Health {
 			continue
 		}
