@@ -68,6 +68,9 @@ func SealResult(pub *ecdh.PublicKey, binding Binding, body []byte) (string, erro
 	return sealed, nil
 }
 
+// OpenResult decrypts bytes for the recipient. Encryption alone does not prove
+// which worker produced them; callers must verify the authenticated operation
+// outcome before treating these bytes as execution or completion evidence.
 func OpenResult(priv *ecdh.PrivateKey, binding Binding, sealed string) ([]byte, error) {
 	const overhead = len(envelopePrefix) + ephemeralBytes + nonceBytes + tagBytes
 	if binding.Direction != DirectionResult || len(sealed) > base64.StdEncoding.EncodedLen(overhead+MaxResultBytes) {
