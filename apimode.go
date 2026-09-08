@@ -420,6 +420,14 @@ func apiPath(a apiAcct, app, tail string) string {
 	return p
 }
 
+func apiAccountStorePath(a apiAcct, tail string) string {
+	p := "/api/cli/accounts/" + url.PathEscape(a.Seg) + "/store/" + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
+}
+
 // listAccounts fetches the caller's own memberships: GET /api/cli/apps'
 // "accounts" array (handleAPIApps — live since main 5856dc5, 2026-08-03).
 // supported=false means the console predates the endpoint: the bare mux
@@ -1560,6 +1568,86 @@ type apiStoreReply struct {
 }
 
 const storeProvisionHTTPTimeout = 75 * time.Second
+
+type apiStoreAccountReply struct {
+	Account     string                `json:"account"`
+	Entitlement *objstore.Entitlement `json:"entitlement"`
+}
+
+type apiStoreApprovalsReply struct {
+	Applications []*objstore.Entitlement `json:"applications"`
+}
+
+func decodeStoreAccountReply(action string, status int, body []byte, err error) (apiStoreAccountReply, error) {
+	if err != nil {
+		return apiStoreAccountReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreAccountReply{}, storeOperatorError(status, body)
+	}
+	var out apiStoreAccountReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreAccountReply{}, fmt.Errorf("store %s: unreadable response: %w", action, err)
+	}
+	return out, nil
+}
+
+func storeOperatorError(status int, body []byte) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Error != "" {
+		return errors.New(e.Error)
+	}
+	if status == http.StatusNotFound {
+		return errors.New("not found: check the account sqid and that your login has object storage operator access")
+	}
+	return fmt.Errorf("unexpected response (status %d)", status)
+}
+
+func (s *apiSession) storeApply(ctx context.Context, a apiAcct, note string) (apiStoreAccountReply, error) {
+	status, body, err := s.postJSON(ctx, apiAccountStorePath(a, "apply"), struct {
+		Note string `json:"note,omitempty"`
+	}{note})
+	if err != nil {
+		return apiStoreAccountReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreAccountReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreAccountReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreAccountReply{}, fmt.Errorf("store apply: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+func (s *apiSession) storeApprove(ctx context.Context, account string) (apiStoreAccountReply, error) {
+	status, body, err := s.postJSON(ctx, "/api/cli/accounts/"+url.PathEscape(account)+"/store/approve", struct{}{})
+	return decodeStoreAccountReply("approve", status, body, err)
+}
+
+func (s *apiSession) storeDecline(ctx context.Context, account, reason string) (apiStoreAccountReply, error) {
+	status, body, err := s.postJSON(ctx, "/api/cli/accounts/"+url.PathEscape(account)+"/store/decline", struct {
+		Reason string `json:"reason"`
+	}{reason})
+	return decodeStoreAccountReply("decline", status, body, err)
+}
+
+func (s *apiSession) storeApprovals(ctx context.Context) (apiStoreApprovalsReply, error) {
+	status, body, err := s.getJSON(ctx, "/api/cli/store/approvals")
+	if err != nil {
+		return apiStoreApprovalsReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreApprovalsReply{}, storeOperatorError(status, body)
+	}
+	var out apiStoreApprovalsReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreApprovalsReply{}, fmt.Errorf("store approvals: unreadable response: %w", err)
+	}
+	return out, nil
+}
 
 // storeCreate asks the console to declare (or re-declare) a store for app,
 // under envPrefix ("" takes the console's own default — objstore.

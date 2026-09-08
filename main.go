@@ -167,7 +167,7 @@ Your apps — ship and run software on a CARLOS deployment
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
   schedule        recurring or one-shot work per app: ls | set | rm | run
-  store           object storage for an app: create | status | grant | rotate
+  store           object storage: create | status | apply | approvals | approve | decline | grant | rotate
   email           tenant email sending: enable | domains add | status | test |
                    credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version
