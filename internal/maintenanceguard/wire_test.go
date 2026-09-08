@@ -234,3 +234,49 @@ func TestPermanentReferenceDigestMismatchDenies(t *testing.T) {
 	replace(t, f, key, []byte(`{"metadata":"changed outside immutable writer"}`))
 	denied(t, f, &p, []string{"home.operator.v1"})
 }
+
+func TestDirectHelpersBoundBeforeAllocation(t *testing.T) {
+	raw := strings.Repeat("a", 1<<20)
+	for name, fn := range map[string]func(string) bool{"id": guard.ValidID, "digest": guard.ValidDigest} {
+		t.Run(name, func(t *testing.T) {
+			if allocations := testing.AllocsPerRun(10, func() {
+				if fn(raw) {
+					panic("oversized helper input accepted")
+				}
+			}); allocations != 0 {
+				t.Fatalf("oversized direct input allocated before refusal: %v", allocations)
+			}
+		})
+	}
+}
+func TestLegacyUnmanagedIdentityNeedsNoCreationDigest(t *testing.T) {
+	f := setup(t)
+	legacy := f.identity
+	legacy.Record = ""
+	if d, e := f.repo.CheckServing(ctx, legacy, nil, nil); e != nil || d != guard.Unmanaged {
+		t.Fatalf("legacy route: %v %v", d, e)
+	}
+	bogus := legacy
+	bogus.Host = "../foreign"
+	if d, e := f.repo.CheckServing(ctx, bogus, nil, nil); e == nil || d != guard.Denied {
+		t.Fatal("invalid location accepted")
+	}
+	p := guard.Projection{Version: 1, Generation: 1, GuardDigest: hash("absent")}
+	if d, e := f.repo.CheckServing(ctx, legacy, &p, nil); e == nil || d != guard.Denied {
+		t.Fatal("projection alone accepted")
+	}
+	c := f.claim(t, 1)
+	s := f.create(t, c)
+	for _, phase := range []guard.Phase{guard.Quiescing, guard.Fenced, guard.ResumeRequested, guard.Resumed} {
+		s = f.step(t, c, s, phase)
+	}
+	p, e := s.Projection()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, projection := range []*guard.Projection{nil, &p} {
+		if d, e := f.repo.CheckServing(ctx, legacy, projection, []string{"home.operator.v1"}); e == nil || d != guard.Denied {
+			t.Fatal("managed record lacking identity accepted")
+		}
+	}
+}

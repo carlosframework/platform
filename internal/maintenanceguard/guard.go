@@ -147,9 +147,10 @@ const (
 // CheckServing is a denial check, not a lease or process-health permit. The
 // caller supplies contracts from an already verified signed release manifest,
 // verifies the current record identity, and repeats this check after lease
-// acquisition before starting or seeding anything.
+// acquisition before starting or seeding anything. Legacy unmanaged records may
+// omit Record: both barriers must be absent before that omission is accepted.
 func (r *Repository) CheckServing(ctx context.Context, identity Identity, projection *Projection, verifiedContracts []string) (ServingDecision, error) {
-	if !identity.valid() || !ValidContracts(verifiedContracts) {
+	if !identity.locationValid() || !ValidContracts(verifiedContracts) {
 		return Denied, ErrDenied
 	}
 	s, e := r.ReadGuard(ctx, identity.Host)
@@ -162,7 +163,7 @@ func (r *Repository) CheckServing(ctx context.Context, identity Identity, projec
 		}
 		return Denied, ErrDenied
 	}
-	if projection == nil || !projection.valid() || s.value.Identity != identity || s.value.Phase != Resumed || !containsAll(verifiedContracts, s.value.RequiredContracts) {
+	if !identity.valid() || projection == nil || !projection.valid() || s.value.Identity != identity || s.value.Phase != Resumed || !containsAll(verifiedContracts, s.value.RequiredContracts) {
 		return Denied, ErrDenied
 	}
 	expected, e := s.Projection()
