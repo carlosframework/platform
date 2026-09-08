@@ -124,6 +124,15 @@ var closedDoors = []string{
 	// It also raises the daily cap in the same request, which is an
 	// authority grant rather than a runtime toggle.
 	"POST /api/cli/apps/{account}/{app}/email/pause",
+	// Applying for and deciding an account-level storage entitlement are
+	// person-only acts. An admin service credential belongs to an app and may
+	// neither speak for the account owner nor grant its account permission to
+	// mint deployment-owned cloud estate. The queue is closed with its writes
+	// so machine credentials cannot enumerate applicants and their notes.
+	"POST /api/cli/accounts/{account}/store/apply",
+	"POST /api/cli/accounts/{account}/store/approve",
+	"POST /api/cli/accounts/{account}/store/decline",
+	"GET /api/cli/store/approvals",
 	// Moving a route between channels decides what that route SERVES, which
 	// is release authority wearing a config-shaped hat: a credential the app
 	// itself holds must not be able to walk its own route onto a channel
@@ -673,8 +682,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 17 {
-		t.Errorf("walked %d closed doors, want all %d (and 17 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause)",
+	if seen != len(closedDoors) || seen != 21 {
+		t.Errorf("walked %d closed doors, want all %d (and 21 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

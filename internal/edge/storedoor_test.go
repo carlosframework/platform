@@ -66,6 +66,29 @@ func aclAllows(key string, op aclOp) bool {
 	return aclWrite(testSqid, testFleet, k)
 }
 
+func TestEntitlementsAreNotReadableThroughTheEdgeDoor(t *testing.T) {
+	for _, key := range []string{
+		"store/entitlements/" + testSqid + ".json",
+		"store/entitlements/other.json",
+		"accounts/" + testSqid + "/../../store/entitlements/" + testSqid + ".json",
+		"apps/" + testSqid + "/../../store/entitlements/" + testSqid + ".json",
+	} {
+		for _, op := range []aclOp{opRead, opWrite, opDelete} {
+			if aclAllows(key, op) {
+				t.Errorf("%s allowed for %q", op, key)
+			}
+		}
+	}
+	for _, prefix := range []string{"store/", "store/entitlements/", "store/entitlements/" + testSqid} {
+		if _, ok := aclListScope(testSqid, testFleet, prefix); ok {
+			t.Errorf("listing allowed for %q", prefix)
+		}
+		if aclDir(testSqid, testFleet, prefix) {
+			t.Errorf("directory visible: %q", prefix)
+		}
+	}
+}
+
 func TestStoreDoorACLMatrix(t *testing.T) {
 	rows := []struct {
 		key  string
