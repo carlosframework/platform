@@ -422,7 +422,11 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 		return
 	}
 	if !res.Entitlement.Approved() {
-		mutedf(w, "this account is not approved for object storage — `carlos store apply`")
+		// The four-state printer, not the one-line "go apply": a PENDING
+		// applicant told to apply again overwrites their own Applied.At, and
+		// the queue sorts oldest first, so following that instruction sends
+		// them to the back of the line they are already standing in.
+		printStoreEntitlement(w, res.Entitlement)
 	}
 	if res.Backend == "" {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets "+
@@ -572,6 +576,12 @@ func printStoreApprovals(w io.Writer, res apiStoreApprovalsReply) {
 		return
 	}
 	for _, e := range res.Applications {
+		// The server sends only Pending() entitlements, so Applied is always
+		// there — but this printer is fed by whatever console it is pointed
+		// at, and a CLI should not panic because a server changed its mind.
+		if e == nil || e.Applied == nil {
+			continue
+		}
 		fmt.Fprintf(w, "%s — applied by %s on %s\n", e.Account, e.Applied.By, e.Applied.At.Format(time.RFC3339))
 		if e.Applied.Note != "" {
 			fmt.Fprintf(w, "  note: %s\n", e.Applied.Note)

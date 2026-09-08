@@ -242,7 +242,7 @@ and `TestEveryClosedDoorRefusesAServiceCredential` cover the new patterns.
 
 **(decision) One CLI command, two doors.** `carlos store create` calls the
 existing declare door, then — when the reply says the account is approved and
-the deployment has a backend — a new `POST /a/{sqid}/apps/{app}/store/provision`
+the deployment has a backend — a new `POST /api/cli/apps/{account}/{app}/store/provision`
 door, member-gated and entitlement-gated. The member still runs one command
 (§3's ruling); the wire has two steps.
 
@@ -343,6 +343,29 @@ carlos store decline   --account <a> --reason "..."       operator
 - *pending* — "applied by <owner> on <date>, waiting for a deployment operator"
 - *approved* — no extra line; their store provisions on declare
 - *declined* — the reason, and that they may apply again
+
+**(ruling, 2026-09-08) What a tenant may read of the operator's half.** §4
+says a decline reason must not be tenant-readable; this section says status
+renders the reason. Both were written meaning something true, and the
+implementation had to pick one. The resolution:
+
+| | person | machine |
+|---|---|---|
+| `Decision.By` | withheld | withheld |
+| `Decision.Reason` | rendered | withheld |
+| `Applied.By` / `Applied.Note` | rendered | withheld |
+
+Requiring a reason on decline is pointless if the account never learns it —
+that is §1's four-day silence in a new hat — so a person reads it. A machine
+credential gets the STATE and nothing else: a reason is written for someone to
+read and act on, not for an app to branch on. The deciding operator's address
+travels to neither; an operator stays answerable to the deployment, not to the
+account they just declined.
+
+§4's sentence therefore means what its placement argument always meant: not
+readable by a tenant's BOXES, through the fleet read ACL. The console's own
+answer is narrowed by projection (`storeEntitlementWire`), which is a separate
+mechanism with a separate test.
 
 **(decision) Two existing printed sentences must change, not just gain a
 neighbour.** `store.go:261` always says "nothing is provisioned until a

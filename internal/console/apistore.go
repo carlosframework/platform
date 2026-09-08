@@ -109,6 +109,76 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // fails it. Disclosure-wise it is the same class as secrets_pubkey and the
 // apps domain: a deployment-wide fact about the platform, carrying nothing
 // about any tenant, and every member of it can already see the consequences.
+// storeEntitlementWire is the TENANT-FACING projection of an Entitlement, and
+// exists because the record is operator commentary as much as it is tenant
+// fact. Decision.By is the address of the person who decided; Decision.Reason
+// is what they said about this account. §4 of the self-serve spec keeps both
+// out of the fleet read ACL by putting the record under store/ — this keeps
+// them out of the console's own answer, which is the other road a tenant could
+// read them by, and the one an Admin service credential travels.
+//
+// What travels, and to whom:
+//
+//	Decision.By      never. The operator stays answerable to the deployment,
+//	                 not to the account they just declined.
+//	Decision.Reason  to a PERSON only. Requiring a reason on decline is
+//	                 pointless if the account never learns it — that is the
+//	                 four-day silence of §1 in a new hat — but it is written
+//	                 for someone to read and act on, not for an app to branch
+//	                 on.
+//	Applied.*        the applicant's own text about themselves, so it goes
+//	                 back to a person untouched. A machine gets the At alone:
+//	                 it needs the STATE, and free text a colleague typed is
+//	                 not state.
+//
+// The shape mirrors Entitlement's tags exactly, so the CLI decodes this into
+// an objstore.Entitlement and the four-state printers keep working — a
+// withheld field simply arrives as its zero value.
+type storeEntitlementWire struct {
+	Applied  *storeAppliedWire  `json:"applied,omitempty"`
+	Decision *storeDecisionWire `json:"decision,omitempty"`
+}
+
+type storeAppliedWire struct {
+	By   string    `json:"by,omitempty"`
+	At   time.Time `json:"at"`
+	Note string    `json:"note,omitempty"`
+}
+
+type storeDecisionWire struct {
+	Approved bool      `json:"approved"`
+	At       time.Time `json:"at"`
+	Reason   string    `json:"reason,omitempty"`
+}
+
+// The caller is read from ctx rather than passed: every door that renders a
+// store reply builds its ctx from the request, so the principal is already
+// there, and a parameter threaded through five call sites is five chances to
+// pass the wrong one. A ctx with NO principal is treated as a machine — the
+// fail-closed direction, and the operator walk doors are the only callers in
+// that position, where the withheld reason is one they wrote themselves.
+func tenantEntitlement(e *objstore.Entitlement, ctx context.Context) *storeEntitlementWire {
+	if e == nil {
+		return nil
+	}
+	p, ok := principalFrom(ctx)
+	person := ok && p.Kind == PrincipalUser
+	out := &storeEntitlementWire{}
+	if e.Applied != nil {
+		out.Applied = &storeAppliedWire{At: e.Applied.At}
+		if person {
+			out.Applied.By, out.Applied.Note = e.Applied.By, e.Applied.Note
+		}
+	}
+	if e.Decision != nil {
+		out.Decision = &storeDecisionWire{Approved: e.Decision.Approved, At: e.Decision.At}
+		if person {
+			out.Decision.Reason = e.Decision.Reason
+		}
+	}
+	return out
+}
+
 func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec *objstore.Record) (map[string]any, error) {
 	entitlement, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
@@ -132,7 +202,7 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 	}
 	return map[string]any{
 		"app":         app,
-		"entitlement": entitlement,
+		"entitlement": tenantEntitlement(entitlement, ctx),
 		"backend":     s.cfg.StoreDeployment.Backend,
 		"declared":    rec.Declared,
 		"grant":       rec.Grant,

@@ -13,7 +13,22 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// The apply door answers the OWNER, so its entitlement goes out through the
+// same tenant projection the store doors use (tenantEntitlement): an owner
+// re-applying to an already-decided account would otherwise be handed the
+// deciding operator's address straight back. The approvals and decision
+// doors are the operator's own and answer with the record itself.
 type storeEntitlementReply struct {
+	Account     string                `json:"account"`
+	Entitlement *storeEntitlementWire `json:"entitlement"`
+}
+
+// storeOperatorEntitlementReply is the OPERATOR's answer, and carries the
+// record itself. The projection above withholds the deciding operator's
+// address and, from a machine, the reason — neither of which makes sense to
+// withhold from the operator who just typed the reason in. `carlos store
+// decline` prints it straight back as its confirmation.
+type storeOperatorEntitlementReply struct {
 	Account     string                `json:"account"`
 	Entitlement *objstore.Entitlement `json:"entitlement"`
 }
@@ -50,7 +65,7 @@ func (s *Server) handleAPIStoreApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e != nil && e.Approved() {
-		writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: e})
+		writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: tenantEntitlement(e, ctx)})
 		return
 	}
 	e = &objstore.Entitlement{Applied: &objstore.Applied{By: p.Address, At: time.Now(), Note: strings.TrimSpace(req.Note)}}
@@ -64,7 +79,7 @@ func (s *Server) handleAPIStoreApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, "", p.Address, "store-apply", e.Applied.Note)
-	writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: e})
+	writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: tenantEntitlement(e, ctx)})
 }
 
 func (s *Server) storeEntitlementOperator(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -167,7 +182,7 @@ func (s *Server) handleAPIStoreDecision(w http.ResponseWriter, r *http.Request, 
 		action = "store-approve"
 	}
 	s.audit(acct, "", addr, action, detail)
-	writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: e})
+	writeJSON(w, http.StatusOK, storeOperatorEntitlementReply{Account: acct.Sqid, Entitlement: e})
 }
 
 func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request) {

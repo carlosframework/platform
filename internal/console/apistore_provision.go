@@ -21,9 +21,9 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		storeNoBucket(w)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
-	defer cancel()
-	if _, ok := s.storeProvisionApproval(ctx, w, acct); !ok {
+	preCtx, preCancel := context.WithTimeout(r.Context(), storeTimeout)
+	defer preCancel()
+	if _, ok := s.storeProvisionApproval(preCtx, w, acct); !ok {
 		return
 	}
 	p, _ := principalFrom(r.Context())
@@ -39,6 +39,12 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer s.storeWalks.lock(acct.Sqid, app)()
+	// The walk's deadline starts HERE rather than at the top of the handler.
+	// This is the door that queues in ordinary use, and a request that waited
+	// out a full-length walk ahead of it would otherwise reach the lock
+	// holding a spent context and fail its first Get for no reason at all.
+	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
+	defer cancel()
 	// A queued request may have waited while an operator revoked approval.
 	// An already-running walk completes; decline does not tear down estate.
 	e, ok := s.storeProvisionApproval(ctx, w, acct)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 func entitlementApplyURL(fx *consoleFixture, account string) string {
@@ -507,5 +508,77 @@ func TestAPIStoreApprovalsTrustsTheKeyForTheAccount(t *testing.T) {
 	got := applications[0].(map[string]any)["account"]
 	if got != fx.sqid {
 		t.Fatalf("application account = %v, want key account %s", got, fx.sqid)
+	}
+}
+
+// The projection tests (§4 versus §8, resolved 2026-09-08: a person may read
+// why they were declined, a machine may not, and the deciding operator's
+// address travels to neither). These read the STORE door rather than the apply
+// door because that is the one an app's own service credential can reach.
+
+func declinedStoreFixture(t *testing.T, code string) *consoleFixture {
+	t.Helper()
+	fx, _ := storeFixture(t, code)
+	now := time.Now()
+	putRecord(t, fx, "titogo", &objstore.Record{
+		Declared: &objstore.Declared{EnvPrefix: "CARLOS_STORE", At: now, By: "alice@keymail.dev"},
+	})
+	putEntitlement(t, fx, release.OpsAccount, &objstore.Entitlement{
+		Applied: &objstore.Applied{By: "alice@keymail.dev", At: now, Note: "customer uploads"},
+		Decision: &objstore.Decision{
+			Approved: false, By: "paul@keymail.dev", At: now,
+			Reason: "not until the account is on a card",
+		},
+	})
+	return fx
+}
+
+func TestAPIStoreReplyGivesAMemberTheReasonButNotTheOperator(t *testing.T) {
+	fx := declinedStoreFixture(t, "code-store-project-person")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-store-project-person-2")
+
+	status, out := getJSON(t, storeURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v, want 200", status, out)
+	}
+	e := entitlementBlock(t, out)
+	d := block(t, e, "decision")
+	if d["reason"] != "not until the account is on a card" {
+		// The whole point of requiring a reason is that the account learns it.
+		t.Fatalf("decision.reason = %v, want the reason a person was given", d["reason"])
+	}
+	if _, present := d["by"]; present {
+		t.Fatalf("decision.by = %v, want the deciding operator's address withheld from the tenant", d["by"])
+	}
+	if applied := block(t, e, "applied"); applied["note"] != "customer uploads" {
+		t.Fatalf("applied.note = %v, want the applicant's own text returned to them", applied["note"])
+	}
+}
+
+func TestAPIStoreReplyWithholdsTheReasonFromAServiceCredential(t *testing.T) {
+	fx := declinedStoreFixture(t, "code-store-project-service")
+	svc := serviceToken(t, fx.st, OpsAccountID, "uploader", "titogo", svcrole.Admin)
+
+	status, out := getJSON(t, storeURL(fx, "titogo"), svc)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v, want 200", status, out)
+	}
+	e := entitlementBlock(t, out)
+	d := block(t, e, "decision")
+	// The state still has to arrive — a machine reading "not approved" is the
+	// whole reason the block travels at all.
+	if d["approved"] != false {
+		t.Fatalf("decision.approved = %v, want false", d["approved"])
+	}
+	for _, k := range []string{"reason", "by"} {
+		if v, present := d[k]; present {
+			t.Fatalf("decision.%s = %v, want it withheld from a service credential", k, v)
+		}
+	}
+	applied := block(t, e, "applied")
+	for _, k := range []string{"note", "by"} {
+		if v, present := applied[k]; present {
+			t.Fatalf("applied.%s = %v, want it withheld from a service credential", k, v)
+		}
 	}
 }
