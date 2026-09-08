@@ -34,16 +34,19 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
-	Schema    int       `json:"schema"` // 1
-	Host      string    `json:"host"`
-	Slug      string    `json:"slug"`
-	App       string    `json:"app"`
-	Account   string    `json:"account"`
-	Pool      string    `json:"pool,omitempty"`
-	Region    string    `json:"region,omitempty"`
-	Channel   string    `json:"channel"`
-	CreatedAt time.Time `json:"created_at"`
-	CreatedBy string    `json:"created_by,omitempty"`
+	// Maintenance is preserved by ordinary writers; only a future guarded
+	// maintenance transition may install, replace, or clear it.
+	Maintenance MaintenanceProjection `json:"maintenance,omitempty"`
+	Schema      int                   `json:"schema"` // 1
+	Host        string                `json:"host"`
+	Slug        string                `json:"slug"`
+	App         string                `json:"app"`
+	Account     string                `json:"account"`
+	Pool        string                `json:"pool,omitempty"`
+	Region      string                `json:"region,omitempty"`
+	Channel     string                `json:"channel"`
+	CreatedAt   time.Time             `json:"created_at"`
+	CreatedBy   string                `json:"created_by,omitempty"`
 
 	// Move is an in-flight residence move (issue #331, instance-move spec):
 	// present only between move-prepare and the cut's terminal flip, absent
@@ -625,6 +628,9 @@ func PutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, 
 // against a second signup for the same host comes back wrapping
 // release.ErrCASConflict, never a silent overwrite of the winner's record.
 func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
+	if len(rec.Maintenance) != 0 {
+		return ErrMaintenanceProjection
+	}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -673,12 +679,20 @@ func updateRecord(ctx context.Context, s release.Store, acct, app, host string, 
 		if err != nil {
 			return nil, err
 		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
 			return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 		}
+		if rec.Account != acct || rec.App != app || rec.Host != host {
+			return nil, ErrMaintenanceProjection
+		}
+		before := rec
+		before.Maintenance = append(MaintenanceProjection(nil), rec.Maintenance...)
 		if err := mut(&rec); err != nil {
 			return nil, err
+		}
+		if !protectedFieldsEqual(before, rec) {
+			return nil, ErrMaintenanceProjection
 		}
 		body, err := json.Marshal(rec)
 		if err != nil {
@@ -881,6 +895,16 @@ func UpdateRecord(ctx context.Context, s release.Store, rec Record, etag string)
 		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
 			rec.Account, rec.App, rec.Host)
 	}
+	before, currentETag, err := GetRecordETag(ctx, s, rec.Account, rec.App, rec.Host)
+	if err != nil {
+		return err
+	}
+	if currentETag != etag {
+		return release.ErrCASConflict
+	}
+	if !protectedFieldsEqual(*before, rec) {
+		return ErrMaintenanceProjection
+	}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -907,8 +931,8 @@ func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string)
 	if err != nil {
 		return nil, "", err
 	}
-	var rec Record
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	rec, err := DecodeRecord(raw)
+	if err != nil {
 		return nil, "", fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 	}
 	if rec.Account != acct || rec.App != app || rec.Host != host {
