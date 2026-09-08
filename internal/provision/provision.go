@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/controlname"
 	"net"
 	"os"
 	"path/filepath"
@@ -233,11 +234,6 @@ func ParseRecordKey(key string, known map[string]bool) (acct, app, host string, 
 	return acct, app, host, true
 }
 
-// labelRe pins one DNS label the same way domains.accountNameRe pins an
-// account name: lowercase a-z, 0-9, hyphen, no leading or trailing hyphen,
-// 1-63 characters (the DNS label ceiling).
-var labelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
 // ValidHost reports whether host is exactly one label followed by
 // "."+domain. This is path-traversal defense stated as such: the host
 // becomes a bucket key segment (RecordKey) and, on the box, the
@@ -252,7 +248,7 @@ func ValidHost(host, domain string) bool {
 	if !ok || label == "" {
 		return false
 	}
-	return labelRe.MatchString(label)
+	return controlname.ValidLabel(label)
 }
 
 // ValidHostShape checks host's shape alone, with no domain to validate a
@@ -260,17 +256,7 @@ func ValidHost(host, domain string) bool {
 // its app's manifest (and so its domain) is gone: a delete, for instance,
 // which must work even if the app disabled instances since the record was
 // created.
-func ValidHostShape(host string) bool {
-	if host == "" || len(host) > 253 {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if !labelRe.MatchString(label) {
-			return false
-		}
-	}
-	return true
-}
+func ValidHostShape(host string) bool { return controlname.ValidHostShape(host) }
 
 // KindOrDefault resolves the record's route class. "" means "instance" —
 // the class reconcile minted unconditionally before Kind existed, and so
