@@ -216,6 +216,14 @@ func TestHeldCheckpointVacuumRestoreAndTransfer(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer r.Close(context.Background())
+	if r.Lost() != h.Lost() {
+		t.Fatal("transfer replaced loss channel")
+	}
+	select {
+	case <-r.Lost():
+		t.Fatal("healthy transfer signaled loss")
+	default:
+	}
 	if r.rn != rn {
 		t.Fatal("renewer replaced")
 	}
@@ -236,6 +244,11 @@ func TestHeldCheckpointVacuumRestoreAndTransfer(t *testing.T) {
 	}
 	if _, e = r.SafeUntil(); e == nil {
 		t.Fatal("stopped deadline accepted")
+	}
+	select {
+	case <-r.Lost():
+		t.Fatal("normal Close signaled loss")
+	default:
 	}
 }
 
@@ -335,7 +348,7 @@ func TestBlockedRenewalDeadlinePrecedesTakeover(t *testing.T) {
 	}
 	await(t, entered)
 	// A worker observes cancellation without waiting for the blocked remote call.
-	await(t, h.rn.ctx.Done())
+	await(t, h.Lost())
 	if e = h.Err(); e == nil {
 		t.Fatal("blocked renewal remained healthy")
 	}
@@ -610,5 +623,62 @@ func TestCheckpointChecksCloseAfterSuccessfulSync(t *testing.T) {
 	}
 	if e = h.rn.Err(); e != nil {
 		t.Fatalf("close failure stopped ownership: %v", e)
+	}
+}
+
+func TestRenewalFailureSignalsLostBeforeDeadline(t *testing.T) {
+	backend := &lockStore{beforePut: func(ctx context.Context, p *s3.PutObjectInput) error {
+		if p.IfMatch != nil {
+			return &smithy.GenericAPIError{Code: "PreconditionFailed"}
+		}
+		return nil
+	}}
+	h := localHeld(t, backend, 3*time.Second)
+	until, e := h.SafeUntil()
+	if e != nil {
+		t.Fatal(e)
+	}
+	loss := h.Lost()
+	await(t, loss)
+	if !time.Now().Before(until) {
+		t.Fatal("renewal refusal was signaled only at deadline")
+	}
+	if e = h.Err(); e == nil {
+		t.Fatal("loss notification without failed health")
+	}
+	if _, e = h.SafeUntil(); e == nil {
+		t.Fatal("loss notification left safe deadline usable")
+	}
+	if h.Lost() != loss {
+		t.Fatal("loss channel replaced")
+	}
+}
+
+func TestHealthyReleaseDoesNotSignalLost(t *testing.T) {
+	h := localHeld(t, &lockStore{}, 300*time.Millisecond)
+	until, e := h.SafeUntil()
+	if e != nil {
+		t.Fatal(e)
+	}
+	loss := h.Lost()
+	if e = h.Release(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = h.SafeUntil(); !errors.Is(e, ErrSpent) {
+		t.Fatal("released handle remained usable")
+	}
+	time.Sleep(time.Until(until) + 30*time.Millisecond)
+	select {
+	case <-loss:
+		t.Fatal("normal release masqueraded as loss")
+	default:
+	}
+	if h.Err() == nil {
+		t.Fatal("spent handle remained healthy")
+	}
+	select {
+	case <-loss:
+		t.Fatal("late health check invented loss after release")
+	default:
 	}
 }

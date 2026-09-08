@@ -178,6 +178,11 @@ func (h *Held) Err() error {
 	return h.rn.Err()
 }
 
+// Lost closes once on renewal failure or the safety deadline. Healthy transfer
+// and explicit release do not close it. A worker must recheck Err/SafeUntil and
+// prove its process tree stopped before the deadline; notification is not proof.
+func (h *Held) Lost() <-chan struct{} { return h.rn.lost }
+
 // SafeUntil retains Go's monotonic clock component. It must not be serialized
 // and later treated as ownership evidence; callers must keep checking health.
 func (h *Held) SafeUntil() (time.Time, error) {
@@ -339,6 +344,10 @@ func (r *Replicator) SyncAndWait(ctx context.Context) error {
 func (r *Replicator) Err() error { return r.rn.Err() }
 
 func (r *Replicator) SafeUntil() (time.Time, error) { return r.rn.SafeUntil() }
+
+// Lost is the same loss notification channel held before replication began.
+// Normal Close does not signal loss; SafeUntil refuses the stopped handle.
+func (r *Replicator) Lost() <-chan struct{} { return r.rn.lost }
 
 // Abandon stops lease renewal and replication WITHOUT the final sync or the
 // lease release — the wreckage a crashed box leaves behind: lock.json simply

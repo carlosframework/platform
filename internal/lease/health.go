@@ -40,29 +40,37 @@ type renewer struct {
 	done      chan struct{}
 	watchDone chan struct{}
 	changed   chan struct{}
+	lost      chan struct{}
 }
 
 func startRenewer(leaser *lss3.Leaser, lease *litestream.Lease, started time.Time, margin time.Duration) *renewer {
 	ctx, cancel := context.WithCancel(context.Background())
-	rn := &renewer{ctx: ctx, leaser: leaser, lease: lease, until: started.Add(leaser.TTL - margin), margin: margin, cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), changed: make(chan struct{}, 1)}
+	rn := &renewer{ctx: ctx, leaser: leaser, lease: lease, until: started.Add(leaser.TTL - margin), margin: margin, cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), changed: make(chan struct{}, 1), lost: make(chan struct{})}
 	go rn.watch(ctx)
 	go rn.renew(ctx)
 	return rn
 }
 
+func (rn *renewer) loseLocked(err error) {
+	if rn.err == nil {
+		rn.err = err
+		close(rn.lost)
+	}
+}
+
 // checkLocked latches loss permanently; an acknowledgement arriving after a
 // blocked renewal cannot resurrect ownership, even before the timer runs.
 func (rn *renewer) checkLocked() error {
-	if rn.err == nil && !time.Now().Before(rn.until) {
-		rn.err = ErrLost
-	}
 	if rn.err != nil {
 		return rn.err
 	}
 	if rn.stopped {
 		return ErrSpent
 	}
-	return nil
+	if !time.Now().Before(rn.until) {
+		rn.loseLocked(ErrLost)
+	}
+	return rn.err
 }
 func (rn *renewer) Err() error {
 	rn.mu.Lock()
@@ -128,7 +136,7 @@ func (rn *renewer) renew(ctx context.Context) {
 			}
 			if health == nil {
 				if err != nil {
-					rn.err = err
+					rn.loseLocked(err)
 				} else {
 					rn.until = started.Add(rn.leaser.TTL - rn.margin)
 					rn.checkLocked()
@@ -150,6 +158,7 @@ func (rn *renewer) renew(ctx context.Context) {
 
 func (rn *renewer) stop() *litestream.Lease {
 	rn.mu.Lock()
+	rn.checkLocked()
 	rn.stopped = true
 	rn.mu.Unlock()
 	rn.cancel()
