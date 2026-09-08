@@ -544,6 +544,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Host    string `json:"host"`
 		Region  string `json:"region"`
 		Channel string `json:"channel"`
+		Message string `json:"message"`
 		// The route SHAPE fields (route-records design §3, HA design §II).
 		// All optional, all defaulting to the exact route this door minted
 		// before they existed, and all gated by provision.ValidateShape
@@ -581,6 +582,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Health      *provision.Health `json:"probe"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	host := strings.TrimSpace(req.Host)
@@ -774,7 +779,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// (TTL 60) written HERE, after the record write and before the
 	// response, behind an interface the deployment configures (nil =
 	// wildcard-covered). Recorded, not built.
-	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-create", TargetType: "instance", Target: host, Message: message,
+		Detail: "created instance " + host + " (cli)",
+	})
 	// The record is what a box's reconcile leg mints a route from, so this is
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
@@ -1192,6 +1200,10 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	message, ok := checkedActivityMessage(w, r.Header.Get(activityMessageHeader))
+	if !ok {
+		return
+	}
 	// The eighth destructive door, and the one with the shortest fuse:
 	// deleting a control-plane app's record is how the provisioning
 	// reconciler's removal phase is TOLD to retire the console's route, so a
@@ -1237,7 +1249,10 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// idempotency makes "deleted" and "already gone" indistinguishable from
 	// the store, and the fact worth recording is that this principal asked
 	// for this host to stop existing.
-	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
+		Detail: "deleted instance " + host + " (cli)",
+	})
 	// Retiring a route is reconcile's work too, and the direction people want
 	// FAST: the announcement is what takes the route down in seconds.
 	s.bumpSerial(ctx)

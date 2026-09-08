@@ -7,12 +7,15 @@
 {{if .Events}}
 <div class="tablewrap">
 <table>
-  <tr><th>When</th><th>Who</th><th>What</th></tr>
+  <tr><th>When</th><th>Who</th><th>{{.ActivityCopy.Description}}</th><th>What</th></tr>
   {{range .Events}}
-  <tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Address}}</td><td>{{.Detail}}</td></tr>
+  <tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Address}}</td>
+    <td>{{if .Message}}{{.Message}}{{else}}—{{end}}</td>
+    <td>{{if .TargetURL}}<a href="{{.TargetURL}}">{{.Detail}}</a>{{else}}{{.Detail}}{{end}}</td>
+  </tr>
   {{end}}
 </table>
 </div>
 {{else}}<p class="small">Nothing yet — promotes, rollbacks and canaries made in this console will show here.</p>{{end}}
-<p class="small">Actions taken through this console only — CLI promotions don't appear here.</p>
+<p class="small">{{.ActivityCopy.Scope}}</p>
 {{template "bottom" .}}{{end}}

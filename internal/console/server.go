@@ -1322,6 +1322,7 @@ type page struct {
 	PromoteChannels []string
 	Instances       *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events          []Event         // app page: recent console actions, newest first
+	ActivityCopy    activityCopy    // app activity: reviewed labels and validation copy
 	CanPromote      bool            // a signing key is configured on this host
 
 	// Pending is the app page's pending-changes card (release pipelines v2
@@ -2866,9 +2867,31 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p.ActivityCopy = activityText
 	if events, err := s.store.Events(acct.ID, p.AppName, activityCap); err != nil {
 		log.Printf("console: events %s: %v", p.AppName, err)
 	} else {
+		// Only link targets this account's assembled view proves still exist.
+		// Deleted instances and same-named routes owned by another account stay
+		// plain text; an activity link must never cross the membership boundary.
+		instances := make(map[string]bool)
+		for _, route := range p.Detail.Routes {
+			if route.Account == acct.Sqid {
+				instances[route.Host] = true
+			}
+		}
+		for i := range events {
+			if events[i].TargetType == "release" && events[i].Target != "" {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/releases#version-" + url.QueryEscape(events[i].Target)
+			}
+			if events[i].TargetType == "channel" && events[i].Target != "" {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/deployments"
+			}
+			if events[i].TargetType == "instance" && instances[events[i].Target] {
+				events[i].TargetURL = p.Base + "/apps/" + url.PathEscape(p.AppName) +
+					"/instances/" + url.PathEscape(events[i].Target)
+			}
+		}
 		p.Events = events
 	}
 	s.render(w, http.StatusOK, "app_activity", p)
@@ -2907,6 +2930,14 @@ const activityCap = 50 // the activity tab has the room the overview strip never
 func (s *Server) audit(acct *Account, app, addr, action, detail string) {
 	if err := s.store.RecordEvent(acct.ID, app, addr, action, detail, time.Now()); err != nil {
 		log.Printf("console: audit %s %s: %v", action, app, err)
+	}
+}
+
+// auditActivity records server-derived structure separately from optional
+// caller context. Authorisation and mutation must already have succeeded.
+func (s *Server) auditActivity(acct *Account, app, addr string, activity Activity) {
+	if err := s.store.RecordActivity(acct.ID, app, addr, activity, time.Now()); err != nil {
+		log.Printf("console: audit %s %s: %v", activity.Action, app, err)
 	}
 }
 
@@ -3377,7 +3408,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("ok", channel+" already serves "+version+tagSuffix(res)+" — nothing to do.")
 		return
 	}
-	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
+	s.auditActivity(acct, app, addr, Activity{Action: "promote", TargetType: "channel", Target: channel, Detail: "promoted " + version + " to " + channel})
 	msg := "Promoted " + version + " to " + channel + tagSuffix(res) + "."
 	// Whether this app bakes at all is the production flag's business (bake
 	// controls spec §2): a non-production app's boxes adopt a held channel
@@ -3603,7 +3634,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.auditActivity(acct, app, addr, Activity{Action: "rollback", TargetType: "channel", Target: channel, Detail: "rolled back " + channel + " to " + target})
 	s.bumpSerial(ctx)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
@@ -3885,7 +3916,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Creating the canary failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
+	s.auditActivity(acct, app, addr, Activity{Action: "canary-create", TargetType: "channel", Target: "canary/" + name, Detail: "created canary " + name + " at " + version})
 	// A channel pointer like any other: a route already following canary/<name>
 	// (attach-then-create is a real order) adopts it on the announced pass.
 	s.bumpSerial(ctx)
@@ -4023,7 +4054,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Retiring the canary failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "canary-retire", "retired canary "+name)
+	s.auditActivity(acct, app, addr, Activity{Action: "canary-retire", TargetType: "channel", Target: "canary/" + name, Detail: "retired canary " + name})
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 

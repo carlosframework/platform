@@ -184,7 +184,7 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusBadGateway, "could not change the channel — try again")
 		return
 	}
-	s.audit(acct, app, principal, "instance-channel", "moved "+host+" from "+from+" to "+to+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{Action: "instance-channel", TargetType: "instance", Target: host, Detail: "moved " + host + " from " + from + " to " + to + " (cli)"})
 	// A box-consumed write: the reconcile pass converges the route's Channel
 	// column from this record, so announcing it is what makes the move take
 	// seconds instead of an hour.
@@ -221,9 +221,9 @@ func (s *Server) executePendingRouteChannel(ctx context.Context, acct *Account, 
 		log.Printf("console: execute route-channel %s/%s/%s: %v", acct.Sqid, app, p.Host, err)
 		return "", errors.New("could not change the channel — try again")
 	}
-	s.audit(acct, app, actor, "instance-channel", fmt.Sprintf(
+	s.auditActivity(acct, app, actor, Activity{Action: "instance-channel", TargetType: "instance", Target: p.Host, Detail: fmt.Sprintf(
 		"moved %s from %s to %s (proposed by %s, %d confirmations)",
-		p.Host, p.From, p.To, pc.Proposer, len(pc.Confirms)))
+		p.Host, p.From, p.To, pc.Proposer, len(pc.Confirms))})
 	s.bumpSerial(ctx)
 	return "moved " + p.Host + " to " + p.To, nil
 }

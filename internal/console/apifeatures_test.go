@@ -54,7 +54,8 @@ func TestAPIFeaturesSetMergesAuditsAndDoesNotAnnounce(t *testing.T) {
 	}
 
 	// A second set MERGES and an unset in the same call lands too.
-	status, out = postBody(t, featuresURL(fx, "bab", "titogo"), token, `{"set": {"beta": "1"}, "unset": ["sandbox"]}`)
+	status, out = postBody(t, featuresURL(fx, "bab", "titogo"), token,
+		`{"set": {"beta": "1"}, "unset": ["sandbox"], "message": "open the beta to testers"}`)
 	if status != http.StatusOK {
 		t.Fatalf("merge = %d %s, want 200", status, out)
 	}
@@ -67,20 +68,23 @@ func TestAPIFeaturesSetMergesAuditsAndDoesNotAnnounce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rows []string
+	var rows []Event
 	for _, e := range events {
 		if e.Action == "features" {
-			rows = append(rows, e.Detail)
+			rows = append(rows, e)
 		}
 	}
 	if len(rows) != 2 {
 		t.Fatalf("features audit rows = %q, want 2", rows)
 	}
 	// Newest first: the merge names both what it set and what it cleared.
-	if !strings.Contains(rows[0], "beta=1") || !strings.Contains(rows[0], "unset sandbox") {
+	if !strings.Contains(rows[0].Detail, "beta=1") || !strings.Contains(rows[0].Detail, "unset sandbox") {
 		t.Fatalf("merge audit detail = %q, want it to name beta=1 and the unset", rows[0])
 	}
-	if !strings.Contains(rows[1], "sandbox=on") {
+	if rows[0].TargetType != "app" || rows[0].Target != "titogo" || rows[0].Message != "open the beta to testers" {
+		t.Fatalf("merge audit structure = %+v", rows[0])
+	}
+	if !strings.Contains(rows[1].Detail, "sandbox=on") {
 		t.Fatalf("first audit detail = %q, want sandbox=on", rows[1])
 	}
 	// No box consumes features.json — the app reads it off the console —

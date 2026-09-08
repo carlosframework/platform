@@ -404,7 +404,7 @@ func runInstancesDelete(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
-	if err := sess.instanceDelete(context.Background(), acct, app2, strings.TrimSpace(*host)); err != nil {
+	if err := sess.instanceDelete(context.Background(), acct, app2, strings.TrimSpace(*host), ""); err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",

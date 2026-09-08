@@ -9,3 +9,5 @@ platform
 # directory in the checkout is that step's cache — see the step for why.
 .amadan-cache/
 infra/modules/**/.terraform.lock.hcl
+
+writing/

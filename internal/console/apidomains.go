@@ -248,6 +248,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		Route   string `json:"route"`
 		Kind    string `json:"kind"`
 		Channel string `json:"channel"`
+		Message string `json:"message"`
 		// Wildcard and Catchall are the woodstar-carloku capability flips
 		// (Task 5), decoded as pointers so an ABSENT field means "leave
 		// unchanged" — the same tri-state rule apps place's -target and
@@ -259,6 +260,10 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		Catchall *bool `json:"catchall,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, in.Message)
+	if !ok {
 		return
 	}
 	// Path-traversal defence stated as such: this hostname becomes a bucket
@@ -300,7 +305,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// from the core's result: on the first-route branch the host IS the
 		// route the record just declared; on the alias branch it is the
 		// route the claim names.
-		res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal)
+		res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal, message)
 		if ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return
@@ -375,7 +380,10 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	// reload pass, so a bump per call would keep every box converging onto
 	// nothing and an audit row per call would bury the tenant's log.
 	if changed {
-		s.audit(acct, app, principal, "domain-attach", "attached hostname "+host+" -> "+route+" (cli)")
+		s.auditActivity(acct, app, principal, Activity{
+			Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
+			Detail: "attached hostname " + host + " -> " + route + " (cli)",
+		})
 		// The claim is what a box's domains pass mints an alias row from, so
 		// this is a box-consumed write (carlos-deploy §3): announce it, and
 		// the hostname is serving seconds after the call instead of on the
