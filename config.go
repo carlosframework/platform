@@ -53,6 +53,14 @@ type cliConfig struct {
 	// UpdateCheck: "off" disables the once-a-day newer-release hint
 	// (update.go). Any other value — including absent — leaves it on.
 	UpdateCheck string `json:"update_check"`
+	// MessagePrompt: "off" suppresses the optional mutation-description
+	// question. Any other value, including absent, leaves it enabled.
+	MessagePrompt string `json:"message_prompt"`
+}
+
+func configMessagePrompt() (string, error) {
+	cfg, _, err := walkConfig(func(c cliConfig) bool { return c.MessagePrompt != "" })
+	return cfg.MessagePrompt, err
 }
 
 // walkConfig finds the nearest .carlos/config (cwd upward, then global)

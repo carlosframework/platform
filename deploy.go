@@ -35,6 +35,7 @@ import (
 // never a box command, per the operate-via-API rule.
 func runDeploy(args []string) {
 	fs := flag.NewFlagSet("deploy", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to deploy through (API mode only; default: the only logged-in one)")
@@ -207,6 +208,15 @@ func runDeploy(args []string) {
 				func() (apiChannelsResult, error) { return sess.channels(ctx, acct, *app) })
 		}
 	}
+	if err != nil && !errors.Is(err, errNoStaticHost) {
+		log.Fatalf("deploy: %v", err)
+	}
+	// Resolve once, before any route, release or channel write. Both halves
+	// of deploy carry the same context and neither asks a second question.
+	message, merr := resolveMutationMessage(fs, messageFlags)
+	if merr != nil {
+		log.Fatalf("deploy: %v", merr)
+	}
 	// A static app with nothing serving it yet: mint its platform host
 	// rather than refusing (#186's static half). Typed, never text-matched,
 	// and BEFORE the ship — attachUnclaimedHost's ordering, so a failed mint
@@ -219,7 +229,7 @@ func runDeploy(args []string) {
 	// channel there is nothing to mint onto, so the refusal stands and names
 	// --host, which is the step that makes --channel askable next.
 	if errors.Is(err, errNoStaticHost) && channel != "" {
-		host, mintErr := mintPlatformHost(ctx, sess, acct, *app, channel)
+		host, mintErr := mintPlatformHost(ctx, sess, acct, *app, channel, message)
 		switch {
 		case mintErr == nil:
 			hosts, err = []string{host}, nil
@@ -240,18 +250,18 @@ func runDeploy(args []string) {
 		fmt.Fprintln(stdout, line)
 	}
 	if staticDeploy && *hostFlag != "" {
-		attachUnclaimedHost(ctx, sess, acct, *app, *hostFlag, *kind, channel, recs)
+		attachUnclaimedHost(ctx, sess, acct, *app, *hostFlag, *kind, channel, recs, message)
 	}
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
-	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, *label, *notes, capsSet, false)
+	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, *label, *notes, capsSet, false, message)
 	if err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
 	// `carlos deploy` carries no --hotfix flag of its own — it always ships in
 	// order, so this is a plain false, never a refusal.
-	res, err := sess.promote(ctx, acct, *app, *ver, channel, false)
+	res, err := sess.promote(ctx, acct, *app, *ver, channel, false, message)
 	if err != nil {
 		// A guarded channel turns promote into a 202 proposal (release
 		// pipelines v2 §4) rather than a landed write — *apiProposedError,
@@ -833,7 +843,7 @@ var errNoStaticHost = errors.New("no static host")
 // stays right regardless: this caller has already resolved the channel it is
 // about to promote to, and a record minted on a different one would serve
 // something else.
-func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string) (string, error) {
+func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string, messages ...string) (string, error) {
 	m, err := sess.instancesEnable(ctx, acct, app, nil, nil)
 	if err != nil {
 		return "", err
@@ -841,7 +851,7 @@ func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, 
 	// No environment: the app's apex serves its default config bundle, which
 	// is exactly right — this is the app's primary host, the one every other
 	// bundle's origin values are written to name.
-	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", "", nil, nil)
+	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", "", nil, nil, firstMutationMessage(messages))
 	if err != nil {
 		return "", err
 	}
@@ -872,7 +882,7 @@ func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, 
 // passed, so a token that got this far can list domains too, and a 401/403
 // here means the credential genuinely lost authority mid-deploy — worth
 // stopping for, not degrading past.
-func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord) {
+func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord, messages ...string) {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {
 		switch {
@@ -931,7 +941,7 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	// aliased, so the two cases get two different lines, and the alias one
 	// never names a channel — an alias serves the primary's channel, not
 	// one of its own.
-	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel, nil, nil)
+	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel, nil, nil, firstMutationMessage(messages))
 	if err != nil {
 		log.Fatalf("deploy: attach %s: %v", host, err)
 	}

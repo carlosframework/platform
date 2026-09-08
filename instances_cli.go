@@ -261,6 +261,7 @@ func requireAPISession(verb, consoleFlag string) *apiSession {
 
 func runInstancesCreate(args []string) {
 	fs := flag.NewFlagSet("instances create", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
@@ -286,9 +287,13 @@ func runInstancesCreate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	message, merr := resolveMutationMessage(fs, messageFlags)
+	if merr != nil {
+		log.Fatalf("instances create: %v", merr)
+	}
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
-		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe)
+		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe, message)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
@@ -390,6 +395,7 @@ func runInstancesList(args []string) {
 
 func runInstancesDelete(args []string) {
 	fs := flag.NewFlagSet("instances delete", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose record to retire")
 	consoleFlag := fs.String("console", "", "console to delete through (default: the only logged-in one)")
@@ -404,7 +410,11 @@ func runInstancesDelete(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
-	if err := sess.instanceDelete(context.Background(), acct, app2, strings.TrimSpace(*host)); err != nil {
+	message, merr := resolveMutationMessage(fs, messageFlags)
+	if merr != nil {
+		log.Fatalf("instances delete: %v", merr)
+	}
+	if err := sess.instanceDelete(context.Background(), acct, app2, strings.TrimSpace(*host), message); err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",

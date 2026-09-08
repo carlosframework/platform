@@ -585,7 +585,7 @@ func TestAPISessionDomainListAndAttachWireShape(t *testing.T) {
 	}
 
 	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
-		"fresh.example.test", "", "static", "canary/live", nil, nil)
+		"fresh.example.test", "", "static", "canary/live", nil, nil, "publish the new site")
 	if err != nil {
 		t.Fatalf("domainAttach: %v", err)
 	}
@@ -596,8 +596,9 @@ func TestAPISessionDomainListAndAttachWireShape(t *testing.T) {
 		t.Fatalf("path = %s", gotAttachPath)
 	}
 	if !strings.Contains(gotAttachBody, `"host":"fresh.example.test"`) ||
-		!strings.Contains(gotAttachBody, `"kind":"static"`) || !strings.Contains(gotAttachBody, `"channel":"canary/live"`) {
-		t.Fatalf("body = %s, want host+kind+channel", gotAttachBody)
+		!strings.Contains(gotAttachBody, `"kind":"static"`) || !strings.Contains(gotAttachBody, `"channel":"canary/live"`) ||
+		!strings.Contains(gotAttachBody, `"message":"publish the new site"`) {
+		t.Fatalf("body = %s, want host+kind+channel+message", gotAttachBody)
 	}
 	if strings.Contains(gotAttachBody, `"route"`) {
 		t.Fatalf("body = %s, empty route must be omitted", gotAttachBody)
@@ -662,7 +663,8 @@ func TestDomainNeedsAttach(t *testing.T) {
 // so a test can assert attach happened before ship rather than merely that
 // it happened at all.
 type deployFakeConsole struct {
-	ts *httptest.Server
+	shipMessage, promoteMessage string
+	ts                          *httptest.Server
 
 	mu                sync.Mutex
 	calls             []string // "METHOD /path", in hit order
@@ -743,6 +745,26 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		part, err := mr.NextPart()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var meta struct {
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(part).Decode(&meta); err != nil {
+			t.Error(err)
+			return
+		}
+		fc.mu.Lock()
+		fc.shipMessage = meta.Message
+		fc.mu.Unlock()
 		fc.mu.Lock()
 		ver, probe := fc.shipVersion, fc.shipProbe
 		fc.mu.Unlock()
@@ -755,6 +777,16 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
+		var input struct {
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error(err)
+			return
+		}
+		fc.mu.Lock()
+		fc.promoteMessage = input.Message
+		fc.mu.Unlock()
 		fc.mu.Lock()
 		proposed := fc.promoteProposed
 		fc.mu.Unlock()
@@ -1582,7 +1614,7 @@ func TestDeployPromoteProposedExitsCleanly(t *testing.T) {
 
 	buf := captureStdout(t)
 	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "binary", "-version", "sha0009",
-		"-channel", "canary/x", "-timeout", "5s", binPath})
+		"-channel", "canary/x", "--message", "Fix invoice rounding", "-timeout", "5s", binPath})
 	out := buf.String()
 
 	if promoteIdx := fc.callIndex("POST /api/cli/apps/ops/widgetco/promote"); promoteIdx < 0 {
@@ -1606,6 +1638,12 @@ func TestDeployPromoteProposedExitsCleanly(t *testing.T) {
 	// promptly with a clean message.
 	if strings.Contains(out, "live https://") {
 		t.Fatalf("stdout = %q, must never reach the watch loop (nothing converges until the proposal is confirmed)", out)
+	}
+	fc.mu.Lock()
+	shipMessage, promoteMessage := fc.shipMessage, fc.promoteMessage
+	fc.mu.Unlock()
+	if shipMessage != "Fix invoice rounding" || promoteMessage != shipMessage {
+		t.Fatalf("deploy messages: ship=%q promote=%q", shipMessage, promoteMessage)
 	}
 	checkNoRegistry()
 }
@@ -1700,7 +1738,7 @@ func TestMintPlatformHostSendsKindAndChannel(t *testing.T) {
 	defer ts.Close()
 
 	out := captureStdout(t)
-	host, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge")
+	host, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge", "publish the new site")
 	if err != nil {
 		t.Fatalf("mintPlatformHost: %v", err)
 	}
@@ -1715,6 +1753,9 @@ func TestMintPlatformHostSendsKindAndChannel(t *testing.T) {
 	}
 	if create["channel"] != "edge" {
 		t.Fatalf("create channel = %#v, want an EXPLICIT edge", create["channel"])
+	}
+	if create["message"] != "publish the new site" {
+		t.Fatalf("create message = %#v", create["message"])
 	}
 	if got := out.String(); !strings.Contains(got, "minted") || !strings.Contains(got, host) {
 		t.Fatalf("stdout = %q, want it to name what was minted", got)

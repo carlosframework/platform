@@ -49,6 +49,7 @@ import (
 // write, and the object it touches means nothing without a fleet reading it.
 func runRestart(args []string) {
 	fs := flag.NewFlagSet("restart", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "app whose instances to cycle")
 	host := fs.String("host", "", "cycle exactly this route, instead of every instance of the app")
 	environment := environmentFlag(fs, "cycle every route reading this named config bundle, instead of every instance of the app")
@@ -93,16 +94,24 @@ func runRestart(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
+	message := ""
+	if !*dryRun {
+		var merr error
+		message, merr = resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatalf("restart: %v", merr)
+		}
+	}
 	// Anything narrowed, and any dry run, goes to the door that can resolve a
 	// selector and name what it resolved to. A plain --app takes the original
 	// door, unchanged: it is the one form that works against every console in
 	// the fleet, including one that predates all of this, and an existing
 	// script must not start depending on a door its console may not serve.
 	if hostSel != "" || envSel != "" || *dryRun {
-		runRestartScoped(sess, acct, name, hostSel, envSel, *dryRun)
+		runRestartScoped(sess, acct, name, hostSel, envSel, *dryRun, message)
 		return
 	}
-	res, err := sess.restart(context.Background(), acct, name)
+	res, err := sess.restart(context.Background(), acct, name, message)
 	if err != nil {
 		log.Fatalf("restart: %v", err)
 	}
@@ -150,8 +159,8 @@ Signed-in only (carlos auth login).`
 // them built was that an operator could not tell what the blast radius would
 // be, and a narrowed restart that reported no more than the old one would have
 // fixed the radius and left the blindness.
-func runRestartScoped(sess *apiSession, acct apiAcct, app, host, environment string, dryRun bool) {
-	res, err := sess.restartScoped(context.Background(), acct, app, host, environment, dryRun)
+func runRestartScoped(sess *apiSession, acct apiAcct, app, host, environment string, dryRun bool, message string) {
+	res, err := sess.restartScoped(context.Background(), acct, app, host, environment, dryRun, message)
 	if err != nil {
 		log.Fatalf("restart: %v", err)
 	}
