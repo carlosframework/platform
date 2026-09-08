@@ -17,6 +17,12 @@ import (
 func privateDir(t *testing.T) string {
 	t.Helper()
 	d := t.TempDir()
+	// The test runner may put TMPDIR behind a symlink. Positive fixtures
+	// use its real directory; symlink-refusal cases add their own links.
+	d, err := filepath.EvalSymlinks(d)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if e := os.Chmod(d, 0700); e != nil {
 		t.Fatal(e)
 	}
