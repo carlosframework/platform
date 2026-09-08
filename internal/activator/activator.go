@@ -781,6 +781,10 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// the TTL instead of stalling its request.
 	lease, err := a.backend.Acquire(ctx, rt)
 	if err != nil {
+		if lease != nil {
+			w.stopOutcome.uncertain = true
+			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		}
 		var held *errLeaseHeld
 		if errors.As(err, &held) {
 			log.Printf("activator: LEASE HELD for %s by %q — a previous incarnation hasn't released; refusing to wake (retry after %s)",
@@ -845,7 +849,11 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	spawnTook := a.now().Sub(spawnStart)
 	w.proc = proc
 	if err != nil {
-		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		if proc != nil {
+			a.cleanupFailedWake(ctx, w, lease)
+		} else {
+			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		}
 		return w, fmt.Errorf("start %s: %w", host, err)
 	}
 
@@ -859,6 +867,7 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// <DataDir>/<host>.db internally (Eleven defaulted here via a package
 	// global — base dirs are backend fields now).
 	rep, err := lease.Replicate(ctx, rt.DBPath, replicationSyncInterval(rt.Replication))
+	w.rep = rep
 	if err != nil {
 		a.cleanupFailedWake(ctx, w, lease)
 		return w, fmt.Errorf("replicate %s: %w", host, err)
@@ -878,7 +887,12 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 		w.sidecarWanted = true
 		if sc, err := a.backend.StartSidecar(ctx, rt); err != nil {
 			w.sidecarUncertain = true
-			log.Printf("activator: SIDECAR for %s failed to start: %v — serving without it (the sweep retries)", host, err)
+			w.sidecar = sc
+			if sc == nil {
+				log.Printf("activator: SIDECAR for %s failed to start: %v — serving without it (the sweep retries)", host, err)
+			} else {
+				log.Printf("activator: SIDECAR for %s failed to start: %v — retaining returned process", host, err)
+			}
 		} else {
 			w.sidecar = sc
 		}
@@ -1181,8 +1195,12 @@ func (a *Service) sweepOnce() {
 			sc, err := a.backend.StartSidecar(context.Background(), e.route)
 			if err != nil {
 				e.sidecarUncertain = true
-				log.Printf("activator: SIDECAR restart for %s failed: %v (next attempt in %s)", e.host, err, e.sidecarBackoff)
-				e.sidecar = nil
+				if sc == nil {
+					log.Printf("activator: SIDECAR restart for %s failed: %v (next attempt in %s)", e.host, err, e.sidecarBackoff)
+				} else {
+					log.Printf("activator: SIDECAR restart for %s failed: %v — retaining returned process", e.host, err)
+				}
+				e.sidecar = sc
 				continue
 			}
 			log.Printf("activator: sidecar for %s was down — restarted (backoff now %s)", e.host, e.sidecarBackoff)

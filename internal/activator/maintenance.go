@@ -153,7 +153,14 @@ func (a *Service) cleanupFailedWake(ctx context.Context, w *wokenInstance, lease
 		err := w.proc.Stop(stopCtx)
 		w.stopOutcome.mainStop, w.stopOutcome.mainExited = err == nil, w.proc.Exited()
 	}
-	// Replicate failure does not prove that no partial replica was opened.
-	// Preserve that uncertainty even when both cleanup calls return nil.
+	// A backend failure may conceal resources beyond the returned handle.
+	// Successful cleanup of that handle does not erase the uncertainty.
+	if w.rep != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer closeCancel()
+		w.stopOutcome.replicaClosed = w.rep.Close(closeCtx) == nil
+		w.stopOutcome.leaseReleased = w.stopOutcome.replicaClosed
+		return
+	}
 	w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
 }
