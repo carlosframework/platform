@@ -583,6 +583,9 @@ func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
 	if err := fx.st.CreateAccount(moved, sqid, "Kass", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	if err := fx.st.AddMember(moved, "paul@keymail.dev", RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	// Only ONE of kass's two fixture routes moves (kass.carlosapp.dev);
 	// docs.kass.carlosapp.dev stays on ops — a partial mismatch, not a full
 	// one.
@@ -595,7 +598,7 @@ func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
 	if strings.Contains(body, "This app is not deploying") {
 		t.Errorf("a partial mismatch must not render the full-alarm copy:\n%s", body)
 	}
-	if !strings.Contains(body, "kass.carlosapp.dev") || !strings.Contains(body, "(reads <code>"+sqid+"</code>)") {
-		t.Errorf("the partial-mismatch banner does not name the disagreeing route and its account:\n%s", body)
+	if !strings.Contains(body, `/account-review`) {
+		t.Errorf("the partial-mismatch banner does not link to diagnostics:\n%s", body)
 	}
 }
