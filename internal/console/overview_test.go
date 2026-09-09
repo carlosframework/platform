@@ -25,52 +25,42 @@ import (
 func f64(v float64) *float64 { return &v }
 func i64(v int64) *int64     { return &v }
 
-func TestOverviewLiveVersionFromStable(t *testing.T) {
-	promoted := time.Now().Add(-3 * time.Hour)
+func TestOverviewLiveVersionFromOwnedRoutes(t *testing.T) {
 	view := &AppView{App: "kass", Channels: []ChannelView{
 		{Name: "beta", Version: "v9"},
-		{Name: "stable", Version: "v7", PromotedAt: promoted, Actor: "kim@keymail.dev"},
-	}}
+		{Name: "stable", Version: "v7", Err: "obsolete unreadable pointer"},
+	}, Routes: []RouteView{{Host: "kass.example", Account: "bab", Channel: "edge", Version: "v9"}}}
 	st := assembleOverview(view, "bab", nil, nil)
-	if !st.HasStable {
-		t.Fatal("an app with a stable pointer is not reported live")
+	if !st.Deployment.HasReportedVersion() {
+		t.Fatal("an app with a reported route version is not reported deployed")
 	}
-	if st.LiveVersion != "v7" {
-		t.Fatalf("LiveVersion = %q, want v7 (beta's v9 is not what users get)", st.LiveVersion)
-	}
-	if !st.LivePromotedAt.Equal(promoted) || st.LiveActor != "kim@keymail.dev" {
-		t.Fatalf("promoted %v by %q, want %v by kim@keymail.dev", st.LivePromotedAt, st.LiveActor, promoted)
-	}
-	if st.LiveErr != "" {
-		t.Fatalf("LiveErr = %q on a readable pointer", st.LiveErr)
+	if st.Deployment.UniformVersion() != "v9" {
+		t.Fatalf("observed version = %q, want v9", st.Deployment.UniformVersion())
 	}
 
-	// No stable at all: the honest "not live yet" state, and NOT an error.
-	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "edge", Version: "v9"}}}, "bab", nil, nil)
-	if st.HasStable || st.LiveVersion != "" {
+	// A pointer with no owned route is a target, not a deployment.
+	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Version: "v9"}}}, "bab", nil, nil)
+	if st.Deployment.HasReportedVersion() || st.Deployment.UniformVersion() != "" {
 		t.Fatalf("a never-promoted app reads as live: %+v", st)
-	}
-	if st.LiveErr != "" {
-		t.Fatalf("LiveErr = %q, want no error for an app that simply has no stable", st.LiveErr)
 	}
 }
 
 // Unknown is not the same as not live. A stable pointer that will not verify
 // says so — claiming "not live" would tell an owner their app is down when the
 // only thing broken is this console's read of it.
-func TestOverviewUnreadableStableIsUnknownNotOffline(t *testing.T) {
+func TestOverviewUnknownRouteVersionIsUnknownNotOffline(t *testing.T) {
 	view := &AppView{App: "kass", Channels: []ChannelView{
 		{Name: "stable", Err: "signature does not verify"},
-	}}
+	}, Routes: []RouteView{{Host: "kass.example", Account: "bab", Channel: "stable"}}}
 	st := assembleOverview(view, "bab", nil, nil)
-	if st.HasStable {
+	if st.Deployment.HasReportedVersion() {
 		t.Fatal("an unreadable pointer was reported as a known live version")
 	}
-	if st.LiveErr != "signature does not verify" {
-		t.Fatalf("LiveErr = %q, want the pointer's own error text", st.LiveErr)
+	if st.Deployment.UniformVersion() != "" {
+		t.Fatalf("observed version = %q, want nothing claimed from an unreadable pointer", st.Deployment.UniformVersion())
 	}
-	if st.LiveVersion != "" {
-		t.Fatalf("LiveVersion = %q, want nothing claimed from an unreadable pointer", st.LiveVersion)
+	if st.Verdict != "unknown" {
+		t.Fatalf("Verdict = %q, want unknown for an address with no version report", st.Verdict)
 	}
 }
 
@@ -167,32 +157,10 @@ func TestVerdictIgnoresNoReadings(t *testing.T) {
 	// 1 reporting + 1 asleep + 1 no-readings out of 3 counted... construct an
 	// OverviewStats where Reporting+Asleep == InstanceCounted and assert the
 	// verdict is NOT "attention" on account of the no-readings row.
-	st := OverviewStats{HasStable: true, InstanceExpected: 3, InstanceCounted: 2,
+	st := OverviewStats{Deployment: DeploymentStatus{RouteCount: 3, ReportableCount: 3, ReportedCount: 3}, InstanceExpected: 3, InstanceCounted: 2,
 		InstanceReporting: 1, InstanceAsleep: 1, InstanceNoReadings: 1}
 	if v, _ := healthVerdict(st); v != "ok" {
 		t.Fatalf("no-readings rows must not trip the verdict: %s", v)
-	}
-}
-
-// PrimaryHost is the apex of this account's OWN routes — Task 2's apexHost
-// reused here, so the headline's "live at" link names the same host
-// summarize's account table does (same fixture shape as
-// TestSummarizeVerdictAndURL in server_test.go).
-func TestOverviewPrimaryHost(t *testing.T) {
-	view := &AppView{App: "kass", Routes: []RouteView{
-		{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance"},
-		{Host: "kass.example.com", Account: "bab", Kind: "instance"},
-		// Another account's same-named app: not this dashboard's host.
-		{Host: "kass.theirs.oncarlos.com", Account: "cdef", Kind: "instance"},
-	}}
-	st := assembleOverview(view, "bab", nil, nil)
-	if st.PrimaryHost != "kass.example.com" {
-		t.Fatalf("PrimaryHost = %q, want the apex host kass.example.com", st.PrimaryHost)
-	}
-
-	empty := assembleOverview(&AppView{App: "kass"}, "bab", nil, nil)
-	if empty.PrimaryHost != "" {
-		t.Fatalf("PrimaryHost = %q, want empty with no routes", empty.PrimaryHost)
 	}
 }
 
@@ -402,10 +370,11 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	if !strings.Contains(body, "<code>v1</code>") {
 		t.Fatalf("the headline does not show what stable serves:\n%s", body)
 	}
-	// The headline also carries provenance — when it went live, restored here
-	// after Task 3's rewrite dropped the assertion.
-	if !strings.Contains(body, "published") {
-		t.Fatalf("the headline is missing its provenance (published ...):\n%s", body)
+	// A channel pointer's promotion time does not say when each route adopted
+	// it, so the observed deployment summary must not present that timestamp
+	// as adoption provenance.
+	if strings.Contains(body, "published") {
+		t.Fatalf("the observed deployment invents provenance from a channel pointer:\n%s", body)
 	}
 	// The fixture's two domains need attention, which outranks everything
 	// else in healthVerdict — the headline verdict this page exists to show.
@@ -533,20 +502,83 @@ func TestOverviewVerdict(t *testing.T) {
 		verdict string
 		label   string
 	}{
-		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 2}, "ok", "All good"},
-		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
-		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1}, "attention", "Needs attention"},
-		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceCounted: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
+		{"all good", OverviewStats{Deployment: DeploymentStatus{RouteCount: 2, ReportableCount: 2, ReportedCount: 2}, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 2}, "ok", "All good"},
+		{"asleep counts as accounted for", OverviewStats{Deployment: DeploymentStatus{RouteCount: 2, ReportableCount: 2, ReportedCount: 2}, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
+		{"silent instance", OverviewStats{Deployment: DeploymentStatus{RouteCount: 2, ReportableCount: 2, ReportedCount: 2}, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1}, "attention", "Needs attention"},
+		{"domain attention", OverviewStats{Deployment: DeploymentStatus{RouteCount: 1, ReportableCount: 1, ReportedCount: 1}, InstanceExpected: 1, InstanceCounted: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
 		{"not deployed", OverviewStats{}, "notdeployed", "Not deployed yet"},
-		{"unreadable stable pointer", OverviewStats{LiveErr: "boom"}, "unknown", "Can't tell right now"},
-		{"sweep failed with instances expected", OverviewStats{HasStable: true, InstanceExpected: 1, MetricsUnavailable: true}, "unknown", "Can't tell right now"},
-		{"static-only app has nothing expected", OverviewStats{HasStable: true, InstanceExpected: 0, MetricsUnavailable: true}, "ok", "All good"},
+		{"route version unknown", OverviewStats{Deployment: DeploymentStatus{RouteCount: 1, ReportableCount: 1, UnknownCount: 1}}, "unknown", "Can't tell right now"},
+		{"partial route versions", OverviewStats{Deployment: DeploymentStatus{RouteCount: 2, ReportableCount: 2, ReportedCount: 1, UnknownCount: 1}, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 2}, "unknown", "Can't tell right now"},
+		{"attention outranks partial versions", OverviewStats{Deployment: DeploymentStatus{RouteCount: 2, ReportableCount: 2, ReportedCount: 1, UnknownCount: 1}, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1}, "attention", "Needs attention"},
+		{"sweep failed with instances expected", OverviewStats{Deployment: DeploymentStatus{RouteCount: 1, ReportableCount: 1, ReportedCount: 1}, InstanceExpected: 1, MetricsUnavailable: true}, "unknown", "Can't tell right now"},
+		{"static-only app has nothing expected", OverviewStats{Deployment: DeploymentStatus{RouteCount: 1}, InstanceExpected: 0, MetricsUnavailable: true}, "ok", "All good"},
 	}
 	for _, c := range cases {
 		v, l := healthVerdict(c.st)
 		if v != c.verdict || l != c.label {
 			t.Errorf("%s: got %q/%q, want %q/%q", c.name, v, l, c.verdict, c.label)
 		}
+	}
+}
+
+func TestOverviewAndAppListAgreeWhenFailedRouteHasNoVersion(t *testing.T) {
+	view := AppView{App: "kass", Routes: []RouteView{{
+		Host: "kass.example", Account: "bab", Kind: "instance", Status: "failed", Provisioned: true,
+	}}}
+	row := summarize(view, "bab")
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	if row.Verdict != "attention" || overview.Verdict != "attention" {
+		t.Fatalf("list=%q overview=%q, want attention on both pages", row.Verdict, overview.Verdict)
+	}
+}
+
+func TestOverviewIgnoresPlatformAliasWithoutInventingStaticVersion(t *testing.T) {
+	view := AppView{
+		App: "site",
+		Routes: []RouteView{
+			{Host: "site.example", Account: "bab", Kind: "static", Channel: "edge"},
+			{Host: "site.bab.oncarlos.com", Account: "bab", Platform: true},
+		},
+		Channels: []ChannelView{{Name: "edge", Version: "site-v3"}},
+	}
+	st := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	if st.Verdict != "ok" || st.Deployment.RouteCount != 1 || st.Deployment.ReportableCount != 0 || st.Deployment.HasReportedVersion() {
+		t.Fatalf("overview = %+v, want a healthy static deployment with no invented observation", st)
+	}
+}
+
+func TestServiceOnlyAppIsPresentAndHealthyOnBothPages(t *testing.T) {
+	view := AppView{App: "proxy", Routes: []RouteView{{Host: "proxy.example", Account: "bab", Kind: "service", Status: "ready"}}}
+	row := summarize(view, "bab")
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	if row.Verdict != "ok" || overview.Verdict != "ok" || !overview.Deployment.HasRoutes() || overview.Deployment.ReportableCount != 0 {
+		t.Fatalf("list=%+v overview=%+v, want a present healthy service with no version report", row, overview)
+	}
+}
+
+func TestStaticPlusSilentInstanceIsUnknownOnBothPages(t *testing.T) {
+	view := AppView{App: "mixed-kind", Routes: []RouteView{
+		{Host: "site.example", Account: "bab", Kind: "static"},
+		{Host: "app.example", Account: "bab", Kind: "instance"},
+	}}
+	row := summarize(view, "bab")
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	if row.Verdict != "unknown" || overview.Verdict != "unknown" {
+		t.Fatalf("list=%q overview=%q, want unknown on both pages", row.Verdict, overview.Verdict)
+	}
+	if got := overview.Deployment.ReportingText(); got != "0 of 1 instances report a version." {
+		t.Fatalf("reporting text = %q", got)
+	}
+}
+
+func TestPlatformOnlyFailureDoesNotCreateCrossPageAttention(t *testing.T) {
+	view := AppView{App: "alias", Routes: []RouteView{{
+		Host: "alias.bab.oncarlos.com", Account: "bab", Platform: true, Status: "failed",
+	}}, Domains: []DomainView{{Guidance: "ignored platform guidance"}}}
+	row := summarize(view, "bab")
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	if row.Verdict != "notdeployed" || overview.Verdict != "notdeployed" {
+		t.Fatalf("list=%q overview=%q, want notdeployed on both pages", row.Verdict, overview.Verdict)
 	}
 }
 

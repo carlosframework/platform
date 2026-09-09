@@ -1304,11 +1304,12 @@ type page struct {
 	InstanceUnknownChannel bool
 	InstanceListURL        string
 
-	Title   string
-	Address string // signed-in address, "" when signed out
-	CSRF    string // the session token, double-submitted on the signout POST
-	Error   string
-	Welcome bool // one-shot "account created" banner
+	Title      string
+	Address    string // signed-in address, "" when signed out
+	CSRF       string // the session token, double-submitted on the signout POST
+	Error      string
+	Welcome    bool // one-shot "account created" banner
+	StatusCopy StatusCopy
 
 	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
@@ -1594,7 +1595,8 @@ type appLogsCopy struct {
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
 // appRow is one line of the "your apps" table: the app, where it's running,
-// whether anything the REGISTRY tracks needs attention, and what's live.
+// whether anything the REGISTRY tracks needs attention, and what its owned
+// routes report serving.
 // The verdict here is registry-scope by design — process liveness only
 // exists in the per-app metrics sweep, which is too heavy to run across a
 // whole account's list. So the healthy word is "Deployed", never "All
@@ -1606,12 +1608,12 @@ type appRow struct {
 	URL          string // apex host, "" when no routes
 	Verdict      string // ok | attention | notdeployed | unknown
 	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
-	Stable       string // live version, "" when none
-	StableAge    string // humanAge of its promotion, "" when unknown
-	CanaryN      int    // count of canary/* channels
+	Deployment   DeploymentStatus
+	CanaryN      int // count of canary/* channels
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.StatusCopy = approvedStatusCopy
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2738,7 +2740,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
+	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
@@ -4275,36 +4277,30 @@ func summarize(v AppView, acct string) appRow {
 			mine = append(mine, rt)
 		}
 	}
-	row := appRow{App: v.App, URL: apexHost(mine)}
+	deployment := observedDeployment(v.Routes, acct)
+	row := appRow{App: v.App, URL: apexHost(mine), Deployment: deployment}
 	attention := false
 	for _, rt := range mine {
-		if rt.Status == "failed" {
+		if !rt.Platform && rt.Status == "failed" {
 			attention = true
 		}
 	}
-	stableErr := false
 	for _, ch := range v.Channels {
-		if ch.Name == "stable" {
-			if ch.Err != "" {
-				stableErr = true
-				continue
-			}
-			row.Stable = ch.Version
-			if !ch.PromotedAt.IsZero() {
-				row.StableAge = humanAge(time.Since(ch.PromotedAt))
-			}
-		}
 		if ch.Err == "" && strings.HasPrefix(ch.Name, "canary/") {
 			row.CanaryN++
 		}
 	}
 	switch {
-	case stableErr:
-		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case !deployment.HasRoutes():
+		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
 	case attention:
 		row.Verdict, row.VerdictLabel = "attention", "Needs attention"
-	case row.Stable == "":
-		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
+	case deployment.ReportableCount == 0:
+		row.Verdict, row.VerdictLabel = "ok", "Deployed"
+	case !deployment.HasReportedVersion():
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case deployment.UnknownCount > 0:
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
 	default:
 		row.Verdict, row.VerdictLabel = "ok", "Deployed"
 	}
