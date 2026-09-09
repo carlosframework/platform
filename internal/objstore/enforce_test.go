@@ -176,7 +176,7 @@ func TestGrantWritesDenyOnHealthyStore(t *testing.T) {
 	}
 
 	if _, err := Grant(ctx, s, p, testDeployment(), pub,
-		"bab", "titogo", "op@example.com", "", time.Now().UTC()); err != nil {
+		"bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	// s3:ExistingObjectTag, not `"Effect":"Deny"`: every policy carries the two
@@ -208,7 +208,7 @@ func TestGrantClearsDenyWhenEnforceIsCleared(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Grant(ctx, s, p, testDeployment(), pub,
-		"bab", "titogo", "op@example.com", "", time.Now().UTC()); err != nil {
+		"bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(p.PolicyFor(user), "s3:ExistingObjectTag") {
@@ -224,7 +224,7 @@ func TestGrantClearsDenyWhenEnforceIsCleared(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Grant(ctx, s, p, testDeployment(), pub,
-		"bab", "titogo", "op@example.com", "", time.Now().UTC()); err != nil {
+		"bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(p.PolicyFor(user), "s3:ExistingObjectTag") {

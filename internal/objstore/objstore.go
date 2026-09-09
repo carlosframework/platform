@@ -29,9 +29,30 @@ type Declared struct {
 	By        string    `json:"by"`
 }
 
+// Grant sources (#381). Source records WHY a grant exists, mirroring
+// mail.GrantBlock.Source's vocabulary and its reason: an authority that can be
+// recomputed later must say what it rested on, or recomputing it silently
+// discards a deliberate decision.
+//
+// Not omitempty, matching mail's. A record written before this field existed
+// decodes "" — which reads correctly as "granted by the operator path, before
+// we recorded why" — and an empty string in a fresh write is a bug worth
+// seeing rather than a field worth hiding.
+const (
+	// GrantSourceOperator: a deployment operator ran `carlos store grant` for
+	// this one app. The original and still the override path.
+	GrantSourceOperator = "operator"
+	// GrantSourceAccountApproval: the app's ACCOUNT is approved for object
+	// storage, so the member's own declare provisioned it. By names the
+	// operator who approved the account — a real person who really did
+	// authorise this spend, one level up.
+	GrantSourceAccountApproval = "account-approval"
+)
+
 type GrantBlock struct {
 	Backend string    `json:"backend"`
 	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
+	Source  string    `json:"source"`
 	At      time.Time `json:"at"`
 	By      string    `json:"by"`
 }

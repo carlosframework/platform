@@ -41,9 +41,9 @@
 // platform.carlosframework.com for CLI tokens, is simply left off).
 //
 // Object storage (issue #55) is off unless CARLOS_STORE_BACKEND is set, in
-// which case it must be "aws" and CARLOS_STORE_REGION and
-// CARLOS_STORE_BUCKET_PREFIX are required (CARLOS_STORE_ENDPOINT is optional
-// — set it for an S3-compatible backend). CARLOS_STORE_OPERATORS
+// which case it must be "aws" and CARLOS_STORE_REGION,
+// CARLOS_STORE_BUCKET_PREFIX and CARLOS_STORE_USER_BOUNDARY are required
+// (CARLOS_STORE_ENDPOINT is optional — set it for an S3-compatible backend). CARLOS_STORE_OPERATORS
 // (comma-separated addresses) gates the GRANT door only — rotate is the
 // member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
@@ -538,8 +538,20 @@ func storeBackend() (objstore.Provisioner, objstore.Deployment) {
 	if !objstore.ValidBucketName(prefix + "aaaa-a") {
 		log.Fatalf("console: CARLOS_STORE_BUCKET_PREFIX %q cannot start an S3 bucket name — lowercase letters, digits, dots and hyphens only, starting alphanumeric (e.g. carlos-)", prefix)
 	}
+	// The permissions boundary is fatal for the hardest reason on this list.
+	// Provisioning a store means CreateUser and PutUserPolicy, and a role
+	// holding those two without a boundary can mint a principal wider than
+	// itself — the console box's own credentials become a route to the whole
+	// cloud account. The deployment's IAM conditions both calls on this ARN
+	// (infra/modules/region-host publishes it as store_user_boundary_arn), so
+	// a console booted without it would fail every grant at the CreateUser
+	// step anyway. Failing here says why, once, instead of once per tenant.
+	boundary := strings.TrimSpace(os.Getenv("CARLOS_STORE_USER_BOUNDARY"))
+	if boundary == "" {
+		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_USER_BOUNDARY (the permissions-boundary policy ARN store users are created under; infra/modules/region-host outputs it as store_user_boundary_arn)")
+	}
 	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
-	p, err := objstore.NewAWSProvisioner(context.Background(), region, endpoint)
+	p, err := objstore.NewAWSProvisioner(context.Background(), region, endpoint, boundary)
 	if err != nil {
 		log.Fatal(err)
 	}

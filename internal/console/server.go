@@ -705,6 +705,11 @@ type Server struct {
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
 	cliNotified chan struct{}
+	// storeWalks serialises the object-storage walks per app (storelock.go).
+	// objstore's own teardown reasoning assumes this exists — "The console
+	// door serialises these verbs per app" (objstore/walk.go:560) — and until
+	// #381 nothing did.
+	storeWalks *storeWalkLocks
 	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
 	// km.SendApp in production, a capture in tests. A field rather than a
 	// direct call so an alertPass assertion needs no keymail server.
@@ -1040,6 +1045,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
+		storeWalks:     newStoreWalkLocks(),
 		// This process's identity in the relay writer lease. Random rather
 		// than derived from the host: two consoles on one box during a
 		// deploy overlap are two writers, and they must be able to tell
@@ -1061,6 +1067,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
+	s.mux.HandleFunc("GET /fleet/store", s.handleStoreApprovalsPage)
+	s.mux.HandleFunc("POST /fleet/store/{account}/{decision}", s.handleStoreDecisionPage)
+	s.mux.HandleFunc("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
 	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
@@ -1303,6 +1312,11 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
+	AccountStore      *accountStoreView
+	StoreQueue        *storeQueueView
+	StorePending      *int
+	StoreQueueUnknown bool
+
 	InstanceDetail         *instanceDetail
 	InstanceGroups         []instanceGroup
 	InstanceChannels       []string
@@ -2350,6 +2364,19 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 		hosts = nil
 	}
 	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f, Hosts: hosts}
+	if s.storeOperator(addr) {
+		p.StoreQueueUnknown = true
+		if s.cfg.Releases != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+			applications, err := s.pendingStoreApplications(ctx)
+			cancel()
+			if err == nil {
+				n := len(applications)
+				p.StorePending = &n
+				p.StoreQueueUnknown = false
+			}
+		}
+	}
 	s.render(w, http.StatusOK, "fleet", p)
 }
 
@@ -2524,6 +2551,7 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.HasApps = n > 0
+	p.AccountStore = s.accountStorePane(r.Context(), acct)
 	// The service-credential pane (svcpage.go), owners only — see page's
 	// Services field for why a member gets no section rather than an empty
 	// one.

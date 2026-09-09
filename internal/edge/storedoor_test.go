@@ -66,6 +66,29 @@ func aclAllows(key string, op aclOp) bool {
 	return aclWrite(testSqid, testFleet, k)
 }
 
+func TestEntitlementsAreNotReadableThroughTheEdgeDoor(t *testing.T) {
+	for _, key := range []string{
+		"store/entitlements/" + testSqid + ".json",
+		"store/entitlements/other.json",
+		"accounts/" + testSqid + "/../../store/entitlements/" + testSqid + ".json",
+		"apps/" + testSqid + "/../../store/entitlements/" + testSqid + ".json",
+	} {
+		for _, op := range []aclOp{opRead, opWrite, opDelete} {
+			if aclAllows(key, op) {
+				t.Errorf("%s allowed for %q", op, key)
+			}
+		}
+	}
+	for _, prefix := range []string{"store/", "store/entitlements/", "store/entitlements/" + testSqid} {
+		if _, ok := aclListScope(testSqid, testFleet, prefix); ok {
+			t.Errorf("listing allowed for %q", prefix)
+		}
+		if aclDir(testSqid, testFleet, prefix) {
+			t.Errorf("directory visible: %q", prefix)
+		}
+	}
+}
+
 func TestStoreDoorACLMatrix(t *testing.T) {
 	rows := []struct {
 		key  string
@@ -174,6 +197,19 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"domains/app.example.com.json", opWrite, false, "boxes read claims, only the console writes them"},
 		{"domains/app.example.com.json", opDelete, false, "nor delete them"},
 		{"domains", opRead, false, "an object AT the bare name, not the claims prefix"},
+
+		// --- the self-serve storage entitlement is console-only (#381) ---
+		// store/entitlements/<sqid>.json carries the applicant's note, the
+		// deciding operator's address and the decline REASON — an operator's
+		// commentary about a tenant. It lives outside accounts/ precisely so
+		// that no fleet credential can read it; had it gone to the obvious
+		// accounts/<sqid>/store.json, the account's own boxes could.
+		{"store/entitlements/" + testSqid + ".json", opRead, false, "a box never reads its account's entitlement, own sqid or not"},
+		{"store/entitlements/zz99.json", opRead, false, "still less another account's"},
+		{"store/entitlements/" + testSqid + ".json", opWrite, false, "and never writes one"},
+		{"store/entitlements/" + testSqid + ".json", opDelete, false, "nor deletes one"},
+		{"store/", opRead, false, "no listing-shaped key reaches the prefix either"},
+		{"store", opRead, false, "nor an object at the bare name"},
 
 		// --- shapes canonicalKey must kill before the ACL is consulted ---
 		{"apps/ab12/../zz99/web/channels/stable.json", opRead, false, "traversal out of own account"},

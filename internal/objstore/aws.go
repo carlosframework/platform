@@ -51,6 +51,10 @@ type awsProvisioner struct {
 	s3     s3API
 	iam    iamAPI
 	region string
+	// boundary is the permissions-boundary policy ARN stamped on every store
+	// user this provisioner creates. See EnsureUser for why it is not
+	// optional in any deployment whose console role can reach IAM.
+	boundary string
 }
 
 var _ Provisioner = (*awsProvisioner)(nil)
@@ -73,7 +77,7 @@ var _ Provisioner = (*awsProvisioner)(nil)
 // The IAM client never takes an endpoint override: IAM has no S3-compatible
 // twin, so a non-AWS backend (endpoint set, "aws" backend) still means
 // IAM-against-real-AWS in v1 — there is nothing else for it to point at.
-func NewAWSProvisioner(ctx context.Context, region, endpoint string) (Provisioner, error) {
+func NewAWSProvisioner(ctx context.Context, region, endpoint, boundary string) (Provisioner, error) {
 	s3Client, err := S3ClientFor(ctx, region, endpoint)
 	if err != nil {
 		return nil, err
@@ -83,7 +87,7 @@ func NewAWSProvisioner(ctx context.Context, region, endpoint string) (Provisione
 		return nil, fmt.Errorf("objstore: load aws config: %w", err)
 	}
 	iamClient := iam.NewFromConfig(cfg)
-	return &awsProvisioner{s3: s3Client, iam: iamClient, region: region}, nil
+	return &awsProvisioner{s3: s3Client, iam: iamClient, region: region, boundary: boundary}, nil
 }
 
 // S3ClientFor builds a bare *s3.Client the same way NewAWSProvisioner builds
@@ -367,12 +371,32 @@ func (p *awsProvisioner) DeleteBucket(ctx context.Context, name string) error {
 // a crash between CreateUser and PutUserPolicy) is resolved to its ARN via
 // GetUser rather than treated as an error; PutUserPolicy is an idempotent
 // overwrite, so it always runs regardless of which branch produced the ARN.
+// The user is created UNDER A PERMISSIONS BOUNDARY, and that is the load
+// bearing half of this function rather than a hardening extra.
+//
+// A role that may call CreateUser and PutUserPolicy can, without a boundary,
+// mint a principal carrying any policy it likes — including one far wider
+// than the role itself. Scoping those two actions to a path is not a fix:
+// the path constrains WHICH user is made, never what that user may do. So
+// the deployment's own IAM conditions both calls on this exact boundary ARN
+// (infra/modules/region-host), and the boundary permits nothing but S3 on
+// the deployment's own bucket prefix. The inline policy below then narrows
+// that ceiling to one bucket; effective permissions are the intersection,
+// and the ceiling holds even if this code one day writes the wrong document.
+//
+// An empty boundary is legal here only because MemProvisioner and the
+// contract tests construct provisioners with no IAM at all. Every real
+// console refuses to boot without one (cmd/console/main.go, storeBackend).
 func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag) (string, error) {
 	var arn string
-	out, err := p.iam.CreateUser(ctx, &iam.CreateUserInput{
+	in := &iam.CreateUserInput{
 		UserName: aws.String(name),
 		Path:     aws.String(path),
-	})
+	}
+	if p.boundary != "" {
+		in.PermissionsBoundary = aws.String(p.boundary)
+	}
+	out, err := p.iam.CreateUser(ctx, in)
 	if err != nil {
 		var exists *iamtypes.EntityAlreadyExistsException
 		if !errors.As(err, &exists) {

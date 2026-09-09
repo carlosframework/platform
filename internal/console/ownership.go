@@ -404,6 +404,12 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// Guard on Provisioned OR Grant (controller ruling, Task 5 review): a
 	// grant block without a provisioned block is a crashed grant whose
 	// backend estate is real.
+	// Held across the read and the walk both: the estate check below is made
+	// from this record, and a grant landing in between would leave the purge
+	// sweeping a prefix whose bucket and IAM user were just re-created
+	// (objstore/walk.go:560's window, from the other end).
+	unlockStoreWalk := s.storeWalks.lock(acct.Sqid, app)
+	defer unlockStoreWalk()
 	if rec, _, rerr := objstore.Get(r.Context(), s.cfg.Releases, acct.Sqid, app); rerr == nil && rec != nil && (rec.Provisioned != nil || rec.Grant != nil) {
 		if s.cfg.StoreProvisioner == nil {
 			fail("“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down.")

@@ -545,8 +545,18 @@ func (s *Server) regrantForScanning(ctx context.Context, pub *ecdh.PublicKey, ac
 	if rec == nil || rec.Provisioned == nil {
 		return nil
 	}
+	// The grant SOURCE is carried from the record rather than restated. This
+	// is a policy convergence, not a new grant: Grant writes the block only
+	// when it is absent, so a store approved at account level would keep its
+	// account-approval provenance either way — but restating "operator" here
+	// would be a lie the moment that stopped being true, and scanning has no
+	// business relabelling why a store exists.
+	source := objstore.GrantSourceOperator
+	if rec.Grant != nil && rec.Grant.Source != "" {
+		source = rec.Grant.Source
+	}
 	_, err = objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, addr, "", time.Now())
+		pub, acct.Sqid, app, addr, source, "", time.Now())
 	return err
 }
 

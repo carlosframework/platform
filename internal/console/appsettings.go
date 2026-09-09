@@ -967,6 +967,12 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// backend.
 	ctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
 	defer cancel()
+	// Taken BEFORE the read, not just around the walk: the confirm word and
+	// the estate check below are both derived from this record, and a walk
+	// landing between reading it and tearing it down would make both stale —
+	// the shape objstore's deleteRecordIfUnchanged is guarding against from
+	// the other end (objstore/walk.go:560).
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: store destroy read %s/%s: %v", acct.Sqid, app, err)

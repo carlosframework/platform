@@ -130,8 +130,14 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // in the sequence — is repaired by walking it again. adoptBucket names an
 // existing bucket to adopt instead of minting one; it is honoured only on the
 // FIRST grant, since the recorded bucket is what the app's data is in.
+//
+// source is GrantSourceOperator or GrantSourceAccountApproval — why this grant
+// is authorised — and lands in the grant block beside actor. It is recorded
+// only on the FIRST grant, with the block itself: a re-run repairs an estate
+// whose authority was already established and must not restate it, exactly as
+// it must not re-choose the bucket.
 func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, actor, adoptBucket string, now time.Time) (*Record, error) {
+	sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -139,6 +145,13 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	}
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
+	}
+	// The key this walk started from, for the step-6 retry's guard below. ""
+	// is the ordinary case: a first grant, or a re-run of one that died before
+	// it recorded anything.
+	startKeyID := ""
+	if rec.Provisioned != nil {
+		startKeyID = rec.Provisioned.KeyID
 	}
 	bucket := adoptBucket
 	if rec.Grant != nil && rec.Grant.Bucket != "" {
@@ -154,7 +167,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		return nil, fmt.Errorf("objstore: invalid bucket name %q", bucket)
 	}
 	if rec.Grant == nil {
-		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, At: now, By: actor}
+		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
 		if etag, err = Put(ctx, s, acct, app, rec, etag); err != nil {
 			return nil, err
 		}
@@ -237,7 +250,43 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
 		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
-		return nil, err
+		if !errors.Is(err, release.ErrCASConflict) {
+			return nil, err
+		}
+		// Same window, same rule, same retry as Rotate's step five — see its
+		// doc comment for the full argument. A lost CAS here is the one shape
+		// of the gap that is NOT survivable: the secret has already been
+		// delivered (step 5), so the app is running on `id`, while the record
+		// would keep naming whatever it named before. The next rotation reaps
+		// every key the record does not name, and would delete the key in use.
+		//
+		// Before self-serve object storage (#381) this needed two operators
+		// running `grant` at once. Now a member's own `carlos store create`
+		// drives this walk, and the console's declare door writes this very
+		// object, so the window is ordinary rather than exotic.
+		//
+		// Re-read and try once more, carrying THEIR blocks and only our
+		// Provisioned one — but only if the record still names the key this
+		// walk started from. If it names another, a concurrent walk minted and
+		// DELIVERED a credential of its own; overwriting it would strand
+		// exactly what this retry protects against, so that conflict is the
+		// caller's to see.
+		fresh, freshEtag, gerr := Get(ctx, s, acct, app)
+		if gerr != nil {
+			return nil, err
+		}
+		freshKeyID := ""
+		if fresh != nil && fresh.Provisioned != nil {
+			freshKeyID = fresh.Provisioned.KeyID
+		}
+		if fresh == nil || freshKeyID != startKeyID {
+			return nil, err
+		}
+		fresh.Provisioned = rec.Provisioned
+		if _, perr := Put(ctx, s, acct, app, fresh, freshEtag); perr != nil {
+			return nil, perr
+		}
+		return fresh, nil
 	}
 	return rec, nil
 }
@@ -563,7 +612,13 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 // This narrows the window; it does not close it. A grant landing between the
 // re-read and the Delete still loses its record, and only a CAS delete in the
 // Store interface could fix that. The console door serialises these verbs per
-// app, so the remaining window is a fraction of one round trip.
+// app (internal/console/storelock.go), so the remaining window is a fraction
+// of one round trip.
+//
+// That serialisation was asserted here long before it existed — no lock of any
+// kind guarded these walks until #381 — so if this reference ever stops
+// resolving, the sentence above is a claim about nothing and this window is a
+// whole walk wide again.
 func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, startKeyID, startBucket string) error {
 	fresh, _, err := Get(ctx, s, acct, app)
 	if err != nil {

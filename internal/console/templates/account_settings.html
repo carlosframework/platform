@@ -13,6 +13,30 @@
   <tr><td>{{.Account.Name}}</td><td><code>{{.Account.Sqid}}</code></td><td>{{.Role}}</td></tr>
 </table>
 </div>
+{{with .AccountStore}}
+<h2>Object storage</h2>
+{{if .Unavailable}}<p>Object storage applications are unavailable on this deployment.</p>
+{{else}}
+<p>{{.State}}</p>
+{{if eq .State "Approved"}}<p>Run <code>carlos store create --app &lt;app&gt;</code> to provision a store when this deployment has a backend. Usage is metered.</p>{{end}}
+{{if eq .State "Pending"}}<p>Waiting for a deployment operator.</p>{{end}}
+{{if eq .State "Declined"}}<p>An account owner may apply again.</p>{{end}}
+{{if and $.IsOwner .CanApply}}
+<form method="post" action="{{$.Base}}/store/apply">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <label>What will you use storage for? (optional) <input type="text" name="note"></label>
+  <button type="submit">Apply for object storage</button>
+</form>
+{{end}}
+{{end}}
+{{if .Events}}
+<h3>Storage activity</h3>
+<div class="tablewrap"><table>
+<tr><th>When</th><th>What</th></tr>
+{{range .Events}}<tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Detail}}</td></tr>{{end}}
+</table></div>
+{{end}}
+{{end}}
 {{if .IsOwner}}
 <h2>Service credentials</h2>
 <p class="small">Credentials a SERVER holds — a CI runner, a router, a job — not a person. Each one

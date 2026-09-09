@@ -179,6 +179,7 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 				log.Printf("console: storage pass: store record %s/%s: %v", acct, app, gerr)
 				st.StoreUnswept = true
 			} else if rec != nil && rec.Provisioned != nil {
+				st.StoreProvisioned = true
 				n, serr := s.sizeStore(ctx, rec.Provisioned)
 				if serr != nil {
 					log.Printf("console: storage pass: store %s/%s: %v", acct, app, serr)

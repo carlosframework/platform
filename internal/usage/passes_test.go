@@ -21,6 +21,34 @@ func TestKeys(t *testing.T) {
 	}
 }
 
+func TestAppStorageStoreProvisionedWireShapeIsAdditive(t *testing.T) {
+	raw, err := json.Marshal(AppStorage{BucketBytes: 12, StoreProvisioned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(raw), `{"bucket_bytes":12,"store_provisioned":true}`; got != want {
+		t.Fatalf("provisioned app storage = %s, want %s", got, want)
+	}
+
+	// Objects written before StoreProvisioned existed remain valid and read as
+	// unprovisioned. New objects always carry the field so a consumer inspecting
+	// the raw shape can distinguish a legacy snapshot from a known zero count.
+	var legacy AppStorage
+	if err := json.Unmarshal([]byte(`{"bucket_bytes":7,"store_bytes":3}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.StoreProvisioned {
+		t.Fatal("legacy app storage read as provisioned")
+	}
+	raw, err = json.Marshal(AppStorage{BucketBytes: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(raw), `{"bucket_bytes":12,"store_provisioned":false}`; got != want {
+		t.Fatalf("unprovisioned app storage = %s, want %s", got, want)
+	}
+}
+
 func TestCreateDayObjectIsCreateOnly(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()

@@ -1,5 +1,6 @@
 {{define "fleet"}}{{template "top" .}}
 <h1>Fleet status</h1>
+{{if .StorePending}}<p><a href="/fleet/store">Object storage applications: {{.StorePending}} pending</a></p>{{else if .StoreQueueUnknown}}<p><a href="/fleet/store">Object storage applications: count unavailable</a></p>{{end}}
 <p class="small"><a href="/fleet/architecture">See the architecture &rarr;</a></p>
 {{if .Fleet}}
 <p class="small">Generated {{fmtTime .Fleet.GeneratedAt}}</p>

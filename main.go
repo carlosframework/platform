@@ -180,7 +180,7 @@ Your apps — ship and run software on a CARLOS deployment
   restart         cycle an app's instances — no new version, no config change;
                    --host or --environment narrows it, --dry-run names the set
   schedule        recurring or one-shot work per app: ls | set | rm | run
-  store           object storage for an app: create | status | grant | rotate
+  store           object storage: create | status | apply | approvals | approve | decline | grant | rotate
   relay           the platform STUN/TURN relay: serve (what the unit runs)
                    and keygen (mint a region master)
   email           tenant email sending: enable | domains add | status | test |
