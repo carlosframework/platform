@@ -11,15 +11,20 @@
 
 {{with .ReleaseSummary}}
 <section class="pagehead" aria-label="Release status">
-  {{if .HasLive}}
-  <p>Live: <code>{{.LiveVersion}}</code> <span class="small">— promoted {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}</span></p>
-  {{else if .LiveErr}}
-  <p>We can't tell what's live right now — it usually recovers on its own; check again shortly.</p>
+  <h2>{{$.StatusCopy.ObservedLabel}}</h2>
+  {{if not .Deployment.HasRoutes}}
+  <p>{{$.StatusCopy.NoInstances}}</p>
+  {{else if not .Deployment.HasReportable}}
+  <p>—</p>
+  {{else if not .Deployment.HasReportedVersion}}
+  <p>{{$.StatusCopy.NoVersion}}</p>
   {{else}}
-  <p>Nothing is live yet.</p>
+  <p>{{.Deployment.ReportingText}}</p>
+  <ul>{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
+  {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
   {{end}}
   {{if .NextVersion}}
-  <p>Next up: <code>{{.NextVersion}}</code> on beta — {{if .NextBakedUntil.IsZero}}ready to go live now{{else}}goes live {{until .NextBakedUntil}}{{end}}.</p>
+  <p>{{.CandidateText}}</p>
   {{if and $.CanPromote $.IsOwner}}
   <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">

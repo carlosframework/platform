@@ -2612,8 +2612,8 @@ func TestSummarizeVerdictAndURL(t *testing.T) {
 	now := time.Now()
 	v := AppView{App: "kass",
 		Routes: []RouteView{
-			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready"},
-			{Host: "kass.example.com", Account: "bab", Kind: "instance", Status: "ready"},
+			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready", Version: "d388035"},
+			{Host: "kass.example.com", Account: "bab", Kind: "instance", Status: "ready", Version: "d388035"},
 		},
 		Channels: []ChannelView{
 			{Name: "stable", Version: "d388035", PromotedAt: now.Add(-2 * time.Hour)},
@@ -2629,6 +2629,9 @@ func TestSummarizeVerdictAndURL(t *testing.T) {
 	if row.CanaryN != 1 {
 		t.Errorf("CanaryN = %d, want 1", row.CanaryN)
 	}
+	if row.Deployment.UniformVersion() != "d388035" {
+		t.Errorf("observed version = %q, want d388035", row.Deployment.UniformVersion())
+	}
 
 	v.Routes[0].Status = "failed"
 	row = summarize(v, "bab")
@@ -2641,16 +2644,44 @@ func TestSummarizeVerdictAndURL(t *testing.T) {
 		t.Errorf("no stable: verdict = %q/%q, want notdeployed/Not deployed yet", empty.Verdict, empty.VerdictLabel)
 	}
 
-	bad := summarize(AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Err: "unreadable"}}}, "bab")
+	edgeOnly := summarize(AppView{App: "edge-only", Routes: []RouteView{
+		{Host: "edge.example", Account: "bab", Channel: "edge", Version: "v9"},
+	}}, "bab")
+	if edgeOnly.Verdict != "ok" || edgeOnly.Deployment.UniformVersion() != "v9" {
+		t.Errorf("edge-only route = %+v, want deployed at its observed v9", edgeOnly)
+	}
+
+	mixed := summarize(AppView{App: "mixed", Routes: []RouteView{
+		{Host: "a.example", Account: "bab", Channel: "production", Version: "v1"},
+		{Host: "b.example", Account: "bab", Channel: "canary/live", Version: "v2"},
+	}}, "bab")
+	if mixed.Verdict != "ok" || !mixed.Deployment.Mixed() || mixed.Deployment.UniformVersion() != "" {
+		t.Errorf("mixed deployment = %+v", mixed)
+	}
+
+	partial := summarize(AppView{App: "partial", Routes: []RouteView{
+		{Host: "a.example", Account: "bab", Version: "v1"},
+		{Host: "b.example", Account: "bab"},
+	}}, "bab")
+	if partial.Verdict != "unknown" {
+		t.Errorf("partial deployment verdict = %q, want unknown", partial.Verdict)
+	}
+
+	obsolete := summarize(AppView{App: "obsolete", Channels: []ChannelView{{Name: "stable", Version: "old"}}}, "bab")
+	if obsolete.Verdict != "notdeployed" || obsolete.Deployment.UniformVersion() != "" {
+		t.Errorf("obsolete stable target = %+v, want not deployed", obsolete)
+	}
+
+	bad := summarize(AppView{App: "kass", Routes: []RouteView{{Host: "x", Account: "bab"}}, Channels: []ChannelView{{Name: "stable", Err: "unreadable"}}}, "bab")
 	if bad.Verdict != "unknown" || bad.VerdictLabel != "Can't tell right now" {
-		t.Errorf("stable err: verdict = %q/%q, want unknown/Can't tell right now", bad.Verdict, bad.VerdictLabel)
+		t.Errorf("unknown route report: verdict = %q/%q, want unknown/Can't tell right now", bad.Verdict, bad.VerdictLabel)
 	}
 
 	// A foreign account's route must not draw this row's URL or trip its
 	// verdict — draws the tenant boundary summarize is supposed to enforce.
 	foreign := AppView{App: "kass",
 		Routes: []RouteView{
-			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready"},
+			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready", Version: "edge-v"},
 			{Host: "a.a", Account: "other", Kind: "instance", Status: "failed"},
 		},
 		Channels: []ChannelView{

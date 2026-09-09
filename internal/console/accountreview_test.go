@@ -214,7 +214,7 @@ func TestPublishedAppWithoutOwnedInstancesWarnsFromOwnedStateOnly(t *testing.T) 
 	c := signInPaul(t, fx)
 
 	_, _, empty := get(t, c, fx.u("/apps/empty"))
-	if strings.Contains(empty, approvedMismatchCopy.NoInstances) {
+	if strings.Contains(empty, `<p class="banner">`+approvedMismatchCopy.NoInstances) {
 		t.Fatalf("an unshipped empty app shows the published-app warning:\n%s", empty)
 	}
 
@@ -228,7 +228,7 @@ func TestPublishedAppWithoutOwnedInstancesWarnsFromOwnedStateOnly(t *testing.T) 
 	}
 	seedChannel(t, fx, "empty", "stable", "v1")
 	_, _, absentForeign := get(t, c, fx.u("/apps/empty"))
-	if !strings.Contains(absentForeign, approvedMismatchCopy.NoInstances) ||
+	if !strings.Contains(absentForeign, `<p class="banner">`+approvedMismatchCopy.NoInstances) ||
 		!strings.Contains(absentForeign, `/apps/empty/instances">Instances</a>`) {
 		t.Fatalf("published app with no owned instances lacks the warning and Instances link:\n%s", absentForeign)
 	}

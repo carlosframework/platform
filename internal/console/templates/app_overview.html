@@ -6,14 +6,17 @@
 {{with .Overview}}
 <section class="pagehead" aria-label="App status">
   <p><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></p>
-  {{if .HasStable}}
-  <p>{{$.AppName}} is live{{if .PrimaryHost}} at <a href="https://{{.PrimaryHost}}">{{.PrimaryHost}}</a>{{end}} —
-     running <code>{{.LiveVersion}}</code>, published {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}.</p>
-  {{else if .LiveErr}}
-  <p>We can't tell what's live right now — the record of what's live didn't read. It usually recovers on its own; check again shortly.</p>
+  <h2>{{$.StatusCopy.ObservedLabel}}</h2>
+  {{if not .Deployment.HasRoutes}}
+  <p>{{$.StatusCopy.NoInstances}}</p>
+  {{else if not .Deployment.HasReportable}}
+  <p>—</p>
+  {{else if not .Deployment.HasReportedVersion}}
+  <p>{{$.StatusCopy.NoVersion}}</p>
   {{else}}
-  <p>Nothing is live yet. Publish a first version from your terminal — the command is on the
-     <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">{{$.DeploymentsCopy.History}}</a> tab.</p>
+  <p>{{.Deployment.ReportingText}}</p>
+  <ul>{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
+  {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
   {{end}}
 </section>
 {{end}}

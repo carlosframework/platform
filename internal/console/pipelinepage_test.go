@@ -34,13 +34,13 @@ func TestOneChannelAppHidesChannelVocabulary(t *testing.T) {
 		t.Fatalf("app page = %d", status)
 	}
 	assertNoChannelVocabulary(t, body)
-	// The releases list and the live marker are still there — hidden means
-	// no CHANNEL vocabulary, not no page.
+	// The releases list and observed-deployment summary are still there —
+	// hidden means no CHANNEL vocabulary, not no page.
 	if !strings.Contains(body, "Nothing shipped yet") {
 		t.Errorf("one-channel app page does not show the releases list:\n%s", body)
 	}
-	if !strings.Contains(body, "Nothing is live yet.") {
-		t.Errorf("one-channel app page does not show the live marker:\n%s", body)
+	if !strings.Contains(body, `aria-label="Release status"`) {
+		t.Errorf("one-channel app page does not show the deployment summary:\n%s", body)
 	}
 
 	// Ship TWO builds and land both on the entry channel — still no

@@ -6,7 +6,6 @@ package console
 
 import (
 	"strings"
-	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -15,15 +14,9 @@ import (
 // checks before anything else. Every field is derived from platform state the
 // page was already reading — this struct adds no bucket or registry I/O.
 type OverviewStats struct {
-	// What stable serves. HasStable false means the app has never been
-	// promoted to stable — the dashboard's honest "not live yet" state.
-	// LiveErr carries an unreadable stable pointer's error text: unknown,
-	// which is not the same as not live.
-	HasStable      bool
-	LiveVersion    string
-	LivePromotedAt time.Time
-	LiveActor      string
-	LiveErr        string
+	// Deployment is what this account's routes report serving. Channel
+	// pointers are desired targets, not proof that a route adopted them.
+	Deployment DeploymentStatus
 
 	// The app's instances (routes owned by the viewed account), and how many
 	// of them the last metrics sweep actually saw. The TOTAL comes from the
@@ -61,10 +54,6 @@ type OverviewStats struct {
 	Verdict      string
 	VerdictLabel string
 
-	// PrimaryHost is the apex host, for the headline's "live at" link; empty
-	// when no routes.
-	PrimaryHost string
-
 	// Current resource use summed across every reporting instance. Nil when
 	// nothing reports — the tiles render the em-dash, never zeros.
 	CPUSum *float64
@@ -93,20 +82,7 @@ type OverviewStats struct {
 // wave its failed cert on it.
 func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, versions []VersionView) OverviewStats {
 	st := OverviewStats{MetricsUnavailable: metrics == nil}
-	for _, ch := range view.Channels {
-		if ch.Name != "stable" {
-			continue
-		}
-		if ch.Err != "" {
-			st.LiveErr = ch.Err
-			break
-		}
-		st.HasStable = true
-		st.LiveVersion = ch.Version
-		st.LivePromotedAt = ch.PromotedAt
-		st.LiveActor = ch.Actor
-		break
-	}
+	st.Deployment = observedDeployment(view.Routes, acct)
 	reporting := make(map[string]bool, len(metrics))
 	for _, m := range metrics {
 		if !m.Reporting() {
@@ -127,7 +103,7 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		}
 	}
 	for _, rt := range view.Routes {
-		if rt.Account != acct {
+		if rt.Account != acct || rt.Platform {
 			continue
 		}
 		st.InstanceTotal++
@@ -151,7 +127,7 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 	// includes another tenant's failure does not.
 	if len(view.Domains) == len(view.Routes) {
 		for i, rt := range view.Routes {
-			if rt.Account != acct {
+			if rt.Account != acct || rt.Platform {
 				continue
 			}
 			st.DomainTotal++
@@ -166,34 +142,30 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		st.LatestVersion = versions[0].Version
 	}
 	st.Verdict, st.VerdictLabel = healthVerdict(st)
-	var mine []RouteView
-	for _, rt := range view.Routes {
-		if rt.Account == acct {
-			mine = append(mine, rt)
-		}
-	}
-	st.PrimaryHost = apexHost(mine)
 	return st
 }
 
 // healthVerdict folds the dashboard's numbers into one word. Order matters:
-// an unreadable stable pointer means we don't know what's live, which
-// outranks everything; an app never promoted isn't unhealthy, it's not
-// deployed; and a failed sweep with real instances is "can't tell", never
-// "all good" — a verdict this page can't back is the lie the old Status
-// column told.
+// no owned routes means not deployed; a route with no observed version is
+// unknown, never "all good"; and a failed sweep with real instances is
+// "can't tell" too. Channel pointer failures do not enter this verdict:
+// they obscure a target, not what the routes already report serving.
 func healthVerdict(st OverviewStats) (string, string) {
 	switch {
-	case st.LiveErr != "":
-		return "unknown", "Can't tell right now"
-	case !st.HasStable:
+	case !st.Deployment.HasRoutes():
 		return "notdeployed", "Not deployed yet"
 	case st.DomainAttention > 0:
 		return "attention", "Needs attention"
-	case st.MetricsUnavailable && st.InstanceExpected > 0:
-		return "unknown", "Can't tell right now"
 	case st.InstanceReporting+st.InstanceAsleep < st.InstanceCounted:
 		return "attention", "Needs attention"
+	case st.Deployment.ReportableCount == 0:
+		return "ok", "All good"
+	case !st.Deployment.HasReportedVersion():
+		return "unknown", "Can't tell right now"
+	case st.Deployment.UnknownCount > 0:
+		return "unknown", "Can't tell right now"
+	case st.MetricsUnavailable && st.InstanceExpected > 0:
+		return "unknown", "Can't tell right now"
 	default:
 		return "ok", "All good"
 	}

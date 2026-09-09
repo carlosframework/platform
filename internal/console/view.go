@@ -318,6 +318,7 @@ type CanaryView struct {
 type RouteView struct {
 	Host, Kind, Status, Version, Channel string
 	Hibernate                            bool
+	Platform                             bool
 	Restartable                          bool
 	// Account is what the ROUTE says its account is (release.RouteAccount:
 	// the stamped account, or the ops account when unstamped). Routes are
@@ -564,6 +565,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
+			Platform:    rt.Platform,
 			Account:     rtAcct,
 			Environment: rt.Environment,
 			Caps:        capsFor,
