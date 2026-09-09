@@ -272,7 +272,7 @@ func TestConsoleE2E(t *testing.T) {
 	}
 
 	// Settings tab: the app's domains.
-	status, _, sbody := get(t, c, fx.u("/apps/kass/settings"))
+	status, _, sbody := get(t, c, fx.u("/apps/kass/settings/domains"))
 	if status != 200 {
 		t.Fatalf("/apps/kass/settings = %d", status)
 	}
@@ -1406,11 +1406,15 @@ func TestAppSettingsTab(t *testing.T) {
 		t.Fatalf("GET app settings = %d", status)
 	}
 	for _, want := range []string{
-		`aria-current="page">Settings</a>`, "<h2>Identity</h2>", "Domains &amp; TLS",
+		`aria-current="page">Settings</a>`, "<h2>Identity</h2>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app settings missing %q", want)
 		}
+	}
+	_, _, domains := get(t, c, fx.u("/apps/kass/settings/domains"))
+	if !strings.Contains(domains, "Domains &amp; TLS") {
+		t.Fatal("app Domains settings section is missing its heading")
 	}
 	assertNonMember404(t, fx, "/apps/kass/settings")
 }
@@ -1425,7 +1429,7 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 		t.Fatal("keyless console is missing the disabled note")
 	}
 	// The Domains section is a read — keyless (read-only) mode still renders it.
-	if _, _, sbody := get(t, c, fx.u("/apps/kass/settings")); !strings.Contains(sbody, "Domains") || !strings.Contains(sbody, "kass.carlosapp.dev") {
+	if _, _, sbody := get(t, c, fx.u("/apps/kass/settings/domains")); !strings.Contains(sbody, "Domains") || !strings.Contains(sbody, "kass.carlosapp.dev") {
 		t.Fatal("keyless console is missing the Domains section")
 	}
 	_, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
@@ -1671,7 +1675,7 @@ func TestAppPageRendersDomains(t *testing.T) {
 	fx.addRoute(t, registry.Route{Host: "kass.bab.carlosapp.dev", Kind: "instance",
 		Status: "ready", App: "kass", Platform: true, DNSStatus: "pointing", Account: "paul@keymail.dev"})
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	_, _, body := get(t, c, fx.u("/apps/kass/settings/domains"))
 	for _, want := range []string{
 		"Domains", "kass.bab.carlosapp.dev", "platform", "pointing",
 		"kass.carlosapp.dev", "custom", "—",

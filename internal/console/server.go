@@ -1129,6 +1129,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
 	// GET renders the current (or default) channel list as an editable
 	// form; POST goes through the same guarded path the API PUT does.
@@ -1353,6 +1354,11 @@ type page struct {
 	// templates (Edge → Production, Full ladder) are worth offering.
 	PipelineRows      []PipelineFormRow
 	PipelineIsDefault bool
+	SettingsSection   string // app Settings sub-page selected by the URL
+	SettingsRenameTo  string // retained draft after a General form refusal
+	SettingsDomain    string // retained Domains attach draft
+	SettingsChannel   string // retained Domains attach draft
+	SettingsNav       []SettingsSectionLink
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -1573,6 +1579,11 @@ type page struct {
 	// create or rotate POST that produced it — never redirected to, never
 	// flashed (a flash is a cookie, and a credential does not belong in one).
 	ServiceSecret *ServiceSecretView
+}
+
+type SettingsSectionLink struct {
+	Key, Label, Href string
+	Current          bool
 }
 
 // IsOwner is the template's one permission question.
@@ -2900,7 +2911,47 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.Settings = s.assembleSettings(r.Context(), &p, acct)
+	section := r.PathValue("section")
+	if section == "" {
+		section = "general"
+	}
+	if !appSettingsSections[section] {
+		http.NotFound(w, r)
+		return
+	}
+	if section == "pipeline" {
+		s.handlePipelineSettingsPage(w, r, p, acct)
+		return
+	}
+	setAppSettingsSection(&p, section)
+	s.populateAppSettings(r, &p, acct)
+	s.render(w, http.StatusOK, "app_settings", p)
+}
+
+func setAppSettingsSection(p *page, section string) {
+	p.SettingsSection = section
+	for _, item := range []struct{ key, label string }{
+		{"general", "General"},
+		{"domains", "Domains"},
+		{"pipeline", "Release pipeline"},
+		{"storage", "Storage"},
+		{"email", "Email"},
+		{"features", "Feature flags"},
+		{"advanced", "Advanced"},
+		{"delete", "Delete"},
+	} {
+		href := p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/settings"
+		if item.key != "general" {
+			href += "/" + item.key
+		}
+		p.SettingsNav = append(p.SettingsNav, SettingsSectionLink{
+			Key: item.key, Label: item.label, Href: href, Current: item.key == section,
+		})
+	}
+}
+
+func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account) {
+	p.Settings = s.assembleSettings(r.Context(), p, acct)
 	// The Errors log level this app resolves to, and where it comes from —
 	// the one setting the tab itself cannot change. A failed read is said
 	// rather than defaulted (see ErrLevelUnread), and never fails a page
@@ -2914,7 +2965,20 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	// The analytics switch is the OTHER half of that same resolved object —
 	// one settings file, one read — under the name its own section uses.
 	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
-	s.render(w, http.StatusOK, "app_settings", p)
+}
+
+func (s *Server) renderAppSettingsForm(w http.ResponseWriter, r *http.Request, status int, section, msg string, drafts map[string]string) {
+	p, acct, ok := s.appPage(w, r, "settings")
+	if !ok {
+		return
+	}
+	setAppSettingsSection(&p, section)
+	p.FlashErr = msg
+	p.SettingsRenameTo = drafts["rename"]
+	p.SettingsDomain = drafts["domain"]
+	p.SettingsChannel = drafts["channel"]
+	s.populateAppSettings(r, &p, acct)
+	s.render(w, status, "app_settings", p)
 }
 
 // activityCap bounds the activity tab's own listing.

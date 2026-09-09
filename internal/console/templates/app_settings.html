@@ -3,6 +3,12 @@
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
 
+<div class="settings-layout">
+<nav class="settings-nav" aria-label="Settings sections">
+  {{range .SettingsNav}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
+</nav>
+<div class="settings-content">
+{{if eq .SettingsSection "general"}}
 <h2>Identity</h2>
 <div class="tablewrap">
 <table>
@@ -10,7 +16,7 @@
   <tr><td><code>{{.Detail.App}}</code></td><td>{{.Account.Name}} <code>{{.Account.Sqid}}</code></td></tr>
 </table>
 </div>
-<p class="small"><a href="{{.Base}}/apps/{{.Detail.App}}/pipeline">Release pipeline</a> — the channels a
+<p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Release pipeline</a> — the channels a
 release moves through, and what each one takes to promote onto.</p>
 {{if .IsOwner}}
 {{if .Settings.ControlPlane}}
@@ -20,8 +26,8 @@ refused while the flag is set, and a service credential cannot promote it.</p>
 {{else if .Settings.CanRename}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/rename" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label class="visually-hidden" for="rename-to">New name</label>
-  <input type="text" id="rename-to" name="to" placeholder="new-name"
+  <label for="rename-to">New name</label>
+  <input type="text" id="rename-to" name="to" value="{{.SettingsRenameTo}}" placeholder="new-name"
     required pattern="[A-Za-z][A-Za-z0-9-]{0,31}" maxlength="32">
   <button type="submit" class="btn-sm">Rename</button>
 </form>
@@ -33,6 +39,8 @@ bucket keys and stays.</p>
 {{end}}
 {{end}}
 
+{{end}}
+{{if eq .SettingsSection "domains"}}
 <h2>Domains &amp; TLS</h2>
 {{if .Settings.Domains}}
 <div class="tablewrap">
@@ -70,11 +78,11 @@ bucket keys and stays.</p>
 at its platform domain; attaching adds addresses, it never removes one.</p>{{end}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/domains/attach" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label class="visually-hidden" for="attach-host">Domain</label>
-  <input type="text" id="attach-host" name="host" placeholder="www.example.com" required>
+  <label for="attach-host">Domain</label>
+  <input type="text" id="attach-host" name="host" value="{{.SettingsDomain}}" placeholder="www.example.com" required>
   {{if .Settings.NeedsChannel}}
-  <label class="visually-hidden" for="attach-channel">Channel</label>
-  <input type="text" id="attach-channel" name="channel" placeholder="channel (e.g. stable)">
+  <label for="attach-channel">Channel</label>
+  <input type="text" id="attach-channel" name="channel" value="{{.SettingsChannel}}" placeholder="channel (e.g. stable)">
   {{end}}
   <button type="submit" class="btn-sm">Attach domain</button>
 </form>
@@ -122,6 +130,8 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
 </div>
 {{else}}<p class="small">No instances yet. A password gate is set per instance.</p>{{end}}
 
+{{end}}
+{{if eq .SettingsSection "general"}}
 {{if and .Settings .Settings.MismatchTarget}}
 <h2>Account</h2>
 <p>This app's hosts read releases from account
@@ -147,6 +157,10 @@ different account moves its bucket objects and re-stamps its routes —
 <code>carlos accounts migrate</code>, an operator act; once run, this page
 offers the final console-record step.</p>
 {{end}}{{end}}
+{{end}}
+{{if eq .SettingsSection "storage"}}
+{{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot serve object storage</p>{{end}}
+{{if .Settings.StoreUnavailable}}<p class="banner error">Could not read platform state. Please try again.</p>{{end}}
 {{if .Settings}}{{with .Settings.Store}}
 <h2>Object storage</h2>
 {{if or .Declared .Granted .Provisioned}}
@@ -203,6 +217,8 @@ credentials — an operator of this deployment has to tear it down.</p>
 and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
+{{end}}
+{{if eq .SettingsSection "general"}}
 <h2>Errors</h2>
 {{if .ErrLevelUnread}}
 <p class="small">This app&rsquo;s Errors log level could not be read just now, so it is not shown
@@ -252,6 +268,10 @@ JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes eve
 joined across days. Whether that needs consent where your visitors are is your call, which is why it
 is off until you turn it on.</p>
 
+{{end}}
+{{if eq .SettingsSection "features"}}
+{{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read features</p>{{end}}
+{{if .Settings.FeaturesUnavailable}}<p class="banner error">Could not read platform state. Please try again.</p>{{end}}
 {{if .Settings}}{{with .Settings.Features}}
 <h2>Feature flags</h2>
 {{if .Flags}}
@@ -273,6 +293,10 @@ lands on its next poll — no restart.</p>
 <code>carlos features set --app {{$.Detail.App}} key=value</code>
 (<code>key=</code> clears); every change is audited under Activity.</p>
 {{end}}{{end}}
+{{end}}
+{{if eq .SettingsSection "email"}}
+{{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot serve email</p>{{end}}
+{{if .Settings.MailUnavailable}}<p class="banner error">Could not read platform state. Please try again.</p>{{end}}
 {{if .Settings}}{{with .Settings.Mail}}
 <h2>Email</h2>
 {{if or .Declared .Granted .Provisioned .Standalone}}
@@ -337,6 +361,8 @@ none on the record; it was handed over once, at creation.</p>
 {{end}}
 {{end}}
 {{end}}{{end}}
+{{end}}
+{{if eq .SettingsSection "advanced"}}
 {{if and .Settings .IsOwner}}
 
 <h2 class="danger-head">Control plane</h2>
@@ -367,6 +393,8 @@ exactly as before.</p>
 this same card.</p>
 {{end}}
 {{end}}
+{{end}}
+{{if eq .SettingsSection "delete"}}
 {{if .IsOwner}}
 
 <h2 class="danger-head">Delete this app</h2>
@@ -384,4 +412,7 @@ blocks deletion — turn the safety delay off on the Versions tab first.{{end}}<
 </form>
 <p class="small">Confirms with your passkey.</p>
 {{end}}
+{{end}}
+</div>
+</div>
 {{template "bottom" .}}{{end}}

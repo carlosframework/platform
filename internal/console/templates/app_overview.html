@@ -55,7 +55,7 @@
     <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
     <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
   </a>
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings/domains">
     <h2>Web addresses</h2>
     <p class="tile-value">{{.DomainTotal}}</p>
     <p class="tile-detail">{{if eq .DomainTotal 0}}one appears after your first deploy{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need{{if eq .DomainAttention 1}}s{{end}} attention</span>{{else}}DNS &amp; certs OK{{end}}</p>

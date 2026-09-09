@@ -34,7 +34,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"runtime/debug"
 	"strings"
 )
@@ -77,7 +76,7 @@ func (s *Server) controlPlaneRefusal(acct *Account, app, verb string) (msg strin
 // caller has no page to be already looking at, and a browser flash pointing at
 // an absolute URL costs nothing.
 func (s *Server) appSettingsURL(acct *Account, app string) string {
-	return s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/settings"
+	return s.cfg.Origin + appSettingsURL(acct.Sqid, app, "advanced")
 }
 
 // refuseControlPlane is controlPlaneRefusal for the JSON doors: it writes the
@@ -219,7 +218,7 @@ func (s *Server) handleAppControlPlaneClear(w http.ResponseWriter, r *http.Reque
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "advanced"), http.StatusSeeOther)
 	}
 	// Fail CLOSED on an unreadable row, like every other reader of this flag:
 	// clearing what may already be clear is harmless, but a lookup error here
@@ -274,7 +273,7 @@ func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "advanced"), http.StatusSeeOther)
 	}
 	cp, _, err := s.store.AppFlags(acct.ID, app)
 	if err != nil {
