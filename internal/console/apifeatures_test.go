@@ -276,7 +276,7 @@ func TestSettingsPageShowsFeatureFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	status, _, body := get(t, c, fx.u("/apps/titogo/settings"))
+	status, _, body := get(t, c, fx.u("/apps/titogo/settings/features"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
@@ -299,7 +299,7 @@ func TestSettingsPageShowsFeatureFlags(t *testing.T) {
 	// An app with none set says so, and still tells the member how one
 	// gets set.
 	freshApp(t, fx, "sprout")
-	_, _, body = get(t, c, fx.u("/apps/sprout/settings"))
+	_, _, body = get(t, c, fx.u("/apps/sprout/settings/features"))
 	if !strings.Contains(body, "No feature flags") || !strings.Contains(body, "carlos features set --app sprout") {
 		t.Fatalf("an app with no flags is not told so:\n%s", body)
 	}

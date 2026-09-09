@@ -129,6 +129,21 @@
   /* Settings: an input-and-button row, and the deletion section's heading
      in the ink that says be careful. */
   .settings-row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin: 0 0 0.75rem; }
+  .settings-layout {
+    display: grid; grid-template-columns: minmax(10rem, 13rem) minmax(0, 1fr);
+    gap: 2.5rem; align-items: start;
+  }
+  .settings-nav { display: flex; flex-direction: column; gap: 0.2rem; }
+  .settings-nav a {
+    display: block; padding: 0.45rem 0.65rem; border-radius: 0.35rem;
+    color: var(--muted); text-decoration: none;
+  }
+  .settings-nav a:hover { color: var(--ink); background: var(--accent-soft); }
+  .settings-nav a[aria-current="page"] {
+    color: var(--ink); background: var(--accent-soft); font-weight: 600;
+  }
+  .settings-content { min-width: 0; }
+  .settings-content > h2:first-child { margin-top: 0; }
   .danger-head { color: var(--bad); }
   p { max-width: 40rem; margin: 0 0 1rem; }
   .lede { font-size: 1.15rem; color: var(--muted); }
@@ -336,6 +351,12 @@
   /* Narrow screens: the same path, turned down the page. The connector turns
      with it — an arrow still pointing the way the version travels. */
   @media (max-width: 46rem) {
+    .settings-layout { display: block; }
+    .settings-nav {
+      flex-direction: row; overflow-x: auto; margin: 0 0 1.5rem;
+      padding-bottom: 0.25rem;
+    }
+    .settings-nav a { white-space: nowrap; }
     .flow-line { display: block; }
     .flow-stage + .flow-stage { margin-top: 1.6rem; }
     .flow-stage + .flow-stage::before {

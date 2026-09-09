@@ -46,8 +46,34 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// appSettingsSections is the closed set accepted after /settings/. Keeping
+// this server-side means a typo gets the same 404 as any other unknown app
+// page, rather than rendering an empty settings shell.
+var appSettingsSections = map[string]bool{
+	"general":  true,
+	"domains":  true,
+	"pipeline": true,
+	"storage":  true,
+	"email":    true,
+	"features": true,
+	"advanced": true,
+	"delete":   true,
+}
+
+func appSettingsURL(acct, app, section string) string {
+	base := "/a/" + url.PathEscape(acct) + "/apps/" + url.PathEscape(app) + "/settings"
+	if section == "" || section == "general" {
+		return base
+	}
+	return base + "/" + section
+}
+
 // SettingsView is what the Settings tab knows beyond the shared AppView.
 type SettingsView struct {
+	// NoBucket distinguishes a console deliberately running without a
+	// deployment store from a transient read failure.
+	NoBucket bool
+
 	// CanRename: nothing outside the console database knows this name yet.
 	// RenameBlocked carries the reason when it is false.
 	CanRename     bool
@@ -76,19 +102,25 @@ type SettingsView struct {
 	// and a zero card when there is genuinely no store, which is what the
 	// "ask for one" line renders from.
 	Store *StoreCard
+	// StoreUnavailable distinguishes a failed read from a genuinely absent
+	// record, so the section remains present and does not claim there is no
+	// store during a transient failure.
+	StoreUnavailable bool
 
 	// Mail is the app's tenant email as this page sees it (issue #240) —
 	// object storage's sibling primitive, same declare -> provision ->
 	// deliver -> rotate shape, and the same error discipline as Store: nil
 	// on a read failure, a zero card when there is genuinely no record.
-	Mail *MailCard
+	Mail            *MailCard
+	MailUnavailable bool
 
 	// Features is the app's feature flags as the platform serves them
 	// (#347, apifeatures.go) — read-only here; the write is the audited,
 	// admin-gated CLI door. Same error discipline as Store: nil on a read
 	// failure (the page says nothing rather than "none set" about a record
 	// it could not parse), a zero card when there genuinely are none.
-	Features *FeaturesCard
+	Features            *FeaturesCard
+	FeaturesUnavailable bool
 
 	// Domains is this page's OWN Domains & TLS rows (settingsDomains): a
 	// copy of AppView.Domains with a placeholder row appended for any of
@@ -257,6 +289,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	}
 	sv.Gates, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
 	if s.cfg.Releases == nil {
+		sv.NoBucket = true
 		sv.RenameBlocked = "No deployment bucket on this host, so the never-shipped check cannot run."
 		return sv
 	}
@@ -273,6 +306,9 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
 	sv.Mail = s.mailCard(ctx, acct, p.AppName)
 	sv.Features = s.featuresCard(ctx, acct, p.AppName)
+	sv.StoreUnavailable = sv.Store == nil
+	sv.MailUnavailable = sv.Mail == nil
+	sv.FeaturesUnavailable = sv.Features == nil
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -553,7 +589,7 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "general"), http.StatusSeeOther)
 	}
 	// The control plane keeps its name (controlplane.go): the fleet's release
 	// keys, its channels and the units that exec them are all written in it.
@@ -569,15 +605,18 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	// the mux prefers the literal, so no console page could ever show it.
 	to := normalizeAppName(r.FormValue("to"))
 	if !release.ValidApp(to) {
-		back("err", "App names are lowercase letters, digits and dashes.")
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"App names are lowercase letters, digits and dashes.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if to == "new" {
-		back("err", "That name is reserved.")
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"That name is reserved.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if to == app {
-		back("err", "That is already this app's name.")
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"That is already this app's name.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if s.cfg.Releases == nil {
@@ -652,7 +691,7 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(acct, to, addr, "rename", "renamed "+app+" to "+to)
 	s.setFlash(w, "ok", "Renamed "+app+" to "+to+".")
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(to)+"/settings", http.StatusSeeOther)
+	http.Redirect(w, r, appSettingsURL(acct.Sqid, to, "general"), http.StatusSeeOther)
 }
 
 // renameAdvice maps RenameAppIn's refusals onto the sentence a person can
@@ -688,7 +727,7 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings",
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"),
 			http.StatusSeeOther)
 	}
 	if s.cfg.Releases == nil {
@@ -777,7 +816,7 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "delete"), http.StatusSeeOther)
 	}
 	// Outright, before the typed name and long before the passkey: the flag
 	// is the guard, and no gesture answers it (controlplane.go).
@@ -901,7 +940,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// ownership gate and is entitled to know what went wrong.
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "storage"), http.StatusSeeOther)
 	}
 	// The sixth destructive door, and the one whose ceremony is closest to
 	// enough without being it: owner, CSRF, the typed BUCKET name and a
@@ -998,7 +1037,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// bump that stands until the hourly floor comes round.
 	s.bumpSerial(ctx)
 	s.setFlash(w, "ok", flash)
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "storage"), http.StatusSeeOther)
 }
 
 // storeConfirmWord is what a person must type to destroy a store: the BUCKET
@@ -1039,7 +1078,7 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "general"), http.StatusSeeOther)
 	}
 	// The control plane does not change accounts: its releases are read from
 	// one account's prefix by every box in the fleet (controlplane.go).

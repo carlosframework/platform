@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -219,6 +218,11 @@ func (s *Server) handlePipelineSettings(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	s.handlePipelineSettingsPage(w, r, p, acct)
+}
+
+func (s *Server) handlePipelineSettingsPage(w http.ResponseWriter, r *http.Request, p page, acct *Account) {
+	setAppSettingsSection(&p, "pipeline")
 	ctx, cancel := context.WithTimeout(r.Context(), pipelineStoreTimeout)
 	defer cancel()
 	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, p.AppName)
@@ -239,6 +243,7 @@ func (s *Server) handlePipelineSettings(w http.ResponseWriter, r *http.Request) 
 // row, load a template) and for a save that failed, so the human's
 // in-progress edit is never silently thrown away.
 func (s *Server) renderPipelineSettings(w http.ResponseWriter, p page, rows []PipelineFormRow, errMsg string) {
+	setAppSettingsSection(&p, "pipeline")
 	p.PipelineRows = rows
 	p.PipelineIsDefault = pipelineIsDefault(rows)
 	if errMsg != "" {
@@ -323,7 +328,7 @@ func (s *Server) handlePipelineSettingsSave(w http.ResponseWriter, r *http.Reque
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	dest := p.Base + "/apps/" + url.PathEscape(app) + "/pipeline"
+	dest := appSettingsURL(acct.Sqid, app, "pipeline")
 	if _, n := guardedEdit(cur, channels); n > 0 {
 		kind, msg := s.proposeThenExecute(ctx, acct, app, kindPolicy, policyProposal(cur, channels), n, addr)
 		s.setFlash(w, kind, msg)

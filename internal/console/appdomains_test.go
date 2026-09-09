@@ -30,7 +30,7 @@ func TestAppDomainAttachHappyPathAliases(t *testing.T) {
 
 	status, loc, body := postForm(t, c, fx.u("/apps/kass/domains/attach"),
 		url.Values{"csrf": {csrf}, "host": {host}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/domains") {
 		t.Fatalf("attach = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
 	claim, err := domains.GetClaim(context.Background(), fx.rel, host)
@@ -74,7 +74,7 @@ func TestAppDomainAttachLowercasesHost(t *testing.T) {
 
 	status, loc, body := postForm(t, c, fx.u("/apps/kass/domains/attach"),
 		url.Values{"csrf": {csrf}, "host": {mixed}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/domains") {
 		t.Fatalf("attach with a mixed-case host = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
 	if _, err := domains.GetClaim(context.Background(), fx.rel, lower); err != nil {
@@ -156,7 +156,7 @@ func TestAppDomainDetachHappyPath(t *testing.T) {
 
 	status, loc, body := postForm(t, c, fx.u("/apps/kass/domains/detach"),
 		url.Values{"csrf": {csrf}, "host": {host}, "confirm": {host}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/domains") {
 		t.Fatalf("detach = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
 	claimAbsent(t, fx, host)
@@ -290,7 +290,7 @@ func TestAppDomainAttachStillConvergesTheCallersOwnDeploymentRoute(t *testing.T)
 
 	st, loc, body := postForm(t, c, fx.u("/apps/kass/domains/attach"),
 		url.Values{"csrf": {csrf}, "host": {"mine.example.com"}})
-	if st != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if st != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/domains") {
 		t.Fatalf("re-attach of the caller's own hostname = %d -> %q, want 303 -> settings:\n%s", st, loc, body)
 	}
 }

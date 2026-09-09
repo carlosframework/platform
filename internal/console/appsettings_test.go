@@ -355,7 +355,7 @@ func TestAppDeleteRequiresTheExactName(t *testing.T) {
 	if status != http.StatusSeeOther || strings.HasPrefix(loc, fx.fk.srv.URL) {
 		t.Fatalf("mistyped delete = %d -> %q, want a flash and no passkey demand:\n%s", status, loc, body)
 	}
-	if loc != fx.path("/apps/kass/settings") {
+	if loc != fx.path("/apps/kass/settings/delete") {
 		t.Fatalf("mistyped delete redirected to %q, want the Settings tab", loc)
 	}
 	// The apostrophe in "app's" is HTML-escaped on the way out, so the
@@ -427,7 +427,7 @@ func TestAppDeleteRefusesAProductionApp(t *testing.T) {
 
 	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/delete"),
 		url.Values{"csrf": {csrf}, "confirm": {"kass"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/delete") {
 		t.Fatalf("delete of a production app = %d -> %q:\n%s", status, loc, body)
 	}
 	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "is marked as production, so deleting is refused") {
@@ -692,7 +692,8 @@ func TestSettingsPageHidesOwnerFormsFromMembers(t *testing.T) {
 	// pass vacuously: both forms ARE eligible to render in this exact state.
 	owner := signInPaul(t, fx)
 	_, _, obody := get(t, owner, fx.u("/apps/sprout/settings"))
-	if !strings.Contains(obody, `id="rename-to"`) || !strings.Contains(obody, `id="delete-confirm"`) {
+	_, _, odelete := get(t, owner, fx.u("/apps/sprout/settings/delete"))
+	if !strings.Contains(obody, `id="rename-to"`) || !strings.Contains(odelete, `id="delete-confirm"`) {
 		t.Fatalf("the owner is not offered both forms — the member checks below would be vacuous:\n%s", obody)
 	}
 
@@ -706,14 +707,16 @@ func TestSettingsPageHidesOwnerFormsFromMembers(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("member settings page = %d, want 200:\n%s", status, body)
 	}
-	if !strings.Contains(body, "Domains") {
+	_, _, domainsBody := get(t, cm, fx.u("/apps/sprout/settings/domains"))
+	if !strings.Contains(domainsBody, "Domains &amp; TLS") {
 		t.Fatalf("a member cannot see the page at all:\n%s", body)
 	}
 	if strings.Contains(body, `id="rename-to"`) || strings.Contains(body, "/rename\"") {
 		t.Errorf("a member is offered the rename form:\n%s", body)
 	}
-	if strings.Contains(body, `id="delete-confirm"`) || strings.Contains(body, "/delete\"") {
-		t.Errorf("a member is offered the delete form:\n%s", body)
+	_, _, deleteBody := get(t, cm, fx.u("/apps/sprout/settings/delete"))
+	if strings.Contains(deleteBody, `id="delete-confirm"`) || strings.Contains(deleteBody, `action="/a/bab/apps/sprout/delete"`) {
+		t.Errorf("a member is offered the delete form:\n%s", deleteBody)
 	}
 }
 
@@ -767,7 +770,7 @@ func TestStoreDestroyRefusesAnythingButTheBucketName(t *testing.T) {
 		if strings.HasPrefix(loc, fx.fk.srv.URL) {
 			t.Fatalf("confirm %q demanded a passkey before it was even checked (-> %q)", typed, loc)
 		}
-		if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/storage") {
 			t.Fatalf("confirm %q = %d -> %q, want the settings flash:\n%s", typed, status, loc, body)
 		}
 		if n := stashedActions(t, fx); n != 0 {
@@ -778,7 +781,7 @@ func TestStoreDestroyRefusesAnythingButTheBucketName(t *testing.T) {
 			t.Fatalf("a mistyped destroy touched the record: %+v", rec)
 		}
 	}
-	if _, _, page := get(t, c, fx.u("/apps/kass/settings")); !strings.Contains(page, bucket) {
+	if _, _, page := get(t, c, fx.u("/apps/kass/settings/storage")); !strings.Contains(page, bucket) {
 		t.Fatalf("the refusal does not tell the owner what to type:\n%s", page)
 	}
 }
@@ -804,7 +807,7 @@ func TestStoreDestroyDestroysTheEstateAndAnnounces(t *testing.T) {
 	estateStanding(t, fx, fake, "kass", bucket, "a destroy awaiting its passkey")
 
 	status, loc, body := completeStepUp(t, fx, c, loc)
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/storage") {
 		t.Fatalf("resumed destroy = %d -> %q:\n%s", status, loc, body)
 	}
 	estateGone(t, fake, "a completed destroy")
@@ -868,7 +871,7 @@ func TestStoreDestroyLeavesTheEmailEstateAlone(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/store/destroy"),
 		url.Values{"csrf": {csrf}, "confirm": {bucket}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/storage") {
 		t.Fatalf("store destroy = %d -> %q:\n%s", status, loc, body)
 	}
 	estateGone(t, fake, "a store destroy that must leave email alone")
@@ -896,7 +899,7 @@ func TestStoreDestroyOfADeclarationNeedsNoBackend(t *testing.T) {
 
 	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/store/destroy"),
 		url.Values{"csrf": {csrf}, "confirm": {"kass"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/storage") {
 		t.Fatalf("destroy of a declaration = %d -> %q:\n%s", status, loc, body)
 	}
 	if rec := storedRecord(t, fx, "kass"); rec != nil {
@@ -919,7 +922,7 @@ func TestStoreDestroyRefusesAnEstateWithNoBackend(t *testing.T) {
 
 	status, loc, body := postForm(t, c, fx.u("/apps/kass/store/destroy"),
 		url.Values{"csrf": {csrf}, "confirm": {bucket}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/storage") {
 		t.Fatalf("backend-less destroy = %d -> %q:\n%s", status, loc, body)
 	}
 	if n := stashedActions(t, fx); n != 0 {
@@ -949,7 +952,7 @@ func TestStoreDestroyFailureLeavesTheRecordNamingTheEstate(t *testing.T) {
 
 	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/store/destroy"),
 		url.Values{"csrf": {csrf}, "confirm": {bucket}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings/storage") {
 		t.Fatalf("failed destroy = %d -> %q:\n%s", status, loc, body)
 	}
 	estateStanding(t, fx, fake, "kass", bucket, "a failed destroy")
@@ -1001,7 +1004,7 @@ func TestSettingsPageShowsTheStoreCard(t *testing.T) {
 	keyID := storedRecord(t, fx, "kass").Provisioned.KeyID
 	c := signInPaul(t, fx)
 
-	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	status, _, body := get(t, c, fx.u("/apps/kass/settings/storage"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
@@ -1024,7 +1027,7 @@ func TestSettingsPageShowsTheStoreCard(t *testing.T) {
 	// An app nobody has declared a store for gets the one line that tells them
 	// how to ask for one — and no destroy form for a store that isn't there.
 	freshApp(t, fx, "sprout")
-	_, _, body = get(t, c, fx.u("/apps/sprout/settings"))
+	_, _, body = get(t, c, fx.u("/apps/sprout/settings/storage"))
 	if !strings.Contains(body, "carlos store create") {
 		t.Fatalf("an undeclared app is not told how to ask for a store:\n%s", body)
 	}
@@ -1051,7 +1054,7 @@ func TestSettingsPageOffersAttachFormNotBoxInstructions(t *testing.T) {
 	freshApp(t, fx, "sprout")
 	c := signInPaul(t, fx)
 
-	status, _, body := get(t, c, fx.u("/apps/sprout/settings"))
+	status, _, body := get(t, c, fx.u("/apps/sprout/settings/domains"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
@@ -1072,7 +1075,7 @@ func TestSettingsPageShowsAnUnroutedClaimAsAttaching(t *testing.T) {
 	const host = "docs.example.com"
 	fx, c, _ := domainAttachedFixture(t, "kass", host)
 
-	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	status, _, body := get(t, c, fx.u("/apps/kass/settings/domains"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
@@ -1098,7 +1101,7 @@ func TestSettingsPageShowsChannelFieldWhenOnlyRouteIsPlatform(t *testing.T) {
 		App: "sprout", Channel: "stable", Platform: true})
 	c := signInPaul(t, fx)
 
-	status, _, body := get(t, c, fx.u("/apps/sprout/settings"))
+	status, _, body := get(t, c, fx.u("/apps/sprout/settings/domains"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
@@ -1134,6 +1137,10 @@ func TestAssembleSettingsListsRoutedDomainsWithoutABucket(t *testing.T) {
 	p := &page{AppName: "kass", Detail: detail}
 
 	sv := fx.srv.assembleSettings(context.Background(), p, acct)
+	if !sv.NoBucket || sv.StoreUnavailable || sv.MailUnavailable || sv.FeaturesUnavailable {
+		t.Fatalf("bucketless settings flags = NoBucket %v, unavailable %v/%v/%v", sv.NoBucket,
+			sv.StoreUnavailable, sv.MailUnavailable, sv.FeaturesUnavailable)
+	}
 	if len(sv.Domains) != 1 || sv.Domains[0].Domain != "kass.carlosapp.dev" {
 		t.Fatalf("Settings.Domains on a bucketless console = %+v, want kass's routed domain still listed", sv.Domains)
 	}
@@ -1390,7 +1397,7 @@ func TestSettingsPageShowsTheEmailCard(t *testing.T) {
 	})
 	c := signInPaul(t, fx)
 
-	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	status, _, body := get(t, c, fx.u("/apps/kass/settings/email"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
@@ -1412,7 +1419,7 @@ func TestSettingsPageShowsTheEmailCard(t *testing.T) {
 	// An app nobody has declared email for, on a console WITH a provisioner,
 	// gets the command that can actually run.
 	freshApp(t, fx, "sprout")
-	_, _, body = get(t, c, fx.u("/apps/sprout/settings"))
+	_, _, body = get(t, c, fx.u("/apps/sprout/settings/email"))
 	if !strings.Contains(body, "carlos email enable --app sprout") {
 		t.Fatalf("an undeclared app is not told how to ask for email:\n%s", body)
 	}
@@ -1428,7 +1435,7 @@ func TestSettingsPageEmailUnavailableOnAConsoleWithNoProvisioner(t *testing.T) {
 	fx.srv.cfg.MailProvisioner = nil
 	c := signInPaul(t, fx)
 
-	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	status, _, body := get(t, c, fx.u("/apps/kass/settings/email"))
 	if status != http.StatusOK {
 		t.Fatalf("settings page = %d:\n%s", status, body)
 	}
