@@ -5,16 +5,16 @@ import (
 	"testing"
 )
 
-// The hosting half of armed (discussion #110). Before it, armed was
-// reachability alone — an edge-membership fact — while every consumer reads
-// the set as "regions that can take an instance right now". On tito those two
-// diverged for five of six regions: reachable boxes that had never been told
-// a CARLOS_HIBERNATE_BUCKET, so their activators never armed, so an instance
-// placed there was accepted, staged and routed and then served 502 forever. A
-// box's published data_bucket is its own answer to "can I host", and it is
-// the same env that arms the activator.
-func TestArmedPlacementsRequiresHosting(t *testing.T) {
-	fx, _ := instanceFixture(t, "code-inst-armedhosting")
+// Hosting is answered PER BOX, from that box's own hibernation_configured
+// field, and is never inferred from what another box publishes. An earlier
+// version keyed hosting on data_bucket alone, and because an absent
+// data_bucket is what an OLD WRITER and a bucket-less new box both produce,
+// it decided when silence meant "no" by asking whether any OTHER box had
+// spoken. One box adopting a bucket-publishing build then withdrew every
+// region that had not yet rolled, all of them healthy. These tests pin the
+// three states apart.
+func TestPlacementsAnswersHostingPerBox(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-inst-placementcaps")
 	ctx := context.Background()
 	put := func(key, body string) {
 		t.Helper()
@@ -23,53 +23,81 @@ func TestArmedPlacementsRequiresHosting(t *testing.T) {
 		}
 	}
 
-	// Dormant: no box in the fleet publishes a data bucket at all, so the
-	// hosting gate must not fire and armed stays exactly the reachability
-	// answer these boxes have always had. A fleet whose boxes predate the
-	// field must not lose every region the day this console rolls.
+	// uk: an old writer — no hibernation_configured, no data_bucket. UNKNOWN,
+	// and unknown keeps the eligibility it had before the field existed.
 	put("control/edges/uk-box.json", `{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","hosts":{}}`)
-	put("control/edges/se-box.json", `{"v":1,"box":"se-box","eip":"","placement":"se","hosts":{}}`)
-	set, published := armedPlacements(ctx, fx.rel)
-	if !published {
-		t.Fatal("published = false, want true: both files carry a placement code")
-	}
-	if !set["uk"] {
-		t.Error("uk unarmed while the fleet publishes no data bucket at all — the gate must stay dormant")
-	}
-	if set["se"] {
-		t.Error("se armed with no EIP — the reachability half must still apply")
-	}
+	// ie: a new writer that can host.
+	put("control/edges/ie-box.json", `{"v":1,"box":"ie-box","eip":"5.6.7.8","placement":"ie","data_bucket":"carlos-ie","hibernation_configured":true,"hosts":{}}`)
+	// de: a new writer that CANNOT host, and says so explicitly. This is the
+	// state no earlier version could express.
+	put("control/edges/de-box.json", `{"v":1,"box":"de-box","eip":"9.9.9.9","placement":"de","hibernation_configured":false,"hosts":{}}`)
+	// se: reachable by nothing.
+	put("control/edges/se-box.json", `{"v":1,"box":"se-box","eip":"","placement":"se","data_bucket":"carlos-se","hibernation_configured":true,"hosts":{}}`)
 
-	// One box publishes a data bucket. That is what makes every other box's
-	// silence on the field meaningful, so uk — reachable, but never told a
-	// hibernate bucket — is now correctly unarmed.
-	put("control/edges/ie-box.json", `{"v":1,"box":"ie-box","eip":"5.6.7.8","placement":"ie","data_bucket":"carlos-tito-ie-1","hosts":{}}`)
-	set, published = armedPlacements(ctx, fx.rel)
+	caps, published := placements(ctx, fx.rel)
 	if !published {
 		t.Fatal("published = false, want true")
 	}
-	if !set["ie"] {
-		t.Error("ie unarmed: it is reachable and publishes a data bucket")
+
+	// The whole point: ie publishing a bucket must not make uk's silence
+	// mean "no". uk stays eligible until uk itself says otherwise.
+	if !caps["uk"].Hosting {
+		t.Error("uk not hosting: it is an OLD WRITER with no opinion, and one box's upgrade must not withdraw another box's region")
 	}
-	if set["uk"] {
-		t.Error("uk armed: reachable, but it publishes no data bucket, so its activator is not armed and an instance placed there would serve 502 forever")
+	if !caps["ie"].Hosting || !caps["ie"].Staging {
+		t.Errorf("ie = %+v, want hosting and staging", caps["ie"])
 	}
-	if set["se"] {
-		t.Error("se armed: neither reachable nor hosting")
+	if caps["de"].Hosting {
+		t.Error("de hosting: it published hibernation_configured false, which is an explicit no")
+	}
+	if !caps["de"].Reachable {
+		t.Error("de unreachable: it has an EIP — a box that cannot host is still an edge")
+	}
+	if caps["se"].Reachable || caps["se"].Hosting || caps["se"].Staging {
+		t.Errorf("se = %+v, want nothing: no EIP gates every capability", caps["se"])
 	}
 
-	// A region arms itself the moment its box's host.env grows the variable —
-	// no console change and no console restart, just the box's next
-	// edges-file pass republishing the file it always publishes.
-	_, etag, err := fx.rel.Get(ctx, "control/edges/uk-box.json")
-	if err != nil {
+	// Staging is strictly stronger than Hosting, and uk is where they part:
+	// eligible to host (unknown), but publishing no bucket coordinates, so
+	// no move can name it — internal/host's moveTargets would drop it and
+	// the worker would wait forever.
+	if caps["uk"].Staging {
+		t.Error("uk staging: it publishes no data_bucket, so a move there could never be prepared")
+	}
+}
+
+// An explicit false is believed even when a SIBLING box in the same region
+// can host: the fold is an OR across boxes, so one capable box arms the
+// region, and that is correct — the record only needs one box to land on.
+func TestPlacementsFoldsAcrossBoxesInARegion(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-inst-placementfold")
+	ctx := context.Background()
+	put := func(key, body string) {
+		t.Helper()
+		if _, err := fx.rel.Put(ctx, key, []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("control/edges/uk-a.json", `{"v":1,"box":"uk-a","eip":"1.1.1.1","placement":"uk","hibernation_configured":false,"hosts":{}}`)
+	put("control/edges/uk-b.json", `{"v":1,"box":"uk-b","eip":"2.2.2.2","placement":"uk","data_bucket":"carlos-uk","hibernation_configured":true,"hosts":{}}`)
+
+	caps, _ := placements(ctx, fx.rel)
+	if !caps["uk"].Hosting || !caps["uk"].Staging {
+		t.Errorf("uk = %+v, want hosting and staging: one capable box in the region is enough", caps["uk"])
+	}
+}
+
+// The dormancy that remains is the one the placement field itself shipped
+// with, and it is about placement codes, not about hosting: a fleet where no
+// box publishes a code at all leaves the create gate entirely dormant.
+func TestPlacementsDormantWithoutAnyPlacementCode(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-inst-placementdormant")
+	ctx := context.Background()
+	if _, err := fx.rel.Put(ctx, "control/edges/solo.json",
+		[]byte(`{"v":1,"box":"solo","eip":"1.2.3.4","hosts":{}}`), ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.rel.Put(ctx, "control/edges/uk-box.json",
-		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"carlos-tito-uk-1","hosts":{}}`), etag); err != nil {
-		t.Fatal(err)
-	}
-	if set, _ = armedPlacements(ctx, fx.rel); !set["uk"] {
-		t.Error("uk still unarmed after publishing a data bucket")
+	if _, published := placements(ctx, fx.rel); published {
+		t.Error("published = true with no placement code anywhere — the gate must stay dormant")
 	}
 }

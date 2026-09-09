@@ -7,14 +7,16 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// A hibernate-flagged instance route on a box with no activator is
-// unservable, and before discussion #110 it was unservable in silence: the
-// row is real, the socket path is derived, and nothing will ever create that
-// socket, so every request comes back as unixProxy's bare stdlib 502. On tito
-// that ran for fifteen minutes across five regions before anyone opened an
-// SSM session, and the box knew the answer the whole time. Reload must name
-// the condition, the host, the socket nobody will bind, and the variable that
-// fixes it.
+// A hibernate-flagged instance route on a box with no activator has nothing
+// on that box that would ever spawn its process, and before this it said so
+// nowhere: the row is real and the socket path is derived, so a request
+// reaching it here dials a socket nothing will bind and comes back as a
+// bodiless 502 that reads as a broken backend. Reload must name the host,
+// the socket, and the fix.
+//
+// The message is deliberately careful about what it claims — it reports what
+// this box knows, not that every request 502s, since it cannot see whether
+// something outside the platform is already bound to that socket.
 func TestReloadNamesAHibernatingRouteWithNoActivator(t *testing.T) {
 	buf := captureLog(t)
 
@@ -39,7 +41,7 @@ func TestReloadNamesAHibernatingRouteWithNoActivator(t *testing.T) {
 		"region-probe.example.com",
 		"/run/carlos/region-probe.example.com.sock",
 		"CARLOS_HIBERNATE_BUCKET",
-		"502",
+		"carlos edge",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("reload log does not mention %q — an operator reading the journal still cannot tell this from a broken app.\ngot: %s", want, got)

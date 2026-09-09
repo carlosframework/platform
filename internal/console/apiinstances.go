@@ -667,10 +667,31 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// deployment's home", which always exists); and the whole gate is
 	// dormant until some box publishes a placement code, so a console rolled
 	// ahead of its fleet changes nothing.
+	//
+	// The gate has TWO bars, and which one applies depends on what is being
+	// created. Every kind needs the region to be REACHABLE — a box nothing
+	// can dial homes nothing. Only a socket-backed instance additionally
+	// needs the region to HOST, because only that kind is spawned by an
+	// activator: a static route is served from bucket bytes by every armed
+	// edge with no process at all, and an addr-backed service proxies to a
+	// process the platform never starts. Gating those two on hosting would
+	// refuse a perfectly serveable static site in a region for want of a
+	// hibernation bucket it would never have used. The predicate is
+	// provision.Record's own (DerivesPaths), asked of a probe record rather
+	// than restated here, so it cannot drift from what reconcile will mint.
 	if placed == "" && region != "" {
-		if set, published := armedPlacements(ctx, s.cfg.Releases); published && !set[region] {
+		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}
+		caps, published := placements(ctx, s.cfg.Releases)
+		switch {
+		case !published:
+			// Dormant: the fleet predates the placement field.
+		case !caps[region].Reachable:
 			jsonError(w, http.StatusBadRequest,
-				"region "+region+" is not armed in this deployment — armed: "+armedCodes(set))
+				"region "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
+			return
+		case probe.DerivesPaths() && !caps[region].Hosting:
+			jsonError(w, http.StatusBadRequest,
+				"region "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
 			return
 		}
 	}
