@@ -150,6 +150,37 @@ func TestAPIRestartScopeEnvironmentAddressesOnlyThatBundle(t *testing.T) {
 	}
 }
 
+func TestAPIRestartScopeRecordsMessageAndTarget(t *testing.T) {
+	fx, token := scopeFixture(t, "code-scope-message")
+	status, _, out := postScope(t, fx, token, `{"environment":"relay","message":" cycle the relay workers "}`)
+	if status != http.StatusOK {
+		t.Fatalf("restart scope = %d %s, want 200", status, out)
+	}
+	events, err := fx.st.Events(OpsAccountID, "titogo", 1)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("Events = %+v, %v", events, err)
+	}
+	got := events[0]
+	if got.Action != "restart" || got.TargetType != "environment" || got.Target != "relay" ||
+		got.Message != "cycle the relay workers" || got.Detail != "requested a restart of environment relay (cli)" {
+		t.Fatalf("activity = %+v", got)
+	}
+}
+
+func TestAPIRestartScopeRejectsInvalidMessageBeforeWriting(t *testing.T) {
+	fx, token := scopeFixture(t, "code-scope-message-invalid")
+	status, _, out := postScope(t, fx, token, `{"host":"bill.go.tito.io","message":"first\nsecond"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("restart scope = %d %s, want 400", status, out)
+	}
+	if len(scopeLog(t, fx, "titogo").Requests) != 0 || restartGenEtag(t, fx, "titogo") != "" {
+		t.Fatal("an invalid message still wrote a restart request")
+	}
+	if events, err := fx.st.Events(OpsAccountID, "titogo", 10); err != nil || len(events) != 0 {
+		t.Fatalf("activity after invalid message = %+v, %v", events, err)
+	}
+}
+
 // TestAPIRestartScopeLeavesTheAppWideObjectAlone is the additive property at
 // the door: a narrowed request must not move the object every OLD box watches,
 // or the fleet's un-upgraded boxes would each cycle the whole app.

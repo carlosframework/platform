@@ -2562,13 +2562,16 @@ func (s *apiSession) pendingList(ctx context.Context, a apiAcct, app string) ([]
 // interpreting a non-200 as an error itself — getJSON's plumbing with the
 // method swapped, for the instance-record retire door (issue #66), the one
 // DELETE this client speaks.
-func (s *apiSession) deleteJSON(ctx context.Context, path string) (int, []byte, error) {
+func (s *apiSession) deleteJSON(ctx context.Context, path, message string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.c.base+path, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	if s.c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	if message != "" {
+		req.Header.Set("X-Carlos-Message", message)
 	}
 	res, err := s.c.httpc.Do(req)
 	if err != nil {
@@ -3157,8 +3160,8 @@ func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, bo
 
 // instanceDelete retires one instance record. Idempotent server-side (the
 // caller's goal is "not there"), so a 200 is the only success shape.
-func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string) error {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)))
+func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host, message string) error {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), message)
 	if err != nil {
 		return err
 	}
@@ -3295,7 +3298,7 @@ func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, rou
 // holds — the door's own quiet-in-both-directions neutrality (spec §5), not
 // distinguished here either.
 func (s *apiSession) domainDetach(ctx context.Context, a apiAcct, app, host string) (removed bool, err error) {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)))
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)), "")
 	if err != nil {
 		return false, err
 	}

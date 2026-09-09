@@ -2,34 +2,15 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
-{{if .Detail.AccountMismatch}}
-{{if .Detail.AllMismatched}}
-<p class="banner error">
-  <strong>This app is not deploying.</strong> Every one of its addresses reads
-  releases from another account, but this page writes them to
-  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
-  nothing. Affected: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
-  Finish the move on this app's
-  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a> page.
-  <span class="small">If it is the routes that are in the wrong account, move
-  those back instead — whichever of the two is right, they have to agree.</span>
-</p>
-{{else}}
-<p class="banner">
-  {{len .Detail.Mismatched}} address{{if gt (len .Detail.Mismatched) 1}}es{{end}} on this app
-  read{{if eq (len .Detail.Mismatched) 1}}s{{end}} releases from another account and won't
-  follow promotes made here: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
-  The rest deploy normally. Fix on
-  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a>.
-</p>
-{{end}}
-{{end}}
+{{template "accountreviewbanner" .}}
 {{with .Overview}}
 <section class="pagehead" aria-label="App status">
   <p><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></p>
   <h2>{{$.StatusCopy.ObservedLabel}}</h2>
-  {{if not .Deployment.HasReportable}}
+  {{if not .Deployment.HasRoutes}}
   <p>{{$.StatusCopy.NoInstances}}</p>
+  {{else if not .Deployment.HasReportable}}
+  <p>—</p>
   {{else if not .Deployment.HasReportedVersion}}
   <p>{{$.StatusCopy.NoVersion}}</p>
   {{else}}
@@ -56,7 +37,7 @@
     <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
     <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
   </a>
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings/domains">
     <h2>Web addresses</h2>
     <p class="tile-value">{{.DomainTotal}}</p>
     <p class="tile-detail">{{if eq .DomainTotal 0}}one appears after your first deploy{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need{{if eq .DomainAttention 1}}s{{end}} attention</span>{{else}}DNS &amp; certs OK{{end}}</p>

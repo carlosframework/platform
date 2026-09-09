@@ -63,7 +63,7 @@ func TestStaticOnlyPagesDoNotClaimAMissingVersionReport(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := out.String()
-		if !strings.Contains(body, approvedStatusCopy.NoInstances) || strings.Contains(body, approvedStatusCopy.NoVersion) {
+		if !strings.Contains(body, "<p>—</p>") || strings.Contains(body, approvedStatusCopy.NoInstances) || strings.Contains(body, approvedStatusCopy.NoVersion) {
 			t.Errorf("%s rendered the wrong non-reportable state", name)
 		}
 	}

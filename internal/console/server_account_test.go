@@ -684,6 +684,9 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	if err := fx.st.CreateAccount(moved, sqid, "Kass", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	if err := fx.st.AddMember(moved, "paul@keymail.dev", RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	for _, host := range []string{"kass.carlosapp.dev", "docs.kass.carlosapp.dev"} {
 		if err := reg.SetAccount(host, sqid); err != nil {
 			t.Fatal(err)
@@ -692,22 +695,16 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	reg.Close()
 
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "not deploying") {
+	if !strings.Contains(body, `/apps/kass/account-review`) {
 		t.Errorf("no warning on a half-migrated app:\n%s", body)
-	}
-	if !strings.Contains(body, `/apps/kass/settings"`) {
-		t.Errorf("the warning does not link to the Settings tab, where the fix now lives:\n%s", body)
 	}
 
 	// The promote/rollback/canary forms live on the releases tab, not the
 	// overview — a deep link there must not promote blind. Same warning,
 	// same fix, on the page that actually hosts the mutations.
 	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
-	if !strings.Contains(body, "not deploying") {
+	if !strings.Contains(body, `/apps/kass/account-review`) {
 		t.Errorf("no warning on the releases tab of a half-migrated app:\n%s", body)
-	}
-	if !strings.Contains(body, `/apps/kass/settings"`) {
-		t.Errorf("the releases tab warning does not link to the Settings tab, where the fix now lives:\n%s", body)
 	}
 
 	// Settings itself holds the actual repair. paul owns the target account

@@ -17,7 +17,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -47,6 +46,12 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	res, ref := s.attachDomain(ctx, acct, app, host, "", channel, addr)
 	if ref != nil {
+		if ref.Status == http.StatusUnprocessableEntity {
+			s.renderAppSettingsForm(w, r, ref.Status, "domains", ref.Msg, map[string]string{
+				"domain": host, "channel": channel,
+			})
+			return
+		}
 		s.renderDoorRefusal(w, r, ref)
 		return
 	}
@@ -55,7 +60,7 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 		msg = "Attached " + host + " as the app's first route, following " + res.Channel + "."
 	}
 	s.setFlash(w, "ok", msg)
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
 }
 
 // handleAppDomainDetach releases a host's claim. The typed-host confirm is
@@ -88,7 +93,7 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setFlash(w, "ok", "Detached "+host+".")
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
 }
 
 // renderDoorRefusal turns a doorRefusal from the Task 3 core into this

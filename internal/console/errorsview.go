@@ -228,7 +228,7 @@ func (s *Server) handleAppErrorLevel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	level := r.FormValue("level")
-	back := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/settings"
+	back := appSettingsURL(acct.Sqid, app, "general")
 	// The setting lives in the deployment bucket, so a console without one
 	// has nowhere to put it. Refused before the write rather than panicking
 	// inside it, the way the rename door refuses its own bucket check.
