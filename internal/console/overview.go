@@ -201,7 +201,6 @@ type InstanceRow struct {
 	// plain word — the column's whole job.
 	HealthWord  string
 	Restartable bool
-	RestartURL  string
 }
 
 // assembleInstanceRows joins the app's routes with the sweep's readings, in
@@ -215,7 +214,7 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 	}
 	rows := make([]InstanceRow, 0, len(view.Routes))
 	for _, rt := range view.Routes {
-		if rt.Account != acct.Sqid {
+		if rt.Account != acct.Sqid || rt.Platform {
 			continue
 		}
 		status := rt.Status

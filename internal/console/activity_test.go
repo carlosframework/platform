@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 func TestValidActivityMessage(t *testing.T) {
@@ -20,6 +22,29 @@ func TestValidActivityMessage(t *testing.T) {
 		if validActivityMessage(message) {
 			t.Errorf("validActivityMessage(%q) = true", message)
 		}
+	}
+}
+
+func TestActivityDoesNotLinkPlatformAliasAsInstance(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	host := "platform-alias.example.com"
+	fx.addRoute(t, registry.Route{Host: host, App: "kass", Account: fx.sqid, Kind: "static", Platform: true})
+	if err := fx.st.RecordActivity(OpsAccountID, "kass", "paul@keymail.dev", Activity{
+		Action: "instance-create", TargetType: "instance", Target: host, Detail: "created instance " + host,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.u("/apps/kass/activity"))
+	if status != 200 {
+		t.Fatalf("status = %d", status)
+	}
+	if !strings.Contains(body, host) {
+		t.Fatalf("activity target missing: %s", body)
+	}
+	if strings.Contains(body, `/instances/`+host) {
+		t.Fatalf("platform alias target linked as an instance: %s", body)
 	}
 }
 

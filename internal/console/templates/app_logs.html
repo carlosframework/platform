@@ -135,7 +135,11 @@ site served from files alone has no app output.</p>
     var q = new URLSearchParams(activeQuery);
     var hadCursor = Boolean(cursor);
     q.set("limit", "200");
-    if (cursor) q.set("cursor", cursor);
+    if (cursor) {
+      q.set("cursor", cursor);
+      q.delete("since");
+      q.delete("until");
+    }
     request = new AbortController();
     timedOut = false;
     var thisRequest = request;

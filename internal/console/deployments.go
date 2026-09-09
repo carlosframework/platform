@@ -39,7 +39,7 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 	}
 	versions := map[string]map[string]int{}
 	for _, rt := range view.Routes {
-		if rt.Account != account {
+		if rt.Account != account || rt.Platform {
 			continue
 		}
 		ch := rt.Channel
@@ -51,7 +51,7 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 		}
 		group := groups[ch]
 		group.Total++
-		if rt.Version == "" {
+		if (rt.Kind != "" && rt.Kind != "instance") || rt.Version == "" {
 			group.Unknown++
 			continue
 		}

@@ -2883,11 +2883,6 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	}
 	pg := pageInstanceRows(rows, q, instancePageSize)
 	p.InstanceRows = pg.Rows
-	for i := range p.InstanceRows {
-		if p.InstanceRows[i].Restartable {
-			p.InstanceRows[i].RestartURL = p.Base + "/apps/" + url.PathEscape(p.AppName) + "/instances/" + url.PathEscape(p.InstanceRows[i].Host) + "/restart"
-		}
-	}
 	p.InstancePage = pg
 	p.InstanceQuery = q
 	p.InstanceChannels = instanceChannels(rows)
@@ -3139,7 +3134,7 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 		// plain text; an activity link must never cross the membership boundary.
 		instances := make(map[string]bool)
 		for _, route := range p.Detail.Routes {
-			if route.Account == acct.Sqid {
+			if route.Account == acct.Sqid && !route.Platform {
 				instances[route.Host] = true
 			}
 		}
@@ -3151,7 +3146,7 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/deployments"
 			}
 			if events[i].TargetType == "instance" && instances[events[i].Target] {
-				events[i].TargetURL = p.Base + "/apps/" + url.PathEscape(p.AppName) +
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) +
 					"/instances/" + url.PathEscape(events[i].Target)
 			}
 		}

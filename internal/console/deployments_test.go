@@ -12,6 +12,9 @@ func TestDeploymentTargetsKeepObservationSeparate(t *testing.T) {
 	view := &AppView{
 		Channels: []ChannelView{{Name: "edge", Version: "new"}, {Name: "stable", Err: "unavailable"}, {Name: "empty"}},
 		Routes: []RouteView{
+			{Account: "ours", Channel: "edge", Version: "alias", Platform: true},
+			{Account: "ours", Channel: "edge", Version: "new", Kind: "static"},
+			{Account: "ours", Channel: "edge", Version: "old", Kind: "service"},
 			{Account: "ours", Channel: "edge", Version: "old"},
 			{Account: "ours", Channel: "edge", Version: "new"},
 			{Account: "ours", Channel: "edge", Version: "old"},
@@ -23,7 +26,7 @@ func TestDeploymentTargetsKeepObservationSeparate(t *testing.T) {
 	}
 	want := []deploymentTarget{
 		{Channel: "canary/custom", Total: 1, Versions: []deploymentObservedVersion{{Version: "custom", Count: 1}}},
-		{Channel: "edge", Target: "new", Total: 4, Unknown: 1, Versions: []deploymentObservedVersion{{Version: "new", Count: 1}, {Version: "old", Count: 2}}},
+		{Channel: "edge", Target: "new", Total: 6, Unknown: 3, Versions: []deploymentObservedVersion{{Version: "new", Count: 1}, {Version: "old", Count: 2}}},
 		{Channel: "empty"},
 		{Channel: "stable", TargetErr: "unavailable", Total: 1, Versions: []deploymentObservedVersion{{Version: "running", Count: 1}}},
 	}
