@@ -54,8 +54,14 @@ func TestScheduledTokenPreparationOrdersFence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	proof, err := a.FenceAndStop(ctx, host, 1)
 	cancel()
+	a.mu.Lock()
+	installed := a.fences[host]
+	a.mu.Unlock()
 	close(release)
-	if proof != nil || !errors.Is(err, ErrStopUnproven) {
+	if installed != 0 {
+		t.Fatal("fence installed before admitted IO finished")
+	}
+	if proof != nil || !errors.Is(err, ErrFenceNotInstalled) {
 		t.Fatalf("fence crossed active preparation: proof=%v err=%v", proof != nil, err)
 	}
 	select {

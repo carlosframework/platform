@@ -11,9 +11,10 @@ import (
 )
 
 var (
-	ErrFenced          = errors.New("activator: maintenance fence active")
-	ErrFenceGeneration = errors.New("activator: maintenance generation refused")
-	ErrStopUnproven    = errors.New("activator: stop evidence unavailable")
+	ErrFenceNotInstalled = errors.New("activator: maintenance fence not installed")
+	ErrFenced            = errors.New("activator: maintenance fence active")
+	ErrFenceGeneration   = errors.New("activator: maintenance generation refused")
+	ErrStopUnproven      = errors.New("activator: stop evidence unavailable")
 )
 
 // StopEvidence records local process and replica closure. It grants no lease,
@@ -40,22 +41,42 @@ func (o *stopObservation) complete() bool {
 	return o != nil && !o.uncertain && o.mainStop && o.mainExited && o.sidecarStop && o.sidecarExited && o.replicaClosed
 }
 
-// FenceAndStop keeps admission closed after cancellation or failure. A missing
-// entry is not evidence that an earlier process or replica stopped successfully.
+// FenceAndStop installs a local fence before collecting stop evidence. Once this
+// call installs its fence, cancellation or failure leaves admission closed.
+// ErrFenceNotInstalled means this call could not install or confirm its fence;
+// it makes no claim about admission, including a fence from an earlier call.
+// ErrStopUnproven guarantees this call installed a fence, but proves no stop.
+// A missing entry is not evidence that a prior process or replica stopped.
 func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint64) (*StopEvidence, error) {
 	if a == nil || !controlname.ValidHostShape(host) || generation == 0 {
 		return nil, ErrFenceGeneration
 	}
 	if ctx == nil {
-		return nil, ErrStopUnproven
+		return nil, ErrFenceNotInstalled
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok || ctx.Err() != nil || !time.Now().Before(deadline) {
-		return nil, ErrStopUnproven
+		return nil, ErrFenceNotInstalled
 	}
+	installed := false
 	for {
 		if err := a.lockFence(ctx); err != nil {
-			return nil, err
+			if installed {
+				return nil, ErrStopUnproven
+			}
+			return nil, ErrFenceNotInstalled
+		}
+		if preparation := a.tokenPreparations[host]; preparation != nil {
+			a.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				if installed {
+					return nil, ErrStopUnproven
+				}
+				return nil, ErrFenceNotInstalled
+			case <-preparation:
+				continue
+			}
 		}
 		if a.fences == nil {
 			a.fences = make(map[string]uint64)
@@ -65,6 +86,7 @@ func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint
 			return nil, ErrFenceGeneration
 		}
 		a.fences[host] = generation
+		installed = true
 		e := a.entries[host]
 		if e == nil {
 			outcome := a.stopHistory[host]
