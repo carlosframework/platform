@@ -105,7 +105,11 @@
         "revision": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "pattern": "^[!-~]+$",
+          "not": {
+            "pattern": "\\*"
+          }
         }
       }
     },
@@ -139,12 +143,23 @@
         "record_revision": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "pattern": "^[!-~]+$",
+          "not": {
+            "pattern": "\\*"
+          }
         },
         "artifact_version": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9._-]{1,64}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
         },
         "artifact_digest": {
           "$ref": "#/$defs/digest"
@@ -317,12 +332,23 @@
         "record_revision": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "pattern": "^[!-~]+$",
+          "not": {
+            "pattern": "\\*"
+          }
         },
         "artifact_version": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9._-]{1,64}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
         },
         "artifact_digest": {
           "$ref": "#/$defs/digest"
@@ -529,7 +555,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Opaque server-internal immutable reference; exact stored encoding and authenticated producer validation belong to future coordinator; CLI comparison is not provenance proof."
         }
       },
       "allOf": [
@@ -642,7 +669,11 @@
         "record_revision": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "pattern": "^[!-~]+$",
+          "not": {
+            "pattern": "\\*"
+          }
         },
         "artifact_digest": {
           "$ref": "#/$defs/digest"
@@ -718,7 +749,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Opaque server-internal immutable reference; exact stored encoding and authenticated producer validation belong to future coordinator; CLI comparison is not provenance proof."
         }
       },
       "allOf": [
@@ -869,8 +901,12 @@
           "items": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64
-          }
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9]*([.-][a-z0-9]+)*$"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "x-validation": "maintenanceguard.ValidContracts; strict ascending byte order and superset of retained contracts before approval/spawn."
         },
         "result_recipient": {
           "$ref": "#/$defs/recipient"
