@@ -199,7 +199,9 @@ type InstanceRow struct {
 
 	// HealthWord is the Status enum + hibernate + reporting folded into one
 	// plain word — the column's whole job.
-	HealthWord string
+	HealthWord  string
+	Restartable bool
+	RestartURL  string
 }
 
 // assembleInstanceRows joins the app's routes with the sweep's readings, in
@@ -221,13 +223,14 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			status = "ready" // registry contract: empty status means ready
 		}
 		rows = append(rows, InstanceRow{
-			Host:      rt.Host,
-			Channel:   rt.Channel,
-			Version:   rt.Version,
-			Kind:      rt.Kind,
-			Status:    status,
-			Hibernate: rt.Hibernate,
-			Metrics:   byHost[rt.Host],
+			Host:        rt.Host,
+			Channel:     rt.Channel,
+			Version:     rt.Version,
+			Kind:        rt.Kind,
+			Status:      status,
+			Hibernate:   rt.Hibernate,
+			Metrics:     byHost[rt.Host],
+			Restartable: rt.Restartable,
 			HealthWord: healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting(),
 				expectsReadings(rt.Provisioned, rt.Unit, rt.Backing)),
 		})
