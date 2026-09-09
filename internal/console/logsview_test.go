@@ -130,3 +130,34 @@ func TestAppLogsPageIsATerminalPane(t *testing.T) {
 		t.Fatalf("app output not rendered at all (escaped form absent) in:\n%s", html)
 	}
 }
+
+func TestAppLogsEmptyStateKeepsTerminalAndFollowControls(t *testing.T) {
+	p := page{
+		Title: "Logs", CSRF: "tok", AppName: "taskmonger", ActiveTab: "logs",
+		Account: &Account{Name: "tom@keymail.dev", Sqid: "bdk"}, Base: "/a/bdk", Nav: "/a/bdk",
+		LogSince: "1h", LogWidenURL: "/a/bdk/apps/taskmonger/logs?since=24h",
+	}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "app_logs", p); err != nil {
+		t.Fatalf("render empty app_logs: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{`class="term"`, `id="log-empty"`, `id="log-follow"`, `id="log-pause"`, `logs/data`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("empty Logs view missing %q:\n%s", want, html)
+		}
+	}
+	for _, want := range []string{
+		"textContent = value", `querySelectorAll(".tl").length > 200`, "request.abort()",
+		"var activeQuery = new URLSearchParams(new FormData(form))",
+		"if (!following || thisGeneration !== generation) return",
+		`form.addEventListener("input"`, `q.set("follow", "1")`, "location.assign",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("Logs follow script missing safety %q", want)
+		}
+	}
+	if strings.Contains(html, "innerHTML") {
+		t.Fatal("Logs follow script writes live records through innerHTML")
+	}
+}
