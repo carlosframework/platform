@@ -120,3 +120,15 @@ variable "sibling_staging_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "store_bucket_prefix" {
+  description = "Bucket-name prefix this deployment mints object stores under (CARLOS_STORE_BUCKET_PREFIX, e.g. \"carlos-\"). Set it and the host role gains the object-storage provisioning grant: bucket lifecycle plus the IAM user lifecycle, both scoped to this prefix and to the store user path, and the module creates the permissions boundary those users are made under. Empty (the default): no store grant and no boundary, which is every deployment that has not switched object storage on."
+  type        = string
+  default     = ""
+}
+
+variable "store_user_path" {
+  description = "IAM path every store principal lives under (objstore.UserPath). It is what scopes the role's user-lifecycle grant to store users and nothing else, so it must match the platform constant exactly — change it here without changing it there and the console can create a user it then cannot give a key to."
+  type        = string
+  default     = "/carlos-store/"
+}

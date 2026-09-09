@@ -27,3 +27,8 @@ output "ami_id" {
   description = "Resolved AMI id (most recent matching image) — reusable by sibling boxes in the same root."
   value       = data.aws_ami.debian_arm64.id
 }
+
+output "store_user_boundary_arn" {
+  description = "ARN of the permissions boundary store users are created under. Set it as CARLOS_STORE_USER_BOUNDARY on the console, which refuses to boot with a storage backend and no boundary. Null when store_bucket_prefix is empty."
+  value       = var.store_bucket_prefix == "" ? null : aws_iam_policy.store_user_boundary[0].arn
+}
