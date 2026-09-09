@@ -203,7 +203,7 @@ func TestMaintenanceFenceContextAndGenerationDoNotRestoreAdmission(t *testing.T)
 	}
 	a.mu.Lock()
 	started := time.Now()
-	if _, err := a.FenceAndStop(maintenanceContext(t, 15*time.Millisecond), e.host, 2); err != ErrStopUnproven {
+	if _, err := a.FenceAndStop(maintenanceContext(t, 15*time.Millisecond), e.host, 2); err != ErrFenceNotInstalled {
 		t.Fatal(err)
 	}
 	a.mu.Unlock()
@@ -391,11 +391,14 @@ func TestMaintenanceFenceSerializesSidecarSweepReplacement(t *testing.T) {
 	sweep := make(chan struct{})
 	go func() { a.sweepOnce(); close(sweep) }()
 	<-entered
-	if proof, err := a.FenceAndStop(maintenanceContext(t, 15*time.Millisecond), e.host, 1); err != ErrStopUnproven || proof != nil {
+	if proof, err := a.FenceAndStop(maintenanceContext(t, 15*time.Millisecond), e.host, 1); err != ErrFenceNotInstalled || proof != nil {
 		t.Fatal("blocked replacement yielded proof", err)
 	}
 	close(gate)
 	<-sweep
+	if !a.wakeAllowed(e.host) {
+		t.Fatal("timed-out admission attempt installed a fence")
+	}
 	if proof, err := a.FenceAndStop(maintenanceContext(t, time.Second), e.host, 1); err != nil || !proof.Matches(e.host, 1) {
 		t.Fatal("replacement escaped checked stop", err)
 	}

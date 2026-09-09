@@ -399,10 +399,11 @@ type Service struct {
 	// codepath was touched at all. Single-box v1 drops the field; it re-enters
 	// with the mesh port.
 
-	mu          sync.Mutex
-	entries     map[string]*actEntry
-	fences      map[string]uint64
-	stopHistory map[string]*stopObservation
+	mu                sync.Mutex
+	entries           map[string]*actEntry
+	fences            map[string]uint64
+	tokenPreparations map[string]chan struct{}
+	stopHistory       map[string]*stopObservation
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
