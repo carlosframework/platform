@@ -21,6 +21,7 @@
       --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a; --good: #5fae7f;
     }
   }
+  [hidden] { display: none !important; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
     background: var(--bg); color: var(--ink);
@@ -166,10 +167,14 @@
      the console's own output. The pane is a scrolled region in BOTH axes —
      sideways because lines do not wrap, and down because 200 lines must not
      turn the page itself into the scrollbar. */
+  #logs-filter { display: flex; flex-wrap: wrap; align-items: end; gap: 0.65rem; margin-bottom: 1rem; }
+  #logs-filter label { display: flex; flex-direction: column; gap: 0.25rem; max-width: 100%; }
+  #logs-filter select, #logs-filter input { max-width: 100%; margin: 0; }
+  #logs-filter select[name="host"] { max-width: 28rem; }
   .term {
     background: var(--accent-soft); border-radius: 0.5rem;
     padding: 0.8rem 0 0.8rem 1rem; margin: 0 0 1rem;
-    max-height: 70vh; overflow: auto;
+    min-height: 16rem; max-height: 70vh; overflow: auto;
     font-family: var(--mono); font-size: 0.8rem; line-height: 1.55;
   }
   /* white-space:pre belongs to the LINE, not the pane: on the pane it would
