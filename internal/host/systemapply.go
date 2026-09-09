@@ -550,6 +550,31 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 			return fmt.Errorf("systemd-sysusers: %w", err)
 		}
 	}
+	// The journal cap (discussion #111). This is how a box that was
+	// bootstrapped before the cap existed actually gets it: the drop-in is a
+	// named file in the staged etc/ tree, exactly like sysusers and tmpfiles
+	// below, and copying it here means the fleet converges on the cap through
+	// the self-update relay rather than one box at a time by hand.
+	//
+	// Stat-guarded like sysusers: a ROLLBACK stages carlos.prev, and a
+	// previous build whose bootstrap wrote no drop-in must leave whatever is
+	// on the box alone rather than fail the restore.
+	//
+	// journald is restarted, not just reloaded, because that is the only way
+	// it re-reads its configuration; failure is logged and the apply
+	// continues, since an uncapped journal must not roll back a good build.
+	jrnl := filepath.Join(stagedRoot, "etc", "systemd", "journald.conf.d", journaldConfName)
+	if _, err := os.Stat(jrnl); err == nil {
+		if err := os.MkdirAll(filepath.Join(a.etcDir, "systemd", "journald.conf.d"), 0o755); err != nil {
+			return err
+		}
+		if err := copyFileDurable(jrnl, filepath.Join(a.etcDir, "systemd", "journald.conf.d", journaldConfName), 0o644); err != nil {
+			return err
+		}
+		if _, err := a.ops.systemctl(journaldReload...); err != nil {
+			a.ops.logf("system apply: restart systemd-journald: %v (continuing; the journal cap takes effect at the next restart)", err)
+		}
+	}
 	tmp := filepath.Join(stagedRoot, "etc", "tmpfiles.d", "carlos.conf")
 	if err := os.MkdirAll(filepath.Join(a.etcDir, "tmpfiles.d"), 0o755); err != nil {
 		return err
