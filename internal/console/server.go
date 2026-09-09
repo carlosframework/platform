@@ -1113,6 +1113,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
@@ -1309,6 +1310,9 @@ type page struct {
 	CSRF    string // the session token, double-submitted on the signout POST
 	Error   string
 	Welcome bool // one-shot "account created" banner
+
+	AccountReview AccountReview
+	MismatchCopy  MismatchCopy
 
 	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
@@ -1612,6 +1616,7 @@ type appRow struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.MismatchCopy = approvedMismatchCopy
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2599,8 +2604,32 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
+		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
+	} else {
+		p.AccountReview = review
+		p.AccountReview.NoInstances = review.Owned == 0 && hasPublishedChannel(p.Detail.Channels)
+		for _, group := range review.Groups {
+			for _, host := range group.Hosts {
+				p.Detail.Mismatched = append(p.Detail.Mismatched, MismatchedRoute{Host: host, Account: group.Account.Sqid})
+			}
+		}
+		p.Detail.AllMismatched = all
+		if all {
+			p.Detail.RouteAccount = review.Groups[0].Account.Sqid
+		}
+	}
 	s.applyPipelineView(r.Context(), p.Detail, acct)
 	return p, acct, true
+}
+
+func hasPublishedChannel(channels []ChannelView) bool {
+	for _, channel := range channels {
+		if channel.Err == "" && channel.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // applyPipelineView is the one place a single app's view becomes

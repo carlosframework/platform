@@ -344,17 +344,14 @@ func TestMismatchListsRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := views[0]
-	if len(v.Mismatched) != 1 || v.Mismatched[0].Host != "one.mismatchlist.test" || v.Mismatched[0].Account != "otheracct" {
-		t.Fatalf("Mismatched = %+v, want exactly [{one.mismatchlist.test otheracct}]", v.Mismatched)
+	if len(v.Routes) != 2 {
+		t.Fatalf("Routes = %+v, want only the viewed account's two routes", v.Routes)
 	}
 	if v.AllMismatched {
 		t.Fatalf("AllMismatched = true, want false (2 of 3 routes agree)")
 	}
-	if !v.AccountMismatch() {
-		t.Fatal("AccountMismatch() = false, want true")
-	}
-	if v.RouteAccount != "otheracct" {
-		t.Fatalf("RouteAccount = %q, want otheracct (first mismatched account)", v.RouteAccount)
+	if v.AccountMismatch() || v.RouteAccount != "" {
+		t.Fatalf("Assemble leaked cross-account diagnostics: %+v", v)
 	}
 }
 
@@ -384,11 +381,8 @@ func TestMismatchAllRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := views[0]
-	if len(v.Mismatched) != 3 {
-		t.Fatalf("Mismatched = %+v, want all 3 routes", v.Mismatched)
-	}
-	if !v.AllMismatched {
-		t.Fatal("AllMismatched = false, want true (every route disagrees)")
+	if len(v.Routes) != 0 || v.AccountMismatch() || v.AllMismatched {
+		t.Fatalf("foreign routes leaked into view: %+v", v)
 	}
 }
 
