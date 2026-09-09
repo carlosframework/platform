@@ -45,6 +45,23 @@ func TestInstanceGroupingPaginatesWithoutLoss(t *testing.T) {
 	}
 }
 
+func TestInstanceRowsExcludePlatformAliases(t *testing.T) {
+	routes := []RouteView{
+		{Host: "app.example", Account: "ours", Kind: "instance"},
+		{Host: "static.example", Account: "ours", Kind: "static"},
+		{Host: "alias.example", Account: "ours", Kind: "static", Platform: true},
+		{Host: "foreign.example", Account: "theirs", Kind: "instance"},
+	}
+	owned := ownedInstanceRoutes(routes, "ours")
+	if len(owned) != 2 || owned[0].Host != "app.example" || owned[1].Host != "static.example" {
+		t.Fatalf("owned instance routes = %+v", owned)
+	}
+	rows := assembleInstanceRows(&AppView{Routes: routes}, &Account{Sqid: "ours"}, nil)
+	if len(rows) != 2 || rows[0].Host != "app.example" || rows[1].Host != "static.example" {
+		t.Fatalf("instance rows = %+v", rows)
+	}
+}
+
 func TestInstanceChannelFilterAndLinks(t *testing.T) {
 	rows := []InstanceRow{{Host: "a.example.com", Channel: "canary/a+b", HealthWord: "Running"}, {Host: "b.example.com", Channel: "edge", HealthWord: "Asleep"}}
 	q := instanceQuery{Channel: "canary/a+b", Group: true}
@@ -134,6 +151,17 @@ func TestInstanceDetailOwnsRouteAndAliases(t *testing.T) {
 		if status != http.StatusNotFound || body != "404 page not found\n" {
 			t.Fatalf("%s = %d %q", host, status, body)
 		}
+	}
+}
+
+func TestInstanceDetailRejectsPlatformAlias(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	fx.addRoute(t, registry.Route{Host: "platform-alias.example.com", App: "kass", Account: fx.sqid, Kind: "static", Platform: true})
+
+	status, _, body := get(t, c, fx.u("/apps/kass/instances/platform-alias.example.com"))
+	if status != http.StatusNotFound || body != "404 page not found\n" {
+		t.Fatalf("platform alias detail = %d %q", status, body)
 	}
 }
 

@@ -136,7 +136,11 @@ func (s *Server) handleBrowserRestart(w http.ResponseWriter, r *http.Request, ho
 		}
 		detail := strings.ReplaceAll(words.Audit, "{target}", target)
 		success := strings.ReplaceAll(words.Success, "{target}", target)
-		s.audit(acct, app, addr, "restart", detail)
+		targetType := "app"
+		if host != "" {
+			targetType = "instance"
+		}
+		s.auditActivity(acct, app, addr, Activity{Action: "restart", TargetType: targetType, Target: target, Detail: detail})
 		s.bumpSerial(ctx)
 		s.setFlash(w, "ok", success)
 	}

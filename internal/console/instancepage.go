@@ -28,7 +28,7 @@ type instanceGroup struct {
 func ownedInstanceRoutes(routes []RouteView, account string) []RouteView {
 	var out []RouteView
 	for _, rt := range routes {
-		if rt.Account == account {
+		if rt.Account == account && !rt.Platform {
 			out = append(out, rt)
 		}
 	}
@@ -122,7 +122,7 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	var selected *RouteView
 	for _, rt := range p.Detail.Routes {
-		if rt.Host == host && rt.Account == acct.Sqid {
+		if rt.Host == host && rt.Account == acct.Sqid && !rt.Platform {
 			copy := rt
 			selected = &copy
 			break
@@ -136,6 +136,10 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 	view.Routes = []RouteView{*selected}
 	metrics := s.appResourceMetrics(r.Context(), &view, acct)
 	rows := assembleInstanceRows(&view, acct, metrics)
+	if len(rows) == 0 {
+		http.NotFound(w, r)
+		return
+	}
 	detail := &instanceDetail{Row: rows[0]}
 	for _, ch := range p.Detail.Channels {
 		if ch.Name == selected.Channel {
