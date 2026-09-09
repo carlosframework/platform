@@ -25,8 +25,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/controlname"
 	"os"
-	"regexp"
 	"strings"
 )
 
@@ -49,15 +49,8 @@ const OpsAccount = "bab"
 // becomes a real account's name.
 const LegacySource = "legacy"
 
-// acctRe pins an account sqid to what the frozen encoder emits: lowercase
-// letters only, at least three of them (the encoder's offset guarantees it).
-// It exists so a caller can't smuggle a path segment — or an empty string —
-// into a bucket key.
-var acctRe = regexp.MustCompile(`^[a-z]{3,16}$`)
-
-// ValidAccount reports whether a is usable as the account segment of a bucket
-// key.
-func ValidAccount(a string) bool { return acctRe.MatchString(a) }
+// ValidAccount reports whether a is usable as an account key segment.
+func ValidAccount(a string) bool { return controlname.ValidAccount(a) }
 
 // GetQualified reads an account-qualified key. Not-found stays
 // os.ErrNotExist-wrapped (every caller's "has this app ever shipped here"
