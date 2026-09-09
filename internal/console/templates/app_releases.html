@@ -2,6 +2,11 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
+<nav class="tabs" aria-label="{{.DeploymentsCopy.Title}}">
+  <a href="{{.Nav}}/apps/{{.AppName}}/deployments">{{.DeploymentsCopy.Title}}</a>
+  <a href="{{.Nav}}/apps/{{.AppName}}/releases" aria-current="page">{{.DeploymentsCopy.History}}</a>
+</nav>
+<h2>{{.DeploymentsCopy.History}}</h2>
 {{if .Detail.AccountMismatch}}
 {{if .Detail.AllMismatched}}
 <p class="banner error">
@@ -62,7 +67,7 @@
 <table>
   <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if and .CanPromote (not .Detail.OneChannelPipeline)}}<th>Promote</th>{{end}}</tr>
   {{range .Versions}}
-  <tr>
+  <tr id="version-{{.Version}}">
     <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     {{if .Err}}
     <td colspan="3" class="error">{{.Err}}</td>

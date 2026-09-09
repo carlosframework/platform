@@ -569,7 +569,7 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="tiles stat-tiles"`, "Running", "Web addresses", "Versions"} {
+	for _, want := range []string{`class="tiles stat-tiles"`, "Running", "Web addresses", `/apps/kass/releases`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
@@ -585,7 +585,7 @@ func TestReleasesTab(t *testing.T) {
 		t.Fatalf("GET releases tab = %d", status)
 	}
 	for _, want := range []string{
-		`aria-current="page">Versions</a>`,
+		`/apps/kass/deployments" aria-current="page">`,
 		"<h2>Channels</h2>", "<h2>Canaries</h2>", "All versions (",
 	} {
 		if !strings.Contains(body, want) {

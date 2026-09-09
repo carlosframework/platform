@@ -1112,6 +1112,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
@@ -1301,6 +1302,7 @@ type page struct {
 	InstanceChannels       []string
 	InstanceUnknownChannel bool
 	InstanceListURL        string
+	DeploymentTargets      []deploymentTarget
 
 	Title   string
 	Address string // signed-in address, "" when signed out
@@ -2723,6 +2725,16 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if strings.HasSuffix(r.URL.Path, "/deployments") {
+		p.DeploymentTargets = assembleDeploymentTargets(p.Detail, acct.Sqid)
+		if pcs, err := s.store.PendingChangesFor(acct.ID, p.AppName, time.Now()); err != nil {
+			log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
+		} else if len(pcs) > 0 {
+			p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
+		}
+		s.render(w, http.StatusOK, "app_deployments", p)
+		return
+	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
@@ -3280,8 +3292,8 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3518,8 +3530,8 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3857,8 +3869,8 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3997,8 +4009,8 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
